@@ -79,8 +79,9 @@ pub(crate) const BACKOFF_DELAY: Duration = Duration::from_secs(60);
 pub(crate) enum SlotSignal {
     /// Nothing yet.
     None,
-    /// A new known slot (the slot variable changed).
-    Slot(SlotNo),
+    /// A new known slot (the slot variable changed), and when it began if the clock was
+    /// waiting for it (see [`ForgeClock::slot_began`]).
+    Slot(SlotNo, Option<tokio::time::Instant>),
     /// No system start is configured: there is no slot to read, one tick per
     /// period, and the reader consults its own clock.
     Tick(u64),
@@ -130,7 +131,7 @@ pub(crate) fn spawn_slot_clock(mut clock: ForgeClock) -> SlotClock {
         let mut ticks = 0u64;
         loop {
             let signal = match clock.next_wake().await {
-                Ok(Some(slot)) => SlotSignal::Slot(slot),
+                Ok(Some(slot)) => SlotSignal::Slot(slot, clock.slot_began()),
                 Ok(None) => {
                     ticks += 1;
                     SlotSignal::Tick(ticks)
@@ -152,9 +153,63 @@ impl SlotSignal {
     pub(crate) fn as_wake(&self) -> Option<Result<Option<SlotNo>, SystemClockMovedBack>> {
         match self {
             SlotSignal::None => None,
-            SlotSignal::Slot(s) => Some(Ok(Some(*s))),
+            SlotSignal::Slot(s, _) => Some(Ok(Some(*s))),
             SlotSignal::Tick(_) => Some(Ok(None)),
             SlotSignal::Fatal(f) => Some(Err(f.clone())),
+        }
+    }
+}
+
+/// How late the leadership checks begin, and how many slots go by without one. Only measured:
+/// no decision reads it.
+///
+/// Haskell's forging thread waits for nothing but the slot. dugite's check runs on the task
+/// that applies blocks, so it is late by whatever that task is doing when the slot begins.
+#[derive(Default)]
+pub(crate) struct CheckTimes {
+    /// The slot the clock published last, and when it began.
+    began: Option<(u64, tokio::time::Instant)>,
+    /// The slot of the last check, while checks are due.
+    last: Option<u64>,
+}
+
+/// What [`CheckTimes`] says about one leadership check.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CheckTime {
+    /// From the beginning of the slot. `None` when the check was not started by the slot's
+    /// beginning: the first one after the start, or one that a SIGHUP asked for.
+    pub(crate) delay: Option<Duration>,
+    /// The slots between the check before this one and this one.
+    pub(crate) missed: u64,
+}
+
+impl CheckTimes {
+    pub(crate) fn slot_began(&mut self, slot: SlotNo, began: Option<tokio::time::Instant>) {
+        self.began = began.map(|began| (slot.0, began));
+    }
+
+    /// The node makes no block in this slot whoever leads it (no credentials, a chain too far
+    /// behind, an era without blocks of ours). The slots until the next check are not missed,
+    /// and a check of this slot after all, when a SIGHUP turns forging on in it, is not late.
+    pub(crate) fn not_due(&mut self) {
+        self.last = None;
+        self.began = None;
+    }
+
+    /// The check of `slot` begins now.
+    ///
+    /// cardano-node counts its `slotsMissed` between two completed checks as well, and not
+    /// across a time without forging (cardano-node 11.2.4 `Tracers/ForgingStats.hs`
+    /// L179-196). It adds `slot - lastSlot`, which is one more than the slots without a check.
+    pub(crate) fn check_begins(&mut self, slot: u64) -> CheckTime {
+        let missed = match self.last.replace(slot) {
+            Some(last) => slot.saturating_sub(last).saturating_sub(1),
+            None => 0,
+        };
+        let began = self.began.take().filter(|(began, _)| *began == slot);
+        CheckTime {
+            delay: began.map(|(_, at)| at.elapsed()),
+            missed,
         }
     }
 }
@@ -177,6 +232,11 @@ pub(crate) fn slot_and_next_start(
 /// nanoseconds.
 fn time_left(at: &SlotAtTime) -> chrono::Duration {
     chrono::Duration::nanoseconds((at.time_left_pico / 1_000) as i64)
+}
+
+/// The time spent in the slot: Haskell's second `wallclockToSlot` component.
+fn time_in(at: &SlotAtTime) -> Duration {
+    Duration::from_nanos((at.time_in_slot_pico / 1_000) as u64)
 }
 
 /// The ledger tip the summary is built from: Haskell's `hfbtGetLedgerState`,
@@ -215,6 +275,10 @@ impl std::error::Error for SystemClockMovedBack {}
 struct Running {
     slot_var: CurrentSlot,
     prev_time: DateTime<Utc>,
+    /// When the slot of that reading began.
+    began: tokio::time::Instant,
+    /// The clock waited for that slot: the reading before it had a slot too.
+    waited: bool,
     wake_at: tokio::time::Instant,
 }
 
@@ -284,17 +348,19 @@ impl ForgeClock {
     }
 
     /// `getCurrentSlot'`: the slot now, the time of the reading, and the time to
-    /// wait for the next one.
+    /// wait for the next one. Then, for the measurement only, when the slot began.
     async fn current_slot(
         &mut self,
         start: &SystemStart,
-    ) -> (CurrentSlot, DateTime<Utc>, Duration) {
+    ) -> (CurrentSlot, DateTime<Utc>, Duration, tokio::time::Instant) {
         let now = (self.clock)();
+        let read_at = tokio::time::Instant::now();
         match self.query_summary(now, start).await {
             Ok(at) => (
                 CurrentSlot::Slot(at.slot.0),
                 now,
                 time_left(&at).to_std().unwrap_or(Duration::ZERO),
+                read_at.checked_sub(time_in(&at)).unwrap_or(read_at),
             ),
             Err(_) => {
                 // `TraceCurrentSlotUnknown` (Warning), then the backoff delay.
@@ -303,7 +369,7 @@ impl ForgeClock {
                     "Too far from the chain tip to determine the current slot number \
                      for the time {now}"
                 );
-                (CurrentSlot::Unknown, now, self.backoff)
+                (CurrentSlot::Unknown, now, self.backoff, read_at)
             }
         }
     }
@@ -336,6 +402,13 @@ impl ForgeClock {
             }
             (_, new_slot) => Ok(new_slot),
         }
+    }
+
+    /// When the slot that [`Self::next_wake`] just gave began. `None` if the clock did not
+    /// wait for it but found itself in it: at the start, or after a time without a known slot.
+    pub(crate) fn slot_began(&self) -> Option<tokio::time::Instant> {
+        let run = self.running.as_ref()?;
+        run.waited.then_some(run.began)
     }
 
     /// Run Haskell's clock thread and the forge watcher until the watcher has a
@@ -371,10 +444,12 @@ impl ForgeClock {
                         }
                         tokio::time::sleep(to_wait).await;
                     }
-                    let (slot, time, delay) = self.current_slot(&start).await;
+                    let (slot, time, delay, began) = self.current_slot(&start).await;
                     self.running = Some(Running {
                         slot_var: slot,
                         prev_time: time,
+                        began,
+                        waited: false,
                         wake_at: tokio::time::Instant::now() + delay,
                     });
                 }
@@ -383,13 +458,15 @@ impl ForgeClock {
                     // Not yet due: keep the state, so a cancelled wait loses nothing.
                     self.running = Some(run);
                     tokio::time::sleep_until(wake_at).await;
-                    let (slot, time, delay) = self.current_slot(&start).await;
+                    let (slot, time, delay, began) = self.current_slot(&start).await;
                     let run = self.running.take().expect("set above");
                     let held =
                         self.check_valid_clock_change((run.slot_var, run.prev_time), (slot, time))?;
                     self.running = Some(Running {
                         slot_var: held,
                         prev_time: time,
+                        began,
+                        waited: run.slot_var != CurrentSlot::Unknown,
                         wake_at: tokio::time::Instant::now() + delay,
                     });
                 }

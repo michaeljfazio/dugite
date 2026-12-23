@@ -608,6 +608,11 @@ pub struct NodeMetrics {
     // Block production metrics
     pub leader_checks_total: AtomicU64,
     pub leader_checks_not_elected: AtomicU64,
+    /// From the beginning of a slot to its leadership check.
+    pub forge_check_delay_ms: Histogram,
+    pub forge_check_delay: LastAndMax,
+    /// Slots between two leadership checks that had none, though one was due.
+    pub forge_slots_missed_total: AtomicU64,
     pub forge_failures: AtomicU64,
     pub blocks_announced: AtomicU64,
     /// Forged blocks that lost a race to incoming blocks and were NOT adopted
@@ -1007,6 +1012,9 @@ impl NodeMetrics {
             query_state_locked: LastAndMax::default(),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
+            forge_check_delay_ms: Histogram::new(),
+            forge_check_delay: LastAndMax::default(),
+            forge_slots_missed_total: AtomicU64::new(0),
             forge_failures: AtomicU64::new(0),
             blocks_announced: AtomicU64::new(0),
             forge_race_lost: AtomicU64::new(0),
@@ -1193,6 +1201,18 @@ impl NodeMetrics {
     pub fn inc_blockfetch_rx_bytes(&self, n: u64) {
         self.blockfetch_rx_bytes_total
             .fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// One leadership check begins, `delay` after its slot, and `missed` slots before it had
+    /// none; see `node::forge_clock::CheckTimes`.
+    pub fn record_leadership_check(&self, delay: Option<Duration>, missed: u64) {
+        self.forge_slots_missed_total
+            .fetch_add(missed, Ordering::Relaxed);
+        if let Some(delay) = delay {
+            self.forge_check_delay_ms
+                .observe(delay.as_secs_f64() * 1_000.0);
+            self.forge_check_delay.record(delay);
+        }
     }
 
     /// Add `us` microseconds the fetch slot was held (busy). See
@@ -2042,6 +2062,11 @@ impl NodeMetrics {
                 &self.leader_checks_not_elected,
             ),
             (
+                "dugite_forge_slots_missed_total",
+                "Slots that went by without a leadership check while this node was forging",
+                &self.forge_slots_missed_total,
+            ),
+            (
                 "dugite_forge_failures_total",
                 "Block forge attempts that failed",
                 &self.forge_failures,
@@ -2511,6 +2536,16 @@ impl NodeMetrics {
                 &dugite_lsm::timing::PROCESS.compaction.last_us,
             ),
             (
+                "dugite_forge_check_delay_last_ms",
+                "Time from the beginning of the slot to the last leadership check",
+                &self.forge_check_delay.last_ms,
+            ),
+            (
+                "dugite_forge_check_delay_max_ms",
+                "Longest time from the beginning of a slot to its leadership check since the node started",
+                &self.forge_check_delay.max_ms,
+            ),
+            (
                 "dugite_query_state_build_last_ms",
                 "Duration of the last build of a ledger state for local clients",
                 &self.query_state_build.last_ms,
@@ -2878,6 +2913,10 @@ impl NodeMetrics {
         }
 
         // Histograms
+        out.push_str(&self.forge_check_delay_ms.to_prometheus(
+            "dugite_forge_check_delay_ms",
+            "Time from the beginning of a slot to its leadership check, in milliseconds",
+        ));
         out.push_str(&self.peer_handshake_rtt_ms.to_prometheus(
             "dugite_peer_handshake_rtt_ms",
             "Peer handshake round-trip time in milliseconds",
