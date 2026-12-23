@@ -34,13 +34,23 @@ fn commands() -> Vec<String> {
         format!("stake-pool key-gen {COLD} --operational-certificate-counter-file c"),
         format!("{node_cold} --key-output-bech32"),
         node_cold,
-        "byron key migrate-delegate-key-from --byron-formats --from byron --to k.skey".into(),
         "byron key convert-byron-key --byron-signing-key-file byron --out-file k.skey".into(),
         "key convert-byron-key --byron-payment-key-type --byron-signing-key-file byron \
          --out-file k.skey"
             .into(),
     ]);
     lines
+}
+
+/// `migrate-delegate-key-from` is not in the list above: as cardano-cli, it refuses to write over a
+/// file.
+#[test]
+fn a_migrated_byron_key_is_written_for_the_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    put_byron_key(dir.path());
+    let line = "byron key migrate-delegate-key-from --from byron --to k.skey";
+    run(dir.path(), line);
+    assert_eq!(mode(&dir.path().join("k.skey")), 0o600);
 }
 
 /// Run a command in `dir` with umask 000: the mode must not depend on the caller's umask.
