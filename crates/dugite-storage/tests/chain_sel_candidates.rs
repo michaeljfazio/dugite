@@ -119,6 +119,18 @@ async fn a_first_block_that_does_not_follow_genesis_is_stored_and_not_selected()
     ));
 }
 
+/// The first block of a chain has number 0, which is no more than "no block" counts
+/// for. It is selected all the same, and the chain goes on from it.
+#[tokio::test]
+async fn a_first_block_with_number_zero_is_selected() {
+    let c = Chain::open(10);
+    for (hash, number, prev) in [(1, 0, 0), (2, 1, 1)] {
+        let r = c.add(hash, number, prev).await;
+        assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+        assert_eq!(c.tip().await, Some(h(hash)));
+    }
+}
+
 /// A block on the tip with the tip's block number (a Byron epoch boundary
 /// block) extends the selection.
 #[tokio::test]
