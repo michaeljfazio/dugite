@@ -515,3 +515,47 @@ fn plutus_spend_without_protocol_params_is_refused() {
     );
     assert!(!out.exists(), "no body may be written");
 }
+
+/// The cost models of the files that `query protocol-parameters` writes. cardano-cli 11.7.0.0
+/// computed the hashes from the same lists: from `conway.json` itself, which also holds a
+/// language it doesn't know, and from that file with the `costModels` of the two others, which it
+/// doesn't read as they are.
+#[test]
+fn a_queried_parameter_file_gives_cardano_clis_script_integrity_hash() {
+    let recorded: [(&str, &[&str]); 3] = [
+        (
+            "alonzo",
+            &["7fc1fd8ee7644d8c51fcd04178e102f89efa5228948e9f7235ca465cc8da5c79"],
+        ),
+        (
+            "babbage",
+            &[
+                "7fc1fd8ee7644d8c51fcd04178e102f89efa5228948e9f7235ca465cc8da5c79",
+                "b09faa53627ecccb9579d6a0c9d0fd467f85f5e3825710c5b90c02b4701b3302",
+            ],
+        ),
+        (
+            "conway",
+            &[
+                "5a474ab536df7cd041a8c0cf9a1da13cf8a385c33deac202639fa7d548d714dd",
+                "2f1b5abfd7165a6c5baeee8566d2d01788cacfcfb8455da7c78d34d0c77b4ef6",
+                "77ffa7333fb3b22f1324c2807692bf164569da945a5d2216152158a299200975",
+            ],
+        ),
+    ];
+    let dir = scratch("queried-pparams");
+    for (era, hashes) in recorded {
+        let params = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("tests/fixtures/n2c_pparams_replies/{era}.json"));
+        for (n, expected) in (1..).zip(hashes) {
+            let mut a = single_language_spend(n);
+            a.extend(args(&["--protocol-params-file", params.to_str().unwrap()]));
+            let body = build_raw(&["conway"], &a, &dir.join("tx.raw"));
+            let hash = map_entries(&body)
+                .into_iter()
+                .find(|(key, _)| *key == 11)
+                .map(|(_, value)| value);
+            assert_eq!(hash, Some(format!("5820{expected}")), "{era}, PlutusV{n}");
+        }
+    }
+}
