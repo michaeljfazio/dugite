@@ -82,7 +82,8 @@ pub enum RewardTiming {
 /// which means [`RewardTiming::TooLate`] is UNREACHABLE there and the pulser is
 /// completed instead by NEWEPOCH's `Pulsing -> completeRupd` arm. Any test that
 /// needs the force-complete path must construct the window directly rather than
-/// expecting the devnet to produce it.
+/// expecting the devnet to produce it. On mainnet, preprod and preview `end` is at 4/5 of
+/// the epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewardWindow {
     pub start_after: SlotNo,

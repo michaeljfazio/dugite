@@ -21035,6 +21035,158 @@ fn a_rollback_inside_the_pulsing_window_restores_nes_ru() {
     }
 }
 
+/// The arm of `nesRu` and the pulses taken, after each block.
+fn arms_through(slots: &[u64]) -> (LedgerState, Vec<Block>, Vec<(&'static str, u64)>) {
+    let mut state = ledger_with_a_pulser_to_run();
+    let mut arms = Vec::new();
+    let mut blocks = Vec::new();
+    for upto in 1..=slots.len() {
+        state = ledger_with_a_pulser_to_run();
+        let run = run_through_the_pulsing_window(&mut state, &slots[..upto]);
+        let arm = match run[upto - 1].1.split(' ').next() {
+            Some("SNothing") => "SNothing",
+            Some("Pulsing") => "Pulsing",
+            Some("Complete") => "Complete",
+            other => panic!("{other:?}"),
+        };
+        arms.push((arm, state.epochs.rupd_pulses));
+        blocks = run.into_iter().map(|(block, _)| block).collect();
+    }
+    (state, blocks, arms)
+}
+
+/// `RewardsTooLate` (`Shelley/Rules/Rupd.hs` L137-150): the first block after the window
+/// completes the update, whatever is left of it, and starts it first where no block came
+/// before. The window is `(40, 80]` and takes five blocks: one to start, three pulses, one to
+/// complete. The rewards of the boundary do not depend on where the work was done.
+#[test]
+fn the_first_block_past_the_pulsing_window_completes_the_reward_update() {
+    #[allow(clippy::type_complexity)]
+    let cases: [(&[u64], &[(&str, u64)]); 6] = [
+        // Every pulse in its place: the end of the window changes nothing.
+        (
+            &[10, 45, 50, 55, 60, 65, 85],
+            &[
+                ("SNothing", 0),
+                ("Pulsing", 0),
+                ("Pulsing", 1),
+                ("Pulsing", 2),
+                ("Pulsing", 3),
+                ("Complete", 3),
+                ("Complete", 3),
+            ],
+        ),
+        // Out of time after one pulse. Slot 80 is still inside, 81 is not.
+        (
+            &[10, 45, 80, 81, 85],
+            &[
+                ("SNothing", 0),
+                ("Pulsing", 0),
+                ("Pulsing", 1),
+                ("Complete", 3),
+                ("Complete", 3),
+            ],
+        ),
+        // Started, never pulsed.
+        (
+            &[10, 45, 81],
+            &[("SNothing", 0), ("Pulsing", 0), ("Complete", 3)],
+        ),
+        // Pulsed to the end, not completed.
+        (
+            &[10, 45, 50, 55, 60, 81],
+            &[
+                ("SNothing", 0),
+                ("Pulsing", 0),
+                ("Pulsing", 1),
+                ("Pulsing", 2),
+                ("Pulsing", 3),
+                ("Complete", 3),
+            ],
+        ),
+        // No block in the window: started and completed by one block.
+        (
+            &[10, 81, 85],
+            &[("SNothing", 0), ("Complete", 3), ("Complete", 3)],
+        ),
+        // The epoch's first block.
+        (&[95], &[("Complete", 3)]),
+    ];
+    let mut boundaries = Vec::new();
+    for (slots, want) in cases {
+        let (mut state, blocks, arms) = arms_through(slots);
+        assert_eq!(arms, want, "{slots:?}");
+        let last = blocks.last().unwrap();
+        let next = make_test_block(150, slots.len() as u64 + 1, *last.hash(), vec![]);
+        state
+            .apply_block(&next, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert_eq!(state.epoch, EpochNo(1), "control: over the boundary");
+        let mut rewards: Vec<_> = state
+            .certs
+            .reward_accounts
+            .iter()
+            .map(|(cred, coin)| (*cred, *coin))
+            .collect();
+        rewards.sort_unstable();
+        assert!(
+            rewards.iter().any(|(_, coin)| coin.0 > 0),
+            "control: the boundary pays rewards"
+        );
+        boundaries.push((state.epochs.treasury, state.epochs.reserves, rewards));
+    }
+    for (i, boundary) in boundaries.iter().enumerate() {
+        assert_eq!(boundary, &boundaries[0], "case {i}");
+    }
+}
+
+/// A rollback to a block that completed the update past the window finds it complete, and
+/// one to the block before finds the pulser where it stood; both go on as the chain did.
+#[test]
+fn a_rollback_around_a_forced_completion_restores_nes_ru() {
+    let slots = [10u64, 45, 50, 85, 90, 95];
+    for (back_to, arm) in [(2, "Pulsing"), (3, "Complete")] {
+        let mut state = ledger_with_a_pulser_to_run();
+        let mut seq: Option<crate::ledger_seq::LedgerSeq> = None;
+        let mut forward = Vec::new();
+        let mut prev = Hash32::ZERO;
+        for (i, slot) in slots.iter().enumerate() {
+            let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+            prev = *b.hash();
+            let d = state
+                .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            match seq.as_mut() {
+                Some(seq) => seq.push(d),
+                None => {
+                    seq = Some(crate::ledger_seq::LedgerSeq::with_defaults(
+                        state.clone_without_utxos(),
+                        1000,
+                    ))
+                }
+            }
+            forward.push((b, nes_ru_of(&state), state.epochs.rupd_pulses));
+        }
+        let mut seq = seq.unwrap();
+        let (block, nes_ru, pulses) = &forward[back_to];
+        state
+            .rollback_via_seq(&mut seq, &Point::Specific(block.slot(), *block.hash()))
+            .expect("the target is in the window");
+        assert!(nes_ru.starts_with(arm), "control: {nes_ru}");
+        assert_eq!(&nes_ru_of(&state), nes_ru);
+        assert_eq!(state.epochs.rupd_pulses, *pulses);
+        for (b, want, pulses) in &forward[back_to + 1..] {
+            let d = state
+                .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            seq.push(d);
+            assert_eq!(&nes_ru_of(&state), want, "slot {}", b.slot().0);
+            assert_eq!(state.epochs.rupd_pulses, *pulses);
+            assert!(state.epochs.rupd_fold.is_complete());
+        }
+    }
+}
+
 /// #1610: a snapshot taken inside the pulsing window restores the pulser's
 /// position. The node adopts it the way its rollback slow path does
 /// (`adopt_snapshot_with_utxo_store`, then the stored blocks re-applied), and
