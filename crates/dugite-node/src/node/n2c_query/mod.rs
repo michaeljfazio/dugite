@@ -237,7 +237,8 @@ impl QueryHandler {
             }
             (1, 2) => {
                 debug!("Query: GetChainBlockNo");
-                QueryResult::ChainBlockNo(self.state.block_number.0)
+                let at_origin = self.state.tip.point.denotes_origin();
+                QueryResult::ChainBlockNo((!at_origin).then_some(self.state.block_number.0))
             }
             (1, 3) => {
                 // Returns Point: [] for Origin, [slot, hash] for Specific
@@ -1080,25 +1081,35 @@ mod tests {
         }
     }
 
+    /// The point of the tip says whether there is a block, not its number: the first block of a
+    /// chain has the number 0, and so has a Byron epoch boundary block after the origin.
+    /// cardano-cli 11.7.0.0 reads `[0]` and `[1, 0]`.
     #[test]
-    fn test_query_handler_block_no() {
-        let mut handler = QueryHandler::new(11);
-        handler.update_state(NodeStateSnapshot {
-            block_number: BlockNo(42000),
-            ..Default::default()
-        });
-
-        // ChainBlockNo is outer tag 2 -- build a MsgQuery CBOR: [3, [2]]
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u32(3).unwrap(); // MsgQuery
-        enc.array(1).unwrap();
-        enc.u32(2).unwrap(); // GetChainBlockNo
-        let result = handler.handle_query_cbor(&buf);
-        match result {
-            QueryResult::ChainBlockNo(n) => assert_eq!(n, 42000),
-            other => panic!("Expected ChainBlockNo, got {other:?}"),
+    fn the_chain_block_number_is_the_origin_only_without_a_block() {
+        let block = |slot, hash| Point::Specific(SlotNo(slot), Hash32::from_bytes([hash; 32]));
+        for (point, number, reply) in [
+            (Point::Origin, 0, vec![0x82, 0x04, 0x81, 0x00]),
+            (block(0, 0), 0, vec![0x82, 0x04, 0x81, 0x00]),
+            (block(0, 1), 0, vec![0x82, 0x04, 0x82, 0x01, 0x00]),
+            (block(20, 1), 0, vec![0x82, 0x04, 0x82, 0x01, 0x00]),
+            (block(20, 1), 7, vec![0x82, 0x04, 0x82, 0x01, 0x07]),
+        ] {
+            let mut handler = QueryHandler::new(11);
+            handler.update_state(NodeStateSnapshot {
+                tip: Tip {
+                    point: point.clone(),
+                    block_number: BlockNo(number),
+                },
+                block_number: BlockNo(number),
+                ..Default::default()
+            });
+            // `MsgQuery [3, [2]]`
+            let result = handler.handle_query_cbor(&[0x82, 0x03, 0x81, 0x02]);
+            assert_eq!(
+                encoding::encode_query_result(&result),
+                reply,
+                "block {number} at {point:?}"
+            );
         }
     }
 
