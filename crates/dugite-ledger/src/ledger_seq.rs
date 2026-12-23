@@ -992,16 +992,16 @@ impl LedgerSeq {
     /// only at an epoch boundary, and the block made none. Without a stake snapshot the
     /// distribution is read from the live delegations, which any block can change.
     ///
-    /// `ledger` is the state after the newest block. `false` whenever this cannot be told.
-    pub fn newest_block_keeps_leadership(&self, ledger: &LedgerState) -> bool {
-        let snapshots = &ledger.epochs.snapshots;
+    /// `tip` is the tip of the state after the newest block, and `has_stake_snapshot` whether
+    /// that state has a `set` or a `mark`. `false` whenever this cannot be told.
+    pub fn newest_block_keeps_leadership(&self, tip: &Point, has_stake_snapshot: bool) -> bool {
         !self.incoherent
-            && self.tip_point() == ledger.tip.point
+            && self.tip_point() == *tip
             && self
                 .deltas
                 .back()
                 .is_some_and(|newest| newest.epoch_transition.is_none())
-            && (snapshots.set.is_some() || snapshots.mark.is_some())
+            && has_stake_snapshot
     }
 
     /// Reconstruct the ledger state after applying the first `index + 1`
