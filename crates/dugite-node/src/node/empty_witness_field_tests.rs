@@ -152,6 +152,8 @@ pub(super) async fn offer_n2n(f: &Fixture, id: Hash32, bytes: &[u8]) -> Result<(
             mempool,
             metrics,
             validator,
+            // `NoTxSubmissionInitDelay`: these tests are not about the wait.
+            std::time::Duration::ZERO,
         )
         .await
     });

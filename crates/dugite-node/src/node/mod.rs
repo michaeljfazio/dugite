@@ -6652,6 +6652,7 @@ impl Node {
             // Not a valid duration: no wait, as `threadDelay` has none for it.
             Duration::try_from_secs_f64(self.config.time_wait_timeout).unwrap_or(Duration::ZERO),
         );
+        lifecycle.set_tx_submission_init_delay(self.config.effective_tx_submission_init_delay());
         self.connection_lifecycle = Some(lifecycle);
         self.fetched_blocks_rx = Some(fetched_blocks_rx);
         self.peer_failure_tx = Some(peer_failure_tx);

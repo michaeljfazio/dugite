@@ -770,6 +770,7 @@ fn read_network(configuration: &Map<String, Value>, flat: &mut Map<String, Value
             "PeerSharing",
             "ProtocolIdleTimeout",
             "TimeWaitTimeout",
+            "TxSubmissionInitDelay",
             "EgressPollInterval",
             "ChainSyncIdleTimeout",
         ],

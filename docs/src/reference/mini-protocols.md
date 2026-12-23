@@ -743,7 +743,8 @@ Source: `ouroboros-network/ouroboros-network/protocols/lib/Ouroboros/Network/Pro
 
 The 60-second init delay is applied via `threadDelay` before the V1 server makes
 its first `MsgRequestTxIds`. This intentionally avoids requesting transactions
-during initial chain sync. Dugite does not have this delay.
+during initial chain sync. Dugite has the same delay, from the same `TxSubmissionInitDelay`
+configuration key (60 s when absent).
 
 ### V2 Server Constants (experimental)
 

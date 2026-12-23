@@ -113,6 +113,8 @@ impl Peer {
                 mempool,
                 metrics,
                 validator,
+                // `NoTxSubmissionInitDelay`: these tests are not about the wait.
+                std::time::Duration::ZERO,
             )
             .await
         });

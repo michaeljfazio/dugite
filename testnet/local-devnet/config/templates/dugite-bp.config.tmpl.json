@@ -16,6 +16,7 @@
   "TestBabbageHardForkAtEpoch": 0,
   "TestConwayHardForkAtEpoch": 0,
   "DiffusionMode": "InitiatorAndResponder",
+  "TxSubmissionInitDelay": 0,
   "MinSeverity": "Info",
   "LogDirective": "info"
 }
