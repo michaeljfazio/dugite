@@ -82,6 +82,14 @@ node that starts from genesis with only such peers gets no further than genesis.
 Upgrade the peers, or add a cardano-node to the topology. Nodes that are past
 Byron, or restored with `mithril-import`, are not affected.
 
+**Networks with their own genesis files (devnets): start with an empty database.**
+Genesis files are now read as cardano-node reads them, and a file it refuses stops
+the node at startup. Some values that were ignored are now used: `extraEntropy`,
+the relays and metadata of genesis pools, stake pointers, and the expiry of genesis
+DReps. A database made by an older release keeps the state, and perhaps blocks, that
+came from the old reading, so delete it and sync again. Mainnet, preprod and preview
+are not affected.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

@@ -4259,9 +4259,7 @@ fn encode_shelley_pparams_common(
     encode_tagged_rational(enc, pp.rho_num, pp.rho_den); // [10] rho
     encode_tagged_rational(enc, pp.tau_num, pp.tau_den); // [11] tau
     encode_tagged_rational(enc, pp.d_num, pp.d_den); // [12] d (decentralization)
-                                                     // [13] extraEntropy: NeutralNonce = [0]
-    enc.array(1).ok();
-    enc.u32(0).ok();
+    encode_nonce(enc, pp.extra_entropy.as_deref()); // [13] extraEntropy
     if v21_protver {
         // V21+: ProtocolVersion = array(2) [major, minor] at [14]
         enc.array(2).ok();

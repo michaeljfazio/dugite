@@ -1,0 +1,55 @@
+{ "bootStakeholders":
+    { "3ec1f89db34dddee21d662c56ac61d6195524dff6254fced8a3cd763": 1
+    , "4d046dc697af9ef12e29f9f42cefe9cc7f9af8a0cedb501104250e4b": 1
+    }
+, "heavyDelegation":
+    { "3ec1f89db34dddee21d662c56ac61d6195524dff6254fced8a3cd763":
+        { "omega": 0
+        , "issuerPk":
+            "Y0ebcwGfJOl7x6vnrCzYxhiC/q6AxXhCjJyB0kBejdyYddLDC7NEGpgC9Jt86znLVbnz51Ljni6U1YFjI4knuw=="
+        , "delegatePk":
+            "kwuuIiRYZCdKJADvuZJyBVL8vTPDz9G6CUs/VR759uzt6DkgGHZ6SmWS/m4CErCK5R45RvAoc4pKxp8856R8fw=="
+        , "cert":
+            "126262c2838dbacab02465e2069abce99387fa406ad339f9a893655e4a7edbc6e12b20d74f048784aba2f6b10459890fbe38ea6abc907605a7e7a14ccfbe4007"
+        }
+    , "4d046dc697af9ef12e29f9f42cefe9cc7f9af8a0cedb501104250e4b":
+        { "omega": 0
+        , "issuerPk":
+            "Iqd/CumEjBT7B80I6XbHpMQl2fjwoMkO0dgLXA09bDWV0L1QnHR4m1YT4eDJp36fgQ4cfWHmGIupQ5Imo5b16w=="
+        , "delegatePk":
+            "lpNRv/zWZYeC5dAxCf6jfkGdhfohcaUL4VXdPgGv7QV+hmVwqfP2T0OKaesrU6I18O8GJnn70aGTE1w2TL9Axw=="
+        , "cert":
+            "0d5a8e3e961151382fba4f3efd076cdf9bb0a6f92a2e0afb63f4195a8bb06c97d9178e8f5cf0f39361b9736b2393382c3370136f5a73f000f87f49121ec8a90c"
+        }
+    }
+, "startTime": 1796906944
+, "nonAvvmBalances":
+    { "2657WMsDfac68pTn6sVx159FPsV67V7i7fgCQEqm4WcnUk6BvXdBqmm3H8mSw7YXV":
+        "3000000000"
+    , "2657WMsDfac7pFGQUk1frAzApesH9AxMGtHW8r7ywQG1shJn2yxGfEccrdfq6QdS3":
+        "3000000000"
+    }
+, "blockVersionData":
+    { "scriptVersion": 0
+    , "slotDuration": "1000"
+    , "maxBlockSize": "2000000"
+    , "maxHeaderSize": "2000000"
+    , "maxTxSize": "4096"
+    , "maxProposalSize": "700"
+    , "mpcThd": "20000000000000"
+    , "heavyDelThd": "300000000000"
+    , "updateVoteThd": "1000000000000"
+    , "updateProposalThd": "100000000000000"
+    , "updateImplicit": "10000"
+    , "softforkRule":
+        { "initThd": "900000000000000"
+        , "minThd": "600000000000000"
+        , "thdDecrement": "50000000000000"
+        }
+    , "txFeePolicy":
+        { "summand": "155381000000000" , "multiplier": "43946000000" }
+    , "unlockStakeEpoch": "18446744073709551615"
+    }
+, "protocolConsts": { "k": 40 , "protocolMagic": 42 }
+, "avvmDistr": {}
+}

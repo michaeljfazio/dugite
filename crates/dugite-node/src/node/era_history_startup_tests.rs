@@ -30,9 +30,9 @@ fn genesis_json_with_slot_length(epoch_length: u64, k: u64, slot_length: &str) -
   "maxLovelaceSupply": 45000000000000000,
   "maxKESEvolutions": 62,
   "slotsPerKESPeriod": 129600,
-  "updateQuorum": 5,
+  "genDelegs": {{}}, "initialFunds": {{}}, "updateQuorum": 5,
   "protocolParams": {{
-    "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+    "extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
     "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
     "poolDeposit": 500000000, "minPoolCost": 340000000, "eMax": 18,
     "nOpt": 150, "a0": 0.3, "rho": 0.003, "tau": 0.2,

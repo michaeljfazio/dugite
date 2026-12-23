@@ -615,49 +615,34 @@ async fn run_snapshot_convert(args: SnapshotConvertArgs) -> Result<()> {
     Ok(())
 }
 
-/// Replay blocks from ImmutableDB and dump ledger state at epoch boundaries.
-///
-/// Produces JSON output compatible with cardano-streamer's `dump-snapshot`
-/// format for cross-validation of epoch fees, reserves, treasury, and
-/// stake distribution.
-async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
-    use std::io::Write;
+/// The ledger `dump-snapshot` replays onto, and what the replay needs beside it.
+struct DumpLedger {
+    ledger: dugite_ledger::LedgerState,
+    byron_epoch_length: u64,
+    max_lovelace_supply: u64,
+}
 
-    info!(
-        config = %args.config.display(),
-        database_path = %args.database_path.display(),
-        stop_slot = ?args.stop_slot,
-        "dump-snapshot: starting epoch-by-epoch ledger state dump"
-    );
-
-    // Load node config
-    let node_config = config::NodeConfig::load(&args.config)?;
-    let config_dir = args
-        .config
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    node_config.validate(&config_dir)?;
-
+/// Build the ledger a fresh node starts from: the same genesis files, the same
+/// [`node::Node::init_fresh_ledger`] and the same Conway seeding. A dump from a ledger built in
+/// its own way would describe a chain state no node has; it used to leave out the genesis
+/// `extraEntropy`, the initial funds, the staking and the hard fork triggers.
+fn dump_snapshot_ledger(
+    node_config: &config::NodeConfig,
+    config_dir: &std::path::Path,
+) -> Result<DumpLedger> {
     // Load genesis files and build protocol parameters (same as Node::new)
     let mut protocol_params =
         dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
 
     let mut byron_epoch_length: u64 = 0;
-    let mut byron_slot_duration_ms: u64 = 20_000; // default 20s; overridden by Byron genesis
-                                                  // Genesis UTxO entries (address bytes + lovelace), mirroring the running-node path.
-                                                  // These are needed so that unredeemed AVVM UTxOs remain in the UTxO set through
-                                                  // Byron replay and are correctly purged by `returnRedeemAddrsToReserves` at the
-                                                  // Shelley→Allegra boundary (epoch 236 on mainnet, ~299M ADA returned to reserves).
+    // Overridden by the Byron genesis.
+    let mut byron_slot_duration_ms: u64 = 20_000;
+
+    // Genesis UTxO entries (address bytes + lovelace). They are needed so that unredeemed AVVM
+    // UTxOs stay in the UTxO set through the Byron replay and `returnRedeemAddrsToReserves`
+    // purges them at the Shelley to Allegra boundary (epoch 236 on mainnet, ~299M ADA
+    // returned to the reserves).
     let mut byron_genesis_utxos: Vec<(Vec<u8>, u64)> = Vec::new();
-    // #1084: kept around (not just the derived UTxO list) so Byron's UPI/DI
-    // state can be seeded from it below, once `ledger` exists. This RETIRES
-    // the old genesis-derived `byron_pparams` JSON threading that used to
-    // live here (main.rs :659-692 pre-#1084, plus its two downstream
-    // consumers): the state is now the source of `byronProtocolParams`, and
-    // the genesis values reach it via `seed_byron_genesis` the same way
-    // every other genesis-derived ledger field is seeded, rather than via a
-    // side channel that bypassed the state entirely.
     let mut byron_genesis_loaded: Option<genesis::ByronGenesis> = None;
     if let Some(ref genesis_path) = node_config.byron_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
@@ -704,9 +689,13 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         genesis.apply_to_protocol_params(&mut protocol_params);
         info!(epoch_len = genesis.epoch_length, "Shelley genesis loaded");
         shelley_genesis_hash = Some(hash);
+        if let Some(byron) = &byron_genesis_loaded {
+            genesis::check_one_security_param(byron, &genesis)?;
+        }
         shelley_genesis_opt = Some(genesis);
     }
 
+    let mut alonzo_genesis: Option<genesis::AlonzoGenesis> = None;
     if let Some(ref genesis_path) = node_config.alonzo_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
         // Fatal, as at node startup: a genesis that does not load must not be
@@ -719,6 +708,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         })?;
         genesis.apply_to_protocol_params(&mut protocol_params);
         info!("Alonzo genesis loaded");
+        alonzo_genesis = Some(genesis);
     }
 
     let mut conway_committee_threshold: Option<(u64, u64)> = None;
@@ -762,193 +752,94 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         None
     };
 
-    // Initialize fresh ledger state from genesis params
-    let mut ledger = dugite_ledger::LedgerState::new(protocol_params);
-    if let Some(ref sg) = shelley_genesis_opt {
-        // Must run BEFORE any seed_genesis_utxos call below so reserves
-        // init from the genesis cap (devnets may use 60B, mainnet/preview/preprod 45B).
-        ledger.set_max_lovelace_supply(sg.max_lovelace_supply);
+    // As in `Node::new`: `extraConfig.costModels` goes into the current parameters only.
+    let prev_protocol_params = protocol_params.clone();
+    if let Some(alonzo) = &alonzo_genesis {
+        alonzo.apply_extra_config_cost_models(&mut protocol_params);
     }
 
-    // Seed Conway genesis committee members and threshold (required for governance
-    // ratification — without these, check_cc_approval returns false and no
-    // proposals requiring CC approval can ratify).
-    if let Some((num, den)) = conway_committee_threshold {
-        use dugite_primitives::transaction::Rational;
-        std::sync::Arc::make_mut(&mut ledger.gov.governance).committee_threshold = Some(Rational {
-            numerator: num,
-            denominator: den,
-        });
-    }
-    if !conway_committee_members.is_empty() {
-        use dugite_primitives::hash::Hash32;
-        for (hash_bytes, expiration) in &conway_committee_members {
-            let cold_key = Hash32::from_bytes(*hash_bytes);
-            std::sync::Arc::make_mut(&mut ledger.gov.governance)
-                .committee_expiration
-                .insert(cold_key, dugite_primitives::EpochNo(*expiration));
-            // Genesis encodes credential type in byte 28 (0x01 = script).
-            // Seed script_committee_credentials so the N2C committee-state
-            // query reports the correct cold_credential_type for genesis
-            // members (without this, all genesis script members are reported
-            // as KeyHash).
-            if hash_bytes[28] == 0x01 {
-                std::sync::Arc::make_mut(&mut ledger.gov.governance)
-                    .script_committee_credentials
-                    .insert(cold_key);
-            }
-        }
-    }
-
-    // Seed constitution from Conway genesis (CIP-1694 proposal guardrail).
-    // Without this, any NewConstitution proposal sees `None` on-chain and
-    // UpdateConstitution proposals that reference a prior guardrail script
-    // cannot validate on a fresh node.
-    if let Some(constitution) = conway_constitution {
-        std::sync::Arc::make_mut(&mut ledger.gov.governance).constitution = Some(constitution);
-        info!("Conway genesis constitution seeded");
-    }
-
-    // Seed initial DReps from Conway genesis. Haskell's `addDefaultDRepsToState`
-    // sets expiry = 0 + drep_activity (bootstrap phase, no dormant subtraction).
-    if !conway_initial_dreps.is_empty() {
-        use dugite_ledger::state::DRepRegistration;
-        use dugite_primitives::credentials::Credential;
-        use dugite_primitives::value::Lovelace;
-        use dugite_primitives::EpochNo;
-        let count = conway_initial_dreps.len();
-        let drep_activity = ledger.epochs.protocol_params.drep_activity;
-        let gov = std::sync::Arc::make_mut(&mut ledger.gov.governance);
-        for (hash28, deposit) in conway_initial_dreps {
-            let credential = Credential::VerificationKey(hash28);
-            let cred_hash = credential.to_typed_hash32();
-            gov.dreps.insert(
-                cred_hash,
-                DRepRegistration {
-                    credential,
-                    deposit: Lovelace(deposit),
-                    anchor: None,
-                    registered_epoch: EpochNo(0),
-                    drep_expiry: EpochNo(drep_activity),
-                    active: true,
-                    // A genesis DRep starts with no delegators, like
-                    // `ConwayRegDRep`'s `drepDelegs = mempty`.
-                    delegs: Default::default(),
-                },
-            );
-        }
-        info!(count, "Seeded initial DReps from Conway genesis");
-    }
-
-    // Store Conway genesis init data on ledger for era-transition rules.
-    ledger.conway_genesis_init = conway_genesis_init;
-
-    // Apply Shelley genesis configuration (epoch length, reserves).
-    // Must use set_epoch_length() (not direct field assignment) to compute the
-    // correct stability windows (3k/f for Alonzo/Babbage, 4k/f for Conway+)
-    // from the network's security parameter k.  With direct assignment the
-    // windows default to mainnet values, which are larger than preview's epoch
-    // length and cause candidate_nonce to never update.
-    // NOTE: set_slot_config() is called AFTER network_magic / shelley_transition_epoch
-    // are known (see below), so that the Shelley-anchored SlotConfig can be derived
-    // correctly (zero_slot = transition_epoch * byron_epoch_size, not 0).
-    if let Some(ref sg) = shelley_genesis_opt {
-        ledger.set_epoch_length(sg.epoch_length, sg.security_param);
-        ledger.update_quorum = sg.update_quorum;
-        // Seed Byron genesis UTxOs via seed_genesis_utxos (which deducts from reserves).
-        // reserves = maxLovelaceSupply - Σ(genesis UTxO lovelace)
-        //
-        // This mirrors the running-node path (Node::init_ledger_state) and is required
-        // for `returnRedeemAddrsToReserves` at the Shelley→Allegra boundary to work:
-        // unredeemed AVVM UTxOs must be in the live UTxO set so the scan finds them.
-        // set_max_lovelace_supply() (called above) already reset reserves to max;
-        // seed_genesis_utxos() subtracts the total from reserves.
-        if !byron_genesis_utxos.is_empty() {
-            ledger.seed_genesis_utxos(&byron_genesis_utxos);
-            info!(
-                count = byron_genesis_utxos.len(),
-                reserves = ledger.epochs.reserves.0,
-                "Byron genesis UTxOs seeded (AVVM + nonAvvm); reserves reduced"
-            );
-        }
-    }
-
-    // Derive network magic from the Shelley genesis (most reliable source),
-    // falling back to node config.  The cstreamer-compatible config files
-    // often lack an explicit networkMagic field, which caused the fallback
-    // to return mainnet magic (764824073) and completely wrong epoch offsets.
-    //
-    // Computed HERE (moved up from just before `set_shelley_transition`
-    // below) because the Byron genesis-seeding block right below also needs
-    // it (issue #1092: `seed_byron_genesis` signature-verifies the genesis
-    // `heavyDelegation` certs against it) — one computation, not two, so the
-    // value used to seed Byron state can never drift from the value later
-    // stamped onto the ledger via `set_shelley_transition`.
+    // The network magic comes from the Shelley genesis when there is one: config files made
+    // for cardano-streamer often lack `networkMagic`, and the mainnet default then gave
+    // completely wrong epoch offsets.
     let network_magic = shelley_genesis_opt
         .as_ref()
         .map(|sg| sg.network_magic)
         .or(node_config.network_magic)
         .unwrap_or_else(|| node_config.network.magic());
 
-    // #1084: seed Byron's UPI.State + DI.State, mirroring the running-node
-    // path in `Node::init_fresh_ledger`.
-    if let Some(ref bg) = byron_genesis_loaded {
-        match bg.block_version_data.to_protocol_parameters() {
-            Some(params) => {
-                let allowed_delegators = bg.allowed_delegators();
-                let heavy_delegation = bg.heavy_delegation_certs();
-                info!(
-                    allowed_delegators = allowed_delegators.len(),
-                    heavy_delegation = heavy_delegation.len(),
-                    "Seeding Byron UPI/DI state from genesis"
-                );
-                ledger.byron = dugite_ledger::eras::byron::seed_byron_genesis(
-                    allowed_delegators,
-                    &heavy_delegation,
-                    params,
-                    network_magic,
-                    bg.security_param(),
-                );
-            }
-            None => {
-                panic!("Byron genesis blockVersionData does not convert to protocol parameters")
-            }
-        }
-    }
-
-    // Seed the nonce state machine from the Shelley genesis hash (matching
-    // the running node path in Node::init_ledger_state). Without this,
-    // evolving/candidate/epoch nonces all start as ZERO and the entire
-    // nonce evolution chain diverges from the Haskell reference.
-    if let Some(hash) = shelley_genesis_hash {
-        ledger.set_genesis_hash(hash);
-    }
-
-    // Set the Shelley transition epoch and Byron epoch length.
-    // On preview/preprod (no Byron era), transition = 0 and blocks start
-    // directly in Alonzo. On mainnet, transition = 208 (Byron epochs 0-207).
-    // The default LedgerState uses mainnet values (208/21600) which would
-    // produce incorrect epoch boundaries for other networks.
-    let shelley_transition_epoch =
-        crate::node::epoch::shelley_transition_epoch_for_magic(network_magic);
-    ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
-    ledger.set_node_network(crate::genesis::ledger_network_id(
+    let genesis_config = node::Node::build_genesis_config(
         shelley_genesis_opt.as_ref(),
+        shelley_genesis_hash,
         network_magic,
-    ));
-    // Apply Plutus SlotConfig anchored at the Shelley hard-fork boundary.
-    // Must happen after shelley_transition_epoch is computed (needs network_magic).
-    if let Some(ref sg) = shelley_genesis_opt {
-        ledger.set_slot_config(sg.slot_config(
-            shelley_transition_epoch,
-            byron_epoch_length,
-            byron_slot_duration_ms,
-        ));
-    }
+        byron_epoch_length,
+        byron_slot_duration_ms,
+        conway_genesis_init,
+        node_config.hard_fork_triggers(),
+    );
     info!(
         network_magic,
-        shelley_transition_epoch, byron_epoch_length, "HFC epoch configuration set"
+        shelley_transition_epoch = genesis_config.shelley_transition_epoch,
+        byron_epoch_length,
+        "HFC epoch configuration set"
     );
+    let mut ledger = node::Node::init_fresh_ledger(
+        &protocol_params,
+        &prev_protocol_params,
+        shelley_genesis_opt.as_ref(),
+        &genesis_config,
+        &byron_genesis_utxos,
+        byron_genesis_loaded.as_ref(),
+    );
+    node::seed_conway_genesis(
+        &mut ledger,
+        conway_committee_threshold,
+        &conway_committee_members,
+        conway_constitution,
+        &conway_initial_dreps,
+    );
+
+    Ok(DumpLedger {
+        ledger,
+        byron_epoch_length,
+        max_lovelace_supply: shelley_genesis_opt
+            .as_ref()
+            .map(|sg| sg.max_lovelace_supply)
+            .unwrap_or(45_000_000_000_000_000u64),
+    })
+}
+
+/// Replay blocks from ImmutableDB and dump ledger state at epoch boundaries.
+///
+/// Produces JSON output compatible with cardano-streamer's `dump-snapshot`
+/// format for cross-validation of epoch fees, reserves, treasury, and
+/// stake distribution.
+async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
+    use std::io::Write;
+
+    info!(
+        config = %args.config.display(),
+        database_path = %args.database_path.display(),
+        stop_slot = ?args.stop_slot,
+        "dump-snapshot: starting epoch-by-epoch ledger state dump"
+    );
+
+    // Load node config
+    let node_config = config::NodeConfig::load(&args.config)?;
+    let config_dir = args
+        .config
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    node_config.validate(&config_dir)?;
+
+    // `max_lovelace_supply` is for the totalStake computation (RC2): cstreamer defines
+    // totalStake = maxLovelaceSupply - reserves, not the sum of pool stakes from the set
+    // snapshot.
+    let DumpLedger {
+        mut ledger,
+        byron_epoch_length,
+        max_lovelace_supply,
+    } = dump_snapshot_ledger(&node_config, &config_dir)?;
 
     let immutable_dir = args.database_path.join("immutable");
     if !immutable_dir.is_dir() {
@@ -968,14 +859,6 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     if let Some(ref dir) = args.output_dir {
         std::fs::create_dir_all(dir)?;
     }
-
-    // Extract max_lovelace_supply from Shelley genesis for correct totalStake
-    // computation (RC2): cstreamer defines totalStake = maxLovelaceSupply - reserves,
-    // not the sum of pool stakes from the set snapshot.
-    let max_lovelace_supply = shelley_genesis_opt
-        .as_ref()
-        .map(|sg| sg.max_lovelace_supply)
-        .unwrap_or(45_000_000_000_000_000u64);
 
     let stop_slot = args.stop_slot.unwrap_or(u64::MAX);
     let mut last_epoch = u64::MAX;
@@ -3411,5 +3294,79 @@ mod digest_tests {
             digest_of_map(&c)["__digest__"],
             "a one-unit change in one entry must change the digest"
         );
+    }
+}
+
+/// `dump-snapshot` starts from the ledger a fresh node starts from.
+#[cfg(test)]
+mod dump_snapshot_ledger_tests {
+    use super::*;
+
+    const NONCE: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
+
+    /// The local devnet's genesis files with an `extraEntropy`, and a config naming them.
+    fn devnet_config(dir: &std::path::Path) -> config::NodeConfig {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/local-devnet-genesis");
+        for era in ["byron", "alonzo", "conway"] {
+            let name = format!("{era}-genesis.json");
+            std::fs::copy(fixtures.join(&name), dir.join(&name)).unwrap();
+        }
+        let shelley = std::fs::read_to_string(fixtures.join("shelley-genesis.json")).unwrap();
+        let mut shelley: serde_json::Value = serde_json::from_str(&shelley).unwrap();
+        shelley["protocolParams"]["extraEntropy"] =
+            serde_json::json!({ "tag": "Nonce", "contents": NONCE });
+        std::fs::write(dir.join("shelley-genesis.json"), shelley.to_string()).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "Protocol": "Cardano",
+                "RequiresNetworkMagic": "RequiresMagic",
+                "ByronGenesisFile": "byron-genesis.json",
+                "ShelleyGenesisFile": "shelley-genesis.json",
+                "AlonzoGenesisFile": "alonzo-genesis.json",
+                "ConwayGenesisFile": "conway-genesis.json",
+                "TestShelleyHardForkAtEpoch": 0,
+                "TestAllegraHardForkAtEpoch": 0,
+                "TestMaryHardForkAtEpoch": 0,
+                "TestAlonzoHardForkAtEpoch": 0,
+                "TestBabbageHardForkAtEpoch": 0,
+                "TestConwayHardForkAtEpoch": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        config::NodeConfig::load(&config).unwrap()
+    }
+
+    #[test]
+    fn the_dump_ledger_holds_everything_the_genesis_files_give_a_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_config = devnet_config(dir.path());
+        let DumpLedger { ledger, .. } = dump_snapshot_ledger(&node_config, dir.path()).unwrap();
+
+        assert_eq!(ledger.consensus.extra_entropy.to_hex(), NONCE);
+        assert_eq!(ledger.certs.pool_params.len(), 2, "genesis pools");
+        assert_eq!(ledger.certs.delegations.len(), 20, "genesis delegations");
+        assert_eq!(
+            ledger.utxo.utxo_set.len(),
+            2 + 21,
+            "two Byron and 21 Shelley funds"
+        );
+        assert!(
+            ledger.epochs.snapshots.set.is_some(),
+            "genesis stake snapshots"
+        );
+        assert!(
+            ledger.epochs.ptr_stake_excluded,
+            "the chain starts in Conway"
+        );
+        assert!(ledger.gov.governance.constitution.is_some());
+        let config = ledger
+            .genesis_config()
+            .expect("genesis configuration applied");
+        assert_eq!(config.hard_fork_triggers, node_config.hard_fork_triggers());
+        assert_eq!(config.hard_fork_triggers.len(), 6);
     }
 }
