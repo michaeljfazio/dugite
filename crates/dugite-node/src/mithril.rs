@@ -260,6 +260,12 @@ pub enum ChunkCorruption {
         end: u64,
         chunk_len: u64,
     },
+    /// The chunk holds data, and its secondary index is missing or names no block.
+    #[error("chunk {} has {chunk_len} bytes and no secondary index", chunk.display())]
+    NoIndex {
+        chunk: std::path::PathBuf,
+        chunk_len: u64,
+    },
     /// What is at `offset` is not the block that follows the one before it.
     #[error("chunk {} has a gap at byte offset {offset}: {detail}", chunk.display())]
     Gap {
@@ -303,6 +309,7 @@ pub fn unreadable_chunk(err: &anyhow::Error) -> Option<(u64, String, Option<i32>
             ChunkCorruption::UndecodableIndexedBlock { chunk, .. }
             | ChunkCorruption::ChecksumMismatch { chunk, .. }
             | ChunkCorruption::IndexOutOfRange { chunk, .. }
+            | ChunkCorruption::NoIndex { chunk, .. }
             | ChunkCorruption::Gap { chunk, .. } => (chunk, None),
         }
     };
@@ -835,10 +842,57 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 ///
 /// Calls the provided callback for each block in order. The callback receives
 /// the raw CBOR bytes. Returns the total number of blocks iterated.
+///
+/// The block boundaries of a chunk without a secondary index are probed, and the
+/// bytes of its blocks are not checked. The node's own replay does not accept such a
+/// chunk: [`replay_indexed_chunk_files`].
 pub fn replay_from_chunk_files<F>(
     immutable_dir: &Path,
     start_after_slot: u64,
     byron_epoch_length: u64,
+    on_block: F,
+) -> Result<u64>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    replay_chunks(
+        immutable_dir,
+        start_after_slot,
+        byron_epoch_length,
+        false,
+        on_block,
+    )
+}
+
+/// As [`replay_from_chunk_files`], for a ledger that is kept: a chunk that holds data
+/// and has no index is [`ChunkCorruption::NoIndex`]. Without the CRC of the index a
+/// changed byte of a block that still decodes would go into the ledger unseen.
+///
+/// The open of the ImmutableDB lets no such chunk pass, so the index went after it.
+/// The next start checks the blocks and writes the index again.
+pub fn replay_indexed_chunk_files<F>(
+    immutable_dir: &Path,
+    start_after_slot: u64,
+    byron_epoch_length: u64,
+    on_block: F,
+) -> Result<u64>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    replay_chunks(
+        immutable_dir,
+        start_after_slot,
+        byron_epoch_length,
+        true,
+        on_block,
+    )
+}
+
+fn replay_chunks<F>(
+    immutable_dir: &Path,
+    start_after_slot: u64,
+    byron_epoch_length: u64,
+    needs_index: bool,
     mut on_block: F,
 ) -> Result<u64>
 where
@@ -893,7 +947,24 @@ where
             }
         }
 
+        if needs_index {
+            let chunk_len = read_chunk_file(&chunk_path)?.len() as u64;
+            if chunk_len > 0 {
+                return Err(ChunkCorruption::NoIndex {
+                    chunk: chunk_path,
+                    chunk_len,
+                }
+                .into());
+            }
+            continue;
+        }
+
         // Fallback: sequential CBOR probe for block boundaries (no full decode)
+        warn!(
+            chunk = %chunk_path.display(),
+            "The chunk has no secondary index. Its blocks are found by probing, and their \
+             bytes are not checked"
+        );
         let count = replay_chunk_sequential(
             &chunk_path,
             byron_epoch_length,
@@ -918,7 +989,7 @@ where
 ///
 /// When `start_after_slot == 0` (full replay from genesis) or the chunk list is
 /// empty, returns 0 without probing. A `None` result from `chunk_first_slot`
-/// (unreadable / corrupt) is treated as "include this and earlier chunks" to
+/// (missing / corrupt) is treated as "include this and earlier chunks" to
 /// avoid silently dropping blocks.
 fn find_replay_start_chunk_idx<F>(
     chunk_numbers: &[u64],
@@ -965,9 +1036,13 @@ where
 /// the absolute slot, and is taken as it is.
 ///
 /// Returns `None` on missing files, empty chunks, a missing/short secondary
-/// index, or an EBB-first chunk when `byron_epoch_length` is unknown (zero).
-/// Callers treat `None` as a hint to include the chunk in replay rather than
-/// risk dropping a block.
+/// index, a chunk that ends before the block its index names, or an EBB-first chunk
+/// when `byron_epoch_length` is unknown (zero). Callers treat `None` as a hint to
+/// include the chunk in replay rather than risk dropping a block.
+///
+/// A file that is there and cannot be read is an error. As `None` it would send the
+/// search to an earlier chunk, down to a replay from genesis; as "no EBB" it would
+/// send it past the chunk it looks for.
 fn read_chunk_first_block_slot(
     immutable_dir: &Path,
     chunk_num: u64,
@@ -978,29 +1053,45 @@ fn read_chunk_first_block_slot(
 
     // Fast path: read slot directly from the on-disk secondary index entry 0.
     // No decoder dependency; for an EBB-first chunk, two bytes of the block.
-    if secondary_path.exists() {
-        if let Ok(secondary_data) = fs::read(&secondary_path) {
-            if secondary_data.len() >= 56 {
-                if let Some(entry) = SecondaryIndexEntry::from_bytes(&secondary_data) {
-                    if entry.block_or_ebb == chunk_num
-                        && block_is_ebb_envelope(&chunk_path, entry.block_offset)
-                    {
-                        if byron_epoch_length == 0 {
-                            return Ok(None);
-                        }
-                        return Ok(Some(chunk_num.saturating_mul(byron_epoch_length)));
+    let missing = |e: &ChunkReadError| e.source.kind() == std::io::ErrorKind::NotFound;
+    let secondary_data = match read_chunk_file(&secondary_path) {
+        Ok(data) => data,
+        Err(e) if missing(&e) => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(entry) = SecondaryIndexEntry::from_bytes(&secondary_data) {
+        if entry.block_or_ebb == chunk_num {
+            match block_is_ebb_envelope(&chunk_path, entry.block_offset) {
+                Ok(true) if byron_epoch_length == 0 => return Ok(None),
+                Ok(true) => return Ok(Some(chunk_num.saturating_mul(byron_epoch_length))),
+                Ok(false) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(source) => {
+                    return Err(ChunkReadError {
+                        file: chunk_path,
+                        source,
                     }
-                    return Ok(Some(entry.block_or_ebb));
+                    .into())
                 }
             }
         }
+        return Ok(Some(entry.block_or_ebb));
     }
 
     // Fallback (no secondary index): probe the chunk for the first CBOR item
     // and decode just enough to extract the slot. This path is only exercised
     // for partial / un-finalised chunks.
-    let Ok(chunk_data) = fs::read(&chunk_path) else {
-        return Ok(None);
+    let chunk_data = match read_chunk_file(&chunk_path) {
+        Ok(data) => data,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let chunk_len = chunk_data.len();
     let (block_start, block_end) = probe_first_cbor_item(&chunk_data);
@@ -1033,16 +1124,13 @@ fn probe_first_cbor_item(chunk_data: &[u8]) -> (usize, usize) {
 /// Whether the block at `offset` of a chunk file is a Byron Epoch Boundary
 /// Block: its envelope is `[0, ebb]`, CBOR `0x82 0x00`, where a Byron main
 /// block is `0x82 0x01` and a Shelley+ block carries its own era tag.
-fn block_is_ebb_envelope(chunk_path: &Path, offset: u64) -> bool {
+fn block_is_ebb_envelope(chunk_path: &Path, offset: u64) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut buf = [0u8; 2];
-    fs::File::open(chunk_path)
-        .and_then(|mut f| {
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_exact(&mut buf)
-        })
-        .is_ok()
-        && buf == [0x82, 0x00]
+    let mut file = fs::File::open(chunk_path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf == [0x82, 0x00])
 }
 
 /// Replay a single chunk file using secondary index for block boundaries.
@@ -1970,12 +2058,12 @@ mod tests {
     }
 
     #[test]
-    fn test_find_replay_start_chunk_idx_unreadable_chunk_treated_as_includable() {
-        // A chunk that returns None (unreadable / corrupt) must not be skipped
+    fn test_find_replay_start_chunk_idx_missing_chunk_treated_as_includable() {
+        // A chunk that returns None (missing / corrupt) must not be skipped
         // — biases toward correctness over speed.
         let chunk_nums = vec![0u64, 1, 2, 3];
         let lookup = |chunk_num: u64| -> Result<Option<u64>> {
-            // Only chunk 3 is readable, with slot 300.
+            // Only chunk 3 is there, with slot 300.
             Ok(if chunk_num == 3 { Some(300) } else { None })
         };
         let idx = find_replay_start_chunk_idx(&chunk_nums, 100, lookup).unwrap();
@@ -2592,6 +2680,88 @@ mod tests {
             assert_eq!((chunk, os_error), (3, Some(libc::EISDIR)), "{reason}");
             assert!(reason.contains(extension), "{reason}");
             assert!(seen.is_empty());
+        }
+    }
+
+    /// The search for the chunk to start in does not take a file that cannot be read
+    /// for a chunk without a slot (it would go to an earlier one) or for one that does
+    /// not begin with an EBB (it would go past the chunk it looks for).
+    #[test]
+    fn a_failed_read_stops_the_search_for_the_first_chunk() {
+        let chain = linked_vector_chain();
+        // Which file is unreadable, whether there is an index, and what the index
+        // names: a slot equal to the chunk number asks for the envelope.
+        for (unreadable, with_index, slot) in [
+            ("secondary", true, 2000),
+            ("chunk", false, 2000),
+            ("chunk", true, 1),
+        ] {
+            let what = format!("{unreadable}, index: {with_index}, slot {slot}");
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 0, &[(10, chain[0].1.clone())], true);
+            write_test_chunk(dir.path(), 1, &[(slot, chain[1].1.clone())], with_index);
+            let path = dir.path().join(format!("00001.{unreadable}"));
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            let err = read_chunk_first_block_slot(dir.path(), 1, 21_600).expect_err(&what);
+            let (chunk, reason, os_error) = unreadable_chunk(&err).expect(&what);
+            assert_eq!((chunk, os_error), (1, Some(libc::EISDIR)), "{what}");
+            assert!(reason.contains(unreadable), "{what}: {reason}");
+
+            // Through the replay: nothing is handed over before the error.
+            let mut seen = Vec::new();
+            let err =
+                replay_from_chunk_files(dir.path(), 1000, 21_600, decode_like_the_node(&mut seen))
+                    .expect_err(&what);
+            assert_eq!(unreadable_chunk(&err).expect(&what).0, 1, "{what}");
+            assert!(seen.is_empty(), "{what}");
+        }
+    }
+
+    /// A chunk that ends before the block its index names has no slot: the search
+    /// does not go past it, and the replay finds the damage.
+    #[test]
+    fn a_chunk_shorter_than_its_index_is_not_passed_over_by_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("00005.chunk"), [0x82]).unwrap();
+        fs::write(dir.path().join("00005.secondary"), make_secondary_entry(5)).unwrap();
+        let slot = read_chunk_first_block_slot(dir.path(), 5, 21_600).unwrap();
+        assert_eq!(slot, None);
+    }
+
+    /// The node's replay takes no chunk that has data and no index: not without the
+    /// file, with an empty one, or with less than one entry. An empty chunk has
+    /// nothing to index.
+    #[test]
+    fn the_nodes_replay_refuses_a_chunk_without_an_index() {
+        let chain = linked_vector_chain();
+        for index in [None, Some(&[][..]), Some(&[0u8; 55][..])] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 0, &chain[..1], true);
+            write_test_chunk(dir.path(), 1, &[], false);
+            write_test_chunk(dir.path(), 2, &[], true);
+            write_test_chunk(dir.path(), 3, &chain[1..], false);
+            if let Some(index) = index {
+                fs::write(dir.path().join("00003.secondary"), index).unwrap();
+            }
+            let what = format!("index of {:?} bytes", index.map(<[u8]>::len));
+            let mut seen = Vec::new();
+            let err = replay_indexed_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .expect_err(&what);
+            let data: u64 = chain[1..].iter().map(|(_, b)| b.len() as u64).sum();
+            assert!(
+                matches!(corruption(&err), ChunkCorruption::NoIndex { chunk_len, .. } if *chunk_len == data),
+                "{what}: {err:#}"
+            );
+            assert_eq!(unreadable_chunk(&err), Some((3, err.to_string(), None)));
+            assert_eq!(seen.len(), 1, "{what}: the chunks before it are replayed");
+
+            // Control: with its index the chunk is replayed.
+            write_test_chunk(dir.path(), 3, &chain[1..], true);
+            let mut seen = Vec::new();
+            let n = replay_indexed_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .unwrap();
+            assert_eq!(n, 3, "{what}");
         }
     }
 

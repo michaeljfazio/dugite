@@ -1923,7 +1923,7 @@ impl Node {
             // small (typical after Mithril import), it binary-searches the
             // chunk list rather than iterating every entry from genesis just
             // to find ~20 blocks to apply.
-            let result = crate::mithril::replay_from_chunk_files(&replay_dir, search_from_slot, bel, |cbor| {
+            let result = crate::mithril::replay_indexed_chunk_files(&replay_dir, search_from_slot, bel, |cbor| {
                 // The block before this one is done. A replay from genesis has no
                 // snapshot to go on from, so a supervisor must not end it.
                 #[cfg(test)]
