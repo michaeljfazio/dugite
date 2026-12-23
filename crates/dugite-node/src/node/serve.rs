@@ -298,25 +298,78 @@ impl LedgerUtxoProvider {
         Some(after)
     }
 
-    /// Read the live ledger and the undo plan under the documented lock order.
+    /// How often the two locks are taken again while the ledger and the `LedgerSeq` are
+    /// not at the same block, and how long is waited in between: 100 ms in all.
+    const COHERENCE_TRIES: usize = 50;
+    const COHERENCE_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+    /// Run `f` under both read locks (ledger, then `LedgerSeq`: the documented order) at
+    /// a moment where the two are at the same block.
+    ///
+    /// They are not always. Block apply changes the ledger, releases its write lock, and
+    /// only then pushes the block's delta to the `LedgerSeq`; a rollback and a fork
+    /// switch have the same gap. A query that reads both in the gap has a ledger one
+    /// block ahead of (or behind) the deltas it undoes with: for a point acquired at
+    /// block N it would undo nothing and answer with the set of N+1. So the two tips are
+    /// compared under the locks, and if they differ the locks are released and taken
+    /// again. `None`, a refusal, if they still differ after [`Self::COHERENCE_TRIES`]:
+    /// never an answer from a ledger and deltas that do not belong together.
+    ///
+    /// Call inside `block_in_place`: it blocks and it sleeps.
+    fn with_coherent<T>(
+        &self,
+        f: impl FnOnce(&LedgerState, &dugite_ledger::ledger_seq::LedgerSeq) -> T,
+    ) -> Option<T> {
+        for attempt in 0..Self::COHERENCE_TRIES {
+            {
+                let ledger = self.ledger.blocking_read();
+                let seq = self.ledger_seq.blocking_read();
+                if same_block(&ledger.tip.point, &seq.tip_point()) {
+                    if attempt > 0 {
+                        tracing::debug!(
+                            attempt,
+                            "UTxO query: waited for the ledger and its deltas to agree"
+                        );
+                    }
+                    return Some(f(&ledger, &seq));
+                }
+            }
+            std::thread::sleep(Self::COHERENCE_PAUSE);
+        }
+        tracing::warn!(
+            tries = Self::COHERENCE_TRIES,
+            "UTxO query: the ledger and its volatile deltas stayed at different blocks; \
+             refusing to answer from a state that is not one block's"
+        );
+        None
+    }
+
+    /// Read the live ledger and the undo plan under the documented lock order, at a
+    /// moment where both are at the same block ([`Self::with_coherent`]).
     fn with_pinned<T>(
         &self,
         at: &UtxoViewPoint,
         f: impl FnOnce(&LedgerState, &[dugite_ledger::UtxoDiff]) -> T,
     ) -> Option<T> {
         tokio::task::block_in_place(|| {
-            let ledger = self.ledger.blocking_read();
-            let seq = self.ledger_seq.blocking_read();
-            let undo = Self::undo_diffs(&seq, at)?;
-            if !undo.is_empty() {
-                tracing::debug!(
-                    blocks = undo.len(),
-                    "UTxO query: undoing blocks applied after the acquired point"
-                );
-            }
-            Some(f(&ledger, &undo))
+            self.with_coherent(|ledger, seq| {
+                let undo = Self::undo_diffs(seq, at)?;
+                if !undo.is_empty() {
+                    tracing::debug!(
+                        blocks = undo.len(),
+                        "UTxO query: undoing blocks applied after the acquired point"
+                    );
+                }
+                Some(f(ledger, &undo))
+            })?
         })
     }
+}
+
+/// Whether two points are the same block. `Origin` has two spellings
+/// (`Point::denotes_origin`), and both are the same point.
+fn same_block(a: &dugite_primitives::block::Point, b: &dugite_primitives::block::Point) -> bool {
+    (a.denotes_origin() && b.denotes_origin()) || a == b
 }
 
 /// Apply the undo plan to a set of live UTxO entries keyed by input.
@@ -580,10 +633,8 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
             Copied(Vec<(TransactionInput, TransactionOutput)>),
         }
         tokio::task::block_in_place(|| {
-            let (plan, source) = {
-                let ledger = self.ledger.blocking_read();
-                let seq = self.ledger_seq.blocking_read();
-                let undo = Self::undo_diffs(&seq, at)?;
+            let (plan, source) = self.with_coherent(|ledger, seq| {
+                let undo = Self::undo_diffs(seq, at)?;
                 let plan: std::collections::BTreeMap<_, _> =
                     net_effects(undo_steps(&undo)).into_iter().collect();
                 let source = match ledger.utxo.utxo_set.read_view() {
@@ -594,8 +645,8 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
                         Source::Copied(all)
                     }
                 };
-                (plan, source)
-            };
+                Some((plan, source))
+            })??;
             // Both locks are released here.
             let mut found = 0usize;
             let mut walk = PinnedWalk::new(
@@ -2121,6 +2172,10 @@ mod tests {
         ));
         // The live ledger is the state after block 3: only W.
         let mut ledger = dugite_ledger::LedgerState::new(ProtocolParameters::mainnet_defaults());
+        // At block 3, as the `LedgerSeq` is: the provider answers only when the two are
+        // at the same block.
+        ledger.tip.point =
+            dugite_primitives::block::Point::Specific(SlotNo(30), Hash32::from_bytes([30u8; 32]));
         ledger
             .utxo
             .utxo_set
@@ -2233,6 +2288,9 @@ mod tests {
             dugite_ledger::utxo_store::UtxoStore::open(dir.path()).expect("the store opens");
         let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
         ledger.utxo.utxo_set.attach_store(store);
+        // At the block of the `LedgerSeq` below.
+        ledger.tip.point =
+            dugite_primitives::block::Point::Specific(SlotNo(10), Hash32::from_bytes([10u8; 32]));
         // Inserted from the top down, so the order of the walk is not the order of arrival.
         for i in (0..n as u64).rev() {
             ledger
@@ -2351,6 +2409,114 @@ mod tests {
     async fn the_real_provider_walks_a_store_above_500_000_entries() {
         let took = whole_set_walk_over_a_store(600_001);
         eprintln!("two whole-set walks over 600,001 stored entries: {took:?}");
+    }
+
+    /// Block apply changes the ledger and pushes the block's delta to the `LedgerSeq`
+    /// afterwards, the ledger's lock released in between. In that gap the ledger is at
+    /// block 2 and the deltas end at block 1. A query for a point acquired at block 1
+    /// then found no delta after its point and answered with block 2's set: the output
+    /// block 2 created was there and the one it spent was gone.
+    ///
+    /// While the gap lasts no query is answered; once the delta is there every query
+    /// answers block 1's set, also when the delta arrives while the query waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_in_the_gap_between_apply_and_the_deltas_push_is_not_answered_torn() {
+        use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+        use dugite_primitives::block::Point;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+
+        let (old, new) = (txin(1), txin(2));
+        let point = |slot: u64| Point::Specific(SlotNo(slot), Hash32::from_bytes([slot as u8; 32]));
+        let delta = |slot: u64, inserts, deletes| {
+            let mut d = LedgerDelta::new(
+                SlotNo(slot),
+                Hash32::from_bytes([slot as u8; 32]),
+                BlockNo(slot / 10),
+            );
+            d.utxo_diff = dugite_ledger::UtxoDiff { inserts, deletes };
+            d
+        };
+        // Block 1 created `old`. Block 2 spent it and created `new`.
+        let mut seq = LedgerSeq::with_defaults(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        seq.push(delta(10, vec![(old.clone(), txout(100))], vec![]));
+        let block_2 = || {
+            delta(
+                20,
+                vec![(new.clone(), txout(200))],
+                vec![(old.clone(), txout(100))],
+            )
+        };
+        // The gap: the ledger has applied block 2, the deltas end at block 1.
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.utxo.utxo_set.insert(new.clone(), txout(200));
+        ledger.tip.point = point(20);
+        let provider = Arc::new(LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+        });
+
+        let at_block_1 = UtxoViewPoint::Specific {
+            slot: 10,
+            hash: [10u8; 32],
+        };
+        let both: Vec<(Vec<u8>, u32)> = [&old, &new]
+            .iter()
+            .map(|i| (i.transaction_id.as_ref().to_vec(), i.index))
+            .collect();
+        let address = vec![0x61u8; 29];
+        // Each query's answer as the coins it found, or `None`.
+        let answers = |provider: &LedgerUtxoProvider| {
+            let coins = |found: Option<Vec<UtxoSnapshot>>| {
+                found.map(|f| {
+                    let mut coins: Vec<u64> = f.iter().map(|u| u.lovelace).collect();
+                    coins.sort();
+                    coins
+                })
+            };
+            [
+                coins(provider.utxos_by_tx_inputs(&both, &at_block_1)),
+                coins(provider.utxos_at_addresses_bytes(
+                    std::slice::from_ref(&address),
+                    &at_block_1,
+                    usize::MAX,
+                )),
+                coins(provider.utxos_all(&at_block_1)),
+            ]
+        };
+
+        // In the gap: refused, by all three. (Torn, each would answer `[200]`.)
+        assert_eq!(answers(&provider), [None, None, None]);
+
+        // The delta arrives while a query waits: it is answered, with block 1's set.
+        let pusher = {
+            let provider = provider.clone();
+            let late = block_2();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                provider.ledger_seq.blocking_write().push(late);
+            })
+        };
+        let first = provider.utxos_by_tx_inputs(&both, &at_block_1);
+        pusher.join().unwrap();
+        assert_eq!(
+            first.map(|f| f.iter().map(|u| u.lovelace).collect::<Vec<_>>()),
+            Some(vec![100]),
+            "answered once the delta was there"
+        );
+        // Ledger and deltas at block 2: block 1's set from every query.
+        let block_1 = Some(vec![100u64]);
+        assert_eq!(
+            answers(&provider),
+            [block_1.clone(), block_1.clone(), block_1]
+        );
+
+        // A rollback's gap is the other way round: the deltas are back at block 1 and
+        // the ledger is still at block 2. Refused as well.
+        provider.ledger_seq.write().await.rollback(1);
+        assert_eq!(answers(&provider), [None, None, None]);
     }
 
     /// An empty undo plan must be the identity — the overwhelmingly common
