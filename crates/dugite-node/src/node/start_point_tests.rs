@@ -1032,7 +1032,7 @@ async fn a_killed_genesis_replay_goes_on_from_its_snapshot(chunks: bool) {
     let warned = logs.lines_with("from genesis over the stored blocks");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(
-        warned[0].contains("there is no ledger snapshot"),
+        warned[0].contains("there is no ledger snapshot that this version can use"),
         "{warned:?}"
     );
 

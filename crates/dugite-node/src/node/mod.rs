@@ -3117,7 +3117,7 @@ impl Node {
             None => {
                 if any_snapshot_file || !chain_is_empty {
                     let reason = if !any_snapshot_file {
-                        "there is no ledger snapshot"
+                        "there is no ledger snapshot that this version can use"
                     } else if lsm
                         && !dugite_ledger::state::utxo_store_has_labelled_snapshot(&store_dir)
                     {
