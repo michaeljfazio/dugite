@@ -2111,6 +2111,47 @@ mod tests {
         let too_old = AcquireFailure::PointTooOld;
         assert_ne!(failure, too_old);
     }
+
+    /// `accumulateBigLedgerStake` answers this query and feeds the governor in
+    /// cardano-node. A pool is big while the pools BEFORE it have at most 90 %, so
+    /// at exactly 90 % the next one still is.
+    #[test]
+    fn the_big_ledger_peers_of_the_query_are_those_of_the_governor() {
+        use crate::ledger_peers::{accumulate_big_ledger_stake, LedgerPool};
+        use crate::node::n2c_query::types::LedgerPeerEntry;
+        let cases: [(&[u64], usize); 6] = [
+            (&[50, 40, 6, 4], 3),
+            (&[90, 10], 2),
+            (&[91, 9], 1),
+            (&[50, 39, 6, 5], 3),
+            // 90 % of 11 is 9.9: 9 is below it, and so not enough.
+            (&[9, 1, 1], 2),
+            (&[], 0),
+        ];
+        for (stakes, big) in cases {
+            let peers: Vec<_> = stakes
+                .iter()
+                .map(|&stake| LedgerPeerEntry {
+                    pool_id: vec![1; 28],
+                    stake,
+                    relays: vec![],
+                })
+                .collect();
+            let pools: Vec<_> = stakes
+                .iter()
+                .map(|&stake| LedgerPool {
+                    stake,
+                    relays: vec![],
+                })
+                .collect();
+            assert_eq!(
+                super::encoding::select_big_peers(&peers).0.len(),
+                big,
+                "{stakes:?}"
+            );
+            assert_eq!(accumulate_big_ledger_stake(&pools).len(), big, "{stakes:?}");
+        }
+    }
 }
 
 #[cfg(test)]

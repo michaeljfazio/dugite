@@ -4537,26 +4537,18 @@ fn encode_point_raw_block_hash(
     }
 }
 
-/// Filter `peers` to the "big ledger peers" set (top pools controlling 90% of
-/// stake) and return them along with the total stake (denominator for the
-/// rational shares).
-fn select_big_peers(
+/// The big ledger peers among `peers`, by the rule that the governor uses, and the
+/// total stake (denominator for the rational shares).
+pub(super) fn select_big_peers(
     peers: &[crate::node::n2c_query::types::LedgerPeerEntry],
 ) -> (Vec<&crate::node::n2c_query::types::LedgerPeerEntry>, u64) {
     let mut sorted: Vec<_> = peers.iter().filter(|p| p.stake > 0).collect();
     sorted.sort_by_key(|r| std::cmp::Reverse(r.stake));
     let total: u64 = sorted.iter().map(|p| p.stake).sum();
-    let cutoff = total * 9 / 10;
-    let mut acc: u64 = 0;
-    let mut out = Vec::new();
-    for peer in sorted {
-        out.push(peer);
-        acc += peer.stake;
-        if acc >= cutoff {
-            break;
-        }
-    }
-    (out, total)
+    sorted.truncate(crate::ledger_peers::big_ledger_pool_count(
+        sorted.iter().map(|p| p.stake),
+    ));
+    (sorted, total)
 }
 
 /// V23 BigLedgerPeers (outer discriminator `uint(2)`).

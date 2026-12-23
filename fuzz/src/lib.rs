@@ -47,6 +47,10 @@
 /// Node modules compiled directly into this crate — see `node::n2c_query`.
 pub mod node;
 
+/// The one function of `ledger_peers` that the query encoder calls.
+#[path = "../../crates/dugite-node/src/ledger_peers/big_pool_count.rs"]
+pub mod ledger_peers;
+
 use arbitrary::{Arbitrary, Unstructured};
 use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
 use dugite_primitives::credentials::Credential;
