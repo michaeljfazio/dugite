@@ -564,7 +564,7 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
             && tx.body.inputs.iter().all(|i| view.contains(i))
     });
     let reval_evict = start.elapsed();
-    assert_eq!(removed, vec![ids[1]]);
+    assert_eq!(removed, ids[1..], "the head, then its descendants");
     assert_eq!(mempool.len(), 0);
     assert_eq!(mempool.virtual_utxo_count(), 0);
     assert_eq!(mempool.claimed_inputs_count(), 0);

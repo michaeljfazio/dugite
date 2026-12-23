@@ -275,14 +275,14 @@ pub(crate) fn with_horizon(
 /// and could refuse a tx that the ledger keeps.
 ///
 /// The caller has removed the block's own txs from the pool, so an output that the block both
-/// made and spent is neither in `ls` nor in the pool. Returns the hashes the sweep refused;
-/// their in-pool descendants leave with them but are NOT listed (unlike
-/// [`revalidate_pool_after_rollback`], which lists every hash that left). `slot` is the
-/// mempool's, [`mempool_slot`].
+/// made and spent is neither in `ls` nor in the pool. Returns every hash that left the pool:
+/// each tx the sweep refused, followed by the in-pool descendants that left with it. `slot` is
+/// the mempool's, [`mempool_slot`].
 ///
-/// Each refusal is logged at debug, and the pool logs one info line per sweep that removed
-/// something, as cardano-node does (`TraceMempoolRemoveTxs`, one trace per sync, `Info`):
-/// losing a tx to a block or to time is normal.
+/// A sweep that removed something logs one info line that names every tx with its reason, as
+/// cardano-node does (`TraceMempoolRemoveTxs`, one trace per sync, `Info`): losing a tx to a
+/// block or to time is normal. Haskell judges a descendant for itself; here it leaves with the
+/// tx it depends on, which is its reason.
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
@@ -296,7 +296,8 @@ pub(crate) fn sweep_pool_after_block(
         on_chain: &ls.utxo.utxo_set,
         pool,
     };
-    pool.revalidate_all(|tx| {
+    let mut refusals = Vec::new();
+    let removed = pool.revalidate_all(|tx| {
         // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
         // `defaultReapplyValidatedTx @"MEMPOOL"`; its own checks are not
         // `lblStatic`), then every state-dependent predicate: the one verdict the
@@ -311,44 +312,49 @@ pub(crate) fn sweep_pool_after_block(
             rerun_phase2,
         ) {
             Ok(()) => true,
-            Err(PooledTxRefusal::AllInputsSpent) => {
-                tracing::debug!(
-                    tx_hash = %tx.hash,
-                    "Mempool: every input of the tx is spent, probably by the tx itself in a \
-                     block — evicting"
-                );
-                false
-            }
-            Err(PooledTxRefusal::UnelectedCommitteeVoter) => {
-                tracing::debug!(
-                    tx_hash = %tx.hash,
-                    "Mempool: vote by an unelected committee member — evicting"
-                );
-                false
-            }
-            Err(PooledTxRefusal::Invalid(errors)) => {
-                tracing::debug!(
-                    tx_hash = %tx.hash,
-                    ?errors,
-                    "Mempool: tx became invalid at the new tip — evicting \
-                     before it can be forged"
-                );
-                false
-            }
-            Err(PooledTxRefusal::NotApplied(error)) => {
-                tracing::debug!(
-                    tx_hash = %tx.hash,
-                    ?error,
-                    "Mempool: tx became invalid at the new tip — evicting \
-                     before it can be forged"
-                );
+            Err(refusal) => {
+                refusals.push((tx.hash, refusal));
                 false
             }
         }
-    })
+    });
+    if !removed.is_empty() {
+        tracing::info!(
+            removed = removed.len(),
+            remaining = pool.len(),
+            txs = %removed_txs(&removed, &refusals),
+            "Mempool: removed the transactions that are not valid after the new block"
+        );
+    }
+    removed
+}
+
+/// The txs a sweep removed, each with its reason. `removed` lists each refused tx followed by
+/// the descendants that left with it, and `refusals` the refused ones in the same order.
+fn removed_txs(
+    removed: &[dugite_primitives::hash::TransactionHash],
+    refusals: &[(dugite_primitives::hash::TransactionHash, PooledTxRefusal)],
+) -> String {
+    let mut refusals = refusals.iter().peekable();
+    let mut refused = None;
+    let txs: Vec<String> = removed
+        .iter()
+        .map(
+            |hash| match (refusals.next_if(|(tx, _)| tx == hash), refused) {
+                (Some((_, refusal)), _) => {
+                    refused = Some(hash);
+                    format!("{hash}: {refusal:?}")
+                }
+                (None, Some(parent)) => format!("{hash}: depends on {parent}"),
+                (None, None) => hash.to_string(),
+            },
+        )
+        .collect();
+    txs.join(", ")
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // the reasons are read through `Debug`, for the log
 pub(crate) enum PooledTxRefusal {
     AllInputsSpent,
     UnelectedCommitteeVoter,
@@ -1270,8 +1276,8 @@ pub(super) mod tests {
         let removed = sweep(&pool, &ls);
         // C depends on A through the input it reads (a reference or collateral input is a
         // dependency edge like a spent one), so it leaves WITH A as its descendant, and the
-        // sweep lists only what it judged and refused: A.
-        assert_eq!(removed, vec![a_h], "the sweep refused A");
+        // sweep lists both.
+        assert_eq!(removed, vec![a_h, c_h], "the sweep refused A");
         assert!(
             !pool.contains(&c_h),
             "C read an output of the dropped A, so it left with A"
@@ -1566,46 +1572,79 @@ pub(super) mod tests {
         }
     }
 
-    /// Three txs leave: one lost its input to the block, one expired, one is chained on the
-    /// first. That is one info line and no warning.
+    /// Four txs leave: one lost its input to the block, two depend on it (the second only
+    /// through the first), and one expired. That is no warning, and one info line that names
+    /// all four with a reason each.
     #[test]
-    fn a_sweep_that_removes_txs_warns_of_nothing() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn a_sweep_names_every_tx_that_leaves_in_one_info_line() {
         use tracing_subscriber::layer::{Context, SubscriberExt};
         #[derive(Default)]
-        struct Levels {
-            warn: AtomicUsize,
-            info: AtomicUsize,
+        struct Seen {
+            warnings: usize,
+            infos: Vec<std::collections::BTreeMap<&'static str, String>>,
         }
-        struct Count(Arc<Levels>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+        struct Fields(std::collections::BTreeMap<&'static str, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name(), format!("{value:?}"));
+            }
+        }
+        struct Record(Arc<std::sync::Mutex<Seen>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Record {
             fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                let mut seen = self.0.lock().unwrap();
                 match *event.metadata().level() {
-                    tracing::Level::ERROR | tracing::Level::WARN => &self.0.warn,
-                    tracing::Level::INFO => &self.0.info,
-                    _ => return,
+                    tracing::Level::ERROR | tracing::Level::WARN => seen.warnings += 1,
+                    tracing::Level::INFO => {
+                        let mut fields = Fields(Default::default());
+                        event.record(&mut fields);
+                        seen.infos.push(fields.0);
+                    }
+                    _ => {}
                 }
-                .fetch_add(1, Ordering::Relaxed);
             }
         }
         let ls = ledger();
         let slot = ls.first_slot_of_epoch(4) + 10;
         let lost = tx(0x01, outpoint(0xA9, 0), 10_000_000, 400_000);
-        let chained = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+        let child = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+        let grandchild = tx(0x05, outpoint(0x02, 0), 9_200_000, 400_000);
         let mut expired = tx(0x03, outpoint(0xA1, 0), 10_000_000, 400_000);
         expired.body.ttl = Some(SlotNo(slot));
         let stays = tx(0x04, outpoint(0xA2, 0), 10_000_000, 400_000);
-        let pool = pool(vec![lost, chained, expired, stays]);
+        let hashes = [lost.hash, child.hash, grandchild.hash, expired.hash];
+        let pool = pool(vec![lost, child, expired, grandchild, stays]);
         let ctx = ls.mempool_validation_context();
-        let levels = Arc::new(Levels::default());
-        let subscriber = tracing_subscriber::registry().with(Count(levels.clone()));
+        let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+        let subscriber = tracing_subscriber::registry().with(Record(seen.clone()));
         crate::test_log::keep_callsites_live();
-        tracing::subscriber::with_default(subscriber, || {
+        let removed = tracing::subscriber::with_default(subscriber, || {
             sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false)
         });
         assert_eq!(pool.len(), 1);
-        assert_eq!(levels.warn.load(Ordering::Relaxed), 0, "warnings");
-        assert_eq!(levels.info.load(Ordering::Relaxed), 1, "info lines");
+        assert_eq!(removed, hashes, "each refused tx, then its descendants");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.warnings, 0);
+        assert_eq!(seen.infos.len(), 1, "{:?}", seen.infos);
+        let line = &seen.infos[0];
+        assert_eq!((&*line["removed"], &*line["remaining"]), ("4", "1"));
+        let [lost, child, grandchild, expired] = hashes;
+        let txs = &line["txs"];
+        let reason_of = |hash: Hash32| {
+            let (_, rest) = txs
+                .split_once(&format!("{hash}: "))
+                .unwrap_or_else(|| panic!("{hash} is not named in {txs}"));
+            rest.to_string()
+        };
+        assert!(reason_of(lost).starts_with("AllInputsSpent"), "{txs}");
+        for dependent in [child, grandchild] {
+            assert!(
+                reason_of(dependent).starts_with(&format!("depends on {lost}")),
+                "{txs}"
+            );
+        }
+        assert!(reason_of(expired).starts_with("Invalid(["), "{txs}");
     }
 
     /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
@@ -2039,15 +2078,9 @@ pub(super) mod tests {
 
         // Only then what the passes and the forge did, so a block the real ledger refuses is
         // reported as that first.
-        // The rollback pass reports everything that left the pool (Q, R and S went with P:
-        // Q along the spending edge, R and S along the reference and collateral edges); the
-        // sweep reports only the txs it judged and refused, so only P is in its list.
-        let expected = if by_sweep {
-            vec![dropped[0]]
-        } else {
-            dropped.clone()
-        };
-        assert_eq!(removed, expected, "the pass removes P and its dependents");
+        // Both report everything that left the pool (Q, R and S went with P: Q along the
+        // spending edge, R and S along the reference and collateral edges).
+        assert_eq!(removed, dropped, "the pass removes P and its dependents");
         assert_eq!(pool.tx_hashes_ordered(), valid, "and keeps the valid chain");
         assert_eq!(forged_hashes, valid, "the block body is the valid chain");
         assert!(
