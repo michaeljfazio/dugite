@@ -1341,6 +1341,154 @@ async fn e1_an_in_memory_database_reopened_with_lsm_migrates_and_replays() {
     assert_eq!(h.ledger_tip_point().await, want);
 }
 
+/// A restarted node whose chain goes on from the block of its ledger snapshot. The start has
+/// put the blocks after it into the in-memory window, which holds k = 2 of them.
+struct OverASnapshot {
+    h: Harness,
+    /// The snapshot's block, and its number.
+    saved: (u64, Hash32),
+    saved_no: u64,
+    /// Our blocks after it, newest first. The first one confirms `parent`.
+    ours: Vec<Hash32>,
+    tip: (u64, Hash32),
+    parent: Transaction,
+    /// The pooled child of `parent`.
+    child: Hash32,
+}
+
+impl OverASnapshot {
+    async fn new(blocks: u64) -> Self {
+        use super::announce_order_tests::{fund, input};
+        crate::node::era_tag_tests::retain_volatile_blocks(2);
+        let storage = lsm_storage();
+        let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+        let mut tip = h.bootstrap(Era::Conway, PV).await;
+        fund(&h, &[0x51]).await;
+        let mut saved_no = 1;
+        while h
+            .node
+            .chain_db
+            .read()
+            .await
+            .get_immutable_tip_point()
+            .is_none()
+        {
+            saved_no += 1;
+            tip = extend(&mut h, tip.0 + 1, saved_no, tip.1).await;
+            h.node.run_background_maintenance().await;
+        }
+        h.node.save_ledger_snapshot().await;
+        let saved = tip;
+
+        let parent = signed_spend(&spender(), input(0x51), 10_000_000);
+        let change = TransactionInput {
+            transaction_id: parent.hash,
+            index: 0,
+        };
+        let child = signed_spend(&spender(), change, 9_600_000);
+        let mut ours = Vec::new();
+        for n in 1..=blocks {
+            let txs = if n == 1 { vec![parent.clone()] } else { vec![] };
+            let (_, cbor) = block_on(&mut h, tip.0 + 1, saved_no + n, tip.1, txs).await;
+            let block = h.deliver(&cbor).await;
+            tip = (block.slot().0, *block.hash());
+            ours.insert(0, tip.1);
+        }
+        let (h, _) = restart(h, &storage).await;
+        assert_eq!(h.ledger_tip_point().await, at(tip), "control");
+        let child_hash = child.hash;
+        h.node
+            .mempool
+            .add_tx(child_hash, child, 600)
+            .expect("pooled");
+        Self {
+            h,
+            saved,
+            saved_no,
+            ours,
+            tip,
+            parent,
+            child: child_hash,
+        }
+    }
+
+    async fn is_in_the_window(&self, point: (u64, Hash32)) -> bool {
+        let seq = self.h.node.ledger_seq.read().await;
+        seq.find_rollback_n(&at(point)).is_some()
+    }
+
+    /// Store a fork from the snapshot's block with these bodies, and switch to it.
+    /// Returns its blocks.
+    async fn switch_to(&mut self, bodies: Vec<Vec<Transaction>>) -> Vec<(u64, Hash32)> {
+        let (mut from, mut prev) = (self.tip.0 + 1, self.saved.1);
+        let mut fork = Vec::new();
+        for (number, txs) in (self.saved_no + 1..).zip(bodies) {
+            let (slot, cbor) = block_on(&mut self.h, from, number, prev, txs).await;
+            let block = self.h.decode(&cbor).unwrap();
+            let hash = *block.hash();
+            let mut db = self.h.node.chain_db.write().await;
+            db.add_block(hash, block.slot(), block.block_number(), prev, cbor)
+                .expect("store the block");
+            fork.push((slot, hash));
+            (from, prev) = (slot + 1, hash);
+        }
+        let apply = fork.iter().map(|(_, hash)| *hash).collect();
+        let (slot, hash) = self.saved;
+        self.h
+            .node
+            .apply_fork_switch_plan(None, hash, SlotNo(slot), self.ours.clone(), apply)
+            .await;
+        fork
+    }
+}
+
+fn at((slot, hash): (u64, Hash32)) -> Point {
+    Point::Specific(SlotNo(slot), hash)
+}
+
+/// A fork switch whose intersection is below the in-memory window goes back over a ledger
+/// snapshot. Both forks confirm a tx; its pooled child is invalid at the intersection and
+/// valid on either chain, so it stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_over_a_snapshot_keeps_the_child_of_a_tx_on_both_forks() {
+    let mut node = OverASnapshot::new(4).await;
+    assert!(!node.is_in_the_window(node.saved).await, "control");
+    node.h.node.chain_sel_handle = None;
+    let parent = node.parent.clone();
+    let fork = node.switch_to(vec![vec![parent]]).await;
+
+    assert_eq!(node.h.ledger_tip_point().await, at(fork[0]));
+    assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+}
+
+/// The fork's 4th block is refused. The switch starts inside the window, which reaches back
+/// to the intersection exactly. It holds k = 2 blocks, so after three of the fork the
+/// intersection has left it, and the rollback for the refused block goes over the snapshot.
+/// The valid blocks before it are selected next, and confirm the parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_after_k_blocks_keeps_the_child_of_a_tx_on_both_forks() {
+    use super::announce_order_tests::input;
+    // The state in which the 4th block is refused: the same switch without that block.
+    let mut before = OverASnapshot::new(2).await;
+    let parent = before.parent.clone();
+    let fork = before.switch_to(vec![vec![parent], vec![], vec![]]).await;
+    assert_eq!(before.h.ledger_tip_point().await, at(fork[2]), "control");
+    assert!(!before.is_in_the_window(before.saved).await, "control");
+
+    let mut node = OverASnapshot::new(2).await;
+    assert!(node.is_in_the_window(node.saved).await, "control");
+    // Spends an output that does not exist.
+    let bad = signed_spend(&spender(), input(0x99), 10_000_000);
+    let parent = node.parent.clone();
+    let fork = node
+        .switch_to(vec![vec![parent], vec![], vec![], vec![bad]])
+        .await;
+
+    assert!(node.h.is_marked_invalid(&fork[3].1).await, "control");
+    assert_eq!(node.h.ledger_tip_point().await, at(fork[2]), "control");
+    assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+}
+
 /// F1: a slow-path fork switch must cost a submitter at most `MAX_STALE_BASIS_RETRIES`
 /// attempts. A rollback BELOW the in-memory window (here: after a restart, whose window is
 /// empty) takes the snapshot slow path, whose atomic revalidation advances the mempool's

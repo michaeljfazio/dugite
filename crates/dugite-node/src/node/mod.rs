@@ -1804,6 +1804,13 @@ pub struct Node {
     /// or cost-model change, and is logged as such.
     phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool,
 
+    /// Set from the start of a fork switch to the end of its last replay
+    /// (`apply_fork_switch_plan`). Until then no rollback judges the pool: a tx that spends
+    /// an output of a block on both chains is invalid at the point rolled back to and valid
+    /// after the switch, and Haskell's mempool never sees that point. A submitter judges
+    /// its tx against the ledger as it is on the way, and against the old pool.
+    switching_fork: std::sync::atomic::AtomicBool,
+
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
     /// fsyncing every ~1 s when `volatile_wal_sync_at_tip == false`.  When
@@ -4261,6 +4268,7 @@ impl Node {
             last_query_state_update: Instant::now(),
             mempool_phase2_basis: std::sync::Mutex::new(None),
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
+            switching_fork: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
             no_ledger_view_reported: false,
@@ -9512,6 +9520,9 @@ impl Node {
             tried: vec![apply.clone()],
         };
         let mut replay = None;
+        // Cleared below: nothing returns from this function in between.
+        self.switching_fork
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let (mut outcome, mut abandoned) = self
             .apply_fork_switch_plan_once(
                 intersection_hash,
@@ -9568,6 +9579,8 @@ impl Node {
         if settled {
             self.unsettled_selections = 0;
         }
+        self.switching_fork
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(replay) = replay {
             self.follow_fork_switch(replay).await;
         }
@@ -9700,6 +9713,8 @@ impl Node {
             Phase2FlushOutcome::Confirmed | Phase2FlushOutcome::Rejected
         ) || self.ledger_halted().is_some()
         {
+            // The ledger has gone back: its followers go with it.
+            replay.get_or_insert_with(ForkReplay::default);
             return (ForkSwitchOutcome::Aborted, false);
         }
 
@@ -10141,17 +10156,18 @@ impl Node {
         (ForkSwitchOutcome::Replayed, abandoned)
     }
 
-    /// The end of a fork switch, whatever way its replays went: metrics, the
-    /// N2C snapshot and the mempool follow the ledger's ACTUAL tip. That is the
-    /// last block replayed, or, if the replay was cut short and nothing was
-    /// selected after it, the intersection.
+    /// The end of a fork switch, whatever way its replays went, and of a deferred
+    /// Phase-2 flush that took the ledger back: metrics, the N2C snapshot and the
+    /// mempool follow the ledger's ACTUAL tip. That is the last block replayed, or, if
+    /// the replay was cut short and nothing was selected after it, the intersection;
+    /// or a refused block's parent.
     ///
     /// Once per switch, after chain selection has settled. Haskell validates a
     /// candidate before it replaces the current chain, and its mempool syncs when
     /// the ledger's tip point changes (`forkSyncStateOnTipPointChange`): it never
     /// sees the intersection of a fork that failed. Synced in between, the pool
     /// would lose every tx that depends on a block of the chain about to come
-    /// back.
+    /// back. So no rollback judges the pool during a switch (`Node::switching_fork`).
     ///
     /// `post_block_apply_updates` runs here and not per block, which keeps its
     /// rate limiter on `update_query_state` effective.
@@ -10160,33 +10176,36 @@ impl Node {
         if self.ledger_halted().is_some() {
             return;
         }
-        let tip = self.ledger_state.read().await.tip.point.clone();
-        let (block, confirmed) = match replay.last {
-            Some(last) if tip.hash() == Some(last.hash()) => (Some(last), replay.confirmed),
-            // The replayed blocks are off the chain again and confirm nothing.
-            _ => (self.stored_block(&tip).await, Vec::new()),
+        let (tip, era) = {
+            let ls = self.ledger_state.read().await;
+            (ls.tip.clone(), ls.era)
         };
-        if let Some(block) = &block {
-            self.post_block_apply_updates(block, block.slot(), block.block_number())
-                .await;
+        let replayed = replay
+            .last
+            .is_some_and(|last| tip.point.hash() == Some(last.hash()));
+        // The replayed blocks are off the chain again and confirm nothing.
+        let confirmed = if replayed {
+            replay.confirmed
+        } else {
+            Vec::new()
+        };
+        // From the ledger and not from the stored block: Origin has none, and one that
+        // cannot be read is still the tip.
+        let refreshed = self.last_query_state_update;
+        let slot = tip.point.slot();
+        let slot = slot.unwrap_or(dugite_primitives::time::SlotNo(0));
+        self.post_block_apply_updates(era, slot, tip.block_number)
+            .await;
+        // No block may follow soon, and the snapshot would show the abandoned tip as
+        // long. So the limit on its refresh does not hold here.
+        if !replayed && self.last_query_state_update == refreshed {
+            self.update_query_state().await;
+            self.last_query_state_update = Instant::now();
         }
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
         self.sync_mempool_with_ledger(&confirmed).await;
-    }
-
-    /// The stored block at `point`, without its witnesses.
-    async fn stored_block(
-        &self,
-        point: &dugite_primitives::block::Point,
-    ) -> Option<dugite_primitives::block::Block> {
-        let cbor = self.chain_db.read().await.get_block(point.hash()?);
-        dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-            &cbor.ok()??,
-            self.byron_epoch_length,
-        )
-        .ok()
     }
 
     async fn apply_fetched_block(&mut self, fetched: FetchedBlock) {
@@ -11185,7 +11204,7 @@ impl Node {
         // Tip-query staleness fix (2026-05-16): shared post-apply housekeeping
         // also used by try_forge_block_at.  Replaces the previous inline
         // metric/mempool/snapshot updates.
-        self.post_block_apply_updates(&block, block_slot, block_number)
+        self.post_block_apply_updates(block.era, block_slot, block_number)
             .await;
 
         // Announce to downstream peers. The block is in the ChainDB (stored above) and the
@@ -11395,11 +11414,12 @@ impl Node {
                 // selected. Here the selection has gone back below blocks it
                 // was compared with, so every stored chain is looked at again.
                 self.reselect.request();
-                return if fork_rollback.is_some() {
-                    Phase2FlushOutcome::RejectedOnNewChain
-                } else {
-                    Phase2FlushOutcome::Rejected
-                };
+                if fork_rollback.is_some() {
+                    // The caller lets the followers of the ledger go with it.
+                    return Phase2FlushOutcome::RejectedOnNewChain;
+                }
+                Box::pin(self.follow_fork_switch(ForkReplay::default())).await;
+                return Phase2FlushOutcome::Rejected;
             }
         }
         self.metrics.record_deferred_phase2_flush(n_blocks as u64);
@@ -11574,7 +11594,7 @@ impl Node {
     /// tip queries stale on every own-forged block.
     async fn post_block_apply_updates(
         &mut self,
-        block: &dugite_primitives::block::Block,
+        block_era: dugite_primitives::era::Era,
         block_slot: dugite_primitives::time::SlotNo,
         block_number: dugite_primitives::time::BlockNo,
     ) {
@@ -11624,7 +11644,7 @@ impl Node {
         // Authoritative era from the applied block's HFC era tag — NOT from the
         // ledger protocol-version major (which is Shelley-shaped and reads 2
         // even during Byron, mislabelling Byron blocks as "Shelley").
-        self.metrics.set_era(block.era.to_era_index() as u64);
+        self.metrics.set_era(block_era.to_era_index() as u64);
         self.update_sync_progress(block_slot.0, &self.view().slot_config)
             .await;
 
@@ -15048,7 +15068,7 @@ impl Node {
                 // also refresh the Prometheus gauges and the N2C
                 // NodeStateSnapshot.  Without this, `cardano-cli query tip`
                 // and `dugite_block_number` lag the chain by every own-forge.
-                self.post_block_apply_updates(&block, next_slot, block_number)
+                self.post_block_apply_updates(block.era, next_slot, block_number)
                     .await;
 
                 // Announce the new block to all connected peers.
@@ -20088,7 +20108,7 @@ mod phase2_basis_tests {
             .find("async fn handle_ledger_rollback_boxed")
             .expect("the rollback wrapper exists");
         let inner_call = sync[wrapper..]
-            .find("self.handle_rollback_inner(rollback_point).await")
+            .find("self.handle_rollback_inner(rollback_point, judge_pool)")
             .expect("the wrapper calls the inner rollback");
         let forget = sync[wrapper..]
             .find("super::forget_phase2_basis(")
