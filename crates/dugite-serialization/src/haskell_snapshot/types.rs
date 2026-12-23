@@ -211,6 +211,8 @@ pub enum HaskellRelay {
 pub struct HaskellDState {
     /// Credential → ConwayAccountState (balance, deposit, pool_delegation, drep_delegation)
     pub accounts: HashMap<(u8, Hash28), HaskellAccountState>,
+    /// `dsFutureGenDelegs`: (slot of adoption, genesis key hash) → (delegate hash, VRF key hash)
+    pub future_gen_delegs: HashMap<(u64, Hash28), (Hash28, Hash32)>,
     /// Genesis key hash → (delegate hash, VRF key hash)
     pub genesis_delegates: HashMap<Hash28, (Hash28, Hash32)>,
     pub i_rewards_reserves: HashMap<(u8, Hash28), u64>,

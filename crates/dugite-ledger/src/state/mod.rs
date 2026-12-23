@@ -2432,12 +2432,14 @@ impl LedgerState {
             slot_config: SlotConfig::default(), // Will be set by set_slot_config()
             genesis_hash: Hash32::ZERO,         // Will be set by set_genesis_hash()
             genesis_delegates,
-            // Haskell snapshots are imported at a Conway-era tip, where the
-            // GenesisKeyDelegation/FutureGenDeleg mechanism is retired
-            // (AtMostEra "Babbage") — there is no live queue to decode, and
-            // the Haskell snapshot decoder does not carry `dsFutureGenDelegs`
-            // in the first place. Empty is correct here.
-            future_gen_delegs: HashMap::new(),
+            // Conway adds none, but adopts those that were pending when it began
+            // (`adoptGenesisDelegs` in TICK, which every era runs).
+            future_gen_delegs: hs
+                .new_epoch_state
+                .cert_state
+                .dstate
+                .future_gen_delegs
+                .clone(),
             // Mithril import lands at a Shelley+ tip — default-empty and
             // never read (design doc §3.3).
             byron: crate::eras::byron::ByronSubState::default(),
@@ -3687,7 +3689,8 @@ impl LedgerState {
         debug!("Ledger: update quorum={quorum}");
     }
 
-    /// Seed the genesis delegates from the genesis file ONLY when the ledger holds none.
+    /// Seed the genesis delegates from the genesis file ONLY for a ledger without a block that
+    /// holds none.
     ///
     /// Haskell keeps `dsGenDelegs` in the ledger state: it is seeded once, at the
     /// Byron -> Shelley translation (cardano-ledger 95b369053fd3,
@@ -3697,17 +3700,36 @@ impl LedgerState {
     /// nothing re-reads the genesis file. So a snapshot load and a Haskell/Mithril import, whose
     /// state already carries the map, must keep it. Returns `true` when it seeded.
     ///
-    /// A fresh ledger, and a state with no map at all (a snapshot or import that predates the
-    /// field), have nothing to keep and take the genesis values.
+    /// A state with a tip and no map is not seeded: the chain may have replaced a delegate of
+    /// the genesis file since. See [`Self::lacks_genesis_delegates`].
     pub fn seed_genesis_delegates_if_absent(
         &mut self,
         entries: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
     ) -> bool {
-        if !self.genesis_delegates.is_empty() {
+        if !self.genesis_delegates.is_empty()
+            || self.tip.point != dugite_primitives::block::Point::Origin
+        {
             return false;
         }
         self.set_genesis_delegates(entries);
         true
+    }
+
+    /// Whether this ledger has lost its genesis delegates: it has a tip and no delegates, though
+    /// the genesis file of its network names some, and nothing ever removes one. Below protocol
+    /// version 9 they sign the protocol parameter updates and, while `d > 0`, blocks, so such a
+    /// ledger must not be used. From version 9 on nothing is decided by them.
+    ///
+    /// Call it after [`Self::apply_genesis_config`].
+    pub fn lacks_genesis_delegates(&self) -> bool {
+        let in_genesis_file = self
+            .genesis_config()
+            .and_then(|config| config.shelley.as_ref())
+            .is_some_and(|shelley| !shelley.genesis_delegates.is_empty());
+        in_genesis_file
+            && self.genesis_delegates.is_empty()
+            && self.tip.point != dugite_primitives::block::Point::Origin
+            && self.epochs.protocol_params.protocol_version_major < 9
     }
 
     /// Load genesis delegates from Shelley genesis data.

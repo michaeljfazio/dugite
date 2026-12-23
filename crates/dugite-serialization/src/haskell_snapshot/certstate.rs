@@ -773,6 +773,21 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
 
 // ── DState ────────────────────────────────────────────────────────────────────
 
+/// Decode `GenDelegPair = array(2) [delegate, vrf]`.
+fn decode_gen_deleg_pair(data: &[u8]) -> Result<((Hash28, Hash32), usize), SerializationError> {
+    let (len, mut off) = decode_array_len(data)?;
+    if len != 2 {
+        return Err(SerializationError::CborDecode(format!(
+            "GenDelegPair: expected array(2), got array({len})"
+        )));
+    }
+    let (delegate, n) = decode_hash28(&data[off..])?;
+    off += n;
+    let (vrf, n) = decode_hash32(&data[off..])?;
+    off += n;
+    Ok(((delegate, vrf), off))
+}
+
 /// Decode `DState = array(4) [accounts, futureGenDelegs, genDelegs, iRewards]`.
 fn decode_dstate(data: &[u8]) -> Result<(HaskellDState, usize), SerializationError> {
     let mut off = 0;
@@ -798,15 +813,28 @@ fn decode_dstate(data: &[u8]) -> Result<(HaskellDState, usize), SerializationErr
     }
     off += reader.finish(&data[off..])?;
 
-    // [1] futureGenDelegs: map (empty on Conway — skip all entries)
+    // [1] futureGenDelegs: map(array(2)[slot, bytes(28)] → array(2)[bytes(28), bytes(32)])
+    // (`FutureGenDeleg`, cardano-ledger 95b369053fd3, `State/CertState.hs` L106-123). Conway
+    // has no certificate that adds one, but its translation keeps those of Babbage
+    // (`Conway/Translation.hs` L132-134).
     let (mut reader, n) = MapReader::new(&data[off..])?;
     off += n;
+    let mut future_gen_delegs = HashMap::with_capacity(reader.size_hint());
     while reader.has_next(&data[off..])? {
-        // key + value: skip both
-        let n = skip_cbor_value(&data[off..])?;
+        let (key_len, n) = decode_array_len(&data[off..])?;
         off += n;
-        let n = skip_cbor_value(&data[off..])?;
+        if key_len != 2 {
+            return Err(SerializationError::CborDecode(format!(
+                "futureGenDelegs key: expected array(2), got array({key_len})"
+            )));
+        }
+        let (slot, n) = decode_uint(&data[off..])?;
         off += n;
+        let (gen_key, n) = decode_hash28(&data[off..])?;
+        off += n;
+        let (pair, n) = decode_gen_deleg_pair(&data[off..])?;
+        off += n;
+        future_gen_delegs.insert((slot, gen_key), pair);
     }
     off += reader.finish(&data[off..])?;
 
@@ -818,19 +846,10 @@ fn decode_dstate(data: &[u8]) -> Result<(HaskellDState, usize), SerializationErr
         let (gen_key, n) = decode_hash28(&data[off..])?;
         off += n;
 
-        let (inner_len, n) = decode_array_len(&data[off..])?;
-        off += n;
-        if inner_len != 2 {
-            return Err(SerializationError::CborDecode(format!(
-                "genDelegs value: expected array(2), got array({inner_len})"
-            )));
-        }
-        let (delegate, n) = decode_hash28(&data[off..])?;
-        off += n;
-        let (vrf, n) = decode_hash32(&data[off..])?;
+        let (pair, n) = decode_gen_deleg_pair(&data[off..])?;
         off += n;
 
-        genesis_delegates.insert(gen_key, (delegate, vrf));
+        genesis_delegates.insert(gen_key, pair);
     }
     off += reader.finish(&data[off..])?;
 
@@ -862,6 +881,7 @@ fn decode_dstate(data: &[u8]) -> Result<(HaskellDState, usize), SerializationErr
     Ok((
         HaskellDState {
             accounts,
+            future_gen_delegs,
             genesis_delegates,
             i_rewards_reserves,
             i_rewards_treasury,
@@ -1083,7 +1103,9 @@ fn decode_credential_coin_map(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_stake_pool_state;
+    use super::{decode_dstate, decode_stake_pool_state};
+    use dugite_primitives::hash::{Hash28, Hash32};
+    use std::collections::HashMap;
 
     /// `StrictMaybe BlsKeyState`, `SJust`: `array(1)[BlsKeyState]`,
     /// `BlsKeyState = array(2)[BlsKey, EpochNo]`, `BlsKey = array(2)[bstr(96), bstr(48)]`
@@ -1192,5 +1214,38 @@ mod tests {
         let mut bytes = pool_state(11, Some(vec![0x80]));
         bytes[0] = 0x8c;
         assert!(decode_stake_pool_state(&bytes).is_err());
+    }
+
+    /// A pending genesis key delegation of the Babbage era is in the state of a Conway node
+    /// until its slot is reached.
+    #[test]
+    fn a_pending_genesis_key_delegation_is_imported() {
+        let hash = |byte: u8, len: u8| [vec![0x58, len], vec![byte; usize::from(len)]].concat();
+        let dstate = |key: &[u8]| {
+            let mut data = vec![0x84, 0xa0, 0xa1];
+            data.extend_from_slice(key);
+            data.extend(hash(0x11, 28));
+            data.push(0x82);
+            data.extend(hash(0x22, 28));
+            data.extend(hash(0x33, 32));
+            // genDelegs, and the instantaneous rewards.
+            data.extend([0xa0, 0x84, 0xa0, 0xa0, 0x00, 0x00]);
+            data
+        };
+        let data = dstate(&[0x82, 0x19, 0x03, 0xe8]);
+        let (got, consumed) = decode_dstate(&data).unwrap();
+        assert_eq!(consumed, data.len());
+        let want = (
+            (1000, Hash28::from_bytes([0x11; 28])),
+            (
+                Hash28::from_bytes([0x22; 28]),
+                Hash32::from_bytes([0x33; 32]),
+            ),
+        );
+        assert_eq!(got.future_gen_delegs, HashMap::from([want]));
+        assert!(got.genesis_delegates.is_empty());
+
+        // A key of another shape is refused, not skipped.
+        assert!(decode_dstate(&dstate(&[0x83, 0x19, 0x03, 0xe8])).is_err());
     }
 }

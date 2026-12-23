@@ -3194,6 +3194,9 @@ impl Node {
                         continue;
                     };
                     fixup(&mut state);
+                    if state.lacks_genesis_delegates() {
+                        return Err(Self::lost_genesis_delegates_error(&candidate.path));
+                    }
                     if lsm && !state.utxo.utxo_set.is_empty() {
                         // An in-memory snapshot carries its whole UTxO set:
                         // the store is rebuilt from it, not merged into.
@@ -12290,7 +12293,7 @@ impl Node {
 
     /// Build the ledger from a decoded Haskell `ExtLedgerState` and apply the genesis-derived
     /// configuration. The imported genesis-delegate map is the ledger's own `dsGenDelegs`: it is
-    /// kept, and the genesis file seeds it only when the import carries none.
+    /// kept, and the genesis file never adds to it.
     fn ledger_state_from_decoded_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::HaskellLedgerState,
         protocol_params: &ProtocolParameters,
@@ -12307,6 +12310,13 @@ impl Node {
         // it does NOT overwrite the Praos nonces from the genesis hash: they came from the real
         // Haskell PraosState.
         state.apply_genesis_config(genesis_config);
+        anyhow::ensure!(
+            !state.lacks_genesis_delegates(),
+            "The Haskell snapshot is of protocol version {} and has no genesis delegates, though \
+             the Shelley genesis file names some. It cannot be used: which delegates the chain \
+             has now can only be found by a replay of the ledger from genesis.",
+            state.epochs.protocol_params.protocol_version_major
+        );
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
@@ -12364,8 +12374,8 @@ impl Node {
 
     /// The genesis fixup every snapshot load applies: the genesis may have changed since the
     /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
-    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
-    /// snapshot holds none. The supply is applied field-only: the restored reserves are chain
+    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded in a
+    /// ledger without a block. The supply is applied field-only: the restored reserves are chain
     /// state.
     fn apply_genesis_config_to_loaded_snapshot(
         state: &mut LedgerState,
@@ -12871,6 +12881,19 @@ impl Node {
             "The start stops: {e}. Without it the node cannot tell which ledger snapshot to \
              start from. \
              {remedy} The UTxO store was not wiped{kept}."
+        )
+    }
+
+    /// The error that refuses a ledger snapshot without the genesis delegates its network
+    /// has ([`LedgerState::lacks_genesis_delegates`]).
+    fn lost_genesis_delegates_error(snapshot: &std::path::Path) -> anyhow::Error {
+        anyhow::anyhow!(
+            "The start stops: the ledger snapshot {} has no genesis delegates, though the Shelley \
+             genesis file names some, and before protocol version 9 the ledger needs them. Those \
+             of the file are not used, as the chain may have replaced them. Move utxo-store/ and \
+             every ledger-snapshot* file out of the database folder and start again: the ledger \
+             is then replayed from genesis over the stored blocks.",
+            snapshot.display()
         )
     }
 

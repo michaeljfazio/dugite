@@ -932,6 +932,7 @@ pub fn minimal_haskell_state_for_test(
         },
         dstate: HaskellDState {
             accounts: HashMap::new(),
+            future_gen_delegs: HashMap::new(),
             genesis_delegates: HashMap::new(),
             i_rewards_reserves: HashMap::new(),
             i_rewards_treasury: HashMap::new(),
