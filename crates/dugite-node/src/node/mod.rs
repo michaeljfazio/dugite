@@ -13333,6 +13333,48 @@ impl PerQueryHandler {
     fn detached(&self) -> QueryHandler {
         tokio::task::block_in_place(|| self.shared.blocking_read().detached())
     }
+
+    /// Decode, answer and encode on a blocking thread; with `pieces`, a large reply goes
+    /// there as it is written.
+    ///
+    /// A blocking thread cannot be stopped from outside. When the connection ends while
+    /// its query runs, dropping this future sets the query's `abandoned` flag, and the
+    /// query keeps its permit until it is done: the permit counts running queries, not
+    /// waiting clients. A panic in the query is this one's error, and reported as a
+    /// fault of this node; it ends the connection.
+    ///
+    /// The node's stop ends the local connections the same way. It waits for the runtime's
+    /// blocking threads at its end, so a query whose length grows with the ledger must look
+    /// at the flag. One that waits for its client to take a piece ends as well: the
+    /// receiver is dropped with the connection. Nothing else is cut short by it: a ledger
+    /// snapshot being written is still waited for.
+    async fn run(
+        &self,
+        acquired: &Arc<n2c_query::types::NodeStateSnapshot>,
+        query_cbor: &[u8],
+        pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Result<Vec<u8>, String> {
+        use dugite_network::protocol::local_state_query::server::{failed_query, refused_query};
+        let shared = self.shared.read().await.detached();
+        let permit = if n2c_query::has_constant_cost(query_cbor) {
+            None
+        } else {
+            let permit = shared.running().acquire_owned().await;
+            Some(permit.map_err(|e| refused_query(format!("no permit to run the query: {e}")))?)
+        };
+        let abandoned = SetOnDrop(Arc::default());
+        let handler = shared
+            .abandoned_by(Arc::clone(&abandoned.0))
+            .in_pieces(pieces);
+        let acquired = Arc::clone(acquired);
+        let query_cbor = query_cbor.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            dugite_network::QueryHandler::handle_query(&handler, &acquired, &query_cbor)
+        })
+        .await
+        .unwrap_or_else(|e| Err(failed_query(format!("the query did not finish: {e}"))))
+    }
 }
 
 impl dugite_network::QueryHandler for PerQueryHandler {
@@ -13362,41 +13404,21 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         };
         Ok(dugite_network::QueryHandler::acquire(&handler, target))
     }
-    /// Decode, answer and encode on a blocking thread.
-    ///
-    /// A blocking thread cannot be stopped from outside. When the connection ends while
-    /// its query runs, dropping this future sets the query's `abandoned` flag, and the
-    /// query keeps its permit until it is done: the permit counts running queries, not
-    /// waiting clients. A panic in the query is this one's error, and reported as a
-    /// fault of this node; it ends the connection.
-    ///
-    /// The node's stop ends the local connections the same way. It waits for the runtime's
-    /// blocking threads at its end, so a query whose length grows with the ledger must look
-    /// at the flag. Nothing else is cut short by it: a ledger snapshot being written is
-    /// still waited for.
+    /// See [`PerQueryHandler::run`].
     async fn run_query(
         &self,
         acquired: &Self::Acquired,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        use dugite_network::protocol::local_state_query::server::{failed_query, refused_query};
-        let shared = self.shared.read().await.detached();
-        let permit = if n2c_query::has_constant_cost(query_cbor) {
-            None
-        } else {
-            let permit = shared.running().acquire_owned().await;
-            Some(permit.map_err(|e| refused_query(format!("no permit to run the query: {e}")))?)
-        };
-        let abandoned = SetOnDrop(Arc::default());
-        let handler = shared.abandoned_by(Arc::clone(&abandoned.0));
-        let acquired = Arc::clone(acquired);
-        let query_cbor = query_cbor.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            dugite_network::QueryHandler::handle_query(&handler, &acquired, &query_cbor)
-        })
-        .await
-        .unwrap_or_else(|e| Err(failed_query(format!("the query did not finish: {e}"))))
+        self.run(acquired, query_cbor, None).await
+    }
+    async fn run_query_in_pieces(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+        pieces: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
+        self.run(acquired, query_cbor, Some(pieces)).await
     }
     fn handle_query(
         &self,

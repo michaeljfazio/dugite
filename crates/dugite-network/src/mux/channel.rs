@@ -23,9 +23,9 @@ use crate::error::MuxError;
 use crate::mux::ingress::queued_bytes;
 use crate::mux::segment::Direction;
 
-/// Bounded capacity for the egress send channel (messages, not bytes).
-/// This limits how many complete messages a protocol can enqueue before
-/// back-pressure kicks in.
+/// Capacity of the egress send channel in messages, not bytes, per protocol: the
+/// protocols of a connection share one channel of eight times this (`Mux::new`), and
+/// one of them alone can fill all of it.
 pub const EGRESS_CHANNEL_CAPACITY: usize = 32;
 
 /// Per-protocol multiplexer channel handle.
@@ -126,6 +126,12 @@ impl MuxChannel {
     /// and the peer ends the connection for one (`decodeSDUHeader`, network-mux
     /// 1.2.0.0 `Mux/Codec.hs` L70-83).
     pub async fn send(&self, msg: Vec<u8>) -> Result<(), MuxError> {
+        self.send_bytes(Bytes::from(msg)).await
+    }
+
+    /// As [`Self::send`]. `msg` is dropped once the egress task has cut its last byte
+    /// into an SDU, or when the connection ends.
+    pub(crate) async fn send_bytes(&self, msg: Bytes) -> Result<(), MuxError> {
         if msg.is_empty() {
             return Err(MuxError::InvalidHeader {
                 protocol_id: self.protocol_id,
@@ -133,7 +139,7 @@ impl MuxChannel {
             });
         }
         self.egress_tx
-            .send((self.protocol_id, self.direction, Bytes::from(msg)))
+            .send((self.protocol_id, self.direction, msg))
             .await
             .map_err(|_| MuxError::ChannelClosed)
     }

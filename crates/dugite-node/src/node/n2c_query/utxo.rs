@@ -189,8 +189,9 @@ pub const MAX_UTXO_QUERY_ENTRIES: usize = 500_000;
 /// whole `UTxO era`, no limit). The local socket is the operator's own.
 ///
 /// The set is never held as a list: each entry is read from the provider in `TxIn` order
-/// and written straight into the reply (`encoding::UtxoMapWriter`), so the reply's bytes
-/// are the only thing whose size grows with the set. The provider reads the acquired
+/// and written straight into the reply (`encoding::UtxoMapWriter`). With `pieces` the reply
+/// is given away as it is written and nothing held grows with the set; without, the reply's
+/// bytes are the only thing that does. The provider reads the acquired
 /// point without holding the ledger lock (`UtxoQueryProvider::utxos_all_in_order`).
 ///
 /// `abandoned` is asked before each entry: once it says that nobody waits for the answer
@@ -198,6 +199,7 @@ pub const MAX_UTXO_QUERY_ENTRIES: usize = 500_000;
 pub(crate) fn handle_utxo_whole_unless(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
+    pieces: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     abandoned: &dyn Fn() -> bool,
 ) -> QueryResult {
     debug!("Query: GetUTxOWhole");
@@ -205,15 +207,16 @@ pub(crate) fn handle_utxo_whole_unless(
     let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
         return QueryResult::refused(format!("{query}: no Shelley-based era {}", state.era));
     };
-    let mut reply = super::encoding::UtxoMapWriter::new(era);
+    let mut reply = super::encoding::UtxoMapWriter::new(era, pieces);
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
         // As `utxo_reply`: an output its era's `TxOut` cannot hold refuses the reply.
         let mut refused: Option<String> = None;
+        let stopped = || Some(format!("{query}: stopped, nobody waits for the answer"));
         // The walk ends at the first such output: nothing after it is read.
         let walked = provider.utxos_all_in_order(&at, &mut |utxo| {
             if abandoned() {
-                refused = Some(format!("{query}: stopped, nobody waits for the answer"));
+                refused = stopped();
                 return false;
             }
             match field_outside_era(era, &utxo) {
@@ -226,8 +229,11 @@ pub(crate) fn handle_utxo_whole_unless(
                     false
                 }
                 None => {
-                    reply.entry(&utxo);
-                    true
+                    let taken = reply.entry(&utxo);
+                    if !taken {
+                        refused = stopped();
+                    }
+                    taken
                 }
             }
         });
@@ -296,7 +302,7 @@ mod tests {
         state: &NodeStateSnapshot,
         utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
     ) -> QueryResult {
-        handle_utxo_whole_unless(state, utxo_provider, &|| false)
+        handle_utxo_whole_unless(state, utxo_provider, None, &|| false)
     }
 
     /// A provider that actually honours the acquired point.
@@ -802,7 +808,7 @@ mod tests {
     fn the_whole_reply_is_the_list_encoders_bytes() {
         let state = super::super::types::NodeStateSnapshot::default();
         let era = ShelleyBasedEra::from_hfc_index(state.era).expect("a Shelley-based era");
-        for n in [0usize, 1, 22, 23, 24, 25, 300] {
+        for n in [0usize, 1, 22, 23, 24, 25, 300, 5_000] {
             let utxos: Vec<_> = (0..n)
                 .rev()
                 .map(|i| {
@@ -814,10 +820,29 @@ mod tests {
             let listed = super::super::encoding::encode_query_result_payload(
                 &QueryResult::UtxoByAddress(utxos.clone(), era),
             );
-            match handle_utxo_whole(&state, &make_provider(utxos)) {
+            let provider = make_provider(utxos);
+            match handle_utxo_whole(&state, &provider) {
                 QueryResult::UtxoEncoded(streamed) => assert_eq!(streamed, listed, "{n} entries"),
                 other => panic!("expected an encoded UTxO map, got {other:?}"),
             }
+            // The same in pieces, taken by another thread as they come.
+            let (pieces_tx, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+            let reader = std::thread::spawn(move || {
+                let mut taken = Vec::new();
+                while let Some(piece) = pieces.blocking_recv() {
+                    taken.push(piece);
+                }
+                taken
+            });
+            let rest = handle_utxo_whole_unless(&state, &provider, Some(&pieces_tx), &|| false);
+            drop(pieces_tx);
+            let taken = reader.join().expect("the reader");
+            let QueryResult::UtxoEncoded(rest) = rest else {
+                panic!("expected the end of a UTxO map, got {rest:?}");
+            };
+            assert_eq!(taken.is_empty(), n < 5_000, "{n} entries");
+            let whole = [taken.concat(), rest].concat();
+            assert!(whole == listed, "{n} entries in {} pieces", taken.len());
         }
     }
 
