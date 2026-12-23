@@ -463,7 +463,8 @@ pub enum BigLedgerPeerAnswer {
 ///
 /// Distinct attempts are always separated by at least `COLD_RETRY_BASE_SECS`
 /// (5 s) of backoff, so this window can never merge two genuine attempts.
-const PEER_FAILURE_COLLAPSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const PEER_FAILURE_COLLAPSE_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// Maturation delay applied to inbound-duplex peers before they become
 /// eligible for `Warm→Hot` promotion by the outbound peer-selection

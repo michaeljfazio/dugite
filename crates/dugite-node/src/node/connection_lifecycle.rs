@@ -14,18 +14,11 @@
 //! The key invariant is **one TCP connection per peer**. Temperature transitions
 //! only add/remove protocol tasks on the existing mux, never create new connections.
 //!
-//! # Architecture Divergence: Hot → Warm Demotion
+//! # Hot → Warm Demotion
 //!
-//! Dugite's `MuxChannel` is **single-use**: when `start_hot_protocols` is called,
-//! the three client channels (ChainSync, BlockFetch, TxSubmission2) are moved via
-//! `Option::take` into the spawned tasks.  When those tasks exit, the channels are
-//! dropped.  Unlike Haskell's `MiniProtocolState` (which is reusable), there is no
-//! way to re-acquire the channels without opening a fresh `PeerConnection`.
-//!
-//! Therefore, Hot → Warm demotion in dugite **closes the TCP connection** rather
-//! than just stopping the hot protocol tasks.  The peer manager is updated to cold
-//! and the next governor tick will reconnect (Cold → Warm → Hot) with fresh channels.
-//! See: `demote_to_warm` and issue #516 for full details.
+//! The hot protocols are asked to stop, each at the next point where its protocol
+//! allows it, and the connection is kept: see `demote_to_warm` and
+//! `settle_clean_ends`. Only protocols that fail or do not stop in time close it.
 //!
 //! ## Duplex Connections (Simultaneous Open)
 //!
@@ -762,47 +755,10 @@ pub(crate) enum PeerFailureKind {
     ProtocolFault,
     /// Timeout / transport failure — reputation only.
     Slow,
-    /// Peer cannot offer a usable chain: its ChainSync intersection resolves
-    /// only at genesis while our local selection is beyond `k` blocks (the peer
-    /// is far behind our immutable tip, or on a disjoint chain). This is the
-    /// dugite equivalent of Haskell's `ChainSyncClientResult::ForkTooDeep` — an
-    /// EXPECTED, routine outcome on public networks (stale / wrong-chain
-    /// registered relays), NOT a fault: the peer goes hot -> warm and keeps its
-    /// connection.
-    Unsuitable,
-}
-
-/// Marker error returned by `chainsync_client_task` when the peer's ChainSync
-/// intersection resolves only at genesis while our local selection is beyond
-/// `k` blocks. Downstream code downcasts to this to classify the failure as
-/// [`PeerFailureKind::Unsuitable`] (logged at INFO) instead of a generic fault.
-/// See [`classify_chainsync_failure`]. Equivalent to Haskell `ForkTooDeep`.
-#[derive(Debug, Clone)]
-pub(crate) struct PeerUnsuitable {
-    pub(crate) reason: String,
-}
-
-impl std::fmt::Display for PeerUnsuitable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.reason)
-    }
-}
-
-impl std::error::Error for PeerUnsuitable {}
-
-/// Classify a `chainsync_client_task` failure into a [`PeerFailureKind`].
-///
-/// A [`PeerUnsuitable`] marker (ChainSync intersection only at genesis — the
-/// Haskell `ForkTooDeep` equivalent) is an expected, routine peer-quality
-/// outcome and maps to [`PeerFailureKind::Unsuitable`] (logged at INFO).
-/// Everything else (bearer close, decode error, timeout, etc.) maps to
-/// [`PeerFailureKind::Slow`].
-pub(crate) fn classify_chainsync_failure(err: &anyhow::Error) -> PeerFailureKind {
-    if err.downcast_ref::<PeerUnsuitable>().is_some() {
-        PeerFailureKind::Unsuitable
-    } else {
-        PeerFailureKind::Slow
-    }
+    /// No failure: our ChainSync client ended cleanly. An expected outcome on
+    /// public networks (stale or wrong-chain relays). The peer goes hot -> warm
+    /// and keeps its connection.
+    Ended(ChainSyncClientResult),
 }
 
 use tokio::sync::{broadcast, mpsc, RwLock};
@@ -818,13 +774,14 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::ChainDB;
 
-use super::networking::{ConnectionDirection, NodePeerManager};
+use super::networking::{ConnectionDirection, NodePeerManager, PEER_FAILURE_COLLAPSE_WINDOW};
 use super::peer_connection::{
     PeerConnection, PeerConnectionDirection, PeerConnectionError, ProtocolTaskFn,
     ServerProtocolOutcome, ServerProtocolTaskFn,
 };
 use super::plausible_candidate::{is_plausible, LastVerdict};
 use super::serve::ChainDBBlockProvider;
+use super::sync::ChainSyncClientResult;
 use crate::metrics::NodeMetrics;
 
 // ─── Shared State Types ─────────────────────────────────────────────────────
@@ -1419,23 +1376,24 @@ impl std::fmt::Display for ConnectionId {
     }
 }
 
-/// `RepromoteDelay` of `ForkTooDeep` (ouroboros-consensus 5.5.0.0
-/// `Node/ExitPolicy.hs`).
-const FORK_TOO_DEEP_REPROMOTE_DELAY: Duration = Duration::from_secs(120);
-
 /// How long the hot protocols have to stop once asked: `deactivateTimeout`
 /// (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L31-32). TxSubmission2
 /// can end only in answer to a blocking request.
 const DEACTIVATE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The clean end of a peer's hot protocols, begun by its ChainSync client.
+/// The clean end of a peer's hot protocols: `deactivatePeerConnection`, begun
+/// by its ChainSync client or by the governor.
 #[derive(Clone, Default)]
 struct CleanEnd {
-    /// Asks the other hot protocols to end, each at the next point its protocol
+    /// Asks the hot protocols to end, each at the next point its protocol
     /// allows: Haskell's `Terminate` control message.
     stop: CancellationToken,
     /// How many of the three have sent their final message.
     done: Arc<std::sync::atomic::AtomicUsize>,
+    /// How ChainSync ended.
+    result: Arc<std::sync::OnceLock<ChainSyncClientResult>>,
+    /// Asked for by the governor: no failure is counted if it does not work.
+    by_governor: bool,
     /// When `settle_clean_ends` first saw `stop`.
     since: Option<tokio::time::Instant>,
 }
@@ -1447,6 +1405,22 @@ impl CleanEnd {
 
     fn all_are_done(&self) -> bool {
         self.done.load(std::sync::atomic::Ordering::Acquire) == 3
+    }
+
+    /// How long the peer is not promoted again. The delay is ChainSync's, the
+    /// largest among the hot protocols (the others have 10 s), spread by
+    /// 0.1-10 s (ouroboros-network 2.1.1.0 `Governor/Monitor.hs`
+    /// `connections`). There is none for a client that ended because the
+    /// governor asked it to. One that got to `ForkTooDeep` or another end of its
+    /// own while the governor's demotion was under way keeps its delay: the next
+    /// promotion would end the same way.
+    fn repromote_delay(&self) -> Option<Duration> {
+        let result = *self.result.get()?;
+        if self.by_governor && result == ChainSyncClientResult::AskedToTerminate {
+            return None;
+        }
+        let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..10.0);
+        Some(result.repromote_delay() + Duration::from_secs_f64(fuzz))
     }
 }
 
@@ -1610,20 +1584,11 @@ pub struct ConnectionLifecycleManager {
     /// Prometheus metrics for recording peer latencies.
     metrics: Arc<NodeMetrics>,
 
-    /// Per-peer flag set by the current ChainSync client task once it has
-    /// drained its pipelined responses to zero and sent `MsgDone` (#910).
-    ///
-    /// Created fresh by `make_chainsync_task` on every Warm→Hot promotion, so a
-    /// stale `true` from a previous session can never authorise a reuse. Read by
-    /// [`Self::demote_to_warm`]: the mux is only resubscribed for a new
-    /// ChainSync instance when the previous one left it genuinely idle,
-    /// mirroring `network-mux`'s `StatusIdle` precondition in
-    /// `runMiniProtocol`. Otherwise the demotion escalates to a full TCP close
-    /// (Haskell's `Mux.stop` on `spsDeactivateTimeout`).
-    chainsync_drain_ok: HashMap<SocketAddr, Arc<std::sync::atomic::AtomicBool>>,
-
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
+    /// Peers lost while the governor demoted them, and when. Their protocols may
+    /// report the same loss after it.
+    lost_in_demotion: HashMap<SocketAddr, std::time::Instant>,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
@@ -1686,11 +1651,6 @@ pub struct ConnectionLifecycleManager {
 
     /// Historicity cutoff seconds; `None` = praos (noCheck).
     historicity_cutoff_secs: Option<u64>,
-
-    /// The Limit on Eagerness is on (Genesis mode with `EnableLoEAndGDD`):
-    /// ChainSync then ends a peer with no intersection in our k window, as
-    /// Haskell's client does. Off (the default) in Praos mode.
-    loe_enabled: bool,
 
     /// ChainSync Jumping coordinator; `None` = disabled (praos / EnableCSJ
     /// false → noJumping).
@@ -1865,8 +1825,8 @@ impl ConnectionLifecycleManager {
             active_slots_coeff,
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
-            chainsync_drain_ok: HashMap::new(),
             clean_ends: HashMap::new(),
+            lost_in_demotion: HashMap::new(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockfetch_max_range,
@@ -1884,7 +1844,6 @@ impl ConnectionLifecycleManager {
             gsm_snapshot_rx,
             lop_params,
             historicity_cutoff_secs,
-            loe_enabled: false,
             csj,
             block_provider,
             rollback_announcement_tx,
@@ -1907,17 +1866,6 @@ impl ConnectionLifecycleManager {
     /// [`Self::close_idle_connections`] closes it (`ProtocolIdleTimeout`).
     pub fn set_idle_timeout(&mut self, timeout: Duration) {
         self.idle_timeout = timeout;
-    }
-
-    /// Whether the Limit on Eagerness is on (Genesis mode with
-    /// `EnableLoEAndGDD`). Call once after construction.
-    pub fn set_loe_enabled(&mut self, loe_enabled: bool) {
-        self.loe_enabled = loe_enabled;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn loe_enabled(&self) -> bool {
-        self.loe_enabled
     }
 
     /// `ChainSelStarvation` — a block was dequeued from the fetched-blocks
@@ -2311,6 +2259,17 @@ impl ConnectionLifecycleManager {
             .or_else(|| self.find_any_cid(addr))
             .ok_or(LifecycleError::NotConnected(addr))?;
 
+        // The governor waits for `finish_deactivation`; nothing else may start
+        // the protocols while they are still stopping.
+        let stopping = self
+            .clean_ends
+            .get(&addr)
+            .is_some_and(|end| end.stop.is_cancelled());
+        if stopping && self.connections[&cid].has_hot_protocols() {
+            debug!(%cid, "not promoted: the hot protocols are still stopping");
+            return Ok(());
+        }
+
         info!(%cid, "promoting warm -> hot: starting sync protocols");
 
         // Create task closures BEFORE taking the mutable borrow on connections,
@@ -2338,28 +2297,13 @@ impl ConnectionLifecycleManager {
         Ok(())
     }
 
-    /// Demote a hot peer to warm: stop hot protocol tasks, keep TCP + mux alive.
+    /// Demote a hot peer to warm: `deactivatePeerConnection` (ouroboros-network
+    /// 2.1.1.0 `PeerStateActions.hs`).
     ///
-    /// # Haskell Alignment: `deactivatePeerConnection` (Fix A, issue #703)
-    ///
-    /// Mirrors Haskell's `PeerStateActions.deactivatePeerConnection` from
-    /// ouroboros-network (`PeerStateActions.hs` line 978). The Haskell implementation:
-    ///   1. Cancels hot mini-protocol responder bundles.
-    ///   2. Awaits graceful exit with `spsDeactivateTimeout` (5 seconds).
-    ///   3. Keeps the `MuxBearer` (TCP connection) alive for re-promotion.
-    ///
-    /// Fix A implements this via `PeerConnection::stop_hot_protocols_and_recover()`,
-    /// which:
-    ///   1. Cancels hot task `CancellationToken`s.
-    ///   2. Awaits task exit with `PROTOCOL_SHUTDOWN_TIMEOUT` (5 s).
-    ///   3. Calls `MuxHandle::resubscribe()` to install fresh ingress senders
-    ///      in the running `IngressTask` via `SwappableSender` — restoring all
-    ///      three hot client channels without touching the TCP bearer.
-    ///
-    /// If recovery fails (timeout or empty `MuxHandle`), falls back to closing
-    /// the TCP connection; the governor reconnects on the next tick.
-    ///
-    /// See: <https://github.com/IntersectMBO/ouroboros-network/blob/main/ouroboros-network/lib/Ouroboros/Network/PeerSelection/PeerStateActions.hs#L978>
+    /// The peer is warm at once, and its hot protocols are asked to stop.
+    /// [`Self::settle_clean_ends`] waits for them, so that the peer manager's
+    /// lock is not held meanwhile. A peer whose hot protocols are stopping
+    /// already keeps the delay its ChainSync client ended with.
     ///
     /// # Errors
     ///
@@ -2369,123 +2313,22 @@ impl ConnectionLifecycleManager {
         addr: SocketAddr,
         peer_manager: &mut NodePeerManager,
     ) -> Result<(), LifecycleError> {
-        // Find the connection that has the hot protocol tasks — prefer outbound
-        // (same as promote_to_hot).
-        let cid = self
-            .find_outbound_cid(addr)
-            .or_else(|| self.find_any_cid(addr))
+        self.find_any_cid(addr)
             .ok_or(LifecycleError::NotConnected(addr))?;
-
-        info!(%cid, "demoting hot -> warm: stopping hot protocols (Fix A: keep TCP alive)");
-
-        // Attempt graceful stop + channel recovery on the existing connection.
-        let recovered = {
-            let conn = self.connections.get_mut(&cid).unwrap();
-            conn.stop_hot_protocols_and_recover().await
-        };
-
-        // #910: reusing the bearer is only sound if the outgoing ChainSync
-        // instance left it IDLE — pipelined responses drained to zero and
-        // `MsgDone` sent. Haskell gets this structurally (Peano-indexed
-        // `SendMsgDone` at depth Z + `deactivatePeerConnection` waiting for the
-        // protocol to finish + `runMiniProtocol` refusing a non-`StatusIdle`
-        // restart); dugite checks the flag the client task sets after its drain.
-        //
-        // Deliberate divergence: dugite's deactivate budget is
-        // `PROTOCOL_SHUTDOWN_TIMEOUT` (5 s), not Haskell's
-        // `spsDeactivateTimeout` (300 s), because `demote_to_warm` runs
-        // synchronously under the global peer-manager write lock. A drain that
-        // cannot finish inside that budget — in practice a peer AT TIP, whose
-        // one outstanding request is parked in `StMustReply` until the next
-        // block is minted — therefore escalates to a TCP close here rather than
-        // waiting. During bulk sync, where demotions are frequent and the
-        // residue problem actually bit (45 forced reconnects in one 19 h
-        // preprod log), the server already holds the blocks and the drain
-        // completes in milliseconds.
-        let chainsync_drained = self
-            .chainsync_drain_ok
-            .get(&addr)
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
-        self.chainsync_drain_ok.remove(&addr);
-        self.clean_ends.remove(&addr);
-
-        if recovered && chainsync_drained {
-            // Hot protocols stopped and channels recovered — connection stays warm.
-            // Clear only the ChainSync candidate state (no headers are streaming).
-            {
-                let mut chains = self.candidate_chains.write().await;
-                chains.remove(&addr);
-            }
-
-            // Update peer manager: hot → warm (connection stays alive).
+        let hot = self
+            .connections
+            .iter()
+            .any(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols());
+        if !hot {
             peer_manager.inner.demote_to_warm(&addr);
-
-            info!(%cid, "hot -> warm complete (TCP kept alive, channels recovered)");
-        } else {
-            // Either channel recovery failed (task timeout / no MuxHandle), or
-            // ChainSync could not drain its pipeline to zero before `MsgDone`
-            // (#910) so the mux instance is not idle. Both fall back to a TCP
-            // close; the governor reconnects on the next tick (Cold→Warm→Hot).
-            //
-            // Both arms are logged at INFO, not WARN. This is the DESIGNED
-            // fallback, not a defect: `stop_hot_protocols_and_recover`'s
-            // budget is `PROTOCOL_SHUTDOWN_TIMEOUT` (5s, synchronous, under
-            // the peer-manager write lock — see the deliberate-divergence
-            // note above), not Haskell's async 300s `spsDeactivateTimeout`,
-            // so a hot task genuinely busy with real-network I/O when a
-            // peer-governor churn burst demotes several peers at once can
-            // legitimately miss the 5s window. It was already measured and
-            // accepted once at ~2.4/hour (45 forced reconnects over a 19h
-            // preprod log, see the comment above); a later 3h preprod soak
-            // saw it cluster in ~10-minute bursts aligned with governor
-            // churn (~13/hour) with ZERO observed impact on block-apply
-            // correctness every time — every occurrence self-healed via the
-            // ordinary Cold→Warm→Hot reconnect. If this needs to be watched
-            // for a REAL regression, `stop_hot_protocols_and_recover`'s own
-            // per-task timeout warning (still WARN) now names WHICH protocol
-            // — chainsync/blockfetch/txsubmission — failed to stop, so a
-            // pattern (e.g. always the same protocol) is diagnosable there
-            // instead of needing this connection-level summary to alarm on
-            // every occurrence.
-            if recovered {
-                info!(
-                    %cid,
-                    "hot -> warm: ChainSync did not drain to zero before MsgDone — \
-                     closing the connection instead of reusing the mux (#910)"
-                );
-            } else {
-                info!(%cid, "hot -> warm: channel recovery failed, falling back to TCP close");
-            }
-
-            peer_manager.mark_terminating(&addr);
-
-            // Close ALL connections to this remote (covers duplex pairs).
-            // #870: offload the shutdown `.await` (see demote_to_cold) so the
-            // held peer_manager write lock is not blocked on a stalled peer.
-            let cids: Vec<ConnectionId> = self
-                .connections
-                .keys()
-                .filter(|c| c.remote == addr)
-                .copied()
-                .collect();
-            let mut closing: Vec<PeerConnection> = Vec::with_capacity(cids.len());
-            for close_cid in &cids {
-                if let Some(conn) = self.take_connection(close_cid) {
-                    closing.push(conn);
-                }
-            }
-            Self::spawn_shutdown(closing);
-
-            {
-                let mut chains = self.candidate_chains.write().await;
-                chains.remove(&addr);
-            }
-
-            peer_manager.peer_disconnected(&addr);
-
-            info!(%addr, "hot -> warm fallback complete (connection closed; will reconnect)");
+            return Ok(());
         }
-
+        let end = self.clean_ends.entry(addr).or_default();
+        if !end.stop.is_cancelled() {
+            end.by_governor = true;
+            end.stop.cancel();
+        }
+        self.settle_clean_ends(peer_manager).await;
         Ok(())
     }
 
@@ -2564,7 +2407,6 @@ impl ConnectionLifecycleManager {
         }
 
         // #910: the bearer is gone, so the drain flag has nothing to authorise.
-        self.chainsync_drain_ok.remove(&addr);
         self.clean_ends.remove(&addr);
 
         // Update peer manager — removes connection state entirely.
@@ -2661,7 +2503,6 @@ impl ConnectionLifecycleManager {
                     }
                 }
                 Self::spawn_shutdown(closing);
-                self.chainsync_drain_ok.remove(&addr);
                 self.clean_ends.remove(&addr);
                 peer_manager.inner.remove_peer(&addr);
             }
@@ -2720,7 +2561,7 @@ impl ConnectionLifecycleManager {
 
     /// A protocol task's report about its peer.
     ///
-    /// `Unsuitable` is no failure: see [`Self::settle_clean_ends`]. Any other
+    /// `Ended` is no failure: see [`Self::settle_clean_ends`]. Any other
     /// is recorded and closes the peer's connections, for a `Slow` failure too,
     /// not just a `ProtocolFault`. While a connection stays in the map,
     /// `has_connection` keeps the governor from dialling the peer again, even
@@ -2731,12 +2572,49 @@ impl ConnectionLifecycleManager {
         kind: PeerFailureKind,
         peer_manager: &mut NodePeerManager,
     ) {
-        if kind == PeerFailureKind::Unsuitable {
+        if matches!(kind, PeerFailureKind::Ended(_)) {
             self.settle_clean_ends(peer_manager).await;
             return;
         }
+        if !self.has_connection(&addr) && self.was_lost_in_demotion(&addr) {
+            debug!(%addr, ?kind, "another report of the loss during a demotion");
+            return;
+        }
         warn!(%addr, ?kind, "peer reported as failed by protocol task");
-        self.fail_peer(addr, peer_manager).await;
+        let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
+        self.end_peer(addr, by_governor, peer_manager).await;
+    }
+
+    /// Close the connections of a peer whose protocols failed: a failure of the
+    /// peer, unless it came while the governor demoted it
+    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`).
+    async fn end_peer(
+        &mut self,
+        addr: SocketAddr,
+        by_governor: bool,
+        peer_manager: &mut NodePeerManager,
+    ) {
+        if !by_governor {
+            self.fail_peer(addr, peer_manager).await;
+            return;
+        }
+        self.note_lost_in_demotion(addr);
+        if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
+            debug!(%addr, error = %e, "closing after a failed demotion");
+        }
+    }
+
+    fn note_lost_in_demotion(&mut self, addr: SocketAddr) {
+        self.lost_in_demotion
+            .retain(|_, at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW);
+        self.lost_in_demotion
+            .insert(addr, std::time::Instant::now());
+    }
+
+    fn was_lost_in_demotion(&self, addr: &SocketAddr) -> bool {
+        self.lost_in_demotion
+            .get(addr)
+            .is_some_and(|at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW)
     }
 
     /// Record a failure and close the peer's connections.
@@ -2748,17 +2626,16 @@ impl ConnectionLifecycleManager {
         }
     }
 
-    /// Peers whose ChainSync client gave up on them (`ForkTooDeep`): warm at
-    /// once, and ready for a new run on the same connection when the other hot
-    /// protocols have ended.
+    /// Peers whose hot protocols were asked to stop: warm at once, and ready for
+    /// a new run on the same connection when all three have ended.
     ///
     /// ouroboros-network 2.1.1.0 `PeerStateActions.hs` L744-748: the clean end
-    /// of a hot protocol runs `deactivatePeerConnection`, which stops our hot
-    /// clients. Our responders go on, so a node that syncs from us is not cut
-    /// off. No failure is counted, and the next promotion waits for the
-    /// `RepromoteDelay`, spread by 0.1-10 s (`Governor/Monitor.hs`
-    /// `connections`). Protocols that do not stop in time, or fail while
-    /// stopping, end the connection as a failure.
+    /// of a hot protocol runs `deactivatePeerConnection`, as a demotion by the
+    /// governor does. It stops our hot clients. Our responders go on, so a node
+    /// that syncs from us is not cut off. No failure is counted. Protocols that
+    /// do not stop in time, or fail while stopping, end the connection; that is
+    /// a failure of the peer unless the governor asked for the demotion
+    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`).
     async fn settle_clean_ends(&mut self, peer_manager: &mut NodePeerManager) {
         let stopping: Vec<SocketAddr> = self
             .clean_ends
@@ -2772,36 +2649,43 @@ impl ConnectionLifecycleManager {
                 .iter_mut()
                 .find(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols());
             let Some((cid, conn)) = hot else {
-                self.clean_ends.remove(&addr);
+                // The connection with the hot protocols died and another one with
+                // this peer lives: the peer is warm on that.
+                if let Some(end) = self.clean_ends.remove(&addr) {
+                    let until = end
+                        .repromote_delay()
+                        .map(|delay| std::time::Instant::now() + delay);
+                    peer_manager.inner.finish_deactivation(&addr, until);
+                    self.candidate_chains.write().await.remove(&addr);
+                }
                 continue;
             };
             let Some(end) = self.clean_ends.get_mut(&addr) else {
                 continue;
             };
             if end.since.is_none() {
-                info!(%cid, "our ChainSync client gave up on the peer: hot -> warm, asked the other hot protocols to stop");
+                info!(%cid, result = ?end.result.get(), by_governor = end.by_governor, "hot -> warm: asked the hot protocols to stop");
                 peer_manager.inner.begin_deactivation(&addr);
             }
             let since = *end.since.get_or_insert_with(tokio::time::Instant::now);
             if conn.hot_protocols_ended() {
                 if end.all_are_done() && conn.stop_hot_protocols_and_recover().await {
                     info!(%cid, "hot -> warm complete, connection kept");
-                    let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..10.0);
-                    let delay = FORK_TOO_DEEP_REPROMOTE_DELAY + Duration::from_secs_f64(fuzz);
-                    peer_manager
-                        .inner
-                        .finish_deactivation(&addr, Some(std::time::Instant::now() + delay));
+                    let until = end
+                        .repromote_delay()
+                        .map(|delay| std::time::Instant::now() + delay);
+                    peer_manager.inner.finish_deactivation(&addr, until);
                     self.candidate_chains.write().await.remove(&addr);
-                    self.chainsync_drain_ok.remove(&addr);
                     self.clean_ends.remove(&addr);
                     continue;
                 }
             } else if since.elapsed() < DEACTIVATE_TIMEOUT {
                 continue;
             }
-            warn!(%cid, "the hot protocols did not stop cleanly, closing the connection");
+            let by_governor = end.by_governor;
+            warn!(%cid, by_governor, "the hot protocols did not stop cleanly, closing the connection");
             self.clean_ends.remove(&addr);
-            self.fail_peer(addr, peer_manager).await;
+            self.end_peer(addr, by_governor, peer_manager).await;
         }
     }
 
@@ -2816,14 +2700,15 @@ impl ConnectionLifecycleManager {
     /// # Failure accounting (#908)
     ///
     /// Everything this GC reaps died **unexpectedly**: every planned teardown
-    /// (`demote_to_warm` fallback, `demote_to_cold`, `ForgetPeer`, promotion
-    /// rollback, shutdown `drain_connections`) removes its connections from
-    /// `self.connections` synchronously before awaiting the shutdown, so a
-    /// connection can only still be in the map here if the remote closed it or
-    /// the mux errored.
+    /// (`demote_to_cold`, `ForgetPeer`, promotion rollback, shutdown
+    /// `drain_connections`) removes its connections from `self.connections`
+    /// synchronously before awaiting the shutdown, so a connection can only still
+    /// be in the map here if the remote closed it or the mux errored.
     ///
-    /// Such a death must therefore apply the same `peer_failed()` accounting as
-    /// a protocol-task failure report — exponential backoff via
+    /// A death while the governor demotes the peer counts no failure, like any
+    /// other failure of that demotion (see `end_peer`). Any other death must apply
+    /// the same `peer_failed()` accounting as a protocol-task failure report —
+    /// exponential backoff via
     /// `next_connect_after` plus the `MAX_COLD_PEER_FAILURES` forget policy.
     /// Previously this path called only `peer_disconnected()`, which drops the
     /// peer straight to Cold with **no** backoff, so `eligible_cold` re-offered
@@ -2851,41 +2736,60 @@ impl ConnectionLifecycleManager {
         info!(count = dead_cids.len(), "cleaning up dead connections");
 
         for cid in dead_cids {
-            let addr = cid.remote;
-
-            if let Some(mut conn) = self.take_connection(&cid) {
-                // Best-effort shutdown (mux is already dead, but clean up tasks).
-                conn.shutdown().await;
-            }
-
-            // Only update peer-manager state and clear candidate chain when the
-            // LAST connection to this remote dies. Otherwise the surviving
-            // duplex-pair connection still represents a live peer.
-            if !self.has_any_to(addr) {
-                peer_manager.mark_terminating(&addr);
-                {
-                    let mut chains = self.candidate_chains.write().await;
-                    chains.remove(&addr);
-                }
-                // #910: the bearer is gone, so the drain flag has nothing to
-                // authorise.
-                self.chainsync_drain_ok.remove(&addr);
-                self.clean_ends.remove(&addr);
-                // #908: an unexpected death IS a failed connection attempt —
-                // apply backoff + forget accounting, not a bare disconnect.
-                // `peer_failed` performs the Cold transition itself (and the
-                // forget, past MAX_COLD_PEER_FAILURES), so it subsumes
-                // `peer_disconnected`; the GSM deregistration that
-                // `peer_disconnected` also performs is issued explicitly first
-                // so it happens even when the peer is forgotten outright.
-                peer_manager.peer_disconnected(&addr);
-                peer_manager.peer_failed(&addr);
-                warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
-            } else {
-                warn!(%cid, "removed dead connection (peer still has another)");
-            }
+            self.connection_died(cid, peer_manager).await;
         }
         self.settle_clean_ends(peer_manager).await;
+    }
+
+    /// Remove a connection that died and settle what it leaves of its peer.
+    /// [`Self::settle_clean_ends`] has to follow.
+    async fn connection_died(&mut self, cid: ConnectionId, peer_manager: &mut NodePeerManager) {
+        let addr = cid.remote;
+
+        let mut was_hot = false;
+        if let Some(mut conn) = self.take_connection(&cid) {
+            was_hot = conn.has_hot_protocols();
+            // Best-effort shutdown (mux is already dead, but clean up tasks).
+            conn.shutdown().await;
+        }
+
+        // Only update peer-manager state and clear candidate chain when the
+        // LAST connection to this remote dies. Otherwise the surviving
+        // duplex-pair connection still represents a live peer.
+        if !self.has_any_to(addr) {
+            peer_manager.mark_terminating(&addr);
+            {
+                let mut chains = self.candidate_chains.write().await;
+                chains.remove(&addr);
+            }
+            let end = self.clean_ends.remove(&addr);
+            if end.is_some_and(|end| end.by_governor) {
+                self.note_lost_in_demotion(addr);
+                peer_manager.peer_disconnected(&addr);
+                info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
+                return;
+            }
+            // #908: an unexpected death IS a failed connection attempt —
+            // apply backoff + forget accounting, not a bare disconnect.
+            // `peer_failed` performs the Cold transition itself (and the
+            // forget, past MAX_COLD_PEER_FAILURES), so it subsumes
+            // `peer_disconnected`; the GSM deregistration that
+            // `peer_disconnected` also performs is issued explicitly first
+            // so it happens even when the peer is forgotten outright.
+            peer_manager.peer_disconnected(&addr);
+            peer_manager.peer_failed(&addr);
+            warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
+        } else {
+            warn!(%cid, was_hot, "removed dead connection (peer still has another)");
+            // Its hot protocols have ended with it, asked to or not:
+            // `settle_clean_ends` makes the peer warm on the other one.
+            // cardano-node can hold two connections with a peer as well, but
+            // its governor follows one of them; losing it makes the peer cold
+            // with a failure.
+            if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
+                end.stop.cancel();
+            }
+        }
     }
 
     /// Get the number of active physical connections.
@@ -3238,11 +3142,6 @@ impl ConnectionLifecycleManager {
     /// Delegates to [`super::sync::chainsync_client_task()`] which implements
     /// the full pipelined ChainSync protocol loop.
     fn make_chainsync_task(&mut self, addr: SocketAddr) -> ProtocolTaskFn {
-        // #910: fresh drain flag for THIS ChainSync instance. The task sets it
-        // only after draining its pipeline to zero and sending `MsgDone`;
-        // `demote_to_warm` consults it before reusing the mux.
-        let drain_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.chainsync_drain_ok.insert(addr, drain_ok.clone());
         let clean_end = CleanEnd::default();
         self.clean_ends.insert(addr, clean_end.clone());
         let candidate_chains = self.candidate_chains.clone();
@@ -3261,32 +3160,21 @@ impl ConnectionLifecycleManager {
         let gsm_snapshot_rx = self.gsm_snapshot_rx.clone();
         let lop_params = self.lop_params;
         let historicity_cutoff_secs = self.historicity_cutoff_secs;
-        let loe_enabled = self.loe_enabled;
         let csj = self.csj.clone();
         let peer_failure_tx = self.peer_failure_tx.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
 
-        Box::new(move |channel, cancel| {
+        Box::new(move |mut channel, cancel| {
             Box::pin(async move {
                 info!(%addr, "chainsync task started");
-                // CANCELLATION: Wrap the entire chainsync_client_task call in a
-                // select so that demotion (cancel.cancelled()) exits promptly even
-                // when the task is blocked on a bare channel.recv().await during
-                // the pre-loop intersection-finding phase (try_find_intersect).
-                // The main message loop already has per-recv cancel checks, but
-                // Phase 1/2 (build_known_points → try_find_intersect retries)
-                // do not — without this outer guard those awaits can block for
-                // the full spsDeactivateTimeout (5 s) if the peer is slow.
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "chainsync task cancelled before/during intersection");
-                        return;
-                    }
-                    r = super::sync::chainsync_client_task(
-                        channel,
+                // `cancel` drops the client where it stands, for a connection
+                // that is closed; `clean_end.stop` lets it get to its `Done`
+                // state.
+                let run = async {
+                    let end = super::sync::chainsync_client_task(
+                        &mut channel,
                         addr,
-                        candidate_chains,
+                        candidate_chains.clone(),
                         chain_db,
                         ledger_state,
                         ledger_view,
@@ -3297,7 +3185,7 @@ impl ConnectionLifecycleManager {
                         security_param,
                         active_slots_coeff,
                         metrics,
-                        cancel.clone(),
+                        clean_end.stop.clone(),
                         gsm_event_tx,
                         peer_manager,
                         peer_registry,
@@ -3305,34 +3193,48 @@ impl ConnectionLifecycleManager {
                         lop_params,
                         historicity_cutoff_secs,
                         csj,
-                        loe_enabled,
-                        drain_ok,
-                    ) => r
+                    )
+                    .await;
+                    // Before the drain, which can last until the peer's next
+                    // block: nothing may be selected from a candidate that no
+                    // client follows.
+                    candidate_chains.write().await.remove(&addr);
+                    let end = end?;
+                    super::sync::drain_pipeline_and_terminate(
+                        &mut channel,
+                        addr,
+                        end.outstanding,
+                        end.awaiting_since,
+                    )
+                    .await?;
+                    anyhow::Ok(end.result)
                 };
-                // Report any non-cancel failure to the peer manager so the
-                // governor can demote-and-re-promote the peer — without this,
-                // a chainsync death (bearer close, decode error, stale
-                // intersection) leaves the TCP connection up but no headers
-                // arriving (#499).  Matches keepalive/blockfetch pattern.
-                if let Err(e) = result {
-                    let kind = classify_chainsync_failure(&e);
-                    // `Unsuitable` (ChainSync intersection only at genesis — the
-                    // Haskell `ForkTooDeep` equivalent) is an EXPECTED outcome on
-                    // public networks (stale / wrong-chain relays), so log it at
-                    // INFO (≈ cardano-node `Notice`). Genuine faults stay WARN so
-                    // they are not drowned out.
-                    if kind == PeerFailureKind::Unsuitable {
-                        info!(%addr, error = %e, "chainsync ended: peer unsuitable (intersection only at genesis / ForkTooDeep) — demoting for backoff");
-                    } else {
-                        warn!(%addr, error = %e, "chainsync task failed");
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        debug!(%addr, "chainsync task cancelled");
+                        return;
                     }
-                    if kind == PeerFailureKind::Unsuitable {
+                    r = run => r
+                };
+                match result {
+                    Ok(result) => {
+                        info!(%addr, ?result, "chainsync ended");
+                        let _ = clean_end.result.set(result);
                         clean_end.one_is_done();
-                        clean_end.stop.cancel();
+                        if !clean_end.stop.is_cancelled() {
+                            clean_end.stop.cancel();
+                            // Only wakes `settle_clean_ends`, which goes by
+                            // `clean_end`.
+                            let _ =
+                                peer_failure_tx.try_send((addr, PeerFailureKind::Ended(result)));
+                        }
                     }
-                    if !cancel.is_cancelled() {
-                        // `Unsuitable` only wakes `settle_clean_ends`.
-                        let _ = peer_failure_tx.try_send((addr, kind));
+                    // Without a report the connection would stay up with no
+                    // headers arriving (#499).
+                    Err(e) => {
+                        warn!(%addr, error = %e, "chainsync task failed");
+                        let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
                     }
                 }
                 debug!(%addr, "chainsync task exiting");
@@ -4249,6 +4151,9 @@ impl ConnectionLifecycleManager {
                             }
 
                             for range_idx in 0..ranges.len() {
+                                if range_idx == next_req {
+                                    break; // no more was asked for
+                                }
                                 let peer = addr;
                                 let range_to_slot = match &ranges[range_idx].1 {
                                     CodecPoint::Specific(s, _) => *s,
@@ -4541,7 +4446,9 @@ impl ConnectionLifecycleManager {
                                 // it while we forward this range's blocks to the
                                 // apply loop below. Keeps `pipeline_window` requests
                                 // outstanding at all times (until the tail).
-                                if next_req < ranges.len() {
+                                // Not once asked to stop: what is in flight
+                                // is the last to wait for.
+                                if next_req < ranges.len() && !clean_end.stop.is_cancelled() {
                                     let (from, to, _est, _planned, _declared) = ranges[next_req].clone();
                                     let refill_req = BlockFetchClient::send_range_request(&mut channel, from, to);
                                     let refill_result = tokio::select! {
@@ -4658,7 +4565,10 @@ impl ConnectionLifecycleManager {
                             for h in &received_hashes {
                                 fetched_hashes.insert(*h);
                             }
-                            if received_hashes.len() < headers_to_fetch.len() {
+                            // Asked to stop, we did not ask for the rest ourselves.
+                            if received_hashes.len() < headers_to_fetch.len()
+                                && !clean_end.stop.is_cancelled()
+                            {
                                 info!(
                                     %addr,
                                     requested = headers_to_fetch.len(),
@@ -4991,17 +4901,14 @@ impl ConnectionLifecycleManager {
     /// `ConnectionState::DuplexConn` so subsequent governor decisions see it
     /// as a single connected peer.
     ///
-    /// ## Simultaneous open
+    /// ## The same addresses again
     ///
-    /// If an existing entry has the SAME `ConnectionId` as the incoming
-    /// inbound (only possible when both peers bind their outbound source
-    /// port to their listen port via SO_REUSEPORT, producing identical
-    /// `(local, remote)` tuples), the inbound wins and the existing entry is
-    /// shut down. Matches Haskell's `Overwritten` transition in
-    /// `Ouroboros.Network.ConnectionManager.Core.acquireOutboundConnectionImpl`,
-    /// which replaces the `ReservedOutboundState` slot with the inbound's
-    /// state. The losing outbound's `updateLocalAddr` returns `False` and
-    /// throws `ConnectionExists`, tearing down its socket.
+    /// An entry with the SAME `ConnectionId` is a connection that has died and
+    /// that [`Self::cleanup_dead_connections`] has not swept yet: TCP has one
+    /// connection for one pair of addresses. The peer has connected again from
+    /// the same port, which cardano-node and dugite both do (they bind the
+    /// listen port). The old one is settled as the sweep would have done, and
+    /// the peer starts as warm on the new one.
     ///
     /// # Errors
     ///
@@ -5019,15 +4926,12 @@ impl ConnectionLifecycleManager {
             remote: addr,
         };
 
-        // Simultaneous-open: same ConnectionId already present. Inbound wins
-        // (Haskell `Overwritten` transition). Shut the displaced connection
-        // down before inserting the new one.
-        if let Some(mut displaced) = self.take_connection(&cid) {
-            warn!(
-                %cid,
-                "simultaneous open detected — inbound wins, displacing existing connection"
-            );
-            displaced.shutdown().await;
+        // The peer cannot have two connections with the same addresses: the one
+        // we hold has died and was not swept yet.
+        if self.connections.contains_key(&cid) {
+            warn!(%cid, "inbound connection takes the place of a dead one with the same addresses");
+            self.connection_died(cid, peer_manager).await;
+            self.settle_clean_ends(peer_manager).await;
         }
 
         // Record handshake RTT for Prometheus metrics.
@@ -5967,12 +5871,12 @@ pub(crate) mod tests {
         assert_eq!(lc.connection_count(), 0);
     }
 
-    /// Same-ConnectionId collision (true simultaneous open with bound
-    /// listen-port outbound) overwrites the existing entry — matches
-    /// Haskell's `Overwritten` semantic. The lifecycle manager's
-    /// `register_inbound_connection` shuts down the displaced entry before
-    /// inserting; the HashMap-level invariant that same-CID inserts replace
-    /// is verified here as a structural prerequisite.
+    /// A connection with the ConnectionId of one we still hold takes its place
+    /// in the map. That is a peer that has connected again from the same port
+    /// after the old connection died, before the sweep: TCP has one connection
+    /// for one pair of addresses. `register_inbound_connection` settles the old
+    /// one like a dead one before it inserts the new one; this test covers only
+    /// the map.
     #[test]
     fn same_connection_id_hashmap_replaces_existing_entry() {
         use std::collections::hash_map::DefaultHasher;
@@ -6785,35 +6689,6 @@ pub(crate) mod tests {
             Err(mpsc::error::TryRecvError::Empty) => { /* expected */ }
             other => panic!("expected no peer_failure when cancelled, got {:?}", other),
         }
-    }
-
-    /// A `PeerUnsuitable` marker (ChainSync intersection only at genesis — the
-    /// Haskell `ForkTooDeep` equivalent) is an EXPECTED, routine peer-quality
-    /// outcome on public networks, not a fault. It must classify as
-    /// `Unsuitable` so it is logged at INFO (≈ cardano-node `Notice`) rather
-    /// than spamming WARN.
-    #[test]
-    fn classify_chainsync_failure_maps_peer_unsuitable_to_unsuitable() {
-        let err = anyhow::Error::new(PeerUnsuitable {
-            reason: "intersection only at genesis (block_no=4394795 > k=432)".to_string(),
-        });
-        assert_eq!(
-            classify_chainsync_failure(&err),
-            PeerFailureKind::Unsuitable,
-            "a PeerUnsuitable (ForkTooDeep) marker must classify as Unsuitable, not a fault"
-        );
-    }
-
-    /// Any other chainsync failure (bearer close, decode error, timeout) is a
-    /// genuine transport/protocol problem and must stay `Slow` (WARN).
-    #[test]
-    fn classify_chainsync_failure_maps_generic_error_to_slow() {
-        let err = anyhow::anyhow!("bearer read error: timeout");
-        assert_eq!(
-            classify_chainsync_failure(&err),
-            PeerFailureKind::Slow,
-            "a generic transport/decode error must classify as Slow"
-        );
     }
 
     // ── PeerFetchStatus / CandidateChainState status tracking ────────────────
@@ -7754,10 +7629,12 @@ pub(crate) mod tests {
     pub(crate) enum IntersectionOutcome {
         /// The client accepted the intersection and asked for headers.
         Streaming(dugite_network::codec::Point),
-        /// The client ended ChainSync and reported the peer unsuitable
-        /// (dugite's `ForkTooDeep`).
-        Unsuitable,
+        /// The client ended ChainSync without a failure.
+        Ended(ChainSyncClientResult),
     }
+
+    const FORK_TOO_DEEP: IntersectionOutcome =
+        IntersectionOutcome::Ended(ChainSyncClientResult::ForkTooDeep);
 
     /// Our chain is blocks `1..=our_len` (chain 0, slot = block number); blocks
     /// `1..=immutable_len` are in the ImmutableDB, the rest volatile, and the
@@ -7839,104 +7716,6 @@ pub(crate) mod tests {
         ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
         decodable: bool,
     ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
-        run_intersection_scenario_with(
-            false,
-            k,
-            our_len,
-            immutable_len,
-            shared,
-            peer_extra,
-            ledger,
-            decodable,
-        )
-        .await
-    }
-
-    /// [`run_intersection_against_peer`] with the Limit on Eagerness on.
-    async fn run_intersection_against_peer_with_loe(
-        k: u64,
-        our_len: u64,
-        immutable_len: u64,
-        shared: u64,
-        peer_extra: u64,
-    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
-        run_intersection_scenario_with(
-            true,
-            k,
-            our_len,
-            immutable_len,
-            shared,
-            peer_extra,
-            None,
-            false,
-        )
-        .await
-    }
-
-    /// The peer manager that the servers of `lc` read.
-    pub(crate) fn servers_peer_manager(
-        lc: &ConnectionLifecycleManager,
-    ) -> Arc<RwLock<NodePeerManager>> {
-        lc.peer_manager_for_servers.clone()
-    }
-
-    /// A lifecycle manager whose ChainSync client runs on these stores and
-    /// peer registry, with security parameter `k` and the LoE on or off.
-    /// Let the time pass that the hot protocols of `addr` have to stop.
-    pub(crate) fn use_up_the_deactivate_timeout(
-        lc: &mut ConnectionLifecycleManager,
-        addr: SocketAddr,
-    ) {
-        let end = lc.clean_ends.get_mut(&addr).expect("a clean end begun");
-        end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
-    }
-
-    /// Whether there is a candidate chain of `addr` to select from.
-    pub(crate) async fn has_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) -> bool {
-        lc.candidate_chains.read().await.contains_key(&addr)
-    }
-
-    pub(crate) fn lifecycle_on(
-        chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
-        ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
-        peer_registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
-        k: u64,
-        loe_enabled: bool,
-    ) -> (
-        ConnectionLifecycleManager,
-        mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
-    ) {
-        let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
-        lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
-            chain_db: chain_db.clone(),
-        });
-        lc.chain_db = chain_db;
-        lc.ledger_state = ledger_state;
-        lc.peer_registry = peer_registry;
-        lc.security_param = k;
-        lc.set_loe_enabled(loe_enabled);
-        (lc, failure_rx)
-    }
-
-    /// Give the blocks that the BlockFetch workers download to the test.
-    pub(crate) fn set_fetched_blocks_tx(
-        lc: &mut ConnectionLifecycleManager,
-        tx: mpsc::Sender<FetchedBlock>,
-    ) {
-        lc.fetched_blocks_tx = tx;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_intersection_scenario_with(
-        loe_enabled: bool,
-        k: u64,
-        our_len: u64,
-        immutable_len: u64,
-        shared: u64,
-        peer_extra: u64,
-        ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
-        decodable: bool,
-    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
         use dugite_network::codec::Point as CP;
         use dugite_primitives::block::{Point, Tip};
         use dugite_primitives::hash::Hash32;
@@ -7944,7 +7723,6 @@ pub(crate) mod tests {
 
         let (mut lc, mut failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
         lc.security_param = k;
-        lc.set_loe_enabled(loe_enabled);
         // The test manager's own ChainDB directory is already gone; give the
         // client one whose directory outlives the run.
         let db_dir = tempfile::tempdir().unwrap();
@@ -8007,6 +7785,112 @@ pub(crate) mod tests {
         .await;
         session.end().await;
         (offered, outcome)
+    }
+
+    /// Let the time pass that the hot protocols of `addr` have to stop.
+    pub(crate) fn use_up_the_deactivate_timeout(
+        lc: &mut ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) {
+        let end = lc.clean_ends.get_mut(&addr).expect("a clean end begun");
+        end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
+    }
+
+    /// Give the BlockFetch worker `n` headers of 5 MB blocks on top of `parent`, our
+    /// tip, where the peer's ChainSync client follows it.
+    /// Two of them do not fit into one range.
+    pub(crate) async fn announce_big_blocks(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+        parent: (u64, [u8; 32]),
+        n: u8,
+    ) {
+        let (slot, mut prev) = parent;
+        let candidate = lc.peer_registry.get(&addr).expect("ChainSync runs");
+        let our_length = lc.chain_db.read().await.get_tip_info().unwrap().2 .0;
+        let mut chains = lc.candidate_chains.write().await;
+        let state = chains.entry(addr).or_default();
+        for i in 1..=n {
+            let hash = [i; 32];
+            state.pending_headers.push(PendingHeader {
+                slot: slot + u64::from(i),
+                hash,
+                header_cbor: vec![],
+                body_size: Some(5_000_000),
+                prev_hash: Some(prev),
+            });
+            candidate.on_roll_forward(crate::genesis_peer_state::FragEntry {
+                slot: slot + u64::from(i),
+                hash,
+                block_no: our_length + u64::from(i),
+            });
+            prev = hash;
+        }
+    }
+
+    /// Rollbacks counted after a peer's first one.
+    pub(crate) fn rollbacks_counted(lc: &ConnectionLifecycleManager) -> u64 {
+        let count = &lc.metrics.chainsync_rollback_messages;
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the active slots coefficient and turn CSJ on.
+    pub(crate) fn set_active_slots_and_csj(
+        lc: &mut ConnectionLifecycleManager,
+        active_slots_coeff: (u64, u64),
+        csj: Arc<crate::csj::CsjRegistry>,
+    ) {
+        lc.active_slots_coeff = active_slots_coeff;
+        lc.csj = Some(csj);
+    }
+
+    /// The peer manager that the servers of `lc` read.
+    pub(crate) fn servers_peer_manager(
+        lc: &ConnectionLifecycleManager,
+    ) -> Arc<RwLock<NodePeerManager>> {
+        lc.peer_manager_for_servers.clone()
+    }
+
+    /// Whether there is a candidate chain of `addr` to select from.
+    pub(crate) async fn has_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) -> bool {
+        lc.candidate_chains.read().await.contains_key(&addr)
+    }
+
+    /// A lifecycle manager whose ChainSync client runs on these stores and
+    /// peer registry, with security parameter `k`.
+    pub(crate) fn lifecycle_on(
+        chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
+        ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
+        peer_registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
+        k: u64,
+    ) -> (
+        ConnectionLifecycleManager,
+        mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+    ) {
+        let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
+            chain_db: chain_db.clone(),
+        });
+        lc.chain_db = chain_db;
+        lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::ledger_view::LedgerView::from_state(
+                &ledger_state
+                    .try_read()
+                    .expect("nobody else has the ledger yet"),
+            ),
+        ));
+        lc.ledger_state = ledger_state;
+        lc.peer_registry = peer_registry;
+        lc.security_param = k;
+        (lc, failure_rx)
+    }
+
+    /// Give the blocks that the BlockFetch workers download to the test.
+    pub(crate) fn set_fetched_blocks_tx(
+        lc: &mut ConnectionLifecycleManager,
+        tx: mpsc::Sender<FetchedBlock>,
+    ) {
+        lc.fetched_blocks_tx = tx;
     }
 
     /// A ChainSync client session the test peer keeps open.
@@ -8106,8 +7990,10 @@ pub(crate) mod tests {
                     f = failure_rx.recv() => {
                         let (a, kind) = f.expect("failure channel open");
                         assert_eq!(a, addr);
-                        assert_eq!(kind, PeerFailureKind::Unsuitable, "unexpected failure kind");
-                        return IntersectionOutcome::Unsuitable;
+                        let PeerFailureKind::Ended(result) = kind else {
+                            panic!("the peer was reported as failed: {kind:?}");
+                        };
+                        return IntersectionOutcome::Ended(result);
                     }
                     m = egress_rx.recv(), if egress_open => {
                         // The channel closes when the task ends; its failure
@@ -8220,7 +8106,7 @@ pub(crate) mod tests {
     async fn chainsync_fork_deeper_than_k_is_fork_too_deep() {
         // No ImmutableDB: the peer shares only Origin.
         let (_, outcome) = run_intersection_against_peer(40, 100, 0, 59, 60).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
         // Blocks 1..=10 immutable: the peer shares our immutable tip, below the
         // k window. Its chain cannot be switched to.
         let (offered, outcome) = run_intersection_against_peer(40, 100, 10, 59, 60).await;
@@ -8231,72 +8117,54 @@ pub(crate) mod tests {
             )),
             "the immutable tip is still offered: {offered:?}"
         );
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
     }
 
-    /// #552 is kept: a peer BEHIND our k window, whose tip is on our chain,
-    /// still intersects at our immutable tip and is followed.
+    /// A peer BEHIND our k window ends its ChainSync as in Haskell, although its
+    /// tip is on our chain: Haskell offers only the window (Client.hs
+    /// L1056-1064) and terminates on `MsgIntersectNotFound` (L1079-1081), in
+    /// Praos mode as in Genesis mode.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_peer_behind_the_k_window_is_still_followed() {
-        use dugite_network::codec::Point as CP;
+    async fn chainsync_ends_with_a_peer_behind_the_k_window() {
         let (_, outcome) = run_intersection_against_peer(40, 100, 10, 30, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
-        );
-    }
-
-    /// With the Limit on Eagerness on, a peer BEHIND our k window ends its
-    /// ChainSync as in Haskell, although its tip is on our chain: Haskell
-    /// offers only the window (Client.hs L1056-1064) and terminates on
-    /// `MsgIntersectNotFound` (L1077-1079). Kept, its fragment never reaches our
-    /// immutable tip and holds the Genesis LoE there. Praos mode keeps #552
-    /// (the test above).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_with_the_loe_on_ends_a_peer_behind_the_k_window() {
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 10, 30, 0).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
         // Its tip at our immutable tip, below the window (50 volatile blocks).
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 50, 0).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
-    }
-
-    /// With the Limit on Eagerness on, a peer whose intersection is in our k
-    /// window is followed as before: a fork 15 deep, a peer behind us within
-    /// the window, and a peer at our immutable tip when the window reaches it
-    /// (at most k volatile blocks, so the anchor is offered, as in Haskell).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_with_the_loe_on_follows_a_peer_within_the_k_window() {
-        use dugite_network::codec::Point as CP;
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 316, 0, 301, 22).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(295, *fork_test_hash(0, 295).as_bytes()))
-        );
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 95, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(95, *fork_test_hash(0, 95).as_bytes()))
-        );
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 80, 50, 50, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
-    }
-
-    /// A peer behind us whose tip is in the ImmutableDB (not the VolatileDB)
-    /// intersects at our immutable tip and is followed: its tip is on our chain.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_peer_behind_with_tip_in_immutable_db_is_followed() {
-        use dugite_network::codec::Point as CP;
-        // Blocks 1..=50 immutable, 51..=100 volatile; the peer's chain ends
-        // at our immutable tip, block 50.
         let (_, outcome) = run_intersection_against_peer(40, 100, 50, 50, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
+        assert_eq!(outcome, FORK_TOO_DEEP);
+    }
+
+    /// A peer whose intersection is in our k window is followed: a fork 15 deep,
+    /// a peer behind us within the window, and a peer at our immutable tip when
+    /// the window reaches it (at most k volatile blocks, so the anchor is
+    /// offered, as in Haskell).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_follows_a_peer_within_the_k_window() {
+        use dugite_network::codec::Point as CP;
+        for (our_len, immutable_len, shared, peer_extra, at) in [
+            (316, 0, 301, 22, 295),
+            (100, 50, 95, 0, 95),
+            (80, 50, 50, 0, 50),
+        ] {
+            let (_, outcome) =
+                run_intersection_against_peer(40, our_len, immutable_len, shared, peer_extra).await;
+            assert_eq!(
+                outcome,
+                IntersectionOutcome::Streaming(CP::Specific(at, *fork_test_hash(0, at).as_bytes()))
+            );
+        }
+    }
+
+    /// In the two states where our ledger is recovering, a peer that has nothing
+    /// beyond our own chain cannot help it, and is held to the k window too: the
+    /// ledger behind the immutable tip, and the ledger off the stored chain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_ends_with_a_peer_behind_the_window_while_the_ledger_recovers() {
+        let behind = Some((30, fork_test_hash(0, 30), 30));
+        let (_, outcome) = run_intersection_scenario(40, 100, 50, 50, 0, behind, false).await;
+        assert_eq!(outcome, FORK_TOO_DEEP);
+        let diverged = Some((50, fork_test_hash(9, 50), 50));
+        let (_, outcome) = run_intersection_scenario(40, 100, 10, 30, 0, diverged, true).await;
+        assert_eq!(outcome, FORK_TOO_DEEP);
     }
 
     /// #927 state: the ledger (block 30) is behind the immutable tip (block 50)
@@ -9444,6 +9312,20 @@ mod forecast_horizon_intake_tests {
         }
     }
 
+    /// What the client of `addr` tells the Genesis rules about its peer. Its
+    /// server must not have answered yet, so that the client is still running.
+    pub(super) async fn registered(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) -> Arc<crate::genesis_peer_state::PeerChainState> {
+        loop {
+            if let Some(state) = lc.peer_registry.get(&addr) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Run one ChainSync session against the endless peer until intake stops
     /// growing, and return the highest header slot it accepted.
     async fn highest_accepted_slot(lc: &mut ConnectionLifecycleManager, addr: SocketAddr) -> u64 {
@@ -9458,20 +9340,15 @@ mod forecast_horizon_intake_tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let served = Arc::new(AtomicUsize::new(0));
-        let server = tokio::spawn(serve_endless_headers(egress_rx, ingress_tx, served));
         let cancel = CancellationToken::new();
         let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        let state = registered(lc, addr).await;
+        let server = tokio::spawn(serve_endless_headers(egress_rx, ingress_tx, served));
 
-        let accepted = |lc: &ConnectionLifecycleManager| {
-            let chains = lc.candidate_chains.clone();
-            async move {
-                chains
-                    .read()
-                    .await
-                    .get(&addr)
-                    .and_then(|c| c.pending_headers.last().map(|h| h.slot))
-                    .unwrap_or(0)
-            }
+        // Not from the candidate chain, which is gone when the client ends.
+        let accepted = || match state.fragment_snapshot().head_slot() {
+            crate::genesis_peer_state::WithOrigin::At(slot) => slot,
+            crate::genesis_peer_state::WithOrigin::Origin => 0,
         };
         // Intake is done when the highest accepted slot has not moved for a
         // while; give up after a generous deadline.
@@ -9480,7 +9357,7 @@ mod forecast_horizon_intake_tests {
         let mut still_since = std::time::Instant::now();
         while std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let now = accepted(lc).await;
+            let now = accepted();
             if now != last {
                 last = now;
                 still_since = std::time::Instant::now();
@@ -9642,6 +9519,18 @@ mod byron_intake_tests {
         apply: bool,
         want: usize,
     ) -> Vec<u64> {
+        session_with(lc, addr, headers, apply, want, &Default::default()).await
+    }
+
+    /// [`session`], leaving what the client accepted in `state`.
+    async fn session_with(
+        lc: &mut ConnectionLifecycleManager,
+        addr: SocketAddr,
+        headers: Vec<Vec<u8>>,
+        apply: bool,
+        want: usize,
+        state: &std::sync::OnceLock<Arc<crate::genesis_peer_state::PeerChainState>>,
+    ) -> Vec<u64> {
         let (egress_tx, egress_rx) = mpsc::channel::<(u16, Direction, Bytes)>(1024);
         let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(1024);
         let channel = MuxChannel::new(
@@ -9652,9 +9541,10 @@ mod byron_intake_tests {
             64 * 1024,
             Arc::new(AtomicUsize::new(0)),
         );
-        let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let cancel = CancellationToken::new();
         let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        let _ = state.set(super::forecast_horizon_intake_tests::registered(lc, addr).await);
+        let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let chains = lc.candidate_chains.clone();
         let tip_tx = lc.ledger_tip_slot_tx.clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
@@ -9732,19 +9622,16 @@ mod byron_intake_tests {
             lc.peer_failure_tx = failure_tx;
             Arc::make_mut(&mut lc.consensus_seed).set_checkpoints(checkpoints);
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let state = std::sync::OnceLock::new();
             let reported = tokio::select! {
                 r = failures.recv() => r,
-                slots = session(&mut lc, addr, headers.clone(), true, all.len()) => {
+                slots = session_with(&mut lc, addr, headers.clone(), true, all.len(), &state) => {
                     panic!("header {bad} did not end the session: {} accepted", slots.len())
                 }
             };
             assert_eq!(reported.expect("the peer is reported").0, addr);
-            let accepted = lc
-                .candidate_chains
-                .read()
-                .await
-                .get(&addr)
-                .map_or(0, |c| c.pending_headers.len());
+            // Not from the candidate chain, which is gone when the client ends.
+            let accepted = state.get().unwrap().fragment_snapshot().len();
             assert_eq!(accepted, bad, "only what came before header {bad}");
         }
     }

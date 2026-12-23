@@ -92,6 +92,8 @@ impl Follower {
             follower.recv().await,
             ChainSyncMessage::MsgIntersectFound { .. }
         ));
+        // The first reply after an intersection is a rollback to it.
+        assert_eq!(follower.next().await, Reply::Back(wire(at)));
         follower
     }
 
