@@ -2919,6 +2919,7 @@ mod tests {
                 Ok(())
             }
         }
+        crate::test_log::keep_callsites_live();
         let log = Log::default();
         let to = log.clone();
         let _guard = tracing::subscriber::set_default(
