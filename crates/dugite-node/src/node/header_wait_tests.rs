@@ -12,11 +12,12 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use tokio_util::sync::CancellationToken;
 
+use super::connection_lifecycle::PendingHeader;
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
 use super::header_shadow::{HeaderShadow, PeerShadow};
 use super::header_shadow_tests::{at, chain, header_of, send, session, sibling, tagged};
-use super::header_wait::{wait_for_header, Gate, OWN_CHAIN_STALL};
+use super::header_wait::{wait_for_header, Gate, Tips, OWN_CHAIN_STALL};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
 
@@ -37,6 +38,7 @@ async fn wait(peer: &mut PeerShadow, slot: u64, cancel: &CancellationToken) -> G
         SlotNo(slot),
         Utc::now(),
         Utc::now,
+        None,
         cancel,
         pending(),
     )
@@ -122,6 +124,7 @@ async fn the_wait_ends_on_a_cancel_and_on_a_closed_connection() {
             SlotNo(end),
             Utc::now(),
             Utc::now,
+            None,
             &cancel,
             channel.closed(),
         ));
@@ -156,6 +159,90 @@ async fn a_peer_with_nothing_better_does_not_wait() {
     assert_eq!(over(&mut waiting).await, Some(Gate::TooSparse));
 }
 
+/// Two different chains of one length: `preferCandidate` decides, with our tip first.
+/// Within five slots the lower VRF output is the better one, further apart neither is
+/// (`RestrictedVRFTiebreaker 5`). A peer that is no better than ours does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_is_decided_as_in_chain_selection() {
+    // Which of the blocks 2 on our first one is ours, and which the peer's.
+    for (ours, theirs) in [
+        ("early", "near"),
+        ("near", "early"),
+        ("early", "far"),
+        ("far", "early"),
+    ] {
+        let (mut h, tip, _) = node().await;
+        let _queue = h.node.header_shadow.without_thread();
+        let (early, _) = won_block(&h, CONWAY, tip.0 + 1, 2, tip.1).await;
+        let from = |name| match name {
+            "early" => early.0,
+            "near" => early.0 + 1,
+            _ => early.0 + 6,
+        };
+        let (our_point, our_block) = won_block(&h, CONWAY, from(ours), 2, tip.1).await;
+        let (their_point, their_block) = won_block(&h, CONWAY, from(theirs), 2, tip.1).await;
+        let apart = our_point.0.abs_diff(their_point.0);
+        let near = ours == "near" || theirs == "near";
+        assert!(
+            if near {
+                (1..=5).contains(&apart)
+            } else {
+                apart > 5
+            },
+            "control: {apart}"
+        );
+        h.deliver(&our_block).await;
+        assert_eq!(
+            h.ledger_tip_point().await,
+            at(our_point),
+            "control: it applies"
+        );
+        let [our_header, their_header] = [&our_block, &their_block].map(|b| conway_wire_header(b));
+        let output = |wrapped| header_of(wrapped).vrf_result.output;
+        let better = near && output(&their_header) < output(&our_header);
+
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let tips = Tips {
+            chain_db: h.node.chain_db.clone(),
+            candidates: Arc::default(),
+        };
+        let mut peer = session(&h, &at(tip));
+        send(&mut peer, &their_header);
+        // First without the peer's header: nothing decides, so it waits.
+        for (known, waits) in [(false, true), (true, better)] {
+            if known {
+                let header = PendingHeader {
+                    slot: their_point.0,
+                    hash: *their_point.1.as_bytes(),
+                    header_cbor: their_header.clone(),
+                    body_size: None,
+                    prev_hash: None,
+                };
+                let mut candidates = tips.candidates.write().await;
+                candidates.entry(addr).or_default().pending_headers = vec![header];
+            }
+            let cancel = CancellationToken::new();
+            let slot = SlotNo(tip.0 + 1 + WINDOW);
+            let mut waiting = Box::pin(wait_for_header(
+                &mut peer,
+                addr,
+                slot,
+                Utc::now(),
+                Utc::now,
+                Some(&tips),
+                &cancel,
+                pending(),
+            ));
+            let expected = (!waits).then_some(Gate::TooSparse);
+            assert_eq!(
+                over(&mut waiting).await,
+                expected,
+                "{ours}, {theirs}, {known}"
+            );
+        }
+    }
+}
+
 fn onset(h: &Harness, slot: u64) -> DateTime<Utc> {
     let start = &h.node.shelley_genesis.as_ref().unwrap().system_start;
     let start = DateTime::parse_from_rfc3339(start).unwrap();
@@ -185,6 +272,7 @@ async fn an_early_header_is_refused_or_waits_for_its_slot() {
             SlotNo(slot),
             onset - ms(early),
             || onset - ms(clock),
+            None,
             &cancel,
             pending(),
         ));

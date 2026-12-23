@@ -6,21 +6,28 @@
 //! question again. The caller pauses the Limit on Patience meanwhile. No lock is
 //! held over a wait.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dugite_ledger::state::header_state::HeaderTip;
 use dugite_primitives::era::Era;
 use dugite_primitives::time::SlotNo;
+use dugite_storage::ChainDB;
+use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use super::connection_lifecycle::CandidateChainState;
 use super::early_header::{judge_arrival, wait_for_onset, Arrival, Waited};
 use super::header_check::Wait;
 use super::header_shadow::{PeerShadow, Standing, Unplaced};
+use super::plausible_candidate::view_of_pending;
 
 /// How long our own chain may stand still while a header waits for something that
 /// only we can supply. Haskell has no such wait.
@@ -53,28 +60,61 @@ pub(crate) enum Gate {
     Closed,
 }
 
+/// Where the headers of the two tips are, for chains of equal length.
+pub(crate) struct Tips {
+    pub chain_db: Arc<RwLock<ChainDB>>,
+    pub candidates: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
+}
+
+impl Tips {
+    /// Whether we would switch from the block `ours` to `peer`'s header `theirs`.
+    /// `None` when one of them is not at hand.
+    async fn prefers(&self, ours: HeaderTip, peer: SocketAddr, theirs: HeaderTip) -> Option<bool> {
+        let pending = self.candidates.read().await.get(&peer).and_then(|c| {
+            view_of_pending(
+                &c.pending_headers,
+                theirs.hash.as_bytes(),
+                theirs.block_no.0,
+            )
+        });
+        let db = self.chain_db.read().await;
+        let theirs = pending.or_else(|| db.read_volatile_view(&theirs.hash))?;
+        Some(db.read_volatile_view(&ours.hash)?.prefers(&theirs))
+    }
+}
+
 /// `checkPreferTheirsOverOurs` (`Client.hs` L1840-1857): `shouldSwitch $
 /// preferAnchoredCandidate ourFrag theirFrag`, which compares the two tips by
 /// `preferCandidate` (`Util/AnchoredFragment.hs` L197-203).
 ///
-/// TODO: ask `SelectView::prefers`, with our tip as `self`, once it is on main, and
-/// before the check is enforced. Until then the tie-breaker is missing: at the same
-/// block number the answer is yes unless it is the same block, so the header waits
-/// until our chain has one block more where cardano-node may end the session.
-fn could_be_better(theirs: Option<HeaderTip>, ours: Option<HeaderTip>) -> bool {
-    let number = |t: Option<HeaderTip>| t.map(|t| t.block_no);
-    number(theirs) > number(ours)
-        || (number(theirs) == number(ours) && theirs.map(|t| t.hash) != ours.map(|t| t.hash))
+/// A tie that cannot be decided counts as better: the header waits, and nobody is
+/// blamed for what we do not have.
+async fn better_than_ours(standing: &Standing, peer: SocketAddr, tips: Option<&Tips>) -> bool {
+    let (theirs, ours) = match (standing.theirs, standing.ours) {
+        (Some(theirs), Some(ours)) => (theirs, ours),
+        (theirs, _) => return theirs.is_some(),
+    };
+    match theirs.block_no.cmp(&ours.block_no) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal if theirs.hash == ours.hash => false,
+        Ordering::Equal => match tips {
+            Some(tips) => tips.prefers(ours, peer, theirs).await.unwrap_or(true),
+            None => true,
+        },
+    }
 }
 
 /// `checkTime` for a header at `slot` that arrived at `arrived`, the next one on
-/// `peer`'s chain. `now` reads the clock.
+/// `peer`'s chain. `now` reads the clock. Without `tips` every tie is undecided.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_for_header(
     peer: &mut PeerShadow,
     addr: SocketAddr,
     slot: SlotNo,
     arrived: DateTime<Utc>,
     now: impl Fn() -> DateTime<Utc>,
+    tips: Option<&Tips>,
     cancel: &CancellationToken,
     closed: impl Future<Output = ()>,
 ) -> Gate {
@@ -111,7 +151,7 @@ pub(crate) async fn wait_for_header(
                     Ok(due) if timed => return Gate::Ready { due },
                     // The horizon of the times is at or past the forecast range.
                     Ok(_) | Err(Wait::ForecastRange) => {
-                        if !could_be_better(standing.theirs, standing.ours) {
+                        if !better_than_ours(&standing, addr, tips).await {
                             return Gate::TooSparse;
                         }
                         ("the slot is past the forecast range", true)
@@ -179,8 +219,9 @@ mod tests {
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::BlockNo;
 
-    #[test]
-    fn only_a_longer_chain_or_a_tie_can_be_better() {
+    /// Without the headers a tie is undecided, and counts as better.
+    #[tokio::test]
+    async fn only_a_longer_chain_or_a_tie_can_be_better() {
         let tip = |number: u64, hash: u8| {
             Some(HeaderTip {
                 slot: SlotNo(7),
@@ -197,8 +238,15 @@ mod tests {
             (None, tip(0, 1), false),
             (None, None, false),
         ] {
+            let standing = Standing {
+                intersection: None,
+                era: Ok(None),
+                ours,
+                theirs,
+            };
+            let peer = "127.0.0.1:1".parse().unwrap();
             assert_eq!(
-                could_be_better(theirs, ours),
+                better_than_ours(&standing, peer, None).await,
                 expected,
                 "{theirs:?} {ours:?}"
             );

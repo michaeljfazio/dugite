@@ -5331,6 +5331,10 @@ pub(crate) async fn chainsync_client_task(
     drop(our_part);
     let mut shadow =
         super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
+    let tips = super::header_wait::Tips {
+        chain_db: Arc::clone(&chain_db),
+        candidates: Arc::clone(&candidate_chains),
+    };
     shadow.anchor(&from_codec_point(&intersection));
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
@@ -5731,6 +5735,7 @@ pub(crate) async fn chainsync_client_task(
                                 dugite_primitives::time::SlotNo(slot),
                                 arrived,
                                 chrono::Utc::now,
+                                Some(&tips),
                                 &cancel,
                                 channel.closed(),
                             )
