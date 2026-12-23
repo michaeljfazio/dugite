@@ -1811,6 +1811,149 @@ async fn a_damaged_store_with_no_paired_snapshot_replays_from_genesis_when_probe
     );
 }
 
+/// No file handle left to open the store with: the node takes the route that
+/// refuses to start, which moves, restores and wipes nothing, and says what to
+/// do about it.
+#[cfg(unix)]
+#[test]
+fn a_store_no_file_handle_is_left_for_is_refused_not_repaired() {
+    let e = std::io::Error::from_raw_os_error(libc::EMFILE).into();
+    assert_eq!(
+        super::classify_store_open_failure(&e),
+        super::StoreOpenFailure::Locked
+    );
+    let msg = super::Node::utxo_store_locked_error(std::path::Path::new("utxo-store"), &e, true)
+        .to_string();
+    assert!(msg.contains("ulimit -n"), "{msg}");
+    assert!(!msg.contains("locked"), "{msg}");
+}
+
+/// Give every snapshot of the store in `image`, and the live store, `runs` run
+/// files. The contents of the snapshots stay as they are.
+#[cfg(unix)]
+fn spread_over_runs(image: &std::path::Path, runs: usize) {
+    use dugite_lsm::{Key, LsmConfig, LsmTree};
+    let config = LsmConfig {
+        size_ratio: usize::MAX, // never compacts
+        ..LsmConfig::default()
+    };
+    let store = image.join("db").join("utxo-store");
+    let mut tree = LsmTree::open(&store, config).expect("open");
+    let names = tree.list_snapshots();
+    assert!(!names.is_empty(), "control: the store has a snapshot");
+    for name in names {
+        let label = tree.snapshot_label(&name).expect("label");
+        tree.restore_from_snapshot(&name).expect("restore");
+        let (key, value) = tree
+            .range(&Key::from([0; 1]), &Key::from([0xFF; 64]))
+            .expect("range")
+            .next()
+            .expect("control: the snapshot has an entry");
+        for _ in 0..runs {
+            tree.insert(&key, &value).expect("insert");
+            tree.flush().expect("flush");
+        }
+        tree.save_snapshot(&name, &label).expect("save");
+    }
+    drop(tree);
+    assert!(live_run_files(image).len() >= runs, "control");
+}
+
+/// Start a node on `image` in a process of its own that may open `more` files
+/// beyond the ones it starts with, and return why it did not start.
+#[cfg(unix)]
+fn start_with_handles(image: &std::path::Path, more: usize) -> String {
+    let child = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", "--nocapture", "--include-ignored"])
+        .arg("node::utxo_pairing_tests::a_start_with_few_file_handles_child")
+        .env(FEW_HANDLES_IMAGE, image)
+        .env(FEW_HANDLES_MORE, more.to_string())
+        .output()
+        .expect("child");
+    let out = String::from_utf8_lossy(&child.stdout).into_owned();
+    let err = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{out}{err}");
+    let refused = out
+        .lines()
+        .find_map(|l| l.split_once("REFUSED: "))
+        .unwrap_or_else(|| panic!("the node started with {more} handles: {out}{err}"));
+    refused.1.to_string()
+}
+
+#[cfg(unix)]
+const FEW_HANDLES_IMAGE: &str = "DUGITE_TEST_FEW_HANDLES_IMAGE";
+#[cfg(unix)]
+const FEW_HANDLES_MORE: &str = "DUGITE_TEST_FEW_HANDLES_MORE";
+
+/// The process [`start_with_handles`] runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by the file handle tests in a process of its own"]
+async fn a_start_with_few_file_handles_child() {
+    let Some(image) = std::env::var_os(FEW_HANDLES_IMAGE) else {
+        return;
+    };
+    let more: u64 = std::env::var(FEW_HANDLES_MORE)
+        .expect("set together")
+        .parse()
+        .expect("a number");
+    let open = std::fs::read_dir("/dev/fd").expect("/dev/fd").count() as u64;
+    let limit = libc::rlimit {
+        rlim_cur: open + more,
+        rlim_max: open + more,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the whole call.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(set, 0, "setrlimit: {}", std::io::Error::last_os_error());
+    if let Err(e) = super::era_tag_tests::try_build_node(std::path::Path::new(&image), lsm()) {
+        println!("REFUSED: {}", e.to_string().replace('\n', " "));
+    }
+}
+
+/// A start that really runs out of file handles on the store, whole or
+/// damaged, changes neither the store nor the ledger snapshots, and says what
+/// to do. With enough handles the same database starts and recovers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_without_enough_file_handles_changes_nothing() {
+    const RUNS: usize = 100;
+    for damaged in [false, true] {
+        let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+        spread_over_runs(c.image.path(), RUNS);
+        if damaged {
+            damage_live_manifest(c.image.path());
+        }
+        let db = c.image.path().join("db");
+        let before = store_and_snapshots(&db);
+        let msg = start_with_handles(c.image.path(), RUNS - 20);
+        assert!(msg.contains("ulimit -n"), "damaged={damaged}: {msg}");
+        assert_untouched(&before, &store_and_snapshots(&db), "store and snapshots");
+        assert!(
+            !db.join("utxo-store").join("RESTORE-IN-PROGRESS").exists(),
+            "damaged={damaged}: no restore began"
+        );
+        let o = restart_and_replay(&c).await;
+        assert_recovered(&c, &o);
+    }
+}
+
+/// There are file handles for the store, but not for its snapshot beside it,
+/// as the restore at start needs. The node must not advise to delete a database
+/// that a higher limit starts from.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_at_start_without_enough_file_handles_asks_for_more() {
+    const RUNS: usize = 100;
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    spread_over_runs(c.image.path(), RUNS);
+    let msg = start_with_handles(c.image.path(), RUNS + RUNS / 2);
+    assert!(msg.contains("ulimit -n"), "{msg}");
+    assert!(msg.contains("restore"), "{msg}");
+    assert!(!msg.to_lowercase().contains("delete"), "{msg}");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
 /// A live session holds the store: the size probe must not read that as
 /// "unusable", set the snapshots aside and wipe the store out from under it.
 #[tokio::test(flavor = "multi_thread")]

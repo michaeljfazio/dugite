@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::fault::{point, Step};
@@ -42,7 +43,7 @@ pub fn find_compaction_level(levels: &[Level], size_ratio: usize) -> Option<usiz
 pub struct CompactParams<'a> {
     pub active_dir: &'a Path,
     pub levels: &'a [Level],
-    pub runs: &'a HashMap<u64, Run>,
+    pub runs: &'a HashMap<u64, Arc<Run>>,
     /// The id of the merged run.
     pub new_id: u64,
     pub page_size: usize,
@@ -222,7 +223,7 @@ mod tests {
             ];
             let run = Run::write(&active_dir, next_run_id, &entries, 4096, 10).unwrap();
             levels[0].add_run(next_run_id);
-            runs.insert(next_run_id, run);
+            runs.insert(next_run_id, Arc::new(run));
             next_run_id += 1;
         }
 

@@ -4521,6 +4521,9 @@ pub enum LedgerError {
     InvalidTransaction(String),
     #[error("Epoch transition error: {0}")]
     EpochTransition(String),
+    /// The attached UTxO store could not be put back to one of its snapshots.
+    #[error("Failed to restore UTxO store snapshot: {0}")]
+    UtxoStoreRestore(crate::utxo_store::UtxoStoreError),
     #[error("Invalid protocol parameter: {0}")]
     InvalidProtocolParam(String),
     /// The `is_valid` tag of a block transaction contradicts the Plutus

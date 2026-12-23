@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 
@@ -22,6 +23,7 @@ use crate::fault::{point, Step};
 use crate::key::Key;
 use crate::level::Level;
 use crate::memtable::MemTable;
+use crate::read_view::{lookup, scan, RangeIter, ReadView};
 use crate::run::{run_file_id, sync_dir, Run};
 use crate::session_lock::SessionLock;
 use crate::snapshot::{self, SnapshotMetadata};
@@ -108,7 +110,7 @@ pub struct LsmTree {
     /// Write-ahead log writer.
     wal: WalWriter,
     /// On-disk sorted runs, keyed by run ID.
-    runs: HashMap<u64, Run>,
+    runs: HashMap<u64, Arc<Run>>,
     /// Level structure (which runs at which level).
     levels: Vec<Level>,
     /// Next run ID to allocate.
@@ -128,6 +130,10 @@ pub struct LsmTree {
     /// Test-only: simulate a process crash at this point of a compaction.
     #[cfg(test)]
     crash_at: Option<CrashPoint>,
+    /// Test-only: a compaction waits here twice, once its inputs are merged
+    /// and before their files are deleted, with the page cache locked.
+    #[cfg(test)]
+    pub(crate) hold_compaction: Option<Arc<std::sync::Barrier>>,
 }
 
 /// Where a test simulates a process crash during `maybe_compact`.
@@ -210,6 +216,8 @@ impl LsmTree {
             restoring: false,
             #[cfg(test)]
             crash_at: None,
+            #[cfg(test)]
+            hold_compaction: None,
         };
         if manifest_absent {
             // Written now, so that a manifest which is gone LATER is
@@ -310,7 +318,7 @@ impl LsmTree {
             levels[level_num].add_run(run_id);
 
             let run = Run::open(&active_dir, run_id, config.page_size)?;
-            runs.insert(run_id, run);
+            runs.insert(run_id, Arc::new(run));
         }
 
         if levels.is_empty() {
@@ -337,6 +345,8 @@ impl LsmTree {
             restoring: false,
             #[cfg(test)]
             crash_at: None,
+            #[cfg(test)]
+            hold_compaction: None,
         };
 
         // Make the restored state the durable one. The WAL goes first (its
@@ -374,10 +384,10 @@ impl LsmTree {
     ///
     /// Without a lock file nothing is held, so a writer that opens the store
     /// while this tree is alive can delete the snapshot's run files under it
-    /// (for example by saving a snapshot of the same name). Reads then fail
-    /// with an I/O error: loud, not corrupting, since the tree writes nothing
-    /// and never serves a half-read run as data. Do not read a store a node
-    /// may start on concurrently.
+    /// (for example by saving a snapshot of the same name). The tree holds the
+    /// files open, so it goes on reading the snapshot it opened; only `open`
+    /// itself can then fail. Do not read a store a node may start on
+    /// concurrently.
     pub fn open_snapshot_read_only(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         let snapshots_dir = snapshot::snapshot_dir(&db_path);
@@ -404,7 +414,7 @@ impl LsmTree {
                     source: Box::new(e),
                 }
             })?;
-            runs.insert(run_id, run);
+            runs.insert(run_id, Arc::new(run));
         }
         if levels.is_empty() {
             levels.push(Level::new(0));
@@ -427,6 +437,8 @@ impl LsmTree {
             restoring: false,
             #[cfg(test)]
             crash_at: None,
+            #[cfg(test)]
+            hold_compaction: None,
         })
     }
 
@@ -447,7 +459,7 @@ impl LsmTree {
 
     /// The open run `run_id`, which a level names. Not having it is an error:
     /// going on without it would answer as if its keys did not exist.
-    fn run(&self, run_id: u64) -> Result<&Run> {
+    fn run(&self, run_id: u64) -> Result<&Arc<Run>> {
         self.runs.get(&run_id).ok_or_else(|| {
             Error::Manifest(format!("run {run_id} is named by a level but not open"))
         })
@@ -459,27 +471,27 @@ impl LsmTree {
     /// wins. A tombstone in the memtable or a newer run shadows older values.
     pub fn get(&self, key: &Key) -> Result<Option<Value>> {
         self.check_state()?;
+        lookup(&self.memtable, self.runs_newest_first(), &self.cache, key)
+    }
 
-        // Check memtable first
-        if let Some(entry) = self.memtable.get(key) {
-            return Ok(entry.clone()); // None = tombstone (key deleted)
-        }
+    /// The runs in the order a lookup searches them.
+    fn runs_newest_first(&self) -> impl DoubleEndedIterator<Item = Result<&Arc<Run>>> {
+        self.levels
+            .iter()
+            .flat_map(|level| level.run_ids.iter().rev())
+            .map(|&id| self.run(id))
+    }
 
-        // Check runs from newest to oldest (higher levels first within each level,
-        // but actually we check from level 0 upward, newest run first within each level)
-        let mut cache = self.cache.lock();
-        for level in &self.levels {
-            // Within a level, check runs from newest (last) to oldest (first)
-            for &run_id in level.run_ids.iter().rev() {
-                match self.run(run_id)?.get_with_cache_insert(key, &mut cache)? {
-                    Some(Some(value)) => return Ok(Some(value)),
-                    Some(None) => return Ok(None), // tombstone
-                    None => continue,
-                }
-            }
-        }
-
-        Ok(None)
+    /// The tree as it is now, for reading while the tree is written to.
+    ///
+    /// O(number of runs): the memtable and the runs are shared, not copied.
+    pub fn read_view(&self) -> Result<ReadView> {
+        self.check_state()?;
+        let runs = self
+            .runs_newest_first()
+            .map(|run| run.cloned())
+            .collect::<Result<_>>()?;
+        Ok(ReadView::new(self.memtable.clone(), runs))
     }
 
     /// Insert a key-value pair.
@@ -521,45 +533,7 @@ impl LsmTree {
     /// epoch boundaries) so this is acceptable.
     pub fn range(&self, from: &Key, to: &Key) -> Result<RangeIter> {
         self.check_state()?;
-
-        // Collect entries from memtable
-        let mut all_entries: crate::merge::MergeInputs = Vec::new();
-
-        // Memtable has highest sequence number
-        let mem_entries: Vec<(Key, Option<Value>)> = self
-            .memtable
-            .range(from, to)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let mut seq = 0usize;
-        // Add run entries from oldest to newest (lower seq = older)
-        for level in self.levels.iter().rev() {
-            for &run_id in &level.run_ids {
-                // A run that cannot be read is an error: skipping it would
-                // answer as if its keys did not exist.
-                all_entries.push((seq, self.run(run_id)?.scan_range(from, to)?));
-                seq += 1;
-            }
-        }
-
-        // Memtable gets highest sequence number (newest)
-        if !mem_entries.is_empty() {
-            all_entries.push((seq, mem_entries));
-        }
-
-        // Merge all entries, keeping newest values and filtering tombstones
-        let merged = crate::merge::merge_entries(all_entries, true);
-
-        // Convert to (Key, Value) pairs (tombstones already filtered)
-        let result: Vec<(Key, Value)> = merged
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|val| (k, val)))
-            .collect();
-
-        Ok(RangeIter {
-            inner: result.into_iter(),
-        })
+        scan(&self.memtable, self.runs_newest_first(), from, to)
     }
 
     /// Save a persistent snapshot of the current tree state. On an error the
@@ -681,7 +655,7 @@ impl LsmTree {
                 }
                 _ => Run::open(&self.active_dir, run_id, self.config.page_size)?,
             };
-            runs.insert(run_id, run);
+            runs.insert(run_id, Arc::new(run));
         }
         if levels.is_empty() {
             levels.push(Level::new(0));
@@ -731,7 +705,7 @@ impl LsmTree {
     ///   2. All deletes (spent UTxO inputs as tombstones)
     ///
     /// This ordering does not matter for correctness in the LSM model because
-    /// the memtable is a BTreeMap — the last write to a key wins regardless
+    /// the memtable is an ordered map — the last write to a key wins regardless
     /// of application order within the same "generation" — but inserts first
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
@@ -749,7 +723,7 @@ impl LsmTree {
         self.wal.log_batch(inserts, deletes)?;
 
         // --- Memtable update -------------------------------------------
-        // Apply all inserts then all deletes. In the memtable (BTreeMap)
+        // Apply all inserts then all deletes. In the memtable (an ordered map)
         // writes are O(log N) per key; collecting them in one pass avoids
         // the per-key flush-threshold check overhead.
         for (key, value) in inserts {
@@ -934,13 +908,22 @@ impl LsmTree {
 
         self.levels = levels;
         let mut cache = self.cache.lock();
+        #[cfg(test)]
+        if let Some(barrier) = self
+            .hold_compaction
+            .as_ref()
+            .filter(|_| !consumed.is_empty())
+        {
+            barrier.wait();
+            barrier.wait();
+        }
         for id in consumed {
             self.runs.remove(id);
             cache.invalidate_run(*id);
         }
         drop(cache);
         if let Some(run) = new_run {
-            self.runs.insert(new_id, run);
+            self.runs.insert(new_id, Arc::new(run));
         }
         self.sync_manifest()
     }
@@ -1011,9 +994,15 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
     Ok(())
 }
 
+/// File handles a restore needs besides one for each run: the marker, the
+/// listings of a wipe, a copy where no link is possible, the WAL, the manifest.
+const RESTORE_SPARE_HANDLES: usize = 8;
+
 /// Validate the snapshot `name` without changing anything, and return its
-/// metadata and its opened runs: it exists, every run file is present, and every run opens (page
-/// count, fence index, file length).
+/// metadata and its opened runs: it exists, every run file is present, every
+/// run opens (page count, fence index, file length), and there are file handles
+/// enough to hold all of them open and restore. A caller that wipes the store
+/// after this must not run out part-way.
 fn validate_snapshot(
     snapshots_dir: &Path,
     name: &str,
@@ -1043,6 +1032,10 @@ fn validate_snapshot(
         })?;
         runs.insert(run_id, run);
     }
+    let metadata_file = snapshot::metadata_path(snapshots_dir, name);
+    let _spare = (0..RESTORE_SPARE_HANDLES)
+        .map(|_| fs::File::open(&metadata_file))
+        .collect::<std::io::Result<Vec<_>>>()?;
     Ok((metadata, runs))
 }
 
@@ -1060,7 +1053,7 @@ fn load_manifest(
 ) -> Result<(
     Vec<Level>,
     u64,
-    HashMap<u64, Run>,
+    HashMap<u64, Arc<Run>>,
     std::collections::HashSet<u64>,
 )> {
     let manifest_path = db_path.join(MANIFEST_FILE);
@@ -1117,31 +1110,12 @@ fn load_manifest(
             run_id,
             source: Box::new(e),
         })?;
-        runs.insert(run_id, run);
+        runs.insert(run_id, Arc::new(run));
     }
 
     let named: std::collections::HashSet<u64> = metadata.runs.iter().map(|&(_, id)| id).collect();
     Ok((levels, metadata.next_run_id, runs, named))
 }
-
-/// Iterator over a range of key-value pairs.
-pub struct RangeIter {
-    inner: std::vec::IntoIter<(Key, Value)>,
-}
-
-impl Iterator for RangeIter {
-    type Item = (Key, Value);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl ExactSizeIterator for RangeIter {}
 
 #[cfg(test)]
 mod tests {
@@ -1782,6 +1756,156 @@ mod tests {
             LsmTree::open(&db, quiet_config()),
             Err(Error::RunUnavailable { run_id, .. }) if run_id == id
         ));
+    }
+
+    /// An open that runs out of file handles says so, though the run it could
+    /// not open is `RunUnavailable` too, and the store opens once there are
+    /// enough. The limit is set in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_without_enough_file_handles_is_not_damage() {
+        const STORE: &str = "DUGITE_LSM_TEST_FEW_HANDLES";
+        const RUNS: u8 = 40;
+        if let Some(db) = std::env::var_os(STORE) {
+            let Err(e) = LsmTree::open(db, quiet_config()) else {
+                panic!("opened {RUNS} runs with 30 handles");
+            };
+            assert!(matches!(e, Error::RunUnavailable { .. }), "{e}");
+            assert!(e.is_out_of_file_handles(), "{e}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+        drop(tree);
+
+        run_with_handles(
+            30,
+            "test_open_without_enough_file_handles_is_not_damage",
+            (STORE, &db),
+        );
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+    }
+
+    /// Run the test `name` of this module in a process of its own that may
+    /// have `limit` files open, and return what it printed.
+    #[cfg(unix)]
+    fn run_with_handles(limit: usize, name: &str, env: (&str, &Path)) -> String {
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n {limit} && exec \"$0\" \"$@\""))
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("tree::tests::{name}"))
+            .env(env.0, env.1)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout).into_owned();
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "limit {limit}: {out}{err}");
+        assert!(out.contains("1 passed"), "limit {limit}: {out}{err}");
+        out
+    }
+
+    /// `open_snapshot` wipes the store, so it must not run out of file handles
+    /// after that. Whatever the limit, it restores the snapshot or leaves every
+    /// file as it was.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_restore_without_enough_file_handles_changes_nothing() {
+        const STORE: &str = "DUGITE_LSM_TEST_RESTORE_FEW_HANDLES";
+        const RUNS: u8 = 30;
+        if let Some(db) = std::env::var_os(STORE) {
+            match LsmTree::open_snapshot(db, "s") {
+                Ok(_) => println!("RESTORED"),
+                Err(e) => {
+                    assert!(e.is_out_of_file_handles(), "{e}");
+                    println!("REFUSED");
+                }
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        tree.save_snapshot("s", "label").unwrap();
+        flush_batches(&mut tree, RUNS..RUNS + 1);
+        drop(tree);
+        let image = || {
+            let mut files = dir_image(&db);
+            files.remove(Path::new("lock"));
+            files
+        };
+
+        let before = image();
+        let mut refused = 0;
+        for limit in 25.. {
+            let out = run_with_handles(
+                limit,
+                "test_a_restore_without_enough_file_handles_changes_nothing",
+                (STORE, &db),
+            );
+            if out.contains("RESTORED") {
+                break;
+            }
+            assert!(out.contains("REFUSED"), "limit {limit}: {out}");
+            assert!(image() == before, "limit {limit}: the store was changed");
+            refused += 1;
+        }
+        assert!(refused > 10, "control: only {refused} limits were too low");
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+    }
+
+    /// An in-place restore has the old runs and the snapshot's open together.
+    /// When there are not enough file handles for both it says so, and the next
+    /// process completes it.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_in_place_restore_without_enough_file_handles_can_be_repeated() {
+        const STORE: &str = "DUGITE_LSM_TEST_IN_PLACE_FEW_HANDLES";
+        const RUNS: u8 = 30;
+        if let Some(db) = std::env::var_os(STORE) {
+            let mut tree = LsmTree::open(db, quiet_config()).expect("enough for the runs alone");
+            let e = tree.restore_from_snapshot("s").unwrap_err();
+            assert!(e.is_out_of_file_handles(), "{e}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        tree.save_snapshot("s", "label").unwrap();
+        flush_batches(&mut tree, RUNS..RUNS + 1);
+        drop(tree);
+        run_with_handles(
+            usize::from(RUNS) + 25,
+            "test_an_in_place_restore_without_enough_file_handles_can_be_repeated",
+            (STORE, &db),
+        );
+        let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+        tree.restore_from_snapshot("s").unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+        for b in 0..=RUNS {
+            let found = tree.get(&Key::from([b, 0])).unwrap();
+            assert_eq!(found.is_some(), b < RUNS, "batch {b}");
+        }
     }
 
     type State = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
@@ -3046,6 +3170,26 @@ mod tests {
         }
     }
 
+    /// A run that a level names and that is not open is an error for every read,
+    /// never a missing key.
+    #[test]
+    fn test_a_run_that_is_not_open_is_an_error_for_every_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"), true);
+        let id = tree.levels.iter().flat_map(|l| &l.run_ids).copied().next();
+        tree.runs
+            .remove(&id.unwrap())
+            .expect("control: it was open");
+        let k = Key::from([0xfe]);
+        for r in [
+            tree.get(&k).map(drop),
+            tree.range(&k, &k).map(drop),
+            tree.read_view().map(drop),
+        ] {
+            assert!(matches!(r, Err(Error::Manifest(_))), "{r:?}");
+        }
+    }
+
     /// An in-place restore that fails has either changed nothing, or the tree
     /// answers nothing until a repeated restore has succeeded.
     #[test]
@@ -3081,6 +3225,7 @@ mod tests {
             for r in [
                 tree.get(&k).map(drop),
                 tree.range(&k, &k).map(drop),
+                tree.read_view().map(drop),
                 tree.insert(&k, &v),
                 tree.delete(&k),
                 tree.apply_batch(&[(k.clone(), v.clone())], &[]),
@@ -3107,7 +3252,7 @@ mod tests {
             let tree = LsmTree::open(&db, quiet_config()).unwrap();
             assert_eq!(contents(&tree).len(), model.len() + 1, "{step:?}");
         }
-        assert_eq!(refused, 7 * 7);
+        assert_eq!(refused, 7 * 8);
 
         // A snapshot that lacks a file is refused before anything is changed.
         let dir = tempfile::tempdir().unwrap();

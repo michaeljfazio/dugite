@@ -6,26 +6,31 @@
 //! `data_end > page_size` and the reader reads the additional bytes.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::sstable::page::{Page, PAGE_HEADER_SIZE};
 
 /// Reader for an SSTable data file.
+///
+/// Holds the file open and reads at explicit offsets, so it can be shared
+/// between threads, and keeps reading the same run after the file is deleted
+/// or its path is replaced.
 pub struct SsTableReader {
     path: PathBuf,
+    file: File,
     page_size: usize,
 }
 
 #[allow(dead_code)]
 impl SsTableReader {
     /// Open an SSTable data file for reading.
-    pub fn open(path: &Path, page_size: usize) -> Self {
-        SsTableReader {
+    pub fn open(path: &Path, page_size: usize) -> Result<Self> {
+        Ok(SsTableReader {
             path: path.to_path_buf(),
+            file: File::open(path)?,
             page_size,
-        }
+        })
     }
 
     /// Read and decode a single page at the given byte offset.
@@ -33,12 +38,9 @@ impl SsTableReader {
     /// First reads the header to determine actual page size, then reads
     /// the full page (which may be larger than `page_size` for jumbo pages).
     pub fn read_page(&self, offset: u64) -> Result<Page> {
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(offset))?;
-
         // Read at least one page_size worth of data
         let mut buf = vec![0u8; self.page_size];
-        file.read_exact(&mut buf)?;
+        read_exact_at(&self.file, &mut buf, offset)?;
 
         // Peek at the data_end field (u32 LE at offset 2) to check for jumbo pages
         if buf.len() >= PAGE_HEADER_SIZE {
@@ -48,7 +50,7 @@ impl SsTableReader {
             if data_end > buf.len() {
                 let additional = data_end - buf.len();
                 let mut extra = vec![0u8; additional];
-                file.read_exact(&mut extra)?;
+                read_exact_at(&self.file, &mut extra, offset + buf.len() as u64)?;
                 buf.extend_from_slice(&extra);
             }
         }
@@ -71,19 +73,16 @@ impl SsTableReader {
     /// Handles variable-size pages by reading headers to determine each
     /// page's actual size.
     pub fn read_all_pages(&self) -> Result<Vec<Page>> {
-        let mut file = File::open(&self.path)?;
-        let file_len = file.metadata()?.len();
+        let file_len = self.file.metadata()?.len();
         let mut pages = Vec::new();
         let mut offset = 0u64;
 
         while offset < file_len {
-            file.seek(SeekFrom::Start(offset))?;
-
             // Read minimum page_size
             let remaining = (file_len - offset) as usize;
             let read_size = remaining.min(self.page_size);
             let mut buf = vec![0u8; read_size];
-            file.read_exact(&mut buf)?;
+            read_exact_at(&self.file, &mut buf, offset)?;
 
             if buf.len() < PAGE_HEADER_SIZE {
                 break; // Not enough data for a page header
@@ -96,7 +95,7 @@ impl SsTableReader {
                 // Jumbo page — read additional data
                 let additional = data_end - buf.len();
                 let mut extra = vec![0u8; additional];
-                file.read_exact(&mut extra)?;
+                read_exact_at(&self.file, &mut extra, offset + buf.len() as u64)?;
                 buf.extend_from_slice(&extra);
             }
 
@@ -111,10 +110,35 @@ impl SsTableReader {
         Ok(pages)
     }
 
+    /// Record another path of the file this reader has open.
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
     /// Get the path to the data file.
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Fill `buf` from `file` at `offset`, without using the file's own position.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// See the unix version.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(file, buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -137,7 +161,7 @@ mod tests {
         let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.page_count, 1);
 
-        let reader = SsTableReader::open(&path, 4096);
+        let reader = SsTableReader::open(&path, 4096).unwrap();
         let page = reader.read_page(0).unwrap();
         assert_eq!(page.entries.len(), 2);
         assert_eq!(page.entries[0].0.as_ref(), &[1, 2, 3]);
@@ -159,7 +183,7 @@ mod tests {
         let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert!(result.page_count > 1);
 
-        let reader = SsTableReader::open(&path, 4096);
+        let reader = SsTableReader::open(&path, 4096).unwrap();
         let pages = reader.read_all_pages().unwrap();
         assert_eq!(pages.len(), result.page_count);
 
@@ -182,7 +206,7 @@ mod tests {
 
         write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
 
-        let reader = SsTableReader::open(&path, 4096);
+        let reader = SsTableReader::open(&path, 4096).unwrap();
         let pages = reader.read_all_pages().unwrap();
 
         // Verify all entries are recoverable
