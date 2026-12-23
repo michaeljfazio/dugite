@@ -352,7 +352,7 @@ async fn a_ledger_at_the_chain_db_tip_is_not_halted() {
 /// `flush_pending_phase2`, `DUGITE_DEFER_PHASE2_WINDOW`): the ledger has been
 /// rolled back to the last confirmed block, and the block must be rejected as the
 /// synchronous apply path rejects a ledger failure: cached invalid, the selection
-/// truncated to its parent, the serving peer reported. Before, only the ledger
+/// truncated to its parent, the serving peer held to it. Before, only the ledger
 /// moved: the block stayed the selected tip above a ledger that would never apply
 /// it (the refetch is `AlreadyKnown`), so one invalid block from a peer left the
 /// node stuck, and the watchdog halted it.
@@ -400,16 +400,7 @@ async fn a_block_the_deferred_phase_2_flush_rejects_is_not_left_on_the_chain() {
         h.is_marked_invalid(block.hash()).await,
         "cached invalid (its body is bound to its header)"
     );
-    let (reported, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(
-        (reported, kind),
-        (
-            peer,
-            super::connection_lifecycle::PeerFailureKind::ProtocolFault(
-                super::peer_connection::ConnectionNumber::NONE
-            )
-        )
-    );
+    super::deferred_phase2_tests::assert_forgiven_once(&mut h, peer, &block).await;
 }
 
 /// The cut reads the ledger tip before it takes the ChainDB write lock; the apply
@@ -492,7 +483,7 @@ async fn after_the_cut_the_blocks_are_applied_again_when_a_child_arrives() {
 
 /// The deferred Phase-2 flush (`flush_pending_phase2`, call site and all) finds a
 /// block-fatal collection error: the block must leave the chain, be cached
-/// invalid and its peer reported, not only the ledger rolled back.
+/// invalid and its peer held to it, not only the ledger rolled back.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error() {
     use super::body_binding_tests::{forge_with, missing_input_spend};
@@ -556,16 +547,7 @@ async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error()
     );
     assert_eq!(h.chain_db_tip_point().await, parent, "selection truncated");
     assert!(h.is_marked_invalid(block.hash()).await, "cached invalid");
-    let (reported, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(
-        (reported, kind),
-        (
-            peer,
-            super::connection_lifecycle::PeerFailureKind::ProtocolFault(
-                super::peer_connection::ConnectionNumber::NONE
-            )
-        )
-    );
+    super::deferred_phase2_tests::assert_forgiven_once(&mut h, peer, &block).await;
 }
 
 /// A ledger tip BELOW the ImmutableDB tip is not cut: rolling the volatile chain

@@ -152,7 +152,9 @@ async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
 
 /// A stored block the ledger rejects is not applied; as in
 /// `ChainSel.validateCandidate` it is cached invalid, the selected chain is
-/// truncated to its parent and the peer that served it is reported.
+/// truncated to its parent. The peer that served it is forgiven once, as a relay
+/// that passes a block on before it has checked the body, and reported for another
+/// one of the same pool at the same height.
 #[tokio::test(flavor = "multi_thread")]
 async fn bridge_rejects_a_volatile_block_the_ledger_rejects() {
     let (mut h, tip) = harness().await;
@@ -173,6 +175,13 @@ async fn bridge_rejects_a_volatile_block_the_ledger_rejects() {
         point(tip),
         "the selected chain is truncated at the last valid block"
     );
+    assert!(h.peer_rx.try_recv().is_err(), "forgiven once");
+
+    let spends = vec![missing_input_spend(), missing_input_spend()];
+    let another = store_unapplied(&mut h, tip, 2, spends).await;
+    assert_ne!(another.1, bad.1, "control");
+    assert!(!h.node.handle_ledger_rollback(&point(another)).await);
+    assert!(h.is_marked_invalid(&another.1).await, "cached invalid");
     let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
     assert_eq!(
         (peer, kind),
@@ -199,7 +208,10 @@ async fn bridge_applies_the_valid_prefix_then_rejects() {
     assert_eq!(h.node.ledger_seq.read().await.tip_point(), point(good));
     assert!(h.is_marked_invalid(&bad.1).await);
     assert_eq!(h.chain_db_tip_point().await, point(good));
-    assert!(h.peer_rx.try_recv().is_ok(), "the serving peer is reported");
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "the serving peer is forgiven one invalid body"
+    );
 }
 
 /// A target the ledger cannot reach is reported as not reached even when no

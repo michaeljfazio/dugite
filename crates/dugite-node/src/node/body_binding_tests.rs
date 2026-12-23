@@ -293,7 +293,10 @@ async fn only_a_bound_body_that_fails_the_ledger_is_cached_invalid() {
         h.is_marked_invalid(block.hash()).await,
         "a bound body that fails the ledger is cached as invalid"
     );
-    assert_peer_reported_once(&mut h);
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "a peer is forgiven one invalid body"
+    );
 }
 
 /// Fork replay: a substituted copy already stored on a competing branch is
