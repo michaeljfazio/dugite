@@ -250,11 +250,16 @@ fn a_file_deleted_since_the_load_is_not_made_again() {
 
 /// What the TUI has on its screen, 70 columns wide, line breaks taken out.
 fn screen(app: &crate::app::App) -> String {
-    let backend = ratatui::backend::TestBackend::new(70, 30);
+    screen_of(app, 70, 30)
+}
+
+/// The same on a terminal of the given size.
+fn screen_of(app: &crate::app::App, width: u16, height: u16) -> String {
+    let backend = ratatui::backend::TestBackend::new(width, height);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
     let cells = terminal.backend().buffer().content();
-    let rows = cells.chunks(70).map(|row| {
+    let rows = cells.chunks(width as usize).map(|row| {
         let row: String = row.iter().map(|c| c.symbol()).collect();
         row.trim().to_string()
     });
@@ -271,6 +276,47 @@ fn the_tui_shows_why_a_save_was_refused() {
     assert!(
         screen.contains("it has changed since the editor read it; open it again"),
         "{screen}"
+    );
+}
+
+/// The reason ends the message, after a path that can be longer than the
+/// terminal is wide.
+#[test]
+fn a_refused_save_shows_its_reason_after_a_long_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = (0..4).fold(dir.path().to_path_buf(), |path, i| {
+        path.join(format!(
+            "a-long-directory-name-number-{i}-of-the-configuration"
+        ))
+    });
+    fs::create_dir_all(&deep).unwrap();
+    let path = deep.join("config.json");
+    fs::write(&path, NULLS).unwrap();
+    let mut app = crate::app::App::new(load_config(&path).unwrap());
+    fs::write(&path, "{}").unwrap();
+    app.save();
+    for (width, height) in [(80, 24), (40, 12)] {
+        let shown = screen_of(&app, width, height);
+        for part in ["Save failed", "it has changed since", "open it again"] {
+            assert!(shown.contains(part), "{width}x{height} {part}: {shown}");
+        }
+        // The body keeps rows of its own: the tree's first section is drawn.
+        assert!(shown.contains("v Network"), "{width}x{height}: {shown}");
+    }
+}
+
+/// Ctrl+R on a node found by discovery signals its PID, not a PID file's.
+#[test]
+fn a_save_that_signals_a_discovered_node_warns_of_refused_limits() {
+    let (_dir, _path, config) = open(r#"{"Configuration": {}}"#);
+    let mut app = crate::app::App::new(config);
+    set_hard_limit(&mut app.config, "99");
+    // No process has this PID, so the signal goes nowhere.
+    app.save_and_signal_pid(i32::MAX as u32);
+    let message = app.feedback.unwrap();
+    assert!(
+        message.contains("soft limit (384) is above its"),
+        "{message}"
     );
 }
 
