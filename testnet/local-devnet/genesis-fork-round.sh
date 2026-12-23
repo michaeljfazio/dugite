@@ -467,8 +467,9 @@ step "2b. freeze the dugite island; cardano runs >= ${HEAD_START_SLOTS} slots ah
 #   2. SIGHUP both nodes' `localRoots` to [].  A topology reload does NOT close an
 #      ESTABLISHED connection, so the hot dugite-bp <-> relay session survived and
 #      dugite-bp fed the relay from block 6 to 32 while the round believed it frozen.
-#   3. Empty the relay's `localRoots` AND restart it.  dugite treats a peerless
-#      topology as nothing-to-do and EXITS:
+#   3. Empty the relay's `localRoots` AND restart it.  dugite then treated a
+#      peerless topology as nothing-to-do and EXITED (it now runs, as
+#      cardano-node does):
 #          warn!("No peers configured in topology"); return Ok(());
 #      so the relay replayed, logged its genesis anchor, and terminated — after which
 #      `wait_for_socket` polled a STALE SOCKET FILE for 180s and the round looked
@@ -573,8 +574,8 @@ start_dugite dugite-relay "$LD_RELAY_PORT" "$LD_DUGITE_RELAY_METRICS_PORT" "$LD_
 wait_for_socket "$LD_RELAY_SOCK" 180 >/dev/null 2>&1
 
 # Its topology is still step 1's cut version — dugite-bp only, and dugite-bp is
-# SIGSTOPped. So it boots (a peerless topology would make it exit outright) and comes
-# up stranded on its own chain, now re-derived from disk rather than held in memory.
+# SIGSTOPped. So it boots and comes up stranded on its own chain, now re-derived from
+# disk rather than held in memory.
 sleep 5
 REL_BOOT_BLK=$(tip_field "$LD_RELAY_SOCK" .block); REL_BOOT_BLK=${REL_BOOT_BLK:-0}
 note "dugite-relay restarted; it re-derived a ${REL_BOOT_BLK}-block chain from its ChainDB"

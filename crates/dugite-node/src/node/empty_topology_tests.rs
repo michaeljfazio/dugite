@@ -154,7 +154,9 @@ fn a_producer_with_an_empty_topology_forges() {
                     return Some(now);
                 }
                 if metrics.leader_checks_total.load(Ordering::Relaxed) - checks_before
-                    >= FORGE_SLOTS
+                    // The first reading starts the clock, so one slot fewer
+                    // than the readings is handed out.
+                    >= FORGE_SLOTS - 1
                 {
                     return None;
                 }

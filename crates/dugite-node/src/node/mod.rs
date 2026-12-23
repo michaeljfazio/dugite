@@ -5940,7 +5940,7 @@ impl Node {
                                     Some(
                                         crate::topology::Topology::load(&topology_path)
                                             .inspect_err(|e| {
-                                                error!("Failed to reload topology: {e}")
+                                                error!("Failed to reload topology: {e:#}")
                                             })
                                             .ok(),
                                     )
