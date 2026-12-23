@@ -1534,6 +1534,7 @@ fn node_run_warn_log(allow: bool, name: &'static str) -> String {
             .with_ansi(false)
             .with_max_level(tracing::Level::WARN)
             .finish();
+        crate::test_log::keep_callsites_live();
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let mut h = prepared(String::new()).await;
@@ -1661,6 +1662,7 @@ fn snapshot_notices(
             .with_ansi(false)
             .with_max_level(tracing::Level::INFO)
             .finish();
+        crate::test_log::keep_callsites_live();
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let mut h = Harness::new(PV).await;

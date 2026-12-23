@@ -24,6 +24,9 @@
 //! drives the same transactions through `apply_block(ValidateAll)` and the mempool
 //! admission entry point.
 
+#[path = "../src/test_log.rs"]
+mod test_log;
+
 use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_ledger::utxo::UtxoSet;
@@ -2438,6 +2441,7 @@ fn warnings_during<R>(f: impl FnOnce() -> R) -> (R, String) {
         .with_max_level(tracing::Level::WARN)
         .with_ansi(false)
         .finish();
+    test_log::keep_callsites_live();
     let r = tracing::subscriber::with_default(sub, f);
     let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
     (r, text)

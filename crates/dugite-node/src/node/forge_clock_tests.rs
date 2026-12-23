@@ -333,6 +333,7 @@ pub(super) fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
         .with_ansi(false)
         .with_max_level(tracing::Level::DEBUG)
         .finish();
+    crate::test_log::keep_callsites_live();
     (capture, tracing::subscriber::set_default(subscriber))
 }
 

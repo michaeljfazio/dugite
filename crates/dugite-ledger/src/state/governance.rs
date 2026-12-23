@@ -11055,6 +11055,7 @@ mod pulser_tests {
 
         let caught = Caught::default();
         let sink = caught.clone();
+        crate::test_log::keep_callsites_live();
         subscriber::with_default(tracing_subscriber::registry().with(caught), f);
         let msgs = sink.0.lock().unwrap().join(" | ");
         msgs

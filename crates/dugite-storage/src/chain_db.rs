@@ -3757,6 +3757,7 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt;
         let capture = WarnCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
+        crate::test_log::keep_callsites_live();
         let db = tracing::subscriber::with_default(subscriber, || {
             ChainDB::open_with_config(dir, &ImmutableConfig::default(), k).unwrap()
         });

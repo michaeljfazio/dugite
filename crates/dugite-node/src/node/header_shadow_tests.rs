@@ -584,6 +584,7 @@ async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
     let queue = h.node.header_shadow.without_thread();
     let log = Log::default();
     let to = log.clone();
+    crate::test_log::keep_callsites_live();
     let _guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_writer(move || to.clone())

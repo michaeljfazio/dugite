@@ -642,6 +642,7 @@ mod tests {
         let (reload_layer, handle) = reload::Layer::new(EnvFilter::new("info"));
         let subscriber = Registry::default().with(capture.with_filter(reload_layer));
 
+        crate::test_log::keep_callsites_live();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "issue_473_test", "info_before");
             tracing::debug!(target: "issue_473_test", "debug_filtered");

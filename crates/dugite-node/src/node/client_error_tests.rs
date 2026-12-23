@@ -269,6 +269,7 @@ impl Log {
     pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let log = Self::default();
         let to = log.clone();
+        crate::test_log::keep_callsites_live();
         let guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_writer(move || to.clone())

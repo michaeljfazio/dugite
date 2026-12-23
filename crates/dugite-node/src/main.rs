@@ -22,6 +22,8 @@ mod mithril;
 mod node;
 mod rpc_adapter;
 mod startup;
+#[cfg(test)]
+mod test_log;
 mod topology;
 mod verify_snapshot;
 

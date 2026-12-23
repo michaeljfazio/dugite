@@ -12,6 +12,8 @@ pub mod loe_trim;
 mod praos_fixtures;
 pub mod progress;
 #[cfg(test)]
+mod test_log;
+#[cfg(test)]
 mod tip_era_tests;
 pub mod volatile_db;
 

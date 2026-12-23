@@ -20008,6 +20008,7 @@ fn apply_ttl_block(pv_major: u64, ttl: u64, slot: u64) -> (Result<(), LedgerErro
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    crate::test_log::keep_callsites_live();
     let result = tracing::subscriber::with_default(subscriber, || {
         state
             .apply_block(&block, BlockValidationMode::ValidateAll)
@@ -20566,6 +20567,7 @@ fn apply_pool_reregistration(
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    crate::test_log::keep_callsites_live();
     let result = tracing::subscriber::with_default(subscriber, || {
         state.apply_block(&block, BlockValidationMode::ValidateAll)
     });
