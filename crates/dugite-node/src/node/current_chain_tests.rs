@@ -336,7 +336,7 @@ async fn an_objector_is_followed_from_a_new_intersection() {
         hash: [0x33; 32],
         block_no: 91,
     });
-    csj.update_jump_info(&dynamo, its_chain);
+    csj.update_jump_info(&dynamo, its_chain, FragAnchor::Origin);
 
     let mut peer = us.follow();
     peer.tip = 0;

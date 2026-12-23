@@ -1883,6 +1883,15 @@ impl VolatileDB {
         self.selected_chain.len()
     }
 
+    /// The block `back` blocks before the newest one of the selected chain, as
+    /// `(hash, slot, prev_hash)`. Reads one entry.
+    pub fn selected_chain_nth_back(&self, back: usize) -> Option<(Hash32, u64, Hash32)> {
+        let i = self.selected_chain.len().checked_sub(back + 1)?;
+        let hash = self.selected_chain.get(i)?;
+        let block = self.blocks.get(hash)?;
+        Some((*hash, block.slot, block.prev_hash))
+    }
+
     /// Return `true` iff `hash` appears on the current `selected_chain`.
     ///
     /// Fork blocks present in `self.blocks` but displaced from the chain

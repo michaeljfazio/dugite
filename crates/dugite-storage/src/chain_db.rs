@@ -1727,6 +1727,24 @@ impl ChainDB {
         window
     }
 
+    /// The last point of [`Self::intersection_window`], without the others: the block
+    /// before our last `k`, where Haskell's current chain is anchored
+    /// (`getCurrentChain`, `takeVolatileSuffix`). It reads one block's metadata.
+    pub fn oldest_rollback_point(&self, k: u64) -> Point {
+        let blocks = self.volatile.selected_chain_len();
+        match usize::try_from(k) {
+            Ok(k) if blocks > k => match self.volatile.selected_chain_nth_back(k) {
+                Some((hash, slot, _)) => Point::Specific(SlotNo(slot), hash),
+                None => self.fragment_anchor(None),
+            },
+            _ => {
+                let oldest = blocks.checked_sub(1);
+                let oldest = oldest.and_then(|i| self.volatile.selected_chain_nth_back(i));
+                self.fragment_anchor(oldest.map(|(_, _, prev)| prev))
+            }
+        }
+    }
+
     /// Anchor of the volatile selected fragment: the point below its oldest
     /// block (`oldest_prev`), or the ImmutableDB tip when the fragment is
     /// empty (Haskell's current chain is anchored at the immutable tip).
@@ -3610,6 +3628,7 @@ mod tests {
         build_chain(&mut db, 100);
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 41, "offsets 0..=k");
+        assert_eq!(db.oldest_rollback_point(40), window[40]);
         for (i, p) in window.iter().enumerate() {
             let n = 100 - i as u8;
             assert_eq!(*p, Point::Specific(SlotNo(n as u64), make_hash(n)));
@@ -3633,6 +3652,7 @@ mod tests {
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 21);
         assert_eq!(window[20], Point::Origin, "offset = length is the anchor");
+        assert_eq!(db.oldest_rollback_point(40), Point::Origin);
         // Exactly k blocks: offset k is still the anchor.
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
@@ -3640,6 +3660,11 @@ mod tests {
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 41);
         assert_eq!(window[40], Point::Origin);
+        assert_eq!(db.oldest_rollback_point(40), Point::Origin);
+        assert_eq!(
+            db.oldest_rollback_point(39),
+            Point::Specific(SlotNo(1), make_hash(1))
+        );
     }
 
     #[test]
@@ -3652,6 +3677,7 @@ mod tests {
         // Empty fragment: only the anchor, offered twice ([0, 0]).
         let window = db.intersection_window(40);
         assert_eq!(window, vec![Point::Specific(SlotNo(1), imm)]);
+        assert_eq!(db.oldest_rollback_point(40), window[0]);
         assert_eq!(
             select_intersection_points(&window, 40),
             vec![Point::Specific(SlotNo(1), imm); 2]
@@ -3670,6 +3696,7 @@ mod tests {
         assert_eq!(window.len(), 6);
         assert_eq!(window[0], Point::Specific(SlotNo(6), make_hash(6)));
         assert_eq!(window[5], Point::Specific(SlotNo(1), imm));
+        assert_eq!(db.oldest_rollback_point(40), window[5]);
     }
 
     // -- get_chain_points tests --------------------------------------------
