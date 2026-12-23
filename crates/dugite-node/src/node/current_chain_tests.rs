@@ -1021,35 +1021,42 @@ async fn a_lost_block_is_noticed_while_a_header_waits() {
     assert!(peer.is_silent().await, "it goes on waiting");
 }
 
-/// A peer that is gone has nothing to be fetched from: nothing is logged either.
-#[tokio::test]
-async fn a_lost_block_is_logged_only_when_it_is_to_be_fetched_again() {
-    let _alone = one_log_test_at_a_time().await;
-    let us = Us::at(100);
+/// A peer's chain that leaves ours after block 99 with a block that is not stored. Its
+/// header gives `block_no` as the number.
+fn check_with_a_lost_block(us: &Us, block_no: u64) -> (CurrentChainCheck, Hash32) {
     let anchor = FragAnchor::Point(99, *hash(0, 99).as_bytes());
     let peer = us.registry.register(peer_addr(), anchor);
     let lost = hash(9, 100);
     peer.on_roll_forward(FragEntry {
         slot: 100,
         hash: *lost.as_bytes(),
-        block_no: 100,
+        block_no,
     });
     let gsm = tokio::sync::watch::channel(GsmSnapshot {
         state: GenesisSyncState::CaughtUp,
         loe_slot: None,
     });
-    let candidates = candidates_of(&us.lc);
-    let db = us.db.clone();
-    let mut check = CurrentChainCheck::new(peer_addr(), candidates.clone(), db, peer, gsm.1, K);
+    let (candidates, db) = (candidates_of(&us.lc), us.db.clone());
+    let mut check = CurrentChainCheck::new(peer_addr(), candidates, db, peer, gsm.1, K);
     check.keep(PendingHeader {
         slot: 100,
         hash: *lost.as_bytes(),
         header_cbor: Vec::new(),
         body_size: None,
         prev_hash: Some(*hash(0, 99).as_bytes()),
-        block_no: None,
+        block_no: Some(block_no),
         is_ebb: false,
     });
+    (check, lost)
+}
+
+/// A peer that is gone has nothing to be fetched from: nothing is logged either.
+#[tokio::test]
+async fn a_lost_block_is_logged_only_when_it_is_to_be_fetched_again() {
+    let _alone = one_log_test_at_a_time().await;
+    let us = Us::at(100);
+    let (mut check, lost) = check_with_a_lost_block(&us, 100);
+    let candidates = candidates_of(&us.lc);
     let (logs, _guard) = capture_logs();
     for known in [false, true] {
         if known {
@@ -1060,4 +1067,28 @@ async fn a_lost_block_is_logged_only_when_it_is_to_be_fetched_again() {
     }
     let pending = pending_blocks(&us.lc, peer_addr()).await;
     assert_eq!(pending, [*lost.as_bytes()]);
+}
+
+/// The store ignores a block whose number the ImmutableDB has reached, so its header is
+/// neither put back, to be asked for again every second, nor reported.
+#[tokio::test]
+async fn a_block_too_old_for_the_store_is_not_lost() {
+    let _alone = one_log_test_at_a_time().await;
+    for (block_no, lost) in [(99, 0), (100, 1)] {
+        let us = Us::new(100, 99, (100, hash(0, 100)));
+        let imm = us.db.read().await.get_immutable_tip();
+        assert_eq!(imm.block_number, BlockNo(99), "control");
+        let (mut check, _) = check_with_a_lost_block(&us, block_no);
+        let candidates = candidates_of(&us.lc);
+        candidates.write().await.entry(peer_addr()).or_default();
+        let (logs, _guard) = capture_logs();
+        check.look_for_lost_blocks().await;
+        let pending = pending_blocks(&us.lc, peer_addr()).await;
+        assert_eq!(pending.len(), lost, "block number {block_no}");
+        assert_eq!(
+            logs.lines_with("WARN").len(),
+            lost,
+            "block number {block_no}"
+        );
+    }
 }
