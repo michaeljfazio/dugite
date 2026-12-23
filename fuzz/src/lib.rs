@@ -224,6 +224,26 @@ impl<'a> Gen<'a> {
         (0..len).map(|_| self.byte()).collect()
     }
 
+    /// A bootstrap chain code below decoder version 12, where Haskell checks no size
+    /// (`Keys/Bootstrap.hs` L79-86): 0 to 48 bytes, so lengths on both sides of 32 are drawn.
+    /// 32, the size every real chain code has, stays the most frequent single length.
+    ///
+    /// It reads exactly what `bytes(32)` reads, so the rest of an input is drawn as before: the
+    /// length draw alone decides the length, at most 32 bytes come from the input, and a longer
+    /// chain code repeats them.
+    pub fn chain_code_of_any_length(&mut self) -> Vec<u8> {
+        const REAL: usize = 32;
+        const LONGEST: usize = 48;
+        let len = match self.collection_len(usize::MAX) {
+            n @ 0..=LONGEST => n,
+            256 => REAL + 1,
+            257 => LONGEST,
+            _ => REAL,
+        };
+        let drawn: Vec<u8> = (0..len.min(REAL)).map(|_| self.byte()).collect();
+        (0..len).map(|i| drawn[i % REAL]).collect()
+    }
+
     pub fn bytes(&mut self, cap: usize) -> Vec<u8> {
         let len = self.collection_len(cap);
         (0..len).map(|_| self.byte()).collect()
@@ -1424,7 +1444,7 @@ impl Gen<'_> {
                         chain_code: if era >= Era::Dijkstra {
                             self.fixed_bytes(32)
                         } else {
-                            self.bytes(32)
+                            self.chain_code_of_any_length()
                         },
                         attributes: self.bytes(32),
                     })

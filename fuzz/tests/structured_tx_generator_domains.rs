@@ -227,6 +227,14 @@ fn c4_witness_sizes_are_fixed_where_haskell_fixes_them_and_variable_elsewhere() 
                 "{era:?}: chain codes must stay variable-length below decoder version 12: \
                  {chain_code_lengths:?}"
             );
+            // No size is checked below version 12, so both sides of 32 must be drawn.
+            assert!(
+                chain_code_lengths.iter().any(|len| *len < 32)
+                    && chain_code_lengths.contains(&32)
+                    && chain_code_lengths.iter().any(|len| *len > 32),
+                "{era:?}: chain codes shorter than, of and longer than 32 bytes must be drawn: \
+                 {chain_code_lengths:?}"
+            );
         }
     }
     assert!(
@@ -241,14 +249,14 @@ fn c4_witness_sizes_are_fixed_where_haskell_fixes_them_and_variable_elsewhere() 
 
 #[test]
 fn c4_pre_dijkstra_variable_chain_code_round_trips() {
-    // 0- and 5-byte chain codes decode and re-encode unchanged in Shelley..Conway.
+    // 0-, 5-, 33- and 48-byte chain codes decode and re-encode unchanged in Shelley..Conway.
     use dugite_primitives::transaction::BootstrapWitness;
     use dugite_serialization::{decode_transaction, encode_transaction};
     for (era, era_id) in ENCODABLE_ERAS
         .into_iter()
         .filter(|(e, _)| *e < Era::Dijkstra)
     {
-        for chain_code in [vec![], vec![7u8; 5]] {
+        for chain_code in [vec![], vec![7u8; 5], vec![7u8; 33], vec![7u8; 48]] {
             let mut tx = Gen::new(&seed_bytes(1, 4096)).transaction(era);
             tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
                 vkey: vec![1; 32],
