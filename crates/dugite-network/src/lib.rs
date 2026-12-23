@@ -220,9 +220,9 @@ pub struct TipInfo {
 #[derive(Debug, Clone)]
 pub enum AdmitError {
     /// What the tx was validated on changed before the insert, so the verdict may not hold: the
-    /// mempool's Phase-2 basis (a rollback the fast path handled moved the ledger back under
-    /// it), or the pool, which took this tx or one of its inputs. Not a verdict on the
-    /// transaction: the caller validates it again.
+    /// mempool's Phase-2 basis, or the pool, which took this tx or one of its inputs. Not a
+    /// verdict on the transaction: [`admit_when_room`] validates it again, however often, and
+    /// never returns this.
     StaleBasis,
     /// The pool has no room for the tx now. Not a verdict on the transaction: the submitter
     /// waits until the pool's room changes and then validates it again against the ledger as
@@ -261,10 +261,19 @@ impl std::fmt::Display for AdmitError {
     }
 }
 
-/// How many times a submission is validated AGAIN when the mempool's Phase-2 basis moved
-/// between its validation and its insert (`AdmitError::StaleBasis`) before the submitter is
-/// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
-/// on one TMVar, so the tx is validated against the state it is added to.
+/// How many times in a row a submission is validated AGAIN at once when what it was validated
+/// on moved before its insert (`AdmitError::StaleBasis`) without a word at warn level. Past
+/// this the submitter yields to the other tasks before each further validation and warns: a
+/// bound on the work, not on the verdict. The tx is never refused for this reason, as Haskell never refuses one: `doAddTx`
+/// judges the tx against the mempool's own state and adds it to that state under one lock
+/// (`withTMVarAnd istate`, ouroboros-consensus 5.5.0.0 `Mempool/Update.hs` L207-317), and a
+/// ledger that moved on is the business of the next `implSyncWithLedger`, which is the side
+/// that retries (`goSync`, L573-599).
+///
+/// In the node every change of the basis waits for the submitter that is judging (the sync
+/// window, and the rollback's own advance, take the pool's state), so a second validation is
+/// needed only when the pool took the tx or one of its inputs in between, and then gives the
+/// ledger's verdict.
 pub const MAX_STALE_BASIS_RETRIES: usize = 2;
 
 /// Haskell's `show` of a `DiffTime`: seconds as a fixed-point number with trailing zeros (and a
@@ -563,9 +572,9 @@ where
 {
     let _queued = Counted::new(&SUBMITTERS_QUEUED);
     let _turn = validator.admission_turn(remote).await;
-    // Judgements of this attempt that found the Phase-2 basis moved before the insert. Haskell
-    // has no budget (it judges again, however often the state moved), so a submitter that
-    // waited does not carry the count of the attempt before its wait into the next.
+    // Judgements in a row that found the Phase-2 basis or the pool moved before the insert.
+    // Haskell has no budget and neither has this loop: the count only decides when the
+    // submitter starts to pause between judgements.
     let mut stale = 0usize;
     let mut waited = false;
     loop {
@@ -662,17 +671,31 @@ where
                 }
                 stale = 0;
             }
-            Err(AdmitError::StaleBasis) if stale < MAX_STALE_BASIS_RETRIES => {
+            Err(AdmitError::StaleBasis) => {
                 stale += 1;
-                // A ledger sync (a block's, a slow-path rollback's) runs inside a window the
-                // submitter's state excludes, and so does another submitter's insert, so the
-                // basis can only move under a validation for a rollback the fast path handled
-                // without one: the ledger moved back while the tx was being judged.
-                tracing::info!(
-                    path,
-                    retries = stale,
-                    "the ledger or the mempool changed while the tx was validated — validating it again"
-                );
+                // Never a refusal: the tx is judged again, against the ledger and the pool as
+                // they are now. A ledger sync, a rollback's change of the basis and another
+                // submitter's insert all wait for the state this submitter held, so in the
+                // node this is the pool having taken the tx or one of its inputs by another
+                // way, and the next judgement says so in the ledger's words.
+                if stale <= MAX_STALE_BASIS_RETRIES {
+                    tracing::info!(
+                        path,
+                        retries = stale,
+                        "the ledger or the mempool changed while the tx was validated — validating it again"
+                    );
+                } else {
+                    tracing::warn!(
+                        path,
+                        retries = stale,
+                        "the ledger or the mempool keeps changing under the validation of a tx \
+                         — validating it again"
+                    );
+                    // The state is not held here: the other tasks run before the next
+                    // judgement. A yield and no sleep: a caller's runtime may have no timer
+                    // (`sleep` panics there), or be none at all.
+                    tokio::task::yield_now().await;
+                }
             }
             done => return Ok(done),
         }

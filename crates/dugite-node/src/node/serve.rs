@@ -4549,13 +4549,23 @@ mod n2c_admission_stamp_tests {
         server.await.unwrap().expect("server ends cleanly");
     }
 
-    /// A basis that keeps moving is bounded: the original attempt plus the retries, then
-    /// `MsgRejectTx`, and nothing in the pool.
+    /// However often the basis moves under the validation, the tx is validated once more for
+    /// each move, accepted and pooled: `MsgRejectTx` is never sent for it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_n2c_tx_whose_basis_keeps_moving_is_bounded() {
-        let (tag, validations, pooled) = submit_overtaken(usize::MAX).await;
-        assert_eq!(tag, TAG_REJECT_TX);
-        assert_eq!(validations, 1 + dugite_network::MAX_STALE_BASIS_RETRIES);
-        assert!(!pooled);
+    async fn an_n2c_tx_whose_basis_moves_any_number_of_times_is_accepted() {
+        for moves in [
+            dugite_network::MAX_STALE_BASIS_RETRIES + 1,
+            dugite_network::MAX_STALE_BASIS_RETRIES + 2,
+            17,
+        ] {
+            let (tag, validations, pooled) = submit_overtaken(moves).await;
+            assert_ne!(
+                tag, TAG_REJECT_TX,
+                "{moves} moves: a valid tx is not refused"
+            );
+            assert_eq!(tag, TAG_ACCEPT_TX, "{moves} moves");
+            assert_eq!(validations, moves + 1, "{moves} moves");
+            assert!(pooled, "{moves} moves");
+        }
     }
 }
