@@ -23,6 +23,8 @@ const BYRON_INPUT: &str = "acacacacacacacacacacacacacacacacacacacacacacacacacaca
 
 struct Node {
     era: u8,
+    magic: u64,
+    mainnet: bool,
     parameters: Vec<u8>,
     /// Transaction input and output
     utxo: Vec<(Vec<u8>, Vec<u8>)>,
@@ -68,6 +70,8 @@ impl Node {
         });
         Self {
             era: 6,
+            magic: MAGIC,
+            mainnet: false,
             parameters: hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap(),
             utxo: utxo.chain([(byron, byron_output)]).collect(),
             pools: recorded["pools"]
@@ -100,6 +104,12 @@ impl Node {
         };
         match query {
             [0x81, 0x03] => self.parameters.clone(),
+            // The Shelley genesis: the start, the magic, the network id and 12 more fields
+            [0x81, 0x0b] => {
+                let start = [0x82, 0x04, 0x81, 0x8f, 0x83, 0x19, 0x07, 0xe1, 0x01, 0x00];
+                let network = [u8::from(self.mainnet)];
+                [&start[..], &number(self.magic), &network, &[0; 12]].concat()
+            }
             [0x82, 0x06 | 0x0f, ..] => map(&self.utxo),
             [0x81, 0x10] => {
                 let mut cbor = vec![0x82, 0x04, 0x81, 0xd9, 0x01, 0x02];
@@ -123,7 +133,7 @@ impl Node {
         let mut handshake = mux.subscribe(protocol::PROTOCOL_HANDSHAKE, direction, 65536);
         let mut queries = mux.subscribe(protocol::PROTOCOL_N2C_STATEQUERY, direction, 1_048_576);
         let mux = tokio::spawn(async move { mux.run().await });
-        let version = dugite_network::N2CVersionData::new(MAGIC);
+        let version = dugite_network::N2CVersionData::new(self.magic);
         dugite_network::handshake::run_n2c_handshake_server(&mut handshake, &version)
             .await
             .unwrap();
@@ -147,6 +157,7 @@ impl Node {
 
 struct Setup {
     dir: tempfile::TempDir,
+    magic: String,
     recorded: Value,
     _node: tokio::runtime::Runtime,
 }
@@ -154,6 +165,10 @@ struct Setup {
 impl Setup {
     /// A node of the hard-fork era `era`, and a folder with its socket and the recorded files.
     fn new(era: u8) -> Self {
+        Self::with(|node| node.era = era)
+    }
+
+    fn with(change: impl FnOnce(&mut Node)) -> Self {
         let text = include_str!("fixtures/balance/cardano-cli-11.7.json");
         let recorded: Value = serde_json::from_str(text).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -168,7 +183,8 @@ impl Setup {
         let socket = dir.path().join("socket");
         let listener = runtime.block_on(async { tokio::net::UnixListener::bind(socket).unwrap() });
         let mut node = Node::new(&recorded);
-        node.era = era;
+        change(&mut node);
+        let magic = node.magic.to_string();
         let node = Arc::new(node);
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -177,6 +193,7 @@ impl Setup {
         });
         Self {
             dir,
+            magic,
             recorded,
             _node: runtime,
         }
@@ -190,6 +207,12 @@ impl Setup {
 
     /// The body that `transaction build` wrote, and what it printed; or the error.
     fn build(&self, args: &[String]) -> Result<(String, String), String> {
+        let change = self.recorded["change_address"].as_str().unwrap();
+        let change = ["--change-address", change].map(str::to_string);
+        self.build_without_change(&[&change[..], args].concat())
+    }
+
+    fn build_without_change(&self, args: &[String]) -> Result<(String, String), String> {
         let out = self.dir.path().join("out");
         let _ = std::fs::remove_file(&out);
         let Output {
@@ -197,10 +220,8 @@ impl Setup {
             stdout,
             stderr,
         } = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
-            .args(["transaction", "build", "--testnet-magic", "1"])
+            .args(["transaction", "build", "--testnet-magic", &self.magic])
             .args(["--socket-path", "socket", "--out-file", "out"])
-            .args(["--change-address"])
-            .arg(self.recorded["change_address"].as_str().unwrap())
             .args(args)
             .current_dir(self.dir.path())
             .output()
@@ -210,7 +231,7 @@ impl Setup {
             return Err(String::from_utf8(stderr).unwrap());
         }
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-        // `[body, no witnesses, valid, ..]`
+        // `[body, witnesses, valid, ..]`
         let tx = hex::decode(file["cborHex"].as_str().unwrap()).unwrap();
         let mut decoder = minicbor::Decoder::new(&tx);
         assert_eq!(decoder.array().unwrap(), Some(4));
@@ -263,6 +284,26 @@ fn the_fee_is_printed() {
     let (_, printed) = setup.build(&setup.case("payment")).unwrap();
     let line = "Estimated transaction fee: 170077 Lovelace\n";
     assert!(printed.starts_with(line), "{printed}");
+}
+
+/// The magic of the handshake doesn't tell mainnet from a testnet with its magic. cardano-cli 11.7
+/// asks the node for its genesis and refuses.
+#[test]
+fn a_node_of_the_other_network_is_refused() {
+    for mainnet in [false, true] {
+        let setup = Setup::with(|node| {
+            node.magic = 764_824_073;
+            node.mainnet = mainnet;
+        });
+        let built = setup.build(&setup.case("payment"));
+        match mainnet {
+            false => assert!(built.is_ok(), "{built:?}"),
+            true => {
+                let error = built.unwrap_err();
+                assert!(error.contains("the node is on mainnet"), "{error}");
+            }
+        }
+    }
 }
 
 /// Its cost or its signers would be missing in the fee.

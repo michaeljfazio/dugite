@@ -2,6 +2,7 @@ use super::address_text::{payment_address, shelley_payment_address};
 use super::balance::{self, Unbalanced};
 use super::envelope::NodeNetwork;
 use super::min_fee::{Measured, Parameters};
+use super::query::connect_and_acquire;
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
 use super::tx_file::{read_signature, write_envelope, TxFile};
@@ -1235,16 +1236,10 @@ pub(crate) fn compute_script_data_hash_offline(
 
 /// Fetch the node's current protocol parameters (JSON) over N2C.
 async fn fetch_protocol_params_json(
-    sock: &std::path::Path,
-    magic: u64,
+    socket: &std::path::Path,
+    network: &NodeNetwork,
 ) -> Result<serde_json::Value> {
-    let mut client = dugite_network::N2CClient::connect(sock, magic)
-        .await
-        .map_err(|e| anyhow::anyhow!("Cannot connect to node socket '{}': {e}", sock.display()))?;
-    client
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
+    let mut client = connect_and_acquire(socket, network).await?;
     let params = client
         .query_protocol_params()
         .await
@@ -1444,19 +1439,11 @@ pub(super) fn min_lovelace(output: &ParsedTxOutput, coins_per_utxo_byte: u64) ->
 /// What the node knows about `inputs` and about what the transaction registers.
 async fn query_ledger(
     socket: &std::path::Path,
-    magic: u64,
+    network: &NodeNetwork,
     inputs: &[(Hash32, u32)],
     unbalanced: &Unbalanced,
 ) -> Result<balance::Ledger> {
-    let mut client = dugite_network::N2CClient::connect(socket, magic)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!("Cannot connect to node socket '{}': {e}", socket.display())
-        })?;
-    client
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
+    let mut client = connect_and_acquire(socket, network).await?;
     let era = client
         .query_era()
         .await
@@ -1649,7 +1636,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
                 anyhow::anyhow!("Invalid --protocol-params-file '{}': {e}", file.display())
             })?
         } else if let Some(sock) = &socket_path {
-            fetch_protocol_params_json(sock, network.magic()?).await?
+            fetch_protocol_params_json(sock, &network).await?
         } else {
             bail!(
                 "Transaction uses Plutus scripts but no protocol parameters were provided. \
@@ -1744,7 +1731,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         let unbalanced = Unbalanced::new(&body(&outputs, 0)?, inputs.len())?;
         let ledger = query_ledger(
             socket,
-            network.magic()?,
+            &network,
             &[&inputs[..], &reference_inputs].concat(),
             &unbalanced,
         )
