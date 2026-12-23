@@ -2073,6 +2073,43 @@ impl NodeMetrics {
                 "LSM (UTxO store) flush failures observed during Phase A of snapshot save",
                 &self.utxo_flush_failed_total,
             ),
+            // The LSM tree's own clocks (`dugite_lsm::timing`). A flush or a compaction
+            // runs inside the write that sets it off: a block apply, or the save of a
+            // ledger snapshot, which flushes the store first. Both hold the ledger write
+            // lock. The time others wait for that lock is not measured by these.
+            (
+                "dugite_utxo_store_flushes_total",
+                "Memtable flushes of the UTxO store's LSM tree that completed",
+                &dugite_lsm::timing::PROCESS.flush.count,
+            ),
+            (
+                "dugite_utxo_store_flush_us_total",
+                "Microseconds spent in completed LSM flushes (writing the memtable as a \
+                 run and making it durable; the write that set the flush off waited)",
+                &dugite_lsm::timing::PROCESS.flush.total_us,
+            ),
+            (
+                "dugite_utxo_store_compactions_total",
+                "Compactions of the UTxO store's LSM tree that completed",
+                &dugite_lsm::timing::PROCESS.compaction.count,
+            ),
+            (
+                "dugite_utxo_store_write_stalls_total",
+                "Writes to the UTxO store that had to flush (and compact, if that followed)",
+                &dugite_lsm::timing::PROCESS.stall.count,
+            ),
+            (
+                "dugite_utxo_store_write_stall_us_total",
+                "Microseconds such writes waited: each flush together with all the \
+                 compactions it set off",
+                &dugite_lsm::timing::PROCESS.stall.total_us,
+            ),
+            (
+                "dugite_utxo_store_compaction_us_total",
+                "Microseconds spent in completed LSM compactions (read, merge, write, \
+                 sync, delete; the write that set the compaction off waited)",
+                &dugite_lsm::timing::PROCESS.compaction.total_us,
+            ),
             (
                 "dugite_rpc_server_failed_total",
                 "Times the UTxO RPC server, or its feed of new blocks, stopped while the node ran on",
@@ -2377,6 +2414,39 @@ impl NodeMetrics {
                 "dugite_chainsync_idle_seconds",
                 "Seconds since last ChainSync RollForward event",
                 &self.chainsync_idle_secs,
+            ),
+            (
+                "dugite_utxo_store_write_stall_max_us",
+                "Longest time since start that one write to the UTxO store waited for its \
+                 flush and all the compactions after it, microseconds. A replay or a \
+                 bulk sync can have set it: for the value at the tip read _last_us",
+                &dugite_lsm::timing::PROCESS.stall.max_us,
+            ),
+            (
+                "dugite_utxo_store_write_stall_last_us",
+                "Most recent time one write to the UTxO store waited for its flush and \
+                 all the compactions after it, microseconds",
+                &dugite_lsm::timing::PROCESS.stall.last_us,
+            ),
+            (
+                "dugite_utxo_store_flush_max_us",
+                "Longest completed LSM flush of the UTxO store since start, microseconds",
+                &dugite_lsm::timing::PROCESS.flush.max_us,
+            ),
+            (
+                "dugite_utxo_store_flush_last_us",
+                "Most recent completed LSM flush of the UTxO store, microseconds",
+                &dugite_lsm::timing::PROCESS.flush.last_us,
+            ),
+            (
+                "dugite_utxo_store_compaction_max_us",
+                "Longest completed LSM compaction of the UTxO store since start, microseconds",
+                &dugite_lsm::timing::PROCESS.compaction.max_us,
+            ),
+            (
+                "dugite_utxo_store_compaction_last_us",
+                "Most recent completed LSM compaction of the UTxO store, microseconds",
+                &dugite_lsm::timing::PROCESS.compaction.last_us,
             ),
             (
                 "dugite_ledger_replay_duration_seconds",
@@ -3513,6 +3583,53 @@ mod tests {
         // Navigate to the canonical EKG path used by gLiveView dashboards.
         let slot = &v["cardano"]["node"]["metrics"]["slotNum_int"]["val"];
         assert_eq!(slot.as_u64(), Some(1));
+    }
+
+    /// The LSM tree's flush and compaction clocks are on the page, with the value the
+    /// tree's module holds and under the names the monitoring page documents.
+    #[test]
+    fn test_the_utxo_store_timings_are_exported() {
+        let docs = include_str!("../../../docs/src/running/monitoring.md");
+        let output = NodeMetrics::new().to_prometheus();
+        for (name, kind) in [
+            ("dugite_utxo_store_flushes_total", "counter"),
+            ("dugite_utxo_store_flush_us_total", "counter"),
+            ("dugite_utxo_store_compactions_total", "counter"),
+            ("dugite_utxo_store_compaction_us_total", "counter"),
+            ("dugite_utxo_store_write_stalls_total", "counter"),
+            ("dugite_utxo_store_write_stall_us_total", "counter"),
+            ("dugite_utxo_store_write_stall_max_us", "gauge"),
+            ("dugite_utxo_store_write_stall_last_us", "gauge"),
+            ("dugite_utxo_store_flush_max_us", "gauge"),
+            ("dugite_utxo_store_flush_last_us", "gauge"),
+            ("dugite_utxo_store_compaction_max_us", "gauge"),
+            ("dugite_utxo_store_compaction_last_us", "gauge"),
+        ] {
+            assert!(
+                output.contains(&format!("# TYPE {name} {kind}")),
+                "{name} is not exported as a {kind}"
+            );
+            assert!(
+                docs.contains(&format!("`{name}`")),
+                "{name} is not documented"
+            );
+        }
+        // The page shows what the tree's module counted. Other tests of this process
+        // may flush a tree meanwhile, so the count can only have grown.
+        let shown = |output: &str| -> u64 {
+            output
+                .lines()
+                .find_map(|line| line.strip_prefix("dugite_utxo_store_flushes_total "))
+                .expect("a value line")
+                .trim()
+                .parse()
+                .expect("a number")
+        };
+        let before = shown(&output);
+        dugite_lsm::timing::PROCESS
+            .flush
+            .record(std::time::Duration::from_micros(7));
+        assert!(shown(&NodeMetrics::new().to_prometheus()) > before);
     }
 
     #[test]

@@ -117,6 +117,8 @@ pub struct LsmTree {
     next_run_id: u64,
     /// Block cache for SSTable pages (interior mutability for reads).
     cache: Mutex<BlockCache>,
+    /// How long this tree's flushes and compactions took.
+    timings: crate::timing::Timings,
     /// Exclusive session lock. `None` only for a read-only tree of a store
     /// that has no lock file (nothing can hold it).
     _lock: Option<SessionLock>,
@@ -134,6 +136,21 @@ pub struct LsmTree {
     /// and before their files are deleted, with the page cache locked.
     #[cfg(test)]
     pub(crate) hold_compaction: Option<Arc<std::sync::Barrier>>,
+}
+
+/// What the compactions set off by one flush did, for the log line of a slow write.
+#[derive(Debug, Default)]
+struct Compacted {
+    /// How many compactions ran, one after the other.
+    count: usize,
+    /// The runs they merged.
+    input_runs: usize,
+    /// The bytes of those runs (pages times page size).
+    input_bytes: usize,
+    /// The bytes of the runs they wrote.
+    output_bytes: usize,
+    /// The longest of them.
+    longest: std::time::Duration,
 }
 
 /// Where a test simulates a process crash during `maybe_compact`.
@@ -211,6 +228,7 @@ impl LsmTree {
             levels,
             next_run_id,
             cache,
+            timings: crate::timing::Timings::new(),
             _lock: Some(lock),
             read_only: false,
             restoring: false,
@@ -340,6 +358,7 @@ impl LsmTree {
             levels,
             next_run_id,
             cache,
+            timings: crate::timing::Timings::new(),
             _lock: Some(lock),
             read_only: false,
             restoring: false,
@@ -432,6 +451,7 @@ impl LsmTree {
             levels,
             next_run_id: metadata.next_run_id,
             cache,
+            timings: crate::timing::Timings::new(),
             _lock: lock,
             read_only: true,
             restoring: false,
@@ -492,6 +512,11 @@ impl LsmTree {
             .map(|run| run.cloned())
             .collect::<Result<_>>()?;
         Ok(ReadView::new(self.memtable.clone(), runs))
+    }
+
+    /// How long this tree's flushes and compactions took, since it was opened.
+    pub fn timings(&self) -> &crate::timing::Timings {
+        &self.timings
     }
 
     /// Insert a key-value pair.
@@ -785,6 +810,9 @@ impl LsmTree {
             return Ok(());
         }
 
+        let started = std::time::Instant::now();
+        let entries = self.memtable.len();
+        let memtable_bytes = self.memtable.approx_bytes();
         let run_id = self.next_run_id;
         let run = match Run::write_from(
             &self.active_dir,
@@ -804,6 +832,7 @@ impl LsmTree {
             return Err(Error::Manifest("injected crash".to_string()));
         }
 
+        let run_bytes = run.page_count.saturating_mul(self.config.page_size);
         let mut levels = self.levels.clone();
         levels[0].add_run(run_id);
         self.commit(levels, Some(run), &[], run_id)?;
@@ -814,8 +843,35 @@ impl LsmTree {
         self.memtable.clear();
         self.wal.clear()?;
 
+        // The flush alone; each compaction is counted on its own as well.
+        let flush_took = started.elapsed();
+        self.timings.flush.record(flush_took);
+        crate::timing::PROCESS.flush.record(flush_took);
+
         // Check for compaction
-        self.maybe_compact()
+        let compacted = self.maybe_compact()?;
+
+        // What the write waited for in all: the flush and every compaction after it.
+        let took = started.elapsed();
+        self.timings.stall.record(took);
+        crate::timing::PROCESS.stall.record(took);
+        if took >= crate::timing::SLOW {
+            tracing::info!(
+                duration_ms = took.as_millis() as u64,
+                flush_ms = flush_took.as_millis() as u64,
+                flushed_entries = entries,
+                memtable_bytes,
+                flushed_run_bytes = run_bytes,
+                compactions = compacted.count,
+                compacted_runs = compacted.input_runs,
+                compacted_input_bytes = compacted.input_bytes,
+                compacted_output_bytes = compacted.output_bytes,
+                longest_compaction_ms = compacted.longest.as_millis() as u64,
+                "LSM flush and compaction took over a second; the write that set them \
+                 off waited for all of it"
+            );
+        }
+        Ok(())
     }
 
     /// Delete the files of a run that no manifest names. A failure is only
@@ -829,9 +885,11 @@ impl LsmTree {
 
     /// Run compaction if any level exceeds its threshold. A failure leaves the
     /// tree at the levels of the last compaction that was completed.
-    fn maybe_compact(&mut self) -> Result<()> {
+    fn maybe_compact(&mut self) -> Result<Compacted> {
+        let mut compacted = Compacted::default();
         // Keep compacting until no level exceeds its threshold
         while let Some(level_idx) = find_compaction_level(&self.levels, self.config.size_ratio) {
+            let started = std::time::Instant::now();
             let new_id = self.next_run_id;
             let params = CompactParams {
                 active_dir: &self.active_dir,
@@ -859,6 +917,19 @@ impl LsmTree {
                 return Err(Error::Manifest("injected crash".to_string()));
             }
 
+            // For the timing below, read before the commit drops the inputs.
+            let page_size = self.config.page_size;
+            let (input_entries, input_pages) = consumed
+                .iter()
+                .filter_map(|id| self.runs.get(id))
+                .fold((0usize, 0usize), |(entries, pages), run| {
+                    (entries + run.entry_count, pages + run.page_count)
+                });
+            let input_runs = consumed.len();
+            let (output_entries, output_pages) = new_run
+                .as_ref()
+                .map_or((0, 0), |run| (run.entry_count, run.page_count));
+
             // Save (and fsync) the manifest that no longer names the consumed
             // runs BEFORE deleting their files: a crash in between leaves
             // orphan files (removed at the next open), never a manifest that
@@ -873,8 +944,25 @@ impl LsmTree {
             for id in consumed {
                 self.delete_run_files(id);
             }
+
+            let took = started.elapsed();
+            self.timings.compaction.record(took);
+            crate::timing::PROCESS.compaction.record(took);
+            compacted.count += 1;
+            compacted.input_runs += input_runs;
+            compacted.input_bytes += input_pages.saturating_mul(page_size);
+            compacted.output_bytes += output_pages.saturating_mul(page_size);
+            compacted.longest = compacted.longest.max(took);
+            tracing::debug!(
+                duration_ms = took.as_millis() as u64,
+                level = level_idx,
+                input_runs,
+                input_entries,
+                output_entries,
+                "LSM compaction done"
+            );
         }
-        Ok(())
+        Ok(compacted)
     }
 
     /// Make `levels` the state of the tree, on disk first and then in memory.
@@ -2267,6 +2355,62 @@ mod tests {
             named,
             "orphaned run files must be removed at open"
         );
+    }
+
+    /// Each completed flush and each completed compaction is counted once, with
+    /// its duration, on the tree and for the process; an empty flush is none.
+    /// With a size ratio of 4 the fourth flush sets off the first compaction.
+    #[test]
+    fn test_flushes_and_compactions_are_timed() {
+        use crate::timing::PROCESS;
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = LsmTree::open(dir.path(), quiet_config()).unwrap();
+        assert_eq!(tree.config.size_ratio, 4);
+        // Other tests of this process flush too: the process only ever counts more.
+        let (flushes_before, compactions_before) =
+            (PROCESS.flush.read().count, PROCESS.compaction.read().count);
+
+        tree.flush().unwrap();
+        assert_eq!(tree.timings().flush.read().count, 0, "nothing to flush");
+
+        for b in 0u8..3 {
+            tree.insert(&Key::from([b, 0]), &Value::from(vec![b; 30]))
+                .unwrap();
+            tree.flush().unwrap();
+        }
+        assert_eq!(tree.timings().flush.read().count, 3);
+        assert_eq!(tree.timings().compaction.read().count, 0);
+
+        tree.insert(&Key::from([3u8, 0]), &Value::from(vec![3u8; 30]))
+            .unwrap();
+        tree.flush().unwrap();
+        let flush = tree.timings().flush.read();
+        let compaction = tree.timings().compaction.read();
+        assert_eq!(flush.count, 4);
+        assert_eq!(compaction.count, 1);
+        // One stall for each write that flushed; the fourth holds its flush and the
+        // compaction after it, so it is at least as long as both together.
+        let stall = tree.timings().stall.read();
+        assert_eq!(stall.count, 4);
+        assert!(
+            stall.last_us >= flush.last_us + compaction.last_us,
+            "{stall:?} {flush:?} {compaction:?}"
+        );
+        assert!(stall.total_us >= flush.total_us + compaction.total_us);
+        for timing in [flush, compaction, stall] {
+            assert!(timing.max_us >= timing.last_us, "{timing:?}");
+            assert!(timing.total_us >= timing.max_us, "{timing:?}");
+        }
+        assert!(PROCESS.flush.read().count >= flushes_before + 4);
+        assert!(PROCESS.compaction.read().count > compactions_before);
+
+        // Measuring changed nothing: every key is still read.
+        for b in 0u8..4 {
+            assert_eq!(
+                tree.get(&Key::from([b, 0])).unwrap(),
+                Some(Value::from(vec![b; 30]))
+            );
+        }
     }
 
     /// A store reopened after a normal compaction names exactly the runs on

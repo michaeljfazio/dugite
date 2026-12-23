@@ -47,6 +47,7 @@ pub(crate) mod snapshot;
 pub use snapshot::REPLACED_SUFFIX as SNAPSHOT_REPLACED_SUFFIX;
 pub use snapshot::STAGING_SUFFIX as SNAPSHOT_STAGING_SUFFIX;
 pub(crate) mod sstable;
+pub mod timing;
 pub(crate) mod tree;
 pub(crate) mod value;
 pub(crate) mod wal;

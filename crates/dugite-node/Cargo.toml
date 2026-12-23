@@ -27,6 +27,7 @@ dugite-serialization = { workspace = true }
 dugite-network = { workspace = true }
 dugite-consensus = { workspace = true }
 dugite-ledger = { workspace = true }
+dugite-lsm = { workspace = true }
 dugite-uplc = { workspace = true }
 dugite-mempool = { workspace = true }
 dugite-storage = { workspace = true }
@@ -80,7 +81,6 @@ libc = { workspace = true }
 [dev-dependencies]
 dugite-mempool = { workspace = true, features = ["test-support"] }
 dugite-ledger = { workspace = true, features = ["test-fixtures"] }
-dugite-lsm = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 # A TLS client and its certificate for the gRPC server.
