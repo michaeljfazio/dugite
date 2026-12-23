@@ -2677,7 +2677,12 @@ async fn run_mithril_import(args: MithrilImportArgs) -> Result<()> {
 }
 
 async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Result<()> {
-    // First of all: from here on a SIGHUP no longer ends the process.
+    // First of all, as cardano-node's `installSigTermHandler` is in `runNode`: process 1
+    // of a container gets no signal that it does not listen for.
+    #[cfg(unix)]
+    let startup_stop =
+        node::startup_stop::StartupStop::install().context("listening for SIGTERM and SIGINT")?;
+    // From here on a SIGHUP no longer ends the process.
     #[cfg(unix)]
     let startup_sighup = node::startup_sighup::StartupSighup::install(args.topology.clone())
         .map_err(|e| tracing::warn!("Failed to setup SIGHUP handler: {e}"))
@@ -2903,9 +2908,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     }
 
     // Initialize the node
-    #[cfg(unix)]
-    let startup_stop =
-        node::startup_stop::StartupStop::install().context("listening for SIGTERM and SIGINT")?;
     // Before the database is opened, which can take longer than a liveness probe
     // waits. The limit on open files has been raised by now: from here on other
     // hosts take descriptors, and the check of the database needs its own.
