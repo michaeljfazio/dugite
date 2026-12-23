@@ -791,20 +791,24 @@ impl NodePeerManager {
     /// publicly routable. Reject any non-public IP (loopback, RFC1918,
     /// link-local, etc.) — accepting them would let a misconfigured or
     /// adversarial pool registration redirect us to internal hosts.
-    pub fn add_ledger_peer(&mut self, addr: SocketAddr) {
+    ///
+    /// Returns whether the address passed these checks. One that did not may still
+    /// be known, from an inbound connection, and must not become a ledger peer.
+    pub fn add_ledger_peer(&mut self, addr: SocketAddr) -> bool {
         let addr = canonical(addr);
         if self.is_self_addr(addr) {
-            return;
+            return false;
         }
         if is_non_public_ip(addr.ip()) && !self.allow_non_public_ledger_peers {
-            return;
+            return false;
         }
         // #880: reject port 0 — an undialable address the governor would
         // otherwise burn a connect attempt on every promotion tick.
         if addr.port() == 0 {
-            return;
+            return false;
         }
         self.inner.add_peer(addr, PeerSource::Ledger);
+        true
     }
 
     /// Add a peer received via PeerSharing.
@@ -940,7 +944,9 @@ impl NodePeerManager {
             if let Some(ledger) = ledger {
                 // Pool relays are registered by anyone: the ledger-peer
                 // address checks (own address, non-public IP, port 0) apply.
-                self.add_ledger_peer(addr);
+                if !self.add_ledger_peer(addr) {
+                    continue;
+                }
                 if let Some(p) = self.inner.get_peer_mut(&addr) {
                     match ledger {
                         LedgerPeersKind::Big => {
@@ -4216,6 +4222,37 @@ mod tests {
         let shared: SocketAddr = "172.16.0.6:3001".parse().unwrap();
         pm.add_shared_peer(shared);
         assert!(pm.inner.get_peer(&shared).is_none());
+    }
+
+    /// A relay address that the ledger-peer checks refuse stays refused when the peer
+    /// is known already, as one that connected to this node is.
+    #[test]
+    fn a_refused_relay_address_of_a_known_peer_does_not_become_a_ledger_peer() {
+        let own: SocketAddr = "1.0.0.9:3001".parse().unwrap();
+        let private: SocketAddr = "10.0.0.7:3001".parse().unwrap();
+        let public: SocketAddr = "1.0.0.7:3001".parse().unwrap();
+        for kind in [LedgerPeersKind::All, LedgerPeersKind::Big] {
+            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            pm.set_local_addr(own);
+            for addr in [own, private, public] {
+                pm.inner.add_peer(addr, PeerSource::PeerSharing);
+            }
+            let (addrs, ttl) = (
+                std::collections::BTreeSet::from([own, private, public]),
+                std::time::Duration::from_secs(60),
+            );
+            let answer = match kind {
+                LedgerPeersKind::All => LedgerPeerAnswer::LedgerPeers(addrs, ttl),
+                LedgerPeersKind::Big => LedgerPeerAnswer::BigLedgerPeers(addrs, ttl),
+            };
+            let added = pm.complete_ledger_peer_request(kind, std::time::Instant::now(), answer);
+            assert_eq!(added, vec![public], "{kind:?}");
+            for addr in [own, private] {
+                let p = pm.inner.get_peer(&addr).expect("still known");
+                assert_eq!(p.source, PeerSource::PeerSharing, "{kind:?} {addr}");
+                assert!(!pm.big_ledger_peers().contains(&addr), "{kind:?} {addr}");
+            }
+        }
     }
 
     /// Every address class through both production entry points for ledger

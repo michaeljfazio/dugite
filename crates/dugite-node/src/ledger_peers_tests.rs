@@ -323,6 +323,9 @@ fn ledger_pools_follow_query_stake_pool_relays() {
         set.pool_stake
             .insert(Hash28::from_bytes([id; 28]), Lovelace(stake));
     }
+    // The first epoch with stake: a MARK and no SET. cardano-node's `nesPd` is empty.
+    ls.epochs.snapshots.mark = Some(set.clone());
+    assert_eq!(ledger_pools(&ls), vec![]);
     ls.epochs.snapshots.set = Some(set);
     let pools = ledger_pools(&ls);
     let dom = |n: &str| RelayAccessPoint::Domain {
