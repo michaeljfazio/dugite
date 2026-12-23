@@ -20,6 +20,17 @@
 # an edit here.
 TraceForgeStateUpdateError: block forging failed: KES key expired
 
+# Step 2: the leadership check says the same of an expired key before any
+# election, at ERROR, once and then every ten minutes
+# (crates/dugite-node/src/node/forge_check.rs, `watch_kes`). The same fault,
+# matched by the same expect_log_errors pattern (`KES key expired`).
+TraceNodeCannotForge: KES key expired
+
+# Step 3: an operational certificate that starts in a later KES period is the
+# fault under test there, at ERROR at the same rate (`watch_kes`), and matched
+# by step 3's expect_log_errors.
+TraceNodeCannotForge: PraosCannotForgeKeyNotUsableYet
+
 # Steps 3-5 each SIGTERM dugite-bp and relaunch it via
 # restart-dugite-bp.sh with new KES/opcert files. dugite-bp's own graceful-
 # shutdown path logs this at ERROR if it exceeds its internal 30s

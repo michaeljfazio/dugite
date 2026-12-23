@@ -144,3 +144,136 @@ async fn a_block_applied_during_the_check_is_built_on() {
     assert_eq!(metrics.blocks_forged.load(Ordering::Relaxed), 1);
     assert_eq!(h.node.leadership.last_slot, Some(slot));
 }
+
+/// The harness's genesis and credentials: a certificate from KES period 0 with 62 evolutions.
+const SLOTS_PER_KES_PERIOD: u64 = 129_600;
+
+/// A producer shows its KES periods from the first check on, also while its chain is far
+/// behind the clock, and says of the last period and of the expired key what it has to. A
+/// node whose key was taken away shows none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kes_periods_are_shown_and_the_last_ones_are_noticed() {
+    use super::forge_watch::KesNotice;
+
+    let (mut h, _) = ledger(Era::Conway, 10).await;
+    assert_eq!(h.node.metrics.kes.get(), None, "control: no check yet");
+
+    h.node.try_forge_block_at(SlotNo(EPOCH_LENGTH - 1)).await;
+    let kes = h.node.metrics.kes.get().expect("a producer shows them");
+    assert_eq!(
+        (kes.current, kes.start, kes.expiry, kes.remaining),
+        (0, 0, 62, 62)
+    );
+    assert_eq!(h.node.leadership.kes_notice(), None);
+
+    for (period, remaining, notice) in [
+        (54, 8, None),
+        (55, 7, Some(KesNotice::ExpiresSoon { remaining: 7 })),
+        (60, 2, Some(KesNotice::ExpiresSoon { remaining: 2 })),
+        (61, 1, Some(KesNotice::LastPeriod)),
+        (62, 0, Some(KesNotice::Expired)),
+        (70, 0, Some(KesNotice::Expired)),
+    ] {
+        let slot = period * SLOTS_PER_KES_PERIOD + 3;
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        let kes = h.node.metrics.kes.get().expect("a producer shows them");
+        assert_eq!((kes.current, kes.remaining), (period, remaining));
+        assert_eq!(h.node.leadership.kes_notice(), notice, "period {period}");
+    }
+
+    // The files are gone and a SIGHUP was sent: a relay.
+    h.node.forging.replace(None).await;
+    h.node
+        .try_forge_block_at(SlotNo(71 * SLOTS_PER_KES_PERIOD))
+        .await;
+    assert_eq!(
+        h.node.metrics.kes.get(),
+        None,
+        "a node without keys shows none"
+    );
+    assert_eq!(h.node.leadership.kes_notice(), None);
+}
+
+/// Each reason for which the pool cannot lead is the one the check gives, and a pool with
+/// stake has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_that_cannot_lead_has_its_reason() {
+    use super::forge_watch::CannotLead;
+
+    let (mut h, pool) = ledger(Era::Conway, 10).await;
+    let tip = h.ledger_tip_point().await.slot().expect("a tip").0;
+    let other = Hash28::from_bytes([9; 28]);
+
+    h.node.try_forge_block_at(SlotNo(tip + 1)).await;
+    assert_eq!(
+        h.node.leadership.cannot_lead(),
+        None,
+        "control: it has stake"
+    );
+    let checks = h.node.metrics.leader_checks_total.load(Ordering::Relaxed);
+    assert_eq!(checks, 1, "control: the election ran");
+
+    // Registered, and all the stake is another pool's.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let set = ls.epochs.snapshots.set.as_ref().expect("a set");
+        let registration = set.pool_params.get(&pool).expect("the pool").clone();
+        std::sync::Arc::make_mut(&mut ls.certs.pool_params).insert(pool, registration);
+        assert!(ForgeFacts::of(&ls, &pool).pool_registered);
+        let snapshots = &mut ls.epochs.snapshots;
+        for snapshot in [&mut snapshots.mark, &mut snapshots.set]
+            .into_iter()
+            .flatten()
+        {
+            snapshot.pool_stake.remove(&pool);
+            snapshot.pool_stake.insert(other, Lovelace(1_000_000));
+        }
+    }
+    h.node.try_forge_block_at(SlotNo(tip + 2)).await;
+    assert_eq!(h.node.leadership.cannot_lead(), Some(CannotLead::NoStake));
+
+    // Not in the registry either: never registered, or retired.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        std::sync::Arc::make_mut(&mut ls.certs.pool_params).remove(&pool);
+        assert!(!ForgeFacts::of(&ls, &pool).pool_registered);
+    }
+    h.node.try_forge_block_at(SlotNo(tip + 3)).await;
+    assert_eq!(
+        h.node.leadership.cannot_lead(),
+        Some(CannotLead::NotRegistered)
+    );
+    let checks = h.node.metrics.leader_checks_total.load(Ordering::Relaxed);
+    assert_eq!(checks, 1, "no election without stake");
+
+    // No stake in the distribution at all.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let snapshots = &mut ls.epochs.snapshots;
+        for snapshot in [&mut snapshots.mark, &mut snapshots.set]
+            .into_iter()
+            .flatten()
+        {
+            snapshot.pool_stake.clear();
+        }
+    }
+    h.node.try_forge_block_at(SlotNo(tip + 4)).await;
+    assert_eq!(
+        h.node.leadership.cannot_lead(),
+        Some(CannotLead::NoStakeDistribution)
+    );
+
+    // The stake is back: nothing stands against leading.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let snapshots = &mut ls.epochs.snapshots;
+        for snapshot in [&mut snapshots.mark, &mut snapshots.set]
+            .into_iter()
+            .flatten()
+        {
+            snapshot.pool_stake.insert(pool, Lovelace(1_000_000));
+        }
+    }
+    h.node.try_forge_block_at(SlotNo(tip + 5)).await;
+    assert_eq!(h.node.leadership.cannot_lead(), None);
+}
