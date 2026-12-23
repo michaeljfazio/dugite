@@ -1791,6 +1791,7 @@ impl Node {
             stake_snapshots,
             pool_distr,
             pool_distr_total_active_stake,
+            ledger_pools: crate::ledger_peers::ledger_pools(&ls),
             spo_voting_stake: build_spo_voting_stake(&ls),
             snap_mark,
             snap_set,
