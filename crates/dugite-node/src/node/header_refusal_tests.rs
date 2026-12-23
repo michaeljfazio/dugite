@@ -9,7 +9,7 @@ use dugite_primitives::hash::Hash32;
 use tokio_util::sync::CancellationToken;
 
 use super::era_tag_tests::Harness;
-use super::header_check_tests::{node, CONWAY};
+use super::header_check_tests::{node, wins, CONWAY};
 use super::header_shadow::{Finding, HeaderShadow, PeerShadow, Verdict};
 use super::header_shadow_tests::{at, chain, header_of, send, session, Log};
 use super::header_wait_tests::restarted_ledger;
@@ -207,5 +207,85 @@ async fn a_block_of_our_own_does_not_prove_the_state_it_was_made_by() {
         assert_eq!(shadow.is_proven(0), proves, "{case}");
         let mut session = session(&h, &at(tip));
         assert_eq!(blames(&mut session, &honest).await, proves, "{case}");
+    }
+}
+
+/// What a rolled-back header had set is gone with it: the opcert number of a
+/// header on the branch the peer left counts neither for nor against the next branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_takes_the_opcert_number_back() {
+    let (h, tip, slot) = node().await;
+    let issue = |n: u64| {
+        let sigma = super::era_tag_tests::pool_credentials_with_counter(n)
+            .0
+            .opcert_sigma
+            .clone();
+        move |hd: &mut BlockHeader| {
+            hd.operational_cert.sequence_number = n;
+            hd.operational_cert.sigma = sigma;
+        }
+    };
+    // Block 2 with number 1. Our own chain has 0.
+    let first = second(&h, tip, slot, issue(1)).await;
+    let parent = header_of(&first).header_hash;
+    // The next slot the pool wins.
+    let mut later = slot;
+    let mut won = false;
+    while !won {
+        later += 1;
+        signed_block(&h, CONWAY, later, 3, parent, |hd| won = wins(hd)).await;
+    }
+    let on_first = async |n| {
+        let block = signed_block(&h, CONWAY, later, 3, parent, issue(n)).await;
+        conway_wire_header(&block)
+    };
+
+    let mut peer = session(&h, &at(tip));
+    assert_eq!(send(&mut peer, &first).await, Finding::Passed);
+    assert_eq!(
+        send(&mut peer, &on_first(0).await).await,
+        Finding::Refused,
+        "0 after 1"
+    );
+
+    for (n, found) in [(2, Finding::Refused), (0, Finding::Passed)] {
+        let mut peer = session(&h, &at(tip));
+        assert_eq!(send(&mut peer, &first).await, Finding::Passed);
+        peer.anchor(&at(tip));
+        let other = second(&h, tip, later, issue(n)).await;
+        assert_eq!(send(&mut peer, &other).await, found, "{n} on our own 0");
+    }
+
+    let mut peer = session(&h, &at(tip));
+    assert_eq!(send(&mut peer, &first).await, Finding::Passed);
+    assert_eq!(
+        send(&mut peer, &on_first(2).await).await,
+        Finding::Passed,
+        "control: 2 is right after 1"
+    );
+}
+
+/// Without a header state nothing passes, whatever era the header claims, and nothing is
+/// held against its hash: where the state is known the honest header passes, and the one
+/// with the wrong tag is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relabelled_header_without_a_state_leaves_nothing_behind() {
+    use super::header_shadow::LeftOut;
+    let (h, tip, _) = node().await;
+    let honest = chain(&h, tip, 2, 1).await.remove(0).1;
+    let relabelled = super::header_shadow_tests::tagged(&honest, 5);
+    let unknown = at((tip.0, Hash32::from_bytes([3; 32])));
+    for header in [&relabelled, &honest] {
+        assert_eq!(
+            send(&mut session(&h, &unknown), header).await,
+            Finding::LeftOut(LeftOut::NoState)
+        );
+    }
+    for (header, found) in [
+        (&relabelled, Finding::Refused),
+        (&honest, Finding::Passed),
+        (&relabelled, Finding::Refused),
+    ] {
+        assert_eq!(send(&mut session(&h, &at(tip)), header).await, found);
     }
 }
