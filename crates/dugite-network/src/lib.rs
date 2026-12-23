@@ -132,7 +132,8 @@ pub trait BlockProvider: Send + Sync + 'static {
     /// Find the most recent ancestor of `start_hash` that is on the current
     /// canonical chain.  Returns `Some((slot, hash, block_number))` for the
     /// first ancestor (walking via `prev_hash` links) found on chain, or
-    /// `None` when no on-chain ancestor exists within reach.
+    /// `None` when no on-chain ancestor exists within reach. A branch that leaves
+    /// the chain at genesis has the ancestor `(0, [0; 32], 0)`.
     ///
     /// Callers invoke this after observing `!is_on_chain(cursor_hash)` —
     /// the follower cursor's block has been displaced by a chain switch

@@ -82,6 +82,41 @@ pub(crate) struct ServeCore {
     protocol: &'static str,
 }
 
+/// The follower position before the first block, as [`RollbackAnnouncement`] has it.
+const ORIGIN: (u64, [u8; 32]) = (0, [0; 32]);
+
+/// Wait until a block or a cut is announced, and return the cut. Also when some
+/// were lost. The blocks announced so far are taken off their queue: they say no
+/// more than that the chain has changed.
+async fn chain_moved(
+    announcement_rx: &mut broadcast::Receiver<BlockAnnouncement>,
+    rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
+) -> Option<RollbackAnnouncement> {
+    use broadcast::error::{RecvError, TryRecvError};
+    // A closed channel announces nothing more.
+    let cut = async {
+        match rollback_rx.recv().await {
+            Ok(cut) => Some(cut),
+            Err(RecvError::Lagged(_)) => None,
+            Err(RecvError::Closed) => std::future::pending().await,
+        }
+    };
+    let block = async {
+        if let Err(RecvError::Closed) = announcement_rx.recv().await {
+            std::future::pending::<()>().await;
+        }
+        while matches!(
+            announcement_rx.try_recv(),
+            Ok(_) | Err(TryRecvError::Lagged(_))
+        ) {}
+    };
+    tokio::select! {
+        biased;
+        cut = cut => cut,
+        () = block => None,
+    }
+}
+
 impl ServeCore {
     /// Create a new core with a freshly-drawn random `StMustReply` timeout.
     pub(crate) fn new(payload_encoder: PayloadEncoder, protocol: &'static str) -> Self {
@@ -150,11 +185,28 @@ impl ServeCore {
                 cursor_at_origin = self.cursor_at_origin,
                 "chainsync server: awaiting next client message"
             );
-            let received = match self.idle_time_limit {
-                Some(limit) => {
-                    crate::protocol::recv_within(channel, self.protocol, "StIdle", limit).await
+            let received = {
+                let (protocol, limit) = (self.protocol, self.idle_time_limit);
+                let request = async {
+                    match limit {
+                        Some(limit) => {
+                            crate::protocol::recv_within(channel, protocol, "StIdle", limit).await
+                        }
+                        None => channel.recv().await.map_err(ProtocolError::from),
+                    }
+                };
+                // One future for the whole wait: a chain switch must not give the
+                // client a new time limit.
+                tokio::pin!(request);
+                loop {
+                    tokio::select! {
+                        biased;
+                        received = &mut request => break received,
+                        cut = chain_moved(&mut announcement_rx, &mut rollback_rx) => {
+                            self.follow_the_chain(cut, block_provider, &mut rollback_rx)?;
+                        }
+                    }
                 }
-                None => channel.recv().await.map_err(ProtocolError::from),
             };
             let msg_bytes = received.map_err(|e| {
                 tracing::info!(
@@ -367,7 +419,9 @@ impl ServeCore {
             // pending `RollBackTo` (Follower.hs L556-557).
             let mut to = (self.cursor_slot, self.cursor_hash);
             if !self.cursor_at_origin {
-                to = Self::displaced(to, block_provider, rollback_rx).unwrap_or(to);
+                to = self
+                    .displaced(to, block_provider, rollback_rx)?
+                    .unwrap_or(to);
             }
             return self.send_rollback(channel, block_provider, to).await;
         }
@@ -458,7 +512,8 @@ impl ServeCore {
                         // a block of that chain is announced.
                         Ok(rb) if rb.dropped.contains(&self.cursor_hash) => {
                             let at = (rb.slot, rb.hash);
-                            let to = Self::displaced(at, block_provider, rollback_rx)
+                            let to = self
+                                .displaced(at, block_provider, rollback_rx)?
                                 .unwrap_or(at);
                             self.send_rollback(channel, block_provider, to).await?;
                             true
@@ -575,7 +630,7 @@ impl ServeCore {
             let mut cursor = (self.cursor_slot, self.cursor_hash);
             if self.cursor_at_origin {
                 Self::follow_cuts(&mut cursor, rollback_rx);
-            } else if let Some(to) = Self::displaced(cursor, block_provider, rollback_rx) {
+            } else if let Some(to) = self.displaced(cursor, block_provider, rollback_rx)? {
                 tracing::info!(
                     task_id,
                     protocol = self.protocol,
@@ -715,6 +770,42 @@ impl ServeCore {
         }
     }
 
+    /// The chain may have moved while the client asks nothing: if its position is
+    /// off the chain, move it to the intersection now, and answer the next request
+    /// with the rollback to there.
+    ///
+    /// Haskell's `switchFork` does it in the transaction that changes the chain
+    /// (Follower.hs L545-569). A later look can be too late: once the ImmutableDB
+    /// has passed the old branch its blocks are deleted, and nothing in the store
+    /// tells where the branch left the chain.
+    fn follow_the_chain<B: BlockProvider>(
+        &mut self,
+        cut: Option<RollbackAnnouncement>,
+        block_provider: &B,
+        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
+    ) -> Result<(), ProtocolError> {
+        if self.cursor_at_origin {
+            return Ok(());
+        }
+        let cut = cut.filter(|cut| cut.dropped.contains(&self.cursor_hash));
+        let cut_to = cut.map(|cut| (cut.slot, cut.hash));
+        let at = cut_to.unwrap_or((self.cursor_slot, self.cursor_hash));
+        let to = self.displaced(at, block_provider, rollback_rx)?;
+        if let Some(to) = to.or(cut_to) {
+            tracing::info!(
+                protocol = self.protocol,
+                cursor_slot = self.cursor_slot,
+                rewind_slot = to.0,
+                "chainsync server: the chain left an idle client's position; \
+                 its next reply is a rollback"
+            );
+            (self.cursor_slot, self.cursor_hash) = to;
+            self.cursor_at_origin = to == ORIGIN;
+            self.roll_back_first = true;
+        }
+        Ok(())
+    }
+
     /// Where a follower at `at` has to go back to, or `None` if it is on the
     /// chain and no queued cut concerns it.
     ///
@@ -723,23 +814,41 @@ impl ServeCore {
     /// cuts. The queue is needed for a block that was REMOVED from the store,
     /// which has no ancestor to look up. Such a removal is announced before the
     /// store can be read again, so if the lookups were the ones to find the
-    /// block gone, the queue read after them holds its announcement. Origin is
-    /// left for a block that is gone and whose announcement was lost.
+    /// block gone, the queue read after them holds its announcement.
+    ///
+    /// A block that is gone and whose announcement was lost is an error, which ends
+    /// the session. Origin would be a rollback that a local client follows, by
+    /// throwing away all it has.
     fn displaced<B: BlockProvider>(
+        &self,
         mut at: (u64, [u8; 32]),
         block_provider: &B,
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
-    ) -> Option<(u64, [u8; 32])> {
+    ) -> Result<Option<(u64, [u8; 32])>, ProtocolError> {
         let mut moved = Self::follow_cuts(&mut at, rollback_rx);
         loop {
+            // A cut back to genesis: every chain starts there.
+            if at == ORIGIN {
+                return Ok(Some(at));
+            }
             if block_provider.is_on_chain(&at.1) {
-                return moved.then_some(at);
+                return Ok(moved.then_some(at));
             }
             if let Some((slot, hash, _)) = block_provider.find_chain_ancestor(&at.1) {
-                return Some((slot, hash));
+                return Ok(Some((slot, hash)));
             }
             if !Self::follow_cuts(&mut at, rollback_rx) {
-                return Some((0, [0u8; 32]));
+                tracing::warn!(
+                    protocol = self.protocol,
+                    slot = at.0,
+                    "chainsync server: the client's position was on a branch that is \
+                     deleted, and the point where it left the chain is not known; \
+                     ending the session"
+                );
+                return Err(ProtocolError::PositionLost {
+                    protocol: self.protocol,
+                    slot: at.0,
+                });
             }
             moved = true;
         }
@@ -753,7 +862,7 @@ impl ServeCore {
         (slot, hash): (u64, [u8; 32]),
     ) -> Result<(), ProtocolError> {
         let tip = block_provider.get_tip();
-        let point = if slot == 0 && hash == [0u8; 32] {
+        let point = if (slot, hash) == ORIGIN {
             Point::Origin
         } else {
             Point::Specific(slot, hash)
@@ -1143,6 +1252,9 @@ pub(crate) mod test_support {
                     return Some((*slot, current, *block_no));
                 }
                 let (_, _, prev_hash, _) = store.get(&current)?;
+                if *prev_hash == [0; 32] {
+                    return Some((0, [0; 32], 0));
+                }
                 current = *prev_hash;
             }
         }

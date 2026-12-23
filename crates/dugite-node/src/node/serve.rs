@@ -120,11 +120,15 @@ impl BlockProvider for ChainDBBlockProvider {
         let block_hash = dugite_primitives::hash::Hash32::from_bytes(*start_hash);
         tokio::task::block_in_place(|| {
             let db = self.chain_db.blocking_read();
-            db.find_chain_ancestor(&block_hash).map(|(slot, h, bn)| {
-                let mut hash_arr = [0u8; 32];
-                hash_arr.copy_from_slice(h.as_bytes());
-                (slot.0, hash_arr, bn.0)
-            })
+            match db.find_chain_ancestor(&block_hash) {
+                Some((slot, h, bn)) => Some((slot.0, *h.as_bytes(), bn.0)),
+                // Nothing is immutable yet, so a stored branch that does not meet
+                // the chain at a block meets it at genesis.
+                None if db.get_immutable_tip_point().is_none() && db.has_block(&block_hash) => {
+                    Some((0, [0; 32], 0))
+                }
+                None => None,
+            }
         })
     }
 

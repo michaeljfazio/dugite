@@ -385,6 +385,15 @@ pub enum ProtocolError {
         /// Why the block cannot be read.
         source: BlockLookupError,
     },
+    /// The peer's position was on a branch that has been deleted, and this node
+    /// does not know where the branch left the chain. The peer did nothing wrong;
+    /// the session ends rather than roll it back to genesis.
+    PositionLost {
+        /// Name of the mini-protocol.
+        protocol: &'static str,
+        /// The slot of the position.
+        slot: u64,
+    },
     /// Multiplexer error propagated through the protocol layer.
     Mux(MuxError),
 }
@@ -426,6 +435,12 @@ impl fmt::Display for ProtocolError {
                 write!(
                     f,
                     "{protocol}: cannot read a block of the local chain: {source}"
+                )
+            }
+            Self::PositionLost { protocol, slot } => {
+                write!(
+                    f,
+                    "{protocol}: the peer's position at slot {slot} was on a deleted branch"
                 )
             }
             Self::IntegrityViolation { protocol, reason } => {
