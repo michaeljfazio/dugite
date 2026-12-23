@@ -228,14 +228,7 @@ pub fn cost_models(c: &CostModels) -> Vec<u8> {
 }
 
 pub fn account_balance_interval(i: &AccountBalanceInterval) -> Vec<u8> {
-    let mut buf = encode_array_header(2);
-    for bound in [&i.lower, &i.upper] {
-        match bound {
-            Some(l) => buf.extend(encode_uint(l.0)),
-            None => buf.extend(encode_null()),
-        }
-    }
-    buf
+    transaction::encode_account_balance_interval(i)
 }
 
 pub fn account_balance_intervals(m: &[(Vec<u8>, AccountBalanceInterval)]) -> Vec<u8> {
