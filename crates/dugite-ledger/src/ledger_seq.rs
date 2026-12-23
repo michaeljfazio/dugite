@@ -851,8 +851,8 @@ pub struct LedgerSeq {
 }
 
 /// How many checkpoints are kept, the newest ones. Each is a copy of every map of the ledger
-/// state that is not persistent. Rollbacks need states near the tip; three leave a checkpoint
-/// within three intervals of the tip after a rollback of up to two.
+/// state that is not persistent. Rollbacks and slot battles need states near the tip; three leave
+/// a checkpoint within three intervals of the tip after a rollback of up to two.
 const MAX_CHECKPOINTS: usize = 3;
 
 impl LedgerSeq {
@@ -962,6 +962,43 @@ impl LedgerSeq {
             return without_reward_fold((*self.anchor).clone_without_utxos());
         }
         self.state_at_index(self.deltas.len() - 1)
+    }
+
+    /// Reconstruct the ledger state before the newest block, or `None` when the window is empty
+    /// or [incoherent](Self::is_incoherent). It has no UTxO set, as [`Self::tip_state`]'s.
+    ///
+    /// Also `None` when it would take more than [`MAX_CHECKPOINTS`] intervals of deltas. Whoever
+    /// asks forges in the slot that is running and must not spend it on a rebuild. That needs a
+    /// window without a checkpoint before its newest block: one filled in catch-up mode, up to
+    /// and including the first block after it.
+    pub fn state_before_newest(&self) -> Option<LedgerState> {
+        let index = self.deltas.len().checked_sub(1)?;
+        let base = self.checkpoints.range(..index).next_back();
+        let deltas = base.map_or(index, |(checkpoint, _)| index - checkpoint - 1);
+        if self.incoherent || deltas > MAX_CHECKPOINTS * self.checkpoint_interval {
+            return None;
+        }
+        Some(match index {
+            0 => without_reward_fold(self.anchor.clone_without_utxos()),
+            newest => self.state_at_index(newest - 1),
+        })
+    }
+
+    /// Whether a leader check at the newest block's slot gives the same answer on the state after
+    /// that block and on the state before it: the epoch nonce and the pool distribution change
+    /// only at an epoch boundary, and the block made none. Without a stake snapshot the
+    /// distribution is read from the live delegations, which any block can change.
+    ///
+    /// `ledger` is the state after the newest block. `false` whenever this cannot be told.
+    pub fn newest_block_keeps_leadership(&self, ledger: &LedgerState) -> bool {
+        let snapshots = &ledger.epochs.snapshots;
+        !self.incoherent
+            && self.tip_point() == ledger.tip.point
+            && self
+                .deltas
+                .back()
+                .is_some_and(|newest| newest.epoch_transition.is_none())
+            && (snapshots.set.is_some() || snapshots.mark.is_some())
     }
 
     /// Reconstruct the ledger state after applying the first `index + 1`
@@ -2670,11 +2707,44 @@ mod tests {
                 assert!(seq.len() - 1 - newest < INTERVAL, "block {n}");
             }
             assert_eq!(seq.tip_state().utxo.epoch_fees.0, n);
+            let before = seq.state_before_newest().expect("near a checkpoint");
+            assert_eq!(before.utxo.epoch_fees.0, n - 1);
         }
         seq.rollback(12);
         assert_eq!(seq.tip_state().utxo.epoch_fees.0, 188);
         push(&mut seq, 189);
-        assert_eq!(seq.tip_state().utxo.epoch_fees.0, 189);
+        let before = seq.state_before_newest().expect("near a checkpoint");
+        assert_eq!(before.utxo.epoch_fees.0, 188);
+    }
+
+    /// No rebuild over a long stretch without a checkpoint (a window filled in catch-up mode).
+    /// The first block at the tip stores one, which serves from the next block on.
+    #[test]
+    fn the_state_before_the_newest_block_is_refused_when_it_costs_too_much() {
+        const INTERVAL: usize = 5;
+        let most = MAX_CHECKPOINTS * INTERVAL;
+        let mut seq = LedgerSeq::new(make_anchor(), 40, INTERVAL);
+        assert!(seq.state_before_newest().is_none(), "no block to undo");
+        seq.set_catchup_mode(true);
+        for n in 1..=most as u64 + 1 {
+            seq.push(make_delta(n, n as u8, 0));
+        }
+        assert!(seq.state_before_newest().is_some(), "{most} deltas");
+        seq.push(make_delta(most as u64 + 2, 0xF0, 0));
+        assert!(seq.state_before_newest().is_none(), "one more");
+        // The bound is the forge's alone: a rollback over the same stretch goes through.
+        let before = Point::Specific(SlotNo(most as u64 + 1), make_hash(most as u8 + 1));
+        assert_eq!(seq.rollback_to_point(&before), Some(1));
+        assert_eq!(seq.tip_state().tip.point, before);
+        seq.push(make_delta(most as u64 + 2, 0xF0, 0));
+        seq.set_catchup_mode(false);
+        seq.push(make_delta(most as u64 + 3, 0xF1, 0));
+        assert!(
+            seq.state_before_newest().is_none(),
+            "stored after this block"
+        );
+        seq.push(make_delta(most as u64 + 4, 0xF2, 0));
+        assert!(seq.state_before_newest().is_some());
     }
 
     // ── Push / rollback cycle ─────────────────────────────────────────────────

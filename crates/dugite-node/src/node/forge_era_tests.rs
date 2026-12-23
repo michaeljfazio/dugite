@@ -418,14 +418,27 @@ async fn forged_block_leaves_out_the_child_of_a_parent_whose_ttl_expired() {
     );
 }
 
-/// A signed Conway tx (real body hash) spending `fund` (10 ADA, fee 2 ADA) to `sk`, posting
-/// `collateral`, and minting one token under the PlutusV1 policy `\_ _ -> error`, whose
-/// evaluation always fails. Its script-integrity hash is over `cost_models`.
+/// [`signed_mint`] under the policy `\_ _ -> error`, whose evaluation always fails.
 pub(super) fn signed_failing_mint(
     sk: &dugite_crypto::keys::PaymentSigningKey,
     fund: dugite_primitives::transaction::TransactionInput,
     collateral: dugite_primitives::transaction::TransactionInput,
     cost_models: &dugite_primitives::transaction::CostModels,
+) -> dugite_primitives::transaction::Transaction {
+    let error = dugite_uplc::term::Term::Error;
+    signed_mint(sk, fund, collateral, cost_models, error, None)
+}
+
+/// A signed Conway tx (real body hash) spending `fund` (10 ADA, fee 2 ADA) to `sk`, posting
+/// `collateral`, and minting one token under the PlutusV1 policy `\_ _ -> body`, valid before slot
+/// `ttl`. Its script-integrity hash is over `cost_models`.
+pub(super) fn signed_mint(
+    sk: &dugite_crypto::keys::PaymentSigningKey,
+    fund: dugite_primitives::transaction::TransactionInput,
+    collateral: dugite_primitives::transaction::TransactionInput,
+    cost_models: &dugite_primitives::transaction::CostModels,
+    body: dugite_uplc::term::Term,
+    ttl: Option<SlotNo>,
 ) -> dugite_primitives::transaction::Transaction {
     use dugite_primitives::transaction::{
         ExUnits, PlutusData, Redeemer, RedeemerTag, Transaction, VKeyWitness,
@@ -436,7 +449,7 @@ pub(super) fn signed_failing_mint(
     const FEE: u64 = 2_000_000;
     let script = dugite_uplc::Program {
         version: dugite_uplc::Program::version_triple(1, 0, 0),
-        term: Term::Lam(Rc::new(Term::Lam(Rc::new(Term::Error)))),
+        term: Term::Lam(Rc::new(Term::Lam(Rc::new(body)))),
     }
     .to_cbor()
     .expect("encode script");
@@ -444,6 +457,7 @@ pub(super) fn signed_failing_mint(
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
     tx.body.inputs = vec![fund];
+    tx.body.ttl = ttl;
     let mut out = super::startup_replay_tests::output_to(sk, 10_000_000 - FEE);
     out.value
         .multi_asset
