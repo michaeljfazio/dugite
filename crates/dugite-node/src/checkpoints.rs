@@ -31,14 +31,7 @@ pub fn load_configured(
     let Some(file) = file else {
         return Ok(HashMap::new());
     };
-    let path = config_dir.join(file);
-    let checkpoints = load_checkpoints(&path, file_hash)?;
-    tracing::info!(
-        path = %path.display(),
-        count = checkpoints.len(),
-        "Loaded lightweight checkpoints"
-    );
-    Ok(checkpoints)
+    load_checkpoints(&config_dir.join(file), file_hash)
 }
 
 /// Exactly 64 hex digits, in either case, nothing around them.

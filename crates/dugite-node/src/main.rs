@@ -2789,7 +2789,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     }
     info!(
         total = all_peers.len(),
-        producers = topology.producers.len(),
         bootstrap = topology.bootstrap_peers.as_ref().map_or(0, |v| v.len()),
         local = topology
             .local_roots

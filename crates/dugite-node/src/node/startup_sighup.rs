@@ -38,12 +38,14 @@ struct Reloaded {
 
 /// What is left to do, once the node runs, for a SIGHUP during startup. Never
 /// block forging, which is `NotEffective` for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Held {
     /// The node configuration: the topology and the peer snapshot are in use.
     Config,
-    /// Those too: the signal arrived after the node had taken them.
-    All,
+    /// Those too: the signal arrived after the node had taken them. With the
+    /// topology it read, which is used as it is: the file may be half written
+    /// by now. `None` if it could not be read, which leaves the one in force.
+    All(Option<Topology>),
 }
 
 pub(crate) struct StartupSighup {
@@ -124,14 +126,22 @@ impl StartupSighup {
         self.reloaded.lock().unwrap().topology.is_some()
     }
 
+    /// Whether a topology that a signal read waits to be taken, for a test that
+    /// has given the handler to the node.
+    #[cfg(test)]
+    pub(crate) fn topology_watch(&self) -> impl Fn() -> bool {
+        let reloaded = self.reloaded.clone();
+        move || reloaded.lock().unwrap().topology.is_some()
+    }
+
     /// End startup handling: the listener, which has missed no signal, and what
     /// is left to do for those that arrived.
     pub(crate) async fn finish(self) -> Option<(Signal, Option<Held>)> {
         let _ = self.stop.send(());
         let hup = self.task.await.ok()?;
-        let reloaded = self.reloaded.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reloaded = self.reloaded.lock().unwrap_or_else(|e| e.into_inner());
         let held = match (reloaded.signalled, reloaded.fresh) {
-            (_, true) => Some(Held::All),
+            (_, true) => Some(Held::All(reloaded.topology.take())),
             (true, false) => Some(Held::Config),
             (false, false) => None,
         };

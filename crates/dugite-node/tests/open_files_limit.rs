@@ -12,7 +12,8 @@ use std::process::Command;
 fn start(soft: libc::rlim_t, hard: libc::rlim_t) -> String {
     let dir = tempfile::tempdir().unwrap();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/preview/config.json");
-    std::fs::write(dir.path().join("topology.json"), "{}").unwrap();
+    let topology = r#"{"localRoots": [], "publicRoots": []}"#;
+    std::fs::write(dir.path().join("topology.json"), topology).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_dugite-node"));
     // SAFETY: setrlimit(2) is async-signal-safe and reads the struct it is given.
     unsafe {
