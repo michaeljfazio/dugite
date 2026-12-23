@@ -142,10 +142,20 @@ fn reference_ratio(lit: &str, bounds: Bounds) -> Verdict {
         None => (false, lit),
     };
     let (mantissa, exp) = match rest.split_once(['e', 'E']) {
-        Some((m, e)) => match e.strip_prefix('+').unwrap_or(e).parse::<i64>() {
-            Ok(e) if e.abs() < 100_000 => (m, e),
-            _ => return Verdict::Skip,
-        },
+        Some((m, e)) => {
+            // aeson 2.2.5.1 holds the exponent in an `Int`: only its low 64 bits count.
+            let digits = e.trim_start_matches(['+', '-']);
+            let Some(big) = BigUint::parse_bytes(digits.as_bytes(), 10) else {
+                return Verdict::Skip;
+            };
+            let low = u64::try_from(big % (BigUint::from(1u8) << 64u32)).unwrap() as i64;
+            let low = if e.starts_with('-') {
+                low.wrapping_neg()
+            } else {
+                low
+            };
+            (m, low)
+        }
         None => (rest, 0),
     };
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -157,7 +167,7 @@ fn reference_ratio(lit: &str, bounds: Bounds) -> Verdict {
         return Verdict::Skip;
     }
     let mut coeff = BigUint::parse_bytes(format!("{int_part}{frac_part}").as_bytes(), 10).unwrap();
-    let mut exp10 = exp - frac_part.len() as i64;
+    let mut exp10 = exp.wrapping_sub(frac_part.len() as i64);
     let ten = BigUint::from(10u8);
     let zero = BigUint::from(0u8);
     if coeff == zero {
@@ -165,7 +175,7 @@ fn reference_ratio(lit: &str, bounds: Bounds) -> Verdict {
     } else {
         while &coeff % &ten == zero {
             coeff /= &ten;
-            exp10 += 1;
+            exp10 = exp10.wrapping_add(1);
         }
     }
     if negative && coeff != zero {
