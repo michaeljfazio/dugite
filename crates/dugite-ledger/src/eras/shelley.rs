@@ -95,7 +95,11 @@ impl ShelleyRules {
 /// Byron output that survived into Shelley would let dugite accept a spend that
 /// cardano-node rejects with `BadInputsUTxO` — a permanent membership divergence.
 /// See issue #798.
-fn drop_zero_value_byron_txouts(utxo: &mut UtxoSubState) {
+///
+/// `at_block` is false for the translation at the start of a chain
+/// ([`translate_genesis_utxo_to_start_era`]): no block exists whose diff could
+/// hold the removal, and no rollback can go behind it.
+fn drop_zero_value_byron_txouts(utxo: &mut UtxoSubState, at_block: bool) {
     // scan-collect-remove (cannot mutate the set mid-scan), mirroring
     // `return_redeem_addrs_to_reserves`.
     let mut zero_inputs: Vec<TransactionInput> = Vec::new();
@@ -110,9 +114,11 @@ fn drop_zero_value_byron_txouts(utxo: &mut UtxoSubState) {
         // runs before the block's own diff exists, and a removal outside it is
         // invisible to `rollback_via_seq` and to `LedgerSeq` reconstruction.
         if let Some(output) = utxo.utxo_set.remove(input) {
-            utxo.diff_seq
-                .era_transition_diff
-                .record_delete(input.clone(), output);
+            if at_block {
+                utxo.diff_seq
+                    .era_transition_diff
+                    .record_delete(input.clone(), output);
+            }
         }
     }
     if dropped > 0 {
@@ -184,7 +190,52 @@ fn recompute_shelley_initial_reserves(
     );
 }
 
-fn return_redeem_addrs_to_reserves(utxo: &mut UtxoSubState, epochs: &mut EpochSubState) {
+/// The translations of the genesis UTxO that cardano-node runs when it builds the
+/// initial ledger state of a chain that does not start in Byron.
+///
+/// `injectInitialExtLedgerState` (ouroboros-consensus 5.5.0.0,
+/// `HardFork/Combinator/Embed/Nary.hs`) extends the Byron genesis state to slot 0,
+/// "executing any scheduled hard forks in the first slot": every era translation up
+/// to the start era runs before the first block. Two of them change the UTxO:
+///
+/// - Byron to Shelley, `translateUTxOByronToShelley` (cardano-ledger 8af7a3a915,
+///   `Shelley/API/ByronTranslation.hs` L74-88), keeps an output only if
+///   `txOutShelley ^. coinTxOutL /= zero`;
+/// - Shelley to Allegra, `returnRedeemAddrsToReserves` (`Allegra/Translation.hs`
+///   L65, with the deletions of `translateLedgerStateShelleyToAllegraWrapper`,
+///   `Cardano/CanHardFork.hs` L483-544), removes the AVVM outputs and adds their
+///   coin to the reserves.
+///
+/// On a chain that starts in Byron the same two run in `on_era_transition`, at the
+/// block that changes the era. A chain that starts later has no such block, so they
+/// must run here: call this after the BYRON genesis outputs are seeded and before
+/// the Shelley `initialFunds` are, which cardano-node injects after the translations
+/// (`shelleyInjection`, `Cardano/Node.hs` L929-946) and which keep their zero
+/// entries.
+///
+/// Nothing is recorded in a block's diff, and no reward update waits for the AVVM
+/// coin (`nesRu` is `SNothing` at the start).
+pub fn translate_genesis_utxo_to_start_era(
+    utxo: &mut UtxoSubState,
+    epochs: &mut EpochSubState,
+    start_era: Era,
+) {
+    if !start_era.is_shelley_based() {
+        return;
+    }
+    drop_zero_value_byron_txouts(utxo, false);
+    if start_era >= Era::Allegra {
+        return_redeem_addrs_to_reserves(utxo, epochs, false);
+    }
+}
+
+/// `at_block` is false for the translation at the start of a chain, see
+/// [`translate_genesis_utxo_to_start_era`].
+fn return_redeem_addrs_to_reserves(
+    utxo: &mut UtxoSubState,
+    epochs: &mut EpochSubState,
+    at_block: bool,
+) {
     // Phase 1: scan the full UTxO set and collect every redeem-address input.
     // We cannot mutate the UTxO set while scanning (borrow-checker), so we
     // collect the inputs first, then remove in a second pass.
@@ -207,9 +258,11 @@ fn return_redeem_addrs_to_reserves(utxo: &mut UtxoSubState, epochs: &mut EpochSu
     for input in &redeem_inputs {
         // Recorded in the block's diff (#1412), as in the zero-value purge.
         if let Some(output) = utxo.utxo_set.remove(input) {
-            utxo.diff_seq
-                .era_transition_diff
-                .record_delete(input.clone(), output);
+            if at_block {
+                utxo.diff_seq
+                    .era_transition_diff
+                    .record_delete(input.clone(), output);
+            }
         }
     }
 
@@ -221,7 +274,10 @@ fn return_redeem_addrs_to_reserves(utxo: &mut UtxoSubState, epochs: &mut EpochSu
     // Record the AVVM return so the SAME-boundary reward update is computed from
     // PRE-AVVM reserves (Haskell `nesRu` was pulsed in the previous epoch, before
     // the era-translation AVVM return). See `EpochSubState::pending_avvm_return`.
-    epochs.pending_avvm_return = redeem_coin;
+    // At the start of a chain no reward update was begun before the return.
+    if at_block {
+        epochs.pending_avvm_return = redeem_coin;
+    }
 
     let redeem_ada = redeem_coin / 1_000_000;
     info!(
@@ -1108,7 +1164,7 @@ impl EraRules for ShelleyRules {
             // so reserves is unaffected; the divergence this prevents is a later spend
             // of a zero-value Byron output that Haskell would reject as BadInputsUTxO.)
             // See issue #798.
-            drop_zero_value_byron_txouts(utxo);
+            drop_zero_value_byron_txouts(utxo, true);
             recompute_shelley_initial_reserves(utxo, epochs, ctx.max_lovelace_supply);
             // Byron fees are burned, not carried forward: Haskell's
             // `translateToShelleyLedgerStateFromUtxo` constructs a brand-new
@@ -1132,7 +1188,7 @@ impl EraRules for ShelleyRules {
         // Shelley → Allegra: returnRedeemAddrsToReserves
         // Haskell: Cardano.Ledger.Allegra.Translation (TranslateEra AllegraEra ShelleyEra)
         if from_era == Era::Shelley && ctx.era == Era::Allegra {
-            return_redeem_addrs_to_reserves(utxo, epochs);
+            return_redeem_addrs_to_reserves(utxo, epochs, true);
             return Ok(());
         }
 
@@ -2625,7 +2681,7 @@ mod tests {
             (zero_in.clone(), make_byron_output(0, 0)), // zero-value — must be dropped
             (live_in.clone(), make_byron_output(0, 5_000_000)), // must survive
         ]);
-        drop_zero_value_byron_txouts(&mut utxo);
+        drop_zero_value_byron_txouts(&mut utxo, true);
         assert!(
             utxo.utxo_set.lookup(&zero_in).is_none(),
             "zero-value Byron TxOut must be purged at the Byron->Shelley boundary (#798)"
@@ -2634,6 +2690,82 @@ mod tests {
             utxo.utxo_set.lookup(&live_in).is_some(),
             "non-zero Byron TxOut must survive the purge"
         );
+    }
+
+    /// The translations a chain skips at its start run on the genesis UTxO, per
+    /// start era (`injectInitialExtLedgerState` runs every hard fork scheduled
+    /// for the first slot): none in Byron, the zero-value filter from Shelley
+    /// on, the AVVM return from Allegra on. Nothing goes into a block's diff
+    /// and no reward update waits for the AVVM coin.
+    #[test]
+    fn the_genesis_utxo_is_translated_to_the_start_era() {
+        let zero_in = make_redeem_input(0x0a, 0);
+        let redeem_in = make_redeem_input(0x0b, 0);
+        let plain_in = make_redeem_input(0x0c, 0);
+        let (redeem_coin, plain_coin, reserves) = (7_000_000u64, 5_000_000u64, 1_000_000_000u64);
+        for start_era in [
+            Era::Byron,
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+            Era::Dijkstra,
+        ] {
+            let mut utxo = make_utxo_sub(vec![
+                (zero_in.clone(), make_byron_output(0, 0)),
+                (redeem_in.clone(), make_byron_output(2, redeem_coin)),
+                (plain_in.clone(), make_byron_output(0, plain_coin)),
+            ]);
+            let mut epochs = make_epoch_sub();
+            epochs.reserves = Lovelace(reserves);
+
+            translate_genesis_utxo_to_start_era(&mut utxo, &mut epochs, start_era);
+
+            let has = |input: &TransactionInput| utxo.utxo_set.lookup(input).is_some();
+            let shelley_based = start_era != Era::Byron;
+            let past_shelley = shelley_based && start_era != Era::Shelley;
+            assert_eq!(has(&zero_in), !shelley_based, "zero output, {start_era:?}");
+            assert_eq!(has(&redeem_in), !past_shelley, "AVVM output, {start_era:?}");
+            assert!(has(&plain_in), "plain output, {start_era:?}");
+            let returned = if past_shelley { redeem_coin } else { 0 };
+            assert_eq!(
+                epochs.reserves,
+                Lovelace(reserves + returned),
+                "{start_era:?}"
+            );
+            assert_eq!(epochs.pending_avvm_return, 0, "{start_era:?}");
+            let diff = &utxo.diff_seq.era_transition_diff;
+            assert!(
+                diff.inserts.is_empty() && diff.deletes.is_empty(),
+                "no block diff at the start, {start_era:?}"
+            );
+        }
+    }
+
+    /// At the block that changes the era the same removals ARE recorded in the
+    /// block's diff, and the AVVM coin waits for the boundary's reward update.
+    #[test]
+    fn the_translations_at_a_block_are_recorded_in_its_diff() {
+        let zero_in = make_redeem_input(0x0a, 0);
+        let redeem_in = make_redeem_input(0x0b, 0);
+        let mut utxo = make_utxo_sub(vec![
+            (zero_in.clone(), make_byron_output(0, 0)),
+            (redeem_in.clone(), make_byron_output(2, 7_000_000)),
+        ]);
+        let mut epochs = make_epoch_sub();
+        drop_zero_value_byron_txouts(&mut utxo, true);
+        return_redeem_addrs_to_reserves(&mut utxo, &mut epochs, true);
+        let deleted: Vec<_> = utxo
+            .diff_seq
+            .era_transition_diff
+            .deletes
+            .iter()
+            .map(|(input, _)| input.clone())
+            .collect();
+        assert_eq!(deleted, vec![zero_in, redeem_in]);
+        assert_eq!(epochs.pending_avvm_return, 7_000_000);
     }
 
     /// Reserves are identical whether or not zero-value entries are purged (they
@@ -2647,7 +2779,7 @@ mod tests {
             (make_redeem_input(0x02, 0), make_byron_output(0, 0)),
         ]);
         let mut epochs = make_epoch_sub();
-        drop_zero_value_byron_txouts(&mut utxo);
+        drop_zero_value_byron_txouts(&mut utxo, true);
         recompute_shelley_initial_reserves(&mut utxo, &mut epochs, max);
         assert_eq!(
             epochs.reserves.0,
