@@ -12,7 +12,7 @@ const MORE: &[&str] = &[
     "node issue-op-cert --kes-verification-key-file KesVerificationKey_ed25519_kes_2^6 \
      --cold-signing-key-file StakePoolSigningKey_ed25519 \
      --operational-certificate-issue-counter-file KEY --kes-period 1 --out-file OUT",
-    "byron key signing-key-address --secret KEY",
+    "byron key signing-key-address --mainnet --secret KEY",
     "byron key signing-key-public --secret KEY",
     "byron key migrate-delegate-key-from --from KEY --to OUT",
     "byron key convert-byron-key --byron-signing-key-file KEY --out-file OUT",
