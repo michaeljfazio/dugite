@@ -5122,6 +5122,8 @@ pub(crate) async fn chainsync_client_task(
         }
     }
     let mut our_chain = super::current_chain::CurrentChainCheck::new(
+        peer_addr,
+        candidate_chains.clone(),
         chain_db.clone(),
         peer_state.clone(),
         gsm_snapshot_rx.clone(),
@@ -5331,6 +5333,7 @@ pub(crate) async fn chainsync_client_task(
     // perspective.
     let mut refill_ticker = tokio::time::interval(std::time::Duration::from_millis(100));
     refill_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lost_blocks_ticker = super::current_chain::lost_blocks_ticker();
 
     // #910 gap tracking for `pipeline_target_depth`.
     //
@@ -5478,6 +5481,9 @@ pub(crate) async fn chainsync_client_task(
                 return Err(crate::leaky_bucket::empty_bucket(&peer_addr));
             }
 
+            // Also while the peer has nothing new for us.
+            _ = lost_blocks_ticker.tick() => our_chain.look_for_lost_blocks().await,
+
             // Periodic wakeup ONLY exists to break the deadlock when
             // `throttled=true` paused the pipeline, `outstanding` drained to
             // 0, and BlockFetch has been making progress (storing blocks)
@@ -5518,9 +5524,7 @@ pub(crate) async fn chainsync_client_task(
                     let mut chains = candidate_chains.write().await;
                     match chains.get_mut(&peer_addr) {
                         Some(entry) => {
-                            if !known.is_empty() {
-                                entry.pending_headers.retain(|h| !known.contains(&h.hash));
-                            }
+                            our_chain.take_stored(&mut entry.pending_headers, &known);
                             entry.pending_headers.len()
                         }
                         None => continue,
@@ -5932,20 +5936,22 @@ pub(crate) async fn chainsync_client_task(
                             let cdb = chain_db.read().await;
                             cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(hash))
                         };
-                        let new_pending = if !already_have {
-                            // Header-declared body size (exact range byte-accounting)
-                            // + prev_hash (chain-adjacency run splitting), one decode.
-                            // Byron has no size, an undecodable header neither.
-                            let (body_size, prev_hash) = extract_header_fetch_info(&header);
-                            Some(PendingHeader {
-                                slot,
-                                hash,
-                                header_cbor: header,
-                                body_size,
-                                prev_hash,
-                            })
-                        } else {
+                        // Header-declared body size (exact range byte-accounting)
+                        // + prev_hash (chain-adjacency run splitting), one decode.
+                        // Byron has no size, an undecodable header neither.
+                        let (body_size, prev_hash) = extract_header_fetch_info(&header);
+                        let new_header = PendingHeader {
+                            slot,
+                            hash,
+                            header_cbor: header,
+                            body_size,
+                            prev_hash,
+                        };
+                        let new_pending = if already_have {
+                            our_chain.keep(new_header);
                             None
+                        } else {
+                            Some(new_header)
                         };
 
                         // Short write-lock: tip update + push + prune-due check.  O(1)
@@ -6003,7 +6009,7 @@ pub(crate) async fn chainsync_client_task(
                             if !known.is_empty() {
                                 let mut chains = candidate_chains.write().await;
                                 if let Some(entry) = chains.get_mut(&peer_addr) {
-                                    entry.pending_headers.retain(|h| !known.contains(&h.hash));
+                                    our_chain.take_stored(&mut entry.pending_headers, &known);
                                     pending_count = entry.pending_headers.len();
                                 }
                             }
@@ -6342,6 +6348,7 @@ pub(crate) async fn chainsync_client_task(
                         // Remove headers after the rollback point and read the
                         // post-trim length so refill can be hysteresis-gated.
                         metrics.record_advertised_peer_tip(tip_slot);
+                        our_chain.roll_back(rollback_slot);
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {

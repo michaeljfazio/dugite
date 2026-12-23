@@ -758,6 +758,7 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::ChainDB;
 
+use super::fetched_hashes::{FetchedHashes, OnItsWay};
 use super::networking::{ConnectionDirection, NodePeerManager};
 use super::peer_connection::{
     catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
@@ -1284,6 +1285,8 @@ pub struct FetchedBlock {
     pub tip_hash: [u8; 32],
     /// Tip block number reported by the peer at the time of fetch.
     pub tip_block_number: u64,
+    /// Tells the worker that fetched the block when we are done with it.
+    pub(crate) on_its_way: OnItsWay,
 }
 
 /// Why a background cold→warm connect attempt failed.
@@ -3559,15 +3562,14 @@ impl ConnectionLifecycleManager {
                 use dugite_network::codec::Point as CodecPoint;
                 use dugite_network::protocol::blockfetch::client::BlockFetchClient;
 
-                // Per-worker dedup set: tracks block hashes successfully downloaded
-                // in this worker's lifetime.  We do NOT drain `pending_headers` from
+                // Per-worker dedup set: the blocks this worker downloaded that are
+                // still on their way to storage.  We do NOT drain `pending_headers` from
                 // `candidate_chains` because that would permanently lose headers if
                 // the connection drops mid-fetch (the ChainSync task will not
                 // re-populate already-streamed headers until a rollback, causing
                 // multi-minute sync stalls).  Instead we read headers in-place and
                 // skip any whose hash is already in this set.
-                let mut fetched_hashes: std::collections::HashSet<[u8; 32]> =
-                    std::collections::HashSet::new();
+                let mut fetched_hashes = FetchedHashes::default();
 
                 // Running average of recently-seen raw block CBOR sizes, used to
                 // size each fetch range against `BLOCKFETCH_RANGE_BYTE_BUDGET`.
@@ -3674,6 +3676,14 @@ impl ConnectionLifecycleManager {
                             break;
                         }
                         _ = poll_ticker.tick() => {
+                            // On every tick, not only when this worker may fetch:
+                            // a stored block can be gone again by then.
+                            if !fetched_hashes.is_empty() {
+                                let cdb = chain_db.read().await;
+                                fetched_hashes.update(std::time::Instant::now(), |h| {
+                                    cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(*h))
+                                });
+                            }
                             // Only ONE worker fetches at a time to prevent duplicate
                             // downloads (matching Haskell's bfcMaxConcurrencyBulkSync=1).
                             let my_id: u64 = {
@@ -3797,8 +3807,11 @@ impl ConnectionLifecycleManager {
                                     let runs = if plausible {
                                         select_fetch_runs(
                                             &state.pending_headers,
-                                            |h| cdb.has_block(&Hash32::from_bytes(*h)),
-                                            &fetched_hashes,
+                                            |h| {
+                                                fetched_hashes.contains(h)
+                                                    || cdb.has_block(&Hash32::from_bytes(*h))
+                                            },
+                                            &Default::default(),
                                         )
                                     } else {
                                         Vec::new()
@@ -4309,8 +4322,10 @@ impl ConnectionLifecycleManager {
                             // Track the hashes of blocks the peer actually delivered
                             // via `MsgBlock`.  Used below to update `fetched_hashes`
                             // selectively — see the comment near the loop end.
-                            let mut received_hashes: std::collections::HashSet<[u8; 32]> =
-                                std::collections::HashSet::new();
+                            let mut received_hashes: std::collections::HashMap<
+                                [u8; 32],
+                                std::sync::Weak<()>,
+                            > = std::collections::HashMap::new();
 
                             // Request pipelining: keep up to `pipeline_window`
                             // `MsgRequestRange` in flight at once so each range's
@@ -4437,6 +4452,7 @@ impl ConnectionLifecycleManager {
                                                     tip_slot: range_to_slot,
                                                     tip_hash: [0u8; 32],
                                                     tip_block_number: 0,
+                                                    on_its_way: OnItsWay::default(),
                                                 });
                                                 // Will be promoted to `received_hashes`
                                                 // below after we drain `decoded_blocks`
@@ -4677,8 +4693,10 @@ impl ConnectionLifecycleManager {
                                 // below for why this matters.
                                 for fetched in decoded_blocks {
                                     let slot = fetched.block.slot().0;
-                                    received_hashes
-                                        .insert(*fetched.block.header.header_hash.as_bytes());
+                                    received_hashes.insert(
+                                        *fetched.block.header.header_hash.as_bytes(),
+                                        std::sync::Arc::downgrade(&fetched.on_its_way),
+                                    );
                                     // Per-peer chain tracking (issue #702): record each
                                     // delivered block as a successful delivery, resetting
                                     // the consecutive_failures counter and rehabilitating
@@ -4751,8 +4769,8 @@ impl ConnectionLifecycleManager {
                             // `headers_to_fetch` from `state.pending_headers` minus
                             // `fetched_hashes` and `has_block`, picking up exactly
                             // the missing blocks for re-request.
-                            for h in &received_hashes {
-                                fetched_hashes.insert(*h);
+                            for (hash, on_its_way) in &received_hashes {
+                                fetched_hashes.insert(*hash, on_its_way.clone());
                             }
                             // Asked to stop, we did not ask for the rest ourselves.
                             if received_hashes.len() < headers_to_fetch.len()

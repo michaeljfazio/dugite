@@ -21,6 +21,7 @@
 pub(crate) mod connection_lifecycle;
 mod current_chain;
 pub(crate) mod epoch;
+mod fetched_hashes;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forging_control;

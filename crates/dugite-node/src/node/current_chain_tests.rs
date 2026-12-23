@@ -11,7 +11,9 @@ use super::current_chain::CurrentChainCheck;
 use super::intersection_tests::{hash, ours, peer_addr, Peer, Us, K};
 use super::sync::ChainSyncClientResult;
 use crate::csj::{CsjInstruction, CsjRegistry};
-use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry, WithOrigin};
+use crate::genesis_peer_state::{
+    CandidateFragment, FragAnchor, FragEntry, PeerChainState, WithOrigin,
+};
 use crate::gsm::{GenesisSyncState, GsmSnapshot};
 use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
@@ -412,6 +414,14 @@ async fn a_switch_that_ends_the_wait_is_noticed() {
     assert_eq!(us.ended().await, end);
 }
 
+fn check_on(
+    us: &Us,
+    peer: Arc<PeerChainState>,
+    gsm: tokio::sync::watch::Receiver<GsmSnapshot>,
+) -> CurrentChainCheck {
+    CurrentChainCheck::new(peer_addr(), Default::default(), us.db.clone(), peer, gsm, K)
+}
+
 /// A candidate that starts at a block we do not store any more does not meet our
 /// chain: that block is older than our volatile ones.
 #[tokio::test]
@@ -426,7 +436,7 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
             .registry
             .register(peer_addr(), FragAnchor::Point(90, *at.as_bytes()));
         let gsm = tokio::sync::watch::channel(snapshot).1;
-        let mut check = CurrentChainCheck::new(us.db.clone(), peer, gsm, K);
+        let mut check = check_on(&us, peer, gsm);
         assert_eq!(check.intersects().await, meets);
     }
     // At one tip of ours it is asked once, but again for a new intersection.
@@ -434,7 +444,7 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
         .registry
         .register(peer_addr(), FragAnchor::Point(90, *hash(0, 90).as_bytes()));
     let gsm = tokio::sync::watch::channel(snapshot).1;
-    let mut check = CurrentChainCheck::new(us.db.clone(), peer.clone(), gsm, K);
+    let mut check = check_on(&us, peer.clone(), gsm);
     assert!(check.intersects().await);
     peer.set_anchor(FragAnchor::Point(90, *hash(9, 90).as_bytes()));
     assert!(check.intersects().await);
