@@ -42,6 +42,8 @@ const GENESIS_UTXO_VKEY: &str = "GenesisUTxOVerificationKey_ed25519";
 const VRF_VKEY: &str = "VrfVerificationKey_PraosVRF";
 const VRF_SKEY: &str = "VrfSigningKey_PraosVRF";
 const KES_VKEY: &str = "KesVerificationKey_ed25519_kes_2^6";
+/// cardano-cli's type for a BLS signing key, with its spelling.
+const BLS_SKEY: &str = "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size";
 /// `byron.rs` writes and reads this type; cardano-cli has no envelope for the key.
 const BYRON_GENESIS_VKEY: &str = "ByronGenesisVerificationKey";
 
@@ -199,7 +201,7 @@ pub(crate) const SIGNING_TYPES: &[&str] = &[
     "ConstitutionalCommitteeHotSigningKey_ed25519",
 ];
 pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
-pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[super::bls_registration::BLS_SKEY_TYPE];
+pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[BLS_SKEY];
 
 /// Keys of the `byron key` and `key convert-byron-key` commands. The first type is cardano-cli's,
 /// the others are dugite-cli's own: cardano-cli has no envelope for the files that it reads there.
@@ -223,7 +225,7 @@ pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8
     parse_key(&text, accepted).with_context(|| path.display().to_string())
 }
 
-fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
+pub(crate) fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
     let envelope = TextEnvelope::from_json(text)
         .map_err(|problem| anyhow::anyhow!("not a key envelope: {problem}"))?;
     let kind = envelope.type_;

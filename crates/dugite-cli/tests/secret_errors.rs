@@ -41,7 +41,7 @@ fn broken(kind: &str) -> Vec<(&'static str, String)> {
         ),
         (
             "not hex",
-            envelope(json!(format!("5820{DUMMY}~"))).to_string(),
+            envelope(json!(format!("5820{DUMMY}~~"))).to_string(),
         ),
         ("no CBOR header", envelope(json!(DUMMY)).to_string()),
         (
@@ -73,8 +73,14 @@ fn check(dir: &Path, args: &str, kind: &str) -> usize {
             assert!(!said.contains(part), "{args}, {name}: {said}");
         }
         assert!(!said.contains('~'), "{args}, {name}: {said}");
-        // the reader got to the file
+        // the reader got to the file, and past its type
         assert!(said.contains("KEY"), "{args}, {name}: {said}");
+        assert!(!said.contains("type error"), "{args}, {name}: {said}");
+        assert_eq!(
+            *name == "not hex",
+            said.contains("not hex"),
+            "{args}: {said}"
+        );
         assert!(!dir.join("OUT").exists(), "{args}, {name}");
     }
     broken.len()
@@ -99,8 +105,11 @@ fn no_error_repeats_a_key_file() {
 
     let mut runs = 0;
     for command in recorded["commands"].as_array().unwrap() {
-        let kind = command["accepted"].as_object().unwrap().keys().next();
-        runs += check(dir.path(), command["args"].as_str().unwrap(), kind.unwrap());
+        // cardano-cli's list; dugite-cli refuses extended and Byron keys in some commands
+        let kinds: Vec<_> = command["accepted"].as_object().unwrap().keys().collect();
+        let plain = |kind: &&&String| !kind.contains("xtended") && !kind.contains("Byron");
+        let kind = kinds.iter().find(plain).unwrap_or(&kinds[0]);
+        runs += check(dir.path(), command["args"].as_str().unwrap(), kind);
     }
     for args in MORE {
         let kind = match args {

@@ -31,9 +31,6 @@ use super::cert_view::{
     decode_pool_registration, read_certificate_envelope, view_certificate, CertEra,
 };
 
-/// Text envelope type cardano-cli writes for a BLS signing key.
-pub const BLS_SKEY_TYPE: &str = "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size";
-
 /// `minSigPoPDST`.
 const POP_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
 
