@@ -20,6 +20,9 @@ use super::era_tag_tests::Harness;
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 use super::sync::ChainSyncClientResult;
+use crate::csj::CsjRegistry;
+use crate::genesis_peer_state::{CandidateFragment, FragAnchor, WithOrigin};
+use crate::gsm::GenesisSyncState;
 use dugite_network::codec::Point as Wire;
 use dugite_network::mux::Direction;
 use dugite_network::peer::manager::{PeerSource, PeerState};
@@ -134,6 +137,8 @@ impl Us {
             egress,
             ingress,
             _cancel: cancel.drop_guard(),
+            asked: 0,
+            answered: 0,
         }
     }
 
@@ -159,12 +164,21 @@ struct Peer {
     egress: mpsc::Receiver<(u16, Direction, Bytes)>,
     ingress: mpsc::Sender<Bytes>,
     _cancel: tokio_util::sync::DropGuard,
+    /// Requests for a header that were read, and replies to them.
+    asked: usize,
+    answered: usize,
 }
 
 impl Peer {
     async fn next(&mut self) -> ChainSyncMessage {
         let message = tokio::time::timeout(Duration::from_secs(5), self.egress.recv()).await;
-        decode_message(&message.expect("a message").expect("the client is up").2).unwrap()
+        self.read(&message.expect("a message").expect("the client is up").2)
+    }
+
+    /// Whether the client sends nothing for a while.
+    async fn is_silent(&mut self) -> bool {
+        let message = tokio::time::timeout(Duration::from_millis(300), self.egress.recv()).await;
+        message.is_err()
     }
 
     async fn offer(&mut self) -> Vec<Wire> {
@@ -181,6 +195,10 @@ impl Peer {
 
     /// The client may be gone already.
     async fn send(&mut self, msg: ChainSyncMessage) {
+        self.answered += usize::from(matches!(
+            msg,
+            ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. }
+        ));
         let _ = self.ingress.send(encode_message(&msg).into()).await;
     }
 
@@ -216,6 +234,30 @@ impl Peer {
                 None
             }
         }
+    }
+
+    /// Answer every request that is still open, for which an ending client waits,
+    /// up to its `MsgDone`.
+    async fn answer_all(&mut self, at: Wire) {
+        loop {
+            let message = tokio::time::timeout(Duration::from_millis(300), self.egress.recv());
+            if let Ok(message) = message.await {
+                match self.read(&message.expect("the client is up").2) {
+                    ChainSyncMessage::MsgDone => return,
+                    _ => continue,
+                }
+            }
+            assert!(self.asked > self.answered, "no MsgDone");
+            for _ in self.answered..self.asked {
+                self.roll_back(at.clone()).await;
+            }
+        }
+    }
+
+    fn read(&mut self, message: &[u8]) -> ChainSyncMessage {
+        let message = decode_message(message).unwrap();
+        self.asked += usize::from(matches!(message, ChainSyncMessage::MsgRequestNext));
+        message
     }
 
     async fn roll_back(&mut self, point: Wire) {
@@ -378,6 +420,9 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
             peer.requested().await;
             let at = (99, *hash(0, 99).as_bytes());
             assert_eq!(candidate_of(&us.lc, peer_addr()).await, (at, 0));
+            // The old intersection was 90; the server goes on from the new one.
+            peer.roll_back(ours(99)).await;
+            peer.header(101, Some(at.1)).await;
             assert!(us.goes_on().await);
         } else {
             assert_eq!(peer.answer(&offer, 30).await, None);
@@ -424,6 +469,93 @@ async fn a_header_that_does_not_extend_the_peers_chain_ends_the_session() {
         peer.header_in_slot(102, 106, parent).await;
         let end = us.ended().await;
         assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+    }
+}
+
+/// A rollback goes to a header of the peer's chain, or to one of our last k blocks
+/// up to the intersection; the first one too (`attemptRollback` on `theirFrag`,
+/// `Client.hs` L1125-1133, L1549-1583). Any other point, such as a block of a chain
+/// that we never saw, would let the peer go on from there without an intersection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_goes_to_a_point_of_the_peers_chain_or_ends_the_session() {
+    let foreign = |slot: u64| Wire::Specific(slot, [0xAB; 32]);
+    let past = PeerFailureKind::Ended(ChainSyncClientResult::RolledBackPastIntersection);
+    // The intersection is our block 90, of 100. The window starts at block 60.
+    for (immutable, to, taken) in [
+        (0, ours(90), true),
+        (0, ours(89), true),
+        (0, ours(60), true),
+        (0, ours(59), false),
+        (0, Wire::Origin, false),
+        (50, ours(60), true),
+        (50, ours(59), false),
+        // Below the immutable tip, and not the intersection.
+        (50, ours(49), false),
+        // On our chain, but the peer never said that it has it.
+        (0, ours(95), false),
+        (0, foreign(90), false),
+        (0, foreign(95), false),
+        (0, foreign(200), false),
+        (0, foreign(70), false),
+    ] {
+        for is_first in [true, false] {
+            let case = format!("{immutable} immutable, to {to:?}, first: {is_first}");
+            let mut us = Us::new(100, immutable, (100, hash(0, 100)));
+            let mut peer = us.follow();
+            peer.offer().await;
+            peer.found(ours(90), Wire::Specific(1_000, [0x77; 32]))
+                .await;
+            if !is_first {
+                peer.roll_back(ours(90)).await;
+                let b91 = peer
+                    .header_in_slot(91, 101, Some(*hash(0, 90).as_bytes()))
+                    .await;
+                let b92 = peer.header_in_slot(92, 102, Some(b91)).await;
+                // To a header of its own, and on from there.
+                peer.roll_back(Wire::Specific(101, b91)).await;
+                peer.header_in_slot(92, 103, Some(b91)).await;
+                // The header that is gone is no point of its chain any more.
+                if to == foreign(200) {
+                    peer.roll_back(Wire::Specific(102, b92)).await;
+                }
+            }
+            peer.roll_back(to.clone()).await;
+            let (slot, parent) = slot_and_hash(&to);
+            let next = (slot + 1).max(300);
+            peer.header_in_slot(slot + 1, next, Some(parent)).await;
+            if taken {
+                assert!(us.goes_on().await, "{case}");
+                assert_eq!(candidate_of(&us.lc, peer_addr()).await.1, 1, "{case}");
+                continue;
+            }
+            peer.answer_all(ours(90)).await;
+            assert_eq!(us.ended().await, past, "{case}");
+            assert!(!has_candidate(&us.lc, peer_addr()).await, "{case}");
+        }
+    }
+}
+
+/// `UnexpectedSlotNo`: a header is in a later slot than the one before it, be that
+/// the intersection or a header.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_in_no_later_slot_ends_the_session() {
+    for (first, slot) in [(true, 100), (true, 7), (false, 105), (false, 101)] {
+        let mut us = Us::new(100, 50, (100, hash(0, 100)));
+        let mut peer = us.follow();
+        peer.offer().await;
+        peer.found(ours(100), ours(100)).await;
+        peer.requested().await;
+        peer.roll_back(ours(100)).await;
+        let mut parent = *hash(0, 100).as_bytes();
+        let mut n = 101;
+        if !first {
+            parent = peer.header_in_slot(101, 105, Some(parent)).await;
+            n = 102;
+            assert!(us.goes_on().await);
+        }
+        peer.header_in_slot(n, slot, Some(parent)).await;
+        let end = us.ended().await;
+        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{slot}: {end:?}");
     }
 }
 

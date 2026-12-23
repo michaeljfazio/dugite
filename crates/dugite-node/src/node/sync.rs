@@ -2934,10 +2934,11 @@ pub(super) fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Opt
     }
 }
 
-/// What the ChainSync client's block-number continuity check needs from a wrapped
+/// What the ChainSync client's check of a header against the one before it needs from a wrapped
 /// header, read without a full decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HeaderFacts {
+    pub slot: u64,
     pub hash: [u8; 32],
     pub prev_hash: [u8; 32],
     pub block_no: u64,
@@ -2969,15 +2970,17 @@ fn shelley_header_prev_hash(inner_header: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
-/// The facts of a wrapped ChainSync header, given its already computed `hash` and
-/// `block_no`. `None` for a header that cannot be read.
+/// The facts of a wrapped ChainSync header, given its already read `slot`, `hash`
+/// and `block_no`. `None` for a header that cannot be read.
 pub(crate) fn header_facts(
     header_cbor: &[u8],
+    slot: u64,
     hash: [u8; 32],
     block_no: u64,
 ) -> Option<HeaderFacts> {
     if let Some((is_ebb, byron_header)) = unwrap_byron_n2n_header(header_cbor) {
         return Some(HeaderFacts {
+            slot,
             hash,
             prev_hash: byron_header_prev_hash(byron_header)?,
             block_no,
@@ -2987,6 +2990,7 @@ pub(crate) fn header_facts(
     }
     let inner = unwrap_hfc_header(header_cbor).unwrap_or(header_cbor);
     Some(HeaderFacts {
+        slot,
         hash,
         prev_hash: shelley_header_prev_hash(inner)?,
         block_no,
@@ -3001,6 +3005,9 @@ pub(crate) enum HeaderOrderError {
     /// Haskell's `UnexpectedBlockNo`.
     #[error("block number {actual}, expected {expected}")]
     BlockNo { expected: u64, actual: u64 },
+    /// Haskell's `UnexpectedSlotNo`. `expected` is the first slot allowed.
+    #[error("slot {actual}, expected {expected} or later")]
+    Slot { expected: u64, actual: u64 },
     /// Haskell's `UnexpectedPrevHash`.
     #[error("its parent {} is not {}, the head of the peer's chain",
         dugite_primitives::hash::Hash32::from_bytes(*actual),
@@ -3013,79 +3020,116 @@ pub(crate) enum HeaderOrderError {
     },
 }
 
-/// The ChainSync client's view of the chain of one peer: its head, and enough of
-/// its recent history to check each new header against that head, as Haskell's
-/// ChainSync client does (`validateHeader` -> `validateEnvelope`,
-/// `UnexpectedBlockNo` and `UnexpectedPrevHash`) against the head of the candidate
-/// fragment, which needs no ledger tip.
+/// The chain of one peer as its ChainSync client knows it: our last k blocks up to
+/// the intersection, then the peer's headers (Haskell's `theirFrag` and
+/// `theirHeaderStateHistory`, `Client.hs` L1125-1133).
 ///
-/// The head is the intersection, then the last header, or the point of the last
-/// rollback. A header with another parent is no part of the peer's chain, so a
-/// fork is announced by a rollback, and none starts below the intersection.
+/// Each new header is checked against the head, as Haskell's `validateEnvelope` does
+/// (`UnexpectedBlockNo`, `UnexpectedSlotNo`, `UnexpectedPrevHash`), which needs no
+/// ledger tip. A header with another parent is no part of the peer's chain, so a
+/// fork is announced by a rollback, and that goes to a point of this chain
+/// (`attemptRollback`).
 pub(crate) struct PeerHeaderChain {
-    /// hash -> (block number, byron, byron EBB)
-    known: HashMap<[u8; 32], (u64, bool, bool)>,
-    order: std::collections::VecDeque<[u8; 32]>,
-    /// `None`: `Origin`. The next header is the first block of the chain.
-    head: Option<[u8; 32]>,
+    /// Oldest first; the last one is the head.
+    chain: std::collections::VecDeque<ChainPoint>,
     /// The hashes that the first block of a Byron chain may name as its parent.
     genesis_parents: Vec<dugite_primitives::hash::Hash32>,
 }
 
+struct ChainPoint {
+    point: CodecPoint,
+    /// Number, Byron, Byron EBB. For a block of ours it is read when that becomes
+    /// the head.
+    block: Option<(u64, bool, bool)>,
+}
+
 impl PeerHeaderChain {
-    /// Comfortably above a rollback window (k = 2160 on mainnet).
+    /// Above a rollback of k blocks (k = 2160 on the public networks), the deepest
+    /// one of an honest server.
     const CAPACITY: usize = 8192;
 
     /// A chain at `Origin`.
     pub(crate) fn new(genesis_parents: &[dugite_primitives::hash::Hash32]) -> Self {
-        Self {
-            known: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            head: None,
+        let mut chain = Self {
+            chain: Default::default(),
             genesis_parents: genesis_parents.to_vec(),
+        };
+        chain.start_with(&[CodecPoint::Origin]);
+        chain
+    }
+
+    /// The chain is `ours`, points of our chain up to the intersection, oldest first.
+    fn start_with(&mut self, ours: &[CodecPoint]) {
+        self.chain.clear();
+        for point in ours {
+            self.push(point.clone(), None);
         }
     }
 
-    /// Move the head to a block already known to this client. `false`: unknown.
-    fn rewind(&mut self, hash: &[u8; 32]) -> bool {
-        let known = self.known.contains_key(hash);
-        if known {
-            self.head = Some(*hash);
-        }
-        known
-    }
-
-    /// Anchor the peer's chain at one of OUR OWN stored blocks (the intersection, or
-    /// the point of a rollback), as Haskell's ChainSync client seeds
-    /// `theirHeaderStateHistory` from our chain at the intersection.
-    pub(crate) fn seed(&mut self, hash: [u8; 32], block_no: u64, byron: bool, byron_ebb: bool) {
-        self.remember(hash, (block_no, byron, byron_ebb));
-        self.head = Some(hash);
-    }
-
-    fn remember(&mut self, hash: [u8; 32], entry: (u64, bool, bool)) {
-        if self.known.insert(hash, entry).is_none() {
-            self.order.push_back(hash);
-            if self.order.len() > Self::CAPACITY {
-                if let Some(old) = self.order.pop_front() {
-                    self.known.remove(&old);
-                }
-            }
+    fn push(&mut self, point: CodecPoint, block: Option<(u64, bool, bool)>) {
+        self.chain.push_back(ChainPoint { point, block });
+        if self.chain.len() > Self::CAPACITY {
+            self.chain.pop_front();
         }
     }
 
-    /// Take `header` as the new head, after checking its block number and its
-    /// parent against the head.
+    /// Drop what is after `point`. `false`: it is not on this chain.
+    fn roll_back(&mut self, point: &CodecPoint) -> bool {
+        let at = self.chain.iter().rposition(|p| p.point == *point);
+        if let Some(at) = at {
+            self.chain.truncate(at + 1);
+        }
+        at.is_some()
+    }
+
+    /// What our own block at the head is, as Haskell takes `theirHeaderStateHistory`
+    /// from our chain. Nothing is known of one that cannot be read.
+    async fn read_head(
+        &mut self,
+        chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+        byron_epoch_length: u64,
+    ) {
+        let Some(ChainPoint {
+            point: CodecPoint::Specific(_, hash),
+            block: block @ None,
+        }) = self.chain.back_mut()
+        else {
+            return;
+        };
+        let cbor = chain_db
+            .read()
+            .await
+            .get_block(&dugite_primitives::hash::Hash32::from_bytes(*hash));
+        *block = cbor.ok().flatten().and_then(|cbor| {
+            let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                &cbor,
+                byron_epoch_length,
+            )
+            .ok()?;
+            let byron = block.era == dugite_primitives::era::Era::Byron;
+            Some((block.block_number().0, byron, block.is_byron_ebb()))
+        });
+    }
+
+    /// Take `header` as the new head, after checking its block number, its slot and
+    /// its parent against the head.
     pub(crate) fn roll_forward(&mut self, header: &HeaderFacts) -> Result<(), HeaderOrderError> {
-        // `None`: the block of the head cannot be read, so only the parent is
-        // judged here. The apply-time check judges the number.
-        let expected = match self.head {
+        let (head, block) = match self.chain.back() {
+            Some(ChainPoint {
+                point: CodecPoint::Specific(slot, hash),
+                block,
+            }) => (Some((*slot, *hash)), *block),
+            _ => (None, None),
+        };
+        // `None`: the block of the head cannot be read, so only the slot and the
+        // parent are judged here. The apply-time check judges the number.
+        let expected = match head {
             None => Some(dugite_primitives::block::expected_next_block_no(
                 None,
                 false,
                 header.byron_ebb,
             )),
-            Some(head) => self.known.get(&head).map(|&(no, byron, ebb)| {
+            Some(_) => block.map(|(no, byron, ebb)| {
                 // A Byron EBB after a non-Byron header is an era change, which is
                 // `succ` like an EBB after an EBB.
                 let head_is_ebb = ebb || (header.byron_ebb && !byron);
@@ -3104,21 +3148,33 @@ impl PeerHeaderChain {
                 });
             }
         }
-        let follows = match self.head {
-            Some(head) => header.prev_hash == head,
+        if let Some((slot, _)) = head {
+            // Only a Byron main block may have the slot of its parent, an EBB
+            // (`minimumNextSlotNo`).
+            let parent_may_be_ebb = block.is_none_or(|(_, _, ebb)| ebb);
+            let shares = parent_may_be_ebb && header.byron && !header.byron_ebb;
+            let expected = slot.saturating_add(u64::from(!shares));
+            if header.slot < expected {
+                return Err(HeaderOrderError::Slot {
+                    expected,
+                    actual: header.slot,
+                });
+            }
+        }
+        let follows = match head {
+            Some((_, hash)) => header.prev_hash == hash,
             None => self.is_first_block(header),
         };
         if !follows {
             return Err(HeaderOrderError::PrevHash {
-                expected: self.head,
+                expected: head.map(|(_, hash)| hash),
                 actual: header.prev_hash,
             });
         }
-        self.remember(
-            header.hash,
-            (header.block_no, header.byron, header.byron_ebb),
+        self.push(
+            CodecPoint::Specific(header.slot, header.hash),
+            Some((header.block_no, header.byron, header.byron_ebb)),
         );
-        self.head = Some(header.hash);
         Ok(())
     }
 
@@ -3139,46 +3195,32 @@ impl PeerHeaderChain {
     }
 }
 
-/// Anchor `peer_headers` at `point`, a point on OUR chain (the negotiated
-/// intersection, or the target of a `MsgRollBackward`), with the block number and
-/// EBB flag of our own stored block, as Haskell seeds `theirHeaderStateHistory`
-/// from our chain (`Client.hs`, the intersection state). A point already known to
-/// the client needs no read. The number of the header after a point whose block
-/// cannot be read is not judged here (the apply-time check covers it).
+/// Start the peer's chain with `ours`: our last k blocks up to the intersection,
+/// oldest first ([`Intersection::ours`]). The first header is then checked against
+/// our own block there, unless that cannot be read (the apply-time check covers it).
 pub(crate) async fn seed_peer_headers(
+    peer_headers: &mut PeerHeaderChain,
+    chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+    ours: &[CodecPoint],
+    byron_epoch_length: u64,
+) {
+    peer_headers.start_with(ours);
+    peer_headers.read_head(chain_db, byron_epoch_length).await;
+}
+
+/// A `MsgRollBackward` to `point`. `false`: it is neither one of the peer's headers
+/// nor one of our last k blocks up to the intersection.
+pub(crate) async fn roll_back_peer_headers(
     peer_headers: &mut PeerHeaderChain,
     chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
     point: &CodecPoint,
     byron_epoch_length: u64,
-) {
-    match point {
-        CodecPoint::Origin => peer_headers.head = None,
-        CodecPoint::Specific(_, hash) => {
-            if peer_headers.rewind(hash) {
-                return;
-            }
-            peer_headers.head = Some(*hash);
-            let cbor = chain_db
-                .read()
-                .await
-                .get_block(&dugite_primitives::hash::Hash32::from_bytes(*hash));
-            if let Ok(Some(cbor)) = cbor {
-                if let Ok(block) =
-                    dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                        &cbor,
-                        byron_epoch_length,
-                    )
-                {
-                    peer_headers.seed(
-                        *hash,
-                        block.block_number().0,
-                        block.era == dugite_primitives::era::Era::Byron,
-                        block.is_byron_ebb(),
-                    );
-                }
-            }
-        }
+) -> bool {
+    let on_chain = peer_headers.roll_back(point);
+    if on_chain {
+        peer_headers.read_head(chain_db, byron_epoch_length).await;
     }
+    on_chain
 }
 
 /// Unwrap a Shelley+ HFC-wrapped header to get the inner header bytes.
@@ -4719,6 +4761,15 @@ fn fragment_anchor_at(point: &CodecPoint) -> crate::genesis_peer_state::FragAnch
     }
 }
 
+/// Where the peer's chain and ours meet.
+#[derive(Debug, PartialEq)]
+struct Intersection {
+    point: CodecPoint,
+    /// Our last k blocks and the one before them, up to `point`, oldest first: how
+    /// far the peer can roll back.
+    ours: Vec<CodecPoint>,
+}
+
 /// Look for the intersection of the peer's chain and ours, as Haskell's client
 /// does (`findIntersectionTop`, `Client.hs` L1056-1099).
 ///
@@ -4735,7 +4786,7 @@ async fn find_intersection(
     security_param: u64,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<Option<CodecPoint>> {
+) -> Result<Option<Intersection>> {
     let window = chain_db.read().await.intersection_window(security_param);
     let offer = dugite_storage::chain_db::select_intersection_points(&window, security_param);
     let shown = |p: Option<&Point>| p.cloned().unwrap_or(Point::Origin);
@@ -4762,13 +4813,16 @@ async fn find_intersection(
         return Ok(None);
     };
     let point = from_codec_point(&found);
-    if !window.contains(&point) {
+    let Some(at) = window.iter().position(|p| *p == point) else {
         return Err(anyhow::anyhow!(
             "ChainSync: {peer_addr} answered MsgFindIntersect with {point}, which is not one of \
              our last {security_param} blocks; disconnecting"
         ));
-    }
-    Ok(Some(found))
+    };
+    Ok(Some(Intersection {
+        point: found,
+        ours: window[at..].iter().rev().map(to_codec_point).collect(),
+    }))
 }
 
 /// Re-intersect a freshly-promoted CSJ dynamo/objector at the frontier
@@ -4792,12 +4846,12 @@ async fn reintersect_promoted_peer(
     peer_state: &crate::genesis_peer_state::PeerChainState,
     security_param: u64,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<Option<CodecPoint>> {
+) -> Result<Option<Intersection>> {
     // The jumper loop has read the answer to every request, so nothing stale
     // can precede this one.
     let found = find_intersection(channel, peer_addr, chain_db, security_param, 0, metrics).await?;
-    if let Some(point) = &found {
-        peer_state.set_anchor(fragment_anchor_at(point));
+    if let Some(found) = &found {
+        peer_state.set_anchor(fragment_anchor_at(&found.point));
     }
     Ok(found)
 }
@@ -4952,7 +5006,11 @@ pub(crate) async fn chainsync_client_task(
     // store: what the ledger lacks is in the store then, not at a peer.
     //
     // (`mut`: a promoted CSJ peer re-intersects at the frontier below, #735.)
-    let Some(mut intersection) = found else {
+    let Some(Intersection {
+        point: mut intersection,
+        ours: mut our_part,
+    }) = found
+    else {
         return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
     };
 
@@ -5030,14 +5088,17 @@ pub(crate) async fn chainsync_client_task(
                     &metrics,
                 )
                 .await?;
-                let Some(point) = found else {
+                let Some(found) = found else {
                     return Ok(ChainSyncClientResult::NoMoreIntersection.with_outstanding(0, None));
                 };
                 // From here on the session is one from the frontier: the candidate
                 // entry, the GSM registration, the header checks and the first
                 // rollback all go by the new point (`reintersect_promoted_peer`
                 // has moved the anchor of `peer_state`).
-                intersection = point;
+                Intersection {
+                    point: intersection,
+                    ours: our_part,
+                } = found;
                 let mut chains = candidate_chains.write().await;
                 if let Some(state) = chains.get_mut(&peer_addr) {
                     (state.tip_slot, state.tip_hash) = slot_and_hash(&intersection);
@@ -5079,15 +5140,9 @@ pub(crate) async fn chainsync_client_task(
     // When the server answered the first outstanding request `MsgAwaitReply`.
     let mut awaiting_since: Option<tokio::time::Instant> = None;
     let mut headers_received: u64 = 0;
-    // The peer's chain from the intersection on, for the envelope checks.
     let mut peer_headers = PeerHeaderChain::new(chain_db.read().await.genesis_parents());
-    seed_peer_headers(
-        &mut peer_headers,
-        &chain_db,
-        &intersection,
-        byron_epoch_length,
-    )
-    .await;
+    seed_peer_headers(&mut peer_headers, &chain_db, &our_part, byron_epoch_length).await;
+    drop(our_part);
     let mut shadow =
         super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
     shadow.anchor(&from_codec_point(&intersection));
@@ -5400,13 +5455,14 @@ pub(crate) async fn chainsync_client_task(
 
                         // Header-level envelope check, against the head of the
                         // peer's OWN chain (Haskell: the ChainSync client's
-                        // `validateHeader`, `UnexpectedBlockNo` and
-                        // `UnexpectedPrevHash`): a header that inflates or repeats
-                        // its block number, or that does not extend the last one,
+                        // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
+                        // and `UnexpectedPrevHash`): a header that inflates or repeats
+                        // its block number, whose slot is not a later one, or that
+                        // does not extend the last one,
                         // the intersection or the last rollback point, is a
                         // protocol violation, and is refused before it can be
                         // fetched, stored or counted by chain selection.
-                        let Some(facts) = header_facts(&header, hash, header_block_no) else {
+                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
                             return Err(anyhow::anyhow!(
                                 "ChainSync: {peer_addr} sent a header at slot {slot} whose \
                                  parent cannot be read; disconnecting"
@@ -5767,11 +5823,14 @@ pub(crate) async fn chainsync_client_task(
                         // nothing to respond to and the connection stalls forever.
                         at_tip = false;
 
-                        // Anchor the peer's chain at the rollback point (the first
-                        // one is the intersection itself): the next header is
-                        // judged against OUR block there, not left unjudged.
-                        seed_peer_headers(&mut peer_headers, &chain_db, &point, byron_epoch_length)
-                            .await;
+                        // The first one goes to the intersection, normally.
+                        let on_their_chain = roll_back_peer_headers(
+                            &mut peer_headers,
+                            &chain_db,
+                            &point,
+                            byron_epoch_length,
+                        )
+                        .await;
                         shadow.anchor(&from_codec_point(&point));
 
                         let rollback_slot = match &point {
@@ -5783,67 +5842,6 @@ pub(crate) async fn chainsync_client_task(
                         // recvMsgRollBackward: idlingStop >> lbResume).
                         lop_bucket.resume(std::time::Instant::now());
 
-                        // CSJ (dynamo/objector): rollback guards (Haskell
-                        // onRollBackward — disengage a dynamo that rewinds
-                        // behind its last jump, or an objector behind its
-                        // bad point).
-                        if let Some(ref csj) = csj {
-                            let rb = if matches!(point, CodecPoint::Origin) {
-                                crate::genesis_peer_state::WithOrigin::Origin
-                            } else {
-                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
-                            };
-                            csj.on_roll_backward(&peer_addr, rb);
-                        }
-
-                        // Historicity: judge the OLDEST header this rollback
-                        // rewinds (depth-0 rollbacks are never historical —
-                        // Haskell judges the HeaderStateWithTime of the
-                        // oldest rewound header). Applies while
-                        // PreSyncing/Syncing only.
-                        if historicity_cutoff_secs.is_some()
-                            && gsm_snapshot_rx.borrow().state
-                                != crate::gsm::GenesisSyncState::CaughtUp
-                        {
-                            let frag = peer_state.fragment_snapshot();
-                            let oldest_rewound = frag
-                                .entries
-                                .iter()
-                                .find(|e| e.slot > rollback_slot)
-                                .map(|e| e.slot);
-                            if let Some(judged) = oldest_rewound {
-                                let view = ledger_view.load();
-                                judge_historicity(judged, &view, "MsgRollBackward")?;
-                            }
-                        }
-
-                        // Genesis candidate fragment: truncate to the rollback
-                        // point and clear idling (Haskell runs `idlingStop` in
-                        // the rollback arm too — finding lop-historicity-03).
-                        // A rollback target absent from our fragment (e.g. the
-                        // initial post-intersection rollback after the fragment
-                        // was re-anchored, or a rollback below a re-anchored
-                        // prefix) conservatively RESETS the fragment to that
-                        // anchor: the peer's candidate beyond it is unknown,
-                        // which under-credits density (safe direction). The
-                        // hard protocol guards (below-immutable, k-limit)
-                        // remain the disconnect authority below.
-                        {
-                            let (rb_slot, rb_hash) = match &point {
-                                CodecPoint::Origin => (0u64, [0u8; 32]),
-                                CodecPoint::Specific(s, h) => (*s, *h),
-                            };
-                            if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
-                                peer_state.set_anchor(match &point {
-                                    CodecPoint::Origin => {
-                                        crate::genesis_peer_state::FragAnchor::Origin
-                                    }
-                                    CodecPoint::Specific(s, h) => {
-                                        crate::genesis_peer_state::FragAnchor::Point(*s, *h)
-                                    }
-                                });
-                            }
-                        }
                         let prim_point = from_codec_point(&point);
 
                         // ── k-block rollback limit (Haskell: terminateAfterDrain) ──
@@ -5968,6 +5966,24 @@ pub(crate) async fn chainsync_client_task(
                                 return Ok(result.with_outstanding(outstanding, awaiting_since));
                             }
 
+                            // `attemptRollback` (`Client.hs` L1549-1583): only to a
+                            // header of the peer or to one of our last k blocks up
+                            // to the intersection. The headers after any other
+                            // point would extend a chain that we never saw.
+                            if !on_their_chain {
+                                warn!(
+                                    %peer_addr,
+                                    rollback_point = %prim_point,
+                                    is_initial,
+                                    "MsgRollBackward to a point that is neither on the \
+                                     peer's chain nor one of our last k blocks before \
+                                     the intersection; ending ChainSync \
+                                     (RolledBackPastIntersection)"
+                                );
+                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+
                             if initial_rollback {
                                 initial_rollback = false;
                                 debug!(
@@ -6017,6 +6033,52 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
+                        // CSJ (dynamo/objector): rollback guards (Haskell
+                        // onRollBackward — disengage a dynamo that rewinds
+                        // behind its last jump, or an objector behind its
+                        // bad point).
+                        if let Some(ref csj) = csj {
+                            let rb = if matches!(point, CodecPoint::Origin) {
+                                crate::genesis_peer_state::WithOrigin::Origin
+                            } else {
+                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
+                            };
+                            csj.on_roll_backward(&peer_addr, rb);
+                        }
+
+                        // Historicity: judge the OLDEST header this rollback
+                        // rewinds (depth-0 rollbacks are never historical —
+                        // Haskell judges the HeaderStateWithTime of the
+                        // oldest rewound header). Applies while
+                        // PreSyncing/Syncing only.
+                        if historicity_cutoff_secs.is_some()
+                            && gsm_snapshot_rx.borrow().state
+                                != crate::gsm::GenesisSyncState::CaughtUp
+                        {
+                            let frag = peer_state.fragment_snapshot();
+                            let oldest_rewound = frag
+                                .entries
+                                .iter()
+                                .find(|e| e.slot > rollback_slot)
+                                .map(|e| e.slot);
+                            if let Some(judged) = oldest_rewound {
+                                let view = ledger_view.load();
+                                judge_historicity(judged, &view, "MsgRollBackward")?;
+                            }
+                        }
+
+                        // Genesis candidate fragment: truncate to the rollback
+                        // point and clear idling (Haskell runs `idlingStop` in
+                        // the rollback arm too — finding lop-historicity-03).
+                        // The fragment starts at the intersection, or later at our
+                        // immutable tip. A rollback before that, to one of our last
+                        // k blocks, starts it again there.
+                        {
+                            let (rb_slot, rb_hash) = slot_and_hash(&point);
+                            if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
+                                peer_state.set_anchor(fragment_anchor_at(&point));
+                            }
+                        }
                         info!(
                             %peer_addr,
                             rollback_point = %prim_point,
@@ -7138,10 +7200,10 @@ mod chainsync_task_tests {
         for (reply, expected) in [
             (not_found, Some(None)),
             // The oldest of the window, and the one before it.
-            (found(point(60, 60)), Some(Some(point(60, 60)))),
+            (found(point(60, 60)), Some(Some(60))),
             (found(point(59, 59)), None),
             // In the window, though not offered.
-            (found(point(90, 90)), Some(Some(point(90, 90)))),
+            (found(point(90, 90)), Some(Some(90))),
             (found(point(10, 10)), None),
             (found(point(99, 98)), None),
             (found(CodecPoint::Origin), None),
@@ -7158,6 +7220,12 @@ mod chainsync_task_tests {
                 &metrics,
             )
             .await;
+            let expected = expected.map(|found| {
+                found.map(|at| Intersection {
+                    point: point(at, at),
+                    ours: (60..=at).map(|n| point(n, n)).collect(),
+                })
+            });
             assert_eq!(result.ok(), expected, "{reply:?}");
         }
     }
@@ -9890,9 +9958,24 @@ mod header_continuity_tests {
 
     fn facts_of(wrapped: &[u8]) -> HeaderFacts {
         let hash = extract_hash_from_header(wrapped);
-        let (_, block_no) =
+        let (slot, block_no) =
             extract_slot_block_no_from_wrapped_header(wrapped, BYRON_EPOCH_LENGTH).expect("slot");
-        header_facts(wrapped, hash, block_no).expect("facts")
+        header_facts(wrapped, slot, hash, block_no).expect("facts")
+    }
+
+    /// A chain whose head is the block `f`.
+    fn chain_at(f: &HeaderFacts) -> PeerHeaderChain {
+        let mut chain = PeerHeaderChain::new(&[]);
+        let block = Some((f.block_no, f.byron, f.byron_ebb));
+        chain.push(CodecPoint::Specific(f.slot, f.hash), block);
+        chain
+    }
+
+    fn unexpected_slot(r: Result<(), HeaderOrderError>) -> (u64, u64) {
+        match r {
+            Err(HeaderOrderError::Slot { expected, actual }) => (expected, actual),
+            other => panic!("expected a wrong slot, got {other:?}"),
+        }
     }
 
     fn real_facts() -> Vec<HeaderFacts> {
@@ -9972,9 +10055,14 @@ mod header_continuity_tests {
 
     /// A chain whose head is the parent of `first`, a main block.
     fn chain_before(first: &HeaderFacts) -> PeerHeaderChain {
-        let mut chain = PeerHeaderChain::new(&[]);
-        chain.seed(first.prev_hash, first.block_no - 1, first.byron, false);
-        chain
+        chain_at(&HeaderFacts {
+            slot: first.slot - 1,
+            hash: first.prev_hash,
+            prev_hash: [0xFF; 32],
+            block_no: first.block_no - 1,
+            byron: first.byron,
+            byron_ebb: false,
+        })
     }
 
     /// Real headers with their numbers changed: the genesis EBB's successor
@@ -10024,7 +10112,7 @@ mod header_continuity_tests {
     fn without_the_number_of_the_head_the_parent_is_judged() {
         let facts = real_facts();
         let mut chain = PeerHeaderChain::new(&[]);
-        chain.head = Some(facts[4].hash);
+        chain.start_with(&[CodecPoint::Specific(facts[4].slot, facts[4].hash)]);
         let mut far = facts[5];
         far.prev_hash = [0xAB; 32];
         assert!(matches!(
@@ -10033,6 +10121,10 @@ mod header_continuity_tests {
         ));
         far.prev_hash = facts[4].hash;
         far.block_no = 1_000_000;
+        far.slot = facts[4].slot - 1;
+        let expected = (facts[4].slot, far.slot);
+        assert_eq!(unexpected_slot(chain.roll_forward(&far)), expected);
+        far.slot = facts[4].slot; // the head may be an EBB
         chain.roll_forward(&far).expect("the number is not judged");
     }
 
@@ -10047,7 +10139,8 @@ mod header_continuity_tests {
         }
         let mut sibling = facts[4];
         sibling.hash = [0xEE; 32]; // same parent (block 3), same number: a fork
-        assert!(chain.rewind(&facts[3].hash));
+        let block_3 = CodecPoint::Specific(facts[3].slot, facts[3].hash);
+        assert!(chain.roll_back(&block_3));
         chain.roll_forward(&sibling).expect("sibling of block 4");
         let mut child = facts[5];
         child.prev_hash = sibling.hash;
@@ -10055,6 +10148,64 @@ mod header_continuity_tests {
         assert_eq!(unexpected(chain.roll_forward(&child)), (5, 6));
         child.block_no -= 1;
         chain.roll_forward(&child).expect("child of the sibling");
+        let gone = CodecPoint::Specific(facts[4].slot, facts[4].hash);
+        assert!(!chain.roll_back(&gone), "no longer on the peer's chain");
+        let wrong_slot = CodecPoint::Specific(facts[3].slot + 1, facts[3].hash);
+        assert!(!chain.roll_back(&wrong_slot));
+        assert!(chain.roll_back(&block_3));
+    }
+
+    /// Slots rise from header to header, in every era. Only a Byron main block may
+    /// have the slot of the EBB before it.
+    #[test]
+    fn a_header_in_a_slot_that_is_not_later_is_refused() {
+        let facts = mainnet_facts(); // slots 21599, 21600 (EBB), 21600
+        for (head, next, first) in [(0, 1, 21_600), (1, 2, 21_600)] {
+            for slot in [0, first - 1] {
+                let mut bad = facts[next];
+                bad.slot = slot;
+                let refused = chain_at(&facts[head]).roll_forward(&bad);
+                assert_eq!(unexpected_slot(refused), (first, slot));
+            }
+            chain_at(&facts[head]).roll_forward(&facts[next]).unwrap();
+        }
+        let h = |slot, byron, byron_ebb| HeaderFacts {
+            slot,
+            hash: [2; 32],
+            prev_hash: [1; 32],
+            block_no: 11,
+            byron,
+            byron_ebb,
+        };
+        for (parent_is_byron, parent_is_ebb, byron, ebb, first) in [
+            (true, false, true, false, 101),
+            (true, true, true, false, 100),
+            (true, true, true, true, 101),
+            (true, true, false, false, 101),
+            (false, false, false, false, 101),
+        ] {
+            let mut parent = h(100, parent_is_byron, parent_is_ebb);
+            parent.hash = [1; 32];
+            parent.block_no = 10;
+            let case = (parent_is_byron, parent_is_ebb, byron, ebb);
+            let refused = chain_at(&parent).roll_forward(&h(first - 1, byron, ebb));
+            assert_eq!(unexpected_slot(refused), (first, first - 1), "{case:?}");
+            let taken = chain_at(&parent).roll_forward(&h(first, byron, ebb));
+            assert_eq!(taken, Ok(()), "{case:?}");
+        }
+    }
+
+    /// Only the newest points are kept, with room for more than k blocks.
+    #[test]
+    fn the_chain_of_a_peer_is_bounded() {
+        let mut chain = PeerHeaderChain::new(&[]);
+        let at = |n: u64| CodecPoint::Specific(n, [7; 32]);
+        for n in 0..20_000 {
+            chain.push(at(n), None);
+        }
+        assert_eq!(chain.chain.len(), PeerHeaderChain::CAPACITY);
+        assert!(!chain.roll_back(&at(1)));
+        assert!(chain.roll_back(&at(20_000 - 1 - 2 * 2160)));
     }
 
     /// `(IsEBB, IsEBB) -> succ b`, `(IsNotEBB, IsEBB) -> b`, and an EBB after a
@@ -10062,6 +10213,7 @@ mod header_continuity_tests {
     #[test]
     fn ebb_rules_in_the_client_check() {
         let h = |n: u8, prev: u8, no: u64, byron: bool, ebb: bool| HeaderFacts {
+            slot: 100 + u64::from(n),
             hash: [n; 32],
             prev_hash: [prev; 32],
             block_no: no,
@@ -10099,7 +10251,7 @@ mod header_continuity_tests {
         let (buf, _, _, _) = additional_sync_tests::eager_fixture_header();
         let hdr = dugite_serialization::decode_wire_wrapped_block_header(&buf).expect("decode");
         let hash = extract_hash_from_header(&buf);
-        let f = header_facts(&buf, hash, hdr.block_number.0).expect("facts");
+        let f = header_facts(&buf, hdr.slot.0, hash, hdr.block_number.0).expect("facts");
         assert_eq!(f.prev_hash, *hdr.prev_hash.as_bytes());
         assert_eq!(f.hash, *hdr.header_hash.as_bytes());
         assert!(!f.byron && !f.byron_ebb);
@@ -10200,8 +10352,7 @@ mod header_continuity_tests {
         let facts = real_facts();
         let at = &facts[3];
         for wrong in [3u64, 5, 40] {
-            let mut chain = PeerHeaderChain::new(&[]);
-            chain.seed(at.hash, at.block_no, at.byron, at.byron_ebb);
+            let mut chain = chain_at(at);
             let mut bad = facts[4];
             bad.block_no = wrong;
             assert_eq!(unexpected(chain.roll_forward(&bad)), (4, wrong));
@@ -10222,10 +10373,10 @@ mod header_continuity_tests {
     #[test]
     fn the_seed_carries_the_ebb_flag() {
         let facts = mainnet_facts();
-        let mut chain = PeerHeaderChain::new(&[]);
         let ebb = &facts[1];
-        chain.seed(ebb.hash, ebb.block_no, true, true);
+        let mut chain = chain_at(ebb);
         let mut second_ebb = facts[1];
+        second_ebb.slot += BYRON_EPOCH_LENGTH;
         second_ebb.hash = [0xAA; 32];
         second_ebb.prev_hash = ebb.hash;
         second_ebb.block_no = 21_586; // a repeat: wrong after an EBB
@@ -10266,6 +10417,7 @@ mod header_continuity_tests {
         );
 
         let shelley = |prev_hash| HeaderFacts {
+            slot: 0,
             hash: [1; 32],
             prev_hash,
             block_no: 0,

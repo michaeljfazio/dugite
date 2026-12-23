@@ -8093,6 +8093,21 @@ pub(crate) mod tests {
         lc.fetched_blocks_tx = tx;
     }
 
+    /// Put the clients in genesis mode, in `state`, with a Limit on Patience of
+    /// `(capacity, rate)`.
+    pub(crate) fn in_genesis_state(
+        lc: &mut ConnectionLifecycleManager,
+        state: crate::gsm::GenesisSyncState,
+        patience: Option<(u64, u64)>,
+    ) {
+        let snapshot = crate::gsm::GsmSnapshot {
+            state,
+            loe_slot: None,
+        };
+        lc.gsm_snapshot_rx = tokio::sync::watch::channel(snapshot).1;
+        lc.lop_params = patience;
+    }
+
     /// Run the ChainSync client for `addr` on `channel`.
     pub(crate) fn spawn_chainsync(
         lc: &mut ConnectionLifecycleManager,
