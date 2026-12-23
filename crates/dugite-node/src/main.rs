@@ -2697,6 +2697,9 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         args.shelley_vrf_key.as_deref(),
         args.shelley_operational_certificate.as_deref(),
     )?;
+    if let Some(vrf_key) = &args.shelley_vrf_key {
+        forge::check_vrf_key_permissions(vrf_key)?;
+    }
     let config_dir = args
         .config
         .parent()
