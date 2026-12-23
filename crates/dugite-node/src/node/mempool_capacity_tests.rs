@@ -1181,6 +1181,8 @@ async fn a_peer_announcing_a_pooled_txid_on_a_full_pool_starts_no_admission() {
             mempool,
             metrics,
             validator,
+            // `NoTxSubmissionInitDelay`: these tests are not about the wait.
+            std::time::Duration::ZERO,
         )
         .await
     });

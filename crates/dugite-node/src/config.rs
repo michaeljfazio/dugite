@@ -694,6 +694,12 @@ pub struct NodeConfig {
     /// holds it in `TerminatingState`. Unless the peer dials us first.
     #[serde(default = "default_time_wait_timeout")]
     pub time_wait_timeout: f64,
+    /// How long the TxSubmission2 server waits, after a peer's `MsgInit`, before it asks
+    /// that peer for its first transaction ids (seconds). cardano-node's key of the same
+    /// name (`POM.hs` L420-423 of 11.2.4); absent or `null`, the default is 60 seconds
+    /// (`defaultTxSubmissionInitDelay`). It holds for every peer, in every consensus mode.
+    #[serde(default)]
+    pub tx_submission_init_delay: Option<f64>,
     /// Outbound governor poll interval (seconds).
     ///
     /// Accepted for cardano-node config-file compatibility but NOT currently
@@ -1045,6 +1051,21 @@ fn default_protocol_idle_timeout() -> f64 {
 
 fn default_time_wait_timeout() -> f64 {
     60.0
+}
+
+/// `defaultTxSubmissionInitDelay` of ouroboros-network 2.1.1.0
+/// (`TxSubmission/Inbound/V2/Types.hs` L856-857), in seconds.
+const DEFAULT_TX_SUBMISSION_INIT_DELAY_SECS: f64 = 60.0;
+
+impl NodeConfig {
+    /// `TxSubmissionInitDelay` as a wait. A value that is no duration (negative) is no
+    /// wait, as `threadDelay` has none for it.
+    pub fn effective_tx_submission_init_delay(&self) -> std::time::Duration {
+        let secs = self
+            .tx_submission_init_delay
+            .unwrap_or(DEFAULT_TX_SUBMISSION_INIT_DELAY_SECS);
+        std::time::Duration::try_from_secs_f64(secs).unwrap_or(std::time::Duration::ZERO)
+    }
 }
 
 /// Haskell default is 0 — governor runs on-demand without a fixed poll interval.
@@ -1661,6 +1682,7 @@ impl Default for NodeConfig {
             accepted_connections_limit: None,
             protocol_idle_timeout: default_protocol_idle_timeout(),
             time_wait_timeout: default_time_wait_timeout(),
+            tx_submission_init_delay: None,
             egress_poll_interval: default_egress_poll_interval(),
             chain_sync_idle_timeout: None,
             per_ip_rate_limit_n2n: default_per_ip_rate_limit_n2n(),
@@ -2711,6 +2733,31 @@ mod tests {
     }
 
     // ── All new fields absent → defaults ────────────────────────────────────
+
+    /// `TxSubmissionInitDelay`: 60 s when absent or `null` (`.:?` of aeson reads `null` as
+    /// absent), seconds with a fraction otherwise, and zero is no wait.
+    #[test]
+    fn test_tx_submission_init_delay() {
+        use std::time::Duration;
+        let delay = |json: &str| {
+            serde_json::from_str::<NodeConfig>(json)
+                .unwrap()
+                .effective_tx_submission_init_delay()
+        };
+        assert_eq!(delay("{}"), Duration::from_secs(60));
+        assert_eq!(
+            delay(r#"{"TxSubmissionInitDelay": null}"#),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            delay(r#"{"TxSubmissionInitDelay": 2.5}"#),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(delay(r#"{"TxSubmissionInitDelay": 0}"#), Duration::ZERO);
+        assert_eq!(delay(r#"{"TxSubmissionInitDelay": -1}"#), Duration::ZERO);
+        // Not a number: the file is refused, as cardano-node refuses it.
+        assert!(serde_json::from_str::<NodeConfig>(r#"{"TxSubmissionInitDelay": "60"}"#).is_err());
+    }
 
     #[test]
     fn test_new_config_fields_absent_use_defaults() {
