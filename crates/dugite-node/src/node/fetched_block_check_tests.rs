@@ -7,6 +7,7 @@
 //! 5.5.0.0 `HardFork/Combinator/Block.hs` L62-71): the header hash does not cover
 //! it, so another peer's honest copy would count as stored already.
 
+use super::client_error_tests::Log;
 use super::fetch_test_net::{block, chain, Leader, Net, TestBlock, OUR_LEN, SOON, US};
 use dugite_network::protocol::blockfetch::BlockFetchMessage::{
     self, MsgBatchDone, MsgBlock, MsgNoBlocks, MsgStartBatch,
@@ -56,11 +57,14 @@ async fn received(net: &mut Net, count: usize) -> Vec<dugite_primitives::hash::H
     out
 }
 
-/// The violation ends the connection and counts a failure, and none of the range's
-/// blocks is handed on to storage.
+/// The violation `why` ends the connection and counts a failure, and none of the
+/// range's blocks is handed on to storage. The node has to run on this thread, whose
+/// log names the cause.
 async fn refused(
+    why: &str,
     answer: impl FnOnce(&[TestBlock]) -> Vec<BlockFetchMessage>,
 ) -> (Net, Vec<TestBlock>) {
+    let (log, _guard) = Log::capture();
     let (mut net, blocks) = asked_for_three().await;
     net.answer(&answer(&blocks[1..])).await;
     let closed = async {
@@ -72,6 +76,11 @@ async fn refused(
         .await
         .expect("the connection is closed");
     assert_eq!(net.peer().await, (false, 1));
+    let causes = log.lines_with("client protocol failed");
+    assert_eq!(causes.len(), 1, "{causes:?}");
+    for part in ["blockfetch", why] {
+        assert!(causes[0].contains(part), "{part}: {}", causes[0]);
+    }
     assert!(net.fetched.try_recv().is_err(), "a block was handed on");
     (net, blocks)
 }
@@ -99,9 +108,9 @@ async fn no_blocks_is_not_a_violation() {
 
 /// An honest block with the tag of the next era: the header, and so the hash, is
 /// the one we asked for.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_block_relabelled_with_another_era_is_refused() {
-    let (mut net, blocks) = refused(|blocks| {
+    let (mut net, blocks) = refused("is of era Conway", |blocks| {
         let mut relabelled = blocks.to_vec();
         assert_eq!(relabelled[1].cbor[..2], [0x82, 6], "stored as Babbage");
         relabelled[1].cbor[1] = 7;
@@ -131,9 +140,9 @@ async fn a_block_relabelled_with_another_era_is_refused() {
 }
 
 /// Another block of the same slot, parent and leader.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_block_we_did_not_ask_for_is_refused() {
-    refused(|blocks| {
+    refused("was asked for", |blocks| {
         let mut other = blocks.to_vec();
         let (asked, parent) = (&blocks[1], blocks[0].hash());
         other[1] = block(
@@ -148,24 +157,30 @@ async fn a_block_we_did_not_ask_for_is_refused() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn blocks_in_another_order_are_refused() {
-    refused(|blocks| batch(&[blocks[1].clone(), blocks[0].clone(), blocks[2].clone()])).await;
+    refused("was asked for", |blocks| {
+        batch(&[blocks[1].clone(), blocks[0].clone(), blocks[2].clone()])
+    })
+    .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn too_few_blocks_are_refused() {
-    refused(|blocks| batch(&blocks[..2])).await;
+    refused("the batch ended 1 blocks before", |blocks| {
+        batch(&blocks[..2])
+    })
+    .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_batch_without_blocks_is_refused() {
-    refused(|_| batch(&[])).await;
+    refused("MsgBatchDone", |_| batch(&[])).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn too_many_blocks_are_refused() {
-    refused(|blocks| {
+    refused("after the last block of the range", |blocks| {
         let mut more = blocks.to_vec();
         more.push(blocks[2].clone());
         batch(&more)
