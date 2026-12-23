@@ -1084,10 +1084,7 @@ impl NodePeerManager {
     /// governor's established set from then on.
     ///
     /// This holds for local roots only. The same is true in cardano-node of any peer
-    /// that its governor knows and promotes, but there a peer which must go under the
-    /// trusted-only clamp loses only our half of the connection. Here the clamp
-    /// closes the connection of every untrusted outbound peer, so counting others
-    /// would cut off nodes that follow us.
+    /// that its governor knows and promotes; those are not counted here.
     fn connection_state(&self, addr: &SocketAddr) -> Option<ConnectionState> {
         let state = *self.conn_states.get(addr)?;
         let acquired = matches!(
@@ -1304,6 +1301,14 @@ impl NodePeerManager {
         if ours {
             self.fresh_inbound.remove(addr);
         }
+    }
+
+    /// Our governor has given the peer up and the peer keeps its connection:
+    /// `DuplexState` becomes `InboundState Duplex` (`ConnectionManager/Core.hs`
+    /// L1968-1986). It counts as outbound again when it is promoted again.
+    pub fn outbound_released(&mut self, addr: &SocketAddr) {
+        self.promoted_inbound.remove(addr);
+        self.connections_changed(addr, false, true);
     }
 
     /// Transition an outbound idle connection to active (initiator protocols running).
@@ -1537,7 +1542,7 @@ impl NodePeerManager {
     /// Whether `addr` is an OUTBOUND connection (Haskell's outbound governor
     /// only tracks connections it established or acquired; other peers that
     /// connected TO us are not in its `establishedPeers`).
-    fn is_outbound_conn(&self, addr: &SocketAddr) -> bool {
+    pub(crate) fn is_outbound_conn(&self, addr: &SocketAddr) -> bool {
         matches!(
             self.connection_state(addr),
             Some(
@@ -1597,7 +1602,7 @@ impl NodePeerManager {
             .collect()
     }
 
-    /// The peers to close when the node falls below CaughtUp: every untrusted
+    /// The peers to give up when the node falls below CaughtUp: every untrusted
     /// established one if only trusted peers are allowed now (`restriction`), and
     /// none otherwise. cardano-node demotes them only while `requiresBootstrapPeers`
     /// (cardano-diffusion 1.4.1.0 `PeerSelection/Bootstrap.hs` L44-46), which never

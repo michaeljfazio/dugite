@@ -2399,7 +2399,13 @@ impl ConnectionLifecycleManager {
 
         let conn = self.connections.get_mut(&cid).unwrap();
         conn.start_hot_protocols(chainsync_fn, blockfetch_fn, txsubmission_fn)?;
+        // One that we dialled, and had left to the peer.
+        let taken_back =
+            conn.direction == PeerConnectionDirection::Outbound && !conn.is_in_our_use();
         conn.take_into_use();
+        if taken_back {
+            self.connections_changed(addr, peer_manager);
+        }
 
         // Update peer manager: warm -> hot, the failure count cleared 120 s
         // from now unless it fails first.
@@ -2540,6 +2546,86 @@ impl ConnectionLifecycleManager {
         self.close_peer(addr, peer_manager, self.time_wait).await
     }
 
+    /// Whether the trusted-only clamp is on and does not allow this peer.
+    fn refused_by_clamp(&self, addr: &SocketAddr) -> bool {
+        (**self.sync_trusted_clamp.load())
+            .as_ref()
+            .is_some_and(|trusted| !trusted.contains(addr))
+    }
+
+    /// Give up our half of a peer's connections: what the peer uses, or has
+    /// opened, stays open for it.
+    ///
+    /// `releaseOutboundConnection` (ouroboros-network 2.1.1.0
+    /// `ConnectionManager/Core.hs` L1968-1986): `DuplexState` becomes `InboundState
+    /// Duplex`, which "does not require to perform any additional io action",
+    /// whoever opened the connection. One that the peer does not use is closed: here
+    /// at once if we opened it, else by [`Self::close_idle_connections`].
+    ///
+    /// Hot protocols are asked to stop first, as in [`Self::demote_to_warm`]. Until
+    /// they have, the peer counts as established, and this has to be called again;
+    /// the governor does so at each tick while the clamp holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LifecycleError::NotConnected` if no connection exists.
+    pub async fn release_outbound(
+        &mut self,
+        addr: SocketAddr,
+        peer_manager: &mut NodePeerManager,
+    ) -> Result<(), LifecycleError> {
+        let (kept, ours): (Vec<_>, Vec<_>) = self
+            .connections
+            .iter()
+            .filter(|(cid, _)| cid.remote == addr)
+            .map(|(cid, conn)| {
+                let theirs = conn.direction == PeerConnectionDirection::Inbound;
+                (*cid, theirs || conn.is_used_by_peer())
+            })
+            .partition(|(_, keep)| *keep);
+        if kept.is_empty() {
+            return self.demote_to_cold(addr, peer_manager).await;
+        }
+
+        for (cid, _) in ours {
+            let Some(conn) = self.take_connection(&cid) else {
+                continue;
+            };
+            info!(%cid, "closing our connection to a peer that keeps its own");
+            if conn.has_hot_protocols() {
+                self.clean_ends.remove(&addr);
+                self.candidate_chains.write().await.remove(&addr);
+                peer_manager.inner.finish_deactivation(&addr, None);
+            }
+            self.spawn_shutdown(vec![conn], self.time_wait);
+        }
+
+        self.demote_to_warm(addr, peer_manager).await?;
+        let mut left = self
+            .connections
+            .iter_mut()
+            .filter(|(cid, _)| cid.remote == addr)
+            .map(|(_, conn)| conn)
+            .peekable();
+        // Closed, if the hot protocols did not stop cleanly.
+        if left.peek().is_none() {
+            return Ok(());
+        }
+        let mut stopping = false;
+        for conn in left {
+            if conn.has_hot_protocols() {
+                stopping = true;
+            } else {
+                conn.release_from_use();
+            }
+        }
+        if !stopping {
+            peer_manager.outbound_released(&addr);
+            info!(%addr, "gave up our half of the connection, the peer keeps its own");
+        }
+        Ok(())
+    }
+
     /// Close every connection to a peer that failed. As [`Self::demote_to_cold`],
     /// but the next dial waits only for the close.
     ///
@@ -2664,7 +2750,15 @@ impl ConnectionLifecycleManager {
                 }
             }
             GovernorAction::DemoteToCold(addr) => {
-                if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
+                // An established peer that the clamp does not allow may be a
+                // node that follows us.
+                let demoted =
+                    if self.refused_by_clamp(&addr) && peer_manager.is_outbound_conn(&addr) {
+                        self.release_outbound(addr, peer_manager).await
+                    } else {
+                        self.demote_to_cold(addr, peer_manager).await
+                    };
+                if let Err(e) = demoted {
                     warn!(%addr, error = %e, "failed to demote warm -> cold");
                     // #880: same reconciliation — a warm peer with no connection
                     // must be moved to cold rather than left dangling.
@@ -2717,13 +2811,15 @@ impl ConnectionLifecycleManager {
     ///
     /// We count an accepted duplex peer as warm and ping it, which Haskell does
     /// only once its governor promotes the peer; that alone is not a use of
-    /// ours. A local root is: Haskell's governor promotes it at once.
+    /// ours. A local root is: Haskell's governor promotes it at once, unless only
+    /// trusted peers are allowed and it is none.
     pub async fn close_idle_connections(&mut self, peer_manager: &mut NodePeerManager) {
         let idle: Vec<ConnectionId> = self
             .connections
             .iter()
             .filter(|(cid, conn)| {
                 let local_root = conn.negotiated_duplex
+                    && !self.refused_by_clamp(&cid.remote)
                     && peer_manager
                         .local_root_groups()
                         .iter()
@@ -3078,13 +3174,18 @@ impl ConnectionLifecycleManager {
         }
     }
 
-    /// The peer has got or lost a connection, and has at least one.
+    /// The peer has got or lost a connection, and has at least one. One that we
+    /// opened and left to the peer counts as the peer's.
     fn connections_changed(&self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
-        let theirs = self
-            .connections
-            .iter()
-            .any(|(c, p)| c.remote == addr && p.direction == PeerConnectionDirection::Inbound);
-        peer_manager.connections_changed(&addr, self.has_outbound_to(addr), theirs);
+        let (mut ours, mut theirs) = (false, false);
+        for (_, conn) in self.connections.iter().filter(|(c, _)| c.remote == addr) {
+            if conn.direction == PeerConnectionDirection::Outbound && conn.is_in_our_use() {
+                ours = true;
+            } else {
+                theirs = true;
+            }
+        }
+        peer_manager.connections_changed(&addr, ours, theirs);
     }
 
     /// Get the number of active physical connections.
