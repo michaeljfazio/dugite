@@ -260,6 +260,44 @@ fn the_default_topology_is_the_shipped_one_with_its_peer_snapshot() {
     );
 }
 
+/// A producer behind its relays has no bootstrap peers, which `false` says (null is the
+/// release's list), and its relays are trustable as the values say.
+#[test]
+fn a_producer_can_have_its_relays_only() {
+    let relay = [
+        "role=producer",
+        "consensusMode=praos",
+        "topology.localRoots[0].accessPoints[0].address=relay.example",
+        "topology.localRoots[0].accessPoints[0].port=3001",
+        "topology.localRoots[0].advertise=false",
+        "topology.localRoots[0].valency=1",
+        "topology.useLedgerAfterSlot=-1",
+    ];
+    let with = |more: &[&'static str]| [&relay[..], more].concat();
+    let relays_only = with(&[
+        "topology.bootstrapPeers=false",
+        "topology.localRoots[0].trustable=true",
+    ]);
+    let Some((topology, _)) = render_topology("mainnet", &relays_only) else {
+        return;
+    };
+    assert_eq!(topology.get("bootstrapPeers"), None, "{topology}");
+    assert_eq!(topology["useLedgerAfterSlot"], json!(-1));
+    let group = &topology["localRoots"][0];
+    assert_eq!(group["trustable"], json!(true));
+    assert_eq!(group["accessPoints"][0]["address"], json!("relay.example"));
+
+    // Unset is still the release's list.
+    let (unset, _) = render_topology("mainnet", &with(&[])).unwrap();
+    assert_eq!(
+        unset["bootstrapPeers"],
+        shipped_topology("mainnet")["bootstrapPeers"]
+    );
+    let refused = helm("mainnet", &["topology.bootstrapPeers=true"], None).unwrap();
+    let err = refused.expect_err("true is no list");
+    assert!(err.contains("topology.bootstrapPeers is a list"), "{err}");
+}
+
 fn shipped_topology(network: &str) -> Value {
     serde_json::from_slice(
         &std::fs::read(repo().join("config").join(network).join("topology.json")).unwrap(),

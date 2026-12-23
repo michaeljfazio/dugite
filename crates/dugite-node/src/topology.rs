@@ -402,6 +402,40 @@ impl Topology {
                 );
             }
         }
+        if block_producer {
+            self.warn_of_relays_dropped_when_behind(genesis_mode);
+        }
+    }
+
+    /// The local roots that a node with `bootstrapPeers` does not connect to while its
+    /// chain is too old: those of the groups that are not `trustable`, see
+    /// `node/bootstrap_peers.rs`. In Genesis mode there are no bootstrap peers.
+    fn local_roots_dropped_when_behind(&self, genesis_mode: bool) -> Vec<String> {
+        if genesis_mode || self.bootstrap_peers.is_none() {
+            return Vec::new();
+        }
+        self.local_roots
+            .iter()
+            .filter(|group| !group.trustable)
+            .flat_map(|group| &group.access_points)
+            .map(|a| format!("{}:{}", a.address, a.port))
+            .collect()
+    }
+
+    /// Our own warning, cardano-node has none: a block producer can lose its relays by the
+    /// rule of cardano-node that `node/bootstrap_peers.rs` follows, and be alone.
+    fn warn_of_relays_dropped_when_behind(&self, genesis_mode: bool) {
+        let relays = self.local_roots_dropped_when_behind(genesis_mode);
+        if !relays.is_empty() {
+            warn!(
+                local_roots = ?relays,
+                "This block producer will not connect to these local roots while its chain is too \
+                 old (at a start that has to catch up, and whenever it falls behind): the \
+                 topology has bootstrapPeers, and then only those and trustable local roots are \
+                 used. If they are your relays, set \"trustable\": true on their group, and \
+                 \"bootstrapPeers\": null if the producer is to connect to your relays only"
+            );
+        }
     }
 
     /// cardano-node's Genesis-mode treatment of `bootstrapPeers` (cardano-node
