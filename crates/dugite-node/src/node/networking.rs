@@ -362,6 +362,8 @@ pub struct NodePeerManager {
     /// Where local roots that were not to be advertised have been: the topology
     /// no longer has them, or their names have moved.
     formerly_hidden: std::collections::HashSet<SocketAddr>,
+    /// The public roots of the topology in force that are to be advertised.
+    advertised_public_roots: std::collections::HashSet<SocketAddr>,
     /// Hot peers that a topology reload took out of the local roots, to be
     /// demoted by the next governor tick.
     removed_hot_roots: Vec<SocketAddr>,
@@ -480,6 +482,7 @@ impl NodePeerManager {
             local_root_groups: Vec::new(),
             local_root_flags: Vec::new(),
             formerly_hidden: std::collections::HashSet::new(),
+            advertised_public_roots: std::collections::HashSet::new(),
             removed_hot_roots: Vec::new(),
             big_ledger_peers: std::collections::HashSet::new(),
             big_ledger_peer_requests: BigLedgerPeerRequests::default(),
@@ -792,6 +795,12 @@ impl NodePeerManager {
         let hidden = before.into_iter().filter(|r| !r.advertise);
         self.formerly_hidden.extend(hidden.flat_map(|r| r.addrs));
         self.drop_advertised_from_formerly_hidden();
+    }
+
+    /// Take the public roots of the topology in force, as they resolve now, that
+    /// are to be advertised.
+    pub fn set_advertised_public_roots(&mut self, addrs: std::collections::HashSet<SocketAddr>) {
+        self.advertised_public_roots = addrs;
     }
 
     /// `host` has resolved to `addrs`.
@@ -1829,6 +1838,15 @@ impl NodePeerManager {
         self.config.diffusion_mode
     }
 
+    /// As if we had dialled every known peer, and each had accepted.
+    #[cfg(test)]
+    pub fn reach_all_known_peers(&mut self) {
+        let known: Vec<SocketAddr> = self.inner.known_peers().map(|(addr, _)| *addr).collect();
+        for addr in known {
+            self.inner.peer_reached(&addr);
+        }
+    }
+
     /// Whether a peer is behind a firewall (should not initiate outbound connections).
     #[allow(dead_code)] // will be used by P2P governor connection logic
     pub fn is_behind_firewall(&self, addr: &SocketAddr) -> bool {
@@ -1842,14 +1860,15 @@ impl NodePeerManager {
     /// As in cardano-node (ouroboros-network 2.1.1.0), a local root has the
     /// flag that its group has now, also after a reload (`Governor/Monitor.hs`
     /// L365-377), and a peer learned from another one is advertised
-    /// (`Governor/KnownPeers.hs` L337). We learn of none yet.
+    /// (`Governor/KnownPeers.hs` L337). We learn of none yet. A public root has
+    /// the flag of its entry (`Governor/RootPeers.hs` L171-179).
     /// Bootstrap peers (cardano-diffusion 1.4.1.0 `ExtraRootPeers.hs` L188) and
     /// big ledger peers (`Governor/BigLedgerPeers.hs` L188) are not. The other
     /// ledger peers have no flag (`Governor/RootPeers.hs` L176-185), which
     /// counts as no.
     ///
     /// We advertise less than cardano-node:
-    /// - No public root, whatever its flag.
+    /// - A public root that two entries name only if both advertise it.
     /// - A local root that is not advertised hides its whole IP address: which
     ///   node is behind another port of it we cannot tell. Only a local root
     ///   that is advertised at exactly this address is excepted. The IP address
@@ -1876,10 +1895,11 @@ impl NodePeerManager {
             && !self.formerly_hidden.iter().any(is_here)
             && !self.big_ledger_peers.contains(addr)
             && !self.bootstrap_peer_addrs.contains(addr)
-            && self
-                .inner
-                .get_peer(addr)
-                .is_some_and(|p| p.source == PeerSource::PeerSharing)
+            && (self.advertised_public_roots.contains(addr)
+                || self
+                    .inner
+                    .get_peer(addr)
+                    .is_some_and(|p| p.source == PeerSource::PeerSharing))
     }
 
     /// The answer to a peer that asks for `amount` addresses at `now`.

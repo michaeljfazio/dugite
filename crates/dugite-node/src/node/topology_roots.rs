@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use super::networking::{LocalRootGroupInfo, NodePeerManager};
 use super::{local_root_group_info, registers_as_bootstrap_peer};
-use crate::topology::Topology;
+use crate::topology::{Topology, TopologyPeerSource};
 
 type AccessPoint = (String, u16);
 
@@ -145,9 +145,13 @@ impl TopologyRoots {
         let mut pm = pm.write().await;
         let state = self.read();
         let mut bootstrap_peers = std::collections::HashSet::new();
+        let mut public_roots = HashMap::new();
         for peer in state.topology.detailed_peers() {
             for addr in state.addrs(&peer.address, peer.port) {
                 pm.add_config_peer(addr);
+                if peer.source == TopologyPeerSource::PublicRoot {
+                    *public_roots.entry(addr).or_insert(true) &= peer.advertise;
+                }
                 // After `add_config_peer`, so that the peer table has it.
                 if registers_as_bootstrap_peer(&peer) {
                     pm.add_bootstrap_peer(addr);
@@ -156,6 +160,8 @@ impl TopologyRoots {
             }
         }
         pm.retain_bootstrap_peers(&bootstrap_peers);
+        public_roots.retain(|_, advertise| *advertise);
+        pm.set_advertised_public_roots(public_roots.into_keys().collect());
         pm.set_local_root_flags(&state.topology.local_roots);
         for ((host, port), addrs) in &state.resolved {
             if !addrs.is_empty() {
@@ -305,6 +311,73 @@ mod tests {
         assert!(pm.read().await.trusted_peer_addrs().is_empty());
         roots.resolve(&dns, &pm).await;
         assert_eq!(pm.read().await.trusted_peer_addrs(), a, "resolved again");
+    }
+
+    /// A public root is shared as its entry says, once we have reached it, and as
+    /// the last reload and lookup have it. A hidden local root and a bootstrap
+    /// peer stay hidden if a public root names them too.
+    #[tokio::test]
+    async fn a_public_root_is_shared_as_its_entry_says() {
+        let entry = |hosts: &[&str], advertise: bool| {
+            let points: Vec<_> = hosts
+                .iter()
+                .map(|h| serde_json::json!({ "address": h, "port": 3001 }))
+                .collect();
+            serde_json::json!({ "accessPoints": points, "advertise": advertise, "valency": 1 })
+        };
+        let topology = |local, bootstrap: &[&str], public: serde_json::Value| -> Topology {
+            serde_json::from_value(serde_json::json!({
+                "localRoots": [local],
+                "bootstrapPeers": entry(bootstrap, false)["accessPoints"],
+                "publicRoots": public,
+            }))
+            .unwrap()
+        };
+        // Reach every peer, then ask for all that are shared.
+        async fn shared(pm: &RwLock<NodePeerManager>) -> Vec<String> {
+            let mut pm = pm.write().await;
+            pm.reach_all_known_peers();
+            let mut ips: Vec<String> = pm
+                .peers_to_share(255, std::time::Instant::now())
+                .iter()
+                .map(|a| a.ip().to_string())
+                .collect();
+            ips.sort();
+            ips
+        }
+        let dns = |ip: &str| Table(HashMap::from([("a.example", ip.parse().unwrap())]));
+        let pm = RwLock::new(NodePeerManager::new(PeerManagerConfig::default()));
+        let public = serde_json::json!([
+            entry(
+                &["1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4", "a.example"],
+                true
+            ),
+            entry(&["1.1.1.4", "1.1.1.5"], false),
+        ]);
+        let roots = TopologyRoots::new(topology(
+            entry(&["1.1.1.2"], false),
+            &["1.1.1.3"],
+            public.clone(),
+        ));
+        roots.publish(&pm).await;
+        assert!(
+            pm.read()
+                .await
+                .peers_to_share(255, std::time::Instant::now())
+                .is_empty(),
+            "none is reached"
+        );
+        assert_eq!(shared(&pm).await, ["1.1.1.1"]);
+        roots.resolve(&dns("1.1.2.1"), &pm).await;
+        assert_eq!(shared(&pm).await, ["1.1.1.1", "1.1.2.1"], "resolved");
+        roots.resolve(&dns("1.1.2.2"), &pm).await;
+        assert_eq!(shared(&pm).await, ["1.1.1.1", "1.1.2.2"], "moved");
+
+        let reload = serde_json::json!([entry(&["1.1.1.5"], true), entry(&["1.1.1.1"], false)]);
+        roots
+            .reconfigure(&pm, topology(entry(&["1.1.1.2"], false), &[], reload))
+            .await;
+        assert_eq!(shared(&pm).await, ["1.1.1.5"], "reloaded");
     }
 
     /// `localRootPeersProvider`: an address applies at once, a name resolved
