@@ -332,8 +332,9 @@ mod tests {
         let source = include_str!("node/mod.rs");
         let count = |text: &str| source.matches(text).count();
         assert_eq!(count("listener.accept() =>"), 0, "a loop without the pause");
+        assert_eq!(count("tcp_listener.accept()"), 0, "one without the pause");
         assert_eq!(
-            count("accept_failures.pause_before(tcp_listener.accept())"),
+            count("accept_failures.pause_before(accept_n2n(&tcp_listener))"),
             1
         );
         assert_eq!(count("accept_failures.pause_before(listener.accept())"), 1);
