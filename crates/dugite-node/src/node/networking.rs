@@ -28,14 +28,19 @@ use super::connection_lifecycle::REPROMOTE_ERROR_DELAY;
 
 /// Returns true for IPs that should NEVER be accepted from P2P peer-sharing
 /// or ledger-published relay records: loopback, unspecified (0.0.0.0/::),
-/// link-local, private RFC1918 ranges, multicast, IPv4 broadcast, IPv6
-/// unique-local (fc00::/7) and documentation ranges.
+/// link-local, private RFC1918 ranges, multicast, reserved IPv4, IPv6
+/// unique-local (fc00::/7), discard-only and documentation ranges.
 ///
 /// Such addresses on a public diffusion topology indicate either a
 /// misconfigured operator or an adversarial attempt to redirect peers to
 /// internal/intranet hosts. Static topology entries can still reference
 /// them (e.g. a co-located BP+relay over 127.0.0.1) but they must never
 /// be propagated as candidate peers.
+///
+/// Two kinds of address stay out on purpose. Teredo (`2001::/32`) and ISATAP
+/// (`…:5efe:a.b.c.d`) carry an IPv4 address too, but we would not connect to it: the
+/// first goes to a relay, the second to an ordinary IPv6 host. And 198.18.0.0/15
+/// (benchmarking, RFC 2544) is accepted.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_non_public_ipv4(v4),
@@ -49,12 +54,15 @@ fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_multicast()
-        || ip.is_broadcast()
         || ip.is_documentation()
+        // 192.0.0.0/24 — IETF protocol assignments (RFC 6890)
+        || ip.octets()[..3] == [192, 0, 0]
         // 100.64.0.0/10 — Carrier-grade NAT (RFC 6598)
         || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
         // 0.0.0.0/8 — "this network"
         || ip.octets()[0] == 0
+        // 240.0.0.0/4 — reserved (RFC 1112), and broadcast
+        || ip.octets()[0] >= 240
 }
 
 /// The IPv4 address an IPv6 address carries, for the forms that route to it:
@@ -76,13 +84,16 @@ fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback() {
         return Some(v4(s[6], s[7]));
     }
-    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        return Some(v4(s[6], s[7]));
-    }
     if s[0] == 0x2002 {
         return Some(v4(s[1], s[2]));
     }
-    None
+    nat64_ipv4(ip)
+}
+
+/// The IPv4 host that a NAT64 address `64:ff9b::/96` stands for.
+fn nat64_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let [prefix @ .., a, b, c, d] = ip.octets();
+    (prefix == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]).then(|| Ipv4Addr::new(a, b, c, d))
 }
 
 fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
@@ -94,10 +105,16 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         // fe80::/10 — link-local
         || (ip.segments()[0] & 0xffc0) == 0xfe80
+        // fec0::/10 — site-local (deprecated by RFC 3879)
+        || (ip.segments()[0] & 0xffc0) == 0xfec0
+        // 100::/64 — discard-only (RFC 6666)
+        || ip.segments()[..4] == [0x100, 0, 0, 0]
         // fc00::/7 — unique-local
         || (ip.segments()[0] & 0xfe00) == 0xfc00
         // 2001:db8::/32 — documentation
         || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
+        // 3fff::/20 — documentation (RFC 9637)
+        || (ip.segments()[0] == 0x3fff && ip.segments()[1] < 0x1000)
         // 64:ff9b:1::/48 — NAT64 local-use (RFC 8215): never routed
         // publicly, and where the IPv4 address sits depends on the site's
         // prefix length, so the whole prefix is refused
@@ -614,6 +631,9 @@ impl NodePeerManager {
     /// address with a loopback or unspecified IP and the same port is treated
     /// as self (e.g. `127.0.0.1:P`, `[::1]:P`).  An exact match is also
     /// accepted for non-wildcard binds.
+    ///
+    /// Our address may also be spelled as NAT64 (`64:ff9b::a.b.c.d`). A 6to4 address
+    /// names a network behind an IPv4 address, not that host, so it is not us.
     fn is_self_addr(&self, addr: SocketAddr) -> bool {
         let Some(local) = self.local_addr else {
             return false;
@@ -622,7 +642,10 @@ impl NodePeerManager {
         // canonical forms, so a mapped spelling of our own address (or of
         // loopback, under a wildcard bind) is still ourselves.
         let local_ip = local.ip().to_canonical();
-        let ip = addr.ip().to_canonical();
+        let ip = match addr.ip() {
+            IpAddr::V6(v6) => nat64_ipv4(v6).map_or(addr.ip().to_canonical(), IpAddr::V4),
+            v4 => v4,
+        };
         if local.port() != addr.port() {
             return false;
         }
@@ -3433,6 +3456,80 @@ mod tests {
         assert!(is_non_public_ip("2001:db8::1".parse().unwrap())); // documentation
 
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap())); // public
+    }
+
+    /// The first and the last address of each range, and their public neighbours.
+    #[test]
+    fn reserved_ranges_are_not_public_up_to_their_ends() {
+        for ip in [
+            "192.0.0.0",
+            "192.0.0.255",
+            "240.0.0.0",
+            "255.255.255.254",
+            "fec0::",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "100::",
+            "100::ffff:ffff:ffff:ffff",
+            "3fff::",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // In an address that carries an IPv4 one.
+            "::ffff:240.0.0.1",
+            "64:ff9b::192.0.0.1",
+        ] {
+            assert!(is_non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "191.255.255.255",
+            "192.0.1.0",
+            "223.255.255.255",
+            "100:0:0:1::",
+            "101::",
+            "3ffe:ffff::1",
+            "3fff:1000::",
+            // Accepted on purpose.
+            "198.18.0.1",
+            "2001::a00:1",
+            "2606:4700::5efe:a00:1",
+        ] {
+            assert!(!is_non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Peer sharing gives no private IPv4 host in the form of an IPv6 address either.
+    #[test]
+    fn a_shared_peer_with_a_private_ipv4_address_inside_is_refused() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        for ip in [
+            "::ffff:10.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:a00:1::1",
+        ] {
+            pm.add_shared_peer(format!("[{ip}]:3001").parse().unwrap());
+            assert_eq!(pm.inner.count_by_state(PeerState::Cold), 0, "{ip}");
+        }
+        pm.add_shared_peer("[64:ff9b::8.8.8.8]:3001".parse().unwrap());
+        assert_eq!(pm.inner.count_by_state(PeerState::Cold), 1);
+    }
+
+    #[test]
+    fn our_own_address_is_known_in_its_other_forms() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let is_self = |pm: &NodePeerManager, addr: &str| pm.is_self_addr(addr.parse().unwrap());
+        pm.set_local_addr("8.8.8.8:3001".parse().unwrap());
+        assert!(is_self(&pm, "[::ffff:8.8.8.8]:3001"));
+        assert!(is_self(&pm, "[64:ff9b::8.8.8.8]:3001"));
+        assert!(!is_self(&pm, "[64:ff9b::8.8.8.8]:3002"));
+        assert!(!is_self(&pm, "[64:ff9b::8.8.4.4]:3001"));
+        assert!(!is_self(&pm, "[2002:808:808::1]:3001"), "a host behind it");
+
+        pm.set_local_addr("[::]:3001".parse().unwrap());
+        assert!(is_self(&pm, "127.0.0.1:3001"));
+        assert!(is_self(&pm, "[::1]:3001"));
+        assert!(!is_self(&pm, "127.0.0.1:3002"));
+        assert!(!is_self(&pm, "8.8.8.8:3001"));
     }
 
     #[test]
