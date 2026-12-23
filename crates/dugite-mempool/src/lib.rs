@@ -2633,6 +2633,11 @@ impl Mempool {
         output
     }
 
+    /// Whether a pooled transaction made the output `input` names, without copying it.
+    pub fn contains_virtual_utxo(&self, input: &TransactionInput) -> bool {
+        self.virtual_utxo.contains_key(input)
+    }
+
     /// How many pooled outputs were copied out so far, by lookups and snapshots, so a test can
     /// count what a submission costs instead of timing it.
     #[cfg(any(test, feature = "test-support"))]
