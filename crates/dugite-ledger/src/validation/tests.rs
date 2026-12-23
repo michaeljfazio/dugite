@@ -20164,6 +20164,64 @@ mod tests {
             assert!(errors.is_empty(), "{errors:?}");
         }
 
+        /// `validateBatchCollateral` (`Dijkstra/Rules/Utxo.hs:258-275`): a redeemer in ANY
+        /// transaction of the batch asks for the top level's collateral. A sub-transaction
+        /// without one does not.
+        #[test]
+        fn dijkstra_a_sub_transactions_redeemer_asks_for_collateral() {
+            let collateral_failures = |redeemers: Vec<Redeemer>, collateral: bool| {
+                let (mut utxo, input) = make_simple_utxo_set();
+                let pledged = txin([0x06; 32]);
+                let paid = utxo.lookup(&input).expect("the simple input");
+                utxo.insert(pledged.clone(), paid);
+                let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+                tx.era = dugite_primitives::era::Era::Dijkstra;
+                if collateral {
+                    tx.body.collateral = vec![pledged];
+                }
+                tx.body.sub_transactions.push(SubTransaction {
+                    tx_id: Hash32::from_bytes([0x5B; 32]),
+                    witness_set: TransactionWitnessSet {
+                        redeemers,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                let mut errors = validate(&tx, &utxo);
+                errors.retain(|e| {
+                    matches!(
+                        e,
+                        ValidationError::NoCollateralInputs
+                            | ValidationError::InsufficientCollateral { .. }
+                    )
+                });
+                errors
+            };
+            let redeemer = || {
+                vec![Redeemer {
+                    tag: RedeemerTag::Spend,
+                    index: 0,
+                    data: PlutusData::Integer(num_bigint::BigInt::from(0i64)),
+                    ex_units: ExUnits { mem: 1, steps: 1 },
+                }]
+            };
+            let refused = collateral_failures(redeemer(), false);
+            assert!(
+                matches!(
+                    refused[..],
+                    [
+                        ValidationError::InsufficientCollateral { .. },
+                        ValidationError::NoCollateralInputs
+                    ]
+                ),
+                "{refused:?}"
+            );
+            let paid = collateral_failures(redeemer(), true);
+            assert!(paid.is_empty(), "{paid:?}");
+            let none = collateral_failures(vec![], false);
+            assert!(none.is_empty(), "{none:?}");
+        }
+
         /// The two other sub-tx sources of a native script: a reference script
         /// on a sub-tx's REFERENCE input, and on a sub-tx's SPENDING input
         /// (`getDijkstraScriptsProvided`, `Dijkstra/UTxO.hs:153-172`). Either
