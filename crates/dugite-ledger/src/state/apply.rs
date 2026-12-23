@@ -3543,6 +3543,7 @@ mod tests {
             .with_ansi(false)
             .finish();
 
+        crate::test_log::keep_callsites_live();
         tracing::subscriber::with_default(subscriber, || {
             let mut params = ProtocolParameters::mainnet_defaults();
             params.protocol_version_major = 9;
@@ -5915,6 +5916,7 @@ mod tests {
                 .with_max_level(tracing::Level::WARN)
                 .with_ansi(false)
                 .finish();
+            crate::test_log::keep_callsites_live();
             let verdict = tracing::subscriber::with_default(sub, f);
             let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
             (verdict.is_ok(), text.matches("could not complete").count())

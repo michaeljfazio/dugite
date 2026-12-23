@@ -7,6 +7,8 @@ pub mod eras;
 pub mod ledger_seq;
 pub mod plutus;
 pub mod state;
+#[cfg(test)]
+mod test_log;
 pub mod utxo;
 pub mod utxo_diff;
 pub mod utxo_store;

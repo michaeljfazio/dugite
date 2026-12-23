@@ -359,6 +359,7 @@ jobs:
           DUGITE_REQUIRE_UPSTREAM: "1"
         run: |
           cargo llvm-cov \
+            --no-fail-fast \
             --all-features \
             --workspace \
             --exclude dugite-integration-tests \

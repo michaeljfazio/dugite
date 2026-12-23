@@ -2418,6 +2418,7 @@ mod tests {
 
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = Registry::default().with(CaptureLayer(Arc::clone(&captured)));
+        crate::test_log::keep_callsites_live();
         tracing::subscriber::with_default(subscriber, f);
         let events = captured.lock().unwrap().clone();
         events
