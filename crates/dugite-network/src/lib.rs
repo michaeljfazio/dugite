@@ -524,7 +524,29 @@ fn timeout_outcome<V: TxValidator + ?Sized>(
 /// Waiting holds nothing the ledger's writers or the revalidation pass need, only the
 /// submitter's place in the queue, and dropping the returned future (a closed connection)
 /// gives the place up.
+///
+/// A submission that ends without the tx admitted is reported once to
+/// [`TxValidator::submission_refused`], however often the tx was judged.
 pub async fn admit_when_room<V, T>(
+    path: &'static str,
+    validator: &V,
+    remote: bool,
+    era_id: u16,
+    tx_bytes: &[u8],
+    admit: impl FnMut(MempoolCharge, Option<u64>) -> Result<T, AdmitError>,
+) -> Result<Result<T, AdmitError>, TxValidationError>
+where
+    V: TxValidator + ?Sized,
+{
+    let outcome = judge_until_decided(path, validator, remote, era_id, tx_bytes, admit).await;
+    if !matches!(outcome, Ok(Ok(_))) {
+        validator.submission_refused();
+    }
+    outcome
+}
+
+/// The loop of [`admit_when_room`].
+async fn judge_until_decided<V, T>(
     path: &'static str,
     validator: &V,
     remote: bool,
@@ -710,6 +732,10 @@ pub trait TxValidator: Send + Sync + 'static {
             timing: None,
         }
     }
+
+    /// A submission has ended and its tx was not admitted: [`admit_when_room`] says so once per
+    /// submission. The node counts it; a judgement alone is not counted.
+    fn submission_refused(&self) {}
 
     /// Queue behind the other submitters (see [`admit_when_room`]); the place is kept until the
     /// result drops. Required, like `room_changed`: an implementor that forgot the queue would

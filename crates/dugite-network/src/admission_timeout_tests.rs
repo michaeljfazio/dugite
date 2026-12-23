@@ -8,6 +8,7 @@
 //! `dugite-node`'s `mempool_timeout_tests`.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::{
@@ -41,6 +42,8 @@ struct Stub {
     timeouts: Option<MempoolTimeoutConfig>,
     elapsed: Option<Duration>,
     verdict: Verdict,
+    /// The submissions reported as refused.
+    refused: AtomicUsize,
 }
 
 impl TxValidator for Stub {
@@ -52,6 +55,9 @@ impl TxValidator for Stub {
     }
     fn mempool_timeouts(&self) -> Option<MempoolTimeoutConfig> {
         self.timeouts
+    }
+    fn submission_refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
     }
     fn judge_for_admission(&self, _: u16, _: &[u8]) -> TimedJudgement {
         TimedJudgement {
@@ -132,6 +138,7 @@ fn stub(era: u16, elapsed: Duration, verdict: Verdict) -> Stub {
         timeouts: Some(defaults()),
         elapsed: Some(elapsed),
         verdict,
+        refused: AtomicUsize::new(0),
     }
 }
 
@@ -382,4 +389,40 @@ async fn a_negative_or_zero_soft_timeout_compares_as_haskell_compares() {
     assert_eq!(submit(&s, true).await, Outcome::Admitted(Duration::ZERO));
     s.elapsed = Some(Duration::from_nanos(1));
     assert_eq!(submit(&s, true).await, too_slow("0.000000001s"));
+}
+
+/// One report for each submission that ends without the tx admitted, none for one that is.
+#[tokio::test]
+async fn a_refused_submission_is_reported_once() {
+    let submitted = |elapsed, verdict| async move {
+        let s = stub(CONWAY, elapsed, verdict);
+        submit(&s, true).await;
+        s.refused.into_inner()
+    };
+    assert_eq!(submitted(ms(10), Verdict::Valid).await, 0);
+    assert_eq!(submitted(ms(10), Verdict::LedgerRejects).await, 1);
+    assert_eq!(submitted(ms(1_200), Verdict::Valid).await, 1, "too slow");
+    assert_eq!(submitted(ms(1_600), Verdict::Valid).await, 1, "timed out");
+
+    // Judged again after every refused insert until the budget is spent, or once.
+    for (error, judgements) in [
+        (
+            (|| AdmitError::StaleBasis) as fn() -> AdmitError,
+            crate::MAX_STALE_BASIS_RETRIES + 1,
+        ),
+        (
+            || AdmitError::Other(Box::new(TxValidationError::Other("the pool".to_string()))),
+            1,
+        ),
+    ] {
+        let s = stub(CONWAY, ms(10), Verdict::Valid);
+        let mut inserts = 0;
+        let outcome = admit_when_room("test", &s, true, CONWAY, b"tx", |_, _| {
+            inserts += 1;
+            Err::<(), _>(error())
+        })
+        .await;
+        assert!(matches!(outcome, Ok(Err(_))));
+        assert_eq!((inserts, s.refused.into_inner()), (judgements, 1));
+    }
 }

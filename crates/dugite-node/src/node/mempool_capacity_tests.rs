@@ -1611,6 +1611,55 @@ async fn every_admission_entry_point_charges_the_full_measure() {
     assert!(failed.is_empty(), "entry points that fail: {failed:#?}");
 }
 
+/// A submission that is refused is one rejection, whichever path it came by and whichever check
+/// refused it, and one that is admitted is none. An evaluation is no submission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_submission_is_counted_once_on_every_path() {
+    let p = params();
+    let valid = Shape {
+        fee: 10_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let refused_by_the_ledger = Shape { fee: 1, ..valid };
+    let refused_by_its_measure = Shape {
+        reference_inputs: 2,
+        ..valid
+    };
+    let mut counted = vec![];
+    let mut expected = vec![];
+    for row in ROWS.iter().filter(|row| row.waits) {
+        let env = env_over(ledger_with_funds(3, 2, 200 * 1024, &p)).await;
+        let mut seen = vec![];
+        for (i, shape) in [valid, refused_by_the_ledger, refused_by_its_measure]
+            .into_iter()
+            .enumerate()
+        {
+            let admitted = admit_off_runtime(&env, row, tx_bytes(i as u32, shape, &p)).await;
+            assert_eq!(admitted, i == 0, "{}: tx {i}", row.name);
+            seen.push(rejections(&env.f));
+        }
+        let evaluated = dugite_rpc::LedgerContext::eval_tx(
+            &env.adapter,
+            CONWAY,
+            &tx_bytes(1, refused_by_the_ledger, &p),
+        )
+        .await;
+        assert!(evaluated.error.is_some());
+        seen.push(rejections(&env.f));
+        counted.push((row.name, seen));
+        expected.push((row.name, vec![0, 1, 2, 2]));
+    }
+    assert_eq!(counted, expected);
+}
+
+fn rejections(f: &Fixture) -> u64 {
+    f.metrics
+        .transactions_rejected
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn charge_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
     {
         let env = env_over(ledger_with_funds(6, 1, 100 * 1024, &p)).await;

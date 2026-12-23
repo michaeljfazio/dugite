@@ -1031,8 +1031,13 @@ impl TxValidator for LedgerTxValidator {
         era_id: u16,
         tx_bytes: &[u8],
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
-        // A refusal was counted where it was given; a tx that waits for room is not refused.
         self.validate(era_id, tx_bytes, true)
+    }
+
+    fn submission_refused(&self) {
+        self.metrics
+            .transactions_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn mempool_timeouts(&self) -> Option<dugite_network::MempoolTimeoutConfig> {
@@ -1139,14 +1144,9 @@ impl LedgerTxValidator {
         self.validate(era_id, tx_bytes, true)
             .map_err(|block| match block {
                 dugite_network::AdmissionBlock::Rejected(e) => e,
-                dugite_network::AdmissionBlock::NoRoom => {
-                    self.metrics
-                        .transactions_rejected
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    TxValidationError::ConwayMempoolFailure {
-                        text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
-                    }
-                }
+                dugite_network::AdmissionBlock::NoRoom => TxValidationError::ConwayMempoolFailure {
+                    text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+                },
             })
     }
 
@@ -1346,9 +1346,6 @@ impl LedgerTxValidator {
                 tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
             let capacity = mempool.capacity_for(pp, snapshot_era);
             let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
-                self.metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 dugite_tx_admission::rejection_from_validation_errors(
                     errors, &tx, &utxo_view, pv_major,
                 )
@@ -1409,10 +1406,6 @@ impl LedgerTxValidator {
             context,
         )
         .map_err(|errors| {
-            // Increment the rejection counter so the TUI and Prometheus show it.
-            self.metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             for err in &errors {
                 self.metrics.record_validation_error(&format!("{:?}", err));
             }
@@ -1423,12 +1416,7 @@ impl LedgerTxValidator {
         let judged = match (mempool_refusal, verdict) {
             (None, verdict) => verdict.map(|()| charge),
             // `trans LEDGER` still runs after the MEMPOOL failure, so its failures follow.
-            (Some(refusal), Ok(())) => {
-                self.metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(refusal)
-            }
+            (Some(refusal), Ok(())) => Err(refusal),
             (Some(refusal), Err(rest)) => Err(TxValidationError::Multiple(vec![refusal, rest])),
         };
         judged.map_err(dugite_network::AdmissionBlock::Rejected)
