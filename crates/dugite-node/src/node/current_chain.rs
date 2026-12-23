@@ -77,11 +77,10 @@ impl CurrentChainCheck {
     /// theirFrag (anchor ourFrag')`), if it goes back further. `shared` headers of it
     /// are on our chain, `depth` blocks of ours come after those.
     ///
-    /// Not while the node is `Syncing`: the density rule reads our immutable tip
-    /// first and the candidates later (`Governor::run`, `evaluate_gdd`). Anchored at
-    /// a newer immutable tip in between, a candidate would look empty to it, and an
-    /// honest peer could lose the comparison. In that state the governor itself
-    /// anchors the candidates at the immutable tip that it has read.
+    /// Not while the node is `Syncing`: then the governor anchors the candidates at our
+    /// immutable tip, which can be thousands of blocks further back, and would have to
+    /// put that part back at every run. This only saves work. Where a trim is done, the
+    /// governor puts it back from the same state of the ChainDB (`Governor::run`).
     fn trim(&self, candidate: &CandidateFragment, shared: usize, depth: usize) {
         if self.gsm.borrow().state == GenesisSyncState::Syncing {
             return;
