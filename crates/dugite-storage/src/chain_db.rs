@@ -4109,9 +4109,9 @@ mod tests {
         }
     }
 
-    /// Blocks an earlier version left out are not found here, but no further
-    /// ones are lost. The gap is inside a chunk: one between two chunks is found
-    /// when the ImmutableDB is opened.
+    /// After a gap that the opening did not find, no further blocks are lost.
+    /// The gap is inside the last chunk. With real blocks the opening finds it
+    /// there; here the block before the gap has no header that could be read.
     #[test]
     fn a_database_with_a_gap_gets_no_second_one() {
         assert_the_copy_goes_on_after_the_tip(&[(2, 0, false), (0, 1, false)], true, None);
