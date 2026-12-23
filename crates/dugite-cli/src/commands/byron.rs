@@ -39,6 +39,7 @@
 //! address       = base58(wire)
 //! ```
 
+use super::envelope::NodeNetwork;
 use super::key_file;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -67,9 +68,8 @@ enum ByronKeySubcommand {
         #[arg(long, conflicts_with = "byron_formats")]
         shelley_formats: bool,
 
-        /// Testnet protocol magic (omit for mainnet)
-        #[arg(long)]
-        testnet_magic: Option<u32>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
 
     /// Print the public verification key corresponding to a signing key.
@@ -128,8 +128,8 @@ impl ByronKeyCmd {
                 secret,
                 byron_formats: _,
                 shelley_formats,
-                testnet_magic,
-            } => cmd_signing_key_address(&secret, shelley_formats, testnet_magic),
+                network,
+            } => cmd_signing_key_address(&secret, shelley_formats, &network),
 
             ByronKeySubcommand::SigningKeyPublic { secret } => cmd_signing_key_public(&secret),
 
@@ -161,8 +161,9 @@ impl ByronKeyCmd {
 fn cmd_signing_key_address(
     secret_path: &Path,
     shelley_formats: bool,
-    testnet_magic: Option<u32>,
+    network: &NodeNetwork,
 ) -> Result<()> {
+    let testnet_magic = network.testnet_magic()?;
     let (sk_bytes, _chain_code) = load_byron_signing_key(secret_path)
         .with_context(|| format!("{}", secret_path.display()))?;
 
@@ -193,15 +194,15 @@ fn cmd_signing_key_address(
         println!("{}", bech32_addr);
     } else {
         // Byron format: base58
-        let is_mainnet = testnet_magic.is_none_or(|m| m == 764_824_073);
-        let network_tag = if is_mainnet {
-            None
-        } else {
-            let magic = testnet_magic.unwrap();
-            let mut buf = Vec::new();
-            minicbor::encode(magic, &mut buf)
-                .map_err(|e| anyhow::anyhow!("CBOR encode magic: {}", e))?;
-            Some(buf)
+        let network_tag = match testnet_magic {
+            None => None,
+            // cardano-cli takes a larger number from CARDANO_NODE_NETWORK_ID modulo 2^32: an
+            // address of another network than the one asked for.
+            Some(magic) => {
+                let magic = u32::try_from(magic)
+                    .with_context(|| format!("the testnet magic {magic} is too large"))?;
+                Some(minicbor::to_vec(magic)?)
+            }
         };
 
         // Build a Byron PubKey address from the (pubkey, chain_code) pair.

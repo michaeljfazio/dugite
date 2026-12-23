@@ -385,11 +385,11 @@ that the script expects, is **locked for good**. Look at the outputs with `dugit
 transaction view --tx-body-file` before you sign.
 
 **`dugite-cli` no longer assumes mainnet.** Commands that talk to a node, `address build`,
-`stake-address build`, `stake-pool registration-certificate` and `genesis initial-txin` need the
+`byron key signing-key-address`, `stake-address build`, `stake-pool registration-certificate` and `genesis initial-txin` need the
 network: give `--mainnet` or `--testnet-magic`, or set `CARDANO_NODE_NETWORK_ID` to `mainnet` or to the
 magic. Without it they stop with an error. `transaction build` with `--fee` and without scripts
-needs no network. `byron key signing-key-address` still takes mainnet if you give no
-`--testnet-magic`.
+needs no network. For `byron key signing-key-address`, `--testnet-magic 764824073` gave a mainnet address;
+it is a testnet's now, as in cardano-cli.
 
 **`dugite-cli transaction build` without `--fee` balances the transaction as cardano-cli does**: with
 withdrawals, deposits and refunds, a fee for all signers and reference scripts, and the change. It

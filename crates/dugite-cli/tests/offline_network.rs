@@ -118,3 +118,51 @@ fn the_own_network_options_still_work() {
     let error = run(dir.path(), COMMANDS[1], "--network mainnnet", None).unwrap_err();
     assert!(error.contains("invalid --network value"), "{error}");
 }
+
+/// The address of a Byron key, from the same options and variable as cardano-cli 11.7.0.0, which
+/// printed these for a key made for this test.
+#[test]
+fn a_byron_address_needs_its_network() {
+    const KEY: &str = "58807085d178a2ff187c3b934aaf68a7b3e98b5edd4cab40ba668b49edf56c469352\
+         f7b41d66797ebdc6b686091479bc5805135c05f12f949b1f9165ade255d49e5e3796687dbf1e000251a5b4a65\
+         28855c76608bcf1d6b23ca5cf46f3b74087999886a5bce04d638044b09b802f4da8c37bd36800e0f470867426\
+         5b9ab1f5e54951";
+    const MAINNET: &str = "Ae2tdPwUPEZ7i5YNrXrPxaMWjwT8SQmaLz4ytYvJfpsgza1yT8aQC7sadzZ";
+    const MAGIC_1: &str = "FHnt4NL7yPXwh7T6KC1NNv5rNtDEQYSnLGuhLkxFcwtrUTFd9zEe3U9N4tdVeAL";
+    const MAINNET_MAGIC_AS_A_TESTNET: &str =
+        "2cWKMJemoBakJLTaExmsgrDQ7BhNA6YfrPBdwXfxLWPpLuHT17PjqTqZTCo6LmcoSU1Cd";
+    let dir = tempfile::tempdir().unwrap();
+    let kind = "PaymentSigningKeyByron_ed25519_bip32";
+    let key = serde_json::json!({"type": kind, "description": "", "cborHex": KEY});
+    std::fs::write(dir.path().join("KEY"), key.to_string()).unwrap();
+    let address = |network: &str, variable: Option<&str>| {
+        let command = "byron key signing-key-address --secret KEY";
+        run(dir.path(), command, network, variable).map(|printed| printed.trim_end().to_owned())
+    };
+    for (network, variable, expected) in [
+        ("--mainnet", None, MAINNET),
+        ("--testnet-magic 1", None, MAGIC_1),
+        (
+            "--testnet-magic 764824073",
+            None,
+            MAINNET_MAGIC_AS_A_TESTNET,
+        ),
+        ("", Some("mainnet"), MAINNET),
+        ("", Some("1"), MAGIC_1),
+        ("--mainnet", Some("1"), MAINNET),
+        ("--testnet-magic 1", Some("mainnet"), MAGIC_1),
+    ] {
+        assert_eq!(
+            address(network, variable).as_deref(),
+            Ok(expected),
+            "{network} {variable:?}"
+        );
+    }
+    let error = address("", None).unwrap_err();
+    assert!(error.contains("--mainnet | --testnet-magic"), "{error}");
+    address("--mainnet --testnet-magic 1", None).unwrap_err();
+    address("", Some("")).unwrap_err();
+    // cardano-cli takes 2^32 for 0.
+    let error = address("", Some("4294967296")).unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+}
