@@ -1,7 +1,8 @@
-//! The network options that several commands share. Key files are read in `key_file`.
+//! The network and socket options that several commands share. Key files are read in `key_file`.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use dugite_primitives::network::NetworkId;
+use std::path::PathBuf;
 
 /// The network magic of mainnet.
 pub const MAINNET_MAGIC: u64 = 764_824_073;
@@ -57,6 +58,36 @@ impl NodeNetwork {
     /// The magic for the handshake with the node.
     pub fn magic(&self) -> Result<u64> {
         Ok(self.testnet_magic()?.unwrap_or(MAINNET_MAGIC))
+    }
+}
+
+/// The socket of the node: cardano-cli's `--socket-path`, else `CARDANO_NODE_SOCKET_PATH`
+/// (cardano-cli 11.7.0.0 EraBased/Common/Option.hs `pSocketPath`).
+#[derive(clap::Args, Debug, Clone)]
+pub struct NodeSocket {
+    /// Path to the node socket. Overrides the CARDANO_NODE_SOCKET_PATH environment variable
+    #[arg(long, value_name = "SOCKET_PATH")]
+    socket_path: Option<PathBuf>,
+}
+
+impl NodeSocket {
+    /// The value of the option alone, for a command that needs no node.
+    pub fn option(&self) -> Option<PathBuf> {
+        self.socket_path.clone()
+    }
+
+    /// The path, if the option or the variable gives one.
+    pub fn known(&self) -> Option<PathBuf> {
+        let variable = || std::env::var_os("CARDANO_NODE_SOCKET_PATH").map(PathBuf::from);
+        self.option().or_else(variable)
+    }
+
+    /// With neither it is an error, as in cardano-cli: there is no default path.
+    pub fn path(&self) -> Result<PathBuf> {
+        self.known().context(
+            "Missing: --socket-path SOCKET_PATH, or the environment variable \
+             CARDANO_NODE_SOCKET_PATH",
+        )
     }
 }
 
