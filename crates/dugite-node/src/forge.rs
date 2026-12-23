@@ -321,8 +321,6 @@ pub struct BlockProducerConfig {
     pub protocol_version: ProtocolVersion,
     /// `maxBlockBodySize` of the ledger ticked to the slot. A larger block is not signed.
     pub max_block_body_size: u64,
-    /// Maximum number of transactions per block
-    pub _max_txs_per_block: usize,
     /// Current era for the forged block
     pub era: Era,
     /// Slots per KES period (from genesis config)
@@ -354,7 +352,6 @@ impl Default for BlockProducerConfig {
                 minor: 0,
             },
             max_block_body_size: 90112,
-            _max_txs_per_block: 500,
             era: Era::Conway,
             slots_per_kes_period: 129600,
             // Matches the checked-in devnet genesis default AND the Sum6Kes

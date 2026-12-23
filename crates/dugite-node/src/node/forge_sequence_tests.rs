@@ -721,6 +721,37 @@ async fn a_block_full_of_txs_with_metadata_is_within_its_size() {
     assert!(block.header.body_size <= limit as u64);
 }
 
+/// Only the measure of a block limits it, not a number of txs: all of 600 small ones go in when
+/// they fit, and the node adopts the block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_takes_every_small_tx_that_fits_its_size() {
+    const COUNT: u32 = 600;
+    let txs: Vec<_> = (0..COUNT)
+        .map(|i| tx_bytes(i, 0, &[sk()], |_| {}))
+        .collect();
+    let mut h = Harness::new_with_genesis(10, 40, Default::default(), |genesis| {
+        let (from, to) = (
+            "\"maxBlockBodySize\": 90112",
+            "\"maxBlockBodySize\": 200000",
+        );
+        assert!(genesis.contains(from));
+        genesis.replace(from, to)
+    })
+    .await;
+    // The harness node's own pool holds 100 txs.
+    h.node.mempool = std::sync::Arc::new(dugite_mempool::Mempool::new(Default::default()));
+    let (mut h, tip) = ready_to_forge(h, COUNT, &txs).await;
+    let ids = h.node.mempool.tx_hashes_ordered();
+    assert_eq!(ids.len(), COUNT as usize);
+
+    let start = std::time::Instant::now();
+    let (_, _, forged) = forge_next(&mut h, tip.0 + 1..EPOCH_LENGTH - 1, tip).await;
+    println!("{COUNT} txs forged and adopted in {:?}", start.elapsed());
+
+    assert_eq!(forged, ids);
+    assert!(h.node.mempool.is_empty());
+}
+
 /// The epoch change pays the fixture account.
 fn pay_at_the_boundary(ls: &mut LedgerState) {
     ls.epochs.pending_reward_update = Some(dugite_ledger::state::PendingRewardUpdate {

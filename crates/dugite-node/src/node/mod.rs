@@ -14392,7 +14392,10 @@ impl Node {
             &slot_config,
             next_slot,
             recorded_basis.as_ref(),
-            500,
+            // No limit on the count: the greatest prefix that the measure of a
+            // block allows (`getTransactionsToForge`, ouroboros-consensus 5.5.0.0
+            // `NodeKernel/Forge.hs`).
+            usize::MAX,
         );
         drop(live);
         debug!(
@@ -14407,7 +14410,6 @@ impl Node {
             // Respects ExperimentalHardForksEnabled: false→10,8  true→11,0
             protocol_version: self.config.node_protocol_version(),
             max_block_body_size,
-            _max_txs_per_block: 500,
             era: current_era,
             slots_per_kes_period,
             // Genesis-sourced policy bound (issue #1054) — must match the
