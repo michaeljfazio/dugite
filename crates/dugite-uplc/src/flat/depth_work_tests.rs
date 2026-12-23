@@ -16,7 +16,8 @@
 //! level grows quadratically, and the second step adds about three times as much as the
 //! first.
 //!
-//! What is NOT counted: `TypeTag` and `Constant` equality and drop, the `TypeInterner`
+//! What is NOT counted: `TypeTag` and `Constant` equality and drop (type equality has a tally
+//! of its own, read by the `mkCons` check at the end of this file and by nothing else), the `TypeInterner`
 //! lookups, `read_bytestring`'s byte copy, and any other walk that neither calls `step` nor
 //! allocates per node. A quadratic re-walk through one of those that allocates nothing per
 //! node passes both tallies. It is caught only by the backstop, [`DECODE_CAP`]: a wall-clock
@@ -156,4 +157,113 @@ fn decode_work_is_linear_in_the_depth() {
     assert_linear_from(SMALL_DEPTH);
     // Up to the deepest constant a block can carry.
     assert_linear_from(MAX_VALUE_DEPTH / 4);
+}
+
+/// `list^depth integer`, as an empty list constant: only its TYPE is deep.
+fn deep_type_constant(depth: usize) -> Constant {
+    let mut ty = TypeTag::Integer;
+    for _ in 1..depth {
+        ty = TypeTag::List(Rc::new(ty));
+    }
+    Constant::ProtoList {
+        elem_type: ty,
+        elements: ConstList::default(),
+    }
+}
+
+/// How many pairs of type nodes `TypeTag::eq` compares in `CONSES` matching `mkCons` calls at
+/// this type depth. The two heads and the list are three constants of one script, decoded
+/// separately and of equal types, as in `tests/deep_constant_resource_safety.rs`; the heads
+/// are consed alternately onto the growing list.
+fn mkcons_type_comparisons(depth: usize) -> u64 {
+    use crate::builtin::denotations::denote;
+    use crate::builtin::semantics::SemanticsVariant;
+    use crate::machine::value::Value;
+    use crate::term::BuiltinId;
+
+    // Encoding and decoding recurse once per level: on a huge stack, as the fixture above.
+    run_on_stack(1 << 30, move || {
+        let app = |f: Term, x: Term| Term::App(Rc::new(f), Rc::new(x));
+        let bytes = Program {
+            version: Program::version_triple(1, 0, 0),
+            term: app(
+                app(
+                    Term::Const(deep_type_constant(depth)),
+                    Term::Const(deep_type_constant(depth)),
+                ),
+                Term::Const(Constant::ProtoList {
+                    elem_type: deep_type_constant(depth).type_tag(),
+                    elements: ConstList::default(),
+                }),
+            ),
+        }
+        .to_cbor()
+        .expect("encode");
+        let program = Program::from_cbor(&bytes).expect("decode");
+        let constant = |t: &Term| match t {
+            Term::Const(c) => c.clone(),
+            other => panic!("a constant was encoded here: {other:?}"),
+        };
+        let (h1, h2, list) = match &program.term {
+            Term::App(f, list) => match &**f {
+                Term::App(h1, h2) => (constant(h1), constant(h2), constant(list)),
+                other => panic!("an application was encoded here: {other:?}"),
+            },
+            other => panic!("an application was encoded here: {other:?}"),
+        };
+
+        let mut list = Value::Const(list);
+        let before = super::work::type_eq_steps();
+        for i in 0..MKCONS_CALLS {
+            let head = Value::Const(if i % 2 == 0 { h1.clone() } else { h2.clone() });
+            list = denote(
+                BuiltinId::MkCons,
+                vec![head, list],
+                None,
+                SemanticsVariant::LATEST,
+            )
+            .expect("the head has the list's element type");
+        }
+        let compared = super::work::type_eq_steps() - before;
+        match &list {
+            Value::Const(Constant::ProtoList { elements, .. }) => {
+                assert_eq!(elements.len(), MKCONS_CALLS, "every call consed its head");
+            }
+            other => panic!("mkCons returns a list: {other:?}"),
+        }
+        compared
+    })
+}
+
+/// `mkCons` calls per measurement.
+const MKCONS_CALLS: usize = 300;
+
+/// `mkCons` checks the head's type against the list's element type on every call. Equal types
+/// of one script are pointer-equal below their first node (the decoder hash-conses them), so a
+/// matching call compares the same few pairs of nodes whatever the depth, and a script that
+/// conses many times does no unbudgeted work per level. A call that walks the types compares
+/// one pair per level per call instead: `MKCONS_CALLS * depth` pairs, which grows with the
+/// depth.
+///
+/// Counted, not timed: the tally is `TypeTag::eq`'s own, on this thread. It sees a walk that
+/// goes through `TypeTag::eq`, which is how `mkCons` compares. A walk written by hand beside
+/// it, calling neither `TypeTag::eq` nor the allocator, is not seen here.
+#[test]
+fn mkcons_compares_a_matching_type_without_walking_it() {
+    let shallow = mkcons_type_comparisons(SMALL_DEPTH);
+    let deep = mkcons_type_comparisons(4 * SMALL_DEPTH);
+    eprintln!(
+        "mkcons_compares_a_matching_type_without_walking_it: {MKCONS_CALLS} calls compare \
+         {shallow} pairs of type nodes at depth {SMALL_DEPTH}, {deep} at depth {}",
+        4 * SMALL_DEPTH
+    );
+    assert!(shallow > 0, "the type check must be the counted one");
+    assert_eq!(
+        shallow, deep,
+        "the type check of a matching mkCons must not grow with the type's depth"
+    );
+    assert!(
+        shallow <= 4 * MKCONS_CALLS as u64,
+        "{shallow} pairs in {MKCONS_CALLS} calls: more than a few per call"
+    );
 }

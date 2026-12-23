@@ -20,6 +20,14 @@
 #[inline(always)]
 pub(crate) fn step() {}
 
+/// One pair of type nodes compared by `TypeTag::eq`. A no-op outside this crate's unit tests.
+///
+/// A tally of its own, apart from [`step`]: the decoder's tallies do not count type equality
+/// (see `depth_work_tests`), and a builtin's type check is asserted on this one alone.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn type_eq_step() {}
+
 #[cfg(test)]
 pub(crate) use counting::*;
 
@@ -31,6 +39,18 @@ mod counting {
     thread_local! {
         static STEPS: Cell<u64> = const { Cell::new(0) };
         static ALLOCS: Cell<u64> = const { Cell::new(0) };
+        static TYPE_EQ_STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One pair of type nodes compared by `TypeTag::eq`, on the calling thread.
+    #[inline]
+    pub(crate) fn type_eq_step() {
+        TYPE_EQ_STEPS.with(|s| s.set(s.get() + 1));
+    }
+
+    /// Pairs of type nodes `TypeTag::eq` has compared on this thread so far.
+    pub(crate) fn type_eq_steps() -> u64 {
+        TYPE_EQ_STEPS.with(Cell::get)
     }
 
     /// One unit of decoder work, on the calling thread.
