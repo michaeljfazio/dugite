@@ -253,6 +253,9 @@ Funds are at risk: an output at a PlutusV1 or V2 script address that has no datu
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
 transaction view --tx-body-file` before you sign.
 
+**`dugite-cli transaction calculate-min-fee` prints JSON**, `{"fee": 168449}`, as in cardano-cli. For
+the old form, `168449 Lovelace`, give `--output-text`.
+
 **dugite-cli refuses key files that it took before.** This stops a script with an error and changes
 nothing silently:
 
