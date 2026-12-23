@@ -123,7 +123,7 @@ dugite-cli transaction build \
 To include native tokens in an output, use the extended format:
 
 ```
-address+lovelace+"policy_id.asset_name quantity"
+address+lovelace+quantity policy_id.asset_name
 ```
 
 Example:
@@ -131,16 +131,18 @@ Example:
 ```bash
 dugite-cli transaction build \
   --tx-in "abc123...#0" \
-  --tx-out 'addr_test1qz...+2000000+"a1b2c3...d4e5f6.4d79546f6b656e 100"' \
+  --tx-out "addr_test1qz...+2000000+100 a1b2c3...d4e5f6.4d79546f6b656e" \
   --change-address "addr_test1qp..." \
   --fee 200000 \
   --out-file tx.body
 ```
 
-Multiple tokens can be separated with `+` inside the quoted string:
+The asset name is in hex. Quote the whole argument for the shell, because of the space; quotes inside it are refused.
+
+Several tokens are separated with `+`:
 
 ```
-"policy1.asset1 100+policy2.asset2 50"
+address+2000000+100 policy1.asset1+50 policy2.asset2
 ```
 
 ### Including Certificates
@@ -269,7 +271,7 @@ Compute the minimum lovelace required for a transaction output to satisfy the `m
 ```bash
 dugite-cli transaction calculate-min-required-utxo \
   --protocol-params-file protocol-params.json \
-  --tx-out "addr_test1qz...+0+\"policy1.asset1 100\""
+  --tx-out "addr_test1qz...+0+100 policy1.asset1"
 ```
 
 Output:

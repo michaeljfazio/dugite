@@ -84,7 +84,7 @@ pub(crate) fn encode_multi_asset(
 /// Same Haskell `encodeMap` semantics as [`encode_multi_asset`] (issue
 /// #930): Haskell's `EncCBOR MultiAsset` instance is shared by the mint
 /// field, so the definite/indefinite threshold applies here too.
-pub(crate) fn encode_mint(mint: &BTreeMap<Hash28, BTreeMap<AssetName, i64>>) -> Vec<u8> {
+pub fn encode_mint(mint: &BTreeMap<Hash28, BTreeMap<AssetName, i64>>) -> Vec<u8> {
     let mut buf = encode_map_open(mint.len());
     for (policy_id, assets) in mint {
         buf.extend(encode_hash28(policy_id));
