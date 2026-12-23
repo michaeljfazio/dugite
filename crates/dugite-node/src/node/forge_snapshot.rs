@@ -43,7 +43,8 @@ pub(crate) fn pooled_tx_verdict(
     // static check, so a reapply runs it too (`validateBadInputsUTxO`, cardano-ledger
     // 8af7a3a915 `Babbage/Rules/Utxo.hs`). The rules below check the same against the same
     // UTxO. It is asked first because most txs that leave the pool fail on it, and the other
-    // rules cost far more.
+    // rules cost far more. It asks only whether the outputs exist; the rules below read every
+    // one of them, so no tx stays whose outputs were not decoded.
     let missing: std::collections::BTreeSet<_> = tx
         .body
         .inputs
@@ -97,6 +98,12 @@ impl UtxoLookup for LivePoolView<'_> {
         input: &TransactionInput,
     ) -> Option<dugite_primitives::transaction::TransactionOutput> {
         UtxoLookup::lookup(self.on_chain, input).or_else(|| self.pool.lookup_virtual_utxo(input))
+    }
+
+    /// Asks for the key only. An output in the store that does not decode is there too, as it
+    /// is for `lookup`, which stops the node on it: it is never taken for a missing one.
+    fn contains(&self, input: &TransactionInput) -> bool {
+        UtxoLookup::contains(self.on_chain, input) || self.pool.contains_virtual_utxo(input)
     }
 }
 
@@ -293,6 +300,10 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
         input: &dugite_primitives::transaction::TransactionInput,
     ) -> Option<dugite_primitives::transaction::TransactionOutput> {
         self.0.lookup(input)
+    }
+
+    fn contains(&self, input: &dugite_primitives::transaction::TransactionInput) -> bool {
+        self.0.contains(input)
     }
 }
 
@@ -1372,6 +1383,78 @@ pub(super) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The views say whether an output exists as their `lookup` does, on the chain and in the
+    /// pool, and copy no pooled output for it.
+    #[test]
+    fn the_views_ask_whether_an_output_exists_without_copying_it() {
+        let ls = ledger();
+        let pool = pool(vec![tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000)]);
+        let view = LivePoolView {
+            on_chain: &ls.utxo.utxo_set,
+            pool: &pool,
+        };
+        for (input, exists) in [
+            (outpoint(0xA2, 0), true),
+            (outpoint(0x01, 0), true),
+            (outpoint(0x01, 1), false),
+            (outpoint(0xA9, 0), false),
+        ] {
+            let before = pool.virtual_outputs_copied();
+            assert_eq!(view.contains(&input), exists, "{input}");
+            assert_eq!(UtxoViewRef(&view).contains(&input), exists, "{input}");
+            assert_eq!(pool.virtual_outputs_copied(), before, "copied: {input}");
+            assert_eq!(view.lookup(&input).is_some(), exists, "{input}");
+        }
+    }
+
+    /// A stored output that does not decode stops the sweep, whichever kind of input names it.
+    /// The tx neither stays as valid nor leaves as one whose input is missing.
+    #[test]
+    fn an_input_that_does_not_decode_stops_the_sweep() {
+        use dugite_ledger::utxo_store::UtxoStore;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        for kind in ["none", "spent", "collateral", "read"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = UtxoStore::open(dir.path()).unwrap();
+            for tag in [0xA1, 0xA2] {
+                store.insert(outpoint(tag, 0), output(10_000_000));
+            }
+            store.flush().unwrap();
+            drop(store);
+            let mut tree =
+                dugite_lsm::LsmTree::open(dir.path(), dugite_lsm::LsmConfig::default()).unwrap();
+            let mut key = vec![0xEE_u8; 32];
+            key.extend([0; 4]);
+            tree.insert(&key.into(), &vec![0xDE_u8, 0xAD].into())
+                .unwrap();
+            tree.flush().unwrap();
+            drop(tree);
+            let mut ls = ledger();
+            ls.utxo
+                .utxo_set
+                .attach_store(UtxoStore::open(dir.path()).unwrap());
+
+            let at = |k: &str, tag: u8| outpoint(if kind == k { 0xEE } else { tag }, 0);
+            let mut a = tx(0x01, at("spent", 0xA1), 10_000_000, 400_000);
+            a.body.collateral = vec![at("collateral", 0xA2)];
+            a.body.reference_inputs = vec![at("read", 0xA2)];
+            let pool = pool(vec![a]);
+            let ctx = ls.mempool_validation_context();
+            let slot = ls.first_slot_of_epoch(4) + 10;
+            let swept = catch_unwind(AssertUnwindSafe(|| {
+                sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false)
+            }));
+            if kind == "none" {
+                assert_eq!(swept.expect("control: every output decodes"), vec![]);
+            } else {
+                let panic = swept.expect_err(kind);
+                let why = panic.downcast_ref::<String>().expect("a message");
+                assert!(why.contains("does not decode"), "{kind}: {why}");
+            }
+            assert_eq!(pool.len(), 1, "{kind}: the tx did not leave as invalid");
         }
     }
 
