@@ -12,6 +12,8 @@ pub mod peras_wire;
 pub mod praos;
 pub mod select_view;
 pub mod slot_leader;
+#[cfg(test)]
+mod test_log;
 
 pub use chain_selection::{ChainPreference, CsjDissent, DensityWindow, GenesisDensityComparator};
 pub use era_history::{Bound, EraHistory, EraParams, EraSummaryEntry, PastHorizonError};
