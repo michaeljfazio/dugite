@@ -4524,6 +4524,10 @@ pub enum LedgerError {
     /// The attached UTxO store could not be put back to one of its snapshots.
     #[error("Failed to restore UTxO store snapshot: {0}")]
     UtxoStoreRestore(crate::utxo_store::UtxoStoreError),
+    /// A ledger snapshot file could not be read. This says nothing about its
+    /// content.
+    #[error(transparent)]
+    UnreadableSnapshot(#[from] UnreadableStoreSnapshot),
     #[error("Invalid protocol parameter: {0}")]
     InvalidProtocolParam(String),
     /// The `is_valid` tag of a block transaction contradicts the Plutus

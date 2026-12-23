@@ -141,11 +141,23 @@ impl SnapshotMeta {
     /// Load the sidecar for `bin_path`, or `None` if the file does not exist.
     ///
     /// Returns `None` (not `Err`) for missing sidecars so callers can apply
-    /// the back-compat inference path ([`infer_backend_from_snapshot`]).
+    /// the back-compat inference path ([`infer_backend_from_snapshot`]). One
+    /// that cannot be read is `None` too: decide nothing destructive on it, see
+    /// [`Self::read`].
     pub fn load(bin_path: &Path) -> Option<SnapshotMeta> {
+        Self::read(bin_path).ok().flatten()
+    }
+
+    /// [`Self::load`], where a failed read is an error. `None` is a sidecar that
+    /// does not exist or does not parse.
+    pub fn read(bin_path: &Path) -> Result<Option<SnapshotMeta>, UnreadableStoreSnapshot> {
         let meta_path = Self::sidecar_path(bin_path);
-        let raw = std::fs::read(&meta_path).ok()?;
-        serde_json::from_slice(&raw)
+        let raw = match std::fs::read(&meta_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(UnreadableStoreSnapshot::new(&meta_path, &e)),
+        };
+        Ok(serde_json::from_slice(&raw)
             .map_err(|e| {
                 warn!(
                     path = %meta_path.display(),
@@ -153,7 +165,7 @@ impl SnapshotMeta {
                 );
                 e
             })
-            .ok()
+            .ok())
     }
 }
 
@@ -921,8 +933,13 @@ impl LedgerState {
     /// current `SNAPSHOT_VERSION`. A file of another version is quarantined; one without that
     /// header is left in place. Either way the result is an error.
     pub fn load_snapshot(path: &Path) -> Result<Self, LedgerError> {
-        let raw = std::fs::read(path)
-            .map_err(|e| LedgerError::EpochTransition(format!("Failed to read snapshot: {e}")))?;
+        let raw = std::fs::read(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                LedgerError::EpochTransition(format!("Failed to read snapshot: {e}"))
+            } else {
+                UnreadableStoreSnapshot::new(path, &e).into()
+            }
+        })?;
 
         // Reject oversized snapshot files to prevent OOM from malicious data
         if raw.len() > MAX_SNAPSHOT_SIZE {
@@ -1967,8 +1984,8 @@ pub fn parse_utxo_snapshot_label(
     Some(Some((slot, hash)))
 }
 
-/// The metadata of a UTxO store snapshot could not be read. Whether the
-/// snapshot exists is unknown, so this is not "there is none".
+/// A file or folder that says which snapshots there are could not be read. What
+/// it holds is unknown, so this is not "there is none".
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot read {}: {error}", path.display())]
 pub struct UnreadableStoreSnapshot {
@@ -1976,6 +1993,16 @@ pub struct UnreadableStoreSnapshot {
     pub error: String,
     /// No file handle was left.
     pub out_of_file_handles: bool,
+}
+
+impl UnreadableStoreSnapshot {
+    pub fn new(path: &std::path::Path, e: &std::io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            error: e.to_string(),
+            out_of_file_handles: dugite_lsm::is_out_of_file_handles(e),
+        }
+    }
 }
 
 /// The tip of the store snapshot named for `slot`; `None` when it does not
@@ -1999,10 +2026,8 @@ pub fn utxo_store_snapshot_label(
     store_dir: &std::path::Path,
     name: &str,
 ) -> Result<Option<String>, UnreadableStoreSnapshot> {
-    dugite_lsm::find_snapshot_label(store_dir, name).map_err(|e| UnreadableStoreSnapshot {
-        path: dugite_lsm::snapshot_metadata_path(store_dir, name),
-        error: e.to_string(),
-        out_of_file_handles: dugite_lsm::is_out_of_file_handles(&e),
+    dugite_lsm::find_snapshot_label(store_dir, name).map_err(|e| {
+        UnreadableStoreSnapshot::new(&dugite_lsm::snapshot_metadata_path(store_dir, name), &e)
     })
 }
 

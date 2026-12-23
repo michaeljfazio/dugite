@@ -38,6 +38,7 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::UtxoError(_)
         | LedgerError::EpochTransition(_)
         | LedgerError::UtxoStoreRestore(_)
+        | LedgerError::UnreadableSnapshot(_)
         | LedgerError::InvalidProtocolParam(_) => false,
     }
 }

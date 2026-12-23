@@ -47,10 +47,10 @@ pub(crate) struct SnapshotFile {
     pub path: PathBuf,
 }
 
-/// [`list_ledger_snapshots`], where a folder that cannot be read counts as one
-/// without snapshots: decide nothing destructive on this list.
+/// [`list_ledger_snapshots`] for the tests, where the folder can be read.
+#[cfg(test)]
 pub(crate) fn ledger_snapshot_files(database_path: &Path) -> Vec<SnapshotFile> {
-    list_ledger_snapshots(database_path).unwrap_or_default()
+    list_ledger_snapshots(database_path).expect("list the database folder")
 }
 
 /// Every `ledger-snapshot-epoch*.bin` file, newest tip slot first; legacy
@@ -158,32 +158,16 @@ impl StorePairing {
 }
 
 /// The tip hash a snapshot's `.meta.json` sidecar records, if any.
-fn sidecar_tip_hash(path: &Path) -> Option<Hash32> {
-    dugite_ledger::SnapshotMeta::load(path)?
-        .tip_hash
-        .and_then(|h| Hash32::from_hex(&h).ok())
+fn sidecar_tip_hash(meta: Option<&dugite_ledger::SnapshotMeta>) -> Option<Hash32> {
+    Hash32::from_hex(meta?.tip_hash.as_deref()?).ok()
 }
 
 /// Whether the sidecar says the snapshot carries its own UTxO set.
-fn holds_its_utxos(path: &Path) -> bool {
-    dugite_ledger::SnapshotMeta::load(path)
-        .is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
+fn holds_its_utxos(meta: Option<&dugite_ledger::SnapshotMeta>) -> bool {
+    meta.is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
 }
 
-/// A folder that cannot be read, for the refusal to start.
-pub(crate) fn unreadable_folder(
-    path: &Path,
-    e: std::io::Error,
-) -> dugite_ledger::state::UnreadableStoreSnapshot {
-    dugite_ledger::state::UnreadableStoreSnapshot {
-        path: path.to_path_buf(),
-        error: e.to_string(),
-        out_of_file_handles: dugite_ledger::utxo_store::UtxoStoreError::Io(e)
-            .is_out_of_file_handles(),
-    }
-}
-
-/// Test seam: one read of a folder fails. Thread-local; `Node::new` runs on the
+/// Test seam: one read of a folder, or the link made at a path, fails. Thread-local; `Node::new` runs on the
 /// calling thread.
 #[cfg(test)]
 pub(crate) mod tests_failed_read {
@@ -319,6 +303,30 @@ pub(crate) fn log_passed_over(passed_over: &[PassedOver], start_slot: u64) {
     }
 }
 
+/// The slot of the block `hash` on the selected chain, if it is on it.
+fn on_chain_at(
+    database_path: &Path,
+    chain_db: &dugite_storage::ChainDB,
+    hash: &Hash32,
+) -> Result<Option<SlotNo>, UnreadableStoreSnapshot> {
+    use dugite_storage::{chain_db::ChainDBError, immutable_db::ImmutableDBError};
+    let immutable = database_path.join("immutable");
+    #[cfg(test)]
+    tests_failed_read::check(&immutable)
+        .map_err(|e| UnreadableStoreSnapshot::new(&immutable, &e))?;
+    chain_db
+        .canonical_point_slot(hash)
+        .map_err(|e| UnreadableStoreSnapshot {
+            path: immutable,
+            out_of_file_handles: matches!(
+                &e,
+                ChainDBError::Immutable(ImmutableDBError::UnreadableChunk(f))
+                    if f.out_of_file_descriptors()
+            ),
+            error: e.to_string(),
+        })
+}
+
 /// [`candidates`], also recording in `passed_over` every snapshot file left
 /// out, and why.
 pub(crate) fn candidates_and_passed_over(
@@ -341,18 +349,31 @@ pub(crate) fn candidates_and_passed_over(
                 path: database_path.to_path_buf(),
                 slot: 0,
                 reason: "the database folder cannot be read",
-                unreadable: Some(unreadable_folder(database_path, e)),
+                unreadable: Some(UnreadableStoreSnapshot::new(database_path, &e)),
             });
             return out;
         }
     };
     for file in files {
         let Some(slot) = file.slot else { continue };
-        if slot == 0 && sidecar_tip_hash(&file.path).is_none() {
+        let meta = match dugite_ledger::SnapshotMeta::read(&file.path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                warn!(snapshot = %file.path.display(), "Ledger snapshot passed over: {e}");
+                passed_over.push(PassedOver {
+                    path: file.path.clone(),
+                    slot,
+                    reason: "its sidecar cannot be read",
+                    unreadable: Some(e),
+                });
+                continue;
+            }
+        };
+        let sidecar_hash = sidecar_tip_hash(meta.as_ref());
+        if slot == 0 && sidecar_hash.is_none() {
             // An Origin snapshot: starting from genesis is the same thing.
             continue;
         }
-        let sidecar_hash = sidecar_tip_hash(&file.path);
         let store_tip = match pairing {
             StorePairing::Required { store_dir } => {
                 match dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot) {
@@ -393,7 +414,7 @@ pub(crate) fn candidates_and_passed_over(
         let unpaired = matches!(pairing, StorePairing::Required { .. }) && store_tip != Some(hash);
         // A file without a sidecar was loaded for its hash: its content says.
         if unpaired
-            && !holds_its_utxos(&file.path)
+            && !holds_its_utxos(meta.as_ref())
             && !loaded.is_some_and(|l: Loaded| l.carries_utxos)
         {
             debug!(
@@ -403,9 +424,22 @@ pub(crate) fn candidates_and_passed_over(
             pass(&file.path, slot, NO_PAIR);
             continue;
         }
-        // An index that cannot be read passes the snapshot over too. The ChainDB
-        // has noted that failure, which stops the node once it runs.
-        if !matches!(chain_db.canonical_point_slot(&hash), Ok(Some(at)) if at == SlotNo(slot)) {
+        let on_chain = match on_chain_at(database_path, chain_db, &hash) {
+            Ok(at) => at == Some(SlotNo(slot)),
+            // Every snapshot at or below the immutable tip is looked up there.
+            // The ChainDB has noted the failure: the next start checks the chunks.
+            Err(e) => {
+                warn!(snapshot = %file.path.display(), "Ledger snapshot passed over: {e}");
+                passed_over.push(PassedOver {
+                    path: file.path.clone(),
+                    slot,
+                    reason: "whether its tip is on the selected chain cannot be read",
+                    unreadable: Some(e),
+                });
+                continue;
+            }
+        };
+        if !on_chain {
             debug!(
                 snapshot = %file.path.display(),
                 "ledger snapshot tip is not on the selected chain"
@@ -540,8 +574,17 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
     let Some(keep) = keep else {
         return;
     };
+    // With an empty list instead, the store snapshots of the newest ledger
+    // snapshots would be deleted.
+    let files = match list_ledger_snapshots(database_path) {
+        Ok(files) => files,
+        Err(e) => {
+            warn!(path = %database_path.display(), "Old snapshots are not pruned: {e}");
+            return;
+        }
+    };
     let mut kept_slots: Vec<u64> = Vec::new();
-    for (i, file) in ledger_snapshot_files(database_path).into_iter().enumerate() {
+    for (i, file) in files.into_iter().enumerate() {
         if i < keep_newest || file.slot.is_some_and(|s| keep.keeps(s)) {
             kept_slots.extend(file.slot);
             continue;
@@ -594,32 +637,58 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
     }
 }
 
+/// Why [`adopt_standalone_latest`] failed.
+#[derive(Debug)]
+pub(crate) enum AdoptFailure {
+    Unreadable(UnreadableStoreSnapshot),
+    /// The snapshot `latest` could not be linked to the name `named`.
+    NotNamed {
+        latest: PathBuf,
+        named: PathBuf,
+        error: std::io::Error,
+    },
+}
+
+impl From<UnreadableStoreSnapshot> for AdoptFailure {
+    fn from(e: UnreadableStoreSnapshot) -> Self {
+        Self::Unreadable(e)
+    }
+}
+
 /// Give a `ledger-snapshot.bin` that links to no `ledger-snapshot-epoch*`
 /// file (one written by `mithril-import`, `snapshot-convert` or an earlier
 /// build) the epoch file name of its tip, so it is a candidate and the
 /// pruner sees it. Reads the tip from the sidecar, or by loading the file
-/// when there is none.
-pub(crate) fn adopt_standalone_latest(database_path: &Path) {
+/// when there is none. A failure is an error: without its name the snapshot is
+/// no candidate, and the start would begin at genesis.
+///
+/// Returns whether the file was set aside: its load does that with a snapshot of
+/// another version.
+pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, AdoptFailure> {
     let latest = database_path.join(LATEST_SNAPSHOT);
-    let Ok(latest_meta) = std::fs::metadata(&latest) else {
-        return;
+    let latest_meta = match std::fs::metadata(&latest) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(UnreadableStoreSnapshot::new(&latest, &e).into()),
     };
-    if ledger_snapshot_files(database_path)
+    if list_ledger_snapshots(database_path)
+        .map_err(|e| UnreadableStoreSnapshot::new(database_path, &e))?
         .iter()
         .any(|f| same_file(&f.path, &latest, &latest_meta))
     {
-        return;
+        return Ok(false);
     }
-    let (epoch, slot) = match dugite_ledger::SnapshotMeta::load(&latest) {
+    let (epoch, slot) = match dugite_ledger::SnapshotMeta::read(&latest)? {
         Some(m) => (m.epoch, m.slot),
         None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
             Ok(state) => (
                 state.epoch.0,
                 state.tip.point.slot().map(|s| s.0).unwrap_or(0),
             ),
+            Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => return Err(e.into()),
             Err(e) => {
-                warn!(snapshot = %latest.display(), "Cannot read the ledger snapshot: {e}");
-                return;
+                warn!(snapshot = %latest.display(), "Cannot use the ledger snapshot: {e}");
+                return Ok(!latest.exists());
             }
         },
     };
@@ -633,11 +702,19 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) {
             existing = %named.display(),
             "ledger-snapshot.bin is not linked to the file of the same tip; using that file"
         );
-        return;
+        return Ok(false);
     }
-    if let Err(e) = std::fs::hard_link(&latest, &named) {
-        warn!(snapshot = %latest.display(), "Failed to name the ledger snapshot by its tip: {e}");
-        return;
+    let link = || {
+        #[cfg(test)]
+        tests_failed_read::check(&named)?;
+        std::fs::hard_link(&latest, &named)
+    };
+    if let Err(error) = link() {
+        return Err(AdoptFailure::NotNamed {
+            latest,
+            named,
+            error,
+        });
     }
     let meta = dugite_ledger::SnapshotMeta::sidecar_path(&latest);
     if meta.exists() {
@@ -647,6 +724,7 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) {
         }
     }
     info!(snapshot = %named.display(), "Named ledger-snapshot.bin by its tip");
+    Ok(false)
 }
 
 #[cfg(unix)]

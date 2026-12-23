@@ -1135,8 +1135,22 @@ impl UtxoStoreError {
     /// names cannot be opened, the manifest is bad or gone while runs exist,
     /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of
     /// the store can repair it; the store as it is cannot be read.
+    ///
+    /// A run whose read failed (EIO, EACCES, no file handle left) is not known
+    /// to be damaged: the error can pass, and the run be whole.
     pub fn is_damaged(&self) -> bool {
-        !self.is_out_of_file_handles()
+        let read_failed = matches!(
+            self,
+            UtxoStoreError::Lsm(dugite_lsm::Error::RunUnavailable { source, .. })
+                if matches!(&**source, dugite_lsm::Error::Io(e) if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::InvalidData
+                ))
+        );
+        !read_failed
+            && !self.is_out_of_file_handles()
             && matches!(
                 self,
                 UtxoStoreError::Lsm(
@@ -1362,20 +1376,27 @@ mod tests {
         assert!(!store.contains(&input));
     }
 
-    /// A run that no file handle was left for is not a damaged run.
+    /// A run whose read failed is not a damaged run; one that is gone is.
     #[cfg(unix)]
     #[test]
-    fn test_running_out_of_file_handles_is_not_damage() {
+    fn test_a_failed_read_is_not_damage() {
         let run = |code| {
             UtxoStoreError::Lsm(dugite_lsm::Error::RunUnavailable {
                 run_id: 1,
                 source: Box::new(std::io::Error::from_raw_os_error(code).into()),
             })
         };
-        for (code, out_of_handles) in [(23, true), (24, true), (2, false), (5, false)] {
+        // ENFILE, EMFILE, ENOENT, EIO, EACCES
+        for (code, out_of_handles, damaged) in [
+            (23, true, false),
+            (24, true, false),
+            (2, false, true),
+            (5, false, false),
+            (13, false, false),
+        ] {
             let e = run(code);
             assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
-            assert_eq!(e.is_damaged(), !out_of_handles, "{e}");
+            assert_eq!(e.is_damaged(), damaged, "{e}");
 
             // A step of an open store that failed for it, such as a restore.
             let error = std::io::Error::from_raw_os_error(code).into();
