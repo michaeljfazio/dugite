@@ -648,6 +648,15 @@ impl ChainDB {
         self.volatile.view_of(hash)
     }
 
+    /// [`Self::volatile_view`] for a caller with shared access, see
+    /// [`VolatileDB::read_view_of`].
+    pub fn read_volatile_view(
+        &self,
+        hash: &BlockHeaderHash,
+    ) -> Option<dugite_consensus::SelectView> {
+        self.volatile.read_view_of(hash)
+    }
+
     /// Store multiple blocks in a batch (all go to VolatileDB).
     pub fn add_blocks_batch(
         &mut self,

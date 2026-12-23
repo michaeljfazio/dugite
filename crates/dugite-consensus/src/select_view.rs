@@ -1,7 +1,8 @@
 //! The chain order: which of two chains is preferred, judged by their tips.
 //!
 //! This is cardano-node 11.2.4's order (ouroboros-consensus 5.5.0.0). Chain
-//! selection and the choice at a restart ask [`SelectView::prefers`] or
+//! selection, the choice at a restart and BlockFetch, which asks a peer only for a
+//! chain that is preferred over ours, ask [`SelectView::prefers`] or
 //! [`SelectView::compare`]; nothing else in dugite may compare tips by rules of its
 //! own.
 //!
@@ -64,12 +65,7 @@ impl SelectView {
     /// envelope around the header; `is_ebb` matters for Byron only.
     pub fn of_header(era: Era, header: &BlockHeader, is_ebb: bool) -> Self {
         let restricted_vrf = match era {
-            Era::Byron => {
-                return SelectView {
-                    block_no: header.block_number,
-                    tiebreaker: TiebreakerView::Byron { is_ebb },
-                }
-            }
+            Era::Byron => return Self::of_byron(header.block_number, is_ebb),
             Era::Shelley | Era::Allegra | Era::Mary | Era::Alonzo | Era::Babbage => false,
             Era::Conway | Era::Dijkstra => true,
         };
@@ -82,6 +78,14 @@ impl SelectView {
                 issue_no: header.operational_cert.sequence_number,
                 vrf_output: header.vrf_result.output.clone(),
             },
+        }
+    }
+
+    /// The view of a Byron tip: no more of its header counts.
+    pub fn of_byron(block_no: BlockNo, is_ebb: bool) -> Self {
+        SelectView {
+            block_no,
+            tiebreaker: TiebreakerView::Byron { is_ebb },
         }
     }
 
@@ -214,10 +218,7 @@ mod tests {
     }
 
     fn byron(no: u64, is_ebb: bool) -> SelectView {
-        SelectView {
-            block_no: BlockNo(no),
-            tiebreaker: TiebreakerView::Byron { is_ebb },
-        }
+        SelectView::of_byron(BlockNo(no), is_ebb)
     }
 
     fn assert_better(better: &SelectView, worse: &SelectView) {

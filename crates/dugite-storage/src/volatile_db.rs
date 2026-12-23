@@ -1027,16 +1027,22 @@ impl VolatileDB {
     /// `None` if the block is not stored here or its bytes do not decode. The
     /// second is logged, because the caller then cannot break a tie by the rules.
     pub fn view_of(&mut self, hash: &Hash32) -> Option<SelectView> {
+        let view = self.read_view_of(hash)?;
+        if !self.views.contains_key(hash) {
+            self.views.insert(*hash, view.clone());
+        }
+        Some(view)
+    }
+
+    /// [`Self::view_of`] for a caller with shared access: a view that it had to
+    /// decode is not kept.
+    pub fn read_view_of(&self, hash: &Hash32) -> Option<SelectView> {
         if let Some(view) = self.views.get(hash) {
             return Some(view.clone());
         }
         let block = self.blocks.get(hash)?;
         match dugite_serialization::decode_block_minimal(&block.cbor) {
-            Ok(decoded) => {
-                let view = SelectView::of_block(&decoded);
-                self.views.insert(*hash, view.clone());
-                Some(view)
-            }
+            Ok(decoded) => Some(SelectView::of_block(&decoded)),
             Err(e) => {
                 warn!(
                     hash = %hash.to_hex(),
