@@ -1589,11 +1589,13 @@ mod wake {
     /// The judgement of a submitted tx of `size` bytes, in Haskell's order (`pureTryAddTx`): the
     /// capacity first (no room: the submitter waits), then the ledger, where a tx that spends
     /// an output of a pooled `parent` is valid only while that parent is pooled
-    /// (`BadInputsUTxO` otherwise).
+    /// (`BadInputsUTxO` otherwise), and one that `spends` an input only while no pooled tx has
+    /// spent it.
     struct Judge {
         pool: Arc<Mempool>,
         size: usize,
         parent: Option<Hash32>,
+        spends: TransactionInput,
     }
 
     impl dugite_network::TxValidator for Judge {
@@ -1613,6 +1615,13 @@ mod wake {
                 > self.pool.capacity_measure().bytes
             {
                 return Err(dugite_network::AdmissionBlock::NoRoom);
+            }
+            if self.pool.is_spent_by_a_pooled_tx(&self.spends) {
+                return Err(dugite_network::AdmissionBlock::Rejected(
+                    dugite_network::TxValidationError::Other(
+                        "BadInputsUTxO: a pooled tx has spent the input".into(),
+                    ),
+                ));
             }
             if self.parent.is_none_or(|p| self.pool.contains(&p)) {
                 Ok(dugite_network::MempoolCharge::default())
@@ -1723,8 +1732,8 @@ mod wake {
     /// room also invalidates that tx. Haskell commits the whole sync at once: both txs leave in
     /// one step, the adder wakes to a pool without the claim, and is admitted. Waking it at the
     /// first removal (the mined tx) judged it against the half-cleaned pool, where the doomed
-    /// tx still claimed the input: a refusal (`InputConflict`) that the sync undid a moment
-    /// later. Through the node's real block-apply path.
+    /// tx still claimed the input: a refusal that the sync undid a moment later. Through the
+    /// node's real block-apply path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_parked_tx_is_not_refused_for_a_conflict_with_a_tx_the_same_sweep_evicts() {
         let claimed = TransactionInput {
@@ -1733,11 +1742,12 @@ mod wake {
         };
         let doomed_claimer = doomed(0xC0, 0, claimed.clone());
         let mut s = scene(90, doomed_claimer.clone()).await;
-        let submitter = doomed(0xF0, 0, claimed);
+        let submitter = doomed(0xF0, 0, claimed.clone());
         let judge = Judge {
             pool: s.pool.clone(),
             size: s.half,
             parent: None,
+            spends: claimed,
         };
         let parked = park_tx(&s.pool, judge, submitter.clone(), s.half);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1787,6 +1797,7 @@ mod wake {
                 pool: s.pool.clone(),
                 size: s.half,
                 parent: Some(parent.hash),
+                spends: submitter.body.inputs[0].clone(),
             },
             submitter.clone(),
             s.half,
@@ -1968,6 +1979,30 @@ mod sync_stress {
     struct Traced {
         inner: super::super::serve::LedgerTxValidator,
         stages: Arc<Stages>,
+        /// The refusals a submitter earned: its tx was in the pool when it was judged.
+        repeats: Arc<AtomicUsize>,
+    }
+
+    impl Traced {
+        /// Called with the state held, so the pool is the one the tx was judged on.
+        fn is_the_refusal_of_a_repeat(
+            &self,
+            verdict: &Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock>,
+            tx_bytes: &[u8],
+        ) -> bool {
+            use dugite_network::{AdmissionBlock, TxValidationError};
+            let Err(AdmissionBlock::Rejected(TxValidationError::ConwayMempoolFailure { text })) =
+                verdict
+            else {
+                return false;
+            };
+            text == dugite_tx_admission::ALL_INPUTS_SPENT_TEXT
+                && self
+                    .inner
+                    .mempool
+                    .as_ref()
+                    .is_some_and(|pool| pool.contains(&super::tx_id(tx_bytes)))
+        }
     }
 
     impl TxValidator for Traced {
@@ -1989,6 +2024,9 @@ mod sync_stress {
             self.stages
                 .set_here("judging (state held; may wait on the ledger / era-history lock)");
             let r = self.inner.validate_tx_for_admission(era_id, tx_bytes);
+            if self.is_the_refusal_of_a_repeat(&r, tx_bytes) {
+                self.repeats.fetch_add(1, SeqCst);
+            }
             self.stages
                 .set_here("judged (state held), inserting or giving the state up");
             r
@@ -2097,6 +2135,7 @@ mod sync_stress {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let admitted = Arc::new(AtomicUsize::new(0));
         let refused = Arc::new(AtomicUsize::new(0));
+        let repeats = Arc::new(AtomicUsize::new(0));
         // Syncs finished so far: the test judges liveness by THIS moving, not by wall clock.
         let done = Arc::new(AtomicUsize::new(0));
         let stages = Arc::new(Stages::default());
@@ -2111,10 +2150,12 @@ mod sync_stress {
                 era_history: f.validator.era_history.clone(),
             },
             stages: stages.clone(),
+            repeats: repeats.clone(),
         });
 
         // Peers' submitters (both turns) and local clients' (the global turn), looping over the
-        // funded txs: with four in the pool the next one waits for a sync to free room.
+        // funded txs: with four in the pool the next one waits for a sync to free room. One
+        // that is in the pool itself when it is judged is refused.
         let mut submitters = Vec::new();
         for k in 0..6usize {
             let (f, txs, stop, admitted, refused, traced) = (
@@ -2318,12 +2359,14 @@ mod sync_stress {
         );
         assert_eq!(
             refused.load(SeqCst),
-            0,
-            "every tx is valid: a refusal here is a defect of the wait or the sync"
+            repeats.load(SeqCst),
+            "every tx is valid unless the pool holds it: another refusal is a defect of the wait \
+             or the sync"
         );
         eprintln!(
-            "STRESS: {SYNCS} syncs, {} admissions, 0 refusals, no deadlock",
-            admitted.load(SeqCst)
+            "STRESS: {SYNCS} syncs, {} admissions, {} refusals, all of pooled txs, no deadlock",
+            admitted.load(SeqCst),
+            refused.load(SeqCst)
         );
     }
 }

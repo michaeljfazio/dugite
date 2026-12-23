@@ -150,7 +150,7 @@ impl NodeRpcAdapter {
             Ok(Ok(hash)) => SubmitOutcome::Accepted { hash },
             Ok(Err(AdmitError::StaleBasis)) => {
                 tracing::warn!(
-                    "RPC submit NOT admitted: the Phase-2 basis kept changing under validation"
+                    "RPC submit NOT admitted: the ledger or the mempool kept changing under validation"
                 );
                 SubmitOutcome::Rejected {
                     reason: "ledger changed during validation, resubmit".to_string(),

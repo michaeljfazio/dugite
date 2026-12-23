@@ -93,8 +93,8 @@ pub(crate) fn pooled_tx_verdict(
 /// a fresh place at the end, so it follows the parents it now reads), so a parent's verdict
 /// is always in before they are judged.
 ///
-/// Admission reads through it too: a lookup costs one map read, where a snapshot copies every
-/// pending output for each submitted tx.
+/// Admission reads through it too ([`AfterPoolView`]): a lookup costs one map read, where a
+/// snapshot copies every pending output for each submitted tx.
 pub(super) struct LivePoolView<'a> {
     pub(super) on_chain: &'a dugite_ledger::utxo::UtxoSet,
     pub(super) pool: &'a dugite_mempool::Mempool,
@@ -112,6 +112,30 @@ impl UtxoLookup for LivePoolView<'_> {
     /// is for `lookup`, which stops the node on it: it is never taken for a missing one.
     fn contains(&self, input: &TransactionInput) -> bool {
         UtxoLookup::contains(self.on_chain, input) || self.pool.contains_virtual_utxo(input)
+    }
+}
+
+/// The UTxO with every pooled tx applied, on which a NEW tx is judged: [`LivePoolView`] without
+/// the outputs that pooled txs have spent. Haskell applies a new tx to the mempool's own ledger
+/// state (`validateNewTransaction`, ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs`) and
+/// never asks whether the pool holds it already, so a tx submitted twice finds its inputs spent.
+///
+/// Not for a tx that is in the pool: its own inputs count as spent here.
+pub(super) struct AfterPoolView<'a>(pub(super) LivePoolView<'a>);
+
+impl UtxoLookup for AfterPoolView<'_> {
+    fn lookup(
+        &self,
+        input: &TransactionInput,
+    ) -> Option<dugite_primitives::transaction::TransactionOutput> {
+        if self.0.pool.is_spent_by_a_pooled_tx(input) {
+            return None;
+        }
+        self.0.lookup(input)
+    }
+
+    fn contains(&self, input: &TransactionInput) -> bool {
+        !self.0.pool.is_spent_by_a_pooled_tx(input) && self.0.contains(input)
     }
 }
 
