@@ -938,8 +938,8 @@ async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
 /// NON-empty pool, through the real path: a tx the rolled-back ledger does not support leaves
 /// the pool, the eviction is counted from the pass's own result, the mempool gauges are
 /// refreshed at once and the capacity is the rolled-back ledger's.
-/// (Only the slow path revalidates the pool: the LedgerSeq fast path does not, so an
-/// eviction here proves the branch ran.)
+/// (The seq is made unable to serve the rollback, so the eviction is this branch's; the
+/// LedgerSeq fast path has its own test below.)
 ///
 /// The pass holds the pool's admission locks for its whole length, so it must run on the
 /// blocking pool, never on the thread that drives the rollback (a runtime thread). The pass's
@@ -1025,6 +1025,83 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
         dropped[0].0, caller,
         "the revalidation pass ran on the thread that drives the rollback"
     );
+}
+
+/// A rollback inside the LedgerSeq window (the fast path), outside a fork switch, judges the
+/// pool as the slow path does: Haskell's mempool syncs with every ledger state that becomes the
+/// tip (`forkSyncStateOnTipPointChange`, ouroboros-consensus 5.5.0.0 `Mempool/Init.hs`
+/// L54-64). The fast path used to return without a pass: a tx that the rolled-back ledger does
+/// not support stayed pooled, and announced, until the next block's sweep. During a fork
+/// switch no rollback judges the pool, on either path: the switch syncs once at its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_path_rollback_judges_the_pool_outside_a_fork_switch_only() {
+    for switching in [false, true] {
+        let mut h = super::era_tag_tests::Harness::new_with(
+            10,
+            40,
+            dugite_storage::StorageConfig::default(),
+        )
+        .await;
+        let a = h.bootstrap(Era::Conway, 10).await;
+        let x1 = super::startup_replay_tests::extend(&mut h, a.0 + 1, 2, a.1).await;
+        let _x2 = super::startup_replay_tests::extend(&mut h, x1.0 + 1, 3, x1.1).await;
+        let target = super::body_binding_tests::point(x1);
+        assert!(
+            h.node
+                .ledger_seq
+                .read()
+                .await
+                .find_rollback_n(&target)
+                .is_some(),
+            "control: the seq serves the rollback, so the fast path runs"
+        );
+
+        // A pooled tx whose input no ledger of the harness holds.
+        let p = params();
+        let shape = Shape {
+            fee: 1_000_000,
+            ex_units: None,
+            reference_inputs: 0,
+            datum_len: 30,
+        };
+        let bytes = tx_bytes(0, shape, &p);
+        let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
+        let hash = tx.hash;
+        h.node
+            .mempool
+            .add_tx_measured(hash, tx, bytes.len(), 0, dugite_mempool::TxOrigin::Local)
+            .expect("fits");
+        h.node
+            .metrics
+            .set_mempool_count(h.node.mempool.len() as u64);
+        h.node
+            .switching_fork
+            .store(switching, std::sync::atomic::Ordering::SeqCst);
+        let generation = h.node.mempool.phase2_generation();
+
+        assert!(h.node.handle_ledger_rollback(&target).await);
+
+        assert_eq!(
+            h.node.ledger_state.read().await.tip.point,
+            target,
+            "control: the ledger is at the target"
+        );
+        assert_eq!(
+            h.node.mempool.contains(&hash),
+            switching,
+            "switching fork: {switching}"
+        );
+        assert_eq!(
+            h.node
+                .metrics
+                .mempool_tx_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            u64::from(switching),
+            "the gauges follow the pass"
+        );
+        // One event for a submitter, whether the pass advanced the generation or the wrapper.
+        assert_eq!(h.node.mempool.phase2_generation(), generation + 1);
+    }
 }
 
 /// A chain of pooled txs survives a rollback that keeps its root's input unspent: the pool is
