@@ -71,13 +71,17 @@ Delete the `.v*-unreadable` files once the node is healthy again.
 
 ## Upgrade matrix
 
-Find the version you are upgrading **from**:
+**To the first release after v2.8.0**, only two rows count, whatever older version you
+have: the last one, and before it the first one if your database is from before v2.1.0.
+"Drop-in" below never means this release. The other rows are for upgrades between older
+releases.
 
 | Upgrading from | What happens | Action needed |
 |---|---|---|
 | **Before v2.1.0** | Pre-v2.1.0 Mithril imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation (issue #898). A chunk replay will not repair it. | **Full `mithril-import` required** — see below |
-| **v2.1.0 – v2.2.x** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
-| **v2.3.0 – v2.4.2** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
+| **v2.1.0 – v2.2.x, to v2.3.0 – v2.4.5** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
+| **v2.3.0 – v2.4.4, to v2.4.5 or older** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
+| **v2.1.0 or later, to v2.5.0 – v2.8.0** | `SNAPSHOT_VERSION` is 32 in v2.5.x, 37 in v2.6.0 to v2.7.1 and 38 in v2.8.0. If the number changes, the snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 52 (v2.8.0 has 38; every version from 41 to 52 changes the snapshot layout or the meaning of a stored field; 48 stores the active slot coefficient as the exact genesis ratio, issue #1659, 49 stores the SPO voting stake with proposal deposits, issue #1762, 50 stores the DRep registrations frozen at the epoch boundary, issue #1761, 51 stores a pool metadata hash as registered, issue #1168, and 52 stores how many blocks came after the voting deadline of the epoch, issue #2119), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 3 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
 ### Release after v2.8.0
@@ -124,6 +128,31 @@ preview's chain`). For any other network there is nothing to compare: the node s
 refuses the first block of every peer, with `the chain starts in the era that the Test<Era>HardForkAtEpoch settings
 of the node configuration give, and its first block is of another`.
 
+**Check the rest of the node configuration too.** The node also does not start with these
+files, which v2.8.0 took:
+
+- **`AcceptedConnectionsLimit` with a member left out**, in the flat form of the file, where
+  the keys stand at the top level. The error is `AcceptedConnectionsLimit does not give ...`. Give
+  all three, or remove the key to get these defaults:
+
+  ```json
+  "AcceptedConnectionsLimit": { "hardLimit": 512, "softLimit": 384, "delay": 5 }
+  ```
+
+  In the enveloped form (with a `Configuration` section) members may be left out, but
+  `SoftLimit` must not be above `HardLimit`. The defaults count: `HardLimit` alone must be
+  at least 384.
+- **A genesis file that is not named.** `ByronGenesisFile`, `ShelleyGenesisFile`,
+  `AlonzoGenesisFile` and `ConwayGenesisFile` must all be there. The error is `the
+  configuration does not give ...`. Take the lines from the file of this release for your
+  network.
+- **Only one or two of `MempoolTimeoutSoft`, `MempoolTimeoutHard` and
+  `MempoolTimeoutCapacity`.** Give all three or none.
+
+`dugite-config validate config.json` of this release finds these three before you restart
+the node. It does not find missing `Test...HardForkAtEpoch` lines: only the node compares
+them with the chain.
+
 **Before you upgrade a block producer: check the VRF key file's permissions.** The node
 does not start if users other than the owner and the group have any permission on it
 (for example mode `0644`). Run `chmod 600 vrf.skey`; in your own Kubernetes manifests
@@ -167,6 +196,44 @@ If the check finds such a gap, it logs `STORED CHAIN DAMAGED` with `there is a g
 the number and slots of the blocks after it. It removes these, and the node fetches them
 from its peers again. If they are more than an epoch, a new `mithril-import` is faster,
 and the message says so.
+
+**The replay also corrects a ledger that v2.8.0 left wrong.** The three cases below were
+found in its source. No report from a running node is known. You do not have to look for
+them before the upgrade: the replay starts from genesis with a new UTxO store.
+
+- *A replay from genesis that was killed* (issue #2068). The next start can take the old ledger
+  snapshot together with a half-filled UTxO store. Outputs are then missing, and spent ones
+  are still there. The node looks healthy until a valid block spends a missing output:
+  it refuses that block and stays there. A `kill -9` or a crash in normal
+  running can do less obvious harm: if an epoch began after the last ledger snapshot, the
+  stake of that epoch can be wrong, and with it the rewards.
+- *A failed write to the UTxO store*, on a full disk for example (issue #1978). v2.8.0 logs
+  `Failed to save UTxO store snapshot` or `LSM flush failed during snapshot` and goes on
+  without the latest changes. After the next write that works they are lost for good.
+- *The expiry of DReps* (issue #1744). A DRep that voted or updated its registration under protocol
+  version 9 could get an expiry that is too late. That can change the result of a close
+  vote on a governance action.
+
+If you stay on v2.8.0 and one of the first two may have happened, stop the node, wait until the
+process is gone, and move `utxo-store` **and** every `ledger-snapshot*` out of the database
+folder, both together. Moving only `utxo-store` can cause the first case. The next start
+replays from genesis; let it finish. On mainnet with a database from a Mithril import, use a
+new `dugite-node mithril-import` instead: v2.8.0 cannot replay across the gap described above.
+
+**Databases begun by v2.7.1 or older: create them again when it suits you** (issue #2131).
+These versions did not number the files in `immutable/` by slot. v2.8.0 can stop copying
+blocks into them. It then only logs `flush to immutable failed`, again and again, and keeps
+every new block in memory and in `volatile/volatile-wal.bin`, which grow. No block is lost.
+
+- *How to recognise it:* v2.8.0 warns at the start `this database predates the slot-derived
+  chunk numbering`, this release `this database was begun by dugite v2.7.1 or older`. The
+  highest number of a `.chunk` file is not the slot of its last block divided by 21,600
+  (mainnet and preprod) or 4,320 (preview).
+- *After the upgrade* the waiting blocks are copied and the node goes on. cardano-node
+  cannot read such a database, before or after. To get one that it can read, use
+  `dugite-node mithril-import`, or sync into a new directory.
+- *If such a database is still in the Byron era*, the node halts at the next epoch boundary block
+  and says so. Then you have to create it again.
 
 **Databases synced from genesis by a version before v2.0.1: import again.** These can
 lack the Byron epoch boundary blocks. cardano-node cannot use such a database, and the
@@ -297,6 +364,10 @@ used to leave these out, and the node refused the transaction. An input that the
 and an output or change below the minimum, are errors now. A transaction that needs a script or spends
 from a Byron address is refused: give its fee with `--fee`.
 
+**`dugite-cli transaction build` with neither `--fee` nor `--socket-path` is an error now.** It
+built the transaction with a fee of 200000 lovelace and wrote no change. Give the fee, or give
+`--socket-path`, `--change-address` and the network, and the fee is calculated.
+
 **`dugite-cli transaction build` and `build-raw` write a whole transaction**, type `Tx ConwayEra`, as
 cardano-cli does. It was only the body, type `TxBodyConway`, with the scripts and the metadata in
 fields of their own. A script that hashes or decodes `cborHex` itself has to take the first of the four
@@ -411,8 +482,8 @@ replace the binaries, restart.
 
 ### Release notes that changed operator behaviour
 
-These are the only releases since v2.1.0 that changed anything on disk or in
-the shutdown/startup contract. Everything not listed here was a pure drop-in.
+From v2.1.0 to v2.4.5, these are the releases that changed anything on disk or in
+the shutdown/startup contract. For later ones see the upgrade matrix.
 
 - **v2.4.0** — added two files inside the database directory: `<db>/lock` and
   `<db>/immutable/clean`. Both are created automatically and need no operator
@@ -422,7 +493,7 @@ the shutdown/startup contract. Everything not listed here was a pure drop-in.
   that open the ChainDB (`dugite-node db info`) now fail against a live node by
   design. See [Troubleshooting](./troubleshooting.md#database-directory-is-locked).
 - **v2.3.0** — bumped `SNAPSHOT_VERSION` **30 → 31** (issue #919, per-era
-  min-UTxO). This is the last release that required a chunk replay. Existing
+  min-UTxO). Existing
   databases replay on first restart; blocks are not discarded.
 - **v2.1.0** — fixed the Mithril import path that dropped `Proposals.pRoots`
   (#898). Databases imported by any *earlier* version must be re-imported.
@@ -477,7 +548,7 @@ sudo cp target/release/dugite-node target/release/dugite-cli \
 **Container:**
 
 ```bash
-docker pull ghcr.io/michaeljfazio/dugite:2.4.3
+docker pull ghcr.io/michaeljfazio/dugite:<version>
 ```
 
 **Helm:** the chart is published to `oci://ghcr.io/michaeljfazio/charts/dugite-node`
@@ -569,10 +640,16 @@ dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
 Network magic: mainnet `764824073`, preview `2`, preprod `1`. See
 [Mithril Snapshot Import](../running/mithril.md).
 
+An import of a real Mithril snapshot with this release, followed over an epoch boundary,
+has not been run yet (issue #1122). The tests import a small snapshot of cardano-node
+11.2.4 without transactions.
+
 ## Configuration compatibility
 
-New config fields are always optional with defaults, so an existing config file
-keeps working across upgrades. Validate before restarting if you edited it:
+New config fields are optional with defaults, but an existing file can still stop a new
+release from starting. The first release after v2.8.0 refuses several files that v2.8.0
+took: see [Release after v2.8.0](#release-after-v280). Validate with the `dugite-config` of
+the new release before you restart:
 
 ```bash
 dugite-config validate config.json
