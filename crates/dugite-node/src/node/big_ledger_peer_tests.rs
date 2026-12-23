@@ -212,6 +212,7 @@ impl Machinery {
     /// The root-peer step with a root-peer target.
     async fn pass_with(&self, h: &Harness, now: Instant, root_target: usize) {
         if let Some(task) = super::public_root_peer_step(
+            &h.node.linked_tasks,
             &h.node.peer_manager,
             &self.worker,
             &h.node.ledger_seq,
@@ -242,6 +243,7 @@ impl Machinery {
         public_roots: Vec<(String, u16)>,
     ) {
         if let Some(task) = super::big_ledger_peer_step(
+            &h.node.linked_tasks,
             &h.node.peer_manager,
             &self.worker,
             &h.node.ledger_seq,
@@ -302,6 +304,7 @@ impl Machinery {
         actions: &[GovernorAction],
     ) {
         if let Some(task) = super::big_ledger_peer_step(
+            &h.node.linked_tasks,
             &h.node.peer_manager,
             &self.worker,
             &h.node.ledger_seq,
@@ -1198,7 +1201,8 @@ fn a_public_root_that_is_never_answered_holds_up_neither_request_nor_worker() {
             }),
         );
         let roots = ["silent.example", "relays.example"].map(|n| (n.to_string(), 3001));
-        let task = super::big_ledger_peer_step(
+        let mut task = super::big_ledger_peer_step(
+            &h.node.linked_tasks,
             &h.node.peer_manager,
             &m.worker,
             &h.node.ledger_seq,
@@ -1213,7 +1217,11 @@ fn a_public_root_that_is_never_answered_holds_up_neither_request_nor_worker() {
         .expect("a request starts");
         asked.notified().await;
         assert!(m.worker.try_lock().is_ok(), "the worker is free");
-        assert!(!task.is_finished(), "the request still waits");
+        assert_eq!(
+            task.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+            "the request still waits"
+        );
         let added = tokio::time::timeout(Duration::from_secs(60), task)
             .await
             .expect("the request ends")
@@ -1259,6 +1267,57 @@ fn a_failed_request_takes_the_exception_backoff() {
                 .is_some(),
             "the failure waits 2 s, not 4 s"
         );
+        assert!(h.node.ledger_halt.borrow().is_none(), "the node goes on");
+    });
+}
+
+/// A panic in the ledger-peers worker itself halts the node, whichever peers were
+/// asked for: cardano-node waits for the end of that thread (`Diffusion.hs` L796, L831).
+#[test]
+fn a_panic_in_the_ledger_peers_worker_halts_the_node() {
+    with_hang_guard("ledger_peers_worker_panics", || async {
+        for big in [true, false] {
+            let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+            let panics = &h.node.linked_tasks.ledger_peers_panic;
+            panics.store(true, std::sync::atomic::Ordering::SeqCst);
+            let roots = super::public_root_access_points(&h.node.topology);
+            let (node, now) = (&h.node, Instant::now());
+            assert!(node.ledger_halt.borrow().is_none(), "control: it runs");
+            let (tasks, pm, seq) = (&node.linked_tasks, &node.peer_manager, &node.ledger_seq);
+            let request = if big {
+                let target = sync_target_known(&h);
+                let none = HashSet::new();
+                super::big_ledger_peer_step(
+                    tasks,
+                    pm,
+                    &m.worker,
+                    seq,
+                    now,
+                    target,
+                    true,
+                    &none,
+                    &[],
+                    roots,
+                )
+                .await
+            } else {
+                let target = node.config.target_number_of_root_peers;
+                super::public_root_peer_step(tasks, pm, &m.worker, seq, now, target, roots).await
+            };
+            let mut halt = node.ledger_halt.subscribe();
+            request
+                .expect("a request starts")
+                .await
+                .expect_err("the request has no answer");
+            let halted = tokio::time::timeout(
+                Duration::from_secs(10),
+                halt.wait_for(|cause| cause.is_some()),
+            );
+            assert_eq!(
+                halted.await.expect("the node runs on").unwrap().as_deref(),
+                Some("the task 'ledger peers' panicked: test: the ledger-peers worker")
+            );
+        }
     });
 }
 
@@ -1617,6 +1676,7 @@ fn a_big_ledger_peer_being_promoted_is_not_forgotten_in_the_same_tick() {
         assert_eq!(promoting.len(), 10, "control: ten promoted");
         let roots = super::public_root_access_points(&h.node.topology);
         let _ = super::big_ledger_peer_step(
+            &h.node.linked_tasks,
             &h.node.peer_manager,
             &m.worker,
             &h.node.ledger_seq,
