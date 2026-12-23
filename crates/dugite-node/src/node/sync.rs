@@ -4701,6 +4701,20 @@ fn fragment_anchor_at(point: &CodecPoint) -> crate::genesis_peer_state::FragAnch
     }
 }
 
+/// `updateJumpInfoSTM`: the jumps that start from now on follow the peer's candidate as it
+/// is, from the block before our last k on.
+async fn update_jump_info(
+    csj: &crate::csj::CsjRegistry,
+    peer_addr: SocketAddr,
+    peer_state: &crate::genesis_peer_state::PeerChainState,
+    chain_db: &dugite_storage::SharedChainDb,
+    security_param: u64,
+) {
+    let oldest = chain_db.read().await.oldest_rollback_point(security_param);
+    let oldest = fragment_anchor_at(&to_codec_point(&oldest));
+    csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot(), oldest);
+}
+
 /// Where the peer's chain and ours meet.
 #[derive(Debug, PartialEq)]
 struct Intersection {
@@ -5107,7 +5121,8 @@ pub(crate) async fn chainsync_client_task(
 
     // Until the first header, a jump goes to the intersection (`Client.hs` L1154).
     if let Some(ref csj) = csj {
-        csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+        csj.set_our_blocks(&peer_addr, our_part.iter().map(fragment_anchor_at));
+        update_jump_info(csj, peer_addr, &peer_state, &chain_db, security_param).await;
     }
 
     let (intersection_slot, _) = slot_and_hash(&intersection);
@@ -5635,10 +5650,18 @@ pub(crate) async fn chainsync_client_task(
                             peer_state.set_anchor(fragment_anchor_at(&intersection));
                             our_chain.start_again();
                             if let Some(ref csj) = csj {
-                                csj.update_jump_info(
+                                csj.set_our_blocks(
                                     &peer_addr,
-                                    peer_state.fragment_snapshot(),
+                                    found.ours.iter().map(fragment_anchor_at),
                                 );
+                                update_jump_info(
+                                    csj,
+                                    peer_addr,
+                                    &peer_state,
+                                    &chain_db,
+                                    security_param,
+                                )
+                                .await;
                             }
                             seed_peer_headers(
                                 &mut peer_headers,
@@ -5974,7 +5997,14 @@ pub(crate) async fn chainsync_client_task(
                         // CSJ: the next jump can go up to this header
                         // (`updateJumpInfoSTM`, `Client.hs` L1521).
                         if let Some(ref csj) = csj {
-                            csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+                            update_jump_info(
+                                csj,
+                                peer_addr,
+                                &peer_state,
+                                &chain_db,
+                                security_param,
+                            )
+                            .await;
                         }
 
                         // LoP: any message resumes the leak; a header that
@@ -6266,7 +6296,14 @@ pub(crate) async fn chainsync_client_task(
                         // behind its last jump, or an objector behind its
                         // bad point).
                         if let Some(ref csj) = csj {
-                            csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+                            update_jump_info(
+                                csj,
+                                peer_addr,
+                                &peer_state,
+                                &chain_db,
+                                security_param,
+                            )
+                            .await;
                             let rb = if matches!(point, CodecPoint::Origin) {
                                 crate::genesis_peer_state::WithOrigin::Origin
                             } else {
@@ -7492,6 +7529,7 @@ mod chainsync_task_tests {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+            FragAnchor::Origin,
         );
         let notify = csj.register(test_addr(), false, origin);
         let (mut channel, _sent, _server) = silent_server();
@@ -7539,6 +7577,7 @@ mod chainsync_task_tests {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+            FragAnchor::Origin,
         );
         let notify = csj.register(test_addr(), false, origin);
         let peer_state = PeerStateRegistry::new().register(test_addr(), FragAnchor::Origin);
