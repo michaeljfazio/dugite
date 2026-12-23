@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use dugite_mempool::{Mempool, MempoolConfig, TxOrigin};
 use dugite_network::protocol::local_tx_monitor::server::LocalTxMonitorServer;
-use dugite_network::protocol::{PROTOCOL_HANDSHAKE, PROTOCOL_N2C_TXMONITOR};
+use dugite_network::protocol::{
+    PROTOCOL_HANDSHAKE, PROTOCOL_N2C_STATEQUERY, PROTOCOL_N2C_TXMONITOR,
+};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -42,6 +44,33 @@ fn params(max_block_body_size: u64) -> ProtocolParameters {
     pp
 }
 
+/// A Babbage or Conway transaction without inputs and outputs, as it is submitted:
+/// `[{0: [], 1: [], 2: fee, 3: 0}, {}, true, null]`.
+fn tx_bytes(fee: u8) -> Vec<u8> {
+    assert!(fee < 24, "one byte");
+    vec![
+        0x84, 0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, fee, 0x03, 0x00, 0xa0, 0xf5, 0xf6,
+    ]
+}
+
+/// The LocalStateQuery server the monitor client needs: it asks for the node's era before
+/// `MsgHasTx`, whose id carries it. Answers `MsgAcquire` (`[8]`) with `MsgAcquired` (`[1]`) and
+/// every `MsgQuery` (`[3, ..]`) with `MsgResult` (`[4, 6]`, Conway, the answer to
+/// `GetCurrentEra`); takes `MsgRelease` (`[5]`) and ends at `MsgDone` or with the connection.
+async fn answer_the_era(mut state_query: dugite_network::MuxChannel) {
+    while let Ok(message) = state_query.recv().await {
+        let reply: &[u8] = match message.get(1).copied() {
+            Some(8) => &[0x81, 0x01],
+            Some(3) => &[0x82, 0x04, 0x06],
+            Some(5) => continue,
+            _ => return,
+        };
+        if state_query.send(reply.to_vec()).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Serve LocalTxMonitor on `listener` from `mempool` until the client says done.
 async fn serve(listener: tokio::net::UnixListener, mempool: Arc<Mempool>) {
     let (stream, _) = listener.accept().await.unwrap();
@@ -56,7 +85,13 @@ async fn serve(listener: tokio::net::UnixListener, mempool: Arc<Mempool>) {
         dugite_network::Direction::ResponderDir,
         1_048_576,
     );
+    let state_query = mux.subscribe(
+        PROTOCOL_N2C_STATEQUERY,
+        dugite_network::Direction::ResponderDir,
+        1_048_576,
+    );
     let mux_task = tokio::spawn(async move { mux.run().await });
+    let era_task = tokio::spawn(answer_the_era(state_query));
     dugite_network::handshake::run_n2c_handshake_server(
         &mut hs,
         &dugite_network::N2CVersionData::new(MAGIC),
@@ -66,6 +101,7 @@ async fn serve(listener: tokio::net::UnixListener, mempool: Arc<Mempool>) {
     LocalTxMonitorServer::run(&mut monitor, &*mempool)
         .await
         .unwrap();
+    era_task.abort();
     mux_task.abort();
 }
 
@@ -209,7 +245,8 @@ async fn next_tx_serves_the_txs_that_left_the_pool_after_the_acquire() {
     for id in 1..=3 {
         let (hash, mut tx) = tx(id, 30, 10);
         tx.era = Era::Babbage;
-        tx.raw_cbor = Some(vec![id; 40]);
+        // The client reads each served tx with the decoder of its era, so these are txs.
+        tx.raw_cbor = Some(tx_bytes(id));
         sent.push((hash, tx.raw_cbor.clone().unwrap()));
         mempool
             .add_tx_measured(hash, tx, 200, 0, TxOrigin::Local)
@@ -222,7 +259,7 @@ async fn next_tx_serves_the_txs_that_left_the_pool_after_the_acquire() {
     mempool.remove_tx(&sent[1].0).expect("pooled");
     let mut decoded_again = mempool.get_tx(&sent[2].0).expect("pooled");
     decoded_again.era = Era::Conway;
-    decoded_again.raw_cbor = Some(vec![9; 40]);
+    decoded_again.raw_cbor = Some(tx_bytes(9));
     assert!(mempool.replace_tx_object(decoded_again));
     assert_eq!(mempool.len(), 1);
     assert_eq!(Arc::strong_count(&gone), 2, "this test and the snapshot");
@@ -242,7 +279,7 @@ async fn next_tx_serves_the_txs_that_left_the_pool_after_the_acquire() {
     client.monitor_acquire().await.unwrap();
     assert_eq!(Arc::strong_count(&gone), 1, "nobody keeps the old snapshot");
     let (_, served) = client.monitor_next_tx().await.unwrap().expect("a tx");
-    assert_eq!(served, [9; 40], "the pool's present object");
+    assert_eq!(served, tx_bytes(9), "the pool's present object");
     assert!(client.monitor_next_tx().await.unwrap().is_none());
     client.monitor_done().await.unwrap();
 }
