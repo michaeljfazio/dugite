@@ -264,7 +264,7 @@ fn the_reselect_arm_precedes_the_fetched_block_arm_in_the_run_loop() {
         .find("slot_clock.slot_rx.changed()")
         .expect("the slot clock arm");
     let blocks = src
-        .find("Some(fetched) = fetched_blocks_rx.recv() =>")
+        .find("Some(fetched) = fetched_blocks_rx.recv(), if open.blocks =>")
         .expect("the fetched-block arm");
     assert!(clock < reselect && reselect < blocks);
 }

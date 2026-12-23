@@ -56,6 +56,7 @@ pub(crate) mod peer_connection;
 mod plausible_candidate;
 pub(crate) mod query;
 mod refused;
+mod run_turns;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
 pub(crate) mod start_era;
@@ -7188,25 +7189,22 @@ impl Node {
         .await;
 
         info!("Main run loop entered");
-        // #762: count blocks applied since the last volatile→immutable flush so
-        // the flush is never starved. The main `select!` is `biased` with the
-        // fetched-block arm AHEAD of the `maintenance_ticker` arm; under a slow
-        // ValidateAll catch-up the fetched-block channel is perpetually ready,
-        // so the ticker NEVER fires and `run_background_maintenance` never runs
-        // — the VolatileDB grows without bound (observed: ~259k blocks / ~12
-        // epochs), stranding every ledger snapshot far above the immutable tip
-        // and making the node unrecoverable on restart. Forcing maintenance
-        // every MAINTENANCE_FORCE_BLOCKS blocks bounds the VolatileDB to the
-        // retention window + this interval, keeping the immutable flush within
-        // ~k of the live tip regardless of ticker starvation.
-        const MAINTENANCE_FORCE_BLOCKS: u64 = 256;
-        let mut blocks_since_maintenance: u64 = 0;
+        // The arms below the fetched-block arm get a turn of their own after a bounded run
+        // of blocks, so a sync cannot keep them out (see `run_turns`). The maintenance
+        // ticker is polled in a turn once 256 blocks were applied since its last pass, which
+        // keeps the VolatileDB from growing without bound under a slow catch-up as the forced
+        // maintenance in the block arm did, at the same rate.
+        use run_turns::Lower;
+        let mut turns = run_turns::Turns::new(std::time::Instant::now());
         let death_notice = self
             .connection_lifecycle
             .as_ref()
             .map(|lc| lc.death_notice())
             .unwrap_or_default();
         loop {
+            // Which arms this pass may poll: all of them, or in a turn of the lower arms
+            // every one but the block arm, each lower arm until it has had its share.
+            let open = turns.open(std::time::Instant::now());
             tokio::select! {
                 // #760: `biased;` + the shutdown arm FIRST so a shutdown signal
                 // breaks the loop on the very next iteration (after the current
@@ -7312,7 +7310,7 @@ impl Node {
                 // This matches Haskell `ChainDB.addBlock`: every block
                 // reaches ChainDB unconditionally; chain selection owns
                 // all routing decisions.
-                Some(fetched) = fetched_blocks_rx.recv() => {
+                Some(fetched) = fetched_blocks_rx.recv(), if open.blocks => {
                     // Issue #742 Fix 2 — ChainSelStarvation edge recording
                     // (Haskell ChainDB `getChainSelMessage`): the dequeue that
                     // ends a starvation period stamps EndedAt(now) (CAS from
@@ -7347,19 +7345,10 @@ impl Node {
                             lc.chainsel_queue_empty();
                         }
                     }
-                    // #762: force the volatile→immutable flush periodically even
-                    // when the biased select starves the maintenance_ticker
-                    // during a sustained ValidateAll catch-up. Without this, the
-                    // VolatileDB grows unbounded and snapshots strand above the
-                    // immutable tip.
-                    blocks_since_maintenance += 1;
-                    if blocks_since_maintenance >= MAINTENANCE_FORCE_BLOCKS {
-                        blocks_since_maintenance = 0;
-                        // Confirm all deferred Plutus before maintenance flushes
-                        // volatile→immutable so nothing un-confirmed is finalised.
-                        self.flush_pending_phase2(true, None).await;
-                        self.run_background_maintenance().await;
-                    }
+                    // A run of blocks that is used up gives the lower arms their turn,
+                    // if a block waits behind this one (with the channel empty the next
+                    // pass polls them anyway, and the starvation stamp above stays right).
+                    turns.block_applied(std::time::Instant::now(), !fetched_blocks_rx.is_empty());
                 }
 
                 // ── ChainDB maintenance (periodic) ───────────────────────
@@ -7367,8 +7356,8 @@ impl Node {
                 // the chain-fragment anchor so neither grows unbounded during
                 // live sync.  See the `maintenance_ticker` declaration above
                 // for why this is the from-genesis apply-rate fix.
-                _ = maintenance_ticker.tick() => {
-                    blocks_since_maintenance = 0;
+                _ = maintenance_ticker.tick(), if open.lower(Lower::Maintenance) => {
+                    turns.served(Lower::Maintenance);
                     // Confirm deferred Plutus before the volatile→immutable flush.
                     self.flush_pending_phase2(true, None).await;
                     self.run_background_maintenance().await;
@@ -7383,7 +7372,8 @@ impl Node {
                 //
                 // Before the governor: a tick judges by `in_flight_connects` whether a
                 // dial is still in progress, so no finished one may be waiting here.
-                Some(result) = connect_result_rx.recv() => {
+                Some(result) = connect_result_rx.recv(), if open.lower(Lower::ConnectResult) => {
+                    turns.served(Lower::ConnectResult);
                     match result {
                         Ok((addr, conn, rtt_ms)) => {
                             in_flight_connects.remove(&addr);
@@ -7466,7 +7456,8 @@ impl Node {
                 }
 
                 // ── Governor evaluation (periodic, every 2s) ────────────
-                _ = governor_ticker.tick() => {
+                _ = governor_ticker.tick(), if open.lower(Lower::Governor) => {
+                    turns.served(Lower::Governor);
                     // GC matured entries out of the fresh-inbound map so the per-tick
                     // `fresh_inbound_set` scan below stays bounded by
                     // currently-immature peers rather than every inbound peer
@@ -7778,7 +7769,8 @@ impl Node {
                 // handshake in background tasks. Completed connections arrive
                 // here for registration with the lifecycle manager, which
                 // starts server protocol tasks on the duplex channels.
-                Some(result) = inbound_accept_rx.recv() => {
+                Some(result) = inbound_accept_rx.recv(), if open.lower(Lower::Inbound) => {
+                    turns.served(Lower::Inbound);
                     match result {
                         Ok((addr, conn, rtt_ms)) => {
                             if let Some(ref mut lifecycle) = self.connection_lifecycle {
@@ -7808,7 +7800,8 @@ impl Node {
                 // ChainSync client says that it ended cleanly. A client that
                 // failed closes its connection itself, which is the arm of the
                 // death notice.
-                Some((failed_addr, failure_kind)) = peer_failure_rx.recv() => {
+                Some((failed_addr, failure_kind)) = peer_failure_rx.recv(), if open.lower(Lower::PeerFailure) => {
+                    turns.served(Lower::PeerFailure);
                     let mut pm = peer_manager.write().await;
                     if let Some(ref mut lifecycle) = self.connection_lifecycle {
                         lifecycle.peer_reported(failed_addr, failure_kind, &mut pm).await;
@@ -7831,7 +7824,8 @@ impl Node {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                }, if loe_gdd_enabled => {
+                }, if loe_gdd_enabled && open.lower(Lower::DensityDisconnect) => {
+                    turns.served(Lower::DensityDisconnect);
                     let mut pm = peer_manager.write().await;
                     if let Some(ref mut lifecycle) = self.connection_lifecycle {
                         if lifecycle.fail_connection(addr, number, &mut pm).await {
@@ -7843,7 +7837,8 @@ impl Node {
                 }
 
                 // ── GSM state change → peer-selection targets ───────────
-                Ok(()) = gsm_watch_rx.changed() => {
+                Ok(()) = gsm_watch_rx.changed(), if open.lower(Lower::Gsm) => {
+                    turns.served(Lower::Gsm);
                     let snap = *gsm_watch_rx.borrow_and_update();
                     // Genesis sync-vs-deadline peer-selection targets
                     // (Haskell getPeerSelectionTargets: GenesisMode+TooOld →
@@ -7892,7 +7887,8 @@ impl Node {
                 // Update PeerManager EWMA latency and refresh the gauge
                 // metrics so Prometheus/monitor reflect current RTT, not
                 // cumulative handshake history.
-                Some((rtt_addr, rtt_ms)) = keepalive_rtt_rx.recv() => {
+                Some((rtt_addr, rtt_ms)) = keepalive_rtt_rx.recv(), if open.lower(Lower::Rtt) => {
+                    turns.served(Lower::Rtt);
                     // #909: DISCARD samples taken while the peer holds the
                     // BlockFetch slot. Its keepalive ping shares the TCP
                     // connection with a saturated 2048-block payload stream, so
@@ -7919,6 +7915,16 @@ impl Node {
                     // Refresh gauge metrics from current EWMA values.
                     let latencies = pm.connected_peer_latencies();
                     self.metrics.update_peer_rtt_gauges(&latencies);
+                }
+
+                // ── A turn of the lower arms with nothing ready ─────────
+                // Last, so it runs only when no arm above it is ready: the turn is over
+                // and blocks are applied again. A yield and not a future that is ready at
+                // once: when this task has used up tokio's cooperative budget the channels
+                // above report "not ready" although they have items, and the yield gives
+                // them a second poll with a fresh budget before the turn is ended.
+                _ = tokio::task::yield_now(), if open.nothing_ready => {
+                    turns.nothing_ready(std::time::Instant::now());
                 }
 
                 // (Shutdown arm moved to the top of the select — see `biased;` above, #760.)
@@ -11729,8 +11735,8 @@ impl Node {
             .max(self.consensus.security_param);
         // One pass copies at most 1000 blocks. A larger backlog (after the upgrade of a
         // database that could not copy, for example) takes several passes, and the main
-        // loop applies blocks in between. A pass is due after 256 applied blocks at the
-        // latest, so the backlog shrinks.
+        // loop applies blocks in between. During a sync a pass is due after 256 applied
+        // blocks and the run of blocks in progress (`run_turns`), so the backlog shrinks.
         const MAX_BATCHES: usize = 20;
         let (total_flushed, result) = self
             .copy_to_immutable(retain_blocks, FLUSH_BATCH_SIZE, MAX_BATCHES)
