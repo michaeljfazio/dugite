@@ -88,6 +88,7 @@ fn spawn_governor(
     let (snapshot_tx, snapshot_rx) = watch::channel(GsmSnapshot {
         state: GenesisSyncState::PreSyncing,
         loe_slot: Some(0),
+        genesis_mode: true,
     });
     let (action_tx, action_rx) = mpsc::channel(64);
     tokio::spawn(run_gsm_actor(

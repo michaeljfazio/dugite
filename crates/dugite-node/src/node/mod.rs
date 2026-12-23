@@ -1734,8 +1734,9 @@ pub struct Node {
     /// GSM snapshot receiver — latest GSM state (watch channel, synchronous borrow).
     ///
     /// Consumers call `self.gsm_snapshot_rx.borrow()` to read the latest
-    /// `GsmSnapshot` without any async overhead. In Praos mode the snapshot
-    /// is always `{ state: CaughtUp, loe_slot: None }`.
+    /// `GsmSnapshot` without any async overhead. The state is that of the GSM in
+    /// both consensus modes; what is meant for Genesis mode asks
+    /// `GsmSnapshot::genesis_sync`.
     pub(crate) gsm_snapshot_rx: tokio::sync::watch::Receiver<crate::gsm::GsmSnapshot>,
     /// Pre-built actor pieces, consumed by `run()` to spawn the GSM actor task.
     ///
@@ -1960,7 +1961,6 @@ async fn selection_age_secs(
 /// passing individual channel handles through multiple layers of plumbing.
 pub(crate) struct GsmActorParts {
     pub config: crate::gsm::GsmConfig,
-    pub enabled: bool,
     pub event_rx: tokio::sync::mpsc::Receiver<crate::gsm::GsmEvent>,
     pub snapshot_tx: tokio::sync::watch::Sender<crate::gsm::GsmSnapshot>,
     pub action_tx: tokio::sync::mpsc::Sender<crate::gsm::GddAction>,
@@ -3858,9 +3858,7 @@ impl Node {
         // snapshot so that `gsm_snapshot_rx.borrow()` returns correct values
         // from the moment the Node struct is constructed.
         //
-        // When genesis mode is off the initial snapshot is `CaughtUp` with
-        // `loe_slot: None`, and all events sent to `gsm_event_tx` are no-ops
-        // inside the actor.
+        // The GSM runs in both consensus modes; the LoE and the GDD only in Genesis mode.
         let genesis_enabled = args.consensus_mode == "genesis";
         // Network-derived genesis parameters (audit gsm-07/gdd-04: the GSM
         // previously ran mainnet-hardcoded k/sgen on every network).
@@ -3878,7 +3876,7 @@ impl Node {
                 .unwrap_or_default(),
         );
         let gsm_config = crate::gsm::GsmConfig {
-            min_active_blp: genesis_params.min_big_ledger_peers,
+            min_active_blp: networking::gsm_min_active_blp(genesis_params.min_big_ledger_peers),
             gdd_rate_limit_ms: (genesis_params.options.effective_gdd_rate_limit_secs() * 1000.0)
                 .max(1.0) as u64,
             security_param_k: genesis_params.security_param_k,
@@ -3971,25 +3969,13 @@ impl Node {
         let peer_registry = crate::genesis_peer_state::PeerStateRegistry::new();
         // The state until `run` decides the one the GSM starts in
         // (`initializationGsmState` asks the ledger tip's age, and the startup
-        // replay has not run yet): the most restrictive one, or CaughtUp in
-        // Praos mode, which has no GSM.
-        let initial_snapshot = if genesis_enabled {
-            crate::gsm::GsmSnapshot {
-                state: crate::gsm::GenesisSyncState::PreSyncing,
-                loe_slot: Some(0),
-            }
-        } else {
-            crate::gsm::GsmSnapshot {
-                state: crate::gsm::GenesisSyncState::CaughtUp,
-                loe_slot: None,
-            }
-        };
+        // replay has not run yet): the most restrictive one.
+        let initial_snapshot = crate::gsm::GsmSnapshot::undecided(genesis_enabled);
         let (gsm_snapshot_tx, gsm_snapshot_rx) = tokio::sync::watch::channel(initial_snapshot);
         let (gdd_action_tx, gdd_action_rx) = tokio::sync::mpsc::channel(64);
         let reselect = Arc::new(crate::gsm::ReselectSignal::default());
         let gsm_actor_parts = Some(GsmActorParts {
             config: gsm_config,
-            enabled: genesis_enabled,
             event_rx: gsm_event_rx,
             snapshot_tx: gsm_snapshot_tx,
             action_tx: gdd_action_tx,
@@ -6703,15 +6689,15 @@ impl Node {
                     .await,
                 )
             };
-            let initial_state = crate::gsm::initialization_gsm_state(
-                &parts.config,
-                parts.enabled,
-                gsm_initial_tip_age,
-            );
-            parts.snapshot_tx.send_replace(crate::gsm::GsmSnapshot {
-                state: initial_state,
-                loe_slot: (initial_state != crate::gsm::GenesisSyncState::CaughtUp).then_some(0),
-            });
+            let initial_state =
+                crate::gsm::initialization_gsm_state(&parts.config, gsm_initial_tip_age);
+            parts
+                .snapshot_tx
+                .send_replace(crate::gsm::GsmSnapshot::starting_in(
+                    initial_state,
+                    genesis_enabled,
+                    loe_gdd_enabled,
+                ));
             if genesis_enabled {
                 info!(
                     state = %initial_state,
@@ -6725,7 +6711,7 @@ impl Node {
                 tokio::select! {
                     _ = crate::gsm::run_gsm_actor(
                         parts.config,
-                        parts.enabled,
+                        genesis_enabled,
                         parts.registry,
                         gsm_chain_db,
                         gsm_our_chain,
@@ -6793,10 +6779,7 @@ impl Node {
                     );
 
                     let active_blp = {
-                        // HAA satisfaction as the count the GSM's `>= min` gate
-                        // reads. In Praos mode the value is inert: `evaluate()`
-                        // returns None when the GSM is disabled, and nothing
-                        // else consumes it.
+                        // HAA satisfaction as the count the GSM's `>= min` gate reads.
                         status_pm.read().await.gsm_active_blp_signal(status_min_blp)
                     };
                     let tip = status_chain_db.read().await.get_tip_info();
@@ -7671,14 +7654,15 @@ impl Node {
                 }
 
                 // ── GSM state change → peer-selection targets ───────────
-                Ok(()) = gsm_watch_rx.changed(), if genesis_enabled => {
+                Ok(()) = gsm_watch_rx.changed() => {
                     let snap = *gsm_watch_rx.borrow_and_update();
                     // Genesis sync-vs-deadline peer-selection targets
                     // (Haskell getPeerSelectionTargets: GenesisMode+TooOld →
                     // syncTargets, else deadlineTargets — audit gsm-09/16).
                     if snap.state != last_seen_gsm_state {
                         last_seen_gsm_state = snap.state;
-                        let syncing = snap.state != crate::gsm::GenesisSyncState::CaughtUp;
+                        // Praos mode keeps the deadline targets.
+                        let syncing = snap.genesis_sync();
                         // Haskell parity: PreSyncing and Syncing both map to
                         // LedgerStateJudgement TooOld — the peer-selection
                         // governor only reacts to the TooOld ↔ YoungEnough
@@ -10212,10 +10196,9 @@ impl Node {
             WallClockSlot::NoSystemStart => true,
         };
         let at_tip = own_tip_current;
-        // Haskell asks its GSM alone (`delaySnapshotsOnceCaughtUp`, `Node.hs` L885-907,
-        // ouroboros-consensus 5.5.0.0). Ours is in `CaughtUp` from the start in Praos
-        // mode, so the wall clock has to agree.
-        if at_tip && self.gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::CaughtUp {
+        // The GSM alone decides, in both modes (`delaySnapshotsOnceCaughtUp`, `Node.hs`
+        // L885-907, ouroboros-consensus 5.5.0.0).
+        if !self.gsm_snapshot_rx.borrow().ledger_too_old() {
             self.bg_snapshot_scheduler.note_caught_up();
         }
         let prev_at_tip = self

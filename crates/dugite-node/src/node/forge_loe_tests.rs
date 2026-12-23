@@ -882,6 +882,7 @@ impl GsmActor {
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
             state: crate::gsm::GenesisSyncState::PreSyncing,
             loe_slot: None,
+            genesis_mode: true,
         });
         let (action_tx, action_rx) = tokio::sync::mpsc::channel(64);
         let loe_out = Arc::clone(&h.node.loe_out);

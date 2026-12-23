@@ -5,6 +5,16 @@
 //! - **Syncing**: Active block download with LoE/GDD protection
 //! - **CaughtUp**: Normal Praos operation at chain tip
 //!
+//! It runs in both consensus modes, as `NodeKernel.hs` L284-334 (ouroboros-consensus
+//! 5.5.0.0) forks it without looking at the mode. In Praos mode there is no LoE and no
+//! GDD, and the state decides three things only: whether bootstrap peers are required
+//! (`requiresBootstrapPeers`), the fetch mode (`readFetchModeDefault`) and whether a
+//! ledger snapshot is delayed. A Praos node that uses ledger peers or peer sharing and no
+//! bootstrap peers stays in PreSyncing for good, at the tip too
+//! (`outboundConnectionsState`, cardano-diffusion `Governor/Types.hs` L94-96), so a
+//! reader that means "Genesis sync" asks [`GsmSnapshot::genesis_sync`], never the state
+//! alone.
+//!
 //! The GSM runs as a background task, monitoring peer counts and tip age
 //! to drive state transitions. It also enforces the Limit on Eagerness (LoE)
 //! and runs the Genesis Density Disconnector (GDD).
@@ -196,8 +206,45 @@ pub enum GsmEvent {
 pub struct GsmSnapshot {
     /// Current sync state.
     pub state: GenesisSyncState,
-    /// Limit on Eagerness slot, or `None` if unconstrained (CaughtUp).
+    /// Limit on Eagerness slot, or `None` if unconstrained: in CaughtUp, and in every
+    /// state where the LoE does not run (Praos mode, or `EnableLoEAndGDD` false).
     pub loe_slot: Option<u64>,
+    /// Whether the node runs in Genesis mode. It never changes.
+    pub genesis_mode: bool,
+}
+
+impl GsmSnapshot {
+    /// The most restrictive snapshot, before the GSM has decided its first state.
+    pub fn undecided(genesis_mode: bool) -> Self {
+        Self::starting_in(GenesisSyncState::PreSyncing, genesis_mode, genesis_mode)
+    }
+
+    /// The snapshot of a GSM that starts in `state`. `loe`: whether the LoE runs.
+    pub fn starting_in(state: GenesisSyncState, genesis_mode: bool, loe: bool) -> Self {
+        GsmSnapshot {
+            state,
+            loe_slot: (loe && state != GenesisSyncState::CaughtUp).then_some(0),
+            genesis_mode,
+        }
+    }
+
+    /// Whether the node syncs under the rules of Genesis mode (`GenesisFetchMode`):
+    /// never in Praos mode, where a state below CaughtUp says nothing of the kind.
+    pub fn genesis_sync(&self) -> bool {
+        self.genesis_mode && self.state != GenesisSyncState::CaughtUp
+    }
+
+    /// Haskell `gsmStateToLedgerJudgement` (`Node/GSM.hs`): `TooOld` below CaughtUp.
+    pub fn ledger_too_old(&self) -> bool {
+        self.state.ledger_too_old()
+    }
+}
+
+impl GenesisSyncState {
+    /// See [`GsmSnapshot::ledger_too_old`].
+    pub fn ledger_too_old(self) -> bool {
+        self != GenesisSyncState::CaughtUp
+    }
 }
 
 /// Actions the GSM actor emits for the peer manager to execute.
@@ -269,8 +316,8 @@ impl Default for GsmConfig {
 pub struct GenesisStateMachine {
     config: GsmConfig,
     state: GenesisSyncState,
-    /// Whether genesis mode is enabled (opt-in via --consensus-mode genesis).
-    enabled: bool,
+    /// Whether the node runs in Genesis mode: only then are there an LoE and a GDD.
+    genesis_mode: bool,
     /// Lossless per-peer chain state, written by the ChainSync tasks.
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
     /// When the GSM entered CaughtUp from Syncing, until the minimum stay is
@@ -363,15 +410,8 @@ struct Watched {
 /// | present | `< maxCaughtUpAge`     | CaughtUp                    |
 /// | present | `>= maxCaughtUpAge`    | PreSyncing + marker removed |
 ///
-/// `enabled = false` (Praos mode) is dugite's own: CaughtUp, marker untouched.
-pub fn initialization_gsm_state(
-    config: &GsmConfig,
-    enabled: bool,
-    tip_age_secs: Option<u64>,
-) -> GenesisSyncState {
-    if !enabled {
-        return GenesisSyncState::CaughtUp;
-    }
+/// The same in both consensus modes.
+pub fn initialization_gsm_state(config: &GsmConfig, tip_age_secs: Option<u64>) -> GenesisSyncState {
     if !config.marker_path.exists() {
         return GenesisSyncState::PreSyncing;
     }
@@ -379,14 +419,14 @@ pub fn initialization_gsm_state(
         Some(age) if too_old(config, age) => {
             info!(
                 age_secs = age,
-                "Genesis: caught_up marker is STALE (tip too old) — \
+                "GSM: caught_up marker is STALE (tip too old) — \
                  removing marker, starting in PreSyncing"
             );
             remove_marker(&config.marker_path);
             GenesisSyncState::PreSyncing
         }
         _ => {
-            info!("Genesis: caught_up marker found, starting in CaughtUp state");
+            info!("GSM: caught_up marker found, starting in CaughtUp state");
             GenesisSyncState::CaughtUp
         }
     }
@@ -411,20 +451,20 @@ fn remove_marker(path: &std::path::Path) {
 }
 
 impl GenesisStateMachine {
-    /// Create a new GSM. If not enabled, it immediately enters CaughtUp
-    /// and all constraints are disabled.
+    /// Create a new GSM. Outside Genesis mode it goes through the same states, without
+    /// an LoE and a GDD.
     /// `initial_tip_age_secs`: see [`initialization_gsm_state`].
     pub fn new(
         config: GsmConfig,
-        enabled: bool,
+        genesis_mode: bool,
         registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
         initial_tip_age_secs: Option<u64>,
     ) -> Self {
-        let initial_state = initialization_gsm_state(&config, enabled, initial_tip_age_secs);
+        let initial_state = initialization_gsm_state(&config, initial_tip_age_secs);
         GenesisStateMachine {
             config,
             state: initial_state,
-            enabled,
+            genesis_mode,
             registry,
             min_stay_since: None,
             watched: None,
@@ -440,10 +480,9 @@ impl GenesisStateMachine {
         self.state
     }
 
-    /// Whether genesis mode is enabled.
-    #[allow(dead_code)] // public API for diagnostics
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
+    /// Whether the LoE and the GDD run (Haskell `LoEAndGDDEnabled`).
+    pub fn loe_and_gdd_run(&self) -> bool {
+        self.genesis_mode && self.config.loe_and_gdd_enabled
     }
 
     /// Record the LoE tip slot from the latest governor evaluation
@@ -471,10 +510,6 @@ impl GenesisStateMachine {
         tip_age_secs: u64,
         caught_up: bool,
     ) -> Option<GenesisSyncState> {
-        if !self.enabled {
-            return None;
-        }
-
         let old_state = self.state;
 
         match self.state {
@@ -486,7 +521,7 @@ impl GenesisStateMachine {
                     info!(
                         active_blp = active_blp_count,
                         min = self.config.min_active_blp,
-                        "Genesis: HAA satisfied, transitioning to Syncing"
+                        "GSM: HAA satisfied, transitioning to Syncing"
                     );
                 }
             }
@@ -499,7 +534,7 @@ impl GenesisStateMachine {
                     warn!(
                         active_blp = active_blp_count,
                         min = self.config.min_active_blp,
-                        "Genesis: HAA lost, regressing to PreSyncing"
+                        "GSM: HAA lost, regressing to PreSyncing"
                     );
                 } else if caught_up {
                     // Haskell `blockUntilCaughtUp`: at least one peer, every
@@ -513,7 +548,7 @@ impl GenesisStateMachine {
                     self.write_marker();
                     info!(
                         selection_block_no = selection.block_no,
-                        "Genesis: all peers idle and no better candidate — CaughtUp"
+                        "GSM: all peers idle and no better candidate — CaughtUp"
                     );
                 }
             }
@@ -533,7 +568,7 @@ impl GenesisStateMachine {
                     warn!(
                         tip_age_secs,
                         max_age_secs = self.config.max_caught_up_age_secs,
-                        "Genesis: tip stale, regressing to PreSyncing"
+                        "GSM: tip stale, regressing to PreSyncing"
                     );
                 }
             }
@@ -607,7 +642,7 @@ impl GenesisStateMachine {
 
     /// All peers, if every one of them is idle and the node may be `CaughtUp`.
     fn idle_peers(&self) -> Option<Vec<(SocketAddr, std::sync::Arc<PeerChainState>)>> {
-        if !self.enabled || self.state != GenesisSyncState::Syncing || !self.csj_gate_satisfied() {
+        if self.state != GenesisSyncState::Syncing || !self.csj_gate_satisfied() {
             return None;
         }
         let peers = self.registry.all();
@@ -627,9 +662,6 @@ impl GenesisStateMachine {
     /// chain and has entered bisection mode.  The GSM blocks the
     /// `Syncing → CaughtUp` transition until the objection is resolved.
     pub fn raise_objection(&mut self, peer: SocketAddr) {
-        if !self.enabled {
-            return;
-        }
         let inserted = self.pending_objections.insert(peer);
         if inserted {
             debug!(
@@ -645,9 +677,6 @@ impl GenesisStateMachine {
     /// Once resolved (via GDD density comparison), the peer is removed from
     /// `pending_objections`.  When the set becomes empty the gate lifts.
     pub fn resolve_objection(&mut self, peer: &SocketAddr, outcome: CsjObjectionOutcome) {
-        if !self.enabled {
-            return;
-        }
         let removed = self.pending_objections.remove(peer);
         if removed {
             debug!(
@@ -688,9 +717,9 @@ impl GenesisStateMachine {
     /// the fragment's tip slot, for observability only:
     /// - **PreSyncing**: `Some(0)` — selection held within k of the immutable tip.
     /// - **Syncing**: tip slot of the last computed shared candidate prefix.
-    /// - **CaughtUp**: `None` — unconstrained.
+    /// - **CaughtUp**: `None` — unconstrained, as in every state without the LoE.
     pub fn compute_loe_slot(&self) -> Option<u64> {
-        if !self.enabled {
+        if !self.loe_and_gdd_run() {
             return None;
         }
         match self.state {
@@ -808,7 +837,7 @@ impl Governor {
     /// the GSM's state, with the LoE published for chain selection first.
     /// `true` when a peer was disconnected, which calls for another run.
     async fn run(&mut self, gsm: &mut GenesisStateMachine) -> Result<bool, ActionsClosed> {
-        if !gsm.enabled || !gsm.config.loe_and_gdd_enabled {
+        if !gsm.loe_and_gdd_run() {
             return Ok(false);
         }
         // Held until the candidates are read, as Haskell reads them and the current
@@ -1005,7 +1034,8 @@ impl Governor {
 /// `GddAction::DisconnectPeer` for density losers.
 ///
 /// State → LoE mapping (Haskell `setGetLoEFragment`):
-/// - disabled (praos, or `EnableLoEAndGDD` false) → the LoE is left alone
+/// - not run (Praos mode, or `EnableLoEAndGDD` false) → the LoE is left alone, and
+///   there is no GDD and no `reselect`; the states are gone through all the same
 /// - PreSyncing → empty fragment anchored at the immutable tip
 /// - Syncing → live shared candidate prefix from the immutable tip
 /// - CaughtUp → `LoeState::Disabled`
@@ -1022,7 +1052,7 @@ impl Governor {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gsm_actor<S: CandidateOverSelection>(
     config: GsmConfig,
-    enabled: bool,
+    genesis_mode: bool,
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
     chain_db: std::sync::Arc<dugite_storage::SharedChainDb>,
     over_selection: S,
@@ -1045,13 +1075,14 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
         action_tx,
         last_loe_head: None,
     };
-    let triggers = enabled && config.loe_and_gdd_enabled;
-    let mut gsm = GenesisStateMachine::new(config, enabled, registry, initial_tip_age_secs);
+    let mut gsm = GenesisStateMachine::new(config, genesis_mode, registry, initial_tip_age_secs);
+    let triggers = gsm.loe_and_gdd_run();
 
     let publish = |gsm: &GenesisStateMachine| {
         let snapshot = GsmSnapshot {
             state: gsm.state(),
             loe_slot: gsm.compute_loe_slot(),
+            genesis_mode,
         };
         snapshot_tx.send_if_modified(|s| {
             let changed = *s != snapshot;
@@ -1190,7 +1221,7 @@ mod tests {
 
     /// Helper: create a GSM with test-friendly defaults and a fresh registry.
     fn make_gsm(
-        enabled: bool,
+        genesis_mode: bool,
         marker_path: &std::path::Path,
     ) -> (GenesisStateMachine, Arc<PeerStateRegistry>) {
         let config = GsmConfig {
@@ -1204,7 +1235,7 @@ mod tests {
             ..Default::default()
         };
         let registry = PeerStateRegistry::new();
-        let mut gsm = GenesisStateMachine::new(config, enabled, registry.clone(), None);
+        let mut gsm = GenesisStateMachine::new(config, genesis_mode, registry.clone(), None);
         gsm.set_jitter(0); // deterministic
         (gsm, registry)
     }
@@ -1619,38 +1650,56 @@ mod tests {
         );
     }
 
-    /// PRAOS mode: `evaluate()` must be a no-op regardless of active_blp or
-    /// tip age — enabled=false means genesis constraints are off entirely.
+    /// Both consensus modes go through the same states and keep the same marker
+    /// (`NodeKernel.hs` L284-334 forks the GSM without asking the mode). Only Genesis
+    /// mode has an LoE, and only while it is on.
     #[test]
-    fn test_praos_evaluate_noop_with_recent_tip() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("m");
-        let mut gsm = GenesisStateMachine::new(
-            config_at(&marker),
-            false,
-            PeerStateRegistry::new(),
-            Some(100),
-        );
-        assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        assert!(gsm.evaluate(0, 0, 100).is_none(), "praos: evaluate noop");
-        assert!(
-            gsm.evaluate(0, 0, 500_000).is_none(),
-            "praos: evaluate noop even with stale tip"
-        );
-        assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        assert!(!marker.exists(), "praos: marker never written");
+    fn both_modes_go_through_the_same_states_and_only_genesis_has_an_loe() {
+        use GenesisSyncState::{CaughtUp, PreSyncing, Syncing};
+        for (genesis_mode, loe_and_gdd_enabled) in [(true, true), (true, false), (false, true)] {
+            let loe_runs = genesis_mode && loe_and_gdd_enabled;
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("m");
+            let config = GsmConfig {
+                min_active_blp: 3,
+                min_caught_up_dwell_secs: 0,
+                anti_thundering_herd_max_secs: 0,
+                loe_and_gdd_enabled,
+                ..config_at(&marker)
+            };
+            let registry = PeerStateRegistry::new();
+            // A young tip without the marker is not caught up.
+            let mut gsm =
+                GenesisStateMachine::new(config, genesis_mode, registry.clone(), Some(100));
+            assert_eq!(gsm.state(), PreSyncing);
+            assert_eq!(gsm.compute_loe_slot().is_some(), loe_runs);
+            // No trusted peers yet: `UntrustedState`.
+            assert_eq!(gsm.evaluate(0, 100, 10), None);
+            assert_eq!(gsm.evaluate(3, 100, 10), Some(Syncing));
+            assert_eq!(gsm.compute_loe_slot().is_some(), loe_runs);
+            add_idling_peer(&registry, 1, 90);
+            assert_eq!(gsm.evaluate(3, 100, 10), Some(CaughtUp));
+            assert!(marker.exists());
+            assert_eq!(gsm.compute_loe_slot(), None);
+            assert_eq!(gsm.evaluate(3, 100, 500_000), Some(PreSyncing));
+            assert!(!marker.exists());
+        }
     }
 
+    /// Below CaughtUp the ledger is judged too old in both modes, but only a Genesis
+    /// node syncs by the rules of Genesis.
     #[test]
-    fn test_disabled_mode_is_inert() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("m");
-        let (mut gsm, _reg) = make_gsm(false, &marker);
-        assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        assert!(gsm.evaluate(0, 0, 99_999).is_none());
-        assert_eq!(gsm.compute_loe_slot(), None);
-        // Marker never written in praos mode.
-        assert!(!marker.exists());
+    fn a_praos_node_below_caught_up_is_in_no_genesis_sync() {
+        use GenesisSyncState::{CaughtUp, PreSyncing, Syncing};
+        for genesis_mode in [true, false] {
+            for state in [PreSyncing, Syncing, CaughtUp] {
+                let at = GsmSnapshot::starting_in(state, genesis_mode, genesis_mode);
+                let below = state != CaughtUp;
+                assert_eq!(at.ledger_too_old(), below);
+                assert_eq!(at.genesis_sync(), genesis_mode && below);
+                assert_eq!(at.loe_slot, (genesis_mode && below).then_some(0));
+            }
+        }
     }
 
     // ── LoE metric view ──────────────────────────────────────────────────
@@ -1748,14 +1797,14 @@ mod tests {
         _tmp: tempfile::TempDir,
     }
 
-    fn spawn_actor(enabled: bool, min_blp: usize, k: u64) -> ActorHarness {
-        spawn_actor_with(enabled, min_blp, k, true, false)
+    fn spawn_actor(genesis_mode: bool, min_blp: usize, k: u64) -> ActorHarness {
+        spawn_actor_with(genesis_mode, min_blp, k, true, false)
     }
 
     /// `marker`: a caught-up marker is there, so the actor starts in CaughtUp
     /// (the tip's age is not given).
     fn spawn_actor_with(
-        enabled: bool,
+        genesis_mode: bool,
         min_blp: usize,
         k: u64,
         loe_and_gdd_enabled: bool,
@@ -1797,11 +1846,12 @@ mod tests {
         let (snapshot_tx, snapshot_rx) = watch::channel(GsmSnapshot {
             state: GenesisSyncState::PreSyncing,
             loe_slot: Some(0),
+            genesis_mode: true,
         });
         let (action_tx, action_rx) = mpsc::channel(64);
         tokio::spawn(run_gsm_actor(
             config,
-            enabled,
+            genesis_mode,
             registry.clone(),
             chain_db,
             UpTo(1_000),
@@ -1996,6 +2046,10 @@ mod tests {
         // Give the actor a couple of ticks.
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(h.loe.load().is_disabled(), "praos: LoE must stay Disabled");
+        drive_to_syncing(&h).await;
+        assert!(h.loe.load().is_disabled(), "in Syncing too");
+        assert_eq!(h.snapshot_rx.borrow().loe_slot, None);
+        assert!(!h.snapshot_rx.borrow().genesis_mode);
     }
 
     #[tokio::test(start_paused = true)]

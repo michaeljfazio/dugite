@@ -461,6 +461,7 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
     let snapshot = GsmSnapshot {
         state: GenesisSyncState::CaughtUp,
         loe_slot: None,
+        genesis_mode: true,
     };
     for (at, meets) in [(hash(0, 90), true), (hash(9, 90), false)] {
         let peer = us
@@ -1091,6 +1092,7 @@ fn check_with_a_lost_block(us: &Us, block_no: u64) -> (CurrentChainCheck, Hash32
     let gsm = tokio::sync::watch::channel(GsmSnapshot {
         state: GenesisSyncState::CaughtUp,
         loe_slot: None,
+        genesis_mode: true,
     });
     let (candidates, db) = (candidates_of(&us.lc), us.db.clone());
     let mut check = CurrentChainCheck::new(peer_addr(), candidates, db, peer, gsm.1, K);
