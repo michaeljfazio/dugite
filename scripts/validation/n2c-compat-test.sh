@@ -272,7 +272,7 @@ QUERY_LABELS=(
     "query pool-params"
     "query ledger-state"
     "query protocol-state"
-    "query ref-script-size"
+    "conway query ref-script-size"
     "query utxo --whole-utxo"
     "query utxo --address"
     "query utxo --tx-in"
@@ -281,18 +281,22 @@ QUERY_LABELS=(
     "query leadership-schedule --next"
     "query slot-number"
     "query era-history"
-    "query governance committee-state"
-    "query governance drep-state"
-    "query governance drep-stake-distribution"
-    "query governance gov-state"
-    "query governance proposals"
-    "query constitution"
-    "query treasury"
+    "conway query committee-state"
+    "conway query drep-state"
+    "conway query drep-stake-distribution"
+    "conway query gov-state"
+    "conway query proposals"
+    "conway query constitution"
+    "conway query treasury"
 )
 
 # Return the cardano-cli argv for query $1 on stdout as one-argument-per-line.
 # The caller reads it with `mapfile`/`while read`. Unsupported queries (missing
 # parameter) print "SKIP: <reason>" on stdout and return 1.
+#
+# cardano-cli knows the queries that need the Conway ledger only as
+# `conway query ...`. A command it does not know fails before it reaches a node,
+# on both sides alike. Self-test, without a node: tests/test-n2c-query-argv.sh.
 build_query_cmd() {
     local name="$1"
     case "$name" in
@@ -350,7 +354,7 @@ build_query_cmd() {
                 echo "SKIP: --tx-in not set"
                 return 1
             fi
-            printf '%s\n' query ref-script-size "${TESTNET_ARG[@]}" --tx-in "$TX_IN" --output-json
+            printf '%s\n' conway query ref-script-size "${TESTNET_ARG[@]}" --tx-in "$TX_IN" --output-json
             ;;
         utxo-whole)
             printf '%s\n' query utxo "${TESTNET_ARG[@]}" --whole-utxo --output-json
@@ -410,25 +414,25 @@ build_query_cmd() {
             printf '%s\n' query era-history "${TESTNET_ARG[@]}"
             ;;
         gov-committee-state)
-            printf '%s\n' query governance committee-state "${TESTNET_ARG[@]}" --output-json
+            printf '%s\n' conway query committee-state "${TESTNET_ARG[@]}" --output-json
             ;;
         gov-drep-state)
-            printf '%s\n' query governance drep-state "${TESTNET_ARG[@]}" --all-dreps --output-json
+            printf '%s\n' conway query drep-state "${TESTNET_ARG[@]}" --all-dreps --output-json
             ;;
         gov-drep-stake-distribution)
-            printf '%s\n' query governance drep-stake-distribution "${TESTNET_ARG[@]}" --all-dreps --output-json
+            printf '%s\n' conway query drep-stake-distribution "${TESTNET_ARG[@]}" --all-dreps --output-json
             ;;
         gov-gov-state)
-            printf '%s\n' query governance gov-state "${TESTNET_ARG[@]}" --output-json
+            printf '%s\n' conway query gov-state "${TESTNET_ARG[@]}" --output-json
             ;;
         gov-proposals)
-            printf '%s\n' query governance proposals "${TESTNET_ARG[@]}" --all-proposals --output-json
+            printf '%s\n' conway query proposals "${TESTNET_ARG[@]}" --all-proposals --output-json
             ;;
         constitution)
-            printf '%s\n' query constitution "${TESTNET_ARG[@]}" --output-json
+            printf '%s\n' conway query constitution "${TESTNET_ARG[@]}" --output-json
             ;;
         treasury)
-            printf '%s\n' query treasury "${TESTNET_ARG[@]}" --output-json
+            printf '%s\n' conway query treasury "${TESTNET_ARG[@]}"
             ;;
         *)
             echo "SKIP: unknown query name: $name"

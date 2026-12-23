@@ -167,6 +167,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
 fi
 
 . ./lib/common.sh
+. ./lib/rewards-checks.sh
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 set +e
@@ -174,6 +175,8 @@ set +e
 WORK="$LD_STATE/rewards-round"
 mkdir -p "$WORK"
 SOCK="$LD_RELAY_SOCK"
+FUNDING_CLAIMED="$WORK/funding.claimed"   # see utxo_funding
+: > "$FUNDING_CLAIMED"
 
 for _ in $(seq 1 60); do [ -S "$SOCK" ] && break; sleep 2; done
 [ -S "$SOCK" ] || { echo "relay socket never appeared"; exit 2; }
@@ -526,6 +529,13 @@ ls_snap_state() {
     else echo out; fi
 }
 
+# ls_snap_stake <ledger-state-json> <field> <keyhash28hex> -> the credential's own
+# stake in lovelace, or nothing if it is absent or unreadable.
+ls_snap_stake() {
+    printf '%s' "$1" | jq -r --arg f "$2" --arg h "keyHash-$3" \
+        ".stateBefore.esSnapshots[\$f] | $LS_ACTIVE_STAKE_PATH[\$h].swdStake // empty" 2>/dev/null
+}
+
 # wait_until_epoch <target-epoch> [budget-seconds] — no-op if already there.
 wait_until_epoch() {
     local target="$1" budget="${2:-1200}" deadline e
@@ -537,18 +547,6 @@ wait_until_epoch() {
         note "epoch=${e:-?} slot=$(cur_slot) — waiting for epoch $target"
         sleep 15
     done
-}
-
-# utxo_funding — the largest UTxO at the genesis non-delegated funding wallet.
-# Used for every phase-2 tx that isn't specifically testing a delegator's own
-# balance, so delegator-D's funded amount stays EXACTLY known (see segment a).
-utxo_funding() {
-    local a j k
-    a=$(cat "$LD_KEYS/utxo/payment.addr" 2>/dev/null)
-    [ -z "$a" ] && return 1
-    j=$(cardano-cli conway query utxo --testnet-magic "$LD_MAGIC" --socket-path "$SOCK" --address "$a" --output-json 2>/dev/null)
-    k=$(printf '%s' "$j" | jq -r 'to_entries | max_by(.value.value.lovelace) | .key // empty' 2>/dev/null)
-    [ -n "$k" ] && printf '%s|%s' "$k" "$a" || return 1
 }
 
 # ---- Evidence CSV (#1038) ----
@@ -643,7 +641,7 @@ cardano-cli conway stake-address build --stake-verification-key-file "$LD_GENESI
 POOL2_REWARD_ADDR=$(cat "$POOL2_REWARD_ADDR_FILE" 2>/dev/null)
 POOL2_REWARD_BASELINE=$(reward_of "$SOCK" "$POOL2_REWARD_ADDR")
 
-# pool1 mark BEFORE delegator-D enters — the exact-delta anchor for CP1.
+# pool1 mark BEFORE delegator-D enters — the base of the delta at CP1.
 SNAP_D_BASE=$(stake_snapshot_json "$LD_CARDANO_BP_SOCK" "$POOL1_ID")
 POOL1_MARK_BASE=$(snap_pool "$SNAP_D_BASE" "$POOL1_HEX" mark)
 
@@ -724,10 +722,10 @@ R_POOL2=$(( E_START + 2 ))
 F_RET=$(( E_START + 2 ))
 
 # -- fund delegator-D with an EXACT, known amount from the genesis funding
-# wallet (NOT from D's own balance), so pool1's stake-snapshot delta at CP1
-# can be asserted exactly. --
+# wallet (NOT from D's own balance), so D's stake in the snapshot at CP1 can be
+# asserted exactly. --
 FUND_D=100000000000000
-FU=$(utxo_funding)
+FU=$(utxo_funding "$(( FUND_D + 1000000000 ))")
 if [ -n "$FU" ]; then
     TXIN="${FU%%|*}"; FADDR="${FU##*|}"
     if cardano-cli conway transaction build --testnet-magic "$LD_MAGIC" --socket-path "$SOCK" \
@@ -898,21 +896,32 @@ else
     seg_note pool3 retire-and-dereg "SKIPPED — pool3 registration did not succeed"
 fi
 
+# The schedule below counts from E_START, so all of the certificates above must
+# have been sent in that epoch.
+E_NOW=$(cur_epoch)
+if [ "$E_NOW" = "$E_START" ]; then
+    seg_ok setup early-certs "all early certs were submitted in epoch $E_START"
+else
+    seg_bad setup early-certs "the early certs took until epoch $E_NOW, E_START is $E_START: the schedule does not hold"
+fi
+
 # ═══════════════════════════════════════════════════════════════════════════
 step "9. [CP1, epoch E_START+1] tracker + pool2 cancel cert"
 # ═══════════════════════════════════════════════════════════════════════════
 wait_until_epoch "$(( E_START + 1 ))"
 tracker_checkpoint cp1 in out out
 MARK_CP1=$(snap_pool "$(stake_snapshot_json "$LD_CARDANO_BP_SOCK" "$POOL1_ID")" "$POOL1_HEX" mark)
-if [ -n "$MARK_CP1" ] && [ "$MARK_CP1" != "null" ] && [ -n "$POOL1_MARK_BASE" ] && [ "$POOL1_MARK_BASE" != "null" ]; then
-    DELTA=$(( MARK_CP1 - POOL1_MARK_BASE ))
-    if [ "$DELTA" -eq "$FUND_D" ]; then
-        seg_ok tracker cp1-delta-exact "pool1 mark increased by EXACTLY delegator-D's funded amount: $DELTA"
-    else
-        seg_bad tracker cp1-delta-exact "pool1 mark delta $DELTA != expected $FUND_D"
-    fi
+if V=$(cp1_delta_verdict "$FUND_D" "$POOL1_MARK_BASE" "$MARK_CP1"); then
+    seg_ok tracker cp1-delta "$V"
 else
-    seg_note tracker cp1-delta-exact "could not compute delta (base='$POOL1_MARK_BASE' now='$MARK_CP1')"
+    seg_bad tracker cp1-delta "$V"
+fi
+if V=$(cp1_stake_verdict "$FUND_D" \
+        "$(ls_snap_stake "$(ledger_state_json "$LD_DUGITE_BP_SOCK")" pstakeMark "$D_HASH")" \
+        "$(ls_snap_stake "$(ledger_state_json "$LD_CARDANO_BP_SOCK")" pstakeMark "$D_HASH")"); then
+    seg_ok tracker cp1-stake-exact "$V"
+else
+    seg_bad tracker cp1-stake-exact "$V"
 fi
 
 # segment (d): cancel pool2's retirement — one epoch of margin before its
