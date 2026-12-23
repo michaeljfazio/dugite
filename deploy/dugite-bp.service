@@ -56,9 +56,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10
 
-# Time for a clean stop before systemd's SIGKILL: up to 90 s to leave the run
-# loop, 30 s to flush the ChainDB and 120 s to save the ledger snapshot. After a
-# SIGKILL the next start checks every stored block.
+# Time for a clean stop before systemd's SIGKILL. The node ends a stop that is
+# stuck by itself, after 250 s at most; one that gets on needs the time it takes
+# to save the ledger. After a SIGKILL the next start may check every stored block,
+# and a ledger replay loses what it did since its last snapshot (up to 30 min).
 TimeoutStopSec=300
 
 # Many concurrent N2N sockets — keep headroom well above the 1024 default

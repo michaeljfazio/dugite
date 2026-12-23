@@ -462,6 +462,15 @@ struct HashingWriter<'a, W: std::io::Write> {
     bytes_written: u64,
 }
 
+static BYTES_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes this process has moved so far for the two halves of a save: those of the
+/// UTxO store's runs, its flushes and compactions, and those of ledger snapshot files. A
+/// save that is still going on is included: as long as this grows, it gets on.
+pub fn save_progress() -> u64 {
+    BYTES_WRITTEN.load(std::sync::atomic::Ordering::Relaxed) + dugite_lsm::timing::run_bytes_moved()
+}
+
 impl<'a, W: std::io::Write> std::io::Write for HashingWriter<'a, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buf)?;
@@ -469,6 +478,7 @@ impl<'a, W: std::io::Write> std::io::Write for HashingWriter<'a, W> {
         // writer — partial writes must not double-hash the prefix.
         self.hasher.update(&buf[..n]);
         self.bytes_written += n as u64;
+        BYTES_WRITTEN.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
 
@@ -1500,6 +1510,20 @@ mod tests {
         write(&state);
         let new = SnapshotMeta::read_own(&path).unwrap().expect("sidecar");
         assert!(new.describes(&path).unwrap());
+    }
+
+    #[test]
+    fn a_save_counts_the_bytes_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let view = LedgerStateSnapshot::from(&state);
+        let path = dir.path().join("ledger-snapshot.bin");
+        let before = save_progress();
+        let total =
+            LedgerState::write_snapshot_view_to_path(&view, &path, SnapshotBackend::DugiteMem)
+                .unwrap();
+        // All but the header. Other tests may save at the same time.
+        assert!(save_progress() - before >= total - 37);
     }
 
     #[test]

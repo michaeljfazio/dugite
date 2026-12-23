@@ -18,6 +18,20 @@ use std::time::Duration;
 /// followed is logged at INFO.
 pub const SLOW: Duration = Duration::from_secs(1);
 
+static RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of whole runs that every tree of the process has written, or read for a
+/// compaction or an open, page by page. A flush or a compaction that is still going on
+/// is counted as far as it has got: while this grows, it gets on.
+pub fn run_bytes_moved() -> u64 {
+    RUN_BYTES.load(Ordering::Relaxed)
+}
+
+/// Count a page of a run.
+pub(crate) fn moved(bytes: usize) {
+    RUN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+}
+
 /// Count and durations of one kind of work, in microseconds.
 #[derive(Debug, Default)]
 pub struct Timing {

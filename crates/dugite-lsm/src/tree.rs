@@ -1220,6 +1220,20 @@ mod tests {
         (dir, tree)
     }
 
+    /// Saving a snapshot writes the memtable, and the bytes of that are counted.
+    #[test]
+    fn a_snapshot_counts_the_bytes_it_writes() {
+        let (_dir, mut tree) = temp_tree();
+        let value = Value::from([7; 100]);
+        for key in 0..20u8 {
+            tree.insert(&Key::from([key]), &value).unwrap();
+        }
+        // Other tests may write at the same time.
+        let before = crate::timing::run_bytes_moved();
+        tree.save_snapshot("one", "label").unwrap();
+        assert!(crate::timing::run_bytes_moved() - before >= 20 * 100);
+    }
+
     #[test]
     fn test_basic_insert_get() {
         let (_dir, mut tree) = temp_tree();

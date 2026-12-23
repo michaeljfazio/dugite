@@ -100,6 +100,7 @@ impl SsTableReader {
             }
 
             pages.push(Page::decode(&buf)?);
+            crate::timing::moved(buf.len());
 
             // Advance to next page boundary (rounded up to page_size alignment)
             let actual_size = buf.len().max(self.page_size);

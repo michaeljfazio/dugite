@@ -58,6 +58,7 @@ pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
 pub(crate) mod start_era;
 pub(crate) mod start_point;
+mod stop_limits;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 pub(crate) mod topology_roots;
@@ -359,17 +360,6 @@ const FETCHED_BLOCKS_CHANNEL_CAP: usize = 4096;
 /// dropping GSM events via try_send in the ChainSync task.
 const GSM_EVENT_CHANNEL_CAP: usize = 4096;
 
-/// #760: hard deadline for the main run loop to BREAK after a shutdown signal or
-/// a halt, after which an independent watchdog force-exits the
-/// process. Bounds the SIGTERM-to-exit latency so a sync wedge (e.g. the
-/// genesis CSJ-far-ahead loop) can never leave the node un-stoppable: a
-/// wedged node once ignored SIGTERM for 1h42m, forcing a SIGKILL that risks
-/// ImmutableDB/LSM corruption. The watchdog only fires if the loop has NOT
-/// broken (i.e. never reached the already-bounded post-loop drain), so a
-/// healthy slow drain is never killed. Override via
-/// `DUGITE_SHUTDOWN_DEADLINE_SECS`. A SECOND signal forces immediate exit.
-const SHUTDOWN_LOOP_BREAK_DEADLINE: Duration = Duration::from_secs(90);
-
 /// Sets the flag when it is dropped.
 struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
 
@@ -380,7 +370,9 @@ impl Drop for SetOnDrop {
 }
 
 /// End the process when the run loop has not broken `deadline` after `shutdown`
-/// was set, by a signal or by a halt.
+/// was set, by a signal or by a halt. Time in which the startup replay or a save of a
+/// ledger snapshot gets on does not count (`stop_limits`): ending it would throw away
+/// what the replay has done.
 ///
 /// Independent of the run loop, so a wedged one that holds the ledger or
 /// ChainDB lock (e.g. genesis CSJ-far-ahead, #760) cannot starve it: such a loop
@@ -392,16 +384,18 @@ async fn exit_if_loop_is_stuck(
     mut shutdown: watch::Receiver<bool>,
     loop_broken: Arc<std::sync::atomic::AtomicBool>,
     deadline: Duration,
+    metrics: Arc<crate::metrics::NodeMetrics>,
 ) {
     if shutdown.wait_for(|stop| *stop).await.is_err() {
         return;
     }
-    tokio::time::sleep(deadline).await;
+    stop_limits::until_stuck(deadline, metrics).await;
     if !loop_broken.load(std::sync::atomic::Ordering::Acquire) {
         error!(
             deadline_secs = deadline.as_secs(),
-            "run loop did not break within the shutdown deadline (sync wedge?) — forcing exit \
-             to avoid an un-stoppable node; recovery uses the last periodic snapshot"
+            "run loop did not break, and nothing got on, within the shutdown deadline \
+             (sync wedge?) — forcing exit to avoid an un-stoppable node; recovery uses the \
+             last periodic snapshot"
         );
         std::process::exit(1);
     }
@@ -4982,11 +4976,12 @@ impl Node {
         let shutdown_deadline = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(SHUTDOWN_LOOP_BREAK_DEADLINE, Duration::from_secs);
+            .map_or(stop_limits::LOOP_BREAK, Duration::from_secs);
         tokio::spawn(exit_if_loop_is_stuck(
             shutdown_rx.clone(),
             loop_broken.clone(),
             shutdown_deadline,
+            self.metrics.clone(),
         ));
         #[cfg(unix)]
         {
@@ -5012,8 +5007,8 @@ impl Node {
                 }
                 shutdown_tx_clone.send(true).ok();
 
-                // A second signal within the deadline exits at once (operator
-                // escape hatch, matches cardano-node muscle memory).
+                // A second signal exits at once, however long the stop takes
+                // (operator escape hatch, matches cardano-node muscle memory).
                 tokio::select! {
                     _ = sigint.recv() => {
                         error!("second shutdown signal (SIGINT) — forcing immediate exit");
@@ -5023,7 +5018,6 @@ impl Node {
                         error!("second shutdown signal (SIGTERM) — forcing immediate exit");
                         std::process::exit(143);
                     }
-                    _ = tokio::time::sleep(shutdown_deadline) => {}
                 }
             });
         }
@@ -7778,7 +7772,7 @@ impl Node {
                     conn.shutdown().await;
                 });
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
+                    stop_limits::PEERS,
                     futures::future::join_all(shutdown_futs),
                 )
                 .await
@@ -7794,7 +7788,7 @@ impl Node {
 
         // Flush volatile blocks, persist ChainDB, and quiesce the snapshot
         // worker, with a timeout to prevent hanging on shutdown.
-        let shutdown_result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let shutdown_result = tokio::time::timeout(stop_limits::FLUSH, async {
             self.flush_chain_db_for_shutdown().await;
             // Snapshot worker quiescence (issue #695). Drop the sender
             // first so the worker's recv() returns None and it can
@@ -7828,7 +7822,7 @@ impl Node {
         // exit at +29 s with the save still running; recovery then fell back
         // to an older periodic snapshot + chunk replay). The write itself is
         // atomic (temp + rename), so a timeout here loses only restart speed,
-        // never integrity — but 120 s makes that practically unreachable.
+        // never integrity. It counts from the last byte written: a slow save goes on.
         // After a ledger halt the ledger is on a tip the chain has left. Saving
         // it would rotate the UTxO store's snapshots onto that tip and could
         // drop the older pair the next start recovers from. After a storage
@@ -7840,20 +7834,19 @@ impl Node {
             warn!("Skipping the shutdown snapshot: the node was halted");
             return Err(anyhow::anyhow!("{reason}"));
         }
-        let save_result = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            self.save_ledger_snapshot(),
-        )
-        .await;
-        match save_result {
+        let saved = tokio::select! {
+            () = self.save_ledger_snapshot() => true,
+            () = stop_limits::until_stuck(stop_limits::SAVE, self.metrics.clone()) => false,
+        };
+        match saved {
             // The save itself can fail, on a full disk for one: not a clean stop.
-            Ok(()) => match self.ledger_halted() {
+            true => match self.ledger_halted() {
                 Some(reason) => return Err(anyhow::anyhow!("{reason}")),
                 None => info!("Shutdown complete"),
             },
-            Err(_) => {
+            false => {
                 error!(
-                    "Final shutdown snapshot timed out after 120s, forcing exit \
+                    "Final shutdown snapshot made no progress for 120s, forcing exit \
                      (node will recover from the last periodic snapshot + chunk replay)"
                 );
                 std::process::exit(1);

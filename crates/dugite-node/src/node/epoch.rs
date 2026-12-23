@@ -524,6 +524,9 @@ impl Node {
                 self.metrics.inc_utxo_flush_failed();
                 return;
             }
+            // Half of the save is done: the time limit of the shutdown, the only
+            // caller, starts again here.
+            self.metrics.record_progress();
 
             let slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
             let utxo_count = ls.utxo.utxo_set.len();
