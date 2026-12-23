@@ -117,7 +117,17 @@ impl MuxChannel {
     /// The message is enqueued to the egress task, which will segment it into
     /// SDU-sized chunks and write them to the bearer. This may block if the
     /// egress channel is full (back-pressure from slow bearer writes).
+    ///
+    /// An empty message is an error: it would go out as an SDU without payload,
+    /// and the peer ends the connection for one (`decodeSDUHeader`, network-mux
+    /// 1.2.0.0 `Mux/Codec.hs` L70-83).
     pub async fn send(&self, msg: Vec<u8>) -> Result<(), MuxError> {
+        if msg.is_empty() {
+            return Err(MuxError::InvalidHeader {
+                protocol_id: self.protocol_id,
+                payload_len: 0,
+            });
+        }
         self.egress_tx
             .send((self.protocol_id, self.direction, Bytes::from(msg)))
             .await
@@ -287,6 +297,37 @@ mod tests {
             .unwrap(); // [1, 2, 3]
         let received = channel.recv().await.unwrap();
         assert_eq!(received, vec![0x83, 0x01, 0x02, 0x03]);
+    }
+
+    /// A peer ends the connection for an SDU without payload, so none is sent.
+    #[tokio::test]
+    async fn an_empty_message_is_refused_and_not_sent() {
+        let (egress_tx, mut egress_rx) = mpsc::channel(32);
+        let (_ingress_tx, ingress_rx) = mpsc::channel(32);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65536,
+            Arc::new(AtomicUsize::new(0)),
+        );
+
+        let refused = channel.send(vec![]).await;
+        assert!(
+            matches!(
+                refused,
+                Err(MuxError::InvalidHeader {
+                    protocol_id: 2,
+                    payload_len: 0
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(egress_rx.try_recv().is_err(), "nothing goes to the egress");
+
+        channel.send(vec![0x80]).await.unwrap();
+        assert_eq!(egress_rx.recv().await.unwrap().2.as_ref(), &[0x80]);
     }
 
     #[tokio::test]
