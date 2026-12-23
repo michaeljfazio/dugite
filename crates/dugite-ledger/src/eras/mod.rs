@@ -33,8 +33,6 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 /// Populated from conway-genesis.json at node startup.
 #[derive(Debug, Clone, Default)]
 pub struct ConwayGenesisInit {
-    /// Initial DRep registrations: (credential_hash, deposit_lovelace)
-    pub initial_dreps: Vec<(Hash28, u64)>,
     /// Initial committee members: (credential_hash_bytes, expiry_epoch)
     pub committee_members: Vec<([u8; 32], u64)>,
     /// Committee threshold as (numerator, denominator)
