@@ -23,6 +23,7 @@ pub(crate) mod connection_lifecycle;
 mod current_chain;
 pub(crate) mod epoch;
 pub(crate) mod failure_dump;
+mod fetch_mode;
 mod fetched_hashes;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
@@ -7334,6 +7335,7 @@ impl Node {
                         &in_flight_connects,
                     )
                     .await;
+                    let fetch_mode = self.fetch_mode().await;
                     let big_ledger_peer_requests_enabled: bool;
                     let mut actions = {
                         let pm = peer_manager.read().await;
@@ -7356,15 +7358,12 @@ impl Node {
                             .connection_lifecycle
                             .as_ref()
                             .and_then(|lc| lc.get_active_fetch_peer());
-                        // Drive hot-churn cadence from the catch-up signal:
+                        // Drive hot-churn cadence from the fetch mode:
                         // bulk-syncing (behind tip) churns faster
                         // (ChurnIntervalSyncSecs); caught-up uses
                         // ChurnIntervalNormalSecs. Mirrors Haskell's
                         // BulkSync/Deadline churn split.
-                        let at_tip = self
-                            .volatile_wal_sync_at_tip
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        governor.set_bulk_sync_mode(!at_tip);
+                        governor.set_bulk_sync_mode(fetch_mode.is_bulk());
                         big_ledger_peer_requests_enabled = self
                             .big_ledger_peer_requests_enabled(genesis_enabled, last_seen_gsm_state);
                         // #920: self-healing counterpart to the promotion-only
@@ -7540,9 +7539,7 @@ impl Node {
                                             debug!(
                                                 %addr,
                                                 fetchyness_bytes = pm.peer_fetchyness_bytes(&addr),
-                                                bulk_sync = !self
-                                                    .volatile_wal_sync_at_tip
-                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                                ?fetch_mode,
                                                 "governor demoting hot -> warm"
                                             );
                                         }
