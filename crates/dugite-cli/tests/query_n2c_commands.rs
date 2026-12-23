@@ -989,6 +989,14 @@ fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
     assert_eq!(prints_what_cardano_cli_prints(utxo), (25, 7));
 }
 
+/// `fixtures/n2c_utxo_eras.json`: a node from Shelley to Babbage. Each era has its own fields, and
+/// what it cannot have is refused.
+#[test]
+fn utxo_output_is_that_of_the_era_of_the_node() {
+    let eras = include_str!("fixtures/n2c_utxo_eras.json");
+    assert_eq!(prints_what_cardano_cli_prints(eras), (20, 13));
+}
+
 /// `fixtures/n2c_chained_replies.json`: commands that ask again with the first reply. A pool in the
 /// stake distribution of the pools has the DRep of its reward account.
 #[test]
@@ -1251,8 +1259,13 @@ fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
             .iter()
             .map(|arg| arg.as_str().unwrap())
             .collect();
+        // Conway, unless the case names the era of the node.
+        let era = match case["era"].as_u64() {
+            Some(era) => vec![0x82, 0x04, u8::try_from(era).unwrap()],
+            None => tip_fixture("era"),
+        };
         let mut script = vec![
-            (query_bytes("era"), tip_fixture("era")),
+            (query_bytes("era"), era),
             (bytes(&case["query"]), bytes(&case["reply"])),
         ];
         for next in case["then"].as_array().into_iter().flatten() {

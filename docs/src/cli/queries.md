@@ -88,6 +88,9 @@ The output is what cardano-cli prints. As JSON:
 }
 ```
 
+A node in an era before Babbage has no inline datum and no reference script, and before Alonzo no
+datum: these fields, and `NoDatum` in the text, are then left out.
+
 As text, without the address and the reference script:
 
 ```
