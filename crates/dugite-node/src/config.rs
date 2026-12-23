@@ -303,6 +303,49 @@ pub struct AcceptedConnectionsLimit {
     pub delay: f64,
 }
 
+/// Refuse a flat configuration whose `AcceptedConnectionsLimit` leaves a member out.
+///
+/// cardano-node 11.2.4 reads the flat form with ouroboros-network's instance
+/// (`POM.hs` L377, `v .:? "AcceptedConnectionsLimit"`; ouroboros-network 2.1.1.0
+/// `OrphanInstances.hs` L303-308):
+/// ```haskell
+/// parseJSON = withObject "AcceptedConnectionsLimit" $ \v ->
+///   AcceptedConnectionsLimit <$> v .: "hardLimit" <*> v .: "softLimit" <*> v .: "delay"
+/// ```
+/// so the key may be absent, but an object must give all three. An enveloped file
+/// may leave members to the defaults (cardano-config 2.2.3.0 `File/Network.hs`,
+/// `optionalFieldStrict`), and is not checked here.
+///
+/// A member counts as given under its older long name too, which dugite reads and
+/// cardano-node does not (the serde aliases of [`AcceptedConnectionsLimit`]).
+/// Anything that is not an object is left to the type's own error.
+fn require_every_accepted_connections_limit(doc: &serde_json::Value) -> Result<()> {
+    let Some(limit) = doc
+        .get("AcceptedConnectionsLimit")
+        .and_then(|v| v.as_object())
+    else {
+        return Ok(());
+    };
+    let missing: Vec<&str> = [
+        ("hardLimit", "acceptedConnectionsHardLimit"),
+        ("softLimit", "acceptedConnectionsSoftLimit"),
+        ("delay", "acceptedConnectionsDelay"),
+    ]
+    .into_iter()
+    .filter(|(name, older)| !limit.contains_key(*name) && !limit.contains_key(*older))
+    .map(|(name, _)| name)
+    .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "AcceptedConnectionsLimit does not give {}: in a flat configuration file it must \
+             give hardLimit, softLimit and delay, as cardano-node requires. (Leave the key \
+             out for the defaults; a cardano-config enveloped file may give some of them.)",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 impl Default for AcceptedConnectionsLimit {
     fn default() -> Self {
         Self {
@@ -1292,6 +1335,7 @@ impl NodeConfig {
             apply_role_defaults(&mut envelope.flat, role);
             let config: Self = serde_json::from_value(envelope.flat)
                 .context("Failed to read the enveloped configuration")?;
+            config.require_soft_limit_within_hard_limit()?;
             tracing::info!(
                 version = envelope.version,
                 min_node_version = envelope.min_node_version.as_deref().unwrap_or("-"),
@@ -1300,10 +1344,38 @@ impl NodeConfig {
             Ok(config)
         } else {
             apply_role_defaults(&mut doc, role);
+            require_every_accepted_connections_limit(&doc)?;
             let config: Self = serde_json::from_value(doc)?;
             config.require_genesis_files()?;
             Ok(config)
         }
+    }
+
+    /// Refuse an enveloped configuration whose soft limit of accepted connections is
+    /// above the hard one, defaults included (hard 512, soft 384).
+    ///
+    /// cardano-config 2.2.3.0 `Configuration.hs` L305-314, a `CheckError`:
+    /// ```haskell
+    /// ( "AcceptedConnectionsLimit's SoftLimit must be no greater than its HardLimit: the node "
+    ///     <> "starts delaying new connections at the soft limit and refuses them at the hard one" )
+    /// ( \nc -> let l = File.acceptedConnectionsLimitOf (networkConfiguration nc)
+    ///           in File.acceptedConnectionsSoftLimit l <= File.acceptedConnectionsHardLimit l )
+    /// ```
+    /// It is a check of the enveloped form only. cardano-node's flat reader
+    /// (`POM.hs` L377) has none, so a flat file with such limits starts there, and here.
+    fn require_soft_limit_within_hard_limit(&self) -> Result<()> {
+        let limit = self.accepted_connections_limit.unwrap_or_default();
+        if limit.soft_limit > limit.hard_limit {
+            anyhow::bail!(
+                "AcceptedConnectionsLimit: SoftLimit ({}) must be no greater than HardLimit \
+                 ({}), defaults included: the node starts delaying new connections at the \
+                 soft limit and refuses them at the hard one. cardano-node refuses this \
+                 configuration too",
+                limit.soft_limit,
+                limit.hard_limit
+            );
+        }
+        Ok(())
     }
 
     /// Refuse a configuration that names no genesis for one of the four eras
@@ -3225,6 +3297,124 @@ ConwayGenesisHash = "dd"
         });
         let enveloped = NodeConfig::from_document_for_role(doc, NodeRole::Relay).unwrap();
         assert!(enveloped.allow_non_public_ledger_peers);
+    }
+
+    fn enveloped_doc(limits: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "Version": 2,
+            "Configuration": {
+                "Network": { "AcceptedConnectionsLimit": limits },
+                "Protocol": {
+                    "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
+                    "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
+                    "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                }
+            }
+        })
+    }
+
+    /// ouroboros-network's `FromJSON AcceptedConnectionsLimit` asks for all three
+    /// members with `.:`, and cardano-node reads a flat file with it: a file that
+    /// leaves one out does not start there, and does not start here. The message
+    /// names what is missing.
+    #[test]
+    fn a_flat_file_must_give_every_member_of_the_accepted_connections_limit() {
+        let read = |limits: &str| {
+            NodeConfig::from_document_for_role(
+                flat_doc(&format!(r#", "AcceptedConnectionsLimit": {limits}"#)),
+                NodeRole::Relay,
+            )
+        };
+        for (limits, missing) in [
+            (r#"{ "hardLimit": 600 }"#, "softLimit, delay"),
+            (r#"{ "hardLimit": 600, "softLimit": 500 }"#, "delay"),
+            (r#"{ "softLimit": 500, "delay": 5 }"#, "hardLimit"),
+            (r#"{}"#, "hardLimit, softLimit, delay"),
+        ] {
+            let error = format!("{:#}", read(limits).expect_err(limits));
+            assert!(
+                error.contains(&format!(
+                    "AcceptedConnectionsLimit does not give {missing}:"
+                )),
+                "{limits}: {error}"
+            );
+        }
+
+        // All three, the key left out, and the older names are read as before.
+        let whole = read(r#"{ "hardLimit": 600, "softLimit": 500, "delay": 2.5 }"#).unwrap();
+        let limit = whole.accepted_connections_limit.unwrap();
+        assert_eq!((limit.hard_limit, limit.soft_limit), (600, 500));
+        assert!((limit.delay - 2.5).abs() < f64::EPSILON);
+        let absent = NodeConfig::from_document_for_role(flat_doc(""), NodeRole::Relay).unwrap();
+        assert!(absent.accepted_connections_limit.is_none());
+        let older = read(
+            r#"{ "acceptedConnectionsHardLimit": 300, "acceptedConnectionsSoftLimit": 250,
+                 "acceptedConnectionsDelay": 3 }"#,
+        )
+        .unwrap();
+        assert_eq!(older.accepted_connections_limit.unwrap().hard_limit, 300);
+    }
+
+    /// The flat reader of cardano-node has no check of soft against hard, so a flat
+    /// file with the soft limit above the hard one starts there, and here.
+    #[test]
+    fn a_flat_file_may_have_its_soft_limit_above_the_hard_one() {
+        let c = NodeConfig::from_document_for_role(
+            flat_doc(
+                r#", "AcceptedConnectionsLimit": { "hardLimit": 99, "softLimit": 384, "delay": 5 }"#,
+            ),
+            NodeRole::Relay,
+        )
+        .unwrap();
+        let limit = c.accepted_connections_limit.unwrap();
+        assert_eq!((limit.hard_limit, limit.soft_limit), (99, 384));
+    }
+
+    /// cardano-config's check of the enveloped form: the soft limit is no greater
+    /// than the hard one, with the defaults (512, 384) standing in for what the file
+    /// leaves out. Members may be left out there.
+    #[test]
+    fn an_enveloped_file_with_its_soft_limit_above_the_hard_one_is_refused() {
+        let read = |limits: serde_json::Value| {
+            NodeConfig::from_document_for_role(enveloped_doc(limits), NodeRole::Relay)
+        };
+        for (limits, soft, hard) in [
+            // The default soft limit, 384, is above this hard limit.
+            (serde_json::json!({ "HardLimit": 99 }), 384, 99),
+            // The default hard limit, 512, is below this soft limit.
+            (serde_json::json!({ "SoftLimit": 513 }), 513, 512),
+            (
+                serde_json::json!({ "HardLimit": 3, "SoftLimit": 4, "Delay": 1 }),
+                4,
+                3,
+            ),
+        ] {
+            let error = format!("{:#}", read(limits.clone()).expect_err("refused"));
+            assert!(
+                error.contains(&format!(
+                    "SoftLimit ({soft}) must be no greater than HardLimit ({hard})"
+                )),
+                "{limits}: {error}"
+            );
+        }
+
+        // Equal limits, a file that gives only some members, and none at all.
+        for limits in [
+            serde_json::json!({ "HardLimit": 384 }),
+            serde_json::json!({ "SoftLimit": 512 }),
+            serde_json::json!({ "HardLimit": 3, "SoftLimit": 2, "Delay": 1 }),
+            serde_json::json!({ "Delay": 9 }),
+            serde_json::json!({}),
+        ] {
+            read(limits.clone()).unwrap_or_else(|e| panic!("{limits}: {e:#}"));
+        }
+        let plain = serde_json::json!({
+            "Version": 2,
+            "Configuration": { "Protocol": enveloped_doc(serde_json::json!({}))
+                ["Configuration"]["Protocol"].clone() }
+        });
+        NodeConfig::from_document_for_role(plain, NodeRole::Relay).unwrap();
     }
 
     /// `hasProtocolFile`: any protocol file makes the node a block producer.
