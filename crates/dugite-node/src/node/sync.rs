@@ -569,26 +569,27 @@ impl Node {
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
         // A rollback across a protocol-parameter change changes the mempool's capacity.
-        self.refresh_mempool_capacity().await;
+        self.mempool_follows_the_ledger().await;
         rolled_back
     }
 
-    /// Set the mempool's capacity from the ledger's protocol parameters and era
-    /// (`computeMempoolCapacity`, which Haskell evaluates on every ledger state the mempool
-    /// syncs with). Called at startup, in the mempool's sync after every block applied, and
+    /// Set the mempool's slot from the ledger's tip, and its capacity from the ledger's protocol
+    /// parameters and era (`computeMempoolCapacity`), both of which Haskell takes from every
+    /// ledger state the mempool syncs with. Called at startup, in the mempool's sync after every block applied, and
     /// after every rollback.
     ///
     /// As in Haskell the parameters are those of the ledger ticked to the next slot
     /// ([`super::forge_snapshot::mempool_params`]): a change that takes effect at an epoch
     /// boundary is seen from the last slot of the old epoch on.
-    pub(crate) async fn refresh_mempool_capacity(&self) {
+    pub(crate) async fn mempool_follows_the_ledger(&self) {
         // One snapshot: the era is read under the ledger guard (the lock order is ledger, then
         // era history), so the parameters and the era the capacity is computed from belong
         // together.
         let ls = self.ledger_state.read().await;
         let era = self.era_history.read().await.current_era();
         let (params, era) = super::forge_snapshot::mempool_params(&ls, era);
-        self.mempool.update_capacity_from_params(&params, era);
+        let slot = super::forge_snapshot::mempool_slot(&ls.tip.point);
+        self.mempool.follow_ledger(slot.0, &params, era);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger

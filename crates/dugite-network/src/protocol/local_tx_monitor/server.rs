@@ -50,12 +50,9 @@ pub struct LocalTxMonitorServer;
 
 impl LocalTxMonitorServer {
     /// Run the LocalTxMonitor server loop.
-    ///
-    /// `current_slot` provides the current slot number for MsgAcquired responses.
     pub async fn run<M: MempoolProvider>(
         channel: &mut MuxChannel,
         mempool: &M,
-        current_slot: impl Fn() -> u64 + Send,
     ) -> Result<(), ProtocolError> {
         let mut snapshot: Option<MonitorSnapshot> = None;
 
@@ -86,14 +83,13 @@ impl LocalTxMonitorServer {
                     // The mempool has no way to wait for a change, so look for one
                     // every `AWAIT_POLL`. If the client goes, the connection ends
                     // this task.
-                    let (snap, slot) = loop {
+                    let snap = loop {
                         if snapshot.is_some() {
                             tokio::time::sleep(AWAIT_POLL).await;
                         }
-                        let slot = current_slot();
                         let snap = mempool.snapshot();
                         let same = snapshot.as_ref().is_some_and(|had: &MonitorSnapshot| {
-                            had.slot == slot
+                            had.slot == snap.slot
                                 && had.tx_hashes.len() == snap.tx_hashes.len()
                                 && had
                                     .tx_hashes
@@ -102,7 +98,7 @@ impl LocalTxMonitorServer {
                                     .all(|(had, now)| had.as_slice() == now.as_ref() as &[u8])
                         });
                         if !same {
-                            break (snap, slot);
+                            break snap;
                         }
                     };
 
@@ -124,7 +120,7 @@ impl LocalTxMonitorServer {
                         charged_bytes: snap.charged_bytes,
                         capacity_bytes: snap.capacity_bytes,
                         next_tx_index: 0,
-                        slot,
+                        slot: snap.slot,
                     });
 
                     // Send MsgAcquired(slot)
@@ -132,7 +128,7 @@ impl LocalTxMonitorServer {
                     let mut enc = Encoder::new(&mut buf);
                     enc.array(2).expect("infallible");
                     enc.u64(TAG_ACQUIRED).expect("infallible");
-                    enc.u64(slot).expect("infallible");
+                    enc.u64(snap.slot).expect("infallible");
                     channel.send(buf).await.map_err(ProtocolError::from)?;
                 }
                 TAG_RELEASE => {
@@ -346,6 +342,7 @@ mod tests {
         txs: MockTxs,
         /// Capacity in transactions.
         cap: usize,
+        slot: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl MockMempool {
@@ -353,6 +350,7 @@ mod tests {
             Self {
                 txs: MockTxs::default(),
                 cap,
+                slot: Arc::new(10.into()),
             }
         }
 
@@ -365,6 +363,7 @@ mod tests {
             Self {
                 txs: Arc::new(std::sync::Mutex::new(map)),
                 cap,
+                slot: Arc::new(10.into()),
             }
         }
     }
@@ -439,18 +438,15 @@ mod tests {
             self.cap * MOCK_BYTES_PER_CAP_UNIT + MOCK_CAP_BYTES_EXTRA
         }
         fn snapshot(&self) -> MempoolSnapshot {
+            // Not in the literal: a guard there is held to its end, and the next would wait.
+            let tx_hashes = self.tx_hashes_ordered();
             MempoolSnapshot {
-                tx_count: self.txs.lock().unwrap().len(),
+                tx_count: tx_hashes.len(),
                 total_bytes: self.total_bytes(),
                 charged_bytes: self.charged_bytes(),
                 capacity_bytes: self.capacity_bytes(),
-                tx_hashes: self
-                    .txs
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .map(|k| Hash::from_bytes(*k))
-                    .collect(),
+                slot: self.slot.load(std::sync::atomic::Ordering::SeqCst),
+                tx_hashes,
             }
         }
     }
@@ -543,11 +539,10 @@ mod tests {
     async fn acquire_returns_acquired_with_slot() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let mempool = MockMempool::new(100);
-        let current_slot = 42u64;
+        mempool.slot.store(42, std::sync::atomic::Ordering::SeqCst);
 
-        let handle = tokio::spawn(async move {
-            LocalTxMonitorServer::run(&mut channel, &mempool, || current_slot).await
-        });
+        let handle =
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Send MsgAcquire (tag 1).
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -572,16 +567,13 @@ mod tests {
     /// state changes: by its txs, or by its slot alone (`isSameSnapshot`).
     #[tokio::test(start_paused = true)]
     async fn await_acquire_waits_for_another_snapshot() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::Ordering;
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let mempool = MockMempool::with_txs(vec![([1; 32], vec![0xAA])], 100);
         let txs = mempool.txs.clone();
-        let slot = Arc::new(AtomicU64::new(10));
-        let slot_now = slot.clone();
-        let handle = tokio::spawn(async move {
-            let slot = || slot_now.load(Ordering::SeqCst);
-            LocalTxMonitorServer::run(&mut channel, &mempool, slot).await
-        });
+        let slot = mempool.slot.clone();
+        let handle =
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
         let acquired = |slot: u8| vec![0x82, 0x02, slot];
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
         assert_eq!(recv_raw(&mut egress_rx).await, acquired(10));
@@ -651,9 +643,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
         let _ = recv_raw(&mut egress_rx).await;
@@ -681,9 +671,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
         let _ = recv_raw(&mut egress_rx).await;
@@ -704,9 +692,10 @@ mod tests {
             let tx_hash = [0xCC; 32];
             let mempool = MockMempool::with_txs(vec![(tx_hash, vec![0x01])], 100);
             let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-            let handle = tokio::spawn(async move {
-                LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await
-            });
+            let handle =
+                tokio::spawn(
+                    async move { LocalTxMonitorServer::run(&mut channel, &mempool).await },
+                );
 
             send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
             let _ = recv_raw(&mut egress_rx).await;
@@ -726,9 +715,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire snapshot.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -755,9 +742,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -792,9 +777,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -853,9 +836,7 @@ mod tests {
         let mempool = MockMempool::new(100);
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 0).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         send_raw(&ingress_tx, encode_tag_only(TAG_RELEASE)).await;
 
@@ -878,9 +859,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -913,9 +892,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -952,9 +929,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -980,15 +955,10 @@ mod tests {
         // Both MsgAcquire and MsgAwaitAcquire share tag 1.
         let mempool = MockMempool::with_txs(vec![([0x01; 32], vec![0xAA])], 100);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let slot = Arc::new(std::sync::atomic::AtomicU64::new(10));
-        let slot_ref = slot.clone();
+        let slot = mempool.slot.clone();
 
-        let handle = tokio::spawn(async move {
-            LocalTxMonitorServer::run(&mut channel, &mempool, move || {
-                slot_ref.load(std::sync::atomic::Ordering::SeqCst)
-            })
-            .await
-        });
+        let handle =
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // First acquire at slot 10.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -1019,9 +989,7 @@ mod tests {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Send MsgNextTx without acquiring first.
         send_raw(&ingress_tx, encode_tag_only(TAG_NEXT_TX)).await;
@@ -1042,9 +1010,7 @@ mod tests {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Send MsgHasTx without acquiring first.
         send_raw(&ingress_tx, encode_has_tx(&[0xAA; 32])).await;
@@ -1063,9 +1029,7 @@ mod tests {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Send MsgGetSizes without acquiring first.
         send_raw(&ingress_tx, encode_tag_only(TAG_GET_SIZES)).await;
@@ -1086,9 +1050,7 @@ mod tests {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Send a message with an unknown tag (99).
         send_raw(&ingress_tx, encode_tag_only(99)).await;
@@ -1112,9 +1074,7 @@ mod tests {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         send_raw(&ingress_tx, encode_tag_only(TAG_DONE)).await;
         let result = handle.await.unwrap();
@@ -1139,9 +1099,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 10).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // Acquire.
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
@@ -1189,9 +1147,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle =
-            tokio::spawn(
-                async move { LocalTxMonitorServer::run(&mut channel, &mempool, || 55).await },
-            );
+            tokio::spawn(async move { LocalTxMonitorServer::run(&mut channel, &mempool).await });
 
         // 1. Acquire
         send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;

@@ -526,6 +526,8 @@ pub struct Mempool {
     /// [`Mempool::snapshot`] holds it for reading while it reads the pool, so no sync begins
     /// under it. Taken before every other lock of the pool's contents.
     before_sync: RwLock<Option<MempoolSnapshot>>,
+    /// The slot txs are judged at (`isSlotNo`), written with the capacity.
+    slot: AtomicU64,
     /// Advanced whenever the pool's (tx count, total bytes) can have changed by a removal: a tx
     /// leaves it (a block, an expiry, a revalidation, a rollback drain). A submitter waiting
     /// for room parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`,
@@ -659,6 +661,7 @@ impl Mempool {
             state: Arc::new(tokio::sync::Mutex::new(())),
             sync_open: AtomicBool::new(false),
             before_sync: RwLock::new(None),
+            slot: AtomicU64::new(0),
             room: tokio::sync::watch::channel(0).0,
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
@@ -2369,6 +2372,20 @@ impl Mempool {
         }
     }
 
+    /// Take the slot and the capacity from the ledger the pool now follows: `slot` is the one
+    /// its txs are judged at, `pp` and `era` are that ledger's in this slot. No
+    /// [`Self::snapshot`] sees one without the other.
+    pub fn follow_ledger(
+        &self,
+        slot: u64,
+        pp: &dugite_primitives::protocol_params::ProtocolParameters,
+        era: dugite_primitives::era::Era,
+    ) {
+        let _no_snapshot = self.before_sync.write();
+        self.slot.store(slot, Ordering::SeqCst);
+        self.update_capacity_from_params(pp, era);
+    }
+
     /// Get a transaction's raw CBOR bytes (for LocalTxMonitor protocol)
     pub fn get_tx_cbor(&self, tx_hash: &TransactionHash) -> Option<Vec<u8>> {
         self.txs
@@ -2403,9 +2420,10 @@ impl Mempool {
     /// or removed: a hash whose entry is gone by the time it is read is left out of every
     /// field.
     ///
-    /// The capacity (Haskell's `getCapacity`) belongs to that set. `recvMsgAcquire` reads both
-    /// in one STM transaction (ouroboros-consensus 5.5.0.0 `LocalTxMonitor/Server.hs` L39-42),
-    /// and a sync replaces both with one write of the state (`Impl/Common.hs` L500-512). Here a
+    /// The slot and the capacity (Haskell's `getCapacity`) belong to that set. `recvMsgAcquire`
+    /// reads them in one STM transaction (ouroboros-consensus 5.5.0.0
+    /// `LocalTxMonitor/Server.hs` L39-42), and a sync replaces them all with one write of the
+    /// state (`Impl/Common.hs` L500-512). Here a
     /// sync changes the pool step by step, so while a [`SyncWindow`] is open the answer is the
     /// pool from before it: an acquire is wholly before a sync or wholly after it. (Haskell's
     /// reader waits for a sync that holds the state, this one is answered as if it had come
@@ -2436,6 +2454,7 @@ impl Mempool {
             total_bytes,
             charged_bytes,
             capacity_bytes: usize::try_from(self.capacity_measure().bytes).unwrap_or(usize::MAX),
+            slot: self.slot.load(Ordering::SeqCst),
             tx_hashes,
         }
     }
@@ -2739,6 +2758,8 @@ pub struct MempoolSnapshot {
     pub charged_bytes: usize,
     /// Haskell's `txMeasureByteSize capacity`: the byte capacity when the snapshot was taken.
     pub capacity_bytes: usize,
+    /// Haskell's `snapshotSlotNo`: the slot the pool judged its txs at.
+    pub slot: u64,
     pub tx_hashes: Vec<TransactionHash>,
 }
 
@@ -2831,6 +2852,7 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
             total_bytes: snap.total_bytes,
             charged_bytes: snap.charged_bytes,
             capacity_bytes: snap.capacity_bytes,
+            slot: snap.slot,
             tx_hashes: snap.tx_hashes,
         }
     }

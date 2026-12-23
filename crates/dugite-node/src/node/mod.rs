@@ -3671,7 +3671,7 @@ impl Node {
             ..MempoolConfig::default()
         }));
         // `--mempool-max-bytes` is cardano-node's `MempoolCapacityBytesOverride`; the capacity
-        // itself is set from the ledger's protocol parameters (`refresh_mempool_capacity`).
+        // itself is set from the ledger's protocol parameters (`mempool_follows_the_ledger`).
         mempool.set_capacity_override(args.mempool_max_bytes);
         // `rnMempoolTimeoutConfig = Just ..` (cardano-node 11.2.4 `Run.hs` L411-415): the
         // validation timeouts are always on in the node, 1 / 1.5 / 5 seconds unless configured.
@@ -5330,7 +5330,6 @@ impl Node {
             let n2c_network_magic = self.network_magic;
             let n2c_query_handler = self.query_handler.clone();
             let n2c_mempool = self.mempool.clone();
-            let n2c_ledger = self.ledger_state.clone();
             let n2c_metrics = self.metrics.clone();
             // Build the block provider for LocalChainSync
             let n2c_block_provider = Arc::new(serve::ChainDBBlockProvider {
@@ -5466,7 +5465,6 @@ impl Node {
                                     let bp = n2c_block_provider.clone();
                                     let mp = n2c_mempool.clone();
                                     let tv = n2c_tx_validator.clone();
-                                    let ledger = n2c_ledger.clone();
                                     let metrics = conn_metrics.clone();
                                     let ann_rx = n2c_block_ann_tx.subscribe();
                                     let rb_rx = n2c_rollback_ann_tx.subscribe();
@@ -5486,7 +5484,7 @@ impl Node {
                                         #[cfg(test)]
                                         panics.in_connection();
                                         if let Err(e) = Self::handle_n2c_connection(
-                                            stream, magic, qh, bp, mp, tv, ledger, ann_rx,
+                                            stream, magic, qh, bp, mp, tv, ann_rx,
                                             rb_rx, metrics, queries,
                                         )
                                         .await
@@ -11719,9 +11717,9 @@ impl Node {
         // gave the state up to wait), only for one that is judging, and that one needs no
         // lock this task holds: the block's ledger write was released before this runs.
         let sync = self.mempool.begin_sync().await;
-        // The capacity changes with the tx set (`Impl/Common.hs` L500-512): a client that
-        // acquires a snapshot meanwhile sees neither.
-        self.refresh_mempool_capacity().await;
+        // The slot and the capacity change with the tx set (`Impl/Common.hs` L500-512): a
+        // client that acquires a snapshot meanwhile sees none of it.
+        self.mempool_follows_the_ledger().await;
         if !confirmed.is_empty() {
             self.mempool
                 .remove_txs_with_reason(confirmed, dugite_mempool::MempoolRemoveReason::Mined);
@@ -11839,7 +11837,6 @@ impl Node {
         block_provider: Arc<serve::ChainDBBlockProvider>,
         mempool: Arc<Mempool>,
         tx_validator: Arc<serve::LedgerTxValidator>,
-        ledger: Arc<RwLock<LedgerState>>,
         announcement_rx: tokio::sync::broadcast::Receiver<dugite_network::BlockAnnouncement>,
         rollback_rx: tokio::sync::broadcast::Receiver<RollbackAnnouncement>,
         metrics: Arc<crate::metrics::NodeMetrics>,
@@ -12078,12 +12075,10 @@ impl Node {
 
         // LocalTxMonitor server
         let ltm_mempool = mempool;
-        let ltm_ledger = ledger;
         let ltm_task = tokio::spawn(async move {
             if let Err(e) = protocol::local_tx_monitor::server::LocalTxMonitorServer::run(
                 &mut tm_ch,
                 ltm_mempool.as_ref(),
-                || serve::monitor_slot(&ltm_ledger),
             )
             .await
             {
@@ -15250,7 +15245,7 @@ impl Node {
     ) {
         // The mempool's capacity follows the ledger the node starts from (snapshot, import and
         // startup replay are behind us), before any client or peer can submit.
-        self.refresh_mempool_capacity().await;
+        self.mempool_follows_the_ledger().await;
         // Through the node constructor, which wires the mempool in: its Phase-2 generation is
         // the validator's admission stamp.
         let n2c_tx_validator = Arc::new(self.ledger_tx_validator());

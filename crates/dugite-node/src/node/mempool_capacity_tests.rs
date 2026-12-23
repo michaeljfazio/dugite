@@ -719,7 +719,7 @@ async fn the_capacity_is_that_of_the_next_slot() {
             let mut ls = h.node.ledger_state.write().await;
             let kept = std::mem::replace(&mut *ls, ledger());
             drop(ls);
-            h.node.refresh_mempool_capacity().await;
+            h.node.mempool_follows_the_ledger().await;
             *h.node.ledger_state.write().await = kept;
             h.node.mempool.capacity_measure()
         };
