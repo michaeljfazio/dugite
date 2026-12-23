@@ -16,6 +16,7 @@ pub(crate) mod kes_period_info;
 pub mod key;
 mod key_file;
 pub(crate) mod leadership;
+mod min_fee;
 pub mod node;
 pub(crate) mod op_cert_counter;
 pub mod ping;

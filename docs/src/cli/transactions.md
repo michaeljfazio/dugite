@@ -250,11 +250,21 @@ dugite-cli transaction calculate-min-fee \
   --protocol-params-file protocol-params.json
 ```
 
-The fee calculation accounts for:
+Output:
 
-- Base fee: `txFeeFixed + txFeePerByte * tx_size`
-- Script execution: `executionUnitPrices * total_ExUnits` for any Plutus witnesses
-- Reference script surcharge: CIP-0112 tiered fee for reference scripts (25KiB tiers, 1.2x multiplier per tier)
+```json
+{
+    "fee": 168449
+}
+```
+
+`--output-text` prints `168449 Lovelace` and `--output-yaml` prints `fee: 168449`. The fee is that of the transaction with `--witness-count` more key witnesses:
+
+- `txFeeFixed + txFeePerByte * size`
+- the execution units of the Plutus scripts at `executionUnitPrices`
+- the reference scripts: give their total size with `--reference-script-size`. The price per byte rises by a fifth every 25600 bytes.
+
+Use `--byron-witness-count` for inputs at Byron addresses. Each counts as 145 bytes, as in cardano-cli. The witness for an old Daedalus address with a derivation path is larger, so there the fee can be too low: add 44 lovelace (`txFeePerByte`) for each byte more. A protocol parameters file that lacks one of the values is refused. So is a file with a transaction of another era than Conway.
 
 To get the current protocol parameters:
 
