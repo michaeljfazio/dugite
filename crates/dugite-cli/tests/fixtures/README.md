@@ -1,12 +1,18 @@
 # Answers recorded from cardano-cli 11.7.0.0
 
-These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each names the version and git rev in its `cardano_cli` field. No dugite code took part in making them.
+These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each names the version and git rev in its `cardano_cli` field, except `n2c_gov_replies.json`, which is a bare list. No dugite code took part in making them.
 
 | File | Test |
 |---|---|
 | `kes_period_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `stake_address_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `n2c_gov_replies.json` | `query_n2c_commands.rs` |
+| `n2c_yaml_replies.json` | `query_n2c_commands.rs` |
+| `n2c_chained_replies.json` | `query_n2c_commands.rs` |
+| `n2c_ledger_peers.json` | `query_n2c_commands.rs` |
+| `n2c_committee_state/filters.json` | `query_n2c_commands.rs` |
+| `n2c_utxo_eras.json` | `query_n2c_commands.rs` |
+| `n2c_command_lines.json` | `query_n2c_commands.rs`, `query_tip.rs` |
 | `key_types/cardano-cli-11.7.json` | `key_types.rs` |
 | `script_data/cardano-cli-11.7.json` | `script_data.rs`, `datum_bytes.rs` |
 | `tx_outs/cardano-cli-11.7.json` | `tx_outs.rs` |
@@ -39,6 +45,21 @@ cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply
 `stdout`, `exit` and `out_file` are cardano-cli's own. `error` is its message without the call stack and the usage text.
 
 `n2c_gov_replies.json` is made the same way, for `gov-state`, `ratify-state`, `proposals`, `future-pparams`, `drep-state`, `pool-state` and `pool-params`: a list of the command's `args`, the plain `query`, the whole `reply` (`MsgResult`) and `stdout`, `null` where cardano-cli printed nothing and exited 1.
+
+These have the same fields, in a list `cases` beside `cardano_cli`:
+
+- `n2c_yaml_replies.json`: commands with `--output-yaml`, most with replies of the other files.
+- `n2c_chained_replies.json`: commands that ask again with the first reply. `then` has the later queries and replies.
+- `n2c_ledger_peers.json`: `ledger-peer-snapshot`, also with replies that cardano-cli refuses.
+- `n2c_committee_state/filters.json`: the query of `committee-state` for each selection of members. The reply is always that of `golden`.
+- `n2c_utxo_eras.json`: `utxo` for a node in the era with the hard-fork index `era`, from Shelley (1) to Babbage (5).
+
+`n2c_command_lines.json` holds what cardano-cli sent or wrote for a command line:
+
+- `acquire`: the acquire message on each of its two connections. The first one only finds out the era.
+- `utxo_sets`: the UTxO query for a node in each era, without `GetCBOR`. The tag 258 is there from Conway (6) on.
+- `tip`: the output for the replies in `n2c_tip_replies`, which dugite-node's encoder wrote. With `--out-file` stdout is `stdout_with_out_file` and the file was the same as `stdout`.
+- `protocol_parameters_out_file`: the same for a reply in `n2c_pparams_replies`. `out_file_is_stdout` says that the file was what is printed without the option.
 
 ## The files without a node
 

@@ -454,7 +454,17 @@ output needs a change:
 - `utxo` prints JSON. The table needs `--output-text`; its rows still begin with the transaction id,
   the index and the lovelace, but the columns are at other places and the datum is `NoDatum`,
   `DatumHash ...` or `Datum ...`. `--address`, `--tx-in` and `--whole-utxo` exclude each other;
-  `--tx-in` won silently before.
+  `--tx-in` won silently before. While a node is still in an era before Babbage, the JSON leaves out
+  the keys for inline datums and reference scripts, and before Alonzo all datum keys. They were `null`
+  before.
+- **`tip` and most other queries no longer write a line end after the last line of their JSON.** A
+  shell loop with `while read` loses that line: use `while read -r line || [ -n "$line" ]`, or read the
+  output with `jq`.
+- `drep-stake-distribution`, `ref-script-size` and others indent their JSON with four spaces instead
+  of two.
+- `--output-yaml` works in every query that has the option. Several refused it with an error.
+- `protocol-parameters --out-file` prints nothing on stdout. It printed
+  `Protocol parameters written to: ...`.
 - `tx-mempool` prints JSON. `next-tx` gives the id of the first transaction; before, it printed
   all of them with their CBOR. `tx-exists` now also works with a cardano-node: it sent the id
   without the era, which cardano-node cannot read.
@@ -463,7 +473,8 @@ output needs a change:
   `committeeSize`, `constitutionUrl` and `actionType` are gone.
 - `ratify-state` prints JSON instead of text, and `pool-params` the same JSON as `pool-state`.
 - `spo-stake-distribution` prints a list of `[pool, stake, DRep of its reward account or null]`
-  instead of an object from the pool to its stake.
+  instead of an object from the pool to its stake. The third entry is also `null` for a pool that is
+  retired.
 - `ledger-peer-snapshot` prints the pools with their stake and relays instead of the reply in hex, and
   refuses a reply that cardano-cli refuses.
 - `proposals` needs `--governance-action-tx-id` and `--governance-action-index` together.
