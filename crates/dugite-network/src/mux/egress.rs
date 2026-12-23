@@ -31,6 +31,7 @@
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{BearerError, MuxError};
 use crate::mux::segment::{current_timestamp, encode_header, Direction, SduHeader};
@@ -107,6 +108,7 @@ pub struct EgressTask {
     sdu_size: usize,
     /// Maximum bytes per write batch (e.g., 131072 for TCP).
     batch_size: usize,
+    close: CancellationToken,
 }
 
 impl EgressTask {
@@ -120,7 +122,14 @@ impl EgressTask {
             rx,
             sdu_size,
             batch_size,
+            close: CancellationToken::new(),
         }
+    }
+
+    /// End [`Self::run`] once `close` is cancelled and nothing is left queued.
+    pub fn with_close(mut self, close: CancellationToken) -> Self {
+        self.close = close;
+        self
     }
 
     /// Run the egress loop. Reads messages, segments into SDUs, batches writes.
@@ -271,7 +280,13 @@ impl EgressTask {
             }
 
             // ── Phase 2: no pending data — block for the next message ────
-            match self.rx.recv().await {
+            // `biased`: what is already queued goes out before a close is seen.
+            let next = tokio::select! {
+                biased;
+                next = self.rx.recv() => next,
+                () = self.close.cancelled() => None,
+            };
+            match next {
                 None => return Ok(()),
                 Some((pid, dir, data)) => {
                     pending = enqueue_message(&mut queues, &mut channel_bytes, (pid, dir), data);

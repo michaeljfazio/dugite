@@ -431,23 +431,31 @@ fn the_weight_of_each_shape_is_the_heap_it_holds() {
 /// Many distinct scripts of one shape, each on a transaction that is
 /// rejected, through the production validator at PV10 and PV11 (the two cache
 /// classes): the heap left on the thread stays within one class budget.
-/// Enough are sent to hold over twice the class budget were they all kept.
+/// Enough are sent to hold over twice the class budget were they all kept:
+/// decoded, also where this protocol version refuses the shape, so a cache
+/// that kept what it refuses would show.
 fn rejected_txs_leave_at_most_one_class_budget(shape: usize) {
     let (name, make) = SHAPES[shape];
     for pv in [10u64, 11] {
         let ((n, decoded, len), live) = on_fresh_thread(move || {
             let first = make(0);
             let len = first.len();
-            let held = Program::from_cbor_for_pv(&first, Some(pv as u32))
-                .map(|p| retained_bytes(&p.term).total())
-                .unwrap_or(0);
+            let weigh = |pv: u64| {
+                Program::from_cbor_for_pv(&first, Some(pv as u32))
+                    .ok()
+                    .map(|p| retained_bytes(&p.term).total())
+            };
+            // PV11 refuses the deep type; PV10 says what decoding it holds.
+            let held = weigh(pv)
+                .or_else(|| weigh(10))
+                .expect("every shape decodes at PV10");
             drop(first);
             // Enough to hold over two class budgets were they all kept.
             let n = (2 * CLASS_BUDGET + CLASS_BUDGET / 4)
-                .div_ceil(held.max(1))
+                .div_ceil(held)
                 .clamp(20, 2_000);
             assert!(
-                held == 0 || n * held >= 2 * CLASS_BUDGET,
+                n * held >= 2 * CLASS_BUDGET,
                 "{n} scripts of {held} B do not reach two budgets"
             );
             let mut decoded = 0;

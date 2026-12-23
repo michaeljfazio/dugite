@@ -169,7 +169,7 @@ fn the_dockerfile_builds_on_the_pinned_toolchain() {
     let versions = dockerfile_rust_versions(&text);
     assert_eq!(
         versions,
-        [channel.clone()],
+        std::slice::from_ref(&channel),
         "Dockerfile must have one `FROM rust:<version>-...` builder, on the \
          {channel} that rust-toolchain.toml pins"
     );

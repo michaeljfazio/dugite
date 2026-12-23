@@ -262,7 +262,12 @@ impl TestServer {
 
     async fn stop(self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.join).await;
+        match tokio::time::timeout(HANG_GUARD, self.join).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("server task failed: {e}"),
+            Ok(Err(e)) => panic!("server task panicked: {e}"),
+            Err(_) => panic!("server didn't shut down after the shutdown signal"),
+        }
     }
 }
 

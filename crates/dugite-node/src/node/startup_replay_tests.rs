@@ -112,8 +112,8 @@ pub(super) async fn extend(
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_after_a_spend_replays_the_volatile_block() {
     // Keep only k blocks volatile, so the maintenance pass below finalises
-    // the rest. nextest runs each test in its own process.
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    // the rest.
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -327,7 +327,7 @@ async fn crash_image_with_the_ledger_behind() -> (
     (u64, Hash32),
     Vec<(u64, Hash32, Vec<u8>)>,
 ) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;

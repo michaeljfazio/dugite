@@ -19,7 +19,7 @@ default:
 
 # Release build of every workspace target.
 build:
-    cargo build --release --all-targets
+    cargo build --release --workspace --all-targets
 
 # Run all workspace tests under nextest (matches CI).
 test:
@@ -27,11 +27,11 @@ test:
 
 # Run doc tests (nextest can't, so this stays cargo test).
 test-doc:
-    cargo test --doc
+    cargo test --workspace --doc
 
 # Lint with clippy; warnings are errors.
 clippy:
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # Apply rustfmt across the workspace.
 fmt:

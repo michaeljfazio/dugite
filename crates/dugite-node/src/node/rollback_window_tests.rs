@@ -172,7 +172,7 @@ async fn build_with(
     older_snapshot: bool,
     ledger_only_at_t1: bool,
 ) -> Chain {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -452,7 +452,7 @@ async fn c2_clean_restart_only_snapshot_starts_from_genesis_in_memory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn c3_same_epoch_snapshot_order() {
     let storage = lsm_storage();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -530,7 +530,7 @@ async fn adopt_paired_snapshot_repairs_missing_pool_deposits() {
     use std::sync::Arc;
 
     let storage = lsm_storage();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -681,7 +681,7 @@ fn snap_slot_of(p: &std::path::Path) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn c3b_finder_returns_newest_in_epoch() {
     let storage = lsm_storage();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -733,7 +733,7 @@ async fn c3b_finder_returns_newest_in_epoch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn c3c_finder_with_a_mainnet_shaped_epoch_number() {
     let storage = lsm_storage();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -787,7 +787,7 @@ async fn c3c_finder_with_a_mainnet_shaped_epoch_number() {
 /// scenario, but with `n_saves` periodic snapshots (one per block, all in the
 /// same epoch) before the crash instead of exactly one.
 async fn c7(storage: dugite_storage::StorageConfig, n_saves: usize) -> (bool, bool, bool) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -902,7 +902,7 @@ async fn c7_fork_below_startup_tip_in_memory_many_saves() {
 /// restart, the startup-tip block T2 (which spent B) is orphaned by T2'/T3'
 /// (which do not spend B), restart again, then an honest T4' spends B.
 async fn c8(storage: dugite_storage::StorageConfig, n_saves: usize) -> (bool, bool, bool) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -1041,7 +1041,7 @@ struct ChainK {
 
 /// [paired snapshot P] -> T1 (spends A) -> T2 .. Tn (empty), security param `k`.
 async fn build_k(storage: &dugite_storage::StorageConfig, k: u64, n: usize) -> ChainK {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, k, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -1345,7 +1345,7 @@ async fn e1_an_in_memory_database_reopened_with_lsm_migrates_and_replays() {
 /// (`handle_ledger_rollback`) on a real node, with a pooled tx so the pass runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_admitted() {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let storage = lsm_storage();
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;

@@ -35,5 +35,5 @@ fi
 echo "Pre-commit: checking formatting..."
 cargo fmt --all -- --check || { echo "ERROR: Run 'cargo fmt --all'"; exit 1; }
 echo "Pre-commit: building..."
-cargo build --all-targets || { echo "ERROR: Build failed."; exit 1; }
+cargo build --workspace --all-targets || { echo "ERROR: Build failed."; exit 1; }
 echo "Pre-commit: passed."
