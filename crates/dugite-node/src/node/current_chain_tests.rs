@@ -5,7 +5,7 @@
 
 use super::connection_lifecycle::tests::{
     candidate_of, has_candidate, in_genesis_state, ledger_moved_to, set_active_slots_and_csj,
-    stop_chainsync,
+    set_historicity_cutoff, stop_chainsync,
 };
 use super::connection_lifecycle::PeerFailureKind;
 use super::current_chain::CurrentChainCheck;
@@ -355,10 +355,11 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
 
 /// The peer's patience does not run while its header waits for our chain. When our
 /// chain ends that wait it runs again, also while the peer looks for the new
-/// intersection: a peer that is silent then is disconnected.
+/// intersection: a peer that is silent then is disconnected, before it has answered
+/// if it takes too long.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
-    for slow in [false, true] {
+    for (slow, silent) in [(false, false), (true, false), (false, true)] {
         let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
         // One and a half seconds of silence.
         in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, Some((3, 2)));
@@ -371,6 +372,11 @@ async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
         us.grow(100, 91 + K).await;
         ledger_moved_to(&us.lc, 91 + K);
         let offer = peer.offer().await;
+        if silent {
+            let end = us.ended().await;
+            assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+            continue;
+        }
         if slow {
             tokio::time::sleep(Duration::from_millis(1_200)).await;
         }
@@ -420,6 +426,69 @@ async fn the_replies_on_their_way_are_collected_first() {
             peer.has_none().await;
             let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
             assert_eq!(us.ended().await, end);
+        }
+    }
+}
+
+/// The peer's patience runs while those replies come, and none of them adds to it: a
+/// peer cannot hold its candidate where it is by answering slowly. `MsgAwaitReply`
+/// stops it until the client goes on from the new intersection, and counts as at any
+/// other time: the peer is idle, and refused if our chain is old.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_replies_on_their_way_use_up_the_patience() {
+    use GenesisSyncState::{CaughtUp, PreSyncing, Syncing};
+    const DEPTH: u64 = 9;
+    for (before, then, awaits, stays) in [
+        (Syncing, Syncing, false, false),
+        (CaughtUp, Syncing, false, false),
+        (CaughtUp, CaughtUp, false, true),
+        (Syncing, Syncing, true, true),
+        (CaughtUp, PreSyncing, true, false),
+    ] {
+        let case = format!("{before:?} {then:?} {awaits}");
+        let mut us = Us::at(100);
+        // One and a half seconds.
+        let states = in_genesis_state(&mut us.lc, before, Some((3, 2)));
+        if then == PreSyncing {
+            set_historicity_cutoff(&mut us.lc, 100);
+        }
+        let mut peer = us.follow_from(90).await;
+        peer.tip = 91 + DEPTH;
+        let mut last = Some(peer.header(91, Some(*hash(0, 90).as_bytes())).await);
+        for _ in 0..DEPTH {
+            peer.requested().await;
+        }
+        us.grow(100, 91 + K).await;
+        last = Some(peer.header(92, last).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        states.send_modify(|now| now.state = then);
+        if awaits {
+            peer.send(ChainSyncMessage::MsgAwaitReply).await;
+        }
+        let trickle = async {
+            for n in 93..=91 + DEPTH {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                last = Some(peer.header(n, last).await);
+            }
+            peer.offer().await
+        };
+        let (end, offer) = tokio::select! {
+            end = us.ended() => (Some(end), vec![]),
+            offer = trickle => (None, offer),
+        };
+        assert_eq!(end.is_none(), stays, "{case}: {end:?}");
+        if let Some(end) = end {
+            assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+        } else {
+            let idle = us.registry.get(&peer_addr()).unwrap().is_idling();
+            assert_eq!(idle, awaits, "{case}");
+            if then == Syncing {
+                // `nextStep` resumes the bucket, before the first message.
+                peer.found(offer[0].clone(), offer[0].clone()).await;
+                peer.requested().await;
+                let end = us.ended().await;
+                assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+            }
         }
     }
 }

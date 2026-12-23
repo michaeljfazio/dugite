@@ -29,7 +29,10 @@
 //! The ChainSync task arms a `sleep_until(empty_deadline)` select branch to
 //! catch peers that stop sending entirely (Haskell's leak thread analogue).
 
+use crate::gsm::{GenesisSyncState, GsmSnapshot};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Per-peer Limit on Patience bucket.
 #[derive(Debug)]
@@ -77,6 +80,20 @@ impl LopBucket {
         self.rate = rate as f64;
         self.level = self.capacity;
         self.as_of = now;
+    }
+
+    /// Follow the GSM (`cschOnGsmStateChanged`): active while it is `Syncing`, with
+    /// `params`, capacity and rate; none when the limit is turned off.
+    pub fn follow_gsm(
+        &mut self,
+        now: Instant,
+        state: GenesisSyncState,
+        params: Option<(u64, u64)>,
+    ) {
+        let syncing = state == GenesisSyncState::Syncing;
+        if let Some((capacity, rate)) = params.filter(|_| syncing != self.active) {
+            self.reconfigure(now, syncing, capacity, rate);
+        }
     }
 
     /// Settle the lazily-computed level to `now`.
@@ -171,6 +188,46 @@ impl LopBucket {
         }
         Some(now + Duration::from_secs_f64(self.level / self.rate))
     }
+}
+
+/// The bucket of a client that waits for its peer outside its main loop. Haskell runs
+/// the whole client against the bucket (`execAgainstBucket'`, `ChainSync/Client.hs`
+/// L378 in ouroboros-consensus 5.5.0.0), so its patience ends such a wait too.
+pub struct Patience<'a> {
+    pub bucket: &'a mut LopBucket,
+    pub gsm: watch::Receiver<GsmSnapshot>,
+    pub params: Option<(u64, u64)>,
+    pub peer_addr: SocketAddr,
+}
+
+impl Patience<'_> {
+    /// Wait for `reply`, until the bucket is empty.
+    pub async fn hold<T>(
+        &mut self,
+        reply: impl std::future::Future<Output = T>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(reply);
+        loop {
+            let now = Instant::now();
+            let state = self.gsm.borrow_and_update().state;
+            self.bucket.follow_gsm(now, state, self.params);
+            let empty_at = self.bucket.empty_deadline(now);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(empty_at.unwrap_or(now).into()),
+                    if empty_at.is_some() => return Err(empty_bucket(&self.peer_addr)),
+                reply = &mut reply => return Ok(reply),
+                Ok(()) = self.gsm.changed() => {}
+            }
+        }
+    }
+}
+
+/// `EmptyBucket`.
+pub fn empty_bucket(peer_addr: &SocketAddr) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ChainSync: {peer_addr} exhausted the Limit on Patience (EmptyBucket) — disconnecting"
+    )
 }
 
 #[cfg(test)]

@@ -8144,13 +8144,20 @@ pub(crate) mod tests {
         lc: &mut ConnectionLifecycleManager,
         state: crate::gsm::GenesisSyncState,
         patience: Option<(u64, u64)>,
-    ) {
+    ) -> tokio::sync::watch::Sender<crate::gsm::GsmSnapshot> {
         let snapshot = crate::gsm::GsmSnapshot {
             state,
             loe_slot: None,
         };
-        lc.gsm_snapshot_rx = tokio::sync::watch::channel(snapshot).1;
+        let (states, now) = tokio::sync::watch::channel(snapshot);
+        lc.gsm_snapshot_rx = now;
         lc.lop_params = patience;
+        states
+    }
+
+    /// Refuse messages about headers older than this, except in `CaughtUp`.
+    pub(crate) fn set_historicity_cutoff(lc: &mut ConnectionLifecycleManager, secs: u64) {
+        lc.historicity_cutoff_secs = Some(secs);
     }
 
     /// Ask the ChainSync client of `addr` to stop.

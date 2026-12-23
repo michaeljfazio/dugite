@@ -279,6 +279,11 @@ impl PeerChainState {
         self.idling.store(true, Ordering::Release);
     }
 
+    /// The client collects the replies on their way (`idlingStop` in `drainThePipe`).
+    pub fn stop_idling(&self) {
+        self.idling.store(false, Ordering::Release);
+    }
+
     /// Current idling flag.
     pub fn is_idling(&self) -> bool {
         self.idling.load(Ordering::Acquire)
