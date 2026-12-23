@@ -48,3 +48,7 @@ def test_expect_log_errors_and_sourced_files() -> None:
 
 def test_simultaneous_open_verdict() -> None:
     assert run_self_test("test-simultaneous-open.sh").count("ALL PASS") == 1
+
+
+def test_gsm_alone_verdict() -> None:
+    assert run_self_test("test-gsm-alone.sh").count("ALL PASS") == 1
