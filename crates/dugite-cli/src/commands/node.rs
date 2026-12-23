@@ -284,7 +284,7 @@ impl NodeCmd {
                     "kes_sk",
                     "KesSigningKey_ed25519_kes_2^6",
                     "KES Signing Key",
-                    &sk_bytes,
+                    &sk_bytes[..dugite_crypto::kes::KES_SECRET_KEY_SIZE],
                 )?;
                 write_key_file(
                     &verification_key_file,
@@ -320,7 +320,7 @@ impl NodeCmd {
                     "vrf_sk",
                     "VrfSigningKey_PraosVRF",
                     "VRF Signing Key",
-                    kp.secret_key(),
+                    &key_file::vrf_signing_key(kp.secret_key(), &kp.public_key),
                 )?;
                 write_key_file(
                     &verification_key_file,
@@ -902,9 +902,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&sk_path).unwrap()).unwrap();
         assert_eq!(vk_env["type"], "KesVerificationKey_ed25519_kes_2^6");
         assert_eq!(sk_env["type"], "KesSigningKey_ed25519_kes_2^6");
-        // vkey: 32 bytes → 5820; skey: 612 bytes (Sum6Kes) → 590264.
+        // vkey: 32 bytes → 5820; skey: 608 bytes (Sum6Kes) → 590260.
         assert!(vk_env["cborHex"].as_str().unwrap().starts_with("5820"));
-        assert!(sk_env["cborHex"].as_str().unwrap().starts_with("590264"));
+        assert!(sk_env["cborHex"].as_str().unwrap().starts_with("590260"));
     }
 
     #[test]
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(vk_env["type"], "VrfVerificationKey_PraosVRF");
         assert_eq!(sk_env["type"], "VrfSigningKey_PraosVRF");
         assert!(vk_env["cborHex"].as_str().unwrap().starts_with("5820"));
-        assert!(sk_env["cborHex"].as_str().unwrap().starts_with("5820"));
+        assert!(sk_env["cborHex"].as_str().unwrap().starts_with("5840"));
     }
 
     // ── NewCounter ───────────────────────────────────────────────────────────

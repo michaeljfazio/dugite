@@ -315,11 +315,10 @@ fn create_genesis_bundle(params: GenesisParams) -> Result<()> {
         )?;
         let delegate_hash = delegate_kp.vk_hash_hex();
 
-        // Delegate VRF key pair (Ed25519 used as placeholder; real VRF is VRF_VRF_VRF)
-        // cardano-cli uses VRF keys here; we generate Ed25519 as a stand-in since
-        // the VRF key format is compatible for genesis bundle purposes.
+        // Delegate VRF key pair. A VRF public key comes from its seed as an Ed25519 one does.
         let vrf_kp = KeyPair::generate();
-        let vrf_sk_cbor = hex::encode(simple_cbor_wrap(&vrf_kp.sk_bytes));
+        let vrf_sk = key_file::vrf_signing_key(&vrf_kp.sk_bytes, &vrf_kp.vk_bytes);
+        let vrf_sk_cbor = hex::encode(simple_cbor_wrap(&vrf_sk));
         let vrf_vk_cbor = hex::encode(simple_cbor_wrap(&vrf_kp.vk_bytes));
         write_envelope(
             &delegate_keys_dir.join(format!("{delegate_name}.vrf.skey")),
