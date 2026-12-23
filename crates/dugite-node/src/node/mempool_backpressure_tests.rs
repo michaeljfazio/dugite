@@ -258,11 +258,21 @@ async fn the_n2n_exchange_stays_legal_while_a_tx_waits_for_room() {
         }
         other => panic!("tx request: {other:?}"),
     }
+    // Sent ahead of the tx, so it acknowledges nothing.
+    match next_message(&mut egress, Duration::from_secs(10)).await {
+        Some(TxSubmissionMessage::MsgRequestTxIds {
+            blocking: false,
+            ack_count: 0,
+            ..
+        }) => {}
+        other => panic!("request behind the tx request: {other:?}"),
+    }
     send(TxSubmissionMessage::MsgReplyTxs(vec![(
         CONWAY as u8,
         peer_tx.clone(),
     )]))
     .await;
+    send(TxSubmissionMessage::MsgReplyTxIds(vec![])).await;
 
     // The pool has no room: the server holds the tx and asks for nothing, in particular it does
     // not acknowledge the id of a tx it has not handled.
@@ -664,11 +674,23 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
         }
         other => panic!("tx request: {other:?}"),
     }
+    match next_on(&mut cli_tx).await {
+        TxSubmissionMessage::MsgRequestTxIds {
+            blocking: false,
+            ack_count: 0,
+            ..
+        } => {}
+        other => panic!("request behind the tx request: {other:?}"),
+    }
     cli_tx
         .send(encode_message(&TxSubmissionMessage::MsgReplyTxs(vec![(
             CONWAY as u8,
             peer_tx.clone(),
         )])))
+        .await
+        .unwrap();
+    cli_tx
+        .send(encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![])))
         .await
         .unwrap();
 

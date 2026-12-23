@@ -144,7 +144,7 @@ pub enum TxAdmission {
 }
 
 /// TxSubmission2 protocol messages.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxSubmissionMessage {
     /// Protocol initialization (client → server, tag 6).
     MsgInit,

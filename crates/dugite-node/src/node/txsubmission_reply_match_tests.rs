@@ -264,15 +264,42 @@ impl Peer {
         }
     }
 
-    /// The server's `MsgRequestTxIds`: `(blocking, ack_count)`.
+    /// The server's next blocking `MsgRequestTxIds`, and how many ids it and the non-blocking
+    /// ones before it acknowledge. Those were sent behind a `MsgRequestTxs`; the peer has
+    /// nothing more to announce and says so.
     async fn expect_request_txids(&mut self) -> (bool, u16) {
-        match self.recv().await {
-            TxSubmissionMessage::MsgRequestTxIds {
-                blocking,
-                ack_count,
-                ..
-            } => (blocking, ack_count),
-            other => panic!("expected MsgRequestTxIds: {other:?}"),
+        let (requested, acked) = self.serve(&[]).await;
+        assert!(requested.is_empty(), "expected MsgRequestTxIds only");
+        (true, acked)
+    }
+
+    /// Answer the server until it blocks for new ids: a `MsgRequestTxs` with the `bodies` it
+    /// names, in the order of `bodies`. Returns every id requested and how many ids were
+    /// acknowledged.
+    async fn serve(&mut self, bodies: &[&(Id, Vec<u8>)]) -> (HashSet<Id>, u16) {
+        let mut requested = HashSet::new();
+        let mut acked = 0;
+        loop {
+            match self.recv().await {
+                TxSubmissionMessage::MsgRequestTxs(ids) => {
+                    let named = |id: &Id| ids.iter().any(|(_, r)| r == id);
+                    let named: Vec<_> = bodies.iter().copied().filter(|b| named(&b.0)).collect();
+                    self.reply(&named).await;
+                    requested.extend(ids.iter().map(|(_, id)| *id));
+                }
+                TxSubmissionMessage::MsgRequestTxIds {
+                    blocking,
+                    ack_count,
+                    ..
+                } => {
+                    acked += ack_count;
+                    if blocking {
+                        return (requested, acked);
+                    }
+                    self.announce(&[]).await;
+                }
+                other => panic!("unexpected server message {other:?}"),
+            }
         }
     }
 
@@ -299,14 +326,27 @@ impl Peer {
 
     /// The server tears the connection down: it sends nothing more and returns its error.
     async fn server_ends_with_error(mut self) -> ProtocolError {
-        let got = tokio::time::timeout(Duration::from_secs(20), self.egress.recv())
-            .await
-            .expect("the server reacts");
-        if let Some((_, _, bytes)) = got {
-            panic!(
-                "the server carried on instead of ending the connection: {:?}",
-                decode_message(bytes.as_ref())
+        // One request for ids can be there already, sent behind the one for the txs.
+        let mut ahead = 1;
+        while let Some((_, _, bytes)) =
+            tokio::time::timeout(Duration::from_secs(20), self.egress.recv())
+                .await
+                .expect("the server reacts")
+        {
+            let msg = decode_message(bytes.as_ref()).expect("a message");
+            let sent_ahead = matches!(
+                msg,
+                TxSubmissionMessage::MsgRequestTxIds {
+                    blocking: false,
+                    ack_count: 0,
+                    ..
+                }
             );
+            assert!(
+                sent_ahead && ahead > 0,
+                "the server carried on instead of ending the connection: {msg:?}"
+            );
+            ahead -= 1;
         }
         self.server
             .take()
@@ -336,15 +376,9 @@ async fn a_reply_omitting_the_first_requested_tx_convicts_nobody_and_admits_the_
     let (a, b, c) = (tx(0), tx(1), tx(2));
     let mut peer = Peer::start(&f).await;
     peer.announce(&[&a, &b, &c]).await;
-    assert_eq!(
-        peer.expect_request_txs().await,
-        HashSet::from([a.0, b.0, c.0])
-    );
-    peer.reply(&[&b, &c]).await;
-
-    let (blocking, ack) = peer.expect_request_txids().await;
+    let (requested, ack) = peer.serve(&[&b, &c]).await;
+    assert_eq!(requested, HashSet::from([a.0, b.0, c.0]));
     assert_eq!(ack, 3, "all three announced ids are acknowledged");
-    assert!(blocking);
     assert!(!f.mempool.contains(&Hash32::from_bytes(a.0)));
     assert!(f.mempool.contains(&Hash32::from_bytes(b.0)));
     assert!(f.mempool.contains(&Hash32::from_bytes(c.0)));
@@ -361,10 +395,7 @@ async fn an_out_of_order_reply_is_admitted_in_announcement_order() {
     let (a, b, c) = (tx(0), tx(1), tx(2));
     let mut peer = Peer::start(&f).await;
     peer.announce(&[&a, &b, &c]).await;
-    peer.expect_request_txs().await;
-    peer.reply(&[&c, &a, &b]).await;
-
-    let (_, ack) = peer.expect_request_txids().await;
+    let (_, ack) = peer.serve(&[&c, &a, &b]).await;
     assert_eq!(ack, 3);
     let order: Vec<Id> = f
         .mempool
@@ -425,10 +456,8 @@ async fn an_omitted_id_is_acknowledged_and_no_later_request_ever_names_it_duplic
     let (a, b, c, d, e) = (tx(0), tx(1), tx(2), tx(3), tx(4));
     let mut peer = Peer::start(&f).await;
     peer.announce(&[&a, &b, &c]).await;
-    peer.expect_request_txs().await;
-    peer.reply(&[&b]).await; // a and c omitted
-
-    let (_, ack) = peer.expect_request_txids().await;
+    let (_, ack) = peer.serve(&[&b]).await; // a and c omitted
+    let first_round = peer.requests.len();
     assert_eq!(
         ack, 3,
         "the omitted ids are acknowledged with the delivered one"
@@ -443,7 +472,8 @@ async fn an_omitted_id_is_acknowledged_and_no_later_request_ever_names_it_duplic
     peer.reply(&[&e]).await;
     peer.expect_request_txids().await;
 
-    for r in &peer.requests[1..] {
+    assert!(peer.requests.len() > first_round);
+    for r in &peer.requests[first_round..] {
         assert!(
             !r.contains(&a.0) && !r.contains(&c.0),
             "an omitted id was requested again without being announced again"
