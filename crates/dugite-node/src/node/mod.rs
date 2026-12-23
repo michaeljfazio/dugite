@@ -8574,11 +8574,12 @@ impl Node {
                                 }
                                 Cut::Halt { on_chain } => on_chain,
                             };
-                            // A restart re-validates the stored chain from the ledger
-                            // snapshot and drops what the ledger rejects, which clears
-                            // a ledger that sits ON the chain. A ledger tip that is not
-                            // on the ChainDB's chain at all is reproduced by the replay,
-                            // so the remedy there is a re-import.
+                            // A restart re-validates the stored chain from a ledger
+                            // snapshot and drops what the ledger rejects. It takes only
+                            // a snapshot whose tip is on the selected chain
+                            // (`start_point.rs`), or replays from genesis, so it also
+                            // clears a ledger tip that is not on that chain. Only if
+                            // the halt comes back is the database itself at fault.
                             let reason = format!(
                                 "The ledger (slot {ledger_slot}) is behind the ChainDB tip \
                                  (slot {chaindb_slot}) and has not moved for {stuck_ticks} \
@@ -8589,8 +8590,11 @@ impl Node {
                                 "Restart the node: the startup replay re-validates the \
                                  stored blocks and drops the ones the ledger rejects."
                             } else {
-                                "The ledger tip is not on the ChainDB's chain, so a restart \
-                                 would reproduce this: re-import via \
+                                "The ledger tip is not on the ChainDB's chain. Restart the \
+                                 node: the startup takes a ledger snapshot that is on the \
+                                 chain and replays from there, or from genesis if there is \
+                                 none, where a re-import is faster. If the node halts for \
+                                 this reason again, re-import via \
                                  `dugite-node mithril-import`."
                             };
                             halt_for_ledger(&halt, &reason, remedy);
