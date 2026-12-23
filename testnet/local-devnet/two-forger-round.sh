@@ -84,6 +84,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
 fi
 
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 set +e
@@ -294,7 +295,7 @@ if [ -n "$TIP_BEFORE" ] && [ -f "$LD_STATE/dugite-bp.pid" ]; then
     sleep 90
     ARB_MID=$(tip_field "$LD_CARDANO_ARBITER_SOCK" .block)
     note "arbiter advanced to block ${ARB_MID:-?} while dugite-bp was down"
-    ../../.claude/skills/devnet-validate/scripts/restart-dugite-bp.sh >/dev/null 2>&1
+    "${RESTART_DUGITE_BP:-./tools/restart-dugite-bp.sh}" >/dev/null 2>&1
     # "Advanced past its old tip" is too weak a criterion: a node that rebuilt
     # its OWN fork also advances. The rejoin only counts if dugite-bp lands on
     # the SAME chain the rest of the network is on, so require its tip hash to

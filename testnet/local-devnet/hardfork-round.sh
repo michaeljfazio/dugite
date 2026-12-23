@@ -146,6 +146,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
     ./setup.sh >/dev/null 2>&1 || { echo "SETUP FAILED"; exit 2; }
 fi
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 set +e
@@ -508,7 +509,13 @@ step "3. start futurePParams + ratify-state samplers (background)"
 # their own --seconds window (same magnitude as the boundary wait below)
 # so THEY compute their own PASS/FAIL/INCONCLUSIVE verdict rather than this
 # round reimplementing that logic against a truncated CSV.
-SAMPLER_SCRIPTS_DIR="$LD_REPO_ROOT/.claude/skills/devnet-validate/scripts"
+# The samplers are not in the repository. A worktree has no .claude/skills of
+# its own, so the main checkout's are used there.
+SAMPLER_SCRIPTS_DIR="${LD_SAMPLER_SCRIPTS_DIR:-$LD_REPO_ROOT/.claude/skills/devnet-validate/scripts}"
+if [ ! -d "$SAMPLER_SCRIPTS_DIR" ] && [ -z "${LD_SAMPLER_SCRIPTS_DIR:-}" ]; then
+    MAIN_GIT_DIR="$(git -C "$LD_REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+    SAMPLER_SCRIPTS_DIR="${MAIN_GIT_DIR%/.git}/.claude/skills/devnet-validate/scripts"
+fi
 FPP_SCRIPT="$SAMPLER_SCRIPTS_DIR/futurepparams-boundary-parity.sh"
 RSP_SCRIPT="$SAMPLER_SCRIPTS_DIR/ratify-state-parity.sh"
 FPP_CSV="$EVID/futurepparams-boundary-parity.csv"

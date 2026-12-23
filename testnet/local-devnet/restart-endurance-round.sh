@@ -42,14 +42,12 @@
 #                       was always 0).
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 . ./lib/expect-log-errors.sh
 
-# ORDER IS LOAD-BEARING: `lib/common.sh` line 4 is `set -euo pipefail`, so
-# relaxing errexit BEFORE sourcing it does nothing — the lib turns it straight
-# back on. Every sibling round (kes-round.sh, rollback-round.sh) sources first
-# and relaxes after, for exactly this reason.
+# `lib/common.sh` used to turn errexit on, and `expect-log-errors.sh` may.
 #
 # Caught by this round's own `RE_RED_CASE=down` proof: with errexit live,
 # `TIP=$(wait_relay_recovered)` returning 1 KILLED the script at the first
