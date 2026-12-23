@@ -228,6 +228,23 @@ async fn current_pparams_are_written_in_the_ledgers_era() {
     }
 }
 
+/// An all-zero `ppExtraEntropy` is the hash `[1, 00..]`, not the neutral nonce `[0]`:
+/// the same reply as with any other hash, but for its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_all_zero_extra_entropy_is_reported_as_a_hash() {
+    for era in [Era::Shelley, Era::Alonzo] {
+        let h = node_in(era).await;
+        let other = hex::encode(ask(&h, era, &[0x81, 0x03]).await);
+        h.node.ledger_state.write().await.consensus.extra_entropy =
+            dugite_primitives::nonce::Nonce::Hash(Hash32::ZERO);
+        h.node.update_query_state().await;
+        let reply = hex::encode(ask(&h, era, &[0x81, 0x03]).await);
+        let nonce = |byte: &str| format!("82015820{}", byte.repeat(32));
+        assert!(other.contains(&nonce("5e")), "{era}: control");
+        assert_eq!(reply, other.replace(&nonce("5e"), &nonce("00")), "{era}");
+    }
+}
+
 /// Conway is unchanged: `array(31)` (`Conway/PParams.hs` L863-895).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn current_pparams_in_conway_are_still_31_fields() {

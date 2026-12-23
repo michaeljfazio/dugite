@@ -205,8 +205,8 @@ pub(crate) fn numbered_after(block_no: u32, parent: Hash32) -> Fixture {
     numbered_at(block_no, 113, parent)
 }
 
-/// As [`numbered_after`], at `slot`. A check of the blocks compares the slot in the
-/// header with the one in the index, and slots have to increase along the chain.
+/// As [`numbered_after`], in the slot `slot`: blocks made so follow each other as the
+/// check of the last chunk at every open wants it.
 pub(crate) fn numbered_at(block_no: u32, slot: u32, parent: Hash32) -> Fixture {
     let mut cbor = base_cbor();
     let b = dugite_serialization::decode_block_minimal(&cbor).expect("base decodes");

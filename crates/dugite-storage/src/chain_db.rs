@@ -13,7 +13,7 @@ use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
@@ -487,7 +487,14 @@ impl ChainDB {
         // that fails the open fails (and the prune does not run).
         immutable.sync_tail()?;
         let open_prune: UnreachablePrune;
-        if let Some((anchor_slot, anchor_hash, _)) = immutable_tip {
+        if let Some((anchor_slot, anchor_hash, anchor_block_no)) = immutable_tip {
+            let dead_forks = volatile.count_dead_forks_above(
+                &anchor_hash,
+                anchor_slot.0,
+                immutable
+                    .tip_block_no_is_known()
+                    .then_some(anchor_block_no.0),
+            );
             open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
             if open_prune.at_or_below_anchor > 0 {
                 debug!(
@@ -497,9 +504,18 @@ impl ChainDB {
                      (already immutable or unadoptable forks)"
                 );
             }
-            if open_prune.above_anchor > 0 {
+            if dead_forks > 0 {
+                info!(
+                    removed = dead_forks,
+                    anchor_slot = anchor_slot.0,
+                    "VolatileDB: dropped blocks of forks that branched off before the \
+                     immutable tip; they can no longer be adopted"
+                );
+            }
+            let disconnected = open_prune.above_anchor.saturating_sub(dead_forks);
+            if disconnected > 0 {
                 warn!(
-                    pruned = open_prune.above_anchor,
+                    pruned = disconnected,
                     anchor = %anchor_hash.to_hex(),
                     anchor_slot = anchor_slot.0,
                     "VolatileDB: pruned blocks unreachable from the immutable tip \
@@ -559,6 +575,32 @@ impl ChainDB {
     /// The security parameter k used by this ChainDB instance.
     pub fn security_param_k(&self) -> usize {
         self.security_param_k
+    }
+
+    /// Whether a block is ignored instead of stored, because no chain through it
+    /// can be adopted: its number is at or below the immutable tip's.
+    ///
+    /// Haskell's `olderThanImmTip` (ouroboros-consensus 5.5.0.0,
+    /// `ChainDB/Impl/ChainSel.hs` L572-579), with its one exception: an EBB
+    /// shares the number of the block before it, so the EBB that follows the
+    /// immutable tip has the tip's number and is not too old.
+    ///
+    /// Haskell compares with the block k below the tip of the selected chain,
+    /// where its ImmutableDB ends within moments. Dugite's ImmutableDB ends
+    /// further back, so some blocks are stored that cardano-node ignores, and
+    /// none is ignored that cardano-node stores. The ImmutableDB's own tip is
+    /// used because the ledger has applied everything up to it; the selected
+    /// chain can hold blocks the ledger has yet to refuse.
+    ///
+    /// `false` while the tip's number is not known for certain
+    /// (`ImmutableDB::tip_block_no_is_known`).
+    pub fn is_older_than_immutable_tip(&self, block_no: BlockNo, is_ebb: bool) -> bool {
+        match self.immutable_tip {
+            Some((_, _, tip)) if self.immutable.tip_block_no_is_known() => {
+                block_no < tip || (block_no == tip && !is_ebb)
+            }
+            _ => false,
+        }
     }
 
     // -- Writes -------------------------------------------------------------
@@ -870,8 +912,8 @@ impl ChainDB {
 
     /// Number of blocks currently in the volatile (in-memory) database.
     ///
-    /// This includes blocks that are GC-pending after a non-destructive rollback —
-    /// they remain in the store until the GC delay elapses. Use
+    /// This includes the blocks of other forks, which remain in the store until
+    /// the ImmutableDB has passed their slot. Use
     /// `volatile_selected_chain_count()` to count only the canonical-chain window.
     pub fn volatile_block_count(&self) -> usize {
         self.volatile.len()
@@ -879,7 +921,7 @@ impl ChainDB {
 
     /// Number of blocks on the active selected chain in the volatile database.
     ///
-    /// Unlike `volatile_block_count()`, this excludes GC-pending orphans that were
+    /// Unlike `volatile_block_count()`, this excludes blocks that were
     /// displaced by a rollback. Returns 0 when the volatile chain is empty (e.g.,
     /// after rolling back past all volatile blocks to an immutable anchor point).
     pub fn volatile_selected_chain_count(&self) -> usize {
@@ -1539,7 +1581,7 @@ impl ChainDB {
     }
 
     /// Non-destructive rollback: truncate the selected chain to a given point.
-    /// Blocks from the old chain remain in volatile for delayed GC.
+    /// Blocks from the old chain remain in volatile, where they can win again.
     pub fn rollback_to_point(
         &mut self,
         point: &Point,
@@ -1630,13 +1672,27 @@ impl ChainDB {
         self.volatile.valid_prefix_tip(tip_hash, invalid)
     }
 
-    /// See [`VolatileDB::gc_orphaned_blocks`]. Returns count removed.
+    /// Whether a garbage collection of the VolatileDB is due.
+    pub fn gc_volatile_is_due(&self) -> bool {
+        self.volatile.gc_is_due()
+    }
+
+    /// Delete the volatile blocks of every fork that the ImmutableDB passed more
+    /// than a minute ago (`VolatileDB::collect_garbage`). Returns their number.
     pub fn gc_volatile(&mut self) -> usize {
-        let immutable_slot = self
-            .get_immutable_tip_point()
-            .and_then(|p| p.slot())
-            .map(|s| s.0);
-        self.volatile.gc_orphaned_blocks(immutable_slot)
+        self.volatile.collect_garbage()
+    }
+
+    /// Schedule a collection up to `slot`, as a copy to the ImmutableDB does.
+    #[doc(hidden)]
+    pub fn schedule_gc_for_test(&mut self, slot: SlotNo) {
+        self.volatile.schedule_gc(slot.0);
+    }
+
+    /// See `VolatileDB::expire_gc_schedule_for_test`.
+    #[doc(hidden)]
+    pub fn expire_gc_schedule_for_test(&mut self) {
+        self.volatile.expire_gc_schedule_for_test();
     }
 
     // -- Flush / Lifecycle --------------------------------------------------
@@ -1648,17 +1704,6 @@ impl ChainDB {
     /// deleting EBBs that share a slot with the next epoch's first block.
     pub fn remove_volatile_block(&mut self, hash: &Hash32) {
         self.volatile.remove_block(hash);
-    }
-
-    /// Keep `hashes` (blocks `rollback_to_point` just unselected) out of the
-    /// fork-GC schedule, so they stay stored as a fork.
-    pub fn keep_volatile_blocks_out_of_gc(&mut self, hashes: &[Hash32]) {
-        self.volatile.keep_out_of_gc(hashes);
-    }
-
-    /// Number of unselected volatile blocks scheduled for fork GC.
-    pub fn volatile_gc_pending(&self) -> usize {
-        self.volatile.gc_pending_count()
     }
 
     /// Remove blocks from the VolatileDB DURABLY: the WAL is rewritten, so a
@@ -1771,6 +1816,7 @@ impl ChainDB {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
         }
         if !moved.is_empty() {
+            self.volatile.schedule_gc(blocks[moved.len() - 1].0);
             self.volatile.clear_genesis_anchor();
             // Remove only the moved canonical blocks, by hash and not by slot:
             // fork blocks at the same slots must survive until they are
@@ -3599,7 +3645,7 @@ mod tests {
         assert_eq!(db.tip_slot(), SlotNo(300));
 
         // The volatile selected chain should be empty — all volatile blocks were
-        // displaced to GC-pending by the rollback to Origin.
+        // unselected by the rollback to Origin.
         assert_eq!(db.volatile_selected_chain_count(), 0);
 
         // Immutable blocks should still be accessible via has_block
@@ -4174,6 +4220,59 @@ mod tests {
         }
     }
 
+    /// Blocks above the immutable tip whose fork branched off before it are what a
+    /// GC leaves of a fork: dropped at the next open without a WARN, because
+    /// nothing is missing. A block after a real gap still gets the WARN.
+    #[test]
+    fn restart_does_not_warn_about_the_rest_of_a_collected_fork() {
+        for (gap, warned) in [(false, 0), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            // Real blocks that follow each other: the open checks the last chunk, and
+            // would cut anything else before the prune.
+            let mut chain = vec![make_hash(90)];
+            let block_7;
+            {
+                // The first block of an empty database is selected only after genesis.
+                let mut db = ChainDB::open_with_genesis_parents(
+                    dir.path(),
+                    &ImmutableConfig::default(),
+                    3,
+                    immutable_chunk_size(3),
+                    &chain,
+                    shelley_body_check,
+                )
+                .unwrap();
+                let mut add = |slot: u32, block_no: u32, prev| {
+                    let b = crate::praos_fixtures::numbered_at(block_no, slot, prev);
+                    let (slot, number) = (SlotNo(b.slot), BlockNo(b.block_no));
+                    db.add_block(b.hash, slot, number, prev, b.cbor).unwrap();
+                    b.hash
+                };
+                for n in 1..=10 {
+                    chain.push(add(n, n, chain[n as usize - 1]));
+                }
+                // Block 7 will be the immutable tip. This fork's block 7 is gone,
+                // its blocks 8 and 9 are still stored.
+                let fork_8 = add(12, 8, make_hash(57));
+                add(13, 9, fork_8);
+                if gap {
+                    // The first number that is no longer a child of block 7.
+                    add(14, 9, make_hash(68));
+                }
+                assert_eq!(db.flush_k_deep_on_shutdown().unwrap(), 7);
+                block_7 = Point::Specific(SlotNo(7), chain[7]);
+                assert_eq!(db.get_immutable_tip().point, block_7, "control");
+                db.persist().unwrap();
+            }
+            let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), 3);
+            assert_eq!(db.get_immutable_tip().point, block_7, "nothing was cut");
+            assert_eq!(db.open_prune().above_anchor, 2 + warned, "all are dropped");
+            assert_eq!(warns.len(), warned, "{warns:?}");
+            assert!(warns.iter().all(|w| w.contains("pruned=1 ")), "{warns:?}");
+            assert_eq!(db.get_tip_info().unwrap().1, chain[10]);
+        }
+    }
+
     /// Three epochs that start with an EBB; the last one has only the tip.
     const WITH_EBBS: [(u64, u64, bool); 5] = [
         (2, 0, true),
@@ -4224,6 +4323,8 @@ mod tests {
         let at_tip = Point::Specific(SlotNo(tip.slot), tip.hash);
         let opened = db.get_immutable_tip();
         assert_eq!(opened.point, at_tip, "set-up: the tip");
+        assert!(db.is_older_than_immutable_tip(BlockNo(3), false));
+        assert!(!db.is_older_than_immutable_tip(BlockNo(4), false));
         let mut prev = tip.hash;
         for n in 4..=10u8 {
             let slot = SlotNo(tip.slot + u64::from(n));
@@ -4287,6 +4388,31 @@ mod tests {
                 assert!(warns.iter().all(|w| w.contains(part)), "{warns:?}");
             }
         }
+    }
+
+    /// While the tip's number is only an estimate, no block is too old: the
+    /// estimate can be too high, and the next blocks of the chain would be
+    /// ignored. The first block copied after it ends that.
+    #[test]
+    fn no_block_is_too_old_while_the_number_of_the_tip_is_an_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2);
+        let mut db = open().unwrap();
+        for n in 1..=3u8 {
+            let slot = SlotNo(n.into());
+            db.put_blocks_batch(&[(slot, &make_hash(n), BlockNo(0), &[0x55, n], false)])
+                .unwrap();
+        }
+        db.persist().unwrap();
+        drop(db);
+        std::fs::remove_file(dir.path().join("immutable").join("tip.meta")).unwrap();
+
+        let mut db = open().unwrap();
+        assert_eq!(db.get_immutable_tip().block_number, BlockNo(3), "estimate");
+        assert!(!db.is_older_than_immutable_tip(BlockNo(1), false));
+        db.put_blocks_batch(&[(SlotNo(4), &make_hash(4), BlockNo(1), &[0x55, 4], false)])
+            .unwrap();
+        assert!(db.is_older_than_immutable_tip(BlockNo(1), false));
     }
 
     /// A gap inside the last chunk, as an earlier version left it, with a clean stop
@@ -4613,45 +4739,95 @@ mod tests {
         assert!(healed.len() < after.len(), "the rewrite goes through");
     }
 
-    /// Fork GC rewrites the WAL once its delay expires. The flushed blocks
-    /// must be durable in the ImmutableDB first, and the rewrite must happen
-    /// (the hold is released), not be refused.
+    /// A block that was never selected, here one with an unknown parent, stays
+    /// while nothing has been copied: only a copy schedules a garbage collection,
+    /// as in cardano-node. The one after the first copy deletes it.
     #[test]
-    fn gc_volatile_syncs_flushed_blocks_before_rewriting_the_wal() {
+    fn a_block_that_was_never_selected_goes_after_the_first_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let image = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
-        for i in 1..=10u64 {
-            db.add_block(
-                crash_hash(i),
-                SlotNo(i * 10),
-                BlockNo(i),
-                crash_hash(i - 1),
-                format!("block-{i}").into_bytes(),
-            )
-            .unwrap();
-        }
-        assert_eq!(db.flush_to_immutable().unwrap(), 7);
-        // Unselect block 10: it is scheduled for fork GC.
-        db.rollback_to_point(&Point::Specific(SlotNo(90), crash_hash(9)))
-            .unwrap();
-        db.volatile.expire_gc_schedule_for_test();
-        let before = wal_len(dir.path());
-        assert_eq!(db.gc_volatile(), 1);
-        assert!(
-            wal_len(dir.path()) < before,
-            "the GC rewrite must have run (hold released)"
-        );
-        copy_dir(dir.path(), &image.path().join("db"));
-        drop(db);
-        let reopened =
-            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2).unwrap();
+        let add = |db: &mut ChainDB, n: u64, hash: Hash32, prev| {
+            let cbor = format!("block-{hash}").into_bytes();
+            db.add_block(hash, SlotNo(n * 10), BlockNo(n), prev, cbor)
                 .unwrap();
-        for i in 1..=9u64 {
-            assert!(
-                reopened.get_block(&crash_hash(i)).unwrap().is_some(),
-                "block {i} lost across the crash"
-            );
+        };
+        let lost = crash_hash(102);
+        add(&mut db, 1, crash_hash(1), Hash32::ZERO);
+        add(&mut db, 2, lost, crash_hash(101));
+        add(&mut db, 2, crash_hash(2), crash_hash(1));
+        assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: at most k");
+        db.expire_gc_schedule_for_test();
+        assert!(!db.gc_volatile_is_due());
+        assert_eq!(db.gc_volatile(), 0);
+        assert!(db.has_block(&lost));
+
+        for n in 3..=5 {
+            add(&mut db, n, crash_hash(n), crash_hash(n - 1));
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 3);
+        assert_eq!(db.gc_volatile(), 0, "not before the delay");
+        db.expire_gc_schedule_for_test();
+        assert_eq!(db.gc_volatile(), 1);
+        assert!(!db.has_block(&lost));
+        assert_eq!(db.tip_slot(), SlotNo(50));
+    }
+
+    /// GC by slot deletes a fork the ImmutableDB has passed, and leaves the WAL
+    /// alone: the flushed blocks are durable nowhere else yet. The open after a
+    /// crash loses no block of our chain. A compaction makes the flushed blocks
+    /// durable first, and then the fork stays deleted.
+    #[test]
+    fn gc_volatile_deletes_old_forks_and_loses_no_flushed_block() {
+        for compact in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let image = tempfile::tempdir().unwrap();
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+            let mut add = |hash, slot, block_no, prev| {
+                let cbor = format!("block-{block_no}-{slot}").into_bytes();
+                db.add_block(hash, SlotNo(slot), BlockNo(block_no), prev, cbor)
+                    .unwrap();
+            };
+            for i in 1..=10u64 {
+                add(crash_hash(i), i * 10, i, crash_hash(i - 1));
+            }
+            // Forks before, at and after the coming immutable tip (block 7).
+            let (old, same, young) = (crash_hash(105), crash_hash(107), crash_hash(108));
+            add(old, 45, 5, crash_hash(4));
+            add(same, 70, 7, crash_hash(6));
+            add(young, 75, 8, crash_hash(7));
+            assert_eq!(db.flush_to_immutable().unwrap(), 7);
+            assert!(!db.gc_volatile_is_due());
+            assert_eq!(db.gc_volatile(), 0, "not before the delay");
+            assert!(db.has_block(&old));
+
+            db.expire_gc_schedule_for_test();
+            assert!(db.gc_volatile_is_due());
+            let before = wal_len(dir.path());
+            assert_eq!(db.gc_volatile(), 1);
+            assert_eq!(wal_len(dir.path()), before, "the WAL is not rewritten");
+            assert!(!db.has_block(&old));
+            assert!(db.has_block(&same) && db.has_block(&young));
+            if compact {
+                db.compact_volatile_wal();
+                assert!(wal_len(dir.path()) < before);
+            }
+
+            copy_dir(dir.path(), &image.path().join("db"));
+            drop(db);
+            let reopened =
+                ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+                    .unwrap();
+            for i in 1..=10u64 {
+                assert!(
+                    reopened.get_block(&crash_hash(i)).unwrap().is_some(),
+                    "block {i} lost across the crash"
+                );
+            }
+            assert!(reopened.has_block(&young));
+            // Without the compaction the ImmutableDB lost its unsynced blocks,
+            // so the fork is above its tip again, and kept until the next GC.
+            assert!(!(compact && reopened.has_block(&old)));
         }
     }
 

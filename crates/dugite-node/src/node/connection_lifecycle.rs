@@ -1010,6 +1010,58 @@ pub struct PendingHeader {
     /// blocks are never pushed). `None` for undecodable headers, which start a
     /// range of their own.
     pub prev_hash: Option<[u8; 32]>,
+    /// The block's number; `None` for a header whose facts cannot be read.
+    pub block_no: Option<u64>,
+    /// A Byron epoch boundary block, which shares the number of the block
+    /// before it.
+    pub is_ebb: bool,
+}
+
+/// What the ChainDB needs to say whether a block is still wanted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockKey {
+    pub hash: [u8; 32],
+    pub block_no: Option<u64>,
+    pub is_ebb: bool,
+}
+
+impl BlockKey {
+    /// Whether there is nothing to fetch: the block is stored, or the ChainDB
+    /// would ignore it for its age (`AddBlockResult::OlderThanImmutableTip`).
+    /// Without the second half an ignored block, which is never stored, would be
+    /// asked for again from every peer that has it.
+    ///
+    /// Haskell's BlockFetch does not ask for such a block either: it takes only
+    /// the part of a candidate after its intersection with the last k blocks of
+    /// the current chain.
+    pub(crate) fn is_settled(&self, chain_db: &dugite_storage::ChainDB) -> bool {
+        chain_db.has_block(&dugite_primitives::hash::Hash32::from_bytes(self.hash))
+            || self.block_no.is_some_and(|n| {
+                chain_db
+                    .is_older_than_immutable_tip(dugite_primitives::time::BlockNo(n), self.is_ebb)
+            })
+    }
+}
+
+impl PendingHeader {
+    pub(crate) fn key(&self) -> BlockKey {
+        BlockKey {
+            hash: self.hash,
+            block_no: self.block_no,
+            is_ebb: self.is_ebb,
+        }
+    }
+}
+
+/// The hashes among `keys` that BlockFetch need not ask for.
+pub(crate) fn settled_hashes(
+    keys: &[BlockKey],
+    chain_db: &dugite_storage::ChainDB,
+) -> std::collections::HashSet<[u8; 32]> {
+    keys.iter()
+        .filter(|k| k.is_settled(chain_db))
+        .map(|k| k.hash)
+        .collect()
 }
 
 /// Estimated wire bytes a fetched block will occupy in the mux ingress
@@ -1227,16 +1279,16 @@ where
 /// must therefore never span a gap.
 pub(crate) fn select_fetch_runs<F>(
     pending: &[PendingHeader],
-    is_known_in_chain_db: F,
+    is_settled: F,
     fetched_hashes: &std::collections::HashSet<[u8; 32]>,
 ) -> Vec<Vec<PendingHeader>>
 where
-    F: Fn(&[u8; 32]) -> bool,
+    F: Fn(&PendingHeader) -> bool,
 {
     let mut runs: Vec<Vec<PendingHeader>> = Vec::new();
     let mut gap = true; // start of a fresh run
     for h in pending {
-        if !is_known_in_chain_db(&h.hash) && !fetched_hashes.contains(&h.hash) {
+        if !is_settled(h) && !fetched_hashes.contains(&h.hash) {
             // Chain-adjacency split: even without a filter gap, consecutive
             // pending entries may not be consecutive blocks on the peer's
             // chain (`pending_headers` is sparse — already-stored blocks are
@@ -3798,7 +3850,6 @@ impl ConnectionLifecycleManager {
                             let fetch_runs = {
                                 let chains = candidate_chains.read().await;
                                 let cdb = chain_db.read().await;
-                                use dugite_primitives::hash::Hash32;
                                 if let Some(state) = chains.get(&addr) {
                                     let plausible = candidate.is_some_and(|c| {
                                         is_plausible(&c, &state.pending_headers, &cdb, security_param, &mut last_verdict)
@@ -3806,7 +3857,7 @@ impl ConnectionLifecycleManager {
                                     let runs = if plausible {
                                         select_fetch_runs(
                                             &state.pending_headers,
-                                            |h| cdb.has_block(&Hash32::from_bytes(*h)),
+                                            |h| h.key().is_settled(&cdb),
                                             &fetched_hashes,
                                         )
                                     } else {
@@ -5627,6 +5678,8 @@ pub(crate) mod tests {
                 header_cbor: vec![0x82, 0x01],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             }],
             ..Default::default()
         };
@@ -5661,6 +5714,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             // Already in ChainDB — must be skipped.
             PendingHeader {
@@ -5669,6 +5724,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             // Above applied_slot — must be fetched.
             PendingHeader {
@@ -5677,6 +5734,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let _ = applied_slot; // documents the scenario; not used in filter
@@ -5718,6 +5777,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             }, // in-flight
             PendingHeader {
                 slot: 11,
@@ -5725,6 +5786,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             }, // new
         ];
 
@@ -5768,6 +5831,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 11,
@@ -5775,6 +5840,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 12,
@@ -5782,6 +5849,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 13,
@@ -5789,6 +5858,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 14,
@@ -5796,6 +5867,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let known: HashSet<[u8; 32]> = HashSet::new();
@@ -5851,6 +5924,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 11,
@@ -5858,6 +5933,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 12,
@@ -5865,6 +5942,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let known: HashSet<[u8; 32]> = HashSet::new();
@@ -5930,6 +6009,8 @@ pub(crate) mod tests {
             header_cbor: vec![0x83, 0x01, 0x02],
             body_size: None,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         };
         assert_eq!(hdr.slot, 999);
         assert_eq!(hdr.header_cbor.len(), 3);
@@ -6576,6 +6657,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 2,
@@ -6583,6 +6666,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let out = select_headers_to_fetch(&pending, |h| h == &known_hash, &HashSet::new());
@@ -6605,6 +6690,8 @@ pub(crate) mod tests {
                 header_cbor: vec![0x01, 0x02],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             }],
             ..Default::default()
         };
@@ -7436,6 +7523,8 @@ pub(crate) mod tests {
                     header_cbor: vec![],
                     body_size: None,
                     prev_hash: None,
+                    block_no: None,
+                    is_ebb: false,
                 });
                 s
             });
@@ -7515,6 +7604,8 @@ pub(crate) mod tests {
                     header_cbor: vec![],
                     body_size: None,
                     prev_hash: None,
+                    block_no: None,
+                    is_ebb: false,
                 });
                 s.pending_headers.push(PendingHeader {
                     slot: 2,
@@ -7522,6 +7613,8 @@ pub(crate) mod tests {
                     header_cbor: vec![],
                     body_size: None,
                     prev_hash: None,
+                    block_no: None,
+                    is_ebb: false,
                 });
                 s
             });
@@ -8026,6 +8119,8 @@ pub(crate) mod tests {
             header_cbor: vec![0x82, block.era.to_era_index() as u8, 0xf6],
             body_size: None,
             prev_hash: Some(parent),
+            block_no: None,
+            is_ebb: false,
         });
     }
 
@@ -8051,6 +8146,8 @@ pub(crate) mod tests {
                 header_cbor: vec![],
                 body_size: Some(5_000_000),
                 prev_hash: Some(prev),
+                block_no: None,
+                is_ebb: false,
             });
             candidate.on_roll_forward(crate::genesis_peer_state::FragEntry {
                 slot: slot + u64::from(i),
@@ -8810,6 +8907,8 @@ mod fix3_blockfetch_ingress_tests {
             header_cbor: vec![0u8; 1_000],
             body_size,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         }
     }
 
@@ -8937,6 +9036,8 @@ mod fix3_blockfetch_ingress_tests {
                 } else {
                     Some([slots[i - 1] as u8; 32])
                 },
+                block_no: None,
+                is_ebb: false,
             })
             .collect()
     }
@@ -8996,7 +9097,7 @@ mod fix3_blockfetch_ingress_tests {
         let pending = chained(&[0, 1, 2, 3, 4, 5]);
         let runs = select_fetch_runs(
             &pending,
-            |h| h[0] == 2, // slot-2 header hash starts with 2 → "known"
+            |h| h.hash[0] == 2, // slot-2 header hash starts with 2 → "known"
             &std::collections::HashSet::new(),
         );
         let run_slots: Vec<Vec<u64>> = runs
@@ -9083,6 +9184,8 @@ mod fix3_blockfetch_ingress_tests {
                     header_cbor: vec![],
                     body_size: None,
                     prev_hash: None,
+                    block_no: None,
+                    is_ebb: false,
                 }
             })
             .collect();
@@ -9134,6 +9237,8 @@ mod range_byte_abort_751_tests {
             header_cbor: vec![0u8; 1_000],
             body_size,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         }
     }
 

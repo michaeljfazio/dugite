@@ -641,27 +641,29 @@ async fn the_wait_after_the_cap_grows_and_is_bounded() {
     assert_eq!(h.node.ask_for_a_later_reselection().as_secs(), 1);
 }
 
-/// A held block is not collected before its slot comes, unless that is too far
-/// ahead. Nor is a chain that a switch rolled back.
+/// A held block stays stored until its slot comes, unless that is too far ahead.
+/// So does a chain that a switch rolled back.
 #[tokio::test(flavor = "multi_thread")]
-async fn held_and_rolled_back_blocks_are_not_scheduled_for_collection() {
+async fn held_and_rolled_back_blocks_stay_stored() {
     let (mut h, a) = harness().await;
     let b = forge_chain(&mut h, a.0 + 50, a.1, 2..=2).await.remove(0);
     h.node.wall_clock_slot_for_test = Some(a.0);
     h.deliver(&b.cbor).await;
     assert_tip(&h, a, "control: held").await;
     assert!(!h.is_marked_invalid(&b.at.1).await, "control: held");
-    let db = h.node.chain_db.clone();
-    assert_eq!(db.read().await.volatile_gc_pending(), 0);
+    assert_eq!(still_stored(&h, &[b.at.1]).await, 1);
 
     // The harness forges no block that is this far ahead, so its slot is made up.
     let (mut h, a) = harness().await;
     let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let y = extend(&mut h, x.0 + 1, 3, x.1).await;
     h.node.wall_clock_slot_for_test = Some(a.0);
     let far = a.0 + 50 + dugite_storage::InvalidBlockCache::MAX_KEPT_EARLY_SLOTS;
     let far = dugite_primitives::time::SlotNo(far);
     h.node.hold_early_block(x.1, far, &point(a)).await;
-    assert_eq!(h.node.chain_db.read().await.volatile_gc_pending(), 1);
+    assert_tip(&h, a, "control: taken off").await;
+    assert_eq!(still_stored(&h, &[x.1, y.1]).await, 0);
+    assert_eq!(still_stored(&h, &[a.1]).await, 1);
 
     let (mut h, a) = harness().await;
     let x = extend(&mut h, a.0 + 1, 2, a.1).await;
@@ -669,9 +671,7 @@ async fn held_and_rolled_back_blocks_are_not_scheduled_for_collection() {
         h.deliver(&block.cbor).await;
     }
     assert_ne!(h.chain_db_tip_point().await, point(x), "control: a switch");
-    let db = h.node.chain_db.read().await;
-    assert_eq!(db.volatile_gc_pending(), 0);
-    assert!(db.has_block(&x.1));
+    assert_eq!(still_stored(&h, &[x.1]).await, 1);
 }
 
 /// A producer whose slot comes while a reselection is pending forges on its result.
