@@ -242,7 +242,7 @@ The detection and recovery paths below still guard databases written by those ea
 ### Detection
 
 - The ChainSync client offers each peer a selection of the last k blocks of our chain and the block before them, and nothing older, as cardano-node does. A peer that has none of them is given up and asked again later.
-- If the ImmutableDB holds a block that the network does not have, every peer is given up that way. The node goes on, and logs a warning for each such peer with our immutable tip and the peer's tip, and an error when no peer has shared our chain for five minutes.
+- If the ImmutableDB holds a block that the network does not have, every peer is given up that way. The node goes on, and logs a warning for each such peer with our immutable tip and the peer's tip (no warning when the peer is behind us), and an error when no peer has shared our chain for five minutes.
 
 ### Recovery
 
