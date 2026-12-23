@@ -7,8 +7,10 @@
 //! the ChainDB ahead and the ledger tip point unchanged. These tests run the
 //! real watchdog task with millisecond values (20 ms ticks, 200 ms = 10 ticks).
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use dugite_consensus::loe::LoeState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
@@ -16,6 +18,7 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 
 use super::era_tag_tests::Harness;
 use super::{ledger_behind_ticks_needed, LedgerBehindTicks};
+use crate::gsm::{GenesisSyncState, GsmSnapshot};
 
 const PV: u64 = 10;
 const TICK: Duration = Duration::from_millis(20);
@@ -135,7 +138,7 @@ fn the_tick_counter_needs_consecutive_stuck_observations() {
     assert_eq!(t.observe(&p1, true), 2);
     assert_eq!(t.observe(&p2, true), 0, "a moved tip resets");
     assert_eq!(t.observe(&p2, true), 1);
-    assert_eq!(t.observe(&p2, false), 0, "not behind (or an LoE) resets");
+    assert_eq!(t.observe(&p2, false), 0, "not behind resets");
     assert_eq!(
         t.observe(&p2, true),
         1,
@@ -241,58 +244,108 @@ async fn a_slowly_progressing_ledger_is_not_halted() {
     );
 }
 
-/// Under a Genesis limit on eagerness the ledger is held back on purpose.
-#[tokio::test(start_paused = true)]
-async fn a_ledger_held_back_by_the_loe_is_not_halted() {
-    let (mut h, tip) = paused_harness().await;
-    let slot = put_chain_db_ahead(&h, tip).await;
-    assert_selection_ahead(&h, slot).await;
-    let (_gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
-        state: crate::gsm::GenesisSyncState::Syncing,
-        loe_slot: Some(5),
+/// Publish a Genesis limit on eagerness as the GSM actor does: the peers agree on
+/// nothing past the origin, so at most `k` blocks may be selected.
+fn publish_limit(h: &mut Harness, k: u64) -> tokio::sync::watch::Sender<GsmSnapshot> {
+    h.node.loe_out.store(Arc::new(LoeState::Fragment {
+        anchor: None,
+        entries: Vec::new(),
+        k,
+    }));
+    let (tx, rx) = tokio::sync::watch::channel(GsmSnapshot {
+        state: GenesisSyncState::Syncing,
+        loe_slot: Some(0),
         genesis_mode: true,
     });
-    h.node.gsm_snapshot_rx = gsm_rx;
-    let _tx = start(&h);
-    assert!(
-        !halted_within(&h, Duration::from_millis(800)).await,
-        "the LoE holds the ledger back by design"
-    );
-    // Nor is the selection cut back (the watchdog's step before a halt).
-    assert_selection_ahead(&h, slot).await;
+    h.node.gsm_snapshot_rx = rx;
+    tx
 }
 
-/// An LoE that lifts after a hold longer than the timeout does not act on the
-/// ledger on the first tick: the count starts again from the lift. (A ledger that
-/// then really stays stuck is still acted on.) The watchdog's first action is to
-/// cut the selection back, so "not acted on" is "the selection is still ahead".
+/// A Genesis limit on eagerness holds back the selection, never the ledger: a
+/// selection AHEAD of the ledger is a stall under it too. It is cut back once, and
+/// a second stall at the same ledger tip halts the node.
 #[tokio::test(start_paused = true)]
-async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
+async fn a_stall_under_a_genesis_limit_is_cut_back_and_then_halts() {
     let (mut h, tip) = paused_harness().await;
+    let _gsm = publish_limit(&mut h, 40);
     let slot = put_chain_db_ahead(&h, tip).await;
     assert_selection_ahead(&h, slot).await;
-    let (gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
-        state: crate::gsm::GenesisSyncState::Syncing,
-        loe_slot: Some(5),
-        genesis_mode: true,
-    });
-    h.node.gsm_snapshot_rx = gsm_rx;
     let _tx = start(&h);
-    // Held for twice the timeout.
-    tokio::time::sleep(TIMEOUT * 2).await;
-    gsm_tx.send_replace(crate::gsm::GsmSnapshot {
-        state: crate::gsm::GenesisSyncState::CaughtUp,
-        loe_slot: None,
-        genesis_mode: true,
-    });
-    assert!(
-        !halted_within(&h, TIMEOUT / 2).await,
-        "no halt before a full timeout has passed since the lift"
-    );
-    assert_selection_ahead(&h, slot).await;
-    // A ledger that stays stuck after the lift is acted on after a full timeout:
-    // the selection is cut back to the ledger tip.
+
     wait_for_selection_at(&h, &Point::Specific(SlotNo(tip.0), tip.1)).await;
+    assert!(h.node.ledger_halted().is_none(), "the cut comes first");
+
+    let again = Hash32::from_bytes([0xBB; 32]);
+    let slot = put_chain_db_ahead_as(&h, tip, again).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), again),
+        "the selection is ahead again"
+    );
+    assert!(halted_within(&h, HANG_GUARD).await, "the node must halt");
+    let reason = h.node.ledger_halted().unwrap();
+    assert!(reason.contains("behind the ChainDB tip"), "{reason}");
+}
+
+/// A limit that comes and goes during a stall does not start the count again.
+#[tokio::test(start_paused = true)]
+async fn a_limit_that_moves_does_not_restart_the_count() {
+    let (mut h, tip) = paused_harness().await;
+    let gsm = publish_limit(&mut h, 40);
+    let limited = *gsm.borrow();
+    let free = GsmSnapshot {
+        state: GenesisSyncState::CaughtUp,
+        loe_slot: None,
+        ..limited
+    };
+    gsm.send_replace(free);
+    let slot = put_chain_db_ahead(&h, tip).await;
+    let _tx = start(&h);
+    tokio::time::sleep(TIMEOUT / 2).await;
+    gsm.send_replace(limited);
+    tokio::time::sleep(TIMEOUT / 4).await;
+    gsm.send_replace(free);
+    assert_selection_ahead(&h, slot).await;
+    // The tenth stuck tick comes one timeout after the start.
+    tokio::time::sleep(TIMEOUT / 4 + TICK * 2).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(tip.0), tip.1),
+        "cut back one timeout after the start"
+    );
+}
+
+/// A block beyond the limit is stored and not selected. However long that lasts,
+/// the ledger is not behind: no cut and no halt.
+#[tokio::test(start_paused = true)]
+async fn a_block_the_limit_defers_is_no_stall() {
+    let (mut h, tip) = paused_harness().await;
+    let at_tip = Point::Specific(SlotNo(tip.0), tip.1);
+    let _gsm = publish_limit(&mut h, 1);
+    put_chain_db_ahead(&h, tip).await;
+    assert!(h.node.chain_db.read().await.has_block(&ahead_hash()));
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        at_tip,
+        "the second block is beyond a limit of one"
+    );
+    let _tx = start(&h);
+
+    assert!(!halted_within(&h, TIMEOUT * 4).await, "no halt");
+    assert_eq!(h.chain_db_tip_point().await, at_tip);
+    assert!(
+        !h.node.reselect.take(),
+        "no cut: it would have asked for a reselection"
+    );
+
+    // Control: only the limit held the block back.
+    h.node.loe_out.store(Arc::new(LoeState::Disabled));
+    let free = Hash32::from_bytes([0xBB; 32]);
+    let slot = put_chain_db_ahead_as(&h, tip, free).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), free)
+    );
 }
 
 /// A node idle at tip for longer than the timeout, then a block that is the
