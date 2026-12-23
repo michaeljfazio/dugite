@@ -111,3 +111,46 @@ fn a_witness_and_an_assembled_transaction_have_the_types_of_cardano_cli() {
     ]);
     assert_eq!(kind("signed"), "Tx ConwayEra");
 }
+
+/// The option used to write the transaction and then fail, or to write an empty list of costs
+/// with exit code 0. Until dugite-cli computes the costs, it refuses the option and writes
+/// neither file, with and without a node.
+#[test]
+fn script_costs_are_refused_before_any_file_is_written() {
+    let input = format!("{}#0", "33".repeat(32));
+    let output = "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000";
+    let common = ["--tx-in", &input, "--tx-out", output, "--fee", "200000"];
+    let common = [&common[..], &["--out-file", "tx"]].concat();
+    for command in ["build", "build-raw"] {
+        for more in [&[][..], &["--socket-path", "node.socket"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = |costs: &[&str]| {
+                std::process::Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+                    .args(["transaction", command])
+                    .args(&common)
+                    .args(more)
+                    .args(costs)
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+            };
+            let refused = run(&["--calculate-plutus-script-cost", "costs"]);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(
+                refused.status.code(),
+                Some(1),
+                "{command} {more:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("--calculate-plutus-script-cost"),
+                "{stderr}"
+            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            // The same command line without the option is taken.
+            let taken = run(&[]);
+            let stderr = String::from_utf8_lossy(&taken.stderr);
+            assert!(taken.status.success(), "{command} {more:?}: {stderr}");
+            assert!(dir.path().join("tx").exists());
+        }
+    }
+}
