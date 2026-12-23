@@ -59,7 +59,7 @@
 //! The tx hash is `blake2b_256(raw_tx_cbor)` — i.e. the raw CBOR bytes of the
 //! `Tx` struct (NOT the `TxPayload` that includes witnesses).
 
-use crate::decode::helpers::read_hash32;
+use crate::decode::helpers::{read_hash32, read_word32};
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::address::{Address, ByronAddress};
@@ -1371,6 +1371,196 @@ pub fn decode_byron_ebb_block(
         // EBBs have no body — no `dlgPayload`/`updPayload` to carry.
         byron: None,
     })
+}
+
+// ============================================================================
+// Header decoder
+// ============================================================================
+
+/// What chain sync reads of a Byron header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByronHeaderFields {
+    pub prev_hash: Hash32,
+    pub epoch: u64,
+    /// 0 in a boundary block's.
+    pub rel_slot: u64,
+    pub difficulty: u64,
+}
+
+/// Decode a Byron header that stands alone, as the ChainSync envelope carries it: every
+/// field is read and nothing may follow the last one.
+///
+/// It takes what cardano-node takes, no more and no less (cardano-ledger `8af7a3a915`,
+/// `Cardano/Chain/Block/Header.hs`; Byron decodes at version 1, so every size is definite,
+/// while a length or a number may be written wider than it needs):
+///
+/// ```haskell
+/// decCBORAHeader epochSlots =                                             -- L351-377
+///   enforceSize "Header" 5
+///     decCBORAnnotated  decCBORAnnotated  decCBORAnnotated                -- magic, parent, proof
+///     enforceSize "ConsensusData" 4 ..                                    -- slot, key, difficulty, signature
+///     decCBORBlockVersions
+/// decCBORBlockVersions = enforceSize "BlockVersions" 4                    -- L392-395
+///   (,) <$> decCBOR <*> decCBOR <* dropEmptyAttributes <* dropBytes
+///
+/// decCBORABoundaryHeader =                                                -- L613-626
+///   enforceSize "BoundaryHeader" 5
+///   dropInt32
+///   hh <- decCBOR
+///   dropBytes
+///   (epoch, difficulty) <- decCBORBoundaryConsensusData
+///   isGen <- dropBoundaryExtraHeaderDataRetainGenesisTag
+/// ```
+pub fn decode_byron_header(
+    header: &[u8],
+    boundary: bool,
+) -> Result<ByronHeaderFields, SerializationError> {
+    let mut r = Reader::for_era(header, Era::Byron);
+    let fields = if boundary {
+        read_boundary_header(&mut r)
+    } else {
+        read_main_header(&mut r)
+    }?;
+    r.expect_full("Byron header")?;
+    Ok(fields)
+}
+
+/// `enforceSize what n`.
+fn enforce_size(r: &mut Reader<'_>, what: &str, n: u64) -> Result<(), SerializationError> {
+    match r.read_array_header()? {
+        Some(len) if len == n => Ok(()),
+        other => Err(SerializationError::CborDecode(format!(
+            "byron {what}: expected array({n}), got {other:?}"
+        ))),
+    }
+}
+
+fn read_main_header(r: &mut Reader<'_>) -> Result<ByronHeaderFields, SerializationError> {
+    enforce_size(r, "header", 5)?;
+    read_word32(r)?; // `ProtocolMagicId`
+    let prev_hash = read_hash32(r)?;
+
+    // `Block/Proof.hs` L82-85, `UTxO/TxProof.hs` L82-85.
+    enforce_size(r, "body proof", 4)?;
+    enforce_size(r, "tx proof", 3)?;
+    read_word32(r)?;
+    read_hash32(r)?;
+    read_hash32(r)?;
+    read_ssc_proof(r)?;
+    read_hash32(r)?; // delegation
+    read_hash32(r)?; // update
+
+    enforce_size(r, "consensus data", 4)?;
+    enforce_size(r, "slot", 2)?;
+    let (epoch, rel_slot) = (r.read_uint()?, r.read_uint()?);
+    expect_64_bytes("verification key", &read_byron_vk(r)?)?;
+    let difficulty = read_difficulty(r)?;
+
+    // `ABlockSignature`, L691-700; the certificate is `Delegation/Certificate.hs` L209-218.
+    enforce_size(r, "block signature", 2)?;
+    let tag = r.read_uint()?;
+    if tag != 2 {
+        return Err(SerializationError::CborDecode(format!(
+            "byron block signature: unknown tag {tag}"
+        )));
+    }
+    enforce_size(r, "block signature", 2)?;
+    let cert = read_byron_dlg_cert(r)?;
+    expect_64_bytes("verification key", &cert.issuer_vk)?;
+    expect_64_bytes("verification key", &cert.delegate_vk)?;
+    expect_64_bytes("signature", &cert.signature)?;
+    expect_64_bytes("signature", &read_byron_signature(r)?)?;
+
+    enforce_size(r, "block versions", 4)?;
+    read_bver(r)?;
+    // `Update/SoftwareVersion.hs` L73-76. The name's length is not checked on decoding.
+    enforce_size(r, "software version", 2)?;
+    r.read_str()?;
+    read_word32(r)?;
+    // `dropEmptyAttributes`, `Common/Attributes.hs` L241-244.
+    let attributes = r.read_map_header()?;
+    if attributes != Some(0) {
+        return Err(SerializationError::CborDecode(format!(
+            "byron header attributes: expected map(0), got {attributes:?}"
+        )));
+    }
+    r.read_bytes()?; // the hash of the block's extra data, of any length
+
+    Ok(ByronHeaderFields {
+        prev_hash,
+        epoch,
+        rel_slot,
+        difficulty,
+    })
+}
+
+fn read_boundary_header(r: &mut Reader<'_>) -> Result<ByronHeaderFields, SerializationError> {
+    enforce_size(r, "boundary header", 5)?;
+    // `dropInt32`: signed here, where a main block's is a `Word32`.
+    let magic = r.read_int()?;
+    if i32::try_from(magic).is_err() {
+        return Err(SerializationError::CborDecode(format!(
+            "byron boundary header: {magic} does not fit an Int32"
+        )));
+    }
+    let prev_hash = read_hash32(r)?;
+    r.read_bytes()?; // the body's proof, of any length
+                     // `Block/Boundary.hs` L33-38 and L61-67.
+    enforce_size(r, "boundary consensus data", 2)?;
+    let epoch = r.read_uint()?;
+    let difficulty = read_difficulty(r)?;
+    enforce_size(r, "boundary extra header data", 1)?;
+    read_byron_tx_attributes(r)?;
+    Ok(ByronHeaderFields {
+        prev_hash,
+        epoch,
+        rel_slot: 0,
+        difficulty,
+    })
+}
+
+/// `ChainDifficulty`: `[Word64]`.
+fn read_difficulty(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
+    enforce_size(r, "difficulty", 1)?;
+    r.read_uint()
+}
+
+/// `dropSscProof`, `Ssc.hs` L168-187. The size is checked after the tag.
+fn read_ssc_proof(r: &mut Reader<'_>) -> Result<(), SerializationError> {
+    let size = r.read_array_header()?;
+    let tag = r.read_uint()?;
+    let hashes = match tag {
+        0..=2 => 2,
+        3 => 1,
+        _ => {
+            return Err(SerializationError::CborDecode(format!(
+                "byron ssc proof: unknown tag {tag}"
+            )))
+        }
+    };
+    if size != Some(1 + hashes) {
+        return Err(SerializationError::CborDecode(format!(
+            "byron ssc proof {tag}: expected array({}), got {size:?}",
+            1 + hashes
+        )));
+    }
+    for _ in 0..hashes {
+        r.read_bytes()?;
+    }
+    Ok(())
+}
+
+/// `CC.xpub` and `CC.xsignature` (cardano-crypto `Cardano/Crypto/Wallet.hs` L144-157) take
+/// 64 bytes.
+fn expect_64_bytes(what: &str, bytes: &[u8]) -> Result<(), SerializationError> {
+    if bytes.len() == 64 {
+        Ok(())
+    } else {
+        Err(SerializationError::CborDecode(format!(
+            "byron {what}: expected 64 bytes, got {}",
+            bytes.len()
+        )))
+    }
 }
 
 // ============================================================================
