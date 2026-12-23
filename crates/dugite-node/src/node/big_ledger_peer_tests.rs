@@ -970,6 +970,70 @@ fn the_request_gate_is_requires_bootstrap_peers() {
     });
 }
 
+// ── The snapshot against our chain ──────────────────────────────────────────
+
+/// The snapshot's block is looked for among the immutable blocks, at its slot or
+/// the first one after it, and only once the immutable tip is there. A request that
+/// has the worker puts the round off.
+#[tokio::test]
+async fn the_peer_snapshot_is_compared_with_the_immutable_chain() {
+    use crate::ledger_peers::{PeerSnapshot, PeerSnapshotCheck, SnapshotPoint, UseLedgerPeers};
+    let hash = |slot: u64| Hash32::from_bytes([slot as u8; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
+    let block = |slot: u64| vec![0x41, slot as u8];
+    let (h10, h20, b10, b20) = (hash(10), hash(20), block(10), block(20));
+    db.put_blocks_batch(&[(SlotNo(10), &h10, BlockNo(1), &b10, false)])
+        .unwrap();
+    let chain = dugite_storage::SharedChainDb::new(db);
+    let snapshot = |slot: u64, hash: Hash32| {
+        Some(PeerSnapshot {
+            point: SnapshotPoint::Block {
+                slot,
+                hash: hash.as_bytes().to_vec(),
+            },
+            network_magic: 1,
+            pools: vec![],
+        })
+    };
+    let m = Machinery::with_worker(
+        UseLedgerPeers::Always,
+        snapshot(20, h20),
+        Arc::new(dugite_network::peer::discovery::NoopDnsResolver),
+    );
+    let mut check = PeerSnapshotCheck::default();
+
+    let results =
+        super::check_peer_snapshot_against_chain(&mut check, &m.worker, &chain, true).await;
+    assert!(results.is_empty(), "slot 20 is not immutable yet");
+
+    chain
+        .write()
+        .await
+        .put_blocks_batch(&[(SlotNo(20), &h20, BlockNo(2), &b20, false)])
+        .unwrap();
+    {
+        let _request = m.worker.lock().await;
+        let results =
+            super::check_peer_snapshot_against_chain(&mut check, &m.worker, &chain, true).await;
+        assert!(results.is_empty(), "the worker is taken");
+    }
+    // The same slot with another hash, then a slot with no block.
+    for (next, same) in [
+        (snapshot(20, h10), true),
+        (snapshot(15, h20), false),
+        (None, true),
+    ] {
+        let results =
+            super::check_peer_snapshot_against_chain(&mut check, &m.worker, &chain, true).await;
+        assert_eq!(results, vec![same]);
+        m.worker.lock().await.set_snapshot(next);
+    }
+    let results =
+        super::check_peer_snapshot_against_chain(&mut check, &m.worker, &chain, true).await;
+    assert!(results.is_empty(), "once each");
+}
+
 // ── A request with no source yet, and a request that fails ─────────────────
 
 /// A resolver for public roots given by name: every name answers `ips`;

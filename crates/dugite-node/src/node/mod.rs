@@ -7067,6 +7067,8 @@ impl Node {
             syncing_targets.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
+        let mut peer_snapshot_check = crate::ledger_peers::PeerSnapshotCheck::default();
+
         info!("Main run loop entered");
         // #762: count blocks applied since the last volatile→immutable flush so
         // the flush is never starved. The main `select!` is `biased` with the
@@ -7438,6 +7440,15 @@ impl Node {
                             &in_flight_connects,
                             &actions,
                             public_roots,
+                        )
+                        .await;
+                    }
+                    if genesis_enabled {
+                        check_peer_snapshot_against_chain(
+                            &mut peer_snapshot_check,
+                            &ledger_peers_worker,
+                            &self.chain_db,
+                            sync_targets_applied,
                         )
                         .await;
                     }
@@ -15110,6 +15121,51 @@ pub(crate) async fn reload_ledger_peers_on_sighup(
             error!(error = %e, "Peer snapshot reload refused; the current one stays");
         }
     }
+}
+
+/// One round of the comparison of the peer snapshot with our chain, see
+/// [`crate::ledger_peers::PeerSnapshotCheck`]. Returns what it logged: for each
+/// comparison that was due, whether the snapshot's block is on our chain.
+pub(crate) async fn check_peer_snapshot_against_chain(
+    check: &mut crate::ledger_peers::PeerSnapshotCheck,
+    worker: &tokio::sync::Mutex<crate::ledger_peers::LedgerPeersWorker>,
+    chain_db: &SharedChainDb,
+    too_old: bool,
+) -> Vec<bool> {
+    // A request has the worker: the next round will do.
+    let Ok(point) = worker
+        .try_lock()
+        .map(|w| w.snapshot().map(|s| s.point.clone()))
+    else {
+        return Vec::new();
+    };
+    check.observe(point.as_ref(), too_old);
+    let db = chain_db.read().await;
+    let Some(tip) = db.get_immutable_tip().point.slot() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for (slot, hash) in check.take_due(tip.0) {
+        let found = match db.get_block_at_or_after_slot(dugite_primitives::time::SlotNo(slot)) {
+            Ok(found) => found.map(|(_, found, _)| found),
+            Err(e) => {
+                error!(slot, error = %e, "peer snapshot: cannot read the block at its slot");
+                continue;
+            }
+        };
+        let same = found.is_some_and(|found| found.as_bytes()[..] == hash[..]);
+        if same {
+            info!(slot, "the block of the peer snapshot is on our chain");
+        } else {
+            error!(
+                slot,
+                "the block of the peer snapshot is not on our chain: the snapshot is of \
+                 another chain, or our chain is wrong"
+            );
+        }
+        results.push(same);
+    }
+    results
 }
 
 /// One evaluation of cardano-node's big-ledger-peer rules (ouroboros-network
