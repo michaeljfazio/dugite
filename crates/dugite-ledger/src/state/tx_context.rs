@@ -139,18 +139,21 @@ impl TxContexts {
 /// What the rules for protocol parameter updates and MIR certificates read (Shelley to
 /// Babbage).
 ///
-/// Neither part is made up when the ledger does not have it. `dsGenDelegs` is never empty on a
-/// chain, so an empty map means that it is not known, and then no key is refused for not being
-/// in it. A ledger that was given no Shelley genesis has only default epoch lengths, which say
-/// nothing about where its epochs end.
+/// Nothing is made up when the ledger does not have it. The Shelley genesis seeds `dsGenDelegs`
+/// ([`LedgerState::seed_genesis_delegates_if_absent`]) and no certificate removes a key, so with
+/// a genesis an empty map is the chain's own: then nobody may propose an update (`Ppup.hs`
+/// L162-167) and no MIR certificate meets a quorum above 0, as in Haskell. A ledger that was
+/// given no Shelley genesis does not know an empty map from a missing one, and has only default
+/// epoch lengths, which say nothing about where its epochs end.
 fn with_genesis_rules(mut ctx: ValidationContext, ls: &LedgerState) -> ValidationContext {
-    if !ls.genesis_delegates.is_empty() {
+    let has_genesis = ls.genesis_config().is_some_and(|c| c.shelley.is_some());
+    if has_genesis || !ls.genesis_delegates.is_empty() {
         let delegate_of = ls.genesis_delegates.iter().map(|(k, (d, _))| (*k, *d));
         ctx = ctx
             .with_genesis_delegates(ls.genesis_delegates.keys().copied().collect())
             .with_genesis_delegate_of(delegate_of.collect());
     }
-    if ls.genesis_config().is_some_and(|c| c.shelley.is_some()) {
+    if has_genesis {
         ctx = ctx.with_clock(HeaderClock::of(ls));
     }
     ctx

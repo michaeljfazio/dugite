@@ -375,15 +375,28 @@ fn an_invalid_transaction_needs_the_delegates_signature_and_nothing_else_of_thes
     assert_eq!(of_these(&tx), [true, false, false, false], "invalid");
 }
 
-/// Without genesis delegates nobody is refused for not being one, and without a Shelley genesis
-/// there is no deadline to hold anyone to: neither is guessed.
+/// A genesis without delegates is a chain on which nobody proposes an update or signs for a MIR
+/// certificate: an empty `dsGenDelegs` is a map like any other.
+#[test]
+fn a_chain_without_genesis_delegates_takes_no_update_and_no_mir_certificate() {
+    let slot = VOTE_FOR_NEXT - 1;
+    let mut nobody = genesis();
+    let shelley = nobody.shelley.as_mut().expect("a Shelley genesis");
+    shelley.genesis_delegates.clear();
+    let apply = |tx| apply_to(&mut ledger_before(slot, Some(&nobody)), slot, tx);
+    refused(apply(good_update(EPOCH)), &["NonGenesisUpdatePPUP"]);
+    refused(apply(mir()), &["MIRInsufficientGenesisSigs"]);
+}
+
+/// Without a Shelley genesis nobody is refused for not being a genesis delegate the ledger does
+/// not know, and there is no deadline to hold anyone to: neither is guessed.
 #[test]
 fn what_the_ledger_does_not_know_refuses_nothing() {
     let slot = VOTE_FOR_NEXT - 1;
-    let mut ledger = ledger_before(slot, Some(&genesis()));
-    ledger.genesis_delegates.clear();
+    let ledger = ledger_before(slot, None);
     let unsigned = update(EPOCH, &[Hash28::from_bytes([0x77; 28])], &[]);
-    accepted(apply_to(&mut ledger, slot, unsigned));
+    let errors = mempool_errors(&ledger, slot, &unsigned);
+    assert!(errors.is_empty(), "{errors:?}");
 
     let mut ledger = ledger_before(slot, None);
     let delegate_0 = delegate(0).verification_key().hash();
