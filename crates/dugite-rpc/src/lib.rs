@@ -27,6 +27,7 @@
 pub mod config;
 pub mod context;
 pub mod error;
+mod incoming;
 pub mod map;
 pub mod masking;
 pub mod mempool_feed;
@@ -37,7 +38,7 @@ pub mod services;
 pub mod stream;
 pub mod tip_feed;
 
-pub use config::{RpcConfig, RpcTlsConfig};
+pub use config::{ConnectionTimeouts, RpcConfig, RpcTlsConfig};
 pub use context::{
     EraBoundaryView, EraHistoryView, EraSummary, EvalOutcome, GenesisView, LedgerContext,
     LedgerStateView, ParamsView, RawBlock, RawTx, RedeemerPurpose, RedeemerReport, SubmitOutcome,

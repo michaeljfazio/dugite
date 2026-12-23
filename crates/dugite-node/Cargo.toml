@@ -83,6 +83,9 @@ dugite-ledger = { workspace = true, features = ["test-fixtures"] }
 dugite-lsm = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }
+# A TLS client and its certificate for the gRPC server.
+ring = { workspace = true }
+tonic = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

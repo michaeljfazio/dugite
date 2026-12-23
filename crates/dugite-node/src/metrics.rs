@@ -1,4 +1,4 @@
-use crate::accept::{AcceptFailures, LogLimit};
+use dugite_network::accept::{AcceptFailures, LogLimit};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};

@@ -6,6 +6,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Default gRPC listen port — matches the de-facto utxorpc convention
 /// used by Dolos, Demeter, and others. Override per-deployment via JSON
@@ -19,6 +20,14 @@ pub const DEFAULT_STREAM_BUFFER: usize = 256;
 /// Default cap on the number of concurrent streams a single connection
 /// can drive. Mirrors tonic's HTTP/2 default safety floor.
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 64;
+
+/// Default cap on the open connections. Each is a file descriptor, which the node
+/// also needs for its own files.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 64;
+
+/// Default cap on the open connections from one address, so that one host does not
+/// take all of them.
+pub const DEFAULT_MAX_CONNECTIONS_PER_ADDRESS: u32 = 16;
 
 /// Top-level RPC server configuration.
 ///
@@ -38,6 +47,12 @@ pub struct RpcConfig {
     /// Maximum concurrent HTTP/2 streams per connection. See
     /// [`DEFAULT_MAX_CONCURRENT_STREAMS`].
     pub max_concurrent_streams: u32,
+    /// Open connections, all together. One more is closed at once.
+    pub max_connections: u32,
+    /// Open connections from one address. One more is closed at once.
+    pub max_connections_per_address: u32,
+    /// Not in the node's configuration file.
+    pub timeouts: ConnectionTimeouts,
     /// Expose the gRPC reflection service (`grpc.reflection.v1.ServerReflection`)
     /// so `grpcurl -plaintext :port list` works without a schema bundle.
     pub reflection_enabled: bool,
@@ -61,10 +76,36 @@ impl Default for RpcConfig {
             port: DEFAULT_RPC_PORT,
             stream_buffer: DEFAULT_STREAM_BUFFER,
             max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_address: DEFAULT_MAX_CONNECTIONS_PER_ADDRESS,
+            timeouts: ConnectionTimeouts::default(),
             reflection_enabled: true,
             web_enabled: false,
             alpha_enabled: true,
             tls: None,
+        }
+    }
+}
+
+/// After what time a connection whose client does nothing loses its place.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionTimeouts {
+    /// From the accept to the end of the TLS handshake and of the client's HTTP/2
+    /// preface, or the first 24 bytes with HTTP/1.1.
+    pub handshake: Duration,
+    /// After nothing was received for this long, an HTTP/2 client gets a ping, and an HTTP/1.1
+    /// client a TCP keep-alive probe.
+    pub keep_alive_interval: Duration,
+    /// The time an HTTP/2 client has to answer the ping.
+    pub keep_alive_timeout: Duration,
+}
+
+impl Default for ConnectionTimeouts {
+    fn default() -> Self {
+        Self {
+            handshake: Duration::from_secs(10),
+            keep_alive_interval: Duration::from_secs(60),
+            keep_alive_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -99,6 +140,8 @@ mod tests {
         assert_eq!(c.port, DEFAULT_RPC_PORT);
         assert_eq!(c.stream_buffer, DEFAULT_STREAM_BUFFER);
         assert_eq!(c.max_concurrent_streams, DEFAULT_MAX_CONCURRENT_STREAMS);
+        assert_eq!(c.max_connections, 64);
+        assert_eq!(c.max_connections_per_address, 16);
         assert!(c.reflection_enabled, "reflection is on by default");
         assert!(!c.web_enabled, "gRPC-Web is opt-in");
         assert!(c.alpha_enabled, "v1alpha exposed during stabilisation");

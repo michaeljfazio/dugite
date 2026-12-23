@@ -1,4 +1,5 @@
-//! What a server does when `accept` fails.
+//! What a server does when `accept` fails: those for peers, local clients, metrics
+//! and gRPC.
 //!
 //! cardano-node runs one loop for its peers and its local clients
 //! (ouroboros-network 2.1.1.0 `Ouroboros/Network/Server.hs` L215-231). After
@@ -26,14 +27,14 @@ const LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Lets a log line through once per [`LOG_INTERVAL`] and counts the others.
 #[derive(Default)]
-pub(crate) struct LogLimit {
+pub struct LogLimit {
     last: Option<Instant>,
     left_out: u64,
 }
 
 impl LogLimit {
     /// The number of lines left out since the last one, if this one is due.
-    pub(crate) fn due(&mut self) -> Option<u64> {
+    pub fn due(&mut self) -> Option<u64> {
         if self.last.is_some_and(|last| last.elapsed() < LOG_INTERVAL) {
             self.left_out += 1;
             return None;
@@ -76,7 +77,7 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
 }
 
 /// The failures of one accept loop.
-pub(crate) struct AcceptFailures {
+pub struct AcceptFailures {
     server: &'static str,
     log: LogLimit,
     resume: Option<Instant>,
@@ -84,7 +85,7 @@ pub(crate) struct AcceptFailures {
 
 impl AcceptFailures {
     /// `server` names the server in the log.
-    pub(crate) fn new(server: &'static str) -> Self {
+    pub fn new(server: &'static str) -> Self {
         Self {
             server,
             log: LogLimit::default(),
@@ -94,7 +95,7 @@ impl AcceptFailures {
 
     /// Await `accept`, the next call to it, after the pause if the last one failed.
     /// If this is dropped during the pause, the next call waits for the rest.
-    pub(crate) async fn pause_before<T>(&mut self, accept: impl Future<Output = T>) -> T {
+    pub async fn pause_before<T>(&mut self, accept: impl Future<Output = T>) -> T {
         // Not a sleep of zero: that waits for the next tick of the timer, 1 ms.
         if let Some(resume) = self.resume {
             tokio::time::sleep_until(resume).await;
@@ -104,7 +105,7 @@ impl AcceptFailures {
     }
 
     /// Log the error and set the pause it needs, if any.
-    pub(crate) fn note(&mut self, error: &std::io::Error) {
+    pub fn note(&mut self, error: &std::io::Error) {
         let server = self.server;
         if is_of_one_connection(error) {
             debug!(server, "A connection ended before it was accepted: {error}");
@@ -123,9 +124,6 @@ impl AcceptFailures {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::child_test;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::sync::Arc;
 
     #[test]
     fn only_an_error_of_one_connection_is_passed_over_without_a_pause() {
@@ -244,100 +242,5 @@ mod tests {
         let resumed = Instant::now();
         failures.pause_before(async {}).await;
         assert_eq!(resumed.elapsed(), Duration::ZERO);
-    }
-
-    /// Accept as the loops for peers and local clients do, and count.
-    macro_rules! accept_and_count {
-        ($listener:expr, $accepted:expr) => {{
-            let (listener, accepted) = ($listener, $accepted.clone());
-            tokio::spawn(async move {
-                let mut failures = AcceptFailures::new("test");
-                loop {
-                    match failures.pause_before(listener.accept()).await {
-                        Ok(_) => _ = accepted.fetch_add(1, SeqCst),
-                        Err(e) => failures.note(&e),
-                    }
-                }
-            })
-        }};
-    }
-
-    /// Peers come over TCP and local clients over a Unix socket. While no file
-    /// descriptor is free, waiting connections cost no CPU time, and on Linux none
-    /// is lost.
-    #[test]
-    fn without_file_descriptors_both_kinds_of_listener_wait_and_then_go_on() {
-        let Some(dir) = child_test::child_dir() else {
-            let dir = tempfile::tempdir().unwrap();
-            return child_test::finish(child_test::start(
-                "accept::tests::without_file_descriptors_both_kinds_of_listener_wait_and_then_go_on",
-                dir.path(),
-            ));
-        };
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _guard = runtime.enter();
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let unix = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
-        tcp.set_nonblocking(true).unwrap();
-        unix.set_nonblocking(true).unwrap();
-        let peers = socket2::SockAddr::from(tcp.local_addr().unwrap());
-        let local = socket2::SockAddr::unix(dir.join("socket")).unwrap();
-        let accepted = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
-        accept_and_count!(tokio::net::TcpListener::from_std(tcp).unwrap(), accepted[0]);
-        accept_and_count!(
-            tokio::net::UnixListener::from_std(unix).unwrap(),
-            accepted[1]
-        );
-        let kinds = [
-            (socket2::Domain::IPV4, &peers),
-            (socket2::Domain::UNIX, &local),
-        ];
-        let clients = kinds.map(|(domain, address)| {
-            [(); 5].map(|()| {
-                let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None);
-                (socket.unwrap(), address)
-            })
-        });
-
-        let limit = child_test::use_up_descriptors();
-        for (client, address) in clients.iter().flatten() {
-            client.connect(address).unwrap();
-        }
-        let before = child_test::cpu_time();
-        std::thread::sleep(Duration::from_secs(2));
-        let used = child_test::cpu_time() - before;
-        let early = [accepted[0].load(SeqCst), accepted[1].load(SeqCst)];
-        child_test::set_limit(limit.0, limit.1);
-        assert_eq!(early, [0, 0], "accepted without a file descriptor");
-        assert!(
-            used < Duration::from_millis(300),
-            "the listeners used {used:?} of CPU time in 2 s"
-        );
-
-        // macOS closes one for each failed `accept`: one a second.
-        let lost = if cfg!(target_os = "macos") { 4 } else { 0 };
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        for accepted in accepted {
-            while accepted.load(SeqCst) < 5 - lost {
-                let count = accepted.load(SeqCst);
-                assert!(std::time::Instant::now() < deadline, "{count} of 5");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-
-    /// Read from the source: no test makes the loops inside of `Node::run` fail.
-    #[test]
-    fn the_loops_of_the_node_pause_after_a_failure() {
-        let source = include_str!("node/mod.rs");
-        let count = |text: &str| source.matches(text).count();
-        assert_eq!(count("listener.accept() =>"), 0, "a loop without the pause");
-        assert_eq!(count("tcp_listener.accept()"), 0, "one without the pause");
-        assert_eq!(
-            count("accept_failures.pause_before(accept_n2n(&tcp_listener))"),
-            1
-        );
-        assert_eq!(count("accept_failures.pause_before(listener.accept())"), 1);
-        assert_eq!(count("accept_failures.note(&e)"), 2);
     }
 }

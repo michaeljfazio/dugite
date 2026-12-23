@@ -356,6 +356,23 @@ const RPC_FIELDS: &[SubParamDef] = &[
         reloadability: Reloadability::Restart,
     },
     SubParamDef {
+        key: "MaxConnections",
+        param_type: ParamType::U64 { min: 1, max: 65536 },
+        default: "64",
+        description: "Open connections, all together. One more is refused.",
+        tuning_hint: "Each is a file descriptor in the node's budget.",
+        reloadability: Reloadability::Restart,
+    },
+    SubParamDef {
+        key: "MaxConnectionsPerAddress",
+        param_type: ParamType::U64 { min: 1, max: 65536 },
+        default: "16",
+        description: "Open connections from one address. One more is refused.",
+        tuning_hint: "Behind a reverse proxy, all clients share the proxy's address: \
+                      set it to MaxConnections.",
+        reloadability: Reloadability::Restart,
+    },
+    SubParamDef {
         key: "StreamBufferSize",
         param_type: ParamType::U64 { min: 1, max: 65536 },
         default: "256",
@@ -1328,6 +1345,8 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
                       'ListenAddr': bind IP, default '127.0.0.1' (loopback only); \
                       'Port': TCP port, default 50051; \
                       'MaxConcurrentStreams': HTTP/2 streams/conn cap (default 64); \
+                      'MaxConnections': open connections (default 64); \
+                      'MaxConnectionsPerAddress': of these from one address (default 16); \
                       'StreamBufferSize': per-stream event buffer (default 256); \
                       'ReflectionEnabled': bool, gRPC reflection (default true); \
                       'WebEnabled': bool, accept gRPC-Web/HTTP1.1 (default false); \
@@ -2140,6 +2159,8 @@ mod tests {
                         "ListenAddr",
                         "Port",
                         "MaxConcurrentStreams",
+                        "MaxConnections",
+                        "MaxConnectionsPerAddress",
                         "StreamBufferSize",
                         "ReflectionEnabled",
                         "WebEnabled",

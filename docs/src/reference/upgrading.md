@@ -194,6 +194,15 @@ is not the hash of the datum: with a datum in the detailed schema, `--script-dat
 a Plutus script address with such a hash as its datum hash **cannot be spent**, with the old datum
 bytes neither, because no datum has that hash.
 
+**gRPC with TLS works, and connections have a limit.** With `Rpc.Tls` set, the gRPC
+server ended with a panic while it started: the node ran on without it, and clients
+got "connection refused". If you put a proxy in front only for that reason, you can
+now use `Rpc.Tls`. A certificate or key that cannot be used now stops the node at
+startup, as a missing file already did. The server also takes at most 64 connections,
+16 of them from one address. If your clients come through one proxy, set
+`MaxConnectionsPerAddress`. See
+[Connection limits](../running/utxo-rpc.md#connection-limits).
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

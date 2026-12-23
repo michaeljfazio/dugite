@@ -20,6 +20,7 @@ tracing = { workspace = true }
 minicbor = { workspace = true }
 hickory-resolver = { workspace = true }
 socket2 = { workspace = true }
+libc = { workspace = true }
 num-bigint = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }

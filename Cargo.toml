@@ -107,6 +107,10 @@ async-trait = "0.1"
 # must move to 0.14 in lockstep (tonic 0.14 requires prost 0.14). The 0.13
 # step also renamed the rustls TLS feature `tls` -> `tls-ring`.
 tonic = { version = "0.14", features = ["transport", "tls-ring", "gzip"] }
+# Makes the certificate of the TLS tests. The version rustls uses.
+ring = "0.17"
+# The version and backend tonic uses.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tonic-web = "0.14"
 tonic-reflection = "0.14"
 tonic-prost = "0.14"

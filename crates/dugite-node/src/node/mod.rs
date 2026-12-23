@@ -5267,7 +5267,7 @@ impl Node {
                 // loop) cannot accumulate unbounded tasks or JoinHandles.
                 let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                 let mut accept_count: usize = 0;
-                let mut accept_failures = crate::accept::AcceptFailures::new("N2C");
+                let mut accept_failures = dugite_network::accept::AcceptFailures::new("N2C");
                 const PRUNE_INTERVAL: usize = 64;
 
                 loop {
@@ -6257,7 +6257,7 @@ impl Node {
             let panic_for_test = self.panic_for_test.clone();
             tasks.spawn("node-to-node server", &shutdown_rx, async move {
                 let mut shutdown = n2n_shutdown_rx;
-                let mut accept_failures = crate::accept::AcceptFailures::new("N2N");
+                let mut accept_failures = dugite_network::accept::AcceptFailures::new("N2N");
                 // Per-IP rate limiting (G1 sliding-window + A-002 concurrent-count)
                 // is enforced via the shared ConnectionManager (n2n_conn_mgr).
                 loop {

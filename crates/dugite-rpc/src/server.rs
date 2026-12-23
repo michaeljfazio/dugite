@@ -12,12 +12,12 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Identity, Server as TonicServer, ServerTlsConfig};
+use tonic::transport::Server as TonicServer;
 use tracing::{error, info, warn};
 
 use crate::config::RpcConfig;
 use crate::context::LedgerContext;
+use crate::incoming::{incoming, tls_acceptor, Connection, Places};
 use crate::mempool_feed::MempoolFeed;
 use crate::metrics::SharedMetrics;
 use crate::proto;
@@ -61,32 +61,14 @@ impl RpcServer {
         metrics: SharedMetrics,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<RpcServerHandle, std::io::Error> {
-        // Eagerly read TLS material so any I/O failure surfaces here (as
-        // io::Error) instead of inside the spawned tonic task where it
-        // would have to be wrapped as a transport::Error.
-        let tls_identity = match config.tls.as_ref() {
-            Some(tls) => {
-                let cert = std::fs::read(&tls.cert_path).map_err(|e| {
-                    std::io::Error::other(format!(
-                        "RPC TLS cert read failed ({}): {e}",
-                        tls.cert_path.display()
-                    ))
-                })?;
-                let key = std::fs::read(&tls.key_path).map_err(|e| {
-                    std::io::Error::other(format!(
-                        "RPC TLS key read failed ({}): {e}",
-                        tls.key_path.display()
-                    ))
-                })?;
-                Some(Identity::from_pem(cert, key))
-            }
-            None => None,
-        };
+        // Here, so that a missing or malformed file is an error of the start.
+        let tls = config.tls.as_ref().map(tls_acceptor).transpose()?;
 
         let addr = SocketAddr::new(config.bind, config.port);
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        let incoming = TcpListenerStream::new(listener);
+        let places = Places::new(config.max_connections, config.max_connections_per_address);
+        let incoming = incoming(listener, places, tls, config.timeouts);
 
         info!(
             local_addr = %local_addr,
@@ -94,6 +76,8 @@ impl RpcServer {
             web = config.web_enabled,
             alpha = config.alpha_enabled,
             tls = config.tls.is_some(),
+            max_connections = config.max_connections,
+            max_per_address = config.max_connections_per_address,
             "dugite-rpc: gRPC server listening",
         );
 
@@ -106,7 +90,7 @@ impl RpcServer {
         };
 
         let join = tokio::spawn(async move {
-            let result = run_server(state, config, tls_identity, incoming, async move {
+            let result = run_server(state, config, incoming, async move {
                 let _ = shutdown_rx.changed().await;
             })
             .await;
@@ -125,8 +109,7 @@ impl RpcServer {
 async fn run_server(
     state: ServiceState,
     config: Arc<RpcConfig>,
-    tls_identity: Option<Identity>,
-    incoming: TcpListenerStream,
+    incoming: impl futures::Stream<Item = std::io::Result<Connection>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), tonic::transport::Error> {
     // Service wrappers — one Arc-shared backing state, two interface
@@ -164,9 +147,10 @@ async fn run_server(
         builder = builder.max_concurrent_streams(Some(config.max_concurrent_streams));
     }
 
-    if let Some(identity) = tls_identity {
-        builder = builder.tls_config(ServerTlsConfig::new().identity(identity))?;
-    }
+    // A client that is gone or no longer answers gives its place back.
+    builder = builder
+        .http2_keepalive_interval(Some(config.timeouts.keep_alive_interval))
+        .http2_keepalive_timeout(Some(config.timeouts.keep_alive_timeout));
 
     if config.web_enabled {
         builder = builder.accept_http1(true);
