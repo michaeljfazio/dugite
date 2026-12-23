@@ -75,6 +75,10 @@ WORKDIR /opt/dugite
 
 EXPOSE 3001 12796
 
+# A published port arrives at the container's address, not at its loopback. Not in
+# CMD, which the arguments of `docker run` replace.
+ENV DUGITE_METRICS_HOST=0.0.0.0
+
 VOLUME ["/opt/dugite/db", "/opt/dugite/ipc"]
 
 ENTRYPOINT ["dugite-node"]

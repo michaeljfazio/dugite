@@ -14,7 +14,7 @@ const WAIT: Duration = Duration::from_secs(60);
 struct Server {
     port: u16,
     connections: Arc<Connections>,
-    _stop: tokio::sync::watch::Sender<bool>,
+    _stop: tokio::sync::oneshot::Sender<()>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -37,9 +37,11 @@ fn serve_as(address_of: impl FnMut(SocketAddr) -> IpAddr + Send + 'static) -> Se
         .enable_all()
         .build()
         .unwrap();
-    let listener = runtime.block_on(bind_metrics_listener(0)).unwrap();
+    let listener = runtime
+        .block_on(bind_metrics_listener("127.0.0.1", 0))
+        .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let metrics = Arc::new(NodeMetrics::new());
     // So that a response to `/metrics` does not fit into the buffers of a client
     // that does not read. On loopback macOS makes them more than 500 KiB,
@@ -49,7 +51,11 @@ fn serve_as(address_of: impl FnMut(SocketAddr) -> IpAddr + Send + 'static) -> Se
     socket.set_send_buffer_size(4096).unwrap();
     let connections = Arc::new(Connections::default());
     let open = connections.clone();
-    runtime.spawn(accept_loop(listener, metrics, stopped, open, address_of));
+    let respond = move |request: &str| route_request(request, &metrics);
+    let stopped = async {
+        let _ = stopped.await;
+    };
+    runtime.spawn(accept_loop(listener, respond, stopped, open, address_of));
     Server {
         port,
         connections,
@@ -304,18 +310,17 @@ fn without_file_descriptors_the_listener_waits_and_then_goes_on() {
 /// and the system drops the connections of others before the limits here count.
 #[tokio::test(start_paused = true)]
 async fn waiting_connections_are_accepted_without_a_pause() {
-    let listener = bind_metrics_listener(0).await.unwrap();
+    let listener = bind_metrics_listener("127.0.0.1", 0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let clients = [(); 5].map(|()| TcpStream::connect(address(port)).unwrap());
     // Between two ticks of the timer.
     tokio::time::advance(Duration::from_micros(500)).await;
     let start = tokio::time::Instant::now();
     let (accepted, mut times) = tokio::sync::mpsc::unbounded_channel();
-    let (_stop, stopped) = tokio::sync::watch::channel(false);
     let server = tokio::spawn(accept_loop(
         listener,
-        Arc::new(NodeMetrics::new()),
-        stopped,
+        all_metrics,
+        std::future::pending(),
         Arc::default(),
         move |peer| {
             accepted.send(tokio::time::Instant::now()).unwrap();
@@ -328,13 +333,17 @@ async fn waiting_connections_are_accepted_without_a_pause() {
     server.abort();
 }
 
+fn all_metrics(request: &str) -> String {
+    route_request(request, &NodeMetrics::new())
+}
+
 /// Run a connection against a client that never sends a byte more than `sent`
 /// nor reads one, and return how long it lasted. The clock is the paused one.
 async fn time_of_a_connection(sent: &[u8]) -> Duration {
     let (mut client, server) = tokio::io::duplex(64);
     client.write_all(sent).await.unwrap();
     let start = tokio::time::Instant::now();
-    handle_metrics_connection(server, &NodeMetrics::new(), || true).await;
+    handle_metrics_connection(server, all_metrics, || true).await;
     drop(client);
     start.elapsed()
 }
@@ -361,7 +370,7 @@ async fn a_silent_or_slow_client_is_cut_off() {
         }
     });
     let start = tokio::time::Instant::now();
-    handle_metrics_connection(server, &NodeMetrics::new(), || true).await;
+    handle_metrics_connection(server, all_metrics, || true).await;
     assert!(about(start.elapsed(), 5), "{:?}", start.elapsed());
     trickle.await.unwrap();
 }
@@ -370,6 +379,7 @@ async fn a_silent_or_slow_client_is_cut_off() {
 async fn response_to(parts: &[&[u8]]) -> String {
     let (mut client, server) = tokio::io::duplex(1 << 20);
     let metrics = NodeMetrics::new();
+    let respond = |request: &str| route_request(request, &metrics);
     let send = async {
         for part in parts {
             // Fails if the server has stopped reading.
@@ -380,7 +390,7 @@ async fn response_to(parts: &[&[u8]]) -> String {
         client.read_to_string(&mut response).await.unwrap();
         response
     };
-    tokio::join!(handle_metrics_connection(server, &metrics, || true), send).1
+    tokio::join!(handle_metrics_connection(server, respond, || true), send).1
 }
 
 #[tokio::test(start_paused = true)]
@@ -513,4 +523,48 @@ async fn a_repeated_log_line_is_left_out_for_a_minute() {
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(limit.due(), Some(2));
     assert_eq!(limit.due(), None);
+}
+
+/// On loopback only this host can connect, on the unspecified address every one.
+#[tokio::test]
+async fn the_server_listens_on_the_given_address_only() {
+    let bound = |host: &'static str| async move {
+        let listener = bind_metrics_listener(host, 0).await?;
+        Ok::<_, std::io::Error>(listener.local_addr()?.ip())
+    };
+    for (host, expected) in [("127.0.0.1", "127.0.0.1"), ("0.0.0.0", "0.0.0.0")] {
+        assert_eq!(bound(host).await.unwrap().to_string(), expected);
+    }
+    assert!(bound("localhost").await.unwrap().is_loopback());
+    // Not every machine has IPv6, but the address must be understood.
+    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        assert_eq!(bound("::1").await.unwrap().to_string(), "::1");
+    }
+    // An address of another host.
+    assert!(bound("192.0.2.1").await.is_err());
+}
+
+/// The listener comes back when the server is stopped, and serves on: the port is
+/// never closed in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_server_gives_its_listener_back() {
+    let mut listener = bind_metrics_listener("127.0.0.1", 0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for body in ["first", "second"] {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(super::serve(listener, move |_| body.to_string(), async {
+            let _ = stopped.await;
+        }));
+        let response = tokio::task::spawn_blocking(move || {
+            let mut connection = TcpStream::connect(address(port)).unwrap();
+            connection.set_read_timeout(Some(WAIT)).unwrap();
+            connection.write_all(REQUEST).unwrap();
+            let mut response = String::new();
+            connection.read_to_string(&mut response).unwrap();
+            response
+        });
+        assert_eq!(response.await.unwrap(), body);
+        stop.send(()).unwrap();
+        listener = server.await.unwrap();
+    }
 }

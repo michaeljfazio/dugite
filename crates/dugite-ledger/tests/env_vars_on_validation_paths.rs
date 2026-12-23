@@ -64,6 +64,7 @@ const REVIEWED: &[(&str, Kind)] = &[
     ("DUGITE_MITHRIL_DOWNLOAD_PARALLELISM", Kind::Performance),
     ("DUGITE_LSM_WAL_DURING_SYNC", Kind::Operational),
     ("DUGITE_NO_MAINT", Kind::Operational),
+    ("DUGITE_METRICS_HOST", Kind::Operational),
     ("DUGITE_VOLATILE_RETAIN", Kind::Operational),
     ("DUGITE_SHUTDOWN_DEADLINE_SECS", Kind::Operational),
     ("DUGITE_DECODE_FAIL_DUMP", Kind::Diagnostic),

@@ -134,6 +134,15 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logging.rustLog | default "info" | quote }}
+            {{- if .Values.metrics.enabled }}
+            {{- $host := .Values.metrics.host | default "0.0.0.0" }}
+            {{- if and (or .Values.livenessProbe .Values.readinessProbe) (or (hasPrefix "127." $host) (has $host (list "localhost" "::1"))) }}
+            {{- fail "metrics.host is a loopback address, which the kubelet's probes cannot reach. Set it to 0.0.0.0, or set livenessProbe and readinessProbe to null." }}
+            {{- end }}
+            # Not an argument: an older image refuses one it does not know.
+            - name: DUGITE_METRICS_HOST
+              value: {{ $host | quote }}
+            {{- end }}
             {{- if .Values.ledger.pipelineDepth }}
             - name: DUGITE_PIPELINE_DEPTH
               value: {{ .Values.ledger.pipelineDepth | quote }}

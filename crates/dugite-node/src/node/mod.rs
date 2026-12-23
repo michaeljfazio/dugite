@@ -1372,6 +1372,8 @@ pub struct NodeArgs {
     pub _shelley_cold_key: Option<PathBuf>,
     /// UTxO RPC server configuration (None = disabled) — issue #672.
     pub rpc_config: Option<dugite_rpc::RpcConfig>,
+    /// Address or name the metrics server listens on
+    pub metrics_host: String,
     /// Prometheus metrics port (0 to disable)
     pub metrics_port: u16,
     /// Make a metrics bind failure a fatal startup error (default: continue without metrics)
@@ -1697,6 +1699,8 @@ pub struct Node {
     pub(crate) tip_broadcaster: Option<Arc<tip_broadcast::TipBroadcaster>>,
     /// UTxO RPC server configuration — `None` if disabled (default).
     pub(crate) rpc_config: Option<dugite_rpc::RpcConfig>,
+    /// Address or name the metrics server listens on
+    pub(crate) metrics_host: String,
     /// Prometheus metrics port
     pub(crate) metrics_port: u16,
     /// Make a metrics bind failure fatal (see `--require-metrics`)
@@ -3996,6 +4000,7 @@ impl Node {
             rollback_announcement_tx: None,
             tip_broadcaster: None,
             rpc_config: args.rpc_config,
+            metrics_host: args.metrics_host,
             metrics_port: args.metrics_port,
             require_metrics: args.require_metrics,
             expected_byron_genesis_hash,
@@ -4737,6 +4742,7 @@ impl Node {
         // and /metrics are available during the (potentially long) replay window.
         if self.metrics_port > 0 {
             let metrics = self.metrics.clone();
+            let host = self.metrics_host.clone();
             let port = self.metrics_port;
             let require_metrics = self.require_metrics;
             let metrics_shutdown_rx = shutdown_rx.clone();
@@ -4745,11 +4751,11 @@ impl Node {
                 // --require-metrics: the bind phase must succeed before the node
                 // continues.  Bind synchronously (with retries); if it fails, bail
                 // out immediately with a fatal error rather than silently degrading.
-                let listener = crate::metrics::bind_metrics_listener(port)
+                let listener = crate::metrics::bind_metrics_listener(&host, port)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!(
-                            "Metrics server failed to bind on port {port} \
+                            "Metrics server failed to bind {host}, port {port} \
                                  (--require-metrics was set): {e}"
                         )
                     })?;
@@ -4760,11 +4766,16 @@ impl Node {
                 });
             } else {
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        crate::metrics::start_metrics_server(port, metrics, metrics_shutdown_rx)
-                            .await
+                    if let Err(e) = crate::metrics::start_metrics_server(
+                        &host,
+                        port,
+                        metrics,
+                        metrics_shutdown_rx,
+                    )
+                    .await
                     {
                         error!(
+                            %host,
                             port,
                             "Metrics server failed to start: {e} — node will continue without metrics"
                         );

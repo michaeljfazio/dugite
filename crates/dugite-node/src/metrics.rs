@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2774,7 +2775,8 @@ impl Default for NodeMetrics {
     }
 }
 
-/// Bind a TCP listener for the metrics HTTP server.
+/// Bind a TCP listener for the metrics HTTP server. `host` is an address or a
+/// name, see [`dugite_node::config::resolve_metrics_host`].
 ///
 /// Retries up to `MAX_RETRIES` times (1-second delay between attempts) to
 /// tolerate brief port-in-use windows when the node is restarted quickly
@@ -2786,15 +2788,20 @@ impl Default for NodeMetrics {
 /// This function is separate from `start_metrics_server` so callers that need
 /// to fail fast on bind failure (e.g. `--require-metrics`) can call it
 /// synchronously before spawning the server loop.
-pub async fn bind_metrics_listener(port: u16) -> Result<TcpListener, std::io::Error> {
-    let addr = format!("0.0.0.0:{port}");
+pub async fn bind_metrics_listener(host: &str, port: u16) -> Result<TcpListener, std::io::Error> {
+    // An IPv6 address goes into a URL with brackets.
+    let addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
 
     const MAX_RETRIES: u32 = 5;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
     let mut last_err = None;
     for attempt in 1..=MAX_RETRIES {
-        match TcpListener::bind(&addr).await {
+        match TcpListener::bind((host, port)).await {
             Ok(l) => {
                 info!(
                     url = format_args!("http://{addr}/metrics"),
@@ -2963,24 +2970,39 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
 pub async fn run_metrics_server(
     listener: TcpListener,
     metrics: Arc<NodeMetrics>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let respond = move |request: &str| route_request(request, &metrics);
+    let stop = async move {
+        let _ = shutdown_rx.changed().await;
+    };
+    serve(listener, respond, stop).await;
+    info!("Metrics server shutting down");
+}
+
+/// Answer each request on `listener` with what `respond` returns for it, within
+/// the limits of the metrics server, until `stop` completes. Gives the listener
+/// back, with connections still being answered in tasks of their own.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    respond: impl Fn(&str) -> String + Send + Sync + 'static,
+    stop: impl Future<Output = ()>,
+) -> TcpListener {
     let connections = Arc::new(Connections::default());
-    accept_loop(listener, metrics, shutdown_rx, connections, |peer| {
-        peer.ip()
-    })
-    .await;
+    accept_loop(listener, respond, stop, connections, |peer| peer.ip()).await
 }
 
 /// `address_of` gives the address a peer counts as. A test can let connections
 /// from one host count as several.
 async fn accept_loop(
     listener: TcpListener,
-    metrics: Arc<NodeMetrics>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    respond: impl Fn(&str) -> String + Send + Sync + 'static,
+    stop: impl Future<Output = ()>,
     connections: Arc<Connections>,
     mut address_of: impl FnMut(SocketAddr) -> IpAddr,
-) {
+) -> TcpListener {
+    let respond = Arc::new(respond);
+    let mut stop = std::pin::pin!(stop);
     let mut at_limit = LogLimit::default();
     let mut failures = LogLimit::default();
     let mut pause = Duration::ZERO;
@@ -3042,27 +3064,24 @@ async fn accept_loop(
                     id,
                 };
                 // Spawn a task per connection so one slow scraper cannot block others.
-                let metrics = metrics.clone();
+                let respond = respond.clone();
                 let task = tokio::spawn(async move {
                     // The place is given back after the connection is closed.
                     let place = place;
                     let begin = || place.connections.begin_response(place.id);
-                    handle_metrics_connection(stream, &metrics, begin).await;
+                    handle_metrics_connection(stream, &*respond, begin).await;
                 });
                 // Not on the list any more if the task has already ended.
                 if let Some(c) = connections.0.lock().iter_mut().find(|c| c.id == id) {
                     c.task = Some(task);
                 }
             }
-            _ = shutdown_rx.changed() => {
-                info!("Metrics server shutting down");
-                break;
-            }
+            () = &mut stop => return listener,
         }
     }
 }
 
-/// Start an HTTP metrics server on the given port.
+/// Start an HTTP metrics server on the given address and port.
 ///
 /// Convenience wrapper that binds (with retries) then runs the accept loop.
 /// Returns an error if the bind phase fails.
@@ -3070,11 +3089,12 @@ async fn accept_loop(
 /// For callers that need to fail fast before spawning (e.g. `--require-metrics`),
 /// use [`bind_metrics_listener`] + [`run_metrics_server`] directly.
 pub async fn start_metrics_server(
+    host: &str,
     port: u16,
     metrics: Arc<NodeMetrics>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), std::io::Error> {
-    let listener = bind_metrics_listener(port).await?;
+    let listener = bind_metrics_listener(host, port).await?;
     run_metrics_server(listener, metrics, shutdown_rx).await;
     Ok(())
 }
@@ -3110,13 +3130,13 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<
 /// serving subsequent scrapers.
 async fn handle_metrics_connection(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    metrics: &NodeMetrics,
+    respond: impl FnOnce(&str) -> String,
     begin_response: impl FnOnce() -> bool,
 ) {
     let request = tokio::time::timeout(REQUEST_TIME, read_request(&mut stream)).await;
     let response = match request {
         Ok(Ok(request)) if !request.is_empty() => {
-            route_request(std::str::from_utf8(&request).unwrap_or(""), metrics)
+            respond(std::str::from_utf8(&request).unwrap_or(""))
         }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::FileTooLarge => {
             "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\
@@ -4022,7 +4042,7 @@ mod tests {
     /// port number means this test is safe to run in any CI environment.
     #[tokio::test]
     async fn test_bind_metrics_listener_custom_port_zero() {
-        let listener = bind_metrics_listener(0)
+        let listener = bind_metrics_listener("127.0.0.1", 0)
             .await
             .expect("bind_metrics_listener(0) must succeed");
         let local_addr = listener
@@ -4049,7 +4069,9 @@ mod tests {
         metrics.set_slot(42_000);
 
         // Bind on an OS-assigned port so this test never collides with a node.
-        let listener = bind_metrics_listener(0).await.expect("bind must succeed");
+        let listener = bind_metrics_listener("127.0.0.1", 0)
+            .await
+            .expect("bind must succeed");
         let bound_port = listener.local_addr().expect("local_addr").port();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
