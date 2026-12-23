@@ -39,7 +39,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dugite_primitives::hash::Hash28;
@@ -61,11 +61,8 @@ pub(crate) struct ForgingControl {
     requested: AtomicU64,
     /// Whether forging is enabled, sent when a replacement is COMPLETE.
     enabled: watch::Sender<bool>,
-    /// Why forging is stopped for the rest of this process, if it is. No
-    /// replacement lifts it.
-    stopped: OnceLock<String>,
-    /// `dugite_is_block_producer` and `dugite_forging_stopped` are written here
-    /// and nowhere else, so they say what the forger does.
+    /// `dugite_is_block_producer` is written here and nowhere else, so it says
+    /// what the forger does.
     metrics: Arc<crate::metrics::NodeMetrics>,
 }
 
@@ -90,7 +87,6 @@ impl ForgingControl {
             credentials: Arc::new(RwLock::new(credentials.map(Arc::new))),
             requested: AtomicU64::new(0),
             enabled,
-            stopped: OnceLock::new(),
             metrics,
         }
     }
@@ -111,32 +107,15 @@ impl ForgingControl {
         self.credentials.read().await.as_ref().map(|c| c.pool_id)
     }
 
-    /// Stop forging for the rest of this process. Called by the forger, inside
-    /// its session: a replacement in progress sees it.
-    pub(crate) fn stop_until_restart(&self, reason: &str) {
-        let _ = self.stopped.set(reason.to_owned());
-        self.metrics.forging_stopped.store(1, Ordering::Relaxed);
-        self.metrics.clear_block_producer();
-        self.enabled.send_replace(false);
-    }
-
-    /// Why forging is stopped until the node restarts, if it is.
-    pub(crate) fn stopped(&self) -> Option<&str> {
-        self.stopped.get().map(String::as_str)
-    }
-
     /// How many replacements have started.
     #[cfg(test)]
     pub(crate) fn replacements_started(&self) -> u64 {
         self.requested.load(Ordering::SeqCst)
     }
 
-    /// Start a leadership check: `None` while forging is disabled or stopped.
+    /// Start a leadership check: `None` while forging is disabled.
     pub(crate) async fn begin(&self) -> Option<ForgingSession<'_>> {
         let guard = self.credentials.clone().read_owned().await;
-        if self.stopped().is_some() {
-            return None;
-        }
         // Read under the lock: a replacement requested from here on waits for
         // this session, and the session can see it.
         let generation = self.requested.load(Ordering::SeqCst);
@@ -149,14 +128,10 @@ impl ForgingControl {
     }
 
     /// Put `new` in force. When this returns, every session of the previous
-    /// credentials has ended and none can start. Once forging is stopped until
-    /// restart, `new` is dropped and forging stays off.
+    /// credentials has ended and none can start.
     pub(crate) async fn replace(&self, new: Option<BlockProducerCredentials>) {
         self.requested.fetch_add(1, Ordering::SeqCst);
         let mut credentials = self.credentials.write().await;
-        // Under the lock no session runs, so forging cannot be stopped between
-        // this reading and the metric.
-        let new = new.filter(|_| self.stopped().is_none());
         match &new {
             Some(c) => self.metrics.set_block_producer(&c.pool_id.to_hex()),
             None => self.metrics.clear_block_producer(),
@@ -195,9 +170,6 @@ pub(crate) enum ForgingUpdate {
     Disabled,
     /// `BlockForgingUpdateError`: the forging state is what it was.
     Unchanged,
-    /// The credentials are good, but forging is stopped until the node restarts
-    /// ([`ForgingControl::stop_until_restart`]; cardano-node has no such state).
-    Stopped,
 }
 
 /// Everything `updateBlockForging` works from, fixed at startup.
@@ -242,17 +214,10 @@ impl ForgingReloader {
 
         let Some(credentials) = credentials else {
             self.control.replace(None).await;
-            if self.control.stopped().is_some() {
-                info!(
-                    "Performing block forging reconfiguration: block forging is disabled. \
-                     To enable it, put the credential files in place and restart the node"
-                );
-            } else {
-                info!(
-                    "Performing block forging reconfiguration: block forging is disabled. \
-                     To enable it, put the credential files in place and send SIGHUP"
-                );
-            }
+            info!(
+                "Performing block forging reconfiguration: block forging is disabled. \
+                 To enable it, put the credential files in place and send SIGHUP"
+            );
             return ForgingUpdate::Disabled;
         };
 
@@ -268,15 +233,6 @@ impl ForgingReloader {
             credentials.opcert_kes_period,
         );
         self.control.replace(Some(credentials)).await;
-        if let Some(reason) = self.control.stopped() {
-            error!(
-                reason,
-                "Block forging stays off: it was stopped after an unhandled \
-                 chain-selection outcome, and a SIGHUP does not resume it. \
-                 Restart the node to forge again"
-            );
-            return ForgingUpdate::Stopped;
-        }
         info!(
             %pool,
             opcert_seq,

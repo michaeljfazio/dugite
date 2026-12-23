@@ -484,35 +484,6 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     assert_eq!(tip_certificate(&h).await, 1);
 }
 
-/// Forging stopped after an unhandled chain-selection outcome: a reload with
-/// good credentials does not resume it, does not say that it did, and leaves
-/// `dugite_is_block_producer` at 0.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reload_does_not_resume_forging_stopped_until_restart() {
-    let (mut h, tip, paths) = node_with_files(false).await;
-    assert_eq!(is_block_producer(&h), 1);
-    h.node.stop_forging("a test");
-    let stopped = |h: &Harness| {
-        assert!(!h.node.forging.is_enabled());
-        assert_eq!(is_block_producer(h), 0);
-        assert_eq!(h.node.metrics.forging_stopped.load(Ordering::Relaxed), 1);
-    };
-    stopped(&h);
-
-    let reloader = h.node.forging_reloader();
-    assert_eq!(reloader.reload().await, ForgingUpdate::Stopped);
-    stopped(&h);
-    let hidden = hide(&paths.kes);
-    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
-    std::fs::rename(hidden, &paths.kes).unwrap();
-    assert_eq!(reloader.reload().await, ForgingUpdate::Stopped);
-    stopped(&h);
-    for slot in tip + 1..tip + 30 {
-        h.node.try_forge_block_at(SlotNo(slot)).await;
-    }
-    assert_eq!(leader_checks(&h), 0);
-}
-
 /// A flat config that names a Dijkstra genesis with
 /// `ExperimentalHardForksEnabled` off, as cardano-node 11.2.4's
 /// `testnet-template-config.json` does: the file is not read (`POM.hs` L361), so

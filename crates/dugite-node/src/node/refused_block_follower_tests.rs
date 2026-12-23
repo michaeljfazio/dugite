@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 
 use super::announce_order_tests::pool_a_refused_block;
 use super::body_binding_tests::{forge_with, missing_input_spend, point};
-use super::era_tag_tests::{retag, Harness, EPOCH_LENGTH};
+use super::era_tag_tests::{pool_credentials_with_counter, retag, Harness, EPOCH_LENGTH};
 use super::rollback_window_tests::restart;
 use super::serve::ChainDBBlockProvider;
 use super::startup_replay_tests::{extend, lsm_storage};
@@ -485,4 +485,33 @@ async fn a_refused_block_is_not_on_the_chain_after_a_restart() {
     assert_eq!(store_tip(&h.node.chain_db).await, parent);
     assert_eq!(h.ledger_tip_point().await, point(parent));
     assert!(!h.node.chain_db.read().await.has_block(&refused.1));
+}
+
+/// Nor does one of our own whose certificate the chain does not take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_with_a_wrong_certificate_is_not_on_the_chain_after_a_restart() {
+    let storage = lsm_storage();
+    let mut h = Harness::new_with(9, 40, storage.clone()).await;
+    let parent = bootstrap_immutable(&mut h).await;
+    h.node.save_ledger_snapshot().await;
+    h.enable_forging().await;
+    let two_ahead = pool_credentials_with_counter(2).0;
+    h.node.forging.replace(Some(two_ahead)).await;
+    h.node.consensus.set_strict_verification(true);
+    let failures = |h: &Harness| {
+        let failed = &h.node.metrics.forge_failures;
+        failed.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut slot = parent.0 + 1;
+    while failures(&h) == 0 {
+        assert!(slot < EPOCH_LENGTH - 1, "the node leads a slot");
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        slot += 1;
+    }
+    assert_eq!(store_tip(&h.node.chain_db).await, parent);
+
+    let (h, _) = restart(h, &storage).await;
+    assert_eq!(store_tip(&h.node.chain_db).await, parent);
+    assert_eq!(h.ledger_tip_point().await, point(parent));
+    assert_eq!(h.node.chain_db.read().await.volatile_block_count(), 0);
 }
