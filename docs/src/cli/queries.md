@@ -182,7 +182,8 @@ JSON output (default):
 
 ## Pool Parameters
 
-Query detailed parameters for a specific pool:
+Query detailed parameters of one or more pools. `--stake-pool-id` takes `pool1...` or hex and
+can be repeated; `--all-stake-pools` asks for every pool. One of the two is required:
 
 ```bash
 dugite-cli query pool-params \
@@ -210,13 +211,14 @@ lovelace); it defaults to 1 ADA when omitted.
 
 ## Stake Snapshots
 
-Query the mark/set/go stake snapshots:
+Query the mark/set/go stake snapshots, with the same options for the pools:
 
 ```bash
 dugite-cli query stake-snapshot \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --all-stake-pools
 
-# Filter by pool
+# One pool
 dugite-cli query stake-snapshot \
   --socket-path ./node.sock \
   --stake-pool-id pool1abc...

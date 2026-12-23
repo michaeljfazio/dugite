@@ -856,7 +856,15 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
             format!("821381d9010281581c{one}"),
         ),
         (vec!["pool-state", "--all-stake-pools"], "821380".into()),
-        (vec!["stake-snapshot"], "821480".into()),
+        (vec!["stake-snapshot", "--all-stake-pools"], "821480".into()),
+        (
+            vec!["stake-snapshot", id, two, id, one],
+            format!("821481d9010282581c{one}581c{two}"),
+        ),
+        (
+            vec!["pool-params", id, two, id, one],
+            format!("8211d9010282581c{one}581c{two}"),
+        ),
         (
             vec!["stake-snapshot", id, one],
             format!("821481d9010281581c{one}"),
@@ -881,6 +889,38 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
         );
         let wanted = format!("UNEXPECTED 8203820082008206{query}");
         assert!(asked.contains(&wanted), "{args:?}: {asked:?}");
+    }
+}
+
+/// cardano-cli 11.7.0.0 refuses each of these command lines, before it opens the socket: it
+/// needs `--all-stake-pools` or an id, and an id has the prefix `pool` or is hex.
+#[test]
+fn pool_queries_without_a_valid_pool_selection_are_refused() {
+    let drep = "drep1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zkqglyq";
+    let part = "11".repeat(5);
+    let pool = "11".repeat(28);
+    let id = "--stake-pool-id";
+    for command in ["pool-params", "pool-state", "stake-snapshot"] {
+        for args in [
+            vec![],
+            vec![id, drep],
+            vec![id, &part],
+            vec!["--all-stake-pools", id, &pool],
+        ] {
+            let output = Command::new(BIN)
+                .args(["query", command, "--socket-path", "no-such-socket"])
+                .args(["--testnet-magic", "1"])
+                .args(&args)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(!output.status.success(), "{command} {args:?}");
+            assert!(
+                stderr.contains("stake-pool"),
+                "{command} {args:?}: {stderr}"
+            );
+            assert_eq!(stdout(&output), "", "{command} {args:?}");
+        }
     }
 }
 

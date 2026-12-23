@@ -240,9 +240,12 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
-        /// Filter by pool ID (bech32 or hex)
-        #[arg(long)]
-        stake_pool_id: Option<String>,
+        /// Every pool
+        #[arg(long, conflicts_with = "stake_pool_id")]
+        all_stake_pools: bool,
+        /// A pool id, `pool1...` or hex. Can be repeated
+        #[arg(long, value_name = "STAKE_POOL_ID")]
+        stake_pool_id: Vec<String>,
     },
     /// Query stake pool parameters
     PoolParams {
@@ -250,9 +253,12 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
-        /// Pool ID to query (bech32 or hex)
-        #[arg(long)]
-        stake_pool_id: Option<String>,
+        /// Every pool
+        #[arg(long, conflicts_with = "stake_pool_id")]
+        all_stake_pools: bool,
+        /// A pool id, `pool1...` or hex. Can be repeated
+        #[arg(long, value_name = "STAKE_POOL_ID")]
+        stake_pool_id: Vec<String>,
     },
     /// Query treasury and reserves (account state)
     Treasury {
@@ -2221,6 +2227,22 @@ fn ref_scripts_size(raw: &[u8], output_era: u16) -> Result<u64> {
         .sum())
 }
 
+/// cardano-cli's `pAllStakePoolsOrSome`: `--all-stake-pools` (`None`), or the pools of one or
+/// more `--stake-pool-id`. Neither is an error, not a query for every pool. An id is
+/// `pool1...` or hex (`Common/Option.hs` L2636-2644).
+fn selected_pools(all: bool, ids: &[String]) -> Result<Option<Vec<Vec<u8>>>> {
+    if all {
+        return Ok(None);
+    }
+    if ids.is_empty() {
+        anyhow::bail!("missing selector: pass --all-stake-pools or --stake-pool-id");
+    }
+    ids.iter()
+        .map(|id| credential::parse_pool_id(id))
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
 /// Render a `GetPoolState` reply (`QueryPoolStateResult`) as `query pool-state` prints it.
 fn render_pool_state(raw: &[u8]) -> Result<String> {
     let mut decoder = enter_msg_result(raw)?;
@@ -3248,15 +3270,14 @@ impl QueryCmd {
             QuerySubcommand::StakeSnapshot {
                 socket_path,
                 testnet_magic,
+                all_stake_pools,
                 stake_pool_id,
             } => {
-                let wanted = stake_pool_id
-                    .map(|id| super::credential::resolve_pool_id(None, None, None, Some(&id)))
-                    .transpose()?;
+                let wanted = selected_pools(all_stake_pools, &stake_pool_id)?.unwrap_or_default();
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
                 let result = client
-                    .query_stake_snapshots_for_pools(wanted.as_slice())
+                    .query_stake_snapshots_for_pools(&wanted)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query stake snapshot: {e}"))?;
 
@@ -3328,17 +3349,12 @@ impl QueryCmd {
             QuerySubcommand::PoolParams {
                 socket_path,
                 testnet_magic,
+                all_stake_pools,
                 stake_pool_id,
             } => {
-                // `--stake-pool-id` is bech32 `pool1...` or hex, as cardano-cli reads it
-                // (`Common/Option.hs` L2636-2644). An id that is neither is an error, never a
-                // query for every pool. With one, ask for that pool only (a request for every
-                // pool is a set of every pool id, ~30 bytes each).
-                let wanted: Option<Vec<Vec<u8>>> = match stake_pool_id.as_deref() {
-                    None => None,
-                    Some(id) => Some(vec![credential::parse_pool_id(id)?]),
-                };
-                let wanted_hex = wanted.as_ref().map(|w| hex::encode(&w[0]));
+                // Asks for the selected pools only (a request for every pool is a set of every
+                // pool id, ~30 bytes each).
+                let wanted = selected_pools(all_stake_pools, &stake_pool_id)?;
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
                 let result = client
@@ -3472,18 +3488,11 @@ impl QueryCmd {
                     });
                 });
 
-                // Filter by pool ID if provided
-                let filtered: Vec<_> = if let Some(ref pid) = wanted_hex {
-                    pools.iter().filter(|p| &p.pool_id == pid).collect()
-                } else {
-                    pools.iter().collect()
-                };
-
                 println!("Pool Parameters");
                 println!("===============");
                 println!("Total Pools: {}", pools.len());
 
-                for pool in &filtered {
+                for pool in &pools {
                     println!("\nPool ID:       {}", pool.pool_id);
                     println!("VRF Key:       {}", pool.vrf_keyhash);
                     println!("Pledge:        {} ADA", pool.pledge / 1_000_000);
@@ -4287,21 +4296,11 @@ impl QueryCmd {
                 if output_yaml {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
-                if !all_stake_pools && ps_stake_pool_id.is_empty() {
-                    anyhow::bail!("missing selector: pass --all-stake-pools or --stake-pool-id");
-                }
-                let pool_ids: Vec<Vec<u8>> = ps_stake_pool_id
-                    .iter()
-                    .map(|id| credential::parse_pool_id(id))
-                    .collect::<Result<_>>()?;
+                let wanted = selected_pools(all_stake_pools, &ps_stake_pool_id)?;
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
                 let raw = client
-                    .query_pool_state(if all_stake_pools {
-                        None
-                    } else {
-                        Some(&pool_ids)
-                    })
+                    .query_pool_state(wanted.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
                 release_and_done(&mut client).await;
