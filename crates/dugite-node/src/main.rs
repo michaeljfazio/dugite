@@ -2810,14 +2810,30 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         info!("UTxO RPC (gRPC) server disabled");
     }
 
+    // Resolve effective consensus mode (#535).  CLI flag wins; otherwise the
+    // JSON config field `ConsensusMode` is canonical, matching cardano-node.
+    let (consensus_mode_str, consensus_mode_source) =
+        config::resolve_consensus_mode(args.consensus_mode.as_deref(), node_config.consensus_mode);
+    let consensus_mode = consensus_mode_str.to_string();
+    info!(
+        mode = %consensus_mode,
+        source = consensus_mode_source,
+        "ConsensusMode resolved",
+    );
+
     // Load topology
     #[cfg(unix)]
-    let topology = match &startup_sighup {
+    let mut topology = match &startup_sighup {
         Some(startup) => startup.load_topology(&args.topology)?,
         None => topology::Topology::load(&args.topology)?,
     };
     #[cfg(not(unix))]
-    let topology = topology::Topology::load(&args.topology)?;
+    let mut topology = topology::Topology::load(&args.topology)?;
+    // Before the "Topology" line below: the peers it counts are those that are used.
+    // `Node::run` logs the other notices of cardano-node about a topology.
+    if topology.discard_bootstrap_peers_in_genesis(consensus_mode == "genesis") {
+        tracing::warn!("{}", topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS);
+    }
     let all_peers = topology.all_peers();
 
     info!(config = %args.config.display(), "Configuration");
@@ -2890,17 +2906,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         index = ?storage_config.immutable.index_type,
         utxo = ?storage_config.utxo.backend,
         "Storage",
-    );
-
-    // Resolve effective consensus mode (#535).  CLI flag wins; otherwise the
-    // JSON config field `ConsensusMode` is canonical, matching cardano-node.
-    let (consensus_mode_str, consensus_mode_source) =
-        config::resolve_consensus_mode(args.consensus_mode.as_deref(), node_config.consensus_mode);
-    let consensus_mode = consensus_mode_str.to_string();
-    info!(
-        mode = %consensus_mode,
-        source = consensus_mode_source,
-        "ConsensusMode resolved",
     );
 
     if args.validate_all_blocks {

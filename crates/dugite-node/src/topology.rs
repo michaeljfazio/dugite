@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Haskell `UseBootstrapPeers`: the topology `bootstrapPeers` field as
 /// CONFIGURED (null or absent = `DontUseBootstrapPeers`; any list, the empty
@@ -353,6 +353,54 @@ impl Topology {
             Some(aps) => UseBootstrapPeers::UseBootstrapPeers {
                 access_points: aps.len(),
             },
+        }
+    }
+
+    /// What cardano-node 11.2.4 says about a topology it has read, at the start and at
+    /// each SIGHUP (`Configuration/TopologyP2P.hs` `readTopologyFile`): settings that
+    /// do not suit a block producer or a Genesis relay, and a `peerSnapshotFile` that
+    /// is not used. The warning about `bootstrapPeers` comes after these, see
+    /// [`Self::discard_bootstrap_peers_in_genesis`].
+    pub(crate) fn log_notices(&self, genesis_mode: bool, block_producer: bool) {
+        const PREFIX: &str = "Cardano.Node.Configuration.Topology.readTopologyFile: ";
+        let ledger_peers =
+            crate::ledger_peers::UseLedgerPeers::from_topology(self.use_ledger_after_slot)
+                .is_enabled();
+        let snapshot = self.peer_snapshot_file.is_some();
+        if block_producer && ledger_peers {
+            warn!("{PREFIX}Use of ledger peers is not recommended for BP operation");
+        }
+        if snapshot && !ledger_peers && block_producer {
+            info!(
+                "{PREFIX}Ledger peers and peer snapshot, although specified in the \
+                 topology file, are disabled in line with recommended BP operation"
+            );
+        }
+        if !genesis_mode && snapshot && !ledger_peers {
+            let fix = if block_producer {
+                "To turn off this message remove peerSnapshotFile from the topology file."
+            } else {
+                "To turn off this message enable the use of ledger peers or remove \
+                 peerSnapshotFile from the topology file."
+            };
+            warn!(
+                "{PREFIX}Peer snapshot file specified but topology disables ledger \
+                 peers - ignoring file. {fix}"
+            );
+        }
+        if genesis_mode && !block_producer {
+            if !ledger_peers {
+                warn!(
+                    "{PREFIX}It is recommended to use ledger peers and peer snapshot file \
+                     for relay operations in Genesis mode"
+                );
+            } else if !snapshot {
+                warn!(
+                    "{PREFIX}It is recommended to specify an up-to-date ledger peer \
+                     snapshot file for relay operations in Genesis mode when the use of \
+                     ledger peers is enabled."
+                );
+            }
         }
     }
 

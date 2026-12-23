@@ -4799,6 +4799,10 @@ impl Node {
         peer_snapshot: &mut Option<crate::ledger_peers::PeerSnapshot>,
     ) {
         if let Some(mut topology) = topology {
+            topology.log_notices(
+                self.consensus_mode == "genesis",
+                self.has_forging_credentials,
+            );
             if topology.discard_bootstrap_peers_in_genesis(self.consensus_mode == "genesis") {
                 warn!("{}", crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS);
             }
@@ -4807,37 +4811,6 @@ impl Node {
         match self.checked_peer_snapshot() {
             Ok(snapshot) => *peer_snapshot = snapshot,
             Err(e) => error!("Peer snapshot reload failed; keeping the one in use: {e:#}"),
-        }
-    }
-
-    /// cardano-node 11.2.4 `TopologyP2P.hs` `readTopologyFile` L71-88: with a
-    /// `peerSnapshotFile` and ledger peers off, a producer is told the snapshot
-    /// is disabled (info), and in Praos mode either role is warned that the
-    /// file is ignored.
-    fn log_ignored_peer_snapshot_notices(&self) {
-        let ledger_peers =
-            crate::ledger_peers::UseLedgerPeers::from_topology(self.topology.use_ledger_after_slot);
-        if self.topology.peer_snapshot_file.is_none() || ledger_peers.is_enabled() {
-            return;
-        }
-        const PREFIX: &str = "Cardano.Node.Configuration.Topology.readTopologyFile: ";
-        if self.has_forging_credentials {
-            info!(
-                "{PREFIX}Ledger peers and peer snapshot, although specified in the \
-                 topology file, are disabled in line with recommended BP operation"
-            );
-        }
-        if self.consensus_mode != "genesis" {
-            let fix = if self.has_forging_credentials {
-                "To turn off this message remove peerSnapshotFile from the topology file."
-            } else {
-                "To turn off this message enable the use of ledger peers or remove \
-                 peerSnapshotFile from the topology file."
-            };
-            warn!(
-                "{PREFIX}Peer snapshot file specified but topology disables ledger \
-                 peers - ignoring file. {fix}"
-            );
         }
     }
 
@@ -4861,10 +4834,10 @@ impl Node {
     }
 
     async fn run_until_stopped(&mut self) -> Result<()> {
-        // cardano-node's notices for a peer snapshot that ledger peers being
-        // off makes it ignore (cardano-node 11.2.4 `TopologyP2P.hs`
-        // `readTopologyFile` L71-88); `checked_peer_snapshot` does the ignoring.
-        self.log_ignored_peer_snapshot_notices();
+        self.topology.log_notices(
+            self.consensus_mode == "genesis",
+            self.has_forging_credentials,
+        );
 
         // cardano-node discards `bootstrapPeers` in Genesis mode (TopologyP2P
         // `readTopologyFile`), before anything reads the topology: they are not
@@ -5926,6 +5899,7 @@ impl Node {
             let log_handle = self.log_handle.clone();
             let pm_for_sighup = peer_manager.clone();
             let genesis_for_sighup = self.consensus_mode == "genesis";
+            let producer_for_sighup = self.has_forging_credentials;
             let metrics_for_sighup = self.metrics.clone();
             let runtime_config_tx_for_sighup = runtime_config_tx;
             let worker_for_sighup = ledger_peers_worker.clone();
@@ -5991,6 +5965,8 @@ impl Node {
                             };
                             if let Some(new_topology) = reread {
                                 if let Some(mut new_topology) = new_topology {
+                                    new_topology
+                                        .log_notices(genesis_for_sighup, producer_for_sighup);
                                     if new_topology
                                         .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
                                     {
