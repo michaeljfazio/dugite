@@ -607,7 +607,7 @@ stamps the `immutable/clean` marker, and saves a final ledger snapshot.
 `kill -9` skips all of that. The active chunk's index and the clean marker are
 left in an unknown state, so the next start pays for an index rebuild and
 possibly a chunk reconciliation. Wait for the process to actually exit — the
-final snapshot has its own 120 s budget on large databases.
+final snapshot can take minutes on large databases.
 
 A second SIGTERM during shutdown forces an immediate exit (`exit 143`), so do
 not spam the signal.

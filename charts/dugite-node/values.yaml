@@ -269,7 +269,9 @@ podLabels: {}
 
 # -- Seconds a stopping node gets before Kubernetes kills it. A clean stop
 # flushes the ChainDB and saves the ledger snapshot, which can take minutes on
-# mainnet. After a kill the next start checks every stored block.
+# mainnet. After a kill the next start may check every stored block, and a ledger
+# replay loses what it did since its last snapshot (up to 30 minutes). The node ends
+# a stop that is stuck by itself, after 250 s at most.
 terminationGracePeriodSeconds: 300
 
 # -- Liveness probe.

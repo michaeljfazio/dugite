@@ -63,6 +63,7 @@ pub fn write_sstable<'a>(
             let encoded = page.encode(page_size)?;
             let written_size = encoded.len();
             file.write_all(&encoded)?;
+            crate::timing::moved(written_size);
             page_offset += written_size as u64;
             page_count += 1;
             page_data_size = 0;
@@ -85,6 +86,7 @@ pub fn write_sstable<'a>(
         // Page::encode handles oversized entries by producing a larger page
         let encoded = page.encode(page_size)?;
         file.write_all(&encoded)?;
+        crate::timing::moved(encoded.len());
         page_count += 1;
     }
 

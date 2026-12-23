@@ -20,8 +20,11 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
 use super::announce_order_tests::{fund, input};
-use super::era_tag_tests::{build_node, try_build_node_with_config, Harness, EPOCH_LENGTH};
+use super::era_tag_tests::{
+    build_node, close_node, try_build_node_with_config, Harness, EPOCH_LENGTH,
+};
 use super::restart_rollback_tests::node_config_with;
+use super::start_sequence_tests::with_the_pool;
 use super::startup_replay_tests::{copy_crash_image, extend, extend_with_bytes, lsm_storage};
 
 const PV: u64 = 10;
@@ -1126,7 +1129,10 @@ async fn the_replay_save_writes_the_paired_store_snapshot() {
 async fn killed_before_the_first_snapshot(
     storage: &dugite_storage::StorageConfig,
 ) -> (tempfile::TempDir, Point, Point) {
-    let mut c = Chain::new(storage, 2, 2).await;
+    // The pool is in the genesis: the next start knows only what the genesis and the blocks
+    // give it, and it checks the headers of the volatile blocks against that.
+    let h = Harness::new_with_genesis(PV, 2, storage.clone(), with_the_pool).await;
+    let mut c = Chain::on(h, 2).await;
     c.grow(7, true).await;
     let (immutable, tip) = {
         let db = c.h.node.chain_db.read().await;
@@ -1181,6 +1187,9 @@ async fn a_killed_genesis_replay_goes_on_from_its_snapshot(chunks: bool) {
         })
         .await;
     assert_eq!(node.ledger_halted(), None);
+    // The chunks hold the ImmutableDB alone; the ChainDB has the volatile blocks too.
+    let end = if chunks { &immutable } else { &chain_tip };
+    assert_eq!(&node.ledger_state.read().await.tip.point, end);
     drop(node);
 
     let kills = std::mem::take(&mut *kills.lock());
@@ -1402,6 +1411,124 @@ async fn a_replay_from_any_of_its_snapshots_ends_in_the_same_state() {
             "from the snapshot at slot {slot}"
         );
     }
+}
+
+/// A stop in the middle of a replay ends it at that block, with one snapshot there, and
+/// the next start goes on from it to the state of a replay that was never stopped.
+async fn a_stop_during_the_replay_saves_what_it_did(chunks: bool, stop_after: usize) {
+    let storage = lsm_storage();
+    let crash = killed_over_five_epochs(&storage).await;
+    let immutable = |dir: &std::path::Path| db(dir).join("immutable");
+    let whole = tempfile::tempdir().expect("tempdir");
+    super::utxo_pairing_tests::copy_image(crash.path(), whole.path());
+    let node = build_node(whole.path(), storage.clone());
+    let (_stop, go_on) = tokio::sync::watch::channel(false);
+    node.replay_from_chunk_files(&immutable(whole.path()), go_on.clone())
+        .await;
+    let expected = whole_state(&node).await;
+    drop(node);
+
+    let mut node = build_node(crash.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> = {
+        let steps = steps.clone();
+        // The chunk replay calls this before it applies the block, the other after.
+        let last = if chunks { stop_after } else { stop_after - 1 };
+        std::sync::Arc::new(move |_| {
+            if steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == last {
+                stop.send(true).expect("the replay listens");
+            }
+        })
+    };
+    super::sync::REPLAY_STEP_FOR_TEST
+        .scope(step, async {
+            if chunks {
+                // With what follows the chunk replay at a start.
+                node.replay_ledger_from_storage(stopped).await;
+            } else {
+                let tip = node.chain_db.read().await.get_tip();
+                node.replay_from_lsm(tip, stopped).await;
+            }
+        })
+        .await;
+    assert_eq!(node.ledger_halted(), None);
+    let at = node.ledger_state.read().await.tip.point.clone();
+    // `killed_over_five_epochs` has a block every 30 slots.
+    assert_eq!(at.slot(), Some(SlotNo(stop_after as u64 * 30)));
+    close_node(node).await;
+    let saved: Vec<_> = super::start_point::ledger_snapshot_files(&db(crash.path()))
+        .iter()
+        .map(|f| f.slot)
+        .collect();
+    assert_eq!(saved, [at.slot().map(|s| s.0)]);
+
+    let node = build_node(crash.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, at, "from there");
+    node.replay_from_chunk_files(&immutable(crash.path()), go_on)
+        .await;
+    assert!(whole_state(&node).await == expected, "the same state");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_replay_of_the_chunks_saves_what_it_did() {
+    a_stop_during_the_replay_saves_what_it_did(true, 5).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_replay_of_the_chain_db_saves_what_it_did() {
+    a_stop_during_the_replay_saves_what_it_did(false, 5).await;
+}
+
+/// The fourth block, at slot 120, is the first of epoch 1: the epoch's work was done just
+/// before the stop, and the stake rebuild that the replay owes is still to come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_at_the_first_block_of_an_epoch_saves_what_it_did() {
+    const { assert!(3 * 30 / EPOCH_LENGTH == 0 && 4 * 30 / EPOCH_LENGTH == 1) };
+    a_stop_during_the_replay_saves_what_it_did(true, 4).await;
+    a_stop_during_the_replay_saves_what_it_did(false, 4).await;
+}
+
+/// A stop among the blocks of the VolatileDB saves nothing: such a snapshot is within k
+/// blocks of the tip and no start point. The next start replays to the tip of the chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_replay_of_the_volatile_blocks_saves_nothing() {
+    let storage = lsm_storage();
+    let (crash, immutable, chain_tip) = killed_before_the_first_snapshot(&storage).await;
+    let mut node = build_node(crash.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    let (tip, last_immutable) = {
+        let db = node.chain_db.read().await;
+        (db.get_tip(), db.get_immutable_tip().block_number.0)
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let steps = std::sync::atomic::AtomicU64::new(0);
+    // Called after each block. The chain's first block has number 0, so call n (from 0)
+    // is for the block with number n: stop at the first one after the ImmutableDB.
+    let step: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> = std::sync::Arc::new(move |_| {
+        if steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == last_immutable + 1 {
+            stop.send(true).expect("the replay listens");
+        }
+    });
+    super::sync::REPLAY_STEP_FOR_TEST
+        .scope(step, node.replay_from_lsm(tip, stopped))
+        .await;
+    assert_eq!(node.ledger_halted(), None);
+    let at = node.ledger_state.read().await.tip.point.slot();
+    assert!(
+        immutable.slot() < at && at < chain_tip.slot(),
+        "control: stopped among the volatile blocks, at {at:?}, after {immutable} and \
+         before {chain_tip}"
+    );
+    close_node(node).await;
+    let saved = super::start_point::ledger_snapshot_files(&db(crash.path()));
+    assert!(saved.is_empty(), "{saved:?}");
+
+    let mut node = build_node(crash.path(), storage);
+    let (_stop, go_on) = tokio::sync::watch::channel(false);
+    node.replay_ledger_from_storage(go_on).await;
+    assert_eq!(node.ledger_halted(), None);
+    assert_eq!(node.ledger_state.read().await.tip.point, chain_tip);
 }
 
 /// Without the seam no snapshot is due in a replay this short.

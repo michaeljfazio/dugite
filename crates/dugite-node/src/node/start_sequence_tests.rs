@@ -43,7 +43,7 @@ fn in_memory() -> dugite_storage::StorageConfig {
 
 /// The harness genesis with its pool in it: a start from genesis must know the
 /// pool that forged the chain.
-fn with_the_pool(genesis: String) -> String {
+pub(super) fn with_the_pool(genesis: String) -> String {
     let (creds, vrf) = pool_credentials();
     let pool = hex::encode(creds.pool_id.as_bytes());
     let stake = hex::encode([0x22; 28]);
