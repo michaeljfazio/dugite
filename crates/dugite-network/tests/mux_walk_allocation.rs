@@ -1,8 +1,7 @@
 //! The mux boundary walk over a peer-controlled buffer must use bounded memory.
 //!
 //! A BlockFetch channel accepts up to 48 MiB of reassembly buffer from an
-//! unauthenticated peer, and the walk is repeated whenever another chunk arrives. A
-//! buffer of nested-array headers (`0x81`) or tags (`0xc0`) must not make the walk
+//! unauthenticated peer, and the walk goes on whenever another chunk arrives. A buffer of nested-array headers (`0x81`) or tags (`0xc0`) must not make the walk
 //! keep a work-stack frame per byte. This binary installs a counting global
 //! allocator and therefore holds ONE test.
 
