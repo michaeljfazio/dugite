@@ -192,7 +192,7 @@ pub(crate) fn restated(era: dugite_primitives::era::Era, spec: Spec) -> Fixture 
 
 /// The real Conway block with another block number and at slot 113 (both written
 /// in the same width, so every CBOR length stays). Its own slot is above 100
-/// million, and an ImmutableDB refuses to begin with that many empty chunks.
+/// million, and an ImmutableDB would begin with the empty chunks of all slots before it.
 pub(crate) fn numbered(block_no: u32) -> Fixture {
     let base = dugite_serialization::decode_block_minimal(&base_cbor()).expect("base decodes");
     numbered_after(block_no, base.header.prev_hash)
@@ -206,11 +206,18 @@ pub(crate) fn numbered_after(block_no: u32, parent: Hash32) -> Fixture {
 }
 
 /// As [`numbered_after`], in the slot `slot`: blocks made so follow each other as the
-/// check of the last chunk at every open wants it.
+/// check of the last chunk at every open wants it. Without a parent (the zero hash) it
+/// is the first block of a chain, whose previous hash is null.
 pub(crate) fn numbered_at(block_no: u32, slot: u32, parent: Hash32) -> Fixture {
     let mut cbor = base_cbor();
     let b = dugite_serialization::decode_block_minimal(&cbor).expect("base decodes");
-    replace_first(&mut cbor, b.header.prev_hash.as_bytes(), parent.as_bytes());
+    if parent == Hash32::ZERO {
+        let head = [&[0x58, 0x20], &b.header.prev_hash.as_bytes()[..]].concat();
+        let at = cbor.windows(34).position(|w| w == head).expect("prev hash");
+        cbor.splice(at..at + 34, [0xf6]);
+    } else {
+        replace_first(&mut cbor, b.header.prev_hash.as_bytes(), parent.as_bytes());
+    }
     let field = |n: u32| {
         let mut bytes = vec![0x1a];
         bytes.extend_from_slice(&n.to_be_bytes());

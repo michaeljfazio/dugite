@@ -29,8 +29,8 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
-use dugite_storage::ChainDB;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use dugite_storage::{ChainDB, SharedChainDb};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::bytes::Bytes;
 
 use super::era_tag_tests::Harness;
@@ -162,7 +162,7 @@ fn channel(protocol: u16) -> Channel {
 /// Intersect at `from` and request blocks until the server has no more (`None`)
 /// or ends the session (its result). Returns the payloads it served.
 async fn follow(
-    chain_db: Arc<RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
     wire: Wire,
     from: WirePoint,
 ) -> (Vec<Vec<u8>>, Option<Result<(), ProtocolError>>) {
@@ -248,7 +248,7 @@ fn positions(wire: Wire, chain: &[Stored], served: &[Vec<u8>]) -> Vec<Option<usi
 /// Request the range and collect the block bytes, up to the end of the batch or
 /// of the session.
 async fn fetch(
-    chain_db: Arc<RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
     from: &Stored,
     to: &Stored,
 ) -> (Vec<Vec<u8>>, Option<Result<(), ProtocolError>>) {
@@ -606,7 +606,7 @@ async fn after_a_halt_the_next_start_repairs_the_chain_and_serves_the_block() {
 }
 
 /// A flush that fails part-way has still moved blocks: the chain fragment must
-/// start at the new ImmutableDB tip.
+/// start at the new ImmutableDB tip. The node stops, and the next start moves the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
@@ -635,14 +635,25 @@ async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
         immutable_tip,
         "the fragment follows the blocks that moved"
     );
-    assert!(
-        h.node.ledger_halted().is_none(),
-        "a failed write is retried"
-    );
+    let reason = h.node.ledger_halted().expect("the node stops");
+    let start = "storage failure: the ImmutableDB ";
+    assert!(reason.starts_with(start), "{reason}");
 
+    // The cause is gone, and still nothing moves before the next start.
     std::fs::remove_dir(&primary).unwrap();
+    let left = h.node.chain_db.read().await.volatile_block_count();
+    assert!(left > 2, "control: {left}");
     h.node.run_background_maintenance().await;
-    let db = h.node.chain_db.read().await;
+    let mut db = h.node.chain_db.write().await;
+    assert_eq!(db.volatile_block_count(), left);
+    let elsewhere = h.dir.path().join("another-chain-db");
+    drop(std::mem::replace(
+        &mut *db,
+        ChainDB::open(&elsewhere).expect("open"),
+    ));
+    let mut db = ChainDB::open_with_config(&path, &config.immutable, 2).expect("open ChainDB");
+    assert_eq!(db.volatile_block_count(), left);
+    db.flush_to_immutable().expect("flush");
     assert_eq!(db.volatile_block_count(), 2, "the rest moved");
 }
 

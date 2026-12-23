@@ -21,9 +21,8 @@ pub mod types;
 mod utxo;
 
 use dugite_primitives::block::Point;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tracing::debug;
 
 // Re-export all public types for backwards compatibility.
@@ -65,7 +64,7 @@ pub struct QueryHandler {
     /// When `None` (tests that don't wire up storage), `VolatileTip` and
     /// `ImmutableTip` always succeed and `SpecificPoint` always fails with
     /// `PointNotOnChain` — the safest default.
-    chain_db: Option<Arc<RwLock<ChainDB>>>,
+    chain_db: Option<Arc<SharedChainDb>>,
 }
 
 impl QueryHandler {
@@ -88,7 +87,7 @@ impl QueryHandler {
     ///
     /// Must be called before the handler is exposed to N2C clients. Without
     /// this, `SpecificPoint` acquires always fail with `PointNotOnChain`.
-    pub fn set_chain_db(&mut self, chain_db: Arc<RwLock<ChainDB>>) {
+    pub fn set_chain_db(&mut self, chain_db: Arc<SharedChainDb>) {
         self.chain_db = Some(chain_db);
     }
 
@@ -2036,7 +2035,7 @@ mod tests {
             },
             ..Default::default()
         });
-        handler.set_chain_db(Arc::new(RwLock::new(chain_db)));
+        handler.set_chain_db(Arc::new(dugite_storage::SharedChainDb::new(chain_db)));
 
         let point = AcquireTarget::SpecificPoint(CodecPoint::Specific(50, old_hash.0));
         let result = handler.acquire(&point);

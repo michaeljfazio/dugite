@@ -7,7 +7,7 @@
 //! through the real chain selection queue (or read back from a real WAL). The Byron
 //! tests use a real main block and boundary blocks built around it.
 
-use crate::chain_db::ChainDB;
+use crate::chain_db::{ChainDB, SharedChainDb};
 use crate::chain_sel_queue::{AddBlockResult, ChainSelHandle};
 use crate::praos_fixtures::{restated, Fixture, Spec};
 use dugite_consensus::SelectView;
@@ -16,7 +16,6 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Majors a Conway header can state: Byron's 0 and 1, pre-Conway 2 and 8, its own.
 const STATED: [u8; 5] = [0, 1, 2, 8, 9];
@@ -32,13 +31,13 @@ fn base() -> Hash32 {
 
 struct Net {
     _dir: tempfile::TempDir,
-    db: Arc<RwLock<ChainDB>>,
+    db: Arc<SharedChainDb>,
     handle: ChainSelHandle,
 }
 
 impl Net {
     fn on(dir: tempfile::TempDir) -> Self {
-        let db = Arc::new(RwLock::new(ChainDB::open(dir.path()).expect("open")));
+        let db = Arc::new(SharedChainDb::new(ChainDB::open(dir.path()).expect("open")));
         let (handle, runner) = ChainSelHandle::new(Arc::clone(&db));
         tokio::spawn(runner);
         Net {

@@ -86,7 +86,8 @@ fn a_lookup_needs_one_descriptor_at_a_time_and_none_left_is_a_storage_failure() 
         assert!(with_one, "{what}: one descriptor is enough");
         assert_eq!(noted_with_one, None, "{what}");
         assert!(!with_none, "{what}: none is left");
-        let failure = db.storage_failure().borrow().clone();
+        let noted = db.storage_failure().borrow().clone();
+        let failure = noted.as_ref().and_then(|c| c.unreadable());
         let failure = failure.unwrap_or_else(|| panic!("{what}: not noted"));
         assert!(failure.out_of_file_descriptors(), "{what}: {failure}");
     }

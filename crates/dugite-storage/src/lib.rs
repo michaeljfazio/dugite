@@ -13,13 +13,17 @@ mod praos_fixtures;
 pub mod progress;
 #[cfg(test)]
 mod read_only_tests;
+pub mod stop;
 #[cfg(test)]
 mod test_log;
 #[cfg(test)]
 mod tip_era_tests;
 pub mod volatile_db;
+pub mod write_failure;
+#[cfg(test)]
+mod write_failure_tests;
 
-pub use chain_db::{BlocksBack, ChainDB, ChangingChainDb};
+pub use chain_db::{BlocksBack, ChainDB, ChangingChainDb, SharedChainDb};
 pub use chain_sel_queue::{
     AddBlockResult, ChainSelHandle, ChainSelMessage, FailedSwitch, InvalidBlockCache, InvalidCause,
 };
@@ -28,4 +32,6 @@ pub use config::{
     UtxoConfig,
 };
 pub use immutable_db::{ImmutableDB, StorageFailure};
+pub use stop::StopCause;
 pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};
+pub use write_failure::WriteFailure;

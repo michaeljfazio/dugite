@@ -381,9 +381,10 @@ fn a_removal_that_fails_stops_the_node_with_the_cause() {
         let stopped = start(&scene, &storage, Until::Runs);
         let why = stopped.halted.expect("a halt");
         assert!(
-            why.contains("could not be removed from the log"),
+            why.contains("storage failure: the VolatileDB log "),
             "{nth}: {why}"
         );
+        assert!(why.contains(" cannot be rewritten: "), "{nth}: {why}");
         assert!(why.contains("os error"), "the cause: {why}");
     }
     std::fs::remove_dir(&in_the_way).expect("rmdir");

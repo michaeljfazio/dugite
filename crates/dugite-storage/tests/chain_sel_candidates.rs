@@ -11,15 +11,14 @@ use arc_swap::ArcSwap;
 use dugite_consensus::loe::{LoePoint, LoeState};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
-use dugite_storage::{AddBlockResult, ChainDB, ChainSelHandle, ImmutableConfig};
-use tokio::sync::RwLock;
+use dugite_storage::{AddBlockResult, ChainDB, ChainSelHandle, ImmutableConfig, SharedChainDb};
 
 fn h(b: u8) -> Hash32 {
     Hash32::from_bytes([b; 32])
 }
 
 struct Chain {
-    db: Arc<RwLock<ChainDB>>,
+    db: Arc<SharedChainDb>,
     handle: ChainSelHandle,
     _dir: tempfile::TempDir,
 }
@@ -32,7 +31,7 @@ impl Chain {
     }
 
     fn with(db: ChainDB, dir: tempfile::TempDir) -> Self {
-        let db = Arc::new(RwLock::new(db));
+        let db = Arc::new(SharedChainDb::new(db));
         let (handle, runner) = ChainSelHandle::new(db.clone());
         tokio::spawn(runner);
         Self {

@@ -13,12 +13,12 @@ use super::plausible_candidate::meeting;
 use crate::genesis_peer_state::{CandidateFragment, PeerChainState};
 use crate::gsm::{GenesisSyncState, GsmSnapshot};
 use dugite_primitives::hash::Hash32;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 use std::sync::Arc;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::watch;
 
 pub(super) struct CurrentChainCheck {
-    chain_db: Arc<RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
     peer: Arc<PeerChainState>,
     gsm: watch::Receiver<GsmSnapshot>,
     k: u64,
@@ -28,7 +28,7 @@ pub(super) struct CurrentChainCheck {
 
 impl CurrentChainCheck {
     pub(super) fn new(
-        chain_db: Arc<RwLock<ChainDB>>,
+        chain_db: Arc<SharedChainDb>,
         peer: Arc<PeerChainState>,
         gsm: watch::Receiver<GsmSnapshot>,
         k: u64,

@@ -83,7 +83,9 @@ use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_storage::background::SnapshotScheduler;
 use dugite_storage::chain_db::ChainDBError;
-use dugite_storage::{ChainDB, ChainSelHandle, ChangingChainDb, InvalidCause, StorageFailure};
+use dugite_storage::{
+    ChainDB, ChainSelHandle, InvalidCause, SharedChainDb, StopCause, StorageFailure, WriteFailure,
+};
 
 use crate::config::NodeConfig;
 use crate::genesis::{
@@ -1537,7 +1539,7 @@ impl StoredBlockPeers {
 pub struct Node {
     pub(crate) config: NodeConfig,
     pub(crate) topology: Topology,
-    pub(crate) chain_db: Arc<RwLock<ChainDB>>,
+    pub(crate) chain_db: Arc<SharedChainDb>,
     pub(crate) ledger_state: Arc<RwLock<LedgerState>>,
     /// Lock-free read-only view of stable ledger state, published by the
     /// apply path after each successful advance (issue #651 P2 / #652 P0).
@@ -2120,6 +2122,50 @@ fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &Stor
     }
 }
 
+/// See [`Node::halt_on_storage_failure`].
+fn halt_for_stop(halt: &watch::Sender<Option<String>>, cause: &StopCause) {
+    match cause {
+        StopCause::Unreadable(failure) => halt_for_storage_failure(halt, failure),
+        StopCause::WriteFailed(failure) => halt_for_write_failure(halt, failure),
+        StopCause::Refused(_) => {
+            let remedy = "The disk is not the reason, and another start ends here again. \
+                          Re-create the database with `dugite-node mithril-import`, or sync \
+                          into a new database directory, and report this message.";
+            if halt_node(halt, format!("storage failure: {cause}. {remedy}")) {
+                error!("STORAGE HALT: {cause}. Shutting down. {remedy}");
+            }
+        }
+        StopCause::Panicked => {
+            let reason = format!(
+                "storage failure: {cause}. Restart the node: the start checks the stored blocks."
+            );
+            if halt_node(halt, reason.clone()) {
+                error!("STORAGE HALT: {reason} Shutting down.");
+            }
+        }
+    }
+}
+
+/// See [`halt_for_stop`].
+fn halt_for_write_failure(halt: &watch::Sender<Option<String>>, failure: &WriteFailure) {
+    let cause = if failure.disk_full() {
+        "The disk that holds the database is full: free some space and restart the node."
+    } else if failure.out_of_file_descriptors() {
+        "No file descriptor was left. Raise the limit on open files (`ulimit -n` in the shell \
+         that starts the node, `LimitNOFILE=` in a systemd unit) and restart the node."
+    } else {
+        "Check the disk and its permissions, and restart the node."
+    };
+    let remedy = format!(
+        "{cause} The start goes on from the blocks that are stored, and fetches the others from \
+         peers again. If the node stops here again, re-create the database with \
+         `dugite-node mithril-import`."
+    );
+    if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
+        error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+    }
+}
+
 /// See [`Node::halt_on_store_failure`].
 fn halt_for_store_failure(
     halt: &watch::Sender<Option<String>>,
@@ -2463,7 +2509,7 @@ impl Node {
         // start point (#1057); see the start-point choice below.
         let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
 
-        let chain_db = Arc::new(RwLock::new(opened_chain_db));
+        let chain_db = Arc::new(SharedChainDb::new(opened_chain_db));
 
         // Load Alonzo genesis if configured (with hash validation)
         let mut alonzo_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
@@ -3981,7 +4027,7 @@ impl Node {
                 tokio::select! {
                     () = chain_sel_runner => {}
                     () = panics.block_runner.notified() => {
-                        let _db = ChangingChainDb::lock(&chain_db).await;
+                        let _db = chain_db.write().await;
                         panic!("test: the block runner");
                     }
                 }
@@ -4553,16 +4599,18 @@ impl Node {
                             );
                         }
                         if let Err(e) = db.remove_volatile_blocks_durable(&unreadable) {
-                            // Refused: the stored copies stay in the WAL. Take them
-                            // out of memory so they are not selected again; the
-                            // ledger replay validates anything that comes back.
-                            warn!(
-                                error = %e,
-                                "Could not durably remove the stored blocks that do not decode; \
-                                 removed from memory only"
-                            );
-                            for hash in &unreadable {
-                                db.remove_volatile_block(hash);
+                            if !self.halt_if_storage_stopped(&db) {
+                                // Refused: the stored copies stay in the WAL. Take them
+                                // out of memory so they are not selected again; the
+                                // ledger replay validates anything that comes back.
+                                warn!(
+                                    error = %e,
+                                    "Could not durably remove the stored blocks that do not \
+                                     decode; removed from memory only"
+                                );
+                                for hash in &unreadable {
+                                    db.remove_volatile_block(hash);
+                                }
                             }
                         }
                     }
@@ -8289,19 +8337,44 @@ impl Node {
         true
     }
 
-    /// Stop the node at the first stored block that any reader cannot read: a
-    /// peer's or a client's server, a query, or the node itself.
+    /// Stop the node if nothing may be written to the ChainDB any more. Returns
+    /// whether that is so.
+    ///
+    /// The block that was being written is not invalid, and no peer is to blame.
+    /// cardano-node: `chainSelSync` (`ChainDB/Impl/ChainSel.hs`) does not catch the
+    /// exception, which ends the linked `addBlockRunner` thread, and
+    /// `Node/RethrowPolicy.hs` shuts the node down for every `FsError`
+    /// (ouroboros-consensus 5.5.0.0).
+    pub(crate) fn halt_if_storage_stopped(&self, db: &ChainDB) -> bool {
+        match db.storage_failure().borrow().as_ref() {
+            None => false,
+            Some(cause) => {
+                halt_for_stop(&self.ledger_halt, cause);
+                true
+            }
+        }
+    }
+
+    /// Stop the node at the first stored block that any reader cannot read (a
+    /// peer's or a client's server, a query, or the node itself), at the first
+    /// write of the ChainDB that fails, whatever made it, and after a panic that
+    /// left the ChainDB half changed.
     pub(crate) async fn halt_on_storage_failure(&self) {
-        let mut failure = self.chain_db.read().await.storage_failure();
+        let mut stopped = self.chain_db.read().await.storage_failure();
         let halt = self.ledger_halt.clone();
         // It ends once it has halted the node.
         let tasks = &self.linked_tasks;
         tasks.spawn_may_end("storage watchdog", async move {
-            if let Ok(failure) = failure.wait_for(|f| f.is_some()).await {
-                if let Some(failure) = failure.as_ref() {
-                    halt_for_storage_failure(&halt, failure);
-                }
+            let Ok(cause) = stopped.wait_for(|c| c.is_some()).await.map(|c| c.clone()) else {
+                return;
+            };
+            let Some(cause) = cause else { return };
+            if cause == StopCause::Panicked {
+                // The panic is still on its way out of its task, whose end halts the
+                // node with the message of the panic: that is the better reason.
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            halt_for_stop(&halt, &cause);
         });
     }
 
@@ -8405,7 +8478,7 @@ impl Node {
                                 Halt { on_chain: bool },
                             }
                             let cut = {
-                                let mut db = ChangingChainDb::lock(&chain_db).await;
+                                let mut db = chain_db.write().await;
                                 match (ledger.try_read(), fragment.try_write()) {
                                     (Ok(ls), Ok(mut frag)) => {
                                         let tip = ls.tip.point.clone();
@@ -8535,9 +8608,7 @@ impl Node {
             error!("Failed to persist ChainDB on shutdown: {e}");
         }
         // Damage that was found this late, by the flush or by a last reader.
-        if let Some(failure) = db.storage_failure().borrow().as_ref() {
-            halt_for_storage_failure(&self.ledger_halt, failure);
-        }
+        self.halt_if_storage_stopped(&db);
     }
 
     /// The reason the ledger was halted, if it was.
@@ -8725,6 +8796,9 @@ impl Node {
         // ImmutableDB first); then the block is removed from memory only, so
         // it is not selected again now, and may return after a restart.
         if let Err(e) = db.remove_volatile_blocks_durable(&[bad_hash]) {
+            if self.halt_if_storage_stopped(&db) {
+                return;
+            }
             warn!(
                 error = %e,
                 hash = %bad_hash.to_hex(),
@@ -10093,6 +10167,8 @@ impl Node {
             let mut db = self.chain_db.write().await;
             if let Err(e) = db.sync_volatile_wal() {
                 warn!(error = %e, "VolatileDB WAL pre-transition fsync failed");
+                self.halt_if_storage_stopped(&db);
+                return;
             }
             db.set_volatile_wal_sync_per_write(at_tip);
             drop(db);
@@ -10147,6 +10223,8 @@ impl Node {
             let mut db = self.chain_db.write().await;
             if let Err(e) = db.sync_volatile_wal() {
                 warn!(error = %e, "VolatileDB WAL periodic fsync failed");
+                self.halt_if_storage_stopped(&db);
+                return;
             }
             self.last_volatile_wal_sync = std::time::Instant::now();
         }
@@ -10418,6 +10496,10 @@ impl Node {
                     );
                     false
                 }
+                Some(dugite_storage::AddBlockResult::StorageFailed(_)) => {
+                    self.halt_if_storage_stopped(&*self.chain_db.read().await);
+                    false
+                }
                 None => {
                     error!("ChainSelQueue runner exited — block not stored");
                     false
@@ -10427,14 +10509,17 @@ impl Node {
             // Fallback: direct ChainDB write.
             let cbor = block.raw_cbor.clone().unwrap_or_default();
             let mut db = self.chain_db.write().await;
-            db.add_block(
-                block_hash,
-                block_slot,
-                block_number,
-                *block.prev_hash(),
-                cbor,
-            )
-            .is_ok()
+            let stored = db
+                .add_block(
+                    block_hash,
+                    block_slot,
+                    block_number,
+                    *block.prev_hash(),
+                    cbor,
+                )
+                .is_ok();
+            self.halt_if_storage_stopped(&db);
+            stored
         };
 
         if !storage_succeeded {
@@ -11355,6 +11440,7 @@ impl Node {
                         if let ChainDBError::PartlyFlushed { moved, .. } = e {
                             total_flushed += moved;
                         }
+                        self.halt_if_storage_stopped(&db);
                         0
                     }
                 }
@@ -14198,7 +14284,9 @@ impl Node {
                             }
                         }
                         Ok(false) => Some(dugite_storage::AddBlockResult::StoredAsFork),
-                        Err(e) => Some(dugite_storage::AddBlockResult::Invalid(e.to_string())),
+                        Err(e) => {
+                            Some(dugite_storage::AddBlockResult::StorageFailed(e.to_string()))
+                        }
                     }
                 };
 
@@ -14244,9 +14332,7 @@ impl Node {
                         // (NodeKernel/Forge.hs L289-309): a block chain
                         // selection put in the invalid set is
                         // TraceForgedInvalidBlock, and its transactions leave
-                        // the mempool (`removeTxsEvenIfValid`). `Invalid` also
-                        // reports a VolatileDB write failure, which marks
-                        // nothing invalid and blames no transaction.
+                        // the mempool (`removeTxsEvenIfValid`).
                         if self.forged_block_marked_invalid(&block).await {
                             error!(
                                 target: "forge",
@@ -14267,6 +14353,18 @@ impl Node {
                                 "Forged block not stored by chain selection — NOT announced",
                             );
                         }
+                        return;
+                    }
+                    Some(dugite_storage::AddBlockResult::StorageFailed(reason)) => {
+                        // Nothing is known against the block or its transactions.
+                        error!(
+                            target: "forge",
+                            slot = next_slot.0,
+                            block_no = block_number.0,
+                            reason,
+                            "Forged block could not be stored — NOT announced",
+                        );
+                        self.halt_if_storage_stopped(&*self.chain_db.read().await);
                         return;
                     }
                     other => {
@@ -15268,6 +15366,8 @@ mod txsubmission_reply_match_tests;
 mod utxo_pairing_tests;
 #[cfg(test)]
 mod vrf_output_tests;
+#[cfg(test)]
+mod write_failure_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16310,12 +16410,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_block_provider_works_inside_async_runtime() {
         use dugite_network::BlockProvider;
-        use dugite_storage::ChainDB;
+        use dugite_storage::{ChainDB, SharedChainDb};
 
         let tmp = tempfile::tempdir().unwrap();
         let db = ChainDB::open(tmp.path()).unwrap();
         let provider = ChainDBBlockProvider {
-            chain_db: Arc::new(RwLock::new(db)),
+            chain_db: Arc::new(SharedChainDb::new(db)),
         };
 
         // These would panic before the block_in_place fix

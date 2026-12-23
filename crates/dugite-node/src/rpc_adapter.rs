@@ -1,7 +1,7 @@
 //! `NodeRpcAdapter` — the bridge from `dugite-node` internals to the
 //! `dugite-rpc` server's [`LedgerContext`] trait.
 //!
-//! Every method is implemented against [`ChainDB`] / [`LedgerState`] /
+//! Every method is implemented against [`SharedChainDb`] / [`LedgerState`] /
 //! [`Mempool`] / the retained genesis + era-history state:
 //!
 //! * `tip` — reads from `chain_db.get_tip()` and looks up the matching
@@ -41,7 +41,7 @@ use dugite_rpc::{
     RawTx, RpcError, SubmitOutcome, TipFeed, TipInfo, TipPublisher, TipRollback, UtxoSnapshot,
 };
 use dugite_serialization::decode::decode_block_minimal;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 use tokio::sync::{watch, RwLock};
 use tracing::debug;
 
@@ -91,7 +91,7 @@ fn map_redeemer_tag(
 
 /// Concrete impl of [`LedgerContext`] backed by node internals.
 pub struct NodeRpcAdapter {
-    pub(crate) chain_db: Arc<RwLock<ChainDB>>,
+    pub(crate) chain_db: Arc<SharedChainDb>,
     pub(crate) ledger_state: Arc<RwLock<LedgerState>>,
     pub(crate) mempool: Arc<Mempool>,
     pub(crate) tx_validator: Arc<dyn TxValidator>,
@@ -167,7 +167,7 @@ impl NodeRpcAdapter {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        chain_db: Arc<RwLock<ChainDB>>,
+        chain_db: Arc<SharedChainDb>,
         ledger_state: Arc<RwLock<LedgerState>>,
         mempool: Arc<Mempool>,
         tx_validator: Arc<dyn TxValidator>,
@@ -992,7 +992,9 @@ mod admission_stamp_tests {
             0,
         );
         NodeRpcAdapter::new(
-            Arc::new(RwLock::new(ChainDB::open(dir).expect("ChainDB"))),
+            Arc::new(dugite_storage::SharedChainDb::new(
+                dugite_storage::ChainDB::open(dir).expect("ChainDB"),
+            )),
             Arc::new(RwLock::new(LedgerState::new(
                 dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
             ))),

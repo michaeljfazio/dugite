@@ -33,13 +33,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot, RwLock};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use dugite_consensus::SelectView;
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 
-use crate::chain_db::{ChainDB, ChangingChainDb};
+use crate::chain_db::{ChainDB, SharedChainDb};
 
 // ---------------------------------------------------------------------------
 // Public message types
@@ -148,6 +148,10 @@ pub enum AddBlockResult {
     StoredAsFork,
     /// The block failed validation. The reason string is human-readable.
     Invalid(String),
+    /// The block could not be written to the VolatileDB, and nothing changed. It
+    /// says nothing about the block or who sent it: the node must stop (see
+    /// [`crate::StopCause`]).
+    StorageFailed(String),
     /// The block was already present in either the VolatileDB or ImmutableDB.
     AlreadyKnown,
     /// The block was ignored: its number is at or below the immutable tip's, so
@@ -444,7 +448,7 @@ impl Default for InvalidBlockCache {
 ///   so the handle can inspect it independently if needed).
 pub async fn add_block_runner(
     mut rx: mpsc::Receiver<ChainSelMessage>,
-    chain_db: Arc<RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
     invalid_cache: Arc<RwLock<InvalidBlockCache>>,
     // #1057 half A: published by the node; gates `switch_chain`'s genesis arm.
     ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
@@ -493,7 +497,7 @@ pub async fn add_block_runner(
                 let invalid_snapshot = invalid_cache.read().await.excluded();
                 let candidates = failed.map_or(Candidates::All, Candidates::After);
                 let result = run_selection_pass(
-                    &mut *ChangingChainDb::lock(&chain_db).await,
+                    &mut *chain_db.write().await,
                     candidates,
                     invalid_snapshot.as_ref(),
                     true,
@@ -600,6 +604,10 @@ fn run_selection_pass(
     prefer_praos: bool,
     ledger_can_reach_origin: bool,
 ) -> Option<AddBlockResult> {
+    if let Some(cause) = db.storage_failure().borrow().as_ref() {
+        return Some(AddBlockResult::StorageFailed(cause.to_string()));
+    }
+
     let current_tip_info = db.get_tip_info();
     let current_tip_block_no: u64 = current_tip_info
         .as_ref()
@@ -809,7 +817,7 @@ async fn process_add_block(
     prev_hash: BlockHeaderHash,
     cbor: Vec<u8>,
     view: Option<&SelectView>,
-    chain_db: &Arc<RwLock<ChainDB>>,
+    chain_db: &Arc<SharedChainDb>,
     invalid_cache: &Arc<RwLock<InvalidBlockCache>>,
     // #1057 half A: gates `switch_chain`'s genesis-anchor arm.
     ledger_can_reach_origin: &Arc<std::sync::atomic::AtomicBool>,
@@ -870,15 +878,22 @@ async fn process_add_block(
     // `chainSelSync` writes the block and then selects among the chains that
     // contain it (`Impl/ChainSel.hs` L451-457). Under one lock: nobody sees the
     // block stored and not yet considered.
-    let mut db = ChangingChainDb::lock(chain_db).await;
-    db.store_block(
+    let mut db = chain_db.write().await;
+    if let Err(e) = db.store_block(
         hash.to_owned(),
         slot,
         block_no,
         prev_hash,
         cbor,
         view.cloned(),
-    );
+    ) {
+        error!(
+            hash = %hash.to_hex(),
+            error = %e,
+            "chain_sel: failed to write block to VolatileDB"
+        );
+        return AddBlockResult::StorageFailed(e.to_string());
+    }
     run_selection_pass(
         &mut db,
         Candidates::Containing(*hash),
@@ -961,13 +976,13 @@ impl ChainSelHandle {
     /// let (handle, runner) = ChainSelHandle::new(chain_db);
     /// tokio::spawn(runner);
     /// ```
-    pub fn new(chain_db: Arc<RwLock<ChainDB>>) -> (Self, impl std::future::Future<Output = ()>) {
+    pub fn new(chain_db: Arc<SharedChainDb>) -> (Self, impl std::future::Future<Output = ()>) {
         Self::with_capacity(chain_db, Self::DEFAULT_CHANNEL_CAPACITY)
     }
 
     /// Create with a custom channel capacity.  Primarily useful in tests.
     pub fn with_capacity(
-        chain_db: Arc<RwLock<ChainDB>>,
+        chain_db: Arc<SharedChainDb>,
         capacity: usize,
     ) -> (Self, impl std::future::Future<Output = ()>) {
         let invalid_cache = Arc::new(RwLock::new(InvalidBlockCache::new()));
@@ -1132,9 +1147,9 @@ mod tests {
     // Helper: open a ChainDB in a temp dir
     // -----------------------------------------------------------------------
 
-    fn make_chain_db(dir: &Path) -> Arc<RwLock<ChainDB>> {
+    fn make_chain_db(dir: &Path) -> Arc<SharedChainDb> {
         let db = ChainDB::open(dir).expect("failed to open test ChainDB");
-        Arc::new(RwLock::new(db))
+        Arc::new(SharedChainDb::new(db))
     }
 
     /// Minimal synthetic CBOR for tests: just the hash bytes, enough to be
@@ -1161,7 +1176,7 @@ mod tests {
     /// The state after every import: an ImmutableDB, here with blocks 1 to 3,
     /// and no volatile block. Or, `imported` off, a new database whose genesis
     /// parent is `[0xBB; 32]`. `k` is 2.
-    fn without_volatile_blocks(dir: &Path, imported: bool) -> Arc<RwLock<ChainDB>> {
+    fn without_volatile_blocks(dir: &Path, imported: bool) -> Arc<SharedChainDb> {
         let mut db = ChainDB::open_with_genesis_parents(
             dir,
             &crate::config::ImmutableConfig::default(),
@@ -1177,7 +1192,7 @@ mod tests {
             db.put_blocks_batch(&[(SlotNo(10 * number), &hash, BlockNo(number), &cbor, false)])
                 .unwrap();
         }
-        Arc::new(RwLock::new(db))
+        Arc::new(SharedChainDb::new(db))
     }
 
     /// With no volatile block, a chain that does not follow the ImmutableDB's tip
@@ -3098,7 +3113,7 @@ mod tests {
 
     /// Install an LoE on the ChainDB and return the publisher.
     async fn install_loe(
-        chain_db: &Arc<RwLock<ChainDB>>,
+        chain_db: &Arc<SharedChainDb>,
         initial: dugite_consensus::loe::LoeState,
     ) -> Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>> {
         let handle = Arc::new(arc_swap::ArcSwap::from_pointee(initial));
@@ -3491,7 +3506,7 @@ mod tests {
 
     /// Blocks 1..=7 are immutable (hash = number, slot = 10 * number), and with
     /// `volatile_to` above 7 the chain goes on in the VolatileDB.
-    async fn immutable_to_7(dir: &Path, volatile_to: u8) -> (ChainSelHandle, Arc<RwLock<ChainDB>>) {
+    async fn immutable_to_7(dir: &Path, volatile_to: u8) -> (ChainSelHandle, Arc<SharedChainDb>) {
         let chain_db = make_chain_db(dir);
         {
             let mut db = chain_db.write().await;

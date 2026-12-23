@@ -62,7 +62,7 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 
 use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, KnownProofs,
@@ -253,7 +253,7 @@ pub(crate) struct HeaderShadow {
     slot_times: Option<SlotTimes>,
     invalid_blocks: InvalidBlocks,
     /// `None` in tests that count nothing.
-    chain_db: Option<Arc<tokio::sync::RwLock<ChainDB>>>,
+    chain_db: Option<Arc<SharedChainDb>>,
 }
 
 /// What gives a slot its time.
@@ -397,7 +397,7 @@ impl HeaderShadow {
     }
 
     /// The store that has the blocks before our header states.
-    pub(crate) fn with_chain_db(mut self, db: Arc<tokio::sync::RwLock<ChainDB>>) -> Self {
+    pub(crate) fn with_chain_db(mut self, db: Arc<SharedChainDb>) -> Self {
         self.chain_db = Some(db);
         self
     }
@@ -411,8 +411,8 @@ impl HeaderShadow {
         let from = own.clock.votes_count_from(tip.slot);
         // Off the async threads: the immutable part is read from disk. What is before a
         // block never changes, so nothing here depends on when this runs.
-        let db = Arc::clone(db).read_owned().await;
-        let count = move || db.count_blocks_back_from(&tip.hash, from);
+        let db = Arc::clone(db);
+        let count = move || db.blocking_read().count_blocks_back_from(&tip.hash, from);
         let counted = match tokio::task::spawn_blocking(count).await {
             Ok(counted) => counted,
             Err(e) => {

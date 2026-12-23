@@ -1167,7 +1167,8 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
     let mut lc = manager(&h, tip.0).await;
     let genesis = start_governor(&h, &mut lc).await;
     let ledger = h.node.ledger_state.clone().write_owned().await;
-    let store = h.node.chain_db.clone().write_owned().await;
+    let chain_db = h.node.chain_db.clone();
+    let store = chain_db.write().await;
 
     let addr: SocketAddr = "127.0.0.1:39871".parse().unwrap();
     let registry = lc.peer_registry.clone();

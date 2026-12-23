@@ -11,8 +11,7 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
-use dugite_storage::ChainDB;
-use tokio::sync::RwLock;
+use dugite_storage::{ChainDB, SharedChainDb};
 use tokio_util::sync::CancellationToken;
 
 use super::connection_lifecycle::PendingHeader;
@@ -833,7 +832,7 @@ async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Er
     let block = h.decode(&cbor).unwrap();
     let (at_slot, number, prev) = (block.slot(), block.block_number(), *block.prev_hash());
     db.add_block(tip.1, at_slot, number, prev, cbor).unwrap();
-    let cut = new().with_chain_db(Arc::new(RwLock::new(db)));
+    let cut = new().with_chain_db(Arc::new(SharedChainDb::new(db)));
     assert_eq!(
         gate(restarted(cut), slot).await,
         None,

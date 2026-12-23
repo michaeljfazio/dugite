@@ -380,10 +380,11 @@ fn historical_points_start_at_the_newest_finished_chunk() {
 }
 
 /// Finalising a chunk fails while its primary index is written (#1751): the
-/// chunk stays the one being written, every block in it stays visible, and the
-/// next append finalises it again, so that no chunk is left without its index.
+/// chunk stays the one being written, every block in it stays visible, and nothing
+/// is appended any more. The next start finalises it with the first append, so that
+/// no chunk is left without its index.
 #[test]
-fn a_failed_primary_index_write_loses_no_block_and_is_retried() {
+fn a_failed_primary_index_write_loses_no_block_and_the_next_start_goes_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), 10);
     let chain: Vec<B> = (1..=25).map(|n| main_block(n, n * 5)).collect();
@@ -402,10 +403,14 @@ fn a_failed_primary_index_write_loses_no_block_and_is_retried() {
         assert_whole_chain_visible(&db, &chain[..19], &format!("failed roll {attempt}"));
     }
     std::fs::remove_dir(&primary).unwrap();
+    assert!(put(&mut db, &chain[19]).is_err(), "the cause has passed");
+    drop(db);
+    let mut db = open(dir.path(), 10);
+    assert_whole_chain_visible(&db, &chain[..19], "after the next start");
     for b in &chain[19..] {
         put(&mut db, b).unwrap();
     }
-    assert_whole_chain_visible(&db, &chain, "after the retry");
+    assert_whole_chain_visible(&db, &chain, "after the rest");
     // Version byte, then one offset per slot of the chunk, the EBB slot and the
     // end: 4 bytes each.
     assert_eq!(std::fs::metadata(&primary).unwrap().len(), 1 + 4 * 102);
@@ -455,7 +460,7 @@ fn a_damaged_chunk_is_an_error_not_a_hole() {
 }
 
 /// A flush that fails half-way moves the blocks before the failure and no other:
-/// every lookup returns each block once, and the next flush goes on from there.
+/// every lookup returns each block once, and the next start goes on from there.
 #[test]
 fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +484,10 @@ fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
         );
     }
     std::fs::remove_dir(&primary).unwrap();
+    assert!(db.flush_to_immutable_batch_retain(10, 50).is_err());
+    drop(db);
+    let mut db = open(dir.path(), 10);
+    assert_whole_chain_visible(&db, &chain, "after the next start");
     assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 11);
     assert_eq!(db.volatile_block_count(), 10);
     assert_whole_chain_visible(&db, &chain, "after the next flush");
@@ -517,7 +526,8 @@ fn a_damaged_block_in_a_reopened_open_chunk_is_an_error() {
         .unwrap_err();
     assert!(err.to_string().contains("CRC32"), "{err}");
     let failure = failure.borrow().clone().expect("a storage failure");
-    assert_eq!(Some(&failure), err.storage_failure());
+    let failure = failure.unreadable().expect("unreadable");
+    assert_eq!(Some(failure), err.storage_failure());
     let slot = chain[4].slot;
     assert_eq!(
         (failure.chunk, failure.first_slot, failure.last_slot),
@@ -584,8 +594,9 @@ fn every_reader_notes_damage_and_no_clean_marker_follows() {
         }
         read(&db, &chain);
         let failure = db.storage_failure().borrow().clone();
-        assert_eq!(failure.map(|f| f.chunk), Some(1), "{what}");
-        db.persist().unwrap();
+        let chunk = failure.and_then(|f| f.unreadable().map(|f| f.chunk));
+        assert_eq!(chunk, Some(1), "{what}");
+        assert!(db.persist().is_err(), "{what}: nothing is written");
         assert!(!marker.exists(), "{what}: no clean marker");
     }
 }

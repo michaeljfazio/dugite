@@ -214,7 +214,7 @@ impl Net {
             point: dugite_primitives::block::Point::Specific(tip.header.slot, tip.hash()),
             block_number: tip.header.block_number,
         };
-        let chain_db = Arc::new(RwLock::new(db));
+        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
         let registry = PeerStateRegistry::new();
         let (mut lc, failures) = lifecycle_on(
             chain_db.clone(),
