@@ -1224,7 +1224,13 @@ impl Governor {
             // PeerSharing active outreach: ask a random sharing-capable warm peer
             // for addresses. The orchestrator sends MsgShareRequest and adds
             // routable responses to the cold set.
-            let sharing_peers = peer_manager.peers_with_peer_sharing(PeerState::Warm);
+            // One is asked again only after a while (`setPeerShareTime`).
+            let mut sharing_peers = peer_manager.peers_with_peer_sharing(PeerState::Warm);
+            sharing_peers.retain(|addr| {
+                peer_manager
+                    .get_peer(addr)
+                    .is_some_and(|peer| peer.can_be_asked_for_peers(now))
+            });
             if !sharing_peers.is_empty() {
                 if let Some(&peer) = sharing_peers.choose(&mut rand::rng()) {
                     actions.push(GovernorAction::PeerShareRequest(peer));
@@ -1623,7 +1629,16 @@ mod tests {
             demote_cooldown: Duration::from_secs(3600),
         };
         let mut gov = Governor::new(config);
-        let actions = gov.compute_actions(&pm, &[]);
+        let actions = gov.compute_actions_with_blp_at(
+            // Not before 300 s after the promotion.
+            Instant::now() + Duration::from_secs(300),
+            &pm,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            &HashSet::new(),
+        );
 
         assert!(
             actions
