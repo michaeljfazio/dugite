@@ -29,22 +29,16 @@ pub struct LocalTxSubmissionStats {
 /// LocalTxSubmission server that validates transactions from N2C clients.
 pub struct LocalTxSubmissionServer;
 
-/// The era a rejection is wrapped in. Haskell injects a mempool-made `ConwayMempoolFailure`
-/// into the era of the LEDGER state the tx was applied to (`injectApplyTxErr idx`,
-/// ouroboros-consensus 5.5.0.0 `HardFork/Combinator/Mempool.hs` L296-305, over `hardForkState`),
-/// not into the era the client tagged its tx with. A tx of another era is refused earlier with
-/// the wrong-era error, so for every other failure the two coincide and the tagged era is kept.
-fn rejection_era<V: TxValidator + ?Sized>(
-    validator: &V,
-    error: &crate::TxValidationError,
-    tagged_era: u16,
-) -> u16 {
-    match error {
-        crate::TxValidationError::ConwayMempoolFailure { .. } => {
-            validator.ledger_era_id().unwrap_or(tagged_era)
-        }
-        _ => tagged_era,
-    }
+/// The era a rejection is wrapped in: the LEDGER's, not the one the client tagged its tx with.
+///
+/// Haskell's `matchTx` turns a tx of another era, older or newer, into one of the ledger's era
+/// when that era's decoder reads it (ouroboros-consensus 5.5.0.0
+/// `HardFork/Combinator/InjectTxs.hs` L215-247), and `applyHelper` injects its failures at the
+/// index of the era it was applied in (`HardFork/Combinator/Mempool.hs` L490-558). A
+/// `ConwayMempoolFailure` goes there too (`mkMempoolApplyTxError`, L296-305). A tx the ledger's
+/// era cannot read gets the wrong-era error, which carries both eras itself.
+fn rejection_era<V: TxValidator + ?Sized>(validator: &V, tagged_era: u16) -> u16 {
+    validator.ledger_era_id().unwrap_or(tagged_era)
 }
 
 impl LocalTxSubmissionServer {
@@ -229,7 +223,7 @@ impl LocalTxSubmissionServer {
                                     };
                                     let apply_tx_err = super::encode::encode_apply_tx_err(
                                         &refusal,
-                                        rejection_era(validator, &refusal, era_id),
+                                        rejection_era(validator, era_id),
                                     );
                                     let mut buf = Vec::new();
                                     let mut enc = Encoder::new(&mut buf);
@@ -259,7 +253,7 @@ impl LocalTxSubmissionServer {
                             // encoded as structured CBOR matching Haskell cardano-node.
                             let apply_tx_err = super::encode::encode_apply_tx_err(
                                 &e,
-                                rejection_era(validator, &e, era_id),
+                                rejection_era(validator, era_id),
                             );
                             let mut buf = Vec::new();
                             let mut enc = Encoder::new(&mut buf);
@@ -475,14 +469,13 @@ mod tests {
         assert_eq!(stats.rejected, 1);
     }
 
-    /// A `ConwayMempoolFailure` is wrapped in the era of the LEDGER, as Haskell's
-    /// `injectApplyTxErr idx` does (`HardFork/Combinator/Mempool.hs` L296-305), not in the era
-    /// the client tagged its tx with; with a ledger that does not know its era the tagged one is
-    /// kept.
+    /// Every failure is wrapped in the era of the LEDGER, as Haskell's `injectApplyTxErr` does
+    /// (see [`rejection_era`]), whether the client tagged its tx with an older or a newer era;
+    /// with a validator that does not know the ledger's era the tagged one is kept.
     #[tokio::test]
-    async fn a_mempool_failure_is_wrapped_in_the_ledgers_era() {
-        struct TooSlow(Option<u16>);
-        impl TxValidator for TooSlow {
+    async fn a_rejection_is_wrapped_in_the_ledgers_era() {
+        struct Refusing(Option<u16>, TxValidationError);
+        impl TxValidator for Refusing {
             fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
                 Box::pin(std::future::ready(crate::AdmissionState::default()))
             }
@@ -502,19 +495,32 @@ mod tests {
                 self.0
             }
             fn validate_tx(&self, _: u16, _: &[u8]) -> Result<(), TxValidationError> {
-                Err(TxValidationError::ConwayMempoolFailure {
-                    text: "MempoolTxTooSlow".to_string(),
-                })
+                Err(self.1.clone())
             }
         }
-        for (ledger_era, expected) in [(Some(6), 6), (None, 5)] {
+        let mempool = TxValidationError::ConwayMempoolFailure {
+            text: "MempoolTxTooSlow".to_string(),
+        };
+        let ledger = TxValidationError::OutsideValidityInterval {
+            invalid_before: None,
+            invalid_hereafter: Some(1),
+            current_slot: 2,
+        };
+        for (failure, tagged, ledger_era, expected) in [
+            (&mempool, 5, Some(6), 6),
+            (&mempool, 5, None, 5),
+            (&ledger, 5, Some(6), 6),
+            (&ledger, 6, Some(5), 5),
+            (&ledger, 6, Some(6), 6),
+            (&ledger, 5, None, 5),
+        ] {
             let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-            let validator = TooSlow(ledger_era);
+            let validator = Refusing(ledger_era, failure.clone());
             let handle = tokio::spawn(async move {
                 LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _, _| Ok(())).await
             });
             ingress_tx
-                .send(Bytes::from(encode_submit_tx(5, &[0xBA, 0xAD])))
+                .send(Bytes::from(encode_submit_tx(tagged, &[0xBA, 0xAD])))
                 .await
                 .unwrap();
             let (_, _, resp) = egress_rx.recv().await.unwrap();
@@ -523,7 +529,11 @@ mod tests {
             assert_eq!(dec.u64().unwrap(), TAG_REJECT_TX);
             dec.array().unwrap();
             dec.array().unwrap();
-            assert_eq!(dec.u16().unwrap(), expected, "ledger era {ledger_era:?}");
+            assert_eq!(
+                dec.u16().unwrap(),
+                expected,
+                "{failure:?} of a tx tagged {tagged}, ledger era {ledger_era:?}"
+            );
             ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
             handle.await.unwrap().unwrap();
         }

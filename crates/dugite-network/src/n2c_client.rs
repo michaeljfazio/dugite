@@ -2308,6 +2308,15 @@ fn decode_conway_utxow_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<St
     }
 }
 
+/// A bound of a `ValidityInterval`: `StrictMaybe SlotNo`, `[]` or `[slot]`.
+fn decode_strict_maybe_slot(decoder: &mut minicbor::Decoder<'_>) -> Option<Option<u64>> {
+    match decoder.array().ok()? {
+        Some(0) => Some(None),
+        Some(1) => decoder.u64().ok().map(Some),
+        _ => None,
+    }
+}
+
 /// Decode a `ConwayUtxoPredFailure` variant into a human-readable string.
 fn decode_conway_utxo_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
     let _ = decoder.array().ok()?;
@@ -2328,9 +2337,16 @@ fn decode_conway_utxo_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Optio
         }
         // Tag 2: OutsideValidityIntervalUTxO — [ValidityInterval, current_slot]
         2 => {
-            let _ = decoder.skip(); // skip ValidityInterval (complex nested structure)
-            let current = decoder.u64().ok().unwrap_or(0);
-            Some(format!("OutsideValidityInterval: current slot {current}"))
+            decoder.array().ok()?;
+            let from = decode_strict_maybe_slot(decoder)?;
+            let until = decode_strict_maybe_slot(decoder)?;
+            let current = decoder.u64().ok()?;
+            let bound = |slot: Option<u64>| slot.map_or("none".to_string(), |s| s.to_string());
+            Some(format!(
+                "OutsideValidityInterval: valid from slot {}, invalid from slot {}, current slot {current}",
+                bound(from),
+                bound(until)
+            ))
         }
         // Tag 3: MaxTxSizeUTxO — [supplied, expected]
         3 => {
@@ -2653,6 +2669,35 @@ mod tests {
     }
 
     use super::*;
+
+    /// A tx refused for its validity interval tells the user the bounds, not just the slot.
+    #[test]
+    fn a_validity_interval_refusal_shows_its_bounds() {
+        use crate::protocol::local_tx_submission::encode::encode_apply_tx_err;
+        use crate::TxValidationError;
+        let text = |err: &TxValidationError| {
+            let bytes = encode_apply_tx_err(err, 6);
+            decode_reject_reason(&mut minicbor::Decoder::new(&bytes)).expect("decodes")
+        };
+        let shown = text(&TxValidationError::OutsideValidityInterval {
+            invalid_before: Some(300),
+            invalid_hereafter: Some(500),
+            current_slot: 1000,
+        });
+        assert!(
+            shown.contains("valid from slot 300, invalid from slot 500, current slot 1000"),
+            "{shown}"
+        );
+        let open = text(&TxValidationError::OutsideValidityInterval {
+            invalid_before: Some(500),
+            invalid_hereafter: None,
+            current_slot: 100,
+        });
+        assert!(
+            open.contains("valid from slot 500, invalid from slot none, current slot 100"),
+            "{open}"
+        );
+    }
 
     /// #1070: `dugite-cli query ledger-state` sent Shelley tag 4
     /// (`GetProposedPParamsUpdates`) and so returned `82 04 81 a0` — four
