@@ -53,6 +53,33 @@ groups:
           summary: "Dugite block forge failure detected"
           description: "Instance {{ $labels.instance }} had {{ $value }} forge failure(s) in the last hour."
 
+      - alert: DugiteForgedBlockRefused
+        expr: increase(dugite_forged_blocks_refused_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dugite refused a block of its own"
+          description: "Instance {{ $labels.instance }} made {{ $value }} block(s) in the last hour that its own rules refused. The ERROR log line gives the reason."
+
+      - alert: DugiteKesKeyExpiresSoon
+        expr: dugite_kes_remaining_periods <= 7
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dugite KES key expires soon"
+          description: "The KES key of instance {{ $labels.instance }} expires in {{ $value }} KES periods. Make a new KES key and a new operational certificate."
+
+      - alert: DugiteKesKeyCannotSign
+        expr: dugite_kes_remaining_periods == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dugite forges no blocks: KES key"
+          description: "Instance {{ $labels.instance }} forges no blocks: its KES key has expired, or its operational certificate is not valid yet."
+
       - alert: DugitePeersLow
         expr: dugite_peers_hot < 3
         for: 5m

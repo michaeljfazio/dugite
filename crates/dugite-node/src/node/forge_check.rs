@@ -23,9 +23,10 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 use super::forge_clock::CheckTimes;
+use super::forge_watch::{CannotLead, KesNotice, KesWatch, LeadChange, LeadWatch};
 use super::forging_control::ForgingSession;
 use super::{is_new_leadership_slot, next_forged_block_number, should_skip_forge_for_catch_up};
-use crate::metrics::NodeMetrics;
+use crate::metrics::{KesPeriods, NodeMetrics};
 
 /// What the leadership check of ANY slot in the forecast range reads of the ledger, for one
 /// pool: a small value. Each answer comes from the ledger's own function for it, asked when
@@ -38,6 +39,9 @@ pub(crate) struct ForgeFacts {
     pub(crate) epoch: u64,
     /// Without a stake snapshot (`mark` or `set`) the stake is that of the live delegations.
     pub(crate) has_stake_snapshot: bool,
+    /// The pool is in the ledger's pool registry. Read for the log only: the election asks
+    /// the stake distribution, where a pool that has retired can still have stake.
+    pub(crate) pool_registered: bool,
     clock: HeaderClock,
     /// The hard forks the ledger knows of, with the epochs that begin with them.
     forks: Vec<(Era, u64)>,
@@ -73,6 +77,7 @@ impl ForgeFacts {
             era: ls.era,
             epoch: ls.epoch.0,
             has_stake_snapshot: snapshots.set.is_some() || snapshots.mark.is_some(),
+            pool_registered: ls.certs.pool_params.contains_key(pool_id),
             clock: HeaderClock::of(ls),
             forks: ls.known_forks(),
             in_epoch: leadership_in(ls.epoch.0),
@@ -184,9 +189,120 @@ pub(crate) struct LeadershipChecks {
     /// The era for which the forge has last said that it makes no blocks: one before Babbage,
     /// or a tip's era that is more than one hard fork behind the slot's.
     no_forge_era_logged: Option<Era>,
+    /// What was last said of the KES key's periods.
+    kes: KesWatch,
+    /// Why the pool cannot lead, as last said.
+    lead: LeadWatch,
 }
 
 impl LeadershipChecks {
+    /// The node has no forging key: it shows no KES periods, and nothing is said of any.
+    pub(crate) fn no_forging_key(&mut self, metrics: &NodeMetrics) {
+        metrics.kes.set(None);
+        self.kes.forget();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kes_notice(&self) -> Option<KesNotice> {
+        self.kes.last()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cannot_lead(&self) -> Option<CannotLead> {
+        self.lead.last()
+    }
+
+    /// The KES periods of `slot` go to the metrics, and to the log when a line is due.
+    ///
+    /// By the wall clock alone, so also while the chain is behind it: the key runs out
+    /// whether or not the node is in sync. cardano-node traces its forge state info in every
+    /// slot whose check gets as far as the key (`NodeKernel/Forge.hs`, `updateForgeState`).
+    fn watch_kes(&mut self, ctx: &ForgeContext, session: &ForgingSession<'_>, slot: u64) {
+        let creds = session.credentials();
+        let kes = KesPeriods::at(
+            slot,
+            ctx.params.slots_per_kes_period,
+            creds.opcert_kes_period,
+            ctx.params.max_kes_evolutions,
+        );
+        ctx.metrics.kes.set(kes);
+        let Some(kes) = kes else {
+            return;
+        };
+        let Some(notice) = self.kes.observe(&kes, tokio::time::Instant::now()) else {
+            return;
+        };
+        let (current, start, expiry) = (kes.current, kes.start, kes.expiry);
+        let pool_id = &creds.pool_id;
+        match notice {
+            // cardano-node: `TraceNodeCannotForge` and `TraceForgeStateUpdateError` are
+            // Error and Critical (`Tracing/Consensus.hs` L1747-1748).
+            KesNotice::NotYetValid => error!(
+                target: "forge",
+                current_kes_period = current,
+                opcert_start_kes_period = start,
+                %pool_id,
+                "TraceNodeCannotForge: PraosCannotForgeKeyNotUsableYet — no block is forged: \
+                 the operational certificate starts in KES period {start} and the current one \
+                 is {current}. Forging starts by itself in that period. If the certificate was \
+                 issued with a wrong --kes-period, issue it again with --kes-period {current}",
+            ),
+            KesNotice::Expired => error!(
+                target: "forge",
+                current_kes_period = current,
+                opcert_start_kes_period = start,
+                opcert_expiry_kes_period = expiry,
+                %pool_id,
+                "TraceNodeCannotForge: KES key expired — no block is forged (the key's last \
+                 period was {}, the current one is {current}). Make a new KES key, issue a new \
+                 operational certificate with --kes-period {current}, put both in place and \
+                 send SIGHUP",
+                expiry.saturating_sub(1),
+            ),
+            // An Alert in cardano-node (`Tracing/KESInfo.hs` L231-232). Nothing fails yet.
+            KesNotice::LastPeriod => warn!(
+                target: "forge",
+                current_kes_period = current,
+                opcert_expiry_kes_period = expiry,
+                %pool_id,
+                "The KES key is in its LAST period: from KES period {expiry} on no block is \
+                 forged. Make a new KES key and a new operational certificate now",
+            ),
+            KesNotice::ExpiresSoon { remaining } => warn!(
+                target: "forge",
+                current_kes_period = current,
+                remaining_kes_periods = remaining,
+                opcert_expiry_kes_period = expiry,
+                %pool_id,
+                "The KES key expires in {remaining} KES periods: from KES period {expiry} on \
+                 no block is forged. Make a new KES key and a new operational certificate",
+            ),
+        }
+    }
+
+    /// Says once why the pool can lead no slot, and again when the reason changes.
+    fn watch_lead(&mut self, reason: Option<CannotLead>, pool_id: &Hash28, slot: u64, epoch: u64) {
+        match self.lead.observe(reason) {
+            Some(LeadChange::Cannot(reason)) => info!(
+                target: "forge",
+                slot,
+                epoch,
+                %pool_id,
+                "No block will be forged: {}. The leadership checks go on, and this is said \
+                 again only when the reason changes",
+                reason.text(),
+            ),
+            Some(LeadChange::CanAgain) => info!(
+                target: "forge",
+                slot,
+                epoch,
+                %pool_id,
+                "The pool has stake in this epoch's distribution: it can lead slots again",
+            ),
+            None => {}
+        }
+    }
+
     /// Steps 1 to 8 of `Node::try_forge_block_at` for `wall_clock_slot`. `None`: no block is
     /// to be made in it. The log and the metrics say why.
     pub(crate) async fn check(
@@ -197,6 +313,7 @@ impl LeadershipChecks {
     ) -> Option<Elected> {
         let creds = session.credentials();
         let current_slot = wall_clock_slot.0;
+        self.watch_kes(ctx, session, current_slot);
 
         // ── Catch-up gate ─────────────────────────────────────────────────────
         // Skip the leadership check entirely while the wall-clock slot is
@@ -541,7 +658,8 @@ impl LeadershipChecks {
         // (Praos/Block/Forging.hs:200).
         let current_slot_kes_period = current_slot / ctx.params.slots_per_kes_period;
         if current_slot_kes_period < creds.opcert_kes_period {
-            info!(
+            // The error for the operator is `watch_kes`'s, at a bounded rate.
+            debug!(
                 target: "forge",
                 current_slot,
                 wall_clock_kes_period = current_slot_kes_period,
@@ -574,7 +692,8 @@ impl LeadershipChecks {
         if kes_evolutions >= ctx.params.max_kes_evolutions {
             // Never usable again under this certificate (`poisonState`).
             creds.kes_skey.erase();
-            warn!(
+            // The error for the operator is `watch_kes`'s, at a bounded rate.
+            debug!(
                 target: "forge",
                 current_slot,
                 wall_clock_kes_period = current_slot_kes_period,
@@ -663,6 +782,14 @@ impl LeadershipChecks {
             from_parent
         };
 
+        // cardano-node traces `TraceNodeNotLeader` in every such slot and gives no reason.
+        let cannot_lead = CannotLead::of(pool_stake, total_active_stake, facts.pool_registered);
+        self.watch_lead(
+            cannot_lead,
+            &creds.pool_id,
+            next_slot.0,
+            facts.epoch_of_slot(next_slot.0),
+        );
         if pool_stake == 0 || total_active_stake == 0 {
             // Log periodically so the operator knows stake hasn't activated yet.
             if next_slot.0.is_multiple_of(100) {
