@@ -37,9 +37,9 @@ use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 use dugite_primitives::transaction::{
-    Anchor, Certificate, GovAction, GovActionId, NativeScript, OutputDatum, ProposalProcedure,
-    SubTransaction, Transaction, TransactionBody, TransactionInput, TransactionOutput,
-    TransactionWitnessSet, Vote, Voter, VotingProcedure,
+    AccountBalanceInterval, Anchor, Certificate, GovAction, GovActionId, NativeScript, OutputDatum,
+    ProposalProcedure, SubTransaction, Transaction, TransactionBody, TransactionInput,
+    TransactionOutput, TransactionWitnessSet, Vote, Voter, VotingProcedure,
 };
 use dugite_primitives::value::{Lovelace, Value};
 use dugite_serialization::{decode_transaction, encode_native_script, encode_transaction};
@@ -975,4 +975,121 @@ fn phase1_accepts_a_zero_withdrawal_of_a_phase2_invalid_tx() {
             "ENTITIES does not run for an is_valid = false tx: {err}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The balance intervals of the top level (`Rules/Ledger.hs` L402-442, `Rules/Entities.hs`
+// L280-288, cardano-ledger 8af7a3a915)
+// ---------------------------------------------------------------------------
+
+const BALANCE: u64 = 150;
+
+/// The sub-transaction withdraws the whole BALANCE of the account, and the top level holds
+/// the account to `current` (body key 26) and `starting` (body key 27), exactly.
+fn drained_by_a_sub_tx(current: Option<u64>, starting: Option<u64>) -> Transaction {
+    let mut a = sub(A_INPUT, vec![recipient(5 * ADA + BALANCE)], vec![]);
+    a.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(BALANCE))]);
+    let exactly = |balance: Option<u64>| {
+        balance
+            .map(|b| (reward_addr(), AccountBalanceInterval::exactly(Lovelace(b))))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    build(TransactionBody {
+        inputs: vec![txin(TOP_INPUT)],
+        outputs: vec![recipient(8 * ADA)],
+        fee: Lovelace(FEE),
+        account_balance_intervals: exactly(current),
+        starting_account_balance_intervals: exactly(starting),
+        sub_transactions: vec![a],
+        ..Default::default()
+    })
+}
+
+fn ledger_with_balance() -> LedgerState {
+    let mut ledger = ledger(ACCOUNT);
+    ledger
+        .certs
+        .reward_accounts
+        .insert(cred_key(), Lovelace(BALANCE));
+    ledger
+}
+
+fn balance(ledger: &LedgerState) -> Option<u64> {
+    ledger.certs.reward_accounts.get(&cred_key()).map(|b| b.0)
+}
+
+/// The account holds 150 and a sub-transaction withdraws it all. Key 26 is held against the
+/// 0 that is left, key 27 against the 150 of before. A refused block leaves the account and
+/// the UTxO as they were, before any caller restores the ledger.
+#[test]
+fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() {
+    for (current, starting, refusal) in [
+        (Some(0), None, None),
+        (
+            Some(BALANCE),
+            None,
+            Some("BalancesOutsideAccountBalanceIntervals"),
+        ),
+        (None, Some(BALANCE), None),
+        (
+            None,
+            Some(0),
+            Some("BalancesOutsideStartingAccountBalanceIntervals"),
+        ),
+    ] {
+        let case = format!("key 26 {current:?}, key 27 {starting:?}");
+        let mut ledger = ledger_with_balance();
+        let block = block_of(vec![drained_by_a_sub_tx(current, starting)]);
+        let result = ledger.apply_block(&block, BlockValidationMode::ValidateAll);
+        match refusal {
+            None => {
+                result.unwrap_or_else(|e| panic!("{case}: must apply, got: {e}"));
+                assert_eq!(balance(&ledger), Some(0), "{case}");
+            }
+            Some(name) => {
+                let err = result.expect_err(&case).to_string();
+                assert!(err.contains(name), "{case}: {err}");
+                assert_eq!(balance(&ledger), Some(BALANCE), "{case}");
+                assert_eq!(ledger.utxo.utxo_set.len(), 3, "{case}");
+                for (input, _) in original_utxo() {
+                    assert!(ledger.utxo.utxo_set.contains(&input), "{case}: {input}");
+                }
+            }
+        }
+    }
+}
+
+/// Neither interval holds, whichever accounts it is held against. ENTITIES does not run for a
+/// phase-2-invalid transaction (`Rules/Ledger.hs` L423), so the block applies and takes the
+/// collateral only. The same transaction is refused when it is phase-2 valid.
+///
+/// `ApplyOnly`: the transaction has no Plutus script that could fail. The branch on the tag is
+/// the same in both modes.
+#[test]
+fn a_phase2_invalid_tx_is_not_held_to_its_balance_intervals() {
+    let apply = |is_valid: bool| {
+        let mut tx = drained_by_a_sub_tx(Some(7), Some(7));
+        tx.is_valid = is_valid;
+        tx.body.collateral = vec![txin(B_INPUT)];
+        let mut ledger = ledger_with_balance();
+        let result = ledger.apply_block(&block_of(vec![tx]), BlockValidationMode::ApplyOnly);
+        (result, ledger)
+    };
+
+    let (result, _) = apply(true);
+    let err = result.expect_err("neither interval holds").to_string();
+    for name in [
+        "BalancesOutsideAccountBalanceIntervals",
+        "BalancesOutsideStartingAccountBalanceIntervals",
+    ] {
+        assert!(err.contains(name), "want {name}: {err}");
+    }
+
+    let (result, ledger) = apply(false);
+    result.expect("a phase-2-invalid tx is not held to its intervals");
+    assert_eq!(balance(&ledger), Some(BALANCE), "no sub-tx withdrawal");
+    let unspent = |id| ledger.utxo.utxo_set.contains(&txin(id));
+    assert!(unspent(TOP_INPUT) && unspent(A_INPUT), "no input is spent");
+    assert!(!unspent(B_INPUT), "the collateral is taken");
 }
