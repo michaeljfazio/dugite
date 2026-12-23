@@ -1667,6 +1667,144 @@ mod tests {
         }
     }
 
+    /// Byron blocks in three epochs of [`CHUNK`] slots, two of which begin with a
+    /// boundary block (EBB): it has the slot of the block after it and the number of
+    /// the block before it. Made of real blocks, with this chain's parents, slots and
+    /// numbers.
+    fn chain_with_ebbs() -> Vec<Stored> {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/preprod_chunk0/blocks.txt"
+        );
+        let real: Vec<Vec<u8>> = std::fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .take(2)
+            .map(|line| {
+                let hex = line.split_once(' ').unwrap().1;
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect()
+            })
+            .collect();
+        let find = |cbor: &[u8], what: &[u8]| {
+            let mut at = cbor.windows(what.len()).enumerate();
+            at.find(|(_, w)| *w == what).expect("the field").0
+        };
+        let mut parent = genesis();
+        // Epoch, slot in it (`None`: the EBB), block number.
+        [
+            (0, Some(1), 1),
+            (0, Some(2), 2),
+            (1, None, 2),
+            (1, Some(0), 3),
+            (1, Some(1), 4),
+            (2, None, 4),
+            (2, Some(5), 5),
+        ]
+        .into_iter()
+        .map(|(epoch, slot, number): (u8, Option<u8>, u8)| {
+            let is_ebb = slot.is_none();
+            let mut cbor = real[usize::from(!is_ebb)].clone();
+            // `[era, [[magic, parent, ..`
+            let at = find(&cbor, &[0x01, 0x58, 0x20]) + 3;
+            cbor[at..at + 32].copy_from_slice(parent.as_bytes());
+            if let Some(slot) = slot {
+                // `[[epoch, slot], key of 64 bytes, [number], ..`
+                let at = find(&cbor, &[0x84, 0x82, 0x00, 0x02, 0x58, 0x40]) + 2;
+                (cbor[at], cbor[at + 1]) = (epoch, slot);
+                assert_eq!(cbor[at + 68..at + 70], [0x81, 0x01], "control");
+                cbor[at + 69] = number;
+            } else {
+                // `[epoch, [number]]`
+                let at = find(&cbor, &[0x82, 0x00, 0x81, 0x00]) + 1;
+                (cbor[at], cbor[at + 2]) = (epoch, number);
+            }
+            let facts = read_header(&cbor, CHUNK).expect("a header");
+            let at = u64::from(epoch) * CHUNK + u64::from(slot.unwrap_or(0));
+            assert_eq!(
+                (facts.slot, facts.is_ebb, facts.prev),
+                (at, is_ebb, Some(parent)),
+                "control"
+            );
+            assert_eq!(number_of(&cbor), u64::from(number), "control");
+            parent = facts.hash;
+            Stored {
+                slot: at,
+                hash: parent,
+                cbor,
+            }
+        })
+        .collect()
+    }
+
+    fn number_of(cbor: &[u8]) -> u64 {
+        dugite_serialization::extract_block_identity(cbor)
+            .unwrap()
+            .1
+             .0
+    }
+
+    /// A gap next to a boundary block, or the boundary block itself gone: the start
+    /// keeps the blocks before it, with the number of the last one, which is not how
+    /// many there are. A database without a `tip.meta`, as cardano-node and Mithril
+    /// write it, gets the same number. The rest can be stored again.
+    #[test]
+    fn a_gap_next_to_a_boundary_block_is_cut_with_the_right_tip_number() {
+        let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
+            for b in blocks {
+                let ebb = crate::chain_db::is_byron_ebb_envelope(&b.cbor);
+                db.append_block(b.slot, number_of(&b.cbor), &b.hash, &b.cbor, ebb)
+                    .unwrap();
+            }
+        };
+        let chain = chain_with_ebbs();
+        let whole = tempfile::tempdir().unwrap();
+        let mut db = open(whole.path()).unwrap();
+        store(&mut db, &chain);
+        db.flush().unwrap();
+        drop(db);
+        let whole = chunk_files(whole.path());
+
+        for (what, gone) in [
+            ("the block before an EBB", 1..2),
+            ("an EBB", 2..3),
+            ("the block after an EBB", 3..4),
+            ("both blocks around an EBB, and it", 1..4),
+            ("the block before the last EBB", 4..5),
+            ("the last EBB", 5..6),
+        ] {
+            for tip_meta in [true, false] {
+                let what = format!("{what} is gone, tip.meta: {tip_meta}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = open(dir.path()).unwrap();
+                store(&mut db, &chain[..gone.start]);
+                store(&mut db, &chain[gone.end..]);
+                db.flush().unwrap();
+                drop(db);
+                std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
+                if !tip_meta {
+                    std::fs::remove_file(dir.path().join("tip.meta")).unwrap();
+                }
+
+                let mut db = open(dir.path()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_holds(&db, &chain, gone.start);
+                let tip = &chain[gone.start - 1];
+                assert_eq!(db.tip_slot(), tip.slot, "{what}");
+                assert_eq!(db.tip_block_no(), number_of(&tip.cbor), "{what}");
+                store(&mut db, &chain[gone.start..]);
+                assert_holds(&db, &chain, chain.len());
+                db.flush().unwrap();
+                drop(db);
+                assert_eq!(chunk_files(dir.path()), whole, "{what}");
+                let db = open(dir.path()).unwrap();
+                assert_holds(&db, &chain, chain.len());
+                assert_eq!(db.tip_block_no(), 5, "{what}");
+            }
+        }
+    }
+
     /// Every start removes the empty chunks after the last block, or the next block, which
     /// belongs below them, could not be stored. A chunk that cannot be read is not empty.
     #[test]
