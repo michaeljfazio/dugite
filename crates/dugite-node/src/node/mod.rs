@@ -11980,7 +11980,7 @@ impl Node {
                 .run(&mut cs_ch, lcs_bp.as_ref(), lcs_ann_rx, lcs_rb_rx)
                 .await
             {
-                debug!("N2C LocalChainSync ended: {e}");
+                log_local_protocol_end("LocalChainSync", &e);
             }
         });
 
@@ -12019,9 +12019,7 @@ impl Node {
                         "N2C LocalTxSubmission ended"
                     );
                 }
-                Err(e) => {
-                    debug!("N2C LocalTxSubmission error: {e}");
-                }
+                Err(e) => log_local_protocol_end("LocalTxSubmission", &e),
             }
         });
 
@@ -12119,7 +12117,7 @@ impl Node {
             )
             .await
             {
-                debug!("N2C LocalStateQuery ended: {e}");
+                log_local_protocol_end("LocalStateQuery", &e);
             }
         });
 
@@ -12132,7 +12130,7 @@ impl Node {
             )
             .await
             {
-                debug!("N2C LocalTxMonitor ended: {e}");
+                log_local_protocol_end("LocalTxMonitor", &e);
             }
         });
 
@@ -12169,13 +12167,19 @@ impl Node {
         ]);
 
         tokio::select! {
-            _ = lcs_task => {}
-            _ = lts_task => {}
-            _ = lsq_task => {}
-            _ = ltm_task => {}
+            r = lcs_task => log_local_task_panic("LocalChainSync", r),
+            r = lts_task => log_local_task_panic("LocalTxSubmission", r),
+            r = lsq_task => log_local_task_panic("LocalStateQuery", r),
+            r = ltm_task => log_local_task_panic("LocalTxMonitor", r),
             r = mux_handle => {
-                if let Ok(Err(e)) = r {
-                    debug!("N2C mux error: {e}");
+                match r {
+                    Ok(Err(e)) if transport_ended(&e) => debug!("N2C mux ended: {e}"),
+                    Ok(Err(e)) => warn!(
+                        reason = %e,
+                        "Local connection closed by this node: the multiplexer stopped"
+                    ),
+                    Ok(Ok(())) => {}
+                    Err(e) => log_local_task_panic("the multiplexer", Err(e)),
                 }
             }
         }
@@ -13366,6 +13370,57 @@ pub(crate) fn refuse_injection_on_mainnet(
         );
     }
     Ok(())
+}
+
+/// Whether a mux error is the transport going away (the local client closed its socket,
+/// or the connection's own tasks were dropped) and not a limit or check of this node.
+fn transport_ended(e: &dugite_network::error::MuxError) -> bool {
+    use dugite_network::error::MuxError;
+    matches!(
+        e,
+        MuxError::BearerClosed | MuxError::ChannelClosed | MuxError::Bearer(_)
+    )
+}
+
+/// Log the end of a local (N2C) mini-protocol server that returned an error.
+///
+/// Any such end closes the whole local connection, and the client only sees its socket
+/// close (cardano-cli: `BearerClosed`). When the transport went away first that is the
+/// client's doing and stays at debug. Everything else is this node ending the
+/// connection, for a reason only it knows: a query it refuses or cannot answer
+/// (LocalStateQuery has no message for a refusal, so the only way to refuse is to
+/// close), a message it cannot decode, a protocol state violation. That is a warning
+/// with the reason.
+fn log_local_protocol_end(protocol: &'static str, e: &dugite_network::error::ProtocolError) {
+    if ended_by_this_node(e) {
+        warn!(
+            protocol,
+            reason = %e,
+            "Local connection closed by this node: the client sees only its socket close"
+        );
+    } else {
+        debug!("N2C {protocol} ended: {e}");
+    }
+}
+
+/// Whether a mini-protocol error is this node's reason to end the connection, and not
+/// the transport having gone away. See [`log_local_protocol_end`].
+fn ended_by_this_node(e: &dugite_network::error::ProtocolError) -> bool {
+    !matches!(e, dugite_network::error::ProtocolError::Mux(mux) if transport_ended(mux))
+}
+
+/// Log a local (N2C) task that ended by a panic: it closes the connection like any
+/// other end, and nothing else would say why.
+fn log_local_task_panic(task: &'static str, result: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = result {
+        if e.is_panic() {
+            warn!(
+                task,
+                reason = %e,
+                "Local connection closed by this node: a task of the connection panicked"
+            );
+        }
+    }
 }
 
 /// Whether the chain's first block is in Conway or later ([`dugite_ledger::start_era`]).
