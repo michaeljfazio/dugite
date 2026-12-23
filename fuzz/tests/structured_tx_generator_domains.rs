@@ -80,7 +80,10 @@ fn c1_every_valid_output_address_form_in_every_era_and_no_reward() {
     for (era, _) in ENCODABLE_ERAS {
         // (kind, network, payment credential is a script)
         let mut seen: BTreeSet<(&'static str, bool, bool)> = BTreeSet::new();
-        for tx in txs(era, 300) {
+        // (the type is a redeem address, it names a network magic)
+        let mut byron: BTreeSet<(bool, bool)> = BTreeSet::new();
+        let mut pointer_bytes: BTreeSet<usize> = BTreeSet::new();
+        for tx in txs(era, 600) {
             for out in outputs(&tx) {
                 match &out.address {
                     Address::Base(a) => {
@@ -97,14 +100,47 @@ fn c1_every_valid_output_address_form_in_every_era_and_no_reward() {
                             matches!(a.payment, Credential::Script(_)),
                         ));
                     }
+                    // `StakeRefPtr`: a `Word32` slot and two `Word16` indices, never wider.
+                    Address::Pointer(a) => {
+                        assert!(a.pointer.slot <= u64::from(u32::MAX), "{era:?}: {a:?}");
+                        assert!(a.pointer.tx_index <= u64::from(u16::MAX), "{era:?}: {a:?}");
+                        assert!(
+                            a.pointer.cert_index <= u64::from(u16::MAX),
+                            "{era:?}: {a:?}"
+                        );
+                        // header, 28-byte credential, then the three variable-length numbers
+                        pointer_bytes.insert(out.address.to_bytes().len() - 29);
+                        seen.insert((
+                            "pointer",
+                            a.network == NetworkId::Mainnet,
+                            matches!(a.payment, Credential::Script(_)),
+                        ));
+                    }
+                    // `AddrBootstrap`: the bytes are an address cardano-ledger decodes.
+                    Address::Byron(a) => {
+                        let payload = a
+                            .decode()
+                            .unwrap_or_else(|| panic!("{era:?}: not a Byron address: {a:?}"));
+                        byron.insert((a.is_redeem(), payload.network_magic() != Some(None)));
+                    }
                     other => panic!("{era:?}: output address {other:?} is not an Addr"),
                 }
             }
         }
         assert_eq!(
             seen.len(),
-            8,
+            12,
             "{era:?}: output address forms reached: {seen:?}"
+        );
+        assert_eq!(byron.len(), 4, "{era:?}: Byron address forms: {byron:?}");
+        // The shortest pointer is three bytes (1 + 1 + 1), the longest eleven (5 + 3 + 3).
+        assert!(
+            pointer_bytes.iter().any(|n| *n <= 5),
+            "{era:?}: no short pointer: {pointer_bytes:?}"
+        );
+        assert!(
+            pointer_bytes.iter().any(|n| *n >= 7),
+            "{era:?}: no long pointer: {pointer_bytes:?}"
         );
     }
 }

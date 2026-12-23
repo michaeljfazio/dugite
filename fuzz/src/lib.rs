@@ -52,8 +52,10 @@ pub mod node;
 pub mod ledger_peers;
 
 use arbitrary::{Arbitrary, Unstructured};
-use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
-use dugite_primitives::credentials::Credential;
+use dugite_primitives::address::{
+    Address, BaseAddress, ByronAddress, EnterpriseAddress, PointerAddress,
+};
+use dugite_primitives::credentials::{Credential, Pointer};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash, Hash28, Hash32, PolicyId};
 use dugite_primitives::network::NetworkId;
@@ -1083,33 +1085,190 @@ fn gcd(a: u64, b: u64) -> u64 {
     a
 }
 
+/// Selector bytes from here up make the two output address forms that are rare on chain: a
+/// pointer address and a Byron bootstrap address (see [`Gen::address`]).
+const RARE_ADDRESS_FORM: u8 = 0xC0;
+
+/// A pointer every Haskell `Ptr` can hold, from 28 bytes already drawn.
+///
+/// `data Ptr = Ptr SlotNo32 TxIx CertIx` (`Cardano/Ledger/Credential.hs`): a `Word32` and two
+/// `Word16`. From decoder version 9 `decodePtr` (`Address.hs` L773-777) refuses anything wider;
+/// below it `decodePtrLenient` reads it and `mkPtrNormalized` turns it into `Ptr 0 0 0`, so a
+/// wider pointer is no Haskell value in any era and is not generated. The values sit on the
+/// steps of the 7-bit variable-length encoding (1, 2, 3 and 5 bytes) and on each type's maximum,
+/// the cases `decodeVariableLengthWord32` / `Word16` check for "too many bytes" and "more than
+/// 32/16 bits".
+fn pointer_from(drawn: &[u8]) -> Pointer {
+    let byte = |i: usize| drawn.get(i).copied().unwrap_or(0);
+    let slot = match byte(0) % 8 {
+        0 => 0,
+        1 => 127,
+        2 => 128,
+        3 => 16_383,
+        4 => 16_384,
+        5 => 1 << 28,
+        6 => u64::from(u32::MAX),
+        _ => u64::from(u32::from_be_bytes([byte(1), byte(2), byte(3), byte(4)])),
+    };
+    let index = |selector: u8, high: u8, low: u8| -> u64 {
+        match selector % 8 {
+            0 => 0,
+            1 => 127,
+            2 => 128,
+            3 => 16_383,
+            4 => 16_384,
+            5 => u64::from(u16::MAX),
+            _ => u64::from(u16::from_be_bytes([high, low])),
+        }
+    };
+    Pointer {
+        slot,
+        tx_index: index(byte(5), byte(6), byte(7)),
+        cert_index: index(byte(8), byte(9), byte(10)),
+    }
+}
+
+/// A CBOR head of `major` type with argument `n`, in the shortest form.
+fn cbor_head(major: u8, n: u64) -> Vec<u8> {
+    let m = major << 5;
+    match n {
+        0..=23 => vec![m | n as u8],
+        24..=0xFF => vec![m | 24, n as u8],
+        0x100..=0xFFFF => {
+            let mut out = vec![m | 25];
+            out.extend((n as u16).to_be_bytes());
+            out
+        }
+        0x1_0000..=0xFFFF_FFFF => {
+            let mut out = vec![m | 26];
+            out.extend((n as u32).to_be_bytes());
+            out
+        }
+        _ => {
+            let mut out = vec![m | 27];
+            out.extend(n.to_be_bytes());
+            out
+        }
+    }
+}
+
+/// A CBOR byte string holding `content`.
+fn cbor_bytes(content: &[u8]) -> Vec<u8> {
+    let mut out = cbor_head(2, content.len() as u64);
+    out.extend_from_slice(content);
+    out
+}
+
+/// A Byron bootstrap address, from two credentials already drawn.
+///
+/// `AddrBootstrap` holds a `Cardano.Chain.Common.Address`: root, attributes and type, written
+/// as `[#6.24(bytes .cbor [root, attributes, type]), crc32]`. What the decoder admits
+/// (`ByronAddressPayload::from_wire_bytes` has the source lines):
+///
+/// * the type is `ATVerKey` (0) or `ATRedeem` (2): here the first credential's kind;
+/// * the root is 28 bytes: the first credential's hash;
+/// * the attributes are a definite map with increasing `Word8` keys and byte-string values.
+///   Key 1 is the HD derivation path (a byte string in a byte string), key 2 the network magic
+///   (a `Word32` in a byte string), any other key is kept as it is. The second credential's hash
+///   picks which of the three are present and gives their content.
+fn byron_address(first: &Credential, second: &Credential) -> Address {
+    use dugite_primitives::address::byron::{ByronAddrType, ByronAddressPayload};
+
+    let addr_type = match first {
+        Credential::VerificationKey(_) => ByronAddrType::PubKey,
+        Credential::Script(_) => ByronAddrType::Redeem,
+    };
+    let mut root = [0u8; 28];
+    root.copy_from_slice(first.to_hash().as_bytes());
+
+    let s = second.to_hash();
+    let s = s.as_bytes();
+    let (with_path, with_magic, with_unknown) = (s[0] & 1 != 0, s[0] & 2 != 0, s[0] & 4 != 0);
+    let mut attributes = cbor_head(
+        5,
+        u64::from(with_path) + u64::from(with_magic) + u64::from(with_unknown),
+    );
+    if with_path {
+        // 0 to 16 bytes of path; on chain it is an encrypted payload of any length.
+        let path = &s[2..2 + usize::from(s[1] % 17)];
+        attributes.push(0x01);
+        attributes.extend(cbor_bytes(&cbor_bytes(path)));
+    }
+    if with_magic {
+        // All four widths of a `Word32`: the top two bits of `s[19]` pick how many bytes count.
+        let magic = u32::from_be_bytes([s[20], s[21], s[22], s[23]]) >> (8 * u32::from(s[19] >> 6));
+        attributes.push(0x02);
+        attributes.extend(cbor_bytes(&cbor_head(0, u64::from(magic))));
+    }
+    if with_unknown {
+        // A key the ledger does not interpret (3 to 23), with a few bytes.
+        attributes.push(3 + s[24] % 21);
+        attributes.extend(cbor_bytes(&s[25..25 + usize::from(s[24] >> 6)]));
+    }
+
+    let payload = ByronAddressPayload {
+        addr_type,
+        root,
+        attributes,
+    }
+    .to_wire_bytes();
+    Address::Byron(ByronAddress { payload })
+}
+
 impl Gen<'_> {
+    /// An output address: every form Haskell's `Addr` has.
+    ///
+    /// `data Addr = Addr Network (Credential Payment) StakeReference | AddrBootstrap
+    /// BootstrapAddress` (`Cardano/Ledger/Address.hs` L167-169), with `StakeReference =
+    /// StakeRefBase | StakeRefPtr | StakeRefNull` (`Credential.hs`): base, pointer, enterprise and
+    /// Byron bootstrap, in the outputs of every Shelley-based era.
+    ///
+    /// A reward (account) address is not one of them: `Addr` has no such constructor, and
+    /// `decodeAddrStateLenientT` (L655-663) refuses the reward header bits in every era.
+    /// `Address::Reward` exists in dugite for the places an account is carried as an address;
+    /// an OUTPUT never holds one.
+    ///
+    /// ## Entropy layout
+    ///
+    /// The draws are the ones made when only base and enterprise addresses were generated: one
+    /// byte for the network, one selector byte, then two credentials when the selector is even
+    /// and one when it is odd. A selector of [`RARE_ADDRESS_FORM`] or above turns the even case
+    /// into a Byron address and the odd case into a pointer address, and both are built from the
+    /// bytes already drawn. So every input still spends the same bytes on the same fields, and a
+    /// stored seed or crash input keeps generating the transaction it did, apart from the form
+    /// of a quarter of its output addresses.
     pub fn address(&mut self) -> Address {
         let network = if self.bool() {
             NetworkId::Mainnet
         } else {
             NetworkId::Testnet
         };
-        // Byron addresses are deliberately excluded: `encode_transaction` has
-        // no Byron encoder (see FIRST_ENCODABLE_ERA in encode_roundtrip.rs), so
-        // generating one would be a permanent false positive, not a finding.
-        //
-        // A reward (account) address is not an output address either: Haskell's
-        // `data Addr = Addr Network (Credential Payment) StakeReference | AddrBootstrap
-        // BootstrapAddress` (`Cardano/Ledger/Address.hs` L167-169) has no such constructor, and
-        // `decodeAddrStateLenientT` (L655-663) refuses the reward header bits in every era.
-        // `Address::Reward` exists in dugite for the places an account is carried as an address;
-        // an OUTPUT never holds one.
-        match self.choice(2) {
-            0 => Address::Base(BaseAddress {
-                network,
-                payment: self.credential(),
-                stake: self.credential(),
-            }),
-            _ => Address::Enterprise(EnterpriseAddress {
-                network,
-                payment: self.credential(),
-            }),
+        let selector = self.byte();
+        let rare = selector >= RARE_ADDRESS_FORM;
+        if selector.is_multiple_of(2) {
+            let payment = self.credential();
+            let stake = self.credential();
+            if rare {
+                byron_address(&payment, &stake)
+            } else {
+                Address::Base(BaseAddress {
+                    network,
+                    payment,
+                    stake,
+                })
+            }
+        } else {
+            let payment = self.credential();
+            if rare {
+                let pointer = pointer_from(payment.to_hash().as_bytes());
+                Address::Pointer(PointerAddress {
+                    network,
+                    payment,
+                    pointer,
+                })
+            } else {
+                Address::Enterprise(EnterpriseAddress { network, payment })
+            }
         }
     }
 
