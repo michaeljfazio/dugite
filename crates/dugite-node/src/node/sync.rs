@@ -1367,7 +1367,10 @@ impl Node {
             // up would leave it on a tip the ChainDB has left, for good.
             if let PairedSnapshot::NoPair = adopted {
                 if self.ledger_state.read().await.utxo.utxo_set.has_store() {
-                    self.halt_ledger(
+                    if !self.drop_refused_blocks().await {
+                        return false;
+                    }
+                    self.halt_for_a_restart(
                         &format!(
                             "Rollback to slot {rollback_slot} is below the in-memory rollback \
                              window, and no ledger snapshot at or before it has a UTxO store \
@@ -1566,7 +1569,10 @@ impl Node {
                     .slot()
                     .map(|s| s.0)
                     .unwrap_or(0);
-                self.halt_ledger(
+                if !self.drop_refused_blocks().await {
+                    return false;
+                }
+                self.halt_for_a_restart(
                     &format!(
                         "Rollback to slot {rollback_slot} (ledger at slot {ledger_slot}) is \
                          below the in-memory rollback window, and no canonical ledger \
