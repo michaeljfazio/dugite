@@ -74,182 +74,218 @@ path = "src/lib.rs"
 [[bin]]
 name = "fuzz_decode_block"
 path = "fuzz_targets/decode_block.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_decode_transaction"
 path = "fuzz_targets/decode_transaction.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_nonce_update"
 path = "fuzz_targets/nonce_update.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_handshake"
 path = "fuzz_targets/handshake.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_chainsync_msg"
 path = "fuzz_targets/chainsync_msg.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_protocol_params"
 path = "fuzz_targets/protocol_params.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_address"
 path = "fuzz_targets/address.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_governance"
 path = "fuzz_targets/governance.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_ledger_snapshot"
 path = "fuzz_targets/ledger_snapshot.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_tx_validation"
 path = "fuzz_targets/tx_validation.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_block_apply"
 path = "fuzz_targets/block_apply.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_encode_roundtrip"
 path = "fuzz_targets/encode_roundtrip.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_lsm_operations"
 path = "fuzz_targets/lsm_operations.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_mempool_admission"
 path = "fuzz_targets/mempool_admission.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_epoch_transition"
 path = "fuzz_targets/epoch_transition.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_mux_demux"
 path = "fuzz_targets/mux_demux.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_n2c_query"
 path = "fuzz_targets/n2c_query.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_n2c_tx_submission"
 path = "fuzz_targets/n2c_tx_submission.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_block_fetch_msg"
 path = "fuzz_targets/block_fetch_msg.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_tx_submission2_msg"
 path = "fuzz_targets/tx_submission2_msg.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_keepalive_msg"
 path = "fuzz_targets/keepalive_msg.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_peer_sharing_msg"
 path = "fuzz_targets/peer_sharing_msg.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_vrf_verify"
 path = "fuzz_targets/vrf_verify.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_kes_verify"
 path = "fuzz_targets/kes_verify.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_opcert_verify"
 path = "fuzz_targets/opcert_verify.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_ed25519_verify"
 path = "fuzz_targets/ed25519_verify.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_blake2b_hash"
 path = "fuzz_targets/blake2b_hash.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_chain_select"
 path = "fuzz_targets/chain_select.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_immutable_chunk_parse"
 path = "fuzz_targets/immutable_chunk_parse.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_volatile_recovery"
 path = "fuzz_targets/volatile_recovery.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_chaindb_rollback"
 path = "fuzz_targets/chaindb_rollback.rs"
+test = false
 doc = false
 
 
 [[bin]]
 name = "fuzz_plutus_data_decode"
 path = "fuzz_targets/plutus_data_decode.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_cost_model_eval"
 path = "fuzz_targets/cost_model_eval.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_header_field_sizes"
 path = "fuzz_targets/header_field_sizes.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_body_hash"
 path = "fuzz_targets/body_hash.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_lsq_query_dispatch"
 path = "fuzz_targets/lsq_query_dispatch.rs"
+test = false
 doc = false
 
 # #963: the LSQ filter-argument parsers. Asserts fail-CLOSED — "no filter" is
@@ -257,6 +293,7 @@ doc = false
 [[bin]]
 name = "fuzz_lsq_filter_arg"
 path = "fuzz_targets/lsq_filter_arg.rs"
+test = false
 doc = false
 
 # #983: the gRPC inbound mapping surface. Asserts all-or-nothing, not just
@@ -264,51 +301,61 @@ doc = false
 [[bin]]
 name = "fuzz_rpc_inbound"
 path = "fuzz_targets/rpc_inbound.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_skip_cbor_value"
 path = "fuzz_targets/skip_cbor_value.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_propose_versions"
 path = "fuzz_targets/propose_versions.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_mux_ingress"
 path = "fuzz_targets/mux_ingress.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_chainsync_client_pipelined_state_machine"
 path = "fuzz_targets/chainsync_client_pipelined_state_machine.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_chainsync_server_state_machine"
 path = "fuzz_targets/chainsync_server_state_machine.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_blockfetch_client_recv"
 path = "fuzz_targets/blockfetch_client_recv.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_txsubmission2_server_state_machine"
 path = "fuzz_targets/txsubmission2_server_state_machine.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_peer_sharing_client_addr_injection"
 path = "fuzz_targets/peer_sharing_client_addr_injection.rs"
+test = false
 doc = false
 
 [[bin]]
 name = "fuzz_bootstrap_witness_sizes"
 path = "fuzz_targets/bootstrap_witness_sizes.rs"
+test = false
 doc = false
 
 # D2/D9: VKeyWitness size validation (audit #544 — distinct from
@@ -316,24 +363,28 @@ doc = false
 [[bin]]
 name = "fuzz_vkey_witness_sizes"
 path = "fuzz_targets/vkey_witness_sizes.rs"
+test = false
 doc = false
 
 # D3: PlutusData BigInt bignum overflow (audit #544)
 [[bin]]
 name = "fuzz_plutus_bignum"
 path = "fuzz_targets/plutus_bignum.rs"
+test = false
 doc = false
 
 # D10/D15: skip_cbor_value depth-limited recursion + indefinite string handling (audit #544)
 [[bin]]
 name = "fuzz_cbor_skip_value_depth"
 path = "fuzz_targets/cbor_skip_value_depth.rs"
+test = false
 doc = false
 
 # D7 / #554: tx metadata CBOR decoder allocation cap
 [[bin]]
 name = "fuzz_tx_metadata_decode"
 path = "fuzz_targets/tx_metadata_decode.rs"
+test = false
 doc = false
 
 # In-house dugite-uplc Program decoder (production phase-2 script entry).
@@ -342,6 +393,7 @@ doc = false
 [[bin]]
 name = "fuzz_dugite_uplc_program_decode"
 path = "fuzz_targets/dugite_uplc_program_decode.rs"
+test = false
 doc = false
 
 # In-house dugite-uplc Data::from_cbor decoder (datums, redeemers, inline
@@ -350,6 +402,7 @@ doc = false
 [[bin]]
 name = "fuzz_dugite_uplc_data_decode"
 path = "fuzz_targets/dugite_uplc_data_decode.rs"
+test = false
 doc = false
 
 # Byron-era block decode (issue #613). Wraps fuzzer bytes in a Byron era
@@ -359,6 +412,7 @@ doc = false
 [[bin]]
 name = "fuzz_byron_block_decode"
 path = "fuzz_targets/byron_block_decode.rs"
+test = false
 doc = false
 
 # ── Encode-first structured targets (#974) ──────────────────────────────────
@@ -372,6 +426,7 @@ doc = false
 [[bin]]
 name = "fuzz_structured_tx_encode"
 path = "fuzz_targets/structured_tx_encode.rs"
+test = false
 doc = false
 
 # ProtocolParamUpdate keys 0-37. This is the shape #951 lived in: PPU key 26
@@ -380,6 +435,7 @@ doc = false
 [[bin]]
 name = "fuzz_structured_pparam_update"
 path = "fuzz_targets/structured_pparam_update.rs"
+test = false
 doc = false
 
 # ── dugite-node / dugite-cli parse surface (#975) ───────────────────────────
@@ -393,12 +449,14 @@ doc = false
 [[bin]]
 name = "fuzz_genesis_parse"
 path = "fuzz_targets/genesis_parse.rs"
+test = false
 doc = false
 
 # Topology JSON — peer addresses, DNS names, valency arithmetic.
 [[bin]]
 name = "fuzz_topology_parse"
 path = "fuzz_targets/topology_parse.rs"
+test = false
 doc = false
 
 # The N2C GetCurrentPParams reply: a POSITIONAL array(31) per Haskell
@@ -407,10 +465,12 @@ doc = false
 [[bin]]
 name = "fuzz_n2c_pparams_encode"
 path = "fuzz_targets/n2c_pparams_encode.rs"
+test = false
 doc = false
 
 # dugite-cli key-envelope parsing (#935's strict replacement).
 [[bin]]
 name = "fuzz_cli_envelope"
 path = "fuzz_targets/cli_envelope.rs"
+test = false
 doc = false

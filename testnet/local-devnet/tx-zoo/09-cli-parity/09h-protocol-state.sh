@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # 09h — query protocol-state
 #
-# Two rows:
-#   protocol-state/version      the protocol version
+# Two rows, both at a pinned tip:
+#   protocol-state/counters     the last applied slot and the opcert counters
 #   protocol-state/epoch-nonce  the EPOCH NONCE and last-epoch-block nonce
+#
+# cardano-cli renders `PraosState` with no protocol version; a row comparing
+# `.protocolVersion` here compared null with null. The protocol version is
+# covered by `protocol-parameters`.
 #
 # Why the second row exists (#964)
 # --------------------------------
@@ -32,31 +36,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
 
-# protocol-state output varies between versions; extract epoch-stable subset.
-_proto_state_stable() {
-    local sock="$1"
-    cardano-cli conway query protocol-state \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path "$sock" \
-        --output-json 2>/dev/null \
-    | jq -Sc '{protocolVersion: .protocolVersion}' 2>/dev/null \
-    || echo '{"protocolVersion":"error"}'
-}
-
-dugite_val=$(_proto_state_stable "$LD_DUGITE_BP_SOCK")
-cardano_val=$(_proto_state_stable "$LD_CARDANO_BP_SOCK")
-
-dsha=$(printf '%s' "$dugite_val"  | sha256sum | awk '{print $1}')
-csha=$(printf '%s' "$cardano_val" | sha256sum | awk '{print $1}')
-
 rc=0
-if [ "$dsha" = "$csha" ]; then
-    parity_record "protocol-state/version" "EQUAL" "$dsha" "$csha" "$dugite_val"
-else
-    parity_record "protocol-state/version" "DIVERGENT" "$dsha" "$csha" \
-        "dugite=$dugite_val cardano=$cardano_val"
-    rc=1
-fi
+PARITY_KEYS='lastSlot oCertCounters' \
+    parity_query_json "protocol-state/counters" "protocol-state" || rc=$?
 
 # ── Row 2: the epoch nonce, at a pinned tip ────────────────────────────────
 #
@@ -65,7 +47,7 @@ fi
 # (`evolvingNonce`, `candidateNonce`, `labNonce`) are deliberately excluded:
 # they are legitimately mid-flight even at an agreed tip, since each node
 # updates them as it applies the block rather than after.
-PARITY_JQ_FILTER='{epochNonce: .epochNonce, lastEpochBlockNonce: .lastEpochBlockNonce}' \
+PARITY_KEYS='epochNonce lastEpochBlockNonce' \
     parity_query_json "protocol-state/epoch-nonce" "protocol-state" || rc=$?
 
 exit "$rc"

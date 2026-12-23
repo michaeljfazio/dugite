@@ -8,4 +8,4 @@ set -euo pipefail
 
 out=${1:?usage: clippy-sarif.sh <out.sarif> [cargo clippy args...]}
 shift
-cargo clippy --all-targets --message-format=json "$@" | clippy-sarif >"$out"
+cargo clippy --workspace --all-targets --message-format=json "$@" | clippy-sarif >"$out"

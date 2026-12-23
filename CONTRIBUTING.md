@@ -8,7 +8,7 @@ Thank you for your interest in contributing to Dugite! This document provides gu
 2. Clone your fork: `git clone git@github.com:YOUR_USERNAME/dugite.git`
 3. Create a branch: `git checkout -b feature/your-feature`
 4. Make your changes
-5. Run the checks: `cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo nextest run --workspace`
+5. Run the checks: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo nextest run --workspace`
 6. Commit and push
 7. Open a pull request
 
@@ -16,7 +16,7 @@ Thank you for your interest in contributing to Dugite! This document provides gu
 
 - **Rust stable** (latest)
 - **Zero warnings**: `RUSTFLAGS="-D warnings"` is enforced in CI
-- **Clippy clean**: `cargo clippy --all-targets -- -D warnings` must pass
+- **Clippy clean**: `cargo clippy --workspace --all-targets -- -D warnings` must pass
 - **Formatted**: `cargo fmt --all -- --check` must pass
 - **Tests pass**: `cargo nextest run --workspace` must pass (or `cargo test --all` if nextest is not installed)
 

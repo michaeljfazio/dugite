@@ -17022,6 +17022,15 @@ mod tests {
         mux_task.abort();
     }
 
+    /// The server task ends because the client was dropped. A wait that runs
+    /// out means the connection outlived its client.
+    async fn server_ended(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the server saw the client leave")
+            .expect("the server task");
+    }
+
     /// A node in `ledger_era`, a client acquired against it, and the server task.
     async fn connect_to_lsq_node(
         dir: &std::path::Path,
@@ -17097,7 +17106,7 @@ mod tests {
             "a query of exactly the cap is accepted"
         );
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
 
         let (mut client, server) = connect_to_lsq_node(dir.path(), "cap_plus_one", 6).await;
         client.send_query(query_of_size(CAP + 1)).await.unwrap();
@@ -17107,7 +17116,7 @@ mod tests {
             Err(_) => panic!("neither answered nor closed"),
         }
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// A query that names every pool of a large registry is a legitimate request (Haskell
@@ -17175,7 +17184,7 @@ mod tests {
         client.release().await.ok();
         client.done().await.ok();
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// The next LocalStateQuery message, or `Err(Elapsed)` if none arrives in 5 s.
@@ -17257,7 +17266,7 @@ mod tests {
         client.release().await.ok();
         client.done().await.ok();
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// `MsgQuery [3, [0, [0, [era, [27, cold, hot, statuses]]]]]`: `GetCommitteeMembersState`
@@ -17442,7 +17451,7 @@ mod tests {
             other => panic!("an invalid MemberStatus must end the session, got {other:?}"),
         }
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// The `Query` decoder accepts only `(2,0)` BlockQuery, `(1,1)`, `(1,2)`, `(1,3)`, `(1,4)`;
@@ -17512,7 +17521,7 @@ mod tests {
                 Err(_) => panic!("{name}: neither answered nor closed"),
             }
             drop(client);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+            server_ended(server).await;
         }
     }
 
@@ -17590,7 +17599,7 @@ mod tests {
             assert_eq!(reply, expected, "{name}");
         }
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
 
         // The final era's `GetInterpreter` summary may carry a safe-zone HORIZON as its end
         // (it is not a transition): `GetEraStart` for the next era is still `Nothing`, because
@@ -17610,7 +17619,7 @@ mod tests {
             "a horizon is not a known transition"
         );
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
 
         // A node still in era 2 with only the first three summaries and no known end: era 3 is
         // `Nothing` (`SituatedFuture`).
@@ -17624,7 +17633,7 @@ mod tests {
         let reply = recv_within(&mut client).await.expect("answered").unwrap();
         assert_eq!(reply, vec![0x82, 0x04, 0x80], "a future era has no start");
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// Every query `N2CClient` sends decodes under `decodeShelleyQuery`'s `(len, tag)` table
@@ -17659,7 +17668,7 @@ mod tests {
         client.release().await.ok();
         client.done().await.ok();
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// The replies `dugite-cli query tip` reads are this node's own encoder output, so a
@@ -17970,7 +17979,7 @@ mod tests {
             "no query after a release"
         );
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
     }
 
     /// `[era, body]`: an NS with `body` the era's already-encoded query.
@@ -18096,7 +18105,7 @@ mod tests {
                 (Err(_), _) => panic!("{name}: no answer and no close"),
             }
             drop(client);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+            server_ended(server).await;
         }
     }
 
@@ -18129,7 +18138,7 @@ mod tests {
             client.release().await.ok();
             client.done().await.ok();
             drop(client);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+            server_ended(server).await;
         }
     }
 
@@ -18236,7 +18245,7 @@ mod tests {
                 Err(_) => panic!("{name}: the node neither answered nor closed"),
             }
             drop(client);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+            server_ended(server).await;
         }
     }
 
@@ -18317,7 +18326,7 @@ mod tests {
         .await;
         let reply = client.query_debug_new_epoch_state().await.unwrap();
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
 
         // `MsgResult [4, [NewEpochState]]`, then down to `LedgerState`.
         let mut d = minicbor::Decoder::new(&reply);
@@ -18439,7 +18448,7 @@ mod tests {
         .await;
         let reply = client.query_debug_new_epoch_state().await.unwrap();
         drop(client);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        server_ended(server).await;
 
         let mut d = minicbor::Decoder::new(&reply);
         assert_eq!(d.array().unwrap(), Some(2));
@@ -18650,7 +18659,7 @@ mod tests {
                 client.release().await.ok();
                 client.done().await.ok();
                 drop(client);
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+                server_ended(server).await;
                 reply
             }
         };

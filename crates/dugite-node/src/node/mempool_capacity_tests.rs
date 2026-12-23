@@ -1782,7 +1782,7 @@ async fn a_slow_path_rollback_reruns_phase2_and_evicts_a_tx_whose_script_now_fai
     use dugite_primitives::block::Point;
     use dugite_primitives::time::SlotNo;
 
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let storage = lsm_storage();
     let p = params();
     let mut h = super::era_tag_tests::Harness::new_with(10, 2, storage.clone()).await;

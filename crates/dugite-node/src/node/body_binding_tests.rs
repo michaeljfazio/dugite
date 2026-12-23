@@ -386,7 +386,7 @@ pub(super) async fn restarted_with_stored_copy(
     honest_spends: bool,
     make_bad: impl FnOnce(&[u8], &[u8]) -> Vec<u8>,
 ) -> (Harness, (u64, Hash32), Vec<u8>, Block) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;

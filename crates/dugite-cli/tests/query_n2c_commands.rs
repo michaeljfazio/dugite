@@ -184,6 +184,18 @@ fn stdout(output: &std::process::Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("utf8")
 }
 
+/// The mock saw the acquire first, which it acknowledged, and then `query`,
+/// which it answered.
+fn assert_answered(case: &str, asked: &[String], query: &str) {
+    assert_eq!(
+        asked.first().map(String::as_str),
+        Some("acquire"),
+        "{case}: {asked:?}"
+    );
+    let query = format!("query {}", hex::encode(query_bytes(query)));
+    assert!(asked.contains(&query), "{case}: no {query} in {asked:?}");
+}
+
 /// Output captured from cardano-cli 11.0.0.0 (`cardano-cli latest query stake-distribution`)
 /// against this very mock node and fixture; the 11.7.0.0 source for the writer is quoted at
 /// each renderer (`Query/Run.hs` L1381-1415).
@@ -270,9 +282,9 @@ fn stake_distribution_refuses_a_reply_that_is_not_a_pool_distr() {
     zero_total.push(0x00);
     cases.push(("zero total", zero_total));
     for (name, reply) in cases {
-        let t = std::time::Instant::now();
         let (output, asked) = run(&["stake-distribution"], stake_distribution_script(reply));
-        let _ = (t, asked);
+        // The refusal is of this reply: it was asked for and sent.
+        assert_answered(name, &asked, "stake_distribution2");
         assert!(
             !output.status.success(),
             "{name}: accepted: {}",
@@ -342,16 +354,22 @@ fn slot_number_acquires_first_and_matches_cardano_cli() {
 /// one: `era-history` and `slot-number` used to connect and query immediately.
 #[test]
 fn no_query_is_sent_before_the_acquire() {
-    for args in [
-        vec!["era-history"],
-        vec!["slot-number", "--utc-time", "2022-10-25T00:30:00Z"],
-        vec!["stake-distribution"],
+    for (args, query) in [
+        (vec!["era-history"], "history"),
+        (
+            vec!["slot-number", "--utc-time", "2022-10-25T00:30:00Z"],
+            "history",
+        ),
+        (vec!["stake-distribution"], "stake_distribution2"),
     ] {
         let (_, asked) = run(&args, {
             let mut s = history_script();
             s.0.extend(stake_distribution_script(pool_distr_fixture()).0);
             s
         });
+        // "No query before the acquire" holds for a CLI that sends nothing:
+        // first require the exchange itself.
+        assert_answered(&format!("{args:?}"), &asked, query);
         assert!(
             !asked.iter().any(|a| a == "QUERY_BEFORE_ACQUIRE"),
             "{args:?}: {asked:?}"

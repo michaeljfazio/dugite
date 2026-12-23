@@ -175,7 +175,7 @@ Verify everything is working (requires [cargo-nextest](https://nexte.st/)):
 
 ```bash
 cargo nextest run --workspace
-cargo test --doc
+cargo test --workspace --doc
 ```
 
 The project enforces a zero-warning policy. Run the full CI gate locally with a single recipe:
@@ -188,10 +188,10 @@ Or invoke the same steps directly:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo build --release --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --workspace --all-targets
 cargo nextest run --workspace
-cargo test --doc
+cargo test --workspace --doc
 ```
 
 ## Development Build

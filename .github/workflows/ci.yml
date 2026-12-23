@@ -6,6 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+# A newer push to a PR cancels the run of the commit before it, which would
+# otherwise keep holding a runner. Every other event gets a group of its own
+# (the run id), so runs on main, tags, schedules and merge groups are never
+# cancelled and never wait for each other.
+#
+# The exception: re-running an OLD run of a PR puts it in the PR's group and
+# cancels the run of the newest commit. Re-running the newest run afterwards
+# cancels the old one in turn.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -71,7 +83,7 @@ jobs:
           cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
 
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --workspace --all-targets
 
       - name: Guard against pallas-network re-entry
         run: |
@@ -82,10 +94,10 @@ jobs:
           fi
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # The fuzz crate declares `[workspace] members = ["."]`, so it is NOT
-      # part of the main workspace and `cargo build --all-targets` above never
+      # part of the main workspace and `cargo build --workspace` above never
       # compiles it. Without this guard a crate API change silently breaks a
       # fuzz target and the only signal is a nightly job failing to build —
       # which is how 11 targets sat unnoticed for 2.5 months (#971).
@@ -98,10 +110,11 @@ jobs:
       # Run the fuzz crate's regression tests (fuzz/tests/*.rs and the lib's
       # unit tests). `cargo check` above only COMPILES them (#1650).
       #
-      # `--lib --test '*'` and NOT plain `--tests` / `--all-targets`: those also
-      # build and RUN every `[[bin]]` libFuzzer harness as a test target, and a
-      # harness run this way fuzzes until it finds a crash, i.e. forever (a local
-      # run went 34 hours). `--test '*'` selects only the integration tests.
+      # `--lib --test '*'` and NOT `--all-targets` / `--bins`: those build and
+      # RUN every `[[bin]]` libFuzzer harness as a test target, and a harness
+      # run this way fuzzes until it finds a crash, i.e. forever (a local run
+      # went 34 hours). The bins' `test = false` covers plain `cargo test` and
+      # `--tests` only: Cargo runs a target that is selected by name.
       # `--no-fail-fast` so a red lib run does not hide the integration targets.
       - name: Fuzz crate regression tests
         run: cargo test --manifest-path fuzz/Cargo.toml --lib --test '*' --no-fail-fast
@@ -133,6 +146,10 @@ jobs:
         env:
           DUGITE_CBOR_DATASET_REQUIRE: "1"
         run: cargo nextest run --workspace --profile ci
+
+      # nextest runs no doc tests, and no other step does.
+      - name: Doc tests
+        run: cargo test --workspace --doc
 
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}

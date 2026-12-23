@@ -13,40 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Cache dependencies by building them first
-COPY Cargo.toml Cargo.lock ./
-COPY crates/dugite-primitives/Cargo.toml crates/dugite-primitives/Cargo.toml
-COPY crates/dugite-crypto/Cargo.toml crates/dugite-crypto/Cargo.toml
-COPY crates/dugite-serialization/Cargo.toml crates/dugite-serialization/Cargo.toml
-COPY crates/dugite-network/Cargo.toml crates/dugite-network/Cargo.toml
-COPY crates/dugite-consensus/Cargo.toml crates/dugite-consensus/Cargo.toml
-COPY crates/dugite-ledger/Cargo.toml crates/dugite-ledger/Cargo.toml
-COPY crates/dugite-lsm/Cargo.toml crates/dugite-lsm/Cargo.toml
-COPY crates/dugite-mempool/Cargo.toml crates/dugite-mempool/Cargo.toml
-COPY crates/dugite-storage/Cargo.toml crates/dugite-storage/Cargo.toml
-COPY crates/dugite-node/Cargo.toml crates/dugite-node/Cargo.toml
-COPY crates/dugite-cli/Cargo.toml crates/dugite-cli/Cargo.toml
-COPY crates/dugite-config/Cargo.toml crates/dugite-config/Cargo.toml
-COPY crates/dugite-monitor/Cargo.toml crates/dugite-monitor/Cargo.toml
-COPY crates/dugite-integration-tests/Cargo.toml crates/dugite-integration-tests/Cargo.toml
-
-# Create dummy source files so cargo can resolve the workspace
-RUN for dir in crates/dugite-*/; do \
-      mkdir -p "$dir/src" && \
-      echo "" > "$dir/src/lib.rs"; \
-    done && \
-    mkdir -p crates/dugite-node/src && echo "fn main(){}" > crates/dugite-node/src/main.rs && \
-    mkdir -p crates/dugite-cli/src && echo "fn main(){}" > crates/dugite-cli/src/main.rs && \
-    mkdir -p crates/dugite-config/src && echo "fn main(){}" > crates/dugite-config/src/main.rs && \
-    mkdir -p crates/dugite-monitor/src && echo "fn main(){}" > crates/dugite-monitor/src/main.rs
-
-RUN cargo build --release 2>/dev/null || true
-
-# Copy real source and build
 COPY . .
-
-# Touch all source files so cargo rebuilds with real code
-RUN find crates -name "*.rs" -exec touch {} +
 
 RUN cargo build --release \
     --bin dugite-node \

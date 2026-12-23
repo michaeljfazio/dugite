@@ -1856,7 +1856,7 @@ mod wake {
     /// drops pooled txs that are not valid on the rolled-back ledger.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rollbacks_revalidation_wakes_the_parked_submitter() {
-        std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+        crate::node::era_tag_tests::retain_volatile_blocks(2);
         let storage = lsm_storage();
         let mut h = Harness::new_with(PV, 2, storage.clone()).await;
         let mut tip = h.bootstrap(Era::Conway, PV).await;

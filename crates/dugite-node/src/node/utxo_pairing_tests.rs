@@ -201,7 +201,7 @@ pub(super) async fn crash_n_ahead_with(
     variant: Variant,
     datum: OutputDatum,
 ) -> Crash {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -635,7 +635,7 @@ async fn block_on(
 }
 
 async fn scenario(storage: dugite_storage::StorageConfig, restart: bool) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
@@ -936,7 +936,7 @@ async fn switch_image_with(
     store_at: StoreAt,
     newer_lsm_after: Option<usize>,
 ) -> SwitchImage {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    crate::node::era_tag_tests::retain_volatile_blocks(2);
     let storage = lsm();
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;

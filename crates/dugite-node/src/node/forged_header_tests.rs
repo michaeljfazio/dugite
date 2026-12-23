@@ -387,7 +387,10 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
 
     for (server, task, cancel) in sessions {
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
         server.abort();
     }
     governor.abort();
