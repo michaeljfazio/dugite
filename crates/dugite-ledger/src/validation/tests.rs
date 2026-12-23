@@ -20524,4 +20524,18 @@ mod tests {
             assert!(satisfied.is_empty(), "{satisfied:?}");
         }
     }
+
+    /// The one error stands for every purpose a script can be needed for (a spent input, a
+    /// certificate, a vote, a proposal's guardrail), as `MissingScriptWitnessesUTXOW` does. Its
+    /// text names the script hash and does not claim that an input is the reason.
+    #[test]
+    fn a_missing_script_witness_is_not_called_an_input_only() {
+        let hash = "ab".repeat(28);
+        let text = ValidationError::MissingScriptWitness(hash.clone()).to_string();
+        assert!(text.contains(&hash), "{text}");
+        for purpose in ["input", "certificate", "vote", "proposal"] {
+            assert!(text.contains(purpose), "{purpose} is missing: {text}");
+        }
+        assert!(!text.contains("for script-locked input:"), "{text}");
+    }
 }
