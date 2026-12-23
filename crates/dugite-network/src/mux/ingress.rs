@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::error::{BearerError, MuxError};
 use crate::mux::segment::{decode_header, Direction, HEADER_SIZE};
+use crate::protocol::PROTOCOL_HANDSHAKE;
 
 /// An atomically swappable ingress sender.
 ///
@@ -179,6 +180,15 @@ impl IngressTask {
                 payload_len = header.payload_length,
                 "ingress: routing SDU"
             );
+
+            // The channel of the handshake is dropped when that is over. Haskell runs the
+            // handshake before the mux, which then does not know its protocol
+            // (network-mux `Ingress.hs`, `demuxer`: `UnknownMiniProtocol`). (The other
+            // protocols can start again on their route.)
+            if header.protocol_id == PROTOCOL_HANDSHAKE {
+                self.routes
+                    .retain(|(id, _), r| *id != PROTOCOL_HANDSHAKE || !r.tx.lock().is_closed());
+            }
 
             match self.routes.get_mut(&key) {
                 Some(route) => {
@@ -599,6 +609,42 @@ mod tests {
             matches!(result, Err(MuxError::UnknownProtocol(99))),
             "unknown protocol must terminate with UnknownProtocol(99), got: {result:?}"
         );
+    }
+
+    /// A handshake frame, empty or not, after the handshake's channel is gone. Any
+    /// other protocol's channel may come back.
+    #[tokio::test]
+    async fn a_handshake_frame_after_the_handshake_terminates_the_connection() {
+        for (protocol, payload, ends) in [
+            (PROTOCOL_HANDSHAKE, &[0x80][..], true),
+            (PROTOCOL_HANDSHAKE, &[][..], true),
+            (8, &[0x80][..], false),
+        ] {
+            let (tx, rx) = mpsc::channel(32);
+            drop(rx);
+            let route = IngressRoute {
+                tx: swappable(tx),
+                limit: 65536,
+                bytes_in_flight: Arc::new(AtomicUsize::new(0)),
+            };
+            let routes = HashMap::from([((protocol, Direction::ResponderDir), route)]);
+            let mut wire =
+                std::io::Cursor::new(build_sdu(protocol, Direction::InitiatorDir, payload));
+            let result = IngressTask::new(routes)
+                .run(move |n: usize| {
+                    let mut buf = vec![0; n];
+                    let read = std::io::Read::read_exact(&mut wire, &mut buf);
+                    Box::pin(
+                        async move { read.map(|()| buf).map_err(|_| BearerError::ConnectionReset) },
+                    )
+                })
+                .await;
+            match result {
+                Err(MuxError::UnknownProtocol(PROTOCOL_HANDSHAKE)) if ends => {}
+                Ok(()) if !ends => {}
+                other => panic!("protocol {protocol}, {payload:?}: {other:?}"),
+            }
+        }
     }
 
     /// Verify that an overrun (bytes exceed channel limit) returns IngressQueueOverrun.
