@@ -6,7 +6,7 @@
 //! block the flush refuses was already stored in the ChainDB and selected as
 //! its tip. The synchronous path (`apply_fetched_block`'s ledger-failure arm)
 //! caches the hash invalid, cuts the selected chain back to the parent and
-//! reports the peer, as Haskell's `ChainSel.validateCandidate` does on
+//! holds the peer to it, as Haskell's `ChainSel.validateCandidate` does on
 //! `ValidateLedgerError`. The flush used to roll back only the ledger, which
 //! left the refused block as the ChainDB tip: every later block failed
 //! `connects_to_tip`, and the node stalled until a restart.
@@ -27,7 +27,7 @@ use super::body_binding_tests::forge_with;
 use super::connection_lifecycle::PeerFailureKind;
 use super::era_tag_tests::Harness;
 use super::startup_replay_tests::{output_to, signed_spend, spender};
-use super::Phase2FlushOutcome;
+use super::{BlockSource, Phase2FlushOutcome};
 use dugite_primitives::era::Era;
 
 const PV: u64 = 10;
@@ -150,13 +150,30 @@ fn poison(h: &mut Harness, idx: usize) {
     });
 }
 
-fn assert_peer_reported_once(h: &mut Harness) {
-    let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(
-        kind,
-        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
-    );
+/// The peer that [`Harness::deliver`] delivers from.
+fn server() -> std::net::SocketAddr {
+    "127.0.0.1:3001".parse().unwrap()
+}
+
+fn assert_reported_once(h: &mut Harness, server: std::net::SocketAddr) {
+    let kind = PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE);
+    assert_eq!(h.peer_rx.try_recv().ok(), Some((server, kind)));
     assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
+}
+
+/// `server` was held to the refusal of `block`: it was forgiven, and that is used up.
+/// Had nobody been held to it, the same block would be forgiven here.
+pub(super) async fn assert_forgiven_once(
+    h: &mut Harness,
+    server: std::net::SocketAddr,
+    block: &Block,
+) {
+    assert!(h.peer_rx.try_recv().is_err(), "a first one is forgiven");
+    let again = dugite_ledger::state::LedgerError::InvalidTransaction("again".into());
+    h.node
+        .punish_for_the_block(BlockSource::from(server), block, &again)
+        .await;
+    assert_reported_once(h, server);
 }
 
 /// Control: a window whose Plutus all passes is confirmed and left alone.
@@ -189,7 +206,7 @@ async fn a_confirmed_window_is_left_alone() {
 
 /// The stall: the flush refuses the only block of the window. The block is
 /// cached invalid, the ChainDB tip and the ledger are both back at its parent,
-/// the peer is reported, and the chain then moves on through an honest
+/// the peer is forgiven once, and the chain then moves on through an honest
 /// sibling instead of failing `connects_to_tip` for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_deferred_block_is_marked_invalid_and_the_chain_cut_back() {
@@ -208,7 +225,7 @@ async fn a_refused_deferred_block_is_marked_invalid_and_the_chain_cut_back() {
         "the refused block must not stay the ChainDB tip"
     );
     assert!(h.is_marked_invalid(b.hash()).await, "B is cached invalid");
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &b).await;
     assert_eq!(h.node.defer_phase2_window, 0, "deferral is switched off");
     assert!(h.node.pending_phase2.is_empty());
 }
@@ -271,6 +288,33 @@ async fn a_tip_without_a_readable_block_is_shown() {
     }
 }
 
+/// A pool with one leader slot can sign any number of such blocks at one height. The
+/// peer that passes them on is forgiven the first and disconnected over the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_refused_deferred_block_of_a_height_disconnects_its_server() {
+    let (mut h, a) = deferring_harness().await;
+    let mut from = a.0;
+    for (n, input) in [0x46, 0x47].into_iter().enumerate() {
+        // The first refusal switched deferral off.
+        h.node.defer_phase2_window = 8;
+        let b = deliver_deferred(&mut h, (from, a.1), 2, Some(utxo(input))).await;
+        from = b.slot().0;
+        assert_eq!(h.node.pending_phase2.len(), 1, "control: deferred");
+        poison(&mut h, 0);
+
+        let out = h.node.flush_pending_phase2(false, None).await;
+
+        assert_eq!(out, Phase2FlushOutcome::Rejected);
+        assert!(h.is_marked_invalid(b.hash()).await, "control: refused");
+        assert_eq!(h.ledger_tip_point().await, point(a));
+        if n == 0 {
+            assert!(h.peer_rx.try_recv().is_err(), "the first is forgiven");
+        } else {
+            assert_reported_once(&mut h, server());
+        }
+    }
+}
+
 /// The stall itself, seen from the outside: after a refusal the node must
 /// still follow the chain. The peer's next block (B's child) is not adopted,
 /// and an honest sibling of B is, so the ledger tip keeps advancing. Before
@@ -326,7 +370,7 @@ async fn only_the_refused_block_of_a_window_is_marked_invalid() {
     assert!(h.is_marked_invalid(b2.hash()).await, "B2 is refused");
     assert!(!h.is_marked_invalid(b1.hash()).await);
     assert!(!h.is_marked_invalid(b3.hash()).await, "B3 is only undone");
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &b2).await;
 }
 
 // ─── real fork switches ─────────────────────────────────────────────────────
@@ -419,7 +463,7 @@ async fn a_refusal_on_the_abandoned_fork_lets_the_switch_complete() {
     assert!(!h.is_marked_invalid(window[0].hash()).await, "B is not");
     assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &window[1]).await;
 }
 
 /// The refused block (B) is the fork's intersection: it is on the new
@@ -448,7 +492,7 @@ async fn a_refusal_at_the_intersection_is_not_adopted_by_the_switch() {
         "chain cut to B's parent"
     );
     assert_eq!(h.node.ledger_halted(), None);
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &window[0]).await;
 
     let from = window[0].slot().0 + 1;
     let (bp_slot, bp_cbor) = h
@@ -484,7 +528,7 @@ async fn a_refusal_below_the_intersection_is_not_adopted_by_the_switch() {
     assert_eq!(h.ledger_tip_point().await, point(a));
     assert_eq!(h.chain_db_tip_point().await, point(a));
     assert_eq!(h.node.ledger_halted(), None);
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &window[0]).await;
 }
 
 /// A window entry whose parent is not the previous entry (the defer gate
@@ -605,7 +649,7 @@ async fn a_refusal_two_blocks_above_the_intersection_is_cached_and_the_switch_co
     assert!(!h.is_marked_invalid(window[1].hash()).await);
     assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
-    assert_peer_reported_once(&mut h);
+    assert_forgiven_once(&mut h, server(), &window[2]).await;
 }
 
 /// A refusal on the abandoned fork whose parent the ledger cannot be put back

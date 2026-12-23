@@ -39,7 +39,9 @@ pub(super) fn cause_of_header(error: &ConsensusError) -> InvalidCause {
 /// Whose failure it is when the ledger does not take a block.
 ///
 /// `Phase2CollectErrors` does not tell Haskell's `CollectErrors` from what dugite could
-/// not decode or evaluate itself (`PlutusError::CollectError`), so no peer is held to it.
+/// not decode or evaluate itself (`PlutusError::CollectError`), so no session ends because
+/// the peer's chain contains such a block. Who delivered it is held to it all the same
+/// (`Node::punish_for_the_block`).
 pub(super) fn cause_of_ledger(error: &LedgerError) -> InvalidCause {
     let ours = matches!(error, LedgerError::Phase2CollectErrors { .. });
     cause(!ours && refused::by_the_ledger(error))

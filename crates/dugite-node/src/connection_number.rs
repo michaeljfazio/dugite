@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Tells one connection from every other of this run. A `ConnectionId` does not:
 /// a peer that dials from its listening port connects again with the same
 /// addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionNumber(u64);
 
 impl ConnectionNumber {
