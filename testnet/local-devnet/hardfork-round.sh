@@ -414,6 +414,12 @@ run_16e "1-16e-pre-hf" 10 "$EVID/16e-pre-hf.csv"
 # ─────────────────────────────────────────────────────────────────────────
 step "2. DRep power + propose/vote HardForkInitiation PV11"
 # ─────────────────────────────────────────────────────────────────────────
+# cardano-cli fetches the DRep metadata, so the server runs before 05a.
+ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
+. ./tx-zoo/lib/tx-zoo-common.sh
+set +e
+zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
+trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 if [ "$SKIP_SETUP" -eq 0 ]; then
     ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/04-stake/04a-stake-register.sh 2>&1 | tail -2
     ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/05-governance-certs/05a-drep-register.sh 2>&1 | tail -1
@@ -439,11 +445,6 @@ cardano-cli conway query protocol-parameters --testnet-magic "$LD_MAGIC" \
     --socket-path "$LD_RELAY_SOCK" --out-file "$PPARAMS" 2>/dev/null
 GOV_DEPOSIT=$(jq -r '.govActionDeposit // 100000000000' "$PPARAMS")
 
-ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
-. ./tx-zoo/lib/tx-zoo-common.sh
-set +e
-zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
-trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 ANCHOR_URL=$(zoo_anchor_url hardfork)
 ANCHOR_HASH=$(zoo_anchor_hash hardfork)
 [ -n "$ANCHOR_HASH" ] || { bad "2-anchor" "could not compute anchor hash — aborting"; ./stop.sh >/dev/null 2>&1; exit 2; }
