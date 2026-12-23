@@ -29,37 +29,19 @@ pub struct LocalTxSubmissionStats {
 /// LocalTxSubmission server that validates transactions from N2C clients.
 pub struct LocalTxSubmissionServer;
 
-/// The era a rejection is wrapped in: the LEDGER's, not the one the client tagged its tx with.
+/// The era a rejection is wrapped in when the validator named none
+/// ([`crate::TimedJudgement::judged_era`]): the one the client tagged its tx with.
 ///
-/// Haskell's `matchTx` turns a tx of another era, older or newer, into one of the ledger's era
-/// when that era's decoder reads it (ouroboros-consensus 5.5.0.0
-/// `HardFork/Combinator/InjectTxs.hs` L215-247), and `applyHelper` injects its failures at the
-/// index of the era it was applied in (`HardFork/Combinator/Mempool.hs` L490-558). A
-/// `ConwayMempoolFailure` goes there too (`mkMempoolApplyTxError`, L296-305). A tx the ledger's
-/// era cannot read gets the wrong-era error, which carries both eras itself.
-///
-/// Read around the judgement, never when the reply is written: see [`names_an_era`].
-fn rejection_era<V: TxValidator + ?Sized>(validator: &V, tagged_era: u16) -> u16 {
-    validator.ledger_era_id().unwrap_or(tagged_era)
-}
-
-/// Whether the reply to this verdict is a `MsgRejectTx`, which names an era.
-///
-/// The era of a rejection is the one the tx was judged in (`applyHelper` injects the error at
-/// the index of the era it applied the tx in), not the one the ledger has when the reply is
-/// written. The validator does not return the era with its verdict, so the server reads the
-/// ledger's era before and after the judgement: equal, the tx was judged in that era. Not
-/// equal, the ledger crossed a hard fork under the submission and the verdict's era is not
-/// known; a refused tx is then judged again, as a submission that arrived after the fork.
-/// Nothing was inserted for a refused tx, so judging it again changes nothing else.
-fn names_an_era(verdict: &Result<Result<(), crate::AdmitError>, crate::TxValidationError>) -> bool {
-    match verdict {
-        // `MsgAcceptTx` names no era, and the other two end the connection without a reply.
-        Ok(Ok(()))
-        | Ok(Err(crate::AdmitError::TimedOut { .. }))
-        | Err(crate::TxValidationError::DecodeFailed { .. }) => false,
-        Ok(Err(_)) | Err(_) => true,
-    }
+/// A validator over a ledger names the LEDGER's era, as it was when the tx was judged. Haskell's
+/// `matchTx` turns a tx of another era, older or newer, into one of the ledger's era when that
+/// era's decoder reads it (ouroboros-consensus 5.5.0.0 `HardFork/Combinator/InjectTxs.hs`
+/// L215-247), and `applyHelper` injects its failures at the index of the era it was applied in
+/// (`HardFork/Combinator/Mempool.hs` L490-558). A `ConwayMempoolFailure` goes there too
+/// (`mkMempoolApplyTxError`, L296-305). A tx the ledger's era cannot read gets the wrong-era
+/// error, which carries both eras itself. The era is the judgement's own: it is not asked for
+/// again when the reply is written, when a hard fork may have passed.
+fn rejection_era(judged_era: Option<u16>, tagged_era: u16) -> u16 {
+    judged_era.unwrap_or(tagged_era)
 }
 
 impl LocalTxSubmissionServer {
@@ -174,29 +156,18 @@ impl LocalTxSubmissionServer {
                     // validation reads the ledger, so an insert after a Phase-2 basis change is
                     // refused and the tx validated again rather than kept with a stale verdict.
                     //
-                    // The era a rejection goes out under is fixed here, around the judgement
-                    // (see `names_an_era`).
-                    let (verdict, judged_era) = loop {
-                        let era_before = rejection_era(validator, era_id);
-                        let verdict = crate::admit_when_room(
-                            "n2c",
-                            validator,
-                            false,
-                            era_id,
-                            &tx_bytes,
-                            |charge, stamp| on_accepted(era_id, tx_bytes.clone(), charge, stamp),
-                        )
-                        .await;
-                        let era_after = rejection_era(validator, era_id);
-                        if era_before == era_after || !names_an_era(&verdict) {
-                            break (verdict, era_before);
-                        }
-                        tracing::debug!(
-                            era_before,
-                            era_after,
-                            "N2C tx refused while the ledger changed era: judging it again"
-                        );
-                    };
+                    // The era a rejection goes out under comes back with the verdict: it is
+                    // the one the validator judged the tx in.
+                    let (verdict, judged_era) = crate::admit_when_room_in_era(
+                        "n2c",
+                        validator,
+                        false,
+                        era_id,
+                        &tx_bytes,
+                        |charge, stamp| on_accepted(era_id, tx_bytes.clone(), charge, stamp),
+                    )
+                    .await;
+                    let judged_era = rejection_era(judged_era, era_id);
                     match verdict {
                         // `ExnMempoolTimeout` out of `addLocalTxs`: the server's thread dies, and
                         // with it this connection. No reply is sent.
@@ -572,21 +543,37 @@ mod tests {
         }
     }
 
-    /// A rejection goes out under the era its tx was judged in. Here the ledger crosses a hard
-    /// fork (era 5 to 6) right after the first verdict: that verdict, reached in era 5, must not
-    /// go out under index 6. The tx is judged again, and the reply is era 6's verdict under 6.
-    #[tokio::test]
-    async fn a_verdict_reached_before_a_hard_fork_is_not_sent_under_the_new_era() {
+    /// A rejection goes out under the era its tx was judged in, at a hard fork too. The ledger
+    /// here crosses from era 5 to era 6 while the first tx is judged: its verdict is era 5's and
+    /// goes out under index 5, though the ledger is in era 6 when the reply is written, and the
+    /// tx is judged once. (`applyHelper` injects the error at the index of the era it applied
+    /// the tx in, ouroboros-consensus 5.5.0.0 `HardFork/Combinator/Mempool.hs` L477-558.) After
+    /// the fork a tx of the new era and one still tagged with the old era are both judged in
+    /// era 6 and answered under 6.
+    ///
+    /// With `names_its_era` the validator returns the era with its verdict, as the node's does;
+    /// without, the default asks the validator for the ledger's era before it judges.
+    async fn rejections_at_a_hard_fork(names_its_era: bool) {
         use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
         use std::sync::Arc;
         struct Forking {
             era: AtomicU16,
             judged: Arc<AtomicUsize>,
+            names_its_era: bool,
         }
         fn failure_of(era: u16) -> TxValidationError {
             TxValidationError::FeeTooSmall {
                 minimum: u64::from(era) * 100_000,
                 actual: 1,
+            }
+        }
+        impl Forking {
+            /// The verdict of the era the ledger is in; then the ledger moves on to era 6.
+            fn judge(&self) -> (u16, TxValidationError) {
+                let era = self.era.load(Ordering::SeqCst);
+                self.judged.fetch_add(1, Ordering::SeqCst);
+                self.era.store(6, Ordering::SeqCst);
+                (era, failure_of(era))
             }
         }
         impl TxValidator for Forking {
@@ -609,11 +596,24 @@ mod tests {
                 Some(self.era.load(Ordering::SeqCst))
             }
             fn validate_tx(&self, _: u16, _: &[u8]) -> Result<(), TxValidationError> {
-                // The verdict of the era the ledger is in; then the ledger moves on to era 6.
-                let verdict = failure_of(self.era.load(Ordering::SeqCst));
-                self.judged.fetch_add(1, Ordering::SeqCst);
-                self.era.store(6, Ordering::SeqCst);
-                Err(verdict)
+                Err(self.judge().1)
+            }
+            fn judge_for_admission(&self, era_id: u16, tx: &[u8]) -> crate::TimedJudgement {
+                if !self.names_its_era {
+                    // The trait's default.
+                    let judged_era = self.ledger_era_id();
+                    return crate::TimedJudgement {
+                        verdict: self.validate_tx_for_admission(era_id, tx),
+                        timing: None,
+                        judged_era,
+                    };
+                }
+                let (era, failure) = self.judge();
+                crate::TimedJudgement {
+                    verdict: Err(crate::AdmissionBlock::Rejected(failure)),
+                    timing: None,
+                    judged_era: Some(era),
+                }
             }
         }
 
@@ -622,16 +622,11 @@ mod tests {
         let validator = Forking {
             era: AtomicU16::new(5),
             judged: judged.clone(),
+            names_its_era,
         };
         let handle = tokio::spawn(async move {
             LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _, _| Ok(())).await
         });
-        ingress_tx
-            .send(Bytes::from(encode_submit_tx(5, &[0xBA, 0xAD])))
-            .await
-            .unwrap();
-        let (_, _, resp) = egress_rx.recv().await.unwrap();
-
         let reply = |failure: &TxValidationError, era: u16| {
             let mut buf = Vec::new();
             let mut enc = Encoder::new(&mut buf);
@@ -640,17 +635,49 @@ mod tests {
             buf.extend_from_slice(&super::super::encode::encode_apply_tx_err(failure, era));
             buf
         };
-        assert_ne!(
-            resp.to_vec(),
-            reply(&failure_of(5), 6),
-            "era 5's verdict went out under era 6"
-        );
-        assert_eq!(resp.to_vec(), reply(&failure_of(6), 6));
-        assert_eq!(judged.load(Ordering::SeqCst), 2, "judged once per era");
+        // (the era the client tags its tx with, the era it is judged in)
+        let submissions = [
+            (5, 5), // of the old era, judged before the fork that passes under it
+            (6, 6), // of the new era, after the fork
+            (5, 6), // still tagged with the old era, after the fork
+        ];
+        for (nth, (tagged, judged_in)) in submissions.into_iter().enumerate() {
+            ingress_tx
+                .send(Bytes::from(encode_submit_tx(tagged, &[0xBA, 0xAD])))
+                .await
+                .unwrap();
+            let (_, _, resp) = egress_rx.recv().await.unwrap();
+            let case = format!("tx {nth} tagged {tagged}, names its era: {names_its_era}");
+            assert_ne!(
+                resp.to_vec(),
+                reply(&failure_of(judged_in), 11 - judged_in),
+                "{case}: the verdict went out under the other era"
+            );
+            assert_eq!(
+                resp.to_vec(),
+                reply(&failure_of(judged_in), judged_in),
+                "{case}"
+            );
+            assert_eq!(
+                judged.load(Ordering::SeqCst),
+                nth + 1,
+                "{case}: judged once"
+            );
+        }
 
         ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
         let stats = handle.await.unwrap().unwrap();
-        assert_eq!((stats.submitted, stats.rejected), (1, 1));
+        assert_eq!((stats.submitted, stats.rejected), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn a_rejection_at_a_hard_fork_names_the_era_the_validator_judged_in() {
+        rejections_at_a_hard_fork(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_rejection_at_a_hard_fork_names_the_era_read_before_the_judgement() {
+        rejections_at_a_hard_fork(false).await;
     }
 
     #[tokio::test]

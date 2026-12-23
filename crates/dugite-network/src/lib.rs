@@ -343,6 +343,12 @@ pub struct TimedJudgement {
     pub verdict: Result<MempoolCharge, AdmissionBlock>,
     /// `None`: the validator does not time its validations, so no timeout applies.
     pub timing: Option<JudgementTiming>,
+    /// The HFC index of the era the tx was judged in: the era whose decoder read it and whose
+    /// rules gave `verdict`. A rejection is sent under this index, whatever era the ledger is
+    /// in when the reply is written: consensus injects the error at the index of the era it
+    /// applied the tx in (`applyHelper`, ouroboros-consensus 5.5.0.0
+    /// `HardFork/Combinator/Mempool.hs` L477-558). `None`: the validator knows no era.
+    pub judged_era: Option<u16>,
 }
 
 /// Why a tx judged for admission is not admitted yet.
@@ -551,11 +557,42 @@ pub async fn admit_when_room<V, T>(
 where
     V: TxValidator + ?Sized,
 {
-    let outcome = judge_until_decided(path, validator, remote, era_id, tx_bytes, admit).await;
+    admit_when_room_in_era(path, validator, remote, era_id, tx_bytes, admit)
+        .await
+        .0
+}
+
+/// [`admit_when_room`], with the era the tx was judged in by the judgement that decided the
+/// submission ([`TimedJudgement::judged_era`]). LocalTxSubmission sends a rejection under it.
+pub async fn admit_when_room_in_era<V, T>(
+    path: &'static str,
+    validator: &V,
+    remote: bool,
+    era_id: u16,
+    tx_bytes: &[u8],
+    admit: impl FnMut(MempoolCharge, Option<u64>) -> Result<T, AdmitError>,
+) -> (
+    Result<Result<T, AdmitError>, TxValidationError>,
+    Option<u16>,
+)
+where
+    V: TxValidator + ?Sized,
+{
+    let mut judged_era = None;
+    let outcome = judge_until_decided(
+        path,
+        validator,
+        remote,
+        era_id,
+        tx_bytes,
+        admit,
+        &mut judged_era,
+    )
+    .await;
     if !matches!(outcome, Ok(Ok(_))) {
         validator.submission_refused();
     }
-    outcome
+    (outcome, judged_era)
 }
 
 /// The loop of [`admit_when_room`].
@@ -566,6 +603,7 @@ async fn judge_until_decided<V, T>(
     era_id: u16,
     tx_bytes: &[u8],
     mut admit: impl FnMut(MempoolCharge, Option<u64>) -> Result<T, AdmitError>,
+    judged_era: &mut Option<u16>,
 ) -> Result<Result<T, AdmitError>, TxValidationError>
 where
     V: TxValidator + ?Sized,
@@ -586,11 +624,20 @@ where
         let parked_size = validator.room_size();
         // The stamp is read before the validator reads the ledger.
         let stamp = validator.admission_stamp();
-        let TimedJudgement { verdict, timing } = validator.judge_for_admission(era_id, tx_bytes);
+        let TimedJudgement {
+            verdict,
+            timing,
+            judged_era: era,
+        } = validator.judge_for_admission(era_id, tx_bytes);
+        // Of the last judgement: the one whose verdict the submitter is told.
+        *judged_era = era;
         // The mempool's timeouts (`doAddTx`, `Update.hs` L244, L267-297), decided before the
         // verdict is looked at: a validation that took too long is judged by its duration, not
         // by what it concluded.
         let mut verdict = verdict;
+        if let Ok(charge) = verdict.as_mut() {
+            charge.judged_era = era;
+        }
         if let (Some(cfg), Some(timing)) = (validator.mempool_timeouts(), timing) {
             match timeout_outcome(validator, &cfg, &timing, remote, era_id) {
                 TimeoutOutcome::InTime => {
@@ -753,10 +800,16 @@ pub trait TxValidator: Send + Sync + 'static {
     /// (`doAddTx`, `Update.hs` L241-266). A validator that has timeouts times the part Haskell
     /// times: the validation itself, from after the ledger and the pool are read (not the wait
     /// for them) to its verdict. The default is untimed.
+    ///
+    /// It also names the era the tx was judged in ([`TimedJudgement::judged_era`]). A validator
+    /// over a real ledger takes it from the read its judgement itself makes; the default can
+    /// only ask [`ledger_era_id`](Self::ledger_era_id) before it validates.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> TimedJudgement {
+        let judged_era = self.ledger_era_id();
         TimedJudgement {
             verdict: self.validate_tx_for_admission(era_id, tx_bytes),
             timing: None,
+            judged_era,
         }
     }
 
@@ -819,6 +872,11 @@ pub struct MempoolCharge {
     /// the pool against it, so the tx is admitted or refused against the snapshot it was
     /// measured under and never against a capacity from other parameters.
     pub capacity: Option<JudgedCapacity>,
+    /// The HFC index of the era the tx was judged in, set by [`admit_when_room`] from the
+    /// judgement. The insert decodes the tx for the pool in this era and reads no era of its
+    /// own: a hard fork between the judgement and the insert would otherwise put into the pool
+    /// another object than the one that was judged. `None`: the validator named no era.
+    pub judged_era: Option<u16>,
 }
 
 /// A mempool capacity, as [`MempoolCharge::capacity`] carries it.
