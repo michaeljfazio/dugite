@@ -44,37 +44,25 @@ pub fn rejection_from_validation_errors(
 /// `hardforkConwayDisallowUnelectedCommitteeFromVoting pv = pvMajor pv > 10`
 /// (`Conway/Era.hs:261-262`), so this runs below PV 11 only; from PV 11 the SAME check
 /// is the GOV rule's `UnelectedCommitteeVoters` (`Conway/Rules/Gov.hs:478-481`), which
-/// the ledger already raises on every path. The MEMPOOL rule only ever runs on
-/// submission and mempool revalidation, never on block application, so this must NOT be
-/// called from block apply.
+/// the ledger already raises on every path.
 ///
-/// The MEMPOOL rule runs on SUBMISSION and on every mempool REVALIDATION: Haskell's
-/// `internalReapplyValidatedTx = defaultReapplyValidatedTx @"MEMPOOL"` (`Conway.hs:57`) re-runs
-/// it, and the check is unlabelled (not `lblStatic`), so a member who stops being elected
-/// while the vote is waiting in the mempool gets the vote evicted. Use
-/// [`mempool_only_refusal`] from all three call sites (submission, post-block revalidation,
-/// post-rollback revalidation).
-///
-/// The whole MEMPOOL body (this check included) is skipped when no input of the
-/// transaction is in the UTxO ("probably a duplicate", `Mempool.hs:117-123`); `is_resolved`
-/// stands for that test.
+/// Call it through [`mempool_only_refusal`]: Haskell does not get to this check when no input
+/// of the transaction is in the UTxO.
 ///
 /// `elected` is the set of authorised hot credentials backed by an ENACTED committee
-/// member (typed 32-byte hashes), `None` when the context does not carry one. The failure
-/// is reported FIRST: the MEMPOOL rule raises it before running LEDGER, whose own
-/// failures then accumulate behind it.
+/// member (typed 32-byte hashes), `None` when the context does not carry one.
 ///
-/// The text is `show` of the offending credentials in `Set` order (script before key,
-/// then hash): `[KeyHashObj (KeyHash {unKeyHash = "..."}),ScriptHashObj (ScriptHash "...")]`.
+/// Returns the text of the failure. Its list is `show` of the offending credentials in `Set`
+/// order (script before key, then hash):
+/// `[KeyHashObj (KeyHash {unKeyHash = "..."}),ScriptHashObj (ScriptHash "...")]`.
 pub fn mempool_unelected_committee_voters(
     tx: &Transaction,
     elected: Option<&std::collections::HashSet<dugite_primitives::hash::Hash32>>,
     pv_major: u64,
-    is_resolved: bool,
-) -> Option<TxValidationError> {
+) -> Option<String> {
     use dugite_primitives::credentials::Credential;
     use dugite_primitives::transaction::Voter;
-    if pv_major > 10 || !is_resolved {
+    if pv_major > 10 {
         return None;
     }
     let elected = elected?;
@@ -106,29 +94,84 @@ pub fn mempool_unelected_committee_voters(
             }
         })
         .collect();
-    Some(TxValidationError::ConwayMempoolFailure {
-        text: format!(
-            "Unelected committee members are not allowed to cast votes: [{}]",
-            shown.join(",")
-        ),
-    })
+    Some(format!(
+        "Unelected committee members are not allowed to cast votes: [{}]",
+        shown.join(",")
+    ))
 }
 
-/// The MEMPOOL rule's own refusals for `tx` against the ledger `context` was built from, at
-/// protocol version `pv_major` (see [`mempool_unelected_committee_voters`]). The one entry
-/// point for submission, post-block revalidation and post-rollback revalidation.
+/// The text of [`MempoolRefusal::AllInputsSpent`] (cardano-ledger 8af7a3a915
+/// `Conway/Rules/Mempool.hs:122-123`).
+pub const ALL_INPUTS_SPENT_TEXT: &str =
+    "All inputs are spent. Transaction has probably already been included";
+
+/// A refusal the MEMPOOL rule makes itself, before it runs LEDGER.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MempoolRefusal {
+    /// No spending input of the tx is in the UTxO. The rule stops there (`whenFailureFreeDefault`),
+    /// so this is the ONLY failure: no LEDGER failure may be reported with it.
+    AllInputsSpent,
+    /// Votes by unelected committee members, with the text that names them. LEDGER still runs
+    /// and its failures follow this one.
+    UnelectedCommitteeVoters(String),
+}
+
+impl From<MempoolRefusal> for TxValidationError {
+    fn from(refusal: MempoolRefusal) -> Self {
+        TxValidationError::ConwayMempoolFailure {
+            text: match refusal {
+                MempoolRefusal::AllInputsSpent => ALL_INPUTS_SPENT_TEXT.to_string(),
+                MempoolRefusal::UnelectedCommitteeVoters(text) => text,
+            },
+        }
+    }
+}
+
+/// The MEMPOOL rule's own refusal of `tx` against the ledger `context` was built from, at
+/// protocol version `pv_major`. The one entry point for submission, post-block revalidation,
+/// post-rollback revalidation and the forge-time snapshot.
+///
+/// `mempoolTransition` (cardano-ledger 8af7a3a915 `Conway/Rules/Mempool.hs:114-144`):
+///
+/// ```haskell
+/// let inputs = tx ^. bodyTxL . inputsTxBodyL
+///     notAllSpent = any (`Map.member` utxo) inputs
+/// notAllSpent ?! ConwayMempoolFailure "All inputs are spent. ..."
+/// whenFailureFreeDefault ledgerState $ do
+///   unless (hardforkConwayDisallowUnelectedCommitteeFromVoting protVer) $ ...
+///   trans @(EraRule "LEDGER" era) $ TRC trc
+/// ```
+///
+/// Only the spending inputs count, whatever the tx's `isValid`, and a tx with none is refused
+/// the same way (`any` over the empty set).
+///
+/// Conway is the first era with the rule: Shelley to Babbage apply and reapply pooled txs with
+/// `@"LEDGER"`. Conway uses `@"MEMPOOL"` for both (`Conway.hs:55,57`), and neither check is
+/// `lblStatic`, so a revalidation repeats them: a vote leaves the pool when its member stops
+/// being elected. Block application does not run the rule, so this must NOT be called there.
+///
+/// Dijkstra's own rule makes the first check too, but reports it as a constructor without a text
+/// (`AllInputsAreSpent`, tag 3 of `DijkstraMempoolPredFailure`). The refusal is the same here;
+/// the encoder knows only Conway's failures.
 pub fn mempool_only_refusal(
     tx: &Transaction,
     context: &dugite_ledger::validation::ValidationContext,
     pv_major: u64,
     utxo_view: &impl dugite_ledger::utxo::UtxoLookup,
-) -> Option<TxValidationError> {
+) -> Option<MempoolRefusal> {
+    // The first protocol version of Conway.
+    if pv_major < 9 {
+        return None;
+    }
+    if !tx.body.inputs.iter().any(|i| utxo_view.contains(i)) {
+        return Some(MempoolRefusal::AllInputsSpent);
+    }
     mempool_unelected_committee_voters(
         tx,
         context.committee_authorized_elected_hot_keys.as_deref(),
         pv_major,
-        tx.body.inputs.iter().any(|i| utxo_view.lookup(i).is_some()),
     )
+    .map(MempoolRefusal::UnelectedCommitteeVoters)
 }
 
 /// Convert a `dugite_primitives::transaction::Voter` into the `(disc, credential_hex)`
@@ -3768,17 +3811,8 @@ mod tests {
     }
 
     fn mempool_text(tx: &Transaction) -> String {
-        let Some(TxValidationError::ConwayMempoolFailure { text }) =
-            mempool_unelected_committee_voters(
-                tx,
-                Some(&std::collections::HashSet::new()),
-                10,
-                true,
-            )
-        else {
-            panic!("expected the mempool refusal");
-        };
-        text
+        mempool_unelected_committee_voters(tx, Some(&std::collections::HashSet::new()), 10)
+            .expect("the mempool refusal")
     }
 
     /// A SCRIPT hot credential shows as `ScriptHashObj (ScriptHash "..")`

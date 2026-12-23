@@ -28,13 +28,12 @@
 //    Haskell DOES send `ConwayMempoolFailure "All inputs are spent. Transaction has probably
 //    already been included"` (`Conway/Rules/Mempool.hs`, raised when none of a transaction's inputs
 //    is in the UTxO), and the reference checker (`Run.hs`, `normalizeLedgerFailure`) maps that text
-//    to `InputSetEmptyUTxO` for an empty input set and `BadInputsUTxO` otherwise.  dugite's
-//    `ConwayMempoolFailure` is something else: its generic fallback, with the text
+//    to `InputSetEmptyUTxO` for an empty input set and `BadInputsUTxO` otherwise.  dugite's node
+//    sends the same text, but from a step before the ledger's validation that this harness does
+//    not run.  A `ConwayMempoolFailure` seen HERE is dugite's generic fallback, with the text
 //    "transaction validation failed", for a failure it has no typed encoding for.  A row keyed on
 //    the constructor alone would score every fallback as the failure it stood in for, so the
-//    constructor has no name here.  The cost is stated, not hidden: dugite sends the typed
-//    `BadInputsUTxO` where a real node sends the mempool text (fixtures 00050, 00074, which
-//    match by name since #1138 was fixed).
+//    constructor has no name here.  Fixtures 00050 and 00074 match by the ledger's typed names.
 //  * `OutputTooSmallUTxO` (UTXO tag 9) -> `BabbageOutputTooSmallUTxO` ([scarab] only): Conway's
 //    check raises `BabbageOutputTooSmallUTxO` (tag 21); a node that sends tag 9 sends different
 //    bytes from cardano-node.

@@ -1392,10 +1392,16 @@ impl LedgerTxValidator {
             });
         }
 
-        // The MEMPOOL rule's own refusal (below PV 11): submission and mempool
-        // revalidation only, never block apply, which does not go through this function.
+        // The MEMPOOL rule's own refusal: submission and mempool revalidation only, never
+        // block apply, which does not go through this function.
         let mempool_refusal =
             dugite_tx_admission::mempool_only_refusal(&tx, &context, pv_major, &utxo_view);
+        if let Some(refusal @ dugite_tx_admission::MempoolRefusal::AllInputsSpent) = mempool_refusal
+        {
+            // The rule skips LEDGER, so this failure is the whole answer.
+            self.metrics.record_validation_error("AllInputsSpent");
+            return Err(dugite_network::AdmissionBlock::Rejected(refusal.into()));
+        }
         let verdict = dugite_ledger::validation::validate_transaction_with_context(
             &tx,
             &utxo_view,
@@ -1415,9 +1421,11 @@ impl LedgerTxValidator {
         });
         let judged = match (mempool_refusal, verdict) {
             (None, verdict) => verdict.map(|()| charge),
-            // `trans LEDGER` still runs after the MEMPOOL failure, so its failures follow.
-            (Some(refusal), Ok(())) => Err(refusal),
-            (Some(refusal), Err(rest)) => Err(TxValidationError::Multiple(vec![refusal, rest])),
+            // `trans LEDGER` still runs after this MEMPOOL failure, so its failures follow.
+            (Some(refusal), Ok(())) => Err(refusal.into()),
+            (Some(refusal), Err(rest)) => {
+                Err(TxValidationError::Multiple(vec![refusal.into(), rest]))
+            }
         };
         judged.map_err(dugite_network::AdmissionBlock::Rejected)
     }
@@ -3011,7 +3019,7 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                Some(TxValidationError::ConwayMempoolFailure { .. })
+                Some(dugite_tx_admission::MempoolRefusal::UnelectedCommitteeVoters(_))
             ),
             "dropped: revalidation evicts the vote, got {refused:?}"
         );
@@ -3028,6 +3036,93 @@ mod tests {
         let (validator, input) = unelected_vote_validator(11, false);
         let result = validator.validate_tx(6, &unelected_vote_tx_bytes(input));
         assert!(mempool_texts(&result).is_empty(), "{result:?}");
+    }
+
+    /// The Conway tx of [`minimal_decodable_conway_tx_bytes`] with other `inputs`.
+    fn tx_bytes_spending(inputs: Vec<dugite_primitives::transaction::TransactionInput>) -> Vec<u8> {
+        let mut tx =
+            dugite_serialization::decode_transaction(6, &minimal_decodable_conway_tx_bytes())
+                .expect("decode");
+        tx.body.inputs = inputs;
+        dugite_serialization::encode_transaction(&tx)
+    }
+
+    /// `ApplyTxErr` with the one Conway failure `ConwayMempoolFailure "All inputs are spent. .."`,
+    /// written out: `[[6, [[7, text]]]]`.
+    fn all_inputs_spent_wire() -> Vec<u8> {
+        let text = b"All inputs are spent. Transaction has probably already been included";
+        let mut wire = vec![0x81, 0x82, 0x06, 0x81, 0x82, 0x07, 0x78, 68];
+        wire.extend_from_slice(text);
+        wire
+    }
+
+    /// `Conway/Rules/Mempool.hs:114-126` (cardano-ledger 8af7a3a915): when no spending input is in
+    /// the UTxO the rule raises one failure and skips the rest, so the client is sent exactly
+    /// that one. Not the missing inputs, not the unelected member's vote below PV 11, and also
+    /// for a tx without inputs. Collateral and reference inputs that exist do not count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tx_whose_inputs_are_all_spent_is_refused_with_that_one_failure() {
+        use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
+        for pv in [9, 10, 11] {
+            let (validator, unspent) = unelected_vote_validator(pv, false);
+            let mut names_unspent =
+                dugite_serialization::decode_transaction(6, &tx_bytes_spending(vec![txin(0x51)]))
+                    .expect("decode");
+            names_unspent.body.collateral = vec![unspent.clone()];
+            let pledges = dugite_serialization::encode_transaction(&names_unspent);
+            names_unspent.body.collateral = vec![];
+            names_unspent.body.reference_inputs = vec![unspent];
+            let reads = dugite_serialization::encode_transaction(&names_unspent);
+            for (case, bytes) in [
+                ("one input", tx_bytes_spending(vec![txin(0x51)])),
+                (
+                    "two inputs",
+                    tx_bytes_spending(vec![txin(0x51), txin(0x52)]),
+                ),
+                ("no inputs", tx_bytes_spending(vec![])),
+                ("an unelected vote", unelected_vote_tx_bytes(txin(0x51))),
+                ("unspent collateral", pledges),
+                ("unspent reference input", reads),
+            ] {
+                let refusal = validator
+                    .validate_tx(6, &bytes)
+                    .expect_err("nothing to spend");
+                assert_eq!(
+                    hex::encode(encode_apply_tx_err(&refusal, 6)),
+                    hex::encode(all_inputs_spent_wire()),
+                    "PV {pv}, {case}: {refusal:?}"
+                );
+            }
+        }
+    }
+
+    /// One of two inputs spent is the LEDGER's `BadInputsUTxO`, naming the spent one only.
+    /// Before Conway there is no MEMPOOL rule, so all inputs spent is `BadInputsUTxO` too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tx_with_an_unspent_input_or_before_conway_names_the_spent_inputs() {
+        for (pv, spends_unspent) in [(10, true), (11, true), (8, true), (8, false)] {
+            let (validator, unspent) = unelected_vote_validator(pv, false);
+            let spent = txin(0x51);
+            let mut inputs = vec![spent.clone()];
+            if spends_unspent {
+                inputs.push(unspent);
+            }
+            let result = validator.validate_tx(6, &tx_bytes_spending(inputs));
+            assert!(mempool_texts(&result).is_empty(), "PV {pv}: {result:?}");
+            let refusal = result.expect_err("a spent input");
+            let named: Vec<_> = leaves(&refusal)
+                .into_iter()
+                .filter_map(|e| match e {
+                    TxValidationError::BadInputsUTxO { inputs } => Some(inputs.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                named,
+                [vec![spent.to_string()]],
+                "PV {pv}, an unspent input: {spends_unspent}: {refusal:?}"
+            );
+        }
     }
 
     /// The attack: spend a UTxO locked by a PlutusV3 script that exists only as

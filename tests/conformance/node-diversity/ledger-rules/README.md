@@ -42,13 +42,14 @@ the reference checker's normalisation (`Amaru validation-rules/.../Run.hs`, `nor
 * the PV<11 mempool-only failure `ConwayMempoolFailure "Unelected committee members are not allowed to cast
   votes: .."` is DROPPED (`Run.hs:387-401`). Fixture 00154 (PV10, vote by an unelected member) therefore
   expects `Pass`; cardano-node's mempool would refuse it (`Conway/Rules/Mempool.hs:126-140`) and the node's
-  submission path now refuses it too (`dugite_tx_admission::mempool_unelected_committee_voters`, called from
+  submission path now refuses it too (`dugite_tx_admission::mempool_only_refusal`, called from
   `LedgerTxValidator::validate_tx`, #1179). This harness runs the ledger's validation and the conversion, NOT that
   mempool-only step, so it still scores `Pass` for 00154, as the scenario does.
 * `ConwayMempoolFailure "All inputs are spent. .."` is mapped to `InputSetEmptyUTxO` (empty input set) or
-  `BadInputsUTxO`. A real node sends the mempool text there; dugite sends the typed `BadInputsUTxO`. Fixtures
-  00050 and 00074 expect those names and match by name since #1138 was fixed (they were refused at decode before),
-  so the question of the mempool text stays open.
+  `BadInputsUTxO`. A real node sends the mempool text there, and so does dugite's (`mempool_only_refusal`, #2150).
+  This harness does not run that mempool-only step either: it sees the ledger's typed failures, and fixtures
+  00050 and 00074, which expect those names, match by name since #1138 was fixed (they were refused at decode
+  before).
 * when the fixture names an expected predicate and ANY raised failure renders to a string containing it, the
   checker reports the expected name alone. Comparison is therefore unordered and payload-free, and so is
   ours: 00290 matches with `[ValueNotConservedUTxO, StakeKeyNotRegisteredDELEG]` raised, where the oracle

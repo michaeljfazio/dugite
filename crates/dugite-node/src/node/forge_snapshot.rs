@@ -33,10 +33,18 @@ pub(crate) fn pooled_tx_verdict(
     ctx: &ValidationContext,
     rerun_phase2: bool,
 ) -> Result<(), PooledTxRefusal> {
-    if dugite_tx_admission::mempool_only_refusal(tx, ctx, params.protocol_version_major, utxo_view)
-        .is_some()
-    {
-        return Err(PooledTxRefusal::UnelectedCommitteeVoter);
+    use dugite_tx_admission::MempoolRefusal;
+    match dugite_tx_admission::mempool_only_refusal(
+        tx,
+        ctx,
+        params.protocol_version_major,
+        utxo_view,
+    ) {
+        Some(MempoolRefusal::AllInputsSpent) => return Err(PooledTxRefusal::AllInputsSpent),
+        Some(MempoolRefusal::UnelectedCommitteeVoters(_)) => {
+            return Err(PooledTxRefusal::UnelectedCommitteeVoter)
+        }
+        None => {}
     }
     // The ledger refuses a tx with a missing input, whatever else holds for it: over the
     // spending, collateral and reference inputs together, whatever its `isValid`, and not as a
@@ -242,7 +250,7 @@ pub(crate) fn sweep_pool_after_block(
     };
     pool.revalidate_all(|tx| {
         // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
-        // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
+        // `defaultReapplyValidatedTx @"MEMPOOL"`; its own checks are not
         // `lblStatic`), then every state-dependent predicate: the one verdict the
         // forge-time snapshot uses as well ([`pooled_tx_verdict`]).
         match pooled_tx_verdict(
@@ -255,6 +263,14 @@ pub(crate) fn sweep_pool_after_block(
             rerun_phase2,
         ) {
             Ok(()) => true,
+            Err(PooledTxRefusal::AllInputsSpent) => {
+                tracing::debug!(
+                    tx_hash = %tx.hash,
+                    "Mempool: every input of the tx is spent, probably by the tx itself in a \
+                     block — evicting"
+                );
+                false
+            }
             Err(PooledTxRefusal::UnelectedCommitteeVoter) => {
                 tracing::debug!(
                     tx_hash = %tx.hash,
@@ -286,6 +302,7 @@ pub(crate) fn sweep_pool_after_block(
 
 #[derive(Debug)]
 pub(crate) enum PooledTxRefusal {
+    AllInputsSpent,
     UnelectedCommitteeVoter,
     Invalid(Vec<ValidationError>),
     /// The era rules did not apply it after the earlier txs of the block (forging only).
@@ -1381,6 +1398,49 @@ pub(super) mod tests {
                         assert_eq!(removed[0], a_h, "{case}");
                         assert!(pool.is_empty(), "{case}");
                     }
+                }
+            }
+        }
+    }
+
+    /// A revalidation runs the MEMPOOL rule in Conway (`Conway.hs:57`), so a pooled tx whose
+    /// spending inputs are all gone is refused by its first check: ahead of the vote of an
+    /// unelected member, and not in Babbage. With one input left the LEDGER names the other.
+    #[test]
+    fn the_verdict_tells_a_tx_whose_inputs_are_all_spent_from_one_with_a_spent_input() {
+        let mut ls = ledger_with_committee_hot_key(false);
+        let (gone, left) = (outpoint(0xA9, 0), outpoint(0xA1, 0));
+        let spender = tx(0x01, gone.clone(), 10_000_000, 400_000);
+        let mut half = spender.clone();
+        half.body.inputs.push(left);
+        let voter = committee_vote_tx(0x05, gone.clone());
+        for major in [8, 10] {
+            ls.epochs.protocol_params.protocol_version_major = major;
+            let ctx = ls.mempool_validation_context();
+            let slot = ls.first_slot_of_epoch(4) + 10;
+            for (tx, all_spent) in [(&spender, true), (&voter, true), (&half, false)] {
+                let verdict = pooled_tx_verdict(
+                    tx,
+                    &ls.utxo.utxo_set,
+                    &ls.epochs.protocol_params,
+                    slot,
+                    &slot_config(),
+                    &ctx,
+                    false,
+                );
+                match verdict {
+                    Err(PooledTxRefusal::AllInputsSpent) => {
+                        assert!(major == 10 && all_spent, "PV {major}: {:?}", tx.body.inputs)
+                    }
+                    Err(PooledTxRefusal::Invalid(errors)) => {
+                        assert!(major == 8 || !all_spent, "PV {major}: {errors:?}");
+                        assert!(
+                            matches!(&errors[..], [ValidationError::BadInputsUTxO(missing)]
+                                if missing[..] == [gone.clone()]),
+                            "PV {major}: {errors:?}"
+                        );
+                    }
+                    other => panic!("PV {major}: {other:?}"),
                 }
             }
         }
