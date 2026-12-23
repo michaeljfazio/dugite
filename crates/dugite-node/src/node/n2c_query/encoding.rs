@@ -1331,17 +1331,20 @@ fn encode_pool_id_u64_map(enc: &mut minicbor::Encoder<&mut Vec<u8>>, entries: &[
 /// encoder writes. `individualTotalPoolStake` and `pdTotalActiveStake` are NOT
 /// rescaled; only the ratio is. `currentSnapshot` is built from the LIVE
 /// instant stake, so `stake_pools` (live) is the right source here.
+///
+/// The pools are those of `calculatePoolDistr`: every registered pool with a
+/// delegator, at ratio 0 when its delegators hold nothing.
 fn encode_stake_distribution2(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pools: &[crate::node::n2c_query::types::StakePoolSnapshot],
     total_active_stake: u64,
 ) {
     enc.array(2).ok();
-    let live: Vec<_> = pools.iter().filter(|p| p.stake > 0).collect();
+    let included: Vec<_> = pools.iter().filter(|p| p.delegator_count > 0).collect();
     // `unPoolDistr :: Map (KeyHash StakePool) IndividualPoolStake`, `encodeMap`.
     write_ledger_map(
         enc,
-        &live,
+        &included,
         |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
         |enc, pool| {
             enc.bytes(&pool.pool_id).ok();
@@ -6665,6 +6668,7 @@ mod tests {
                 stake: 1_000_000,
                 vrf_keyhash: vec![0u8; 32],
                 total_circulation: 54_000_000_000_000_000,
+                delegator_count: 1,
             }],
             total_active_stake: 1_000_000,
         };
@@ -9187,6 +9191,7 @@ mod map_encoding_threshold_tests {
                         stake: 10,
                         vrf_keyhash: vec![1u8; 32],
                         total_circulation: 1_000,
+                        delegator_count: 1,
                     })
                     .collect(),
                 total_active_stake: 100,

@@ -17551,6 +17551,7 @@ mod tests {
                     stake: 1,
                     vrf_keyhash: vec![0; 32],
                     total_circulation: 10,
+                    delegator_count: 1,
                 })
                 .collect(),
             pool_params_entries: (0..300)
@@ -18381,6 +18382,7 @@ mod tests {
             stake,
             vrf_keyhash: vec![0xa0 + (byte >> 4); 32],
             total_circulation: 1_000_000_000,
+            delegator_count: 1,
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut client, server) = connect_to_lsq_state(

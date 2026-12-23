@@ -1218,7 +1218,7 @@ pub struct PoolDistrEntry {
     pub delegator_count: u64,
 }
 
-/// Snapshot of a stake pool for query results (GetStakeDistribution2).
+/// A registered pool with its LIVE stake (GetStakePools, GetStakeDistribution2).
 ///
 /// Wire format: Map<pool_hash(28), [tag(30)[num,den], lovelace, vrf_hash(32)]>
 #[derive(Debug, Clone)]
@@ -1233,6 +1233,9 @@ pub struct StakePoolSnapshot {
     /// a different one. `pdTotalActiveStake` is carried by the `QueryResult`
     /// variant rather than repeated on every entry.
     pub total_circulation: u64,
+    /// `spssNumDelegators`, delegators without stake included. A pool with none is
+    /// not in `GetStakeDistribution2`, see [`PoolDistrEntry::delegator_count`].
+    pub delegator_count: u64,
 }
 
 /// Snapshot of a DRep for query results.
