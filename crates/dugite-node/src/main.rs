@@ -301,8 +301,9 @@ struct RunArgs {
 
     /// Newest ledger snapshots always kept. Also kept: the snapshot a restart
     /// would start from (k blocks deep on the selected chain, or on the
-    /// immutable chain) and every snapshot newer than it. A minimum, not a
-    /// cap: the count follows k (about 11 on mainnet at nominal density)
+    /// immutable chain), every snapshot newer than it, two at the ImmutableDB
+    /// tip and two a chunk below that tip. A minimum, not a cap: the count
+    /// follows k (about 15 on mainnet at nominal density)
     #[arg(long, default_value = "2")]
     snapshot_max_retained: usize,
 
