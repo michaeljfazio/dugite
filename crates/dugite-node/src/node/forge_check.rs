@@ -128,6 +128,8 @@ pub(crate) struct ForgeContext {
 
 /// The pool leads the slot: what its block is made on.
 pub(crate) struct Elected {
+    /// The ledger's tip that the check was made on.
+    pub(crate) tip: Point,
     pub(crate) slot: SlotNo,
     pub(crate) mode: ForgeMode,
     pub(crate) block_number: BlockNo,
@@ -450,7 +452,12 @@ impl LeadershipChecks {
         // selected block could not be applied. A block on the ledger's tip would then lose to
         // the chain we have. (A ledger past the selection does no harm: selecting our block
         // brings the ledger's blocks with it.)
-        if chain_tip.point != facts.tip && chain_tip.block_number >= facts.block_number {
+        //
+        // Unless the ledger has moved since the facts were read: then they are old, not the
+        // ledger. As in Haskell the election goes on at the point it was begun at, and the
+        // caller, which compares that point with the ledger, checks the slot again.
+        let ahead = chain_tip.point != facts.tip && chain_tip.block_number >= facts.block_number;
+        if ahead && ctx.ledger_state.read().await.tip.point == facts.tip {
             ctx.metrics
                 .forge_slots_missed_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -730,6 +737,7 @@ impl LeadershipChecks {
         }
 
         Some(Elected {
+            tip: facts.tip,
             slot: next_slot,
             mode: forge_mode,
             block_number,
