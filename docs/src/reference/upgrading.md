@@ -185,6 +185,31 @@ does not start if users other than the owner and the group have any permission o
 (for example mode `0644`). Run `chmod 600 vrf.skey`; in your own Kubernetes manifests
 mount it with `defaultMode: 0400`. A group permission only logs a warning.
 
+**Before you upgrade a block producer: check the counter of its operational
+certificate.** The node now checks its own blocks as it checks those of a peer, before it
+stores or announces them. The counter is valid if it is equal to the one the chain holds
+for your pool, or one higher.
+
+- *How to check:* run this against one of your relays that is at the tip, with the
+  certificate that the producer uses. A v2.8.0 producer can count its own refused blocks.
+
+  ```bash
+  dugite-cli query kes-period-info --op-cert-file opcert.cert \
+    --socket-path ./node.sock --mainnet
+  ```
+
+  Compare `qKesOnDiskOperationalCertificateNumber`, the certificate's counter, with
+  `qKesNodeStateOperationalCertificateNumber`, the chain's. The second is `null` if the
+  chain has no counter for your pool, which counts as 0: then 0 and 1 are valid. Use the
+  `dugite-cli` of this release, or `cardano-cli`: the one of v2.8.0 prints the
+  certificate's counter in both places.
+- *Why a producer that seemed to work can now show `TraceForgedInvalidBlock`:* up to
+  v2.8.0 the node did not check the counter of its own blocks. It logged
+  `TraceAdoptedBlock` and announced them. cardano-node did not accept these blocks before
+  either: it refuses such a counter in every block it receives.
+- *What to do:* issue a certificate with the right counter, see
+  [A Certificate with a Wrong Counter](../running/block-producer.md#a-certificate-with-a-wrong-counter).
+
 **Secret key files written by an earlier `dugite-cli` may be readable by every user of
 the machine** (it did not set a file mode). Run `chmod 600` on your signing keys, and
 consider new keys if the machine is shared. This release writes them with mode `0600`.
