@@ -14200,18 +14200,64 @@ impl Node {
         }
 
         let ctx = self.forge_context();
-        let Some(forge_check::Elected {
+        // cardano-node elects and builds on the ledger state AT the point it chose
+        // (`withReadOnlyForkerAtPoint bcPrevPoint`, NodeKernel/Forge.hs L91-92,
+        // ouroboros-consensus 5.5.0.0), also if the chain has grown since. The state read
+        // here is the tip's: if a block was applied since the check, the same slot is
+        // checked again on the new tip.
+        let mut checked_again = false;
+        let (elected, live) = loop {
+            let Some(mut elected) = self.leadership.check(&ctx, &session, wall_clock_slot).await
+            else {
+                return;
+            };
+            if elected.battle_parent.is_none()
+                && matches!(elected.mode, ForgeMode::SlotBattle { .. })
+            {
+                // Before the ledger lock is taken: only the LedgerSeq's is held for the rebuild.
+                elected.battle_parent = ctx
+                    .slot_battle_parent(elected.slot, &elected.prev_hash)
+                    .await;
+            }
+            let live = self.ledger_state.read().await;
+            if live.tip.point == elected.tip {
+                break (elected, live);
+            }
+            let (from, to) = (&elected.tip, &live.tip.point);
+            if checked_again {
+                error!(
+                    target: "forge",
+                    slot = elected.slot.0,
+                    %from,
+                    %to,
+                    "TraceNoLedgerState: the ledger moved again during the forge — skipping forge",
+                );
+                return;
+            }
+            info!(
+                target: "forge",
+                slot = elected.slot.0,
+                %from,
+                %to,
+                "The ledger moved during the leadership check — checking the slot again",
+            );
+            checked_again = true;
+            // Nothing was signed for this slot, so it is not spent.
+            self.leadership.last_slot = elected.previous_slot;
+        };
+        let forge_check::Elected {
             slot: next_slot,
             mode: forge_mode,
             block_number,
             prev_hash,
             epoch_nonce,
-            mut battle_parent,
+            battle_parent,
             previous_slot,
-        }) = self.leadership.check(&ctx, &session, wall_clock_slot).await
-        else {
+            tip: _,
+        } = elected;
+        if battle_parent.is_none() && matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
             return;
-        };
+        }
 
         // ── Step 8: applyChainTick + mempool snapshot ─────────────────────────
         // Haskell: applyChainTick → TraceForgeTickedLedgerState (Debug).
@@ -14221,14 +14267,6 @@ impl Node {
             slot = next_slot.0,
             "TraceForgeTickedLedgerState",
         );
-
-        if battle_parent.is_none() && matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
-            // Before the ledger lock is taken: only the LedgerSeq's is held for the rebuild.
-            battle_parent = ctx.slot_battle_parent(next_slot, &prev_hash).await;
-            if battle_parent.is_none() {
-                return;
-            }
-        }
 
         // Collect transactions from mempool using protocol params limits.
         // Enforce byte-size AND execution-unit budgets so the forged block
@@ -14241,7 +14279,6 @@ impl Node {
         // in `getTickedLedgerState`) and forges in the ticked era; the
         // untouched `ls.era` is the PREVIOUS era on the first block after a
         // due fork, and the node's own `check_block_era` rejects that tag.
-        let live = self.ledger_state.read().await;
         let base = match &battle_parent {
             None => LedgerView::tip(&live),
             Some(parent) => match LedgerView::parent(&live, parent) {
