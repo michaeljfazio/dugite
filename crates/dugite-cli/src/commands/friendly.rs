@@ -115,10 +115,13 @@ fn json_value(value: &Value) -> Json {
 
 /// [`encode_yaml`] for a value whose numbers can be larger than those of `serde_json`.
 pub(super) fn json_yaml(value: &Json) -> String {
+    if let Some(empty) = yaml_inline_empty(value) {
+        return format!("{empty}\n");
+    }
     let mut out = String::new();
     match value {
-        Json::Object(m) if !m.is_empty() => write_yaml_map(m, 0, &mut out),
-        Json::Array(a) if !a.is_empty() => write_yaml_seq(a, 0, &mut out),
+        Json::Object(m) => write_yaml_map(m, 0, &mut out),
+        Json::Array(a) => write_yaml_seq(a, 0, &mut out),
         other => {
             out.push_str(&yaml_scalar(other));
             out.push('\n');
@@ -338,6 +341,13 @@ mod tests {
             encode_json(&v),
             "{\n    \"a\": {\n        \"DRep\": null,\n        \"z\": 1\n    },\n    \"b\": []\n}"
         );
+    }
+
+    /// What cardano-cli 11.7.0.0 prints for a UTxO set and a list of DReps without entries.
+    #[test]
+    fn yaml_of_an_empty_map_or_list_is_one_line() {
+        assert_eq!(encode_yaml(&json!({})), "{}\n");
+        assert_eq!(encode_yaml(&json!([])), "[]\n");
     }
 
     #[test]
