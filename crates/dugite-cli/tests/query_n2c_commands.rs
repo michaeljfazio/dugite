@@ -1026,6 +1026,90 @@ fn utxo_queries_tag_a_set_from_conway_on() {
     }
 }
 
+/// `fixtures/n2c_ledger_peers.json`: also relays and numbers in forms that cardano-cli refuses.
+#[test]
+fn ledger_peer_snapshot_prints_what_cardano_cli_prints() {
+    let peers = include_str!("fixtures/n2c_ledger_peers.json");
+    assert_eq!(prints_what_cardano_cli_prints(peers), (24, 19));
+}
+
+/// `fixtures/n2c_committee_state/filters.json`: the question of each selection of members.
+#[test]
+fn committee_state_asks_for_the_members_that_cardano_cli_asks_for() {
+    let filters = include_str!("fixtures/n2c_committee_state/filters.json");
+    assert_eq!(prints_what_cardano_cli_prints(filters), (10, 0));
+}
+
+/// cardano-cli 11.7.0.0 reads a key file of the option's own type only, and a key or a hash as an
+/// option in hex only.
+#[test]
+fn committee_state_reads_its_key_files_and_refuses_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    for role in ["Cold", "Hot"] {
+        let key = format!(
+            r#"{{"type": "ConstitutionalCommittee{role}VerificationKey_ed25519", "description": "", "cborHex": "5820{}"}}"#,
+            "11".repeat(32)
+        );
+        std::fs::write(dir.path().join(role), key).unwrap();
+    }
+    let member = "d90102818200581c8cf0020fd6584f7b130db5ca0229c51f934821a2eb07c1df512d8aca";
+    let none = "d9010280";
+    for (option, own, other, sets) in [
+        (
+            "--cold-verification-key-file",
+            "Cold",
+            "Hot",
+            format!("{member}{none}"),
+        ),
+        ("--hot-key-file", "Hot", "Cold", format!("{none}{member}")),
+    ] {
+        // No reply: the mock node records the query and hangs up.
+        let script = Script(vec![(query_bytes("era"), tip_fixture("era"))]);
+        let (_, asked) = run_in(dir.path(), &["committee-state", option, own], script);
+        let wanted = format!("UNEXPECTED 820382008200820684181b{sets}{none}");
+        assert!(asked.contains(&wanted), "{option}: {asked:?}");
+        let other = dir.path().join(other);
+        let refused = "VerificationKey_ed25519";
+        refused_before_the_socket(
+            "committee-state",
+            &[option, other.to_str().unwrap()],
+            refused,
+        );
+    }
+    let cold = "cc_cold_vk1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsmzghlm";
+    let hot = "cc_hot_vk1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsxgk3um";
+    for (option, value, message) in [
+        ("--cold-verification-key", cold, "takes a key in hex"),
+        ("--hot-key", hot, "takes a key in hex"),
+        ("--cold-verification-key-hash", "55", "28 bytes"),
+        ("--hot-script-hash", "zz", "takes a hash in hex"),
+    ] {
+        refused_before_the_socket("committee-state", &[option, value], message);
+    }
+}
+
+/// cardano-cli 11.7.0.0 `--output-text` writes the bytes of the state, whatever they hold.
+#[test]
+fn ledger_state_text_is_the_cbor_of_the_node() {
+    let query = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x0c];
+    for (reply, code, printed) in [
+        (
+            vec![0x82, 0x04, 0x81, 0x82, 0x01, 0x02],
+            0,
+            vec![0x82, 0x01, 0x02],
+        ),
+        (vec![0x82, 0x04, 0x81, 0x82, 0x01, 0x02, 0x00], 1, vec![]),
+    ] {
+        let script = Script(vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (query.clone(), reply),
+        ]);
+        let (output, asked) = run(&["ledger-state", "--output-text"], script);
+        assert_eq!(output.status.code(), Some(code), "{asked:?}");
+        assert_eq!(output.stdout, printed);
+    }
+}
+
 /// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.
 /// The ID of a transaction goes with its era.
 #[test]

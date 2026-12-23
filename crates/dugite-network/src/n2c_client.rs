@@ -658,13 +658,29 @@ impl N2CClient {
     /// `(4, 27)`: cold credentials, hot credentials and member statuses, each a `Set`;
     /// three empty sets select every member.
     pub async fn query_committee_state(&mut self) -> Result<Vec<u8>, NetworkError> {
+        self.query_committee_members(&[], &[], &[]).await
+    }
+
+    /// [`query_committee_state`](Self::query_committee_state) of the members with one of the cold
+    /// credentials, hot credentials and statuses; an empty set selects every member. A credential
+    /// is `(whether it is a script, hash)`, a status 0 (active), 1 (expired) or 2 (unrecognized).
+    pub async fn query_committee_members(
+        &mut self,
+        cold: &[(bool, [u8; 28])],
+        hot: &[(bool, [u8; 28])],
+        statuses: &[u8],
+    ) -> Result<Vec<u8>, NetworkError> {
+        let statuses: std::collections::BTreeSet<_> = statuses.iter().collect();
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(4).map_err(cbor_err)?;
         enc.u32(27).map_err(cbor_err)?; // GetCommitteeMembersState
-        for _ in 0..3 {
-            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-            enc.array(0).map_err(cbor_err)?;
+        encode_credentials(&mut enc, cold)?;
+        encode_credentials(&mut enc, hot)?;
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(statuses.len() as u64).map_err(cbor_err)?;
+        for status in statuses {
+            enc.u8(*status).map_err(cbor_err)?;
         }
         self.block_query(&inner).await
     }
@@ -1333,20 +1349,29 @@ pub(crate) fn encode_get_stake_snapshots_query(
     Ok(inner)
 }
 
-/// `[tag, Set (Credential Staking)]`, each credential `[0, key hash]` or `[1, script hash]`. In the
-/// order of the ledger's `Credential`, scripts are first.
+/// `[tag, Set (Credential Staking)]`.
 fn encode_stake_credential_query(
     tag: u32,
     credentials: &[(bool, [u8; 28])],
 ) -> Result<Vec<u8>, NetworkError> {
-    let credentials: std::collections::BTreeSet<_> = credentials
-        .iter()
-        .map(|(is_script, hash)| (!is_script, hash))
-        .collect();
     let mut inner = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut inner);
     enc.array(2).map_err(cbor_err)?;
     enc.u32(tag).map_err(cbor_err)?;
+    encode_credentials(&mut enc, credentials)?;
+    Ok(inner)
+}
+
+/// A `Set` of credentials, each `[0, key hash]` or `[1, script hash]`. In the order of the
+/// ledger's `Credential`, scripts are first.
+fn encode_credentials(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    credentials: &[(bool, [u8; 28])],
+) -> Result<(), NetworkError> {
+    let credentials: std::collections::BTreeSet<_> = credentials
+        .iter()
+        .map(|(is_script, hash)| (!is_script, hash))
+        .collect();
     enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
     enc.array(credentials.len() as u64).map_err(cbor_err)?;
     for (is_key, hash) in credentials {
@@ -1354,7 +1379,7 @@ fn encode_stake_credential_query(
         enc.u8(u8::from(!is_key)).map_err(cbor_err)?;
         enc.bytes(hash).map_err(cbor_err)?;
     }
-    Ok(inner)
+    Ok(())
 }
 
 /// `toCBOR (Maybe (Set (KeyHash StakePool)))`.

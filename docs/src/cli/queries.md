@@ -9,8 +9,8 @@ at the last block that the node cannot roll back; `--volatile-tip` names the def
 `protocol-parameters`, `tx-mempool` and `non-myopic-member-rewards` do not have these options.
 
 The queries that print JSON print YAML with `--output-yaml`, and `--out-file` writes the output to a
-file. Exceptions: `tip`, `slot-number`, `treasury`, `era-history`, `ledger-state` and `non-myopic-member-rewards` have no
-YAML, and `ledger-peer-snapshot` refuses it.
+file. Exceptions: `slot-number`, `treasury`, `era-history`, `ledger-state` and `non-myopic-member-rewards`
+have no YAML.
 
 ## Chain Tip
 
@@ -369,6 +369,14 @@ Query the constitutional committee:
 dugite-cli query committee-state --socket-path ./node.sock --testnet-magic 2
 ```
 
+It prints every member. These options select some of them; each can be repeated, and a member has to
+match one option of every group that is given:
+
+- cold credential: `--cold-verification-key`, `--cold-verification-key-file`,
+  `--cold-verification-key-hash`, `--cold-script-hash`
+- hot credential: `--hot-key`, `--hot-key-file`, `--hot-key-hash`, `--hot-script-hash`
+- status: `--active`, `--expired`, `--unrecognized`
+
 The output is the JSON cardano-cli prints:
 
 ```json
@@ -632,11 +640,13 @@ Dump the raw ledger state (debug endpoint):
 dugite-cli query ledger-state \
   --socket-path ./node.sock \
   --testnet-magic 2 \
+  --output-text \
   --out-file ledger-state.cbor
 ```
 
 | Flag | Description |
 |------|-------------|
+| `--output-text` | The CBOR of the node's `NewEpochState`, as `cardano-cli` writes it. Without it, the whole reply, in hex on stdout |
 | `--out-file` | Optional output file. Default is stdout |
 
 ## Protocol State (Debug)
