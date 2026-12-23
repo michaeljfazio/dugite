@@ -349,6 +349,8 @@ impl PartialEq for TypeTag {
     fn eq(&self, other: &Self) -> bool {
         let mut pending: Vec<(&TypeTag, &TypeTag)> = vec![(self, other)];
         while let Some((a, b)) = pending.pop() {
+            // Counted in this crate's unit tests only; nothing in any other build.
+            crate::flat::work::type_eq_step();
             match (a, b) {
                 (TypeTag::List(x), TypeTag::List(y)) | (TypeTag::Array(x), TypeTag::Array(y)) => {
                     // Equal pointers are equal types: the common case, since
