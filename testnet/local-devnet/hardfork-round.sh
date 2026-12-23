@@ -443,6 +443,7 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 . ./tx-zoo/lib/tx-zoo-common.sh
 set +e
 zoo_anchor_start >/dev/null 2>&1
+trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 ANCHOR_URL=$(zoo_anchor_url hardfork)
 ANCHOR_HASH=$(zoo_anchor_hash hardfork)
 [ -n "$ANCHOR_HASH" ] || { bad "2-anchor" "could not compute anchor hash — aborting"; ./stop.sh >/dev/null 2>&1; exit 2; }

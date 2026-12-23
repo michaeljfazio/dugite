@@ -398,6 +398,7 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 . ./tx-zoo/lib/tx-zoo-common.sh
 set +e
 zoo_anchor_start >/dev/null 2>&1
+trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 ANCHOR_URL=$(zoo_anchor_url gov-proposal)
 ANCHOR_HASH=$(zoo_anchor_hash gov-proposal)
 echo "  anchor: $ANCHOR_URL hash=${ANCHOR_HASH:0:16}…"

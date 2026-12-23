@@ -490,7 +490,7 @@ zoo_anchor_start() {
         return 0
     fi
     _zoo_anchor_seed
-    ( cd "$ZOO_ANCHOR_DIR" && python3 -m http.server "$ZOO_ANCHOR_PORT" \
+    ( cd "$ZOO_ANCHOR_DIR" && exec python3 -m http.server "$ZOO_ANCHOR_PORT" \
         --bind 127.0.0.1 >"$ZOO_LOGS/anchor-server.log" 2>&1 ) &
     echo $! > "$ZOO_ANCHOR_PID"
     # Wait up to 3 s for the server to accept connections.
