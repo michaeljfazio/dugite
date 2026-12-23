@@ -34,6 +34,7 @@ pub(crate) mod networking;
 #[allow(dead_code)]
 pub(crate) mod peer_connection;
 pub(crate) mod query;
+mod refused;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
 pub(crate) mod start_point;
@@ -1591,6 +1592,11 @@ pub struct Node {
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
+    /// Stored blocks every start would refuse, not yet removed from the store
+    /// ([`Self::drop_refused_blocks`]).
+    refused_blocks: parking_lot::Mutex<Vec<dugite_primitives::hash::Hash32>>,
+    /// What [`Self::drop_refused_blocks`] has removed since this node started.
+    refused_removed: parking_lot::Mutex<refused::Removed>,
     /// Test hook: skip the era-tag checks in the node (header and pre-storage)
     /// so a test can reach the ledger's own check.
     #[cfg(test)]
@@ -3922,6 +3928,8 @@ impl Node {
             peer_failure_tx: None,
             ledger_halt,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
+            refused_blocks: parking_lot::Mutex::new(Vec::new()),
+            refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
             #[cfg(test)]
             skip_era_checks_for_test: false,
             #[cfg(test)]
@@ -4407,6 +4415,8 @@ impl Node {
         // does not hold leaves it unchanged.
         self.chain_fragment.write().await.rollback_to(&ledger_point);
         self.publish_view_now().await;
+        // Before anything after this can halt: see `drop_refused_blocks`.
+        self.drop_refused_blocks().await;
     }
 
     /// Convenience: re-publish the view by taking the read lock and
@@ -8327,7 +8337,8 @@ impl Node {
                 .refused_by_ledger(*block.hash(), block.era, e);
         }
         let wrong_era = matches!(error, LedgerError::WrongBlockEra { .. });
-        self.reject_stored(block, cbor, wrong_era, parent, reason)
+        let verdict = refused::by_the_ledger(error);
+        self.reject_stored(block, cbor, wrong_era, verdict, parent, reason)
             .await;
     }
 
@@ -8355,7 +8366,9 @@ impl Node {
                 .header_validation_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.reject_stored(block, cbor, wrong_era, parent, reason)
+        refused::say_if_the_node_is_too_old(error, block);
+        let verdict = refused::by_the_header_rules(error);
+        self.reject_stored(block, cbor, wrong_era, verdict, parent, reason)
             .await;
     }
 
@@ -8364,6 +8377,7 @@ impl Node {
         block: &dugite_primitives::block::Block,
         cbor: &[u8],
         wrong_era: bool,
+        verdict: bool,
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
@@ -8375,6 +8389,9 @@ impl Node {
             self.discard_wrong_era_block(hash, parent, WrongEraCulprit::StoredBytes(cbor))
                 .await;
         } else if stored_body_bound_to_header(block, cbor) {
+            if verdict {
+                self.record_refused(hash);
+            }
             self.abandon_failed_fork(hash, reason, parent).await;
         } else {
             self.discard_unbound_copy(hash, parent, WrongEraCulprit::StoredBytes(cbor))
@@ -8471,8 +8488,9 @@ impl Node {
         warn!(
             bad = %bad_hash.to_hex(),
             reason,
-            "Abandoned failed fork: marked block invalid and rolled back to the \
-             intersection (VolatileDB preserved — no resync)"
+            "Abandoned failed fork: the block is kept out of chain selection, and the selected \
+             chain and the ledger are rolled back to the intersection. The node goes on with \
+             this shorter chain until chain selection picks another"
         );
     }
 
@@ -8802,9 +8820,8 @@ impl Node {
         // `originalBytesSize hdr`, `MemoBytes`, never a re-encoding), against
         // the ticked ledger's `maxBlockHeaderSize`, from the same forecast as
         // the body size (#1331).
-        let header_size = block_header_wire_size(block).map_err(|e| {
-            dugite_consensus::ConsensusError::InvalidBlock(format!("envelope check: {e}"))
-        })?;
+        let header_size = block_header_wire_size(block)
+            .map_err(dugite_consensus::ConsensusError::HeaderUnmeasurable)?;
         if let Err(e) = self.consensus.validate_envelope(
             block.slot(),
             block.header.body_size,
@@ -9244,11 +9261,16 @@ impl Node {
                                     slot = fork_slot.0,
                                     block = fork_block_no.0,
                                     "Fork replay: Praos header validation FAILED: {reason} \
-                                                 — abandoning fork (block marked invalid)"
+                                                 — abandoning fork (block kept out of chain \
+                                                 selection)"
                                 );
                                 self.metrics
                                     .header_validation_failures_total
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                refused::say_if_the_node_is_too_old(&reason, &fork_block);
+                                if refused::by_the_header_rules(&reason) {
+                                    self.record_refused(fork_block.header.header_hash);
+                                }
                                 self.abandon_failed_fork(
                                     fork_block.header.header_hash,
                                     "fork replay: header validation failed",
@@ -14739,6 +14761,8 @@ mod served_chain_tests;
 mod set_repeat_tests;
 #[cfg(test)]
 mod start_point_tests;
+#[cfg(test)]
+mod start_sequence_tests;
 #[cfg(test)]
 mod startup_replay_tests;
 #[cfg(test)]

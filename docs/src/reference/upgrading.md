@@ -196,6 +196,46 @@ lines are the ones that matter:
 | `database directory is locked by another dugite process` | The old process has not exited yet, or a second node is pointed at the same directory |
 | `inconsistent chunk … Refusing to open with a hole below the tip` | Storage damage below the tip — recovery required, see Troubleshooting |
 
+## A node that halts at every start
+
+Builds of `main` between 2026-11-30 and this release can meet a block in their
+own store that the ledger refuses, and halt at every start with the same message:
+
+```
+LEDGER HALT: Rollback to slot N is below the in-memory rollback window …
+```
+
+No earlier release has this halt, v2.8.0 included.
+
+**Upgrade the node.** From this release on, the block and those after it are
+removed from the store before the node halts, so the next start does not meet
+them again. The halt names what was removed. One halt can still happen, and the
+start after it may replay from genesis; let it finish.
+
+**If you cannot upgrade yet**, take the volatile blocks out of the way:
+
+```bash
+# Stop the node FIRST, and wait until the process is gone. Under systemd,
+# `systemctl stop`: a kill is followed by a restart.
+mv <database-path>/volatile <database-path>.volatile-aside
+```
+
+Then start the node. What to expect:
+
+- The node goes on from the last block in `immutable/` and fetches the later
+  ones from its peers. It needs at least one peer that has them.
+- It starts from a ledger snapshot whose block is in `immutable/`. If there is
+  none, it replays from genesis. Leave `ledger-snapshot*` and `utxo-store/`
+  alone: snapshots of later blocks are passed over, not used by mistake, and
+  deleting the usable one forces the replay.
+- Blocks that this node forged and no peer has yet are only in the directory
+  you moved. They are not on the chain after this. Keep the directory until the
+  node is at the tip.
+- It is a way out, not a fix. If a peer sends the refused block again it is
+  stored again, and a later start can halt the same way.
+
+Never delete `immutable/` for this.
+
 ## Re-import (only when the matrix says so)
 
 ```bash
