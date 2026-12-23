@@ -21,3 +21,5 @@ config/genesis-hashes.env
 
 # Placeholder kept files inside otherwise-empty committed dirs
 !.gitkeep
+# Logs of fork-depth-round.sh, kept across setup.sh
+evidence-archive/fork-depth/
