@@ -216,6 +216,8 @@ async fn a_tie_is_decided_as_in_chain_selection() {
                     header_cbor: their_header.clone(),
                     body_size: None,
                     prev_hash: None,
+                    block_no: None,
+                    is_ebb: false,
                 };
                 let mut candidates = tips.candidates.write().await;
                 candidates.entry(addr).or_default().pending_headers = vec![header];
@@ -262,6 +264,8 @@ async fn gate_with_tips(
         header_cbor: wrapped.to_vec(),
         body_size: None,
         prev_hash: None,
+        block_no: None,
+        is_ebb: false,
     };
     tips.candidates
         .write()

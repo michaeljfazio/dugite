@@ -581,6 +581,8 @@ mod tests {
             header_cbor: theirs.wire_header.clone(),
             body_size: None,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         };
         ([first, ours], theirs, c, header)
     }
@@ -673,6 +675,8 @@ mod tests {
                 header_cbor: cbor,
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             };
             let got = is_plausible(&c, &[header], &db, K, &mut LastVerdict::default());
             assert_eq!(

@@ -15,7 +15,7 @@ use tokio::sync::{watch, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use super::connection_lifecycle::{CandidateChainState, PendingHeader};
+use super::connection_lifecycle::{settled_hashes, BlockKey, CandidateChainState, PendingHeader};
 use crate::leaky_bucket::Patience;
 use dugite_ledger::BlockValidationMode;
 use dugite_network::codec::Point as CodecPoint;
@@ -5517,22 +5517,14 @@ pub(crate) async fn chainsync_client_task(
                 // `retain` under a brief write lock.  The two locks are never held
                 // simultaneously (no convoy, no lock-order cycle); retain-by-hash is
                 // race-safe vs concurrent pushes.
-                let hashes: Vec<[u8; 32]> = {
+                let keys: Vec<BlockKey> = {
                     let chains = candidate_chains.read().await;
                     match chains.get(&peer_addr) {
-                        Some(entry) => entry.pending_headers.iter().map(|h| h.hash).collect(),
+                        Some(entry) => entry.pending_headers.iter().map(|h| h.key()).collect(),
                         None => continue,
                     }
                 };
-                let known: std::collections::HashSet<[u8; 32]> = {
-                    let cdb = chain_db.read().await;
-                    hashes
-                        .into_iter()
-                        .filter(|h| {
-                            cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(*h))
-                        })
-                        .collect()
-                };
+                let known = settled_hashes(&keys, &*chain_db.read().await);
                 let pending_count = {
                     let mut chains = candidate_chains.write().await;
                     match chains.get_mut(&peer_addr) {
@@ -6073,10 +6065,12 @@ pub(crate) async fn chainsync_client_task(
                         // switches to a competing fork (regression observed 2026-04-26)
                         // — `theirFrag` retains every candidate-fragment header and
                         // BlockFetch fetches everything not in `curChain`.
-                        let already_have = {
-                            let cdb = chain_db.read().await;
-                            cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(hash))
+                        let key = BlockKey {
+                            hash,
+                            block_no: Some(facts.block_no),
+                            is_ebb: facts.byron_ebb,
                         };
+                        let already_have = key.is_settled(&*chain_db.read().await);
                         let new_pending = if !already_have {
                             // Header-declared body size (exact range byte-accounting)
                             // + prev_hash (chain-adjacency run splitting), one decode.
@@ -6087,7 +6081,7 @@ pub(crate) async fn chainsync_client_task(
                                 hash,
                                 header_cbor: header,
                                 body_size,
-                                prev_hash,
+                                prev_hash, block_no: key.block_no, is_ebb: key.is_ebb,
                             })
                         } else {
                             None
@@ -6097,7 +6091,7 @@ pub(crate) async fn chainsync_client_task(
                         // plus (only every PENDING_PRUNE_INTERVAL headers) a cheap clone
                         // of the pending hashes for an OFF-LOCK prune.  No chain_db
                         // access while the write lock is held.
-                        let (mut pending_count, prune_hashes) = {
+                        let (mut pending_count, prune_keys) = {
                             let mut chains = candidate_chains.write().await;
                             let Some(entry) = chains.get_mut(&peer_addr) else {
                                 return Err(anyhow::anyhow!(
@@ -6118,8 +6112,8 @@ pub(crate) async fn chainsync_client_task(
                                     entry
                                         .pending_headers
                                         .iter()
-                                        .map(|h| h.hash)
-                                        .collect::<Vec<[u8; 32]>>(),
+                                        .map(|h| h.key())
+                                        .collect::<Vec<BlockKey>>(),
                                 )
                             } else {
                                 None
@@ -6133,18 +6127,8 @@ pub(crate) async fn chainsync_client_task(
                         // race-safe vs concurrent pushes — only hashes from the
                         // snapshot are removed; any header pushed during the window is
                         // simply kept (and re-evaluated on the next prune).
-                        if let Some(hashes) = prune_hashes {
-                            let known: std::collections::HashSet<[u8; 32]> = {
-                                let cdb = chain_db.read().await;
-                                hashes
-                                    .into_iter()
-                                    .filter(|h| {
-                                        cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(
-                                            *h,
-                                        ))
-                                    })
-                                    .collect()
-                            };
+                        if let Some(keys) = prune_keys {
+                            let known = settled_hashes(&keys, &*chain_db.read().await);
                             if !known.is_empty() {
                                 let mut chains = candidate_chains.write().await;
                                 if let Some(entry) = chains.get_mut(&peer_addr) {
@@ -8401,6 +8385,8 @@ mod chainsync_task_tests {
                 header_cbor: vec![0xF6],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 220,
@@ -8408,6 +8394,8 @@ mod chainsync_task_tests {
                 header_cbor: vec![0xF6],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 150,
@@ -8415,6 +8403,8 @@ mod chainsync_task_tests {
                 header_cbor: vec![0xF6],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
 
@@ -9311,6 +9301,8 @@ mod additional_sync_tests {
             header_cbor: Vec::new(),
             body_size: None,
             prev_hash: Some([parent; 32]),
+            block_no: None,
+            is_ebb: false,
         };
         let all = [
             header(0, 1, 0),
@@ -9360,6 +9352,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 20,
@@ -9367,6 +9361,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let mut headers = headers;
@@ -9399,6 +9395,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 200,
@@ -9410,6 +9408,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
 
@@ -9449,6 +9449,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 2,
@@ -9456,6 +9458,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         prune_already_known_pending_headers(&mut pending, &chain_db);
@@ -9527,6 +9531,8 @@ mod additional_sync_tests {
             header_cbor: vec![],
             body_size: None,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         };
         let build = || {
             vec![
@@ -9600,6 +9606,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             });
         }
         // One unknown header (not in ChainDB).
@@ -9609,6 +9617,8 @@ mod additional_sync_tests {
             header_cbor: vec![],
             body_size: None,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         });
 
         retain_by_hash_inline(&mut pending, &chain_db);
@@ -9649,6 +9659,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 2,
@@ -9656,6 +9668,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 3,
@@ -9663,6 +9677,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
 
@@ -9711,6 +9727,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 2,
@@ -9718,6 +9736,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let out = select_headers_to_fetch(&pending, |_| false, &HashSet::new());
@@ -9736,6 +9756,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 2,
@@ -9743,6 +9765,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let out = select_headers_to_fetch(&pending, |h| known.contains(h), &HashSet::new());
@@ -9762,6 +9786,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
             PendingHeader {
                 slot: 11,
@@ -9769,6 +9795,8 @@ mod additional_sync_tests {
                 header_cbor: vec![],
                 body_size: None,
                 prev_hash: None,
+                block_no: None,
+                is_ebb: false,
             },
         ];
         let out = select_headers_to_fetch(&pending, |_| false, &fetched);
@@ -9788,6 +9816,8 @@ mod additional_sync_tests {
             header_cbor: vec![],
             body_size: None,
             prev_hash: None,
+            block_no: None,
+            is_ebb: false,
         }];
         let out = select_headers_to_fetch(&pending, |_| false, &HashSet::new());
         assert_eq!(
@@ -10411,6 +10441,8 @@ mod header_continuity_tests {
                     header_cbor,
                     body_size,
                     prev_hash,
+                    block_no: None,
+                    is_ebb: false,
                 }
             })
             .collect();

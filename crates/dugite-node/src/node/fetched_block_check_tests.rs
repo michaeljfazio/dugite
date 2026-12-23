@@ -286,6 +286,8 @@ mod every_era {
             header_cbor,
             body_size,
             prev_hash,
+            block_no: None,
+            is_ebb: false,
         }
     }
 

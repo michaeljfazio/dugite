@@ -150,6 +150,11 @@ pub enum AddBlockResult {
     Invalid(String),
     /// The block was already present in either the VolatileDB or ImmutableDB.
     AlreadyKnown,
+    /// The block was ignored: its number is at or below the immutable tip's, so
+    /// no chain through it can be adopted. It is not stored, not marked invalid,
+    /// and no fault of the peer that sent it (Haskell's
+    /// `IgnoreBlockOlderThanImmTip`).
+    OlderThanImmutableTip,
     /// Chain selection switched to a strictly-longer competing fork. The
     /// VolatileDB has already updated `selected_chain`. The caller must
     /// rollback the ledger to `intersection_hash`/`intersection_slot`.
@@ -205,6 +210,13 @@ struct InvalidEntry {
 /// TTL expiry is lazy: entries are not proactively removed, but any lookup
 /// that finds a stale entry (older than `ttl`) treats it as absent and
 /// removes it.
+///
+/// Haskell's `cdbInvalid` has no such bounds; its garbage collection drops the
+/// entries from before the collected slot (`garbageCollectBlocks`,
+/// `ChainDB/Impl/Background.hs`). This cache needs no pruning by slot. Its size
+/// is bounded by `MAX_ENTRIES`, and an entry that old decides nothing: a block at
+/// or below the immutable tip is ignored before the cache is asked, and a
+/// candidate chain through it branched off before that tip and cannot win.
 pub struct InvalidBlockCache {
     /// Map from block hash to invalidation reason and insertion instant.
     entries: HashMap<BlockHeaderHash, InvalidEntry>,
@@ -416,7 +428,8 @@ impl Default for InvalidBlockCache {
 ///
 /// # Processing steps for each `AddBlock` message
 ///
-/// 1. Check VolatileDB and ImmutableDB — return `AlreadyKnown` if present.
+/// 1. Return `OlderThanImmutableTip` for a block that is too old to matter, then
+///    check VolatileDB and ImmutableDB — return `AlreadyKnown` if present.
 /// 2. Check the invalid-block cache — return `Invalid` if previously rejected.
 /// 3. Write to VolatileDB, leaving the selection alone.
 /// 4. Run chain selection over the stored chains that contain the block.
@@ -801,10 +814,23 @@ async fn process_add_block(
     // #1057 half A: gates `switch_chain`'s genesis-anchor arm.
     ledger_can_reach_origin: &Arc<std::sync::atomic::AtomicBool>,
 ) -> AddBlockResult {
-    // --- Step 1: Duplicate check (VolatileDB + ImmutableDB) ----------------
+    // --- Step 1: Age, then duplicate check (VolatileDB + ImmutableDB) ------
+    //
+    // In the order of Haskell's `chainSelSync` (ouroboros-consensus 5.5.0.0,
+    // `ChainDB/Impl/ChainSel.hs` L432-448): too old, already stored, invalid.
+    // The first two punish nobody; only the third does. An old block that is
+    // also in the invalid cache is therefore ignored without a complaint.
     {
-        // Acquire a read lock — no writes needed just for the duplicate check.
+        // Acquire a read lock — no writes needed just for these checks.
         let db = chain_db.read().await;
+        if db.is_older_than_immutable_tip(block_no, crate::chain_db::is_byron_ebb_envelope(&cbor)) {
+            trace!(
+                hash = %hash.to_hex(),
+                block_no = block_no.0,
+                "chain_sel: ignoring a block at or below the immutable tip"
+            );
+            return AddBlockResult::OlderThanImmutableTip;
+        }
         if db.has_block(hash) {
             trace!(hash = %hash.to_hex(), "chain_sel: block already known");
             return AddBlockResult::AlreadyKnown;
@@ -3457,5 +3483,118 @@ mod tests {
             Some(h(2)),
             "within the new limit"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Blocks at or below the immutable tip (Haskell `olderThanImmTip`)
+    // -----------------------------------------------------------------------
+
+    /// Blocks 1..=7 are immutable (hash = number, slot = 10 * number), and with
+    /// `volatile_to` above 7 the chain goes on in the VolatileDB.
+    async fn immutable_to_7(dir: &Path, volatile_to: u8) -> (ChainSelHandle, Arc<RwLock<ChainDB>>) {
+        let chain_db = make_chain_db(dir);
+        {
+            let mut db = chain_db.write().await;
+            for n in 1..=7u8 {
+                let hash = Hash32::from_bytes([n; 32]);
+                let slot = SlotNo(u64::from(n) * 10);
+                db.put_blocks_batch(&[(slot, &hash, BlockNo(n.into()), &[0x55, n][..], false)])
+                    .unwrap();
+            }
+        }
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        tokio::spawn(runner);
+        for n in 8..=volatile_to {
+            let r = submit_old(&handle, n, u64::from(n) * 10, n, n - 1, vec![0x55]).await;
+            assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{n}: {r:?}");
+        }
+        (handle, chain_db)
+    }
+
+    async fn submit_old(
+        handle: &ChainSelHandle,
+        hash: u8,
+        slot: u64,
+        block_no: u8,
+        prev: u8,
+        cbor: Vec<u8>,
+    ) -> AddBlockResult {
+        let [hash, prev] = [hash, prev].map(|b| Hash32::from_bytes([b; 32]));
+        handle
+            .submit_block(hash, SlotNo(slot), BlockNo(block_no.into()), prev, cbor)
+            .await
+            .expect("runner exited")
+    }
+
+    /// The limit is the immutable tip's number itself. What decides is the
+    /// number, not the slot: these blocks are all later than the immutable tip.
+    /// An ignored block leaves no trace, neither stored nor marked invalid.
+    #[tokio::test]
+    async fn a_block_at_or_below_the_immutable_tip_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, chain_db) = immutable_to_7(dir.path(), 9).await;
+        for (hash, number) in [(106, 6), (107, 7)] {
+            let r = submit_old(&handle, hash, 95, number, number - 1, vec![0x55]).await;
+            assert_eq!(r, AddBlockResult::OlderThanImmutableTip, "number {number}");
+            let hash = Hash32::from_bytes([hash; 32]);
+            assert!(!chain_db.read().await.has_block(&hash), "not stored");
+        }
+        assert!(handle.invalid_cache.read().await.is_empty());
+
+        let r = submit_old(&handle, 108, 95, 8, 7, vec![0x55]).await;
+        assert_eq!(r, AddBlockResult::StoredAsFork, "one above the limit");
+        assert_eq!(chain_db.read().await.get_tip().block_number, BlockNo(9));
+    }
+
+    /// Age is asked first, as in Haskell's `chainSelSync`: an old block that is
+    /// in the ImmutableDB, or known to be invalid, is only ignored.
+    #[tokio::test]
+    async fn the_age_of_a_block_is_asked_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _db) = immutable_to_7(dir.path(), 9).await;
+        let bad = Hash32::from_bytes([107; 32]);
+        handle
+            .invalid_cache
+            .write()
+            .await
+            .insert(bad, "bad".to_string());
+        for (hash, number) in [(5, 5), (7, 7), (107, 7)] {
+            let r = submit_old(&handle, hash, 70, number, number - 1, vec![0x55]).await;
+            assert_eq!(r, AddBlockResult::OlderThanImmutableTip, "block {hash}");
+        }
+        let r = submit_old(&handle, 8, 80, 8, 7, vec![0x55]).await;
+        assert_eq!(r, AddBlockResult::AlreadyKnown);
+    }
+
+    /// An EBB has the number of the block before it. The one after the immutable
+    /// tip therefore has the tip's number and must be taken, or the chain could
+    /// not go on (Haskell's special case, for an empty VolatileDB). An EBB with a
+    /// lower number is too old like any other block.
+    #[tokio::test]
+    async fn the_boundary_block_after_the_immutable_tip_is_not_too_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _db) = immutable_to_7(dir.path(), 7).await;
+        let ebb = vec![0x82, 0x00, 0x55];
+        let r = submit_old(&handle, 206, 80, 6, 5, ebb.clone()).await;
+        assert_eq!(r, AddBlockResult::OlderThanImmutableTip);
+
+        let r = submit_old(&handle, 207, 80, 7, 7, ebb).await;
+        let ebb_hash = Hash32::from_bytes([207; 32]);
+        assert!(
+            matches!(r, AddBlockResult::AddedAsTip { tip_hash, .. } if tip_hash == ebb_hash),
+            "{r:?}"
+        );
+        let r = submit_old(&handle, 8, 80, 8, 207, vec![0x55]).await;
+        assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+    }
+
+    /// Nothing is too old for an empty ImmutableDB, not even block 0.
+    #[tokio::test]
+    async fn no_block_is_too_old_without_an_immutable_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, runner) = ChainSelHandle::new(make_chain_db(dir.path()));
+        tokio::spawn(runner);
+        let r = submit_old(&handle, 1, 0, 0, 0, vec![0x55]).await;
+        assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
     }
 }

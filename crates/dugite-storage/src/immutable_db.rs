@@ -649,6 +649,8 @@ pub struct ImmutableDB {
     tip_slot: u64,
     tip_hash: Hash32,
     tip_block_no: u64,
+    /// See [`Self::tip_block_no_is_known`].
+    tip_block_no_known: bool,
     /// Active chunk for writing.
     ///
     /// `None` in read-only mode, and also `None` in write mode until the first
@@ -864,6 +866,7 @@ impl ImmutableDB {
                 tip_slot: 0,
                 tip_hash: Hash32::ZERO,
                 tip_block_no: 0,
+                tip_block_no_known: false,
                 active_chunk: None,
                 durability: DurabilityHandle::default(),
                 #[cfg(test)]
@@ -1214,6 +1217,7 @@ impl ImmutableDB {
             tip_slot,
             tip_hash,
             tip_block_no,
+            tip_block_no_known: recovered.is_some(),
             active_chunk: None,
             durability: DurabilityHandle::default(),
             #[cfg(test)]
@@ -2128,6 +2132,14 @@ impl ImmutableDB {
         self.tip_block_no
     }
 
+    /// Whether [`Self::tip_block_no`] was read from the tip block or given with
+    /// it. Otherwise the database is empty, or the tip block could not be decoded
+    /// and the number is that of `tip.meta` or the number of stored blocks. It can
+    /// then be too high, and an earlier run may have written it to `tip.meta`.
+    pub fn tip_block_no_is_known(&self) -> bool {
+        self.tip_block_no_known
+    }
+
     /// Returns `true` if any present chunk's observed slot range contains
     /// `slot` (i.e., `first_slot <= slot <= last_slot` for some chunk).
     ///
@@ -3019,6 +3031,7 @@ impl ImmutableDB {
             self.tip_slot = slot;
             self.tip_hash = *hash;
             self.tip_block_no = _block_no;
+            self.tip_block_no_known = true;
         }
 
         Ok(())
@@ -3949,15 +3962,17 @@ mod tests {
     fn the_tip_block_decides_its_own_number() {
         let real = crate::praos_fixtures::numbered(3);
         let undecodable = (Hash32::from_bytes([7; 32]), vec![0x55; 64]);
-        for (hash, cbor, meta, number) in [
-            (real.hash, &real.cbor, Some(9), 3),
-            (real.hash, &real.cbor, None, 3),
-            (undecodable.0, &undecodable.1, Some(9), 9),
-            (undecodable.0, &undecodable.1, None, 1),
+        for (hash, cbor, meta, number, known) in [
+            (real.hash, &real.cbor, Some(9), 3, true),
+            (real.hash, &real.cbor, None, 3, true),
+            (undecodable.0, &undecodable.1, Some(9), 9, false),
+            (undecodable.0, &undecodable.1, None, 1, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+            assert!(!db.tip_block_no_is_known(), "an empty database has no tip");
             db.append_block(real.slot, 3, &hash, cbor, false).unwrap();
+            assert!(db.tip_block_no_is_known());
             db.flush().unwrap();
             drop(db);
             match meta {
@@ -3967,7 +3982,10 @@ mod tests {
                 None => fs::remove_file(dir.path().join("tip.meta")).unwrap(),
             }
             let db = ImmutableDB::open(dir.path()).unwrap();
-            assert_eq!(db.tip_block_no(), number);
+            assert_eq!(
+                (db.tip_block_no(), db.tip_block_no_is_known()),
+                (number, known)
+            );
         }
     }
 

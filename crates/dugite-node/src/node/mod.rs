@@ -4609,7 +4609,6 @@ impl Node {
                                 "Removing a stored block that does not decode; it is fetched again"
                             );
                         }
-                        db.keep_volatile_blocks_out_of_gc(&removed);
                         if let Err(e) = db.remove_volatile_blocks_durable(&unreadable) {
                             // Refused: the stored copies stay in the WAL. Take them
                             // out of memory so they are not selected again; the
@@ -8492,10 +8491,6 @@ impl Node {
                                             } else {
                                                 match db.rollback_to_point(&tip) {
                                                     Ok(removed) => {
-                                                        // `rollback_to_point` scheduled them for fork GC
-                                                        // (60 s): a GC before the child arrives would
-                                                        // leave the child without a parent.
-                                                        db.keep_volatile_blocks_out_of_gc(&removed);
                                                         frag.rollback_to(&tip);
                                                         Cut::Done(removed.len())
                                                     }
@@ -8808,8 +8803,9 @@ impl Node {
         parent: &Point,
     ) {
         // Kept in the store until then, or there would be nothing to select; a peer
-        // is not asked again for a block it has sent. Within bounds: see
-        // `InvalidBlockCache::hold_early`.
+        // is not asked again for a block it has sent. Within bounds, see
+        // `InvalidBlockCache::hold_early`: garbage collection goes by slot and would
+        // not delete the block for as long as it is early.
         let keep = match (&self.chain_sel_handle, self.latest_slot_come().await) {
             (Some(cs), latest) => {
                 let latest = latest.unwrap_or(dugite_primitives::time::SlotNo(0));
@@ -8818,7 +8814,22 @@ impl Node {
             }
             (None, _) => false,
         };
-        self.truncate_selected_chain_and(parent, keep).await;
+        let dropped = self.truncate_selected_chain(parent).await;
+        if !keep {
+            // The block and what was selected on it. In memory only: rewriting the
+            // log for every such block would cost more than the block does.
+            let mut db = self.chain_db.write().await;
+            let slot_of = |db: &dugite_storage::ChainDB, h| {
+                db.get_volatile_block_meta(h).map(|(slot, _)| slot)
+            };
+            if let Some(from) = slot_of(&db, &hash) {
+                for h in dropped.iter().chain([&hash]) {
+                    if slot_of(&db, h).is_some_and(|at| at >= from) {
+                        db.remove_volatile_block(h);
+                    }
+                }
+            }
+        }
     }
 
     /// The last slot whose blocks are not from the future: the clock the
@@ -8912,31 +8923,28 @@ impl Node {
 
     /// Roll the VolatileDB selected chain and the ledger back to
     /// `intersection`, a valid common ancestor, without recording anything as
-    /// invalid.
-    async fn truncate_selected_chain(&self, intersection: &dugite_primitives::block::Point) {
-        self.truncate_selected_chain_and(intersection, false).await;
-    }
-
-    /// [`Self::truncate_selected_chain`]; with `keep_stored` the blocks it takes off
-    /// the selection stay stored until the ImmutableDB has passed their slot.
-    async fn truncate_selected_chain_and(&self, intersection: &Point, keep_stored: bool) {
-        {
+    /// invalid. Returns the blocks it took off the selection; they stay stored.
+    async fn truncate_selected_chain(
+        &self,
+        intersection: &Point,
+    ) -> Vec<dugite_primitives::hash::Hash32> {
+        let dropped = {
             let mut db = self.chain_db.write().await;
             match db.rollback_to_point(intersection) {
                 Ok(dropped) => {
-                    if keep_stored {
-                        db.keep_volatile_blocks_out_of_gc(&dropped);
-                    }
-                    self.announce_cut(&dropped, intersection)
+                    self.announce_cut(&dropped, intersection);
+                    dropped
                 }
                 Err(e) => {
                     error!(error = %e, "Rollback of the selected chain to the intersection failed");
+                    Vec::new()
                 }
             }
-        }
+        };
         // Roll the ledger back to the intersection to stay consistent with the
         // (now rolled-back) VolatileDB selected chain.
         self.rollback_ledger_logged(intersection, "caller").await;
+        dropped
     }
 
     /// Apply a block fetched by a per-peer BlockFetch worker to the ledger.
@@ -10380,6 +10388,18 @@ impl Node {
                     );
                     return;
                 }
+                Some(dugite_storage::AddBlockResult::OlderThanImmutableTip) => {
+                    // The immutable tip passed the block between the request
+                    // and its arrival, or the peer follows a fork that branched
+                    // off before it. Not stored, and no fault of the peer.
+                    trace!(
+                        slot = block_slot.0,
+                        block = block_number.0,
+                        hash = %block_hash.to_hex(),
+                        "Ignoring a block at or below the immutable tip"
+                    );
+                    return;
+                }
                 Some(dugite_storage::AddBlockResult::TriggeredFork {
                     intersection_hash,
                     intersection_slot,
@@ -11360,14 +11380,16 @@ impl Node {
             tokio::task::yield_now().await;
         }
 
-        if total_flushed == 0 {
-            return;
+        // Delete what the ImmutableDB passed a minute ago. It can be due on a tick
+        // that moved nothing.
+        let gc_is_due = self.chain_db.read().await.gc_volatile_is_due();
+        if gc_is_due {
+            let mut db = self.chain_db.write().await;
+            tokio::task::block_in_place(|| db.gc_volatile());
         }
 
-        // GC volatile blocks whose deferred-removal delay has expired.
-        {
-            let mut db = self.chain_db.write().await;
-            db.gc_volatile();
+        if total_flushed == 0 {
+            return;
         }
 
         // Advance the chain-fragment anchor to the new ImmutableDB tip so the
@@ -14230,7 +14252,8 @@ impl Node {
                         None
                     }
                     Some(dugite_storage::AddBlockResult::StoredAsFork)
-                    | Some(dugite_storage::AddBlockResult::AlreadyKnown) => {
+                    | Some(dugite_storage::AddBlockResult::AlreadyKnown)
+                    | Some(dugite_storage::AddBlockResult::OlderThanImmutableTip) => {
                         // Stored and not selected: another block got there first,
                         // or (Genesis mode) the Limit on Eagerness does not reach
                         // this one. The selection did not change.
@@ -15170,6 +15193,8 @@ mod forge_once_per_slot_tests;
 mod forge_sequence_tests;
 #[cfg(test)]
 mod forging_reload_tests;
+#[cfg(test)]
+mod fork_gc_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
