@@ -15,6 +15,7 @@
 
 use super::header_state::HeaderClock;
 use super::{CertSubState, GovernanceState, LedgerState};
+use crate::validation::mir::MirPots;
 use crate::validation::{Registered, ValidationContext, VrfKeyRegistry};
 use dugite_primitives::transaction::{Certificate, GovAction, GovActionId, Transaction};
 use dugite_primitives::value::Lovelace;
@@ -24,6 +25,8 @@ use std::sync::Arc;
 pub(crate) struct TxContexts {
     /// Every field except the ones [`Self::next`] reads from the ledger's maps.
     derived: ValidationContext,
+    /// The major protocol version, which no transaction changes.
+    pv: u64,
 }
 
 impl TxContexts {
@@ -57,6 +60,7 @@ impl TxContexts {
         }
         TxContexts {
             derived: with_committee_keys(derived, gov),
+            pv: ls.epochs.protocol_params.protocol_version_major,
         }
     }
 
@@ -115,6 +119,14 @@ impl TxContexts {
             Arc::make_mut(self.derived.active_proposals.get_or_insert_default())
                 .insert(id, proposal.into());
         }
+        if let Some(pots) = &mut self.derived.mir_pots {
+            for cert in &tx.body.certificates {
+                if let Certificate::MoveInstantaneousRewards { source, target } = cert {
+                    // The certificate has been judged: only the state it leaves counts.
+                    Arc::make_mut(pots).apply(source, target, self.pv);
+                }
+            }
+        }
         let subs = tx.body.sub_transactions.iter();
         let mut certs = tx
             .body
@@ -144,7 +156,8 @@ impl TxContexts {
 /// a genesis an empty map is the chain's own: then nobody may propose an update (`Ppup.hs`
 /// L162-167) and no MIR certificate meets a quorum above 0, as in Haskell. A ledger that was
 /// given no Shelley genesis does not know an empty map from a missing one, and has only default
-/// epoch lengths, which say nothing about where its epochs end.
+/// epoch lengths and reserves, which say nothing about where its epochs end or what its pots
+/// hold.
 fn with_genesis_rules(mut ctx: ValidationContext, ls: &LedgerState) -> ValidationContext {
     let has_genesis = ls.genesis_config().is_some_and(|c| c.shelley.is_some());
     if has_genesis || !ls.genesis_delegates.is_empty() {
@@ -154,7 +167,9 @@ fn with_genesis_rules(mut ctx: ValidationContext, ls: &LedgerState) -> Validatio
             .with_genesis_delegate_of(delegate_of.collect());
     }
     if has_genesis {
-        ctx = ctx.with_clock(HeaderClock::of(ls));
+        ctx = ctx
+            .with_clock(HeaderClock::of(ls))
+            .with_mir_pots(MirPots::of(ls));
     }
     ctx
 }

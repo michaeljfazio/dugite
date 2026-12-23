@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 static MIR_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static MIR_POTS: AtomicU64 = AtomicU64::new(0);
 static MIR_QUORUM: AtomicU64 = AtomicU64::new(0);
 static UPDATE_KEYS: AtomicU64 = AtomicU64::new(0);
 static UPDATE_THIS_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -18,6 +19,8 @@ static UPDATE_WITNESSES: AtomicU64 = AtomicU64::new(0);
 pub struct GenesisRuleCounts {
     /// `MIRCertificateTooLateinEpochDELEG`, per certificate.
     pub mir_deadline: u64,
+    /// The rules on the amounts and the pots, per certificate.
+    pub mir_pots: u64,
     /// `MIRInsufficientGenesisSigsUTXOW`, per transaction with a MIR certificate.
     pub mir_quorum: u64,
     /// `NonGenesisUpdatePPUP`, per update.
@@ -34,6 +37,7 @@ pub struct GenesisRuleCounts {
 pub fn genesis_rule_counts() -> GenesisRuleCounts {
     GenesisRuleCounts {
         mir_deadline: MIR_DEADLINE.load(Relaxed),
+        mir_pots: MIR_POTS.load(Relaxed),
         mir_quorum: MIR_QUORUM.load(Relaxed),
         update_keys: UPDATE_KEYS.load(Relaxed),
         update_this_epoch: UPDATE_THIS_EPOCH.load(Relaxed),
@@ -44,6 +48,10 @@ pub fn genesis_rule_counts() -> GenesisRuleCounts {
 
 pub(super) fn mir_deadline() {
     MIR_DEADLINE.fetch_add(1, Relaxed);
+}
+
+pub(super) fn mir_pots() {
+    MIR_POTS.fetch_add(1, Relaxed);
 }
 
 pub(super) fn mir_quorum() {

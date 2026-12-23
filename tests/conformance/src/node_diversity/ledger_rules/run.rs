@@ -243,11 +243,9 @@ pub fn none_fields(ctx: &ValidationContext) -> Vec<&'static str> {
         enacted_gov_roots,
         committee_authorized_hot_keys,
         committee_authorized_elected_hot_keys,
-        treasury,
-        reserves,
+        mir_pots,
         epoch_length,
         security_param,
-        accumulated_mir_balances,
         genesis_delegates,
         genesis_delegate_keys,
         update_quorum,
@@ -275,11 +273,9 @@ pub fn none_fields(ctx: &ValidationContext) -> Vec<&'static str> {
         enacted_gov_roots,
         committee_authorized_hot_keys,
         committee_authorized_elected_hot_keys,
-        treasury,
-        reserves,
+        mir_pots,
         epoch_length,
         security_param,
-        accumulated_mir_balances,
         genesis_delegates,
         genesis_delegate_keys,
         update_quorum,
@@ -292,20 +288,13 @@ pub fn none_fields(ctx: &ValidationContext) -> Vec<&'static str> {
 /// asserts the set is exactly this, so a field that becomes `Some` (or a new `None`) is noticed.
 pub const CONTEXT_NONE_EXPECTED: &[(&str, &str)] = &[
     (
-        "accumulated_mir_balances",
-        "Shelley-Babbage MIR only (`MIRProducesNegativeUpdate`); Conway has no MIR certificates",
+        "mir_pots",
+        "Shelley-Babbage MIR amounts only; Conway has no MIR certificates and its treasury check \
+         reads `current_treasury`",
     ),
     (
         "genesis_delegates",
         "pre-Conway `NonGenesisUpdatePPUP`; Conway has no update proposals",
-    ),
-    (
-        "treasury",
-        "MIR pot-transfer predicates (Shelley-Babbage); Conway's treasury check reads `current_treasury`",
-    ),
-    (
-        "reserves",
-        "MIR pot-transfer predicates (Shelley-Babbage)",
     ),
     (
         "epoch_length",

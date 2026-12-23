@@ -17,83 +17,173 @@
 //! | `InsufficientForTransferDELEG`       | Alonzo–Babbage only (PV >= 5)    |
 //! | `MIRNegativeTransfer`                | Alonzo–Babbage only (PV >= 5)    |
 //!
-//! ## Known partial limitations
-//!
-//! Mainnet has been Conway (PV ≥ 9) since September 2024 and MIR certs were
-//! removed at the era boundary, so the limitations below have **zero impact
-//! on live mainnet tx flow** (`validate_mir_cert` short-circuits `Ok(())`
-//! for `pv >= 9`).  They matter only for pre-Conway replay correctness and
-//! for tier-0 test fidelity that exercises MIR predicates directly.
-//!
-//! 1. `MIRProducesNegativeUpdate` requires the per-credential accumulated
-//!    MIR rewards snapshot (Haskell `dsIRewards`).  When the caller does not
-//!    supply `ValidationContext::accumulated_mir_balances`, the predicate
-//!    is silently skipped.  Tests and replay tooling can populate the field
-//!    via [`ValidationContext::with_accumulated_mir_balances`] (raw map) or
-//!    [`ValidationContext::with_accumulated_mir_balances_from_ledger`]
-//!    (snapshot from a `LedgerState`).  The latter is a *bounded-fidelity*
-//!    approximation: dugite credits MIR distributions immediately to
-//!    `reward_accounts` (no separate pending-delta map), so the snapshot is
-//!    the post-distribution view — sufficient for catching obvious negative
-//!    updates but not byte-for-byte equivalent to Haskell `dsIRewards`.
-//!
-//! 2. `InsufficientForInstantaneousRewards` in Alonzo+ uses Haskell's
-//!    `availableAfterMIR` semantics (existing balance + deltas).  Dugite
-//!    falls back to the simpler `sum(deltas) > pot_balance` check; this
-//!    matches the spirit of the Haskell predicate but may accept some
-//!    edge-case rejections that Haskell would reject when negative-delta
-//!    claw-backs interact with `dsIRewards`.
+//! The rules on amounts (`InsufficientForInstantaneousRewards`,
+//! `InsufficientForTransferDELEG`, `MIRProducesNegativeUpdate`) are judged by [`MirPots`], the
+//! pots and `dsIRewards` as the certificates before this one left them.
 
 use std::collections::HashMap;
 
-use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{Certificate, MIRSource, MIRTarget, Transaction};
+use dugite_primitives::value::Lovelace;
 
 use super::{ValidationContext, ValidationError};
 
-/// Validate a single MIR certificate against the supplied context.
+/// One pot of [`MirPots`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MirPot {
+    /// The pot plus this epoch's transfers: `casReserves <> deltaReserves`, `casTreasury <>
+    /// deltaTreasury`.
+    balance: i128,
+    /// `iRReserves` or `iRTreasury`: what this epoch's certificates pay out of the pot.
+    rewards: HashMap<Hash32, i128>,
+}
+
+/// The pots and `dsIRewards`, which the MIR certificates of an epoch change one after another.
+/// The pots themselves move only at the end of the epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirPots {
+    reserves: MirPot,
+    treasury: MirPot,
+}
+
+impl MirPots {
+    /// The pots of an epoch without a MIR certificate so far.
+    pub fn new(treasury: Lovelace, reserves: Lovelace) -> Self {
+        let pot = |balance: Lovelace| MirPot {
+            balance: balance.0.into(),
+            rewards: HashMap::new(),
+        };
+        MirPots {
+            reserves: pot(reserves),
+            treasury: pot(treasury),
+        }
+    }
+
+    /// The state `ls` is in. The ledger counts a transfer once, in the direction it goes:
+    /// `deltaReserves` is what comes from the treasury less what goes to it.
+    pub(crate) fn of(ls: &crate::state::LedgerState) -> Self {
+        let mut pots = Self::new(ls.epochs.treasury, ls.epochs.reserves);
+        let to_treasury = ls.certs.pending_mir_delta_reserves - ls.certs.pending_mir_delta_treasury;
+        pots.reserves.balance -= to_treasury;
+        pots.treasury.balance += to_treasury;
+        pots.reserves.rewards = ls.certs.pending_mir_reserves.clone();
+        pots.treasury.rewards = ls.certs.pending_mir_treasury.clone();
+        pots
+    }
+
+    /// The MIR branch of DELEG at protocol version `pv` (`Shelley/Rules/Deleg.hs` L374-426),
+    /// without the rules that need no amounts: the new state, and why the certificate is refused.
+    /// Haskell's `?!` records a failure and goes on, so the state changes in either case.
+    pub(crate) fn apply(
+        &mut self,
+        source: &MIRSource,
+        target: &MIRTarget,
+        pv: u64,
+    ) -> Vec<ValidationError> {
+        let (pot, opposite) = match source {
+            MIRSource::Reserves => (&mut self.reserves, &mut self.treasury),
+            MIRSource::Treasury => (&mut self.treasury, &mut self.reserves),
+        };
+        let lovelace = |amount: i128| u64::try_from(amount.max(0)).unwrap_or(u64::MAX);
+        let mut errors = Vec::new();
+        match target {
+            MIRTarget::StakeCredentials(amounts) => {
+                for (credential, amount) in amounts {
+                    let reward = pot.rewards.entry(credential.to_typed_hash32()).or_insert(0);
+                    // `Map.unionWith (<>)` from Alonzo on, before it the left-biased `Map.union`.
+                    let earlier = if allows_transfers(pv) { *reward } else { 0 };
+                    *reward = earlier + i128::from(*amount);
+                }
+                if allows_transfers(pv) {
+                    let negative = pot.rewards.iter().filter(|(_, reward)| **reward < 0);
+                    let mut credentials: Vec<String> = negative.map(|(k, _)| k.to_hex()).collect();
+                    if !credentials.is_empty() {
+                        credentials.sort();
+                        errors.push(ValidationError::MIRProducesNegativeUpdate { credentials });
+                    }
+                }
+                // `updateReservesAndTreasury`: everything the epoch pays so far, against the pot.
+                let required: i128 = pot.rewards.values().sum();
+                if required > pot.balance {
+                    errors.push(ValidationError::InsufficientForInstantaneousRewards {
+                        pot: source.clone(),
+                        required: lovelace(required),
+                        available: lovelace(pot.balance),
+                    });
+                }
+            }
+            MIRTarget::OtherAccountingPot(coin) if allows_transfers(pv) => {
+                // `availableAfterMIR` (`LedgerState/NewEpochState.hs` L37-41).
+                let available = pot.balance - pot.rewards.values().sum::<i128>();
+                let requested = i128::from(*coin);
+                if requested > available {
+                    errors.push(ValidationError::InsufficientForTransferDELEG {
+                        pot: source.clone(),
+                        requested: *coin,
+                        available: lovelace(available),
+                    });
+                }
+                pot.balance -= requested;
+                opposite.balance += requested;
+            }
+            // `MIRTransferNotCurrentlyAllowed`: the state stays as it is.
+            MIRTarget::OtherAccountingPot(_) => {}
+        }
+        errors
+    }
+}
+
+/// `hardforkAlonzoAllowMIRTransfer`.
+fn allows_transfers(pv: u64) -> bool {
+    pv > 4
+}
+
+/// Every failure of the MIR certificates among `certs`, each judged in the state the ones before
+/// it left.
 ///
-/// `params` and `current_slot` are passed in directly (matching the rest of
-/// the validation surface), while pot balances, epoch geometry, and the
-/// accumulated-MIR snapshot come from `ValidationContext`.
-///
-/// Returns `Ok(())` when:
-/// - the certificate is not an MIR certificate (no-op);
-/// - the protocol version is Conway+ (`>= 9`) — Conway has no MIR;
-/// - all 7 predicates pass.
-///
-/// Returns `Err(errors)` aggregating every predicate failure for this cert.
-pub fn validate_mir_cert(
-    cert: &Certificate,
+/// `params` and `current_slot` are passed in directly (matching the rest of the validation
+/// surface); the epochs and the pots come from the context, and a rule whose part of it is
+/// missing refuses nothing. Conway and later have no MIR.
+pub(crate) fn validate_mir_certs(
+    certs: &[Certificate],
     params: &ProtocolParameters,
     current_slot: u64,
     ctx: &ValidationContext,
-) -> Result<(), Vec<ValidationError>> {
-    // Conway and onward: MIR is no longer part of the era. No-op.
-    if params.protocol_version_major >= 9 {
-        return Ok(());
-    }
-    let Certificate::MoveInstantaneousRewards { source, target } = cert else {
-        return Ok(());
-    };
-
+) -> Vec<ValidationError> {
+    let pv = params.protocol_version_major;
     let mut errors = Vec::new();
-    check_slot_not_too_late(params, current_slot, ctx, &mut errors);
-    match target {
-        MIRTarget::StakeCredentials(deltas) => {
-            check_stake_addresses_mir(source, deltas, params, ctx, &mut errors);
+    if pv >= 9 {
+        return errors;
+    }
+    let mut pots: Option<MirPots> = None;
+    for cert in certs {
+        let Certificate::MoveInstantaneousRewards { source, target } = cert else {
+            continue;
+        };
+        check_slot_not_too_late(params, current_slot, ctx, &mut errors);
+        match target {
+            // `MIRNegativeTransfer` cannot happen: the amount of a transfer is unsigned here.
+            MIRTarget::OtherAccountingPot(_) if !allows_transfers(pv) => {
+                errors.push(ValidationError::MIRTransferNotCurrentlyAllowed);
+            }
+            MIRTarget::StakeCredentials(amounts)
+                if !allows_transfers(pv) && amounts.iter().any(|(_, amount)| *amount < 0) =>
+            {
+                errors.push(ValidationError::MIRNegativesNotCurrentlyAllowed);
+            }
+            _ => {}
         }
-        MIRTarget::OtherAccountingPot(coin) => {
-            check_send_to_opposite_pot_mir(source, *coin, params, ctx, &mut errors);
+        if pots.is_none() {
+            pots = ctx.mir_pots.as_deref().cloned();
+        }
+        if let Some(pots) = &mut pots {
+            super::checks_run::mir_pots();
+            errors.extend(pots.apply(source, target, pv));
         }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    errors
 }
 
 // ---------------------------------------------------------------------------
@@ -135,140 +225,6 @@ pub(crate) fn check_slot_not_too_late(
 }
 
 // ---------------------------------------------------------------------------
-// `checkStakeAddressesMIR` — distribute branch
-// ---------------------------------------------------------------------------
-
-/// Validate the `StakeCredentials` distribution branch of an MIR certificate.
-///
-/// Predicate breakdown:
-/// - Pre-Alonzo (`pv <= 4`): all deltas must be non-negative
-///   (`MIRNegativesNotCurrentlyAllowed`).
-/// - Always: `sum(deltas) <= pot_balance` (`InsufficientForInstantaneousRewards`).
-/// - Alonzo+ (`pv >= 5`): for any cred whose `delta + accumulated < 0`,
-///   raise `MIRProducesNegativeUpdate`.  Skipped silently when
-///   `accumulated_mir_balances` is `None`.  Tests and pre-Conway replay can
-///   populate the accumulator via
-///   [`ValidationContext::with_accumulated_mir_balances_from_ledger`] (a
-///   bounded-fidelity snapshot of `LedgerState.certs.reward_accounts`).
-///
-/// Reference: Haskell `checkStakeAddressesMIR` in
-/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Deleg.hs`.
-pub(crate) fn check_stake_addresses_mir(
-    source: &MIRSource,
-    deltas: &[(Credential, i64)],
-    params: &ProtocolParameters,
-    ctx: &ValidationContext,
-    errors: &mut Vec<ValidationError>,
-) {
-    let pv = params.protocol_version_major;
-    let alonzo_or_later = pv > 4;
-
-    // ---------- MIRNegativesNotCurrentlyAllowed (pre-Alonzo) -----------
-    if !alonzo_or_later && deltas.iter().any(|(_, v)| *v < 0) {
-        errors.push(ValidationError::MIRNegativesNotCurrentlyAllowed);
-        // Haskell short-circuits here (predicate ordering) — emit the one
-        // pre-Alonzo error and skip the further checks for this cert.
-        return;
-    }
-
-    // ---------- InsufficientForInstantaneousRewards --------------------
-    if let Some(available) = pot_balance(source, ctx) {
-        // Haskell's pre-Alonzo branch uses `sum (filter (>0) deltas)` (no
-        // negatives are possible since the prior check rejects them); the
-        // Alonzo+ branch uses `sum deltas` against `availableAfterMIR =
-        // pot - sum existing iRewards`.  Without `dsIRewards` we use the
-        // simpler `sum deltas vs pot` form for both branches — documented
-        // limitation.
-        let required: i128 = deltas.iter().map(|(_, v)| *v as i128).sum();
-        if required > available as i128 {
-            errors.push(ValidationError::InsufficientForInstantaneousRewards {
-                pot: source.clone(),
-                required: required.max(0) as u64,
-                available,
-            });
-        }
-    }
-
-    // ---------- MIRProducesNegativeUpdate (Alonzo+) --------------------
-    if alonzo_or_later {
-        if let Some(accumulated) = ctx.accumulated_mir_balances.as_ref() {
-            // Aggregate per-credential deltas in case the same credential
-            // appears more than once in the cert (Haskell uses a Map and
-            // sums implicitly; the wire format permits duplicates).
-            let mut combined: HashMap<Hash32, i128> = HashMap::new();
-            for (cred, delta) in deltas {
-                // `accumulated_mir_balances` mirrors the post-distribution
-                // reward-accounts view, which is keyed by
-                // `Credential::to_typed_hash32` (kind-tagged).  Use the same
-                // form here so key and script stake credentials with
-                // colliding 28-byte hashes do not merge.
-                let key = cred.to_typed_hash32();
-                *combined.entry(key).or_insert(0) += *delta as i128;
-            }
-            let mut bad: Vec<String> = Vec::new();
-            for (key, delta_sum) in combined.iter() {
-                let existing: i128 = accumulated.get(key).copied().unwrap_or(0) as i128;
-                if existing + *delta_sum < 0 {
-                    bad.push(key.to_hex());
-                }
-            }
-            if !bad.is_empty() {
-                bad.sort(); // deterministic for diagnostic stability
-                errors.push(ValidationError::MIRProducesNegativeUpdate { credentials: bad });
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// `checkSendToOppositePotMIR` — pot transfer branch
-// ---------------------------------------------------------------------------
-
-/// Validate the `OtherAccountingPot(coin)` pot-to-pot transfer branch of an
-/// MIR certificate.
-///
-/// Predicate breakdown:
-/// - Pre-Alonzo (`pv <= 4`): pot transfers are not allowed
-///   (`MIRTransferNotCurrentlyAllowed`).
-/// - Alonzo+ (`pv >= 5`):
-///   - `coin >= 0` (`MIRNegativeTransfer` — unreachable via dugite's
-///     `u64`-typed `OtherAccountingPot`, retained for type completeness).
-///   - `coin <= pot_balance` (`InsufficientForTransferDELEG`).
-///
-/// Reference: Haskell `checkSendToOppositePotMIR` in
-/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Deleg.hs`.
-pub(crate) fn check_send_to_opposite_pot_mir(
-    source: &MIRSource,
-    coin: u64,
-    params: &ProtocolParameters,
-    ctx: &ValidationContext,
-    errors: &mut Vec<ValidationError>,
-) {
-    let pv = params.protocol_version_major;
-    let alonzo_or_later = pv > 4;
-
-    if !alonzo_or_later {
-        errors.push(ValidationError::MIRTransferNotCurrentlyAllowed);
-        return;
-    }
-
-    // `OtherAccountingPot(u64)` is structurally non-negative in dugite, so
-    // `MIRNegativeTransfer` is unreachable on the public type.  We keep the
-    // variant defined for parity with Haskell's `DeltaCoin` payload.
-
-    let Some(available) = pot_balance(source, ctx) else {
-        return;
-    };
-    if coin > available {
-        errors.push(ValidationError::InsufficientForTransferDELEG {
-            pot: source.clone(),
-            requested: coin,
-            available,
-        });
-    }
-}
-
-// ---------------------------------------------------------------------------
 // `validateMIRInsufficientGenesisSigs` — whole-transaction, UTXOW-level (#804)
 // ---------------------------------------------------------------------------
 
@@ -279,7 +235,7 @@ pub(crate) fn check_send_to_opposite_pot_mir(
 /// must appear among the transaction's VKey witnesses.
 ///
 /// Unlike every other predicate in this module, this is NOT a per-certificate
-/// check folded into [`validate_mir_cert`] — it is a property of the whole
+/// check folded into [`validate_mir_certs`] — it is a property of the whole
 /// transaction (a single set of witnesses is checked against ALL MIR certs
 /// in the tx collectively), matching Haskell's `validateMIRInsufficientGenesisSigs`
 /// living in the UTXOW rule rather than DELEG.
@@ -352,13 +308,6 @@ pub fn check_mir_genesis_quorum(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn pot_balance(source: &MIRSource, ctx: &ValidationContext) -> Option<u64> {
-    match source {
-        MIRSource::Reserves => ctx.reserves.map(|l| l.0),
-        MIRSource::Treasury => ctx.treasury.map(|l| l.0),
-    }
-}
 
 /// The epoch of `slot`, and the start of that epoch's last `windows` stability windows.
 ///
