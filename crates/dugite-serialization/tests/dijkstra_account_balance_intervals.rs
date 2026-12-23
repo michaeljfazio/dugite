@@ -15,7 +15,8 @@
 //!   script credential, then the 28-byte hash); `Ord AccountAddress` is derived (network, then
 //!   credential, script before key).
 //!
-//! The vectors are written by hand from those definitions, not produced by dugite's encoder.
+//! The first vectors are written by hand from those definitions, not produced by dugite's
+//! encoder. The ones at the end are transactions cardano-cli 11.7.0.0 built.
 
 use dugite_primitives::era::Era;
 use dugite_primitives::transaction::AccountBalanceInterval;
@@ -198,4 +199,181 @@ fn an_empty_map_and_a_double_null_interval_are_refused() {
     );
     let m = map_of(&[(account(0xE0, 0xA0), vec![0x82, 0xf6, 0xf6])]);
     assert!(decode(&m).is_err(), "both bounds nil");
+}
+
+// ── Recorded from cardano-cli 11.7.0.0 (cardano-node 11.2.4), offline ───────────────────────────
+//
+// `cardano-cli dijkstra transaction build-raw --tx-in 1111...1111#0 --fee 0
+//    --account-balance-interval STAKE_ADDRESS{>=LOWER|<UPPER|>=LOWER,<UPPER} --out-file F`
+// gives the envelope `Tx DijkstraEra`, whose `cborHex` is the first column, and
+// `cardano-cli dijkstra transaction txid --tx-body-file F` the second.
+//
+// The accounts: `e0 aa..` (testnet, key), `f0 22..` (testnet, script), `e1 bb..` (mainnet, key)
+// and `e0 33..` (testnet, key). Key 26 is a map from the 29 account address bytes; `>=1` is
+// `[1, null]`, `<9` is `[null, 9]`, `>=1,<9` is `[1, 9]`.
+//
+// Also recorded, and NOT read by dugite yet (the exact form and body key 27 are a separate
+// issue, so these are kept here as text and tested by nothing):
+//
+// * `--account-balance-interval <e0 aa..>=5` writes the bare coin, `... 181a a1 581d e0aa.. 05`:
+//   `83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05a0f6`
+//   txid `6146f17c6d0b33b14b9f0a8dfaff79dc5893e46e5a7583bf80cbe20e243f60f7`
+// * `--starting-account-balance-interval <e0 aa..>>=1,<9` writes body key 27, the same map:
+//   `83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181ba1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa820109a0f6`
+//   txid `d9a240e61974058ea4b27faa971d49a57274bffcb7622d65df011b09c317c8f8`
+// * the same account twice is refused by cardano-cli before it writes anything: "Duplicate
+//   accounts in --account-balance-interval"; and `>=9,<1` by its option parser: "The lower
+//   bound must be strictly less than the upper bound".
+
+/// (transaction bytes, transaction id), both as cardano-cli gave them.
+const CARDANO_CLI_KEY_26: [(&str, &str); 7] = [
+    // lower
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8201f6a0f6",
+        "feb0d3c7bf11923f3551e7f24cfefe9b374ab6f138ab69f7b53753f69903c9cc",
+    ),
+    // upper
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa82f609a0f6",
+        "40c847b6f081136a795310a71ddf77630cc8f64cd19d34e027703735cd88862b",
+    ),
+    // both
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa820109a0f6",
+        "544d389b0ecde6fea6dabb3495038e72e2983f40782c4b0175eea492b6c1cca1",
+    ),
+    // script
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581df022222222222222222222222222222222222222222222222222222222820109a0f6",
+        "2930ceda5e1ac3d6db876624996bc6a9db337b95b74c964cc72a042f47b7530c",
+    ),
+    // mainnet
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb820109a0f6",
+        "0a5f52b6c3e1d8efc4c9b061542fe0f255b783775bd7d902eab21f6db71af63f",
+    ),
+    // order
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa4581df02222222222222222222222222222222222222222222222222222222282f609581de0333333333333333333333333333333333333333333333333333333338204f6581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8201f6581de1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb820203a0f6",
+        "99ae19326518ff3c21e944b18dbe37985941701083f80fdfd51c29465845cff2",
+    ),
+    // big
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa821bfffffffffffffffff6a0f6",
+        "f01c77ccfcff9749e668b056a677d4edad4ae82388b4f2fda4ad5547e645ccf0",
+    ),
+];
+
+/// Every recorded transaction decodes, has cardano-cli's id, and is written back byte for byte
+/// from the decoded value alone.
+#[test]
+fn cardano_cli_key_26_transactions_decode_and_encode_to_the_same_bytes() {
+    for (cbor_hex, id) in CARDANO_CLI_KEY_26 {
+        let bytes = hex::decode(cbor_hex).unwrap();
+        let mut tx = decode_transaction(7, &bytes)
+            .unwrap_or_else(|e| panic!("cardano-cli's transaction {id} is refused: {e}"));
+        assert_eq!(tx.era, Era::Dijkstra);
+        assert_eq!(tx.hash.to_hex(), id, "transaction id");
+        assert!(!tx.body.account_balance_intervals.is_empty(), "{id}");
+        for (account, _) in &tx.body.account_balance_intervals {
+            assert_eq!(account.len(), 29, "{id}: the key is the account address");
+        }
+
+        // Without the bytes it was decoded from, the encoder writes what cardano-cli wrote.
+        tx.raw_cbor = None;
+        tx.raw_body_cbor = None;
+        tx.raw_witness_cbor = None;
+        assert_eq!(hex::encode(encode_transaction(&tx)), cbor_hex, "{id}");
+    }
+}
+
+/// The three interval forms and the account bytes, as cardano-cli wrote them.
+#[test]
+fn cardano_cli_key_26_intervals_and_accounts() {
+    let intervals = |row: usize| {
+        let bytes = hex::decode(CARDANO_CLI_KEY_26[row].0).unwrap();
+        decode_transaction(7, &bytes)
+            .unwrap()
+            .body
+            .account_balance_intervals
+    };
+    // `>=1`, `<9`, `>=1,<9` on the testnet key account.
+    assert_eq!(
+        intervals(0),
+        vec![(
+            account(0xE0, 0xAA),
+            AccountBalanceInterval::at_least(Lovelace(1))
+        )]
+    );
+    assert_eq!(
+        intervals(1),
+        vec![(
+            account(0xE0, 0xAA),
+            AccountBalanceInterval::below(Lovelace(9))
+        )]
+    );
+    assert_eq!(
+        intervals(2),
+        vec![(
+            account(0xE0, 0xAA),
+            AccountBalanceInterval::closed_open(Lovelace(1), Lovelace(9))
+        )]
+    );
+    // A script account and a mainnet account keep their header byte.
+    assert_eq!(intervals(3)[0].0, account(0xF0, 0x22));
+    assert_eq!(intervals(4)[0].0, account(0xE1, 0xBB));
+    // Four accounts, given to cardano-cli as key aa (`>=1`), script 22 (`<9`), key 33 (`>=4`),
+    // mainnet key bb (`>=2,<3`): it
+    // wrote them testnet first, and there the script account before the key accounts.
+    assert_eq!(
+        intervals(5),
+        vec![
+            (
+                account(0xF0, 0x22),
+                AccountBalanceInterval::below(Lovelace(9))
+            ),
+            (
+                account(0xE0, 0x33),
+                AccountBalanceInterval::at_least(Lovelace(4))
+            ),
+            (
+                account(0xE0, 0xAA),
+                AccountBalanceInterval::at_least(Lovelace(1))
+            ),
+            (
+                account(0xE1, 0xBB),
+                AccountBalanceInterval::closed_open(Lovelace(2), Lovelace(3))
+            ),
+        ]
+    );
+    // The largest coin.
+    assert_eq!(
+        intervals(6),
+        vec![(
+            account(0xE0, 0xAA),
+            AccountBalanceInterval::at_least(Lovelace(u64::MAX))
+        )]
+    );
+}
+
+/// Two bodies cardano-cli 11.7.0.0 refuses (`dijkstra transaction txid`), and its words:
+///
+/// * a key that is a credential record `[0, hash]`: `DeserialiseFailure 50 "expected string"`;
+/// * an interval `[null, null]`: `DeserialiseFailure 84 "An error occured while decoding
+///   AccountBalanceInterval.\nError: Both interval bounds cannot be nil."`.
+#[test]
+fn what_cardano_cli_refuses_in_key_26_is_refused() {
+    let head = "83a400d901028182582011111111111111111111111111111111\
+                111111111111111111111111111111110001800200181a";
+    let aa = "aa".repeat(28);
+    for (tx, why) in [
+        (
+            format!("{head}a18200581c{aa}820109a0f6"),
+            "a credential record as the key",
+        ),
+        (format!("{head}a1581de0{aa}82f6f6a0f6"), "both bounds null"),
+    ] {
+        let bytes = hex::decode(&tx).unwrap();
+        assert!(decode_transaction(7, &bytes).is_err(), "{why} is taken");
+    }
 }
