@@ -7762,26 +7762,21 @@ impl Node {
                 //
                 // Haskell kills the ChainSync client thread with the
                 // `DensityTooLow` exception, which tears the whole peer
-                // connection down and removes its handle. Equivalent here:
-                // record a failure (governor cooldown / forget-threshold
-                // accounting) and run the full lifecycle demotion — closes
-                // every connection to the peer, cancels its protocol tasks
-                // (the ChainSync task's drop guard deregisters it from the
-                // genesis peer registry) and drops its candidate state.
-                Some(crate::gsm::GddAction::DisconnectPeer(addr)) = async {
+                // connection down and removes its handle. Here the same comes as
+                // a message: the peer may have connected again meanwhile, so
+                // nothing is done unless the connection that was judged is
+                // still there.
+                Some(crate::gsm::GddAction::DisconnectPeer(addr, number)) = async {
                     match gdd_action_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
                 }, if loe_gdd_enabled => {
-                    warn!(%addr, "GDD: density too low — disconnecting peer");
-                    self.metrics.record_gdd_disconnect();
                     let mut pm = peer_manager.write().await;
-                    pm.peer_failed(&addr);
                     if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                        if let Err(e) = lifecycle.disconnect_failed(addr, &mut pm).await {
-                            // Not connected any more — bookkeeping only.
-                            debug!(%addr, error = %e, "GDD disconnect: no live connection");
+                        if lifecycle.fail_connection(addr, number, &mut pm).await {
+                            warn!(%addr, "GDD: density too low — disconnected peer");
+                            self.metrics.record_gdd_disconnect();
                         }
                     }
                     self.update_peer_metrics(&pm);

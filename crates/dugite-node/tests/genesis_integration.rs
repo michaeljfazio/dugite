@@ -300,7 +300,7 @@ async fn gdd_actor_disconnects_sparse_fork_peer() {
         .expect("a GDD verdict")
         .expect("channel open");
     match action {
-        GddAction::DisconnectPeer(a) => {
+        GddAction::DisconnectPeer(a, _) => {
             assert_eq!(a, addr(2), "the sparse-fork peer is disconnected")
         }
     }

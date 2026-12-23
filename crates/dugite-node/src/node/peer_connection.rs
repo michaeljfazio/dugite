@@ -30,7 +30,6 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -515,22 +514,7 @@ pub enum ClientProtocolOutcome {
     Failed(String),
 }
 
-/// Tells one connection from every other of this run. A `ConnectionId` does not:
-/// a peer that dials from its listening port connects again with the same
-/// addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectionNumber(u64);
-
-impl ConnectionNumber {
-    /// Of a block that no connection delivered.
-    #[cfg(test)]
-    pub const NONE: Self = Self(0);
-
-    fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
+pub use crate::connection_number::ConnectionNumber;
 
 /// Run a task of the connection with `addr`. A panic in it is logged, and `None`
 /// is returned.

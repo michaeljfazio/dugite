@@ -59,6 +59,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::connection_number::ConnectionNumber;
 use dugite_network::codec::Point;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -200,8 +201,9 @@ pub struct GsmSnapshot {
 /// Actions the GSM actor emits for the peer manager to execute.
 #[derive(Debug)]
 pub enum GddAction {
-    /// Disconnect this peer — GDD determined it is on a sparse chain.
-    DisconnectPeer(SocketAddr),
+    /// Disconnect this peer — GDD determined that it is on a sparse chain, on this
+    /// connection. The peer may have another one by the time this is read.
+    DisconnectPeer(SocketAddr, ConnectionNumber),
 }
 
 // ── Configuration ───────────────────────────────────────────────────────────
@@ -934,16 +936,20 @@ impl Governor {
             "GDD: disconnecting peers with insufficient chain density"
         );
         for addr in losers {
+            // The state that was judged, not one that the peer has by now.
+            let Some((_, judged)) = peers.iter().find(|(a, _)| *a == addr) else {
+                continue;
+            };
             if self
                 .action_tx
-                .send(GddAction::DisconnectPeer(addr))
+                .send(GddAction::DisconnectPeer(addr, judged.connection()))
                 .await
                 .is_err()
             {
                 warn!("GSM actor: action channel closed, stopping GDD");
                 return Err(ActionsClosed);
             }
-            self.registry.deregister(&addr);
+            self.registry.deregister_state(&addr, judged);
         }
         Ok(true)
     }
@@ -2012,7 +2018,10 @@ mod tests {
         // peer serves k+1 = 4 more blocks in the window; the sparse peer
         // serves one block on a different fork and goes idle.
         let dense = h.registry.register(taddr(1), FragAnchor::Origin);
-        let sparse = h.registry.register(taddr(2), FragAnchor::Origin);
+        let connection = ConnectionNumber::next();
+        let sparse = h
+            .registry
+            .register_on(connection, taddr(2), FragAnchor::Origin);
         for st in [&dense, &sparse] {
             st.on_roll_forward(FragEntry {
                 slot: 1,
@@ -2047,7 +2056,9 @@ mod tests {
             .expect("GDD verdict within 2s")
             .expect("channel open");
         match action {
-            GddAction::DisconnectPeer(addr) => assert_eq!(addr, taddr(2)),
+            GddAction::DisconnectPeer(addr, number) => {
+                assert_eq!((addr, number), (taddr(2), connection))
+            }
         }
 
         // The published LoE fragment is the shared prefix: exactly the one

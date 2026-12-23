@@ -956,6 +956,36 @@ async fn a_report_after_the_sweep_of_a_peer_lost_in_a_demotion_counts_no_failure
     assert_eq!(us.failures_of(addr), 0);
 }
 
+/// The density rule's verdict is about the connection whose headers it saw. A peer
+/// that has connected again before the verdict is read keeps its new connection, and
+/// the end of the old one stays its only failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_on_the_density_is_about_a_connection_that_lives() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    let judged = us.registry.get(&addr).unwrap().connection();
+    assert_eq!(us.lc.connection_numbers(addr), [judged]);
+
+    remote.conn.shutdown().await;
+    us.settle(addr).await;
+    us.sweep().await;
+    assert!(!us.lc.has_connection(&addr));
+    let ((_, new), (_, ours)) = Us::connect().await;
+    us.lc
+        .register_inbound_connection(addr, ours, 1.0, &mut us.pm)
+        .await
+        .unwrap();
+    let failures = us.failures_of(addr);
+    assert!(!us.lc.fail_connection(addr, judged, &mut us.pm).await);
+    assert!(new.is_alive() && us.lc.has_connection(&addr));
+    assert_eq!(us.failures_of(addr), failures);
+
+    let number = us.lc.connection_numbers(addr)[0];
+    assert!(us.lc.fail_connection(addr, number, &mut us.pm).await);
+    assert!(!us.lc.has_connection(&addr));
+}
+
 /// The same loss without a demotion is one failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hot_peer_that_hangs_up_counts_one_failure() {

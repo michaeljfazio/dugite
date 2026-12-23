@@ -45,6 +45,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::connection_number::ConnectionNumber;
+
 /// `WithOrigin SlotNo` — a slot that may be the pre-genesis origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)] // governor-side readers land with the LoE/GDD rewrite (T2/T3)
@@ -208,16 +210,29 @@ pub struct PeerChainState {
     /// `None` until the peer first speaks (Haskell `SNothing`; GDD Gate 0
     /// excludes such peers entirely).
     latest_slot: Mutex<Option<WithOrigin>>,
+    /// The connection whose client keeps this state.
+    connection: ConnectionNumber,
 }
 
 #[allow(dead_code)] // governor-side readers land with the LoE/GDD rewrite (T2/T3)
 impl PeerChainState {
+    #[cfg(test)]
     fn new(anchor: FragAnchor) -> Self {
+        Self::on(ConnectionNumber::NONE, anchor)
+    }
+
+    fn on(connection: ConnectionNumber, anchor: FragAnchor) -> Self {
         PeerChainState {
+            connection,
             fragment: Mutex::new(CandidateFragment::new(anchor)),
             idling: AtomicBool::new(false),
             latest_slot: Mutex::new(None),
         }
+    }
+
+    /// The connection whose client keeps this state.
+    pub fn connection(&self) -> ConnectionNumber {
+        self.connection
     }
 
     /// Start the fragment at an intersection, or at a rollback point before it. Its
@@ -376,11 +391,15 @@ pub struct Registration {
 
 impl Registration {
     /// With no intersection yet.
-    pub fn new(registry: &Arc<PeerStateRegistry>, addr: SocketAddr) -> Self {
+    pub fn new(
+        registry: &Arc<PeerStateRegistry>,
+        addr: SocketAddr,
+        connection: ConnectionNumber,
+    ) -> Self {
         Self {
             registry: registry.clone(),
             addr,
-            state: registry.register(addr, FragAnchor::Origin),
+            state: registry.register_on(connection, addr, FragAnchor::Origin),
         }
     }
 }
@@ -389,15 +408,18 @@ impl Drop for Registration {
     fn drop(&mut self) {
         // Dropped as a client unwinds: a second panic would abort the process
         // before the node can stop in order (see `is_poisoned`).
-        let Ok(mut peers) = self.registry.peers.write() else {
-            return;
-        };
-        if peers
-            .get(&self.addr)
-            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
-        {
-            peers.remove(&self.addr);
+        if let Ok(mut peers) = self.registry.peers.write() {
+            remove_state(&mut peers, &self.addr, &self.state);
         }
+    }
+}
+
+type States = HashMap<SocketAddr, Arc<PeerChainState>>;
+
+/// Remove `state`, but not one that the peer's next client has put in its place.
+fn remove_state(peers: &mut States, addr: &SocketAddr, state: &Arc<PeerChainState>) {
+    if peers.get(addr).is_some_and(|now| Arc::ptr_eq(now, state)) {
+        peers.remove(addr);
     }
 }
 
@@ -405,7 +427,7 @@ impl Drop for Registration {
 /// `ChainSyncClientHandleCollection`'s map half).
 #[derive(Debug, Default)]
 pub struct PeerStateRegistry {
-    peers: RwLock<HashMap<SocketAddr, Arc<PeerChainState>>>,
+    peers: RwLock<States>,
 }
 
 #[allow(dead_code)] // governor-side readers land with the LoE/GDD rewrite (T2/T3)
@@ -414,10 +436,20 @@ impl PeerStateRegistry {
         Arc::new(Self::default())
     }
 
+    /// Register a peer without a connection, as tests do.
+    pub fn register(&self, addr: SocketAddr, anchor: FragAnchor) -> Arc<PeerChainState> {
+        self.register_on(ConnectionNumber::NONE, addr, anchor)
+    }
+
     /// Register a peer at its negotiated intersection. Replaces any previous
     /// state for the address (reconnect).
-    pub fn register(&self, addr: SocketAddr, anchor: FragAnchor) -> Arc<PeerChainState> {
-        let state = Arc::new(PeerChainState::new(anchor));
+    pub fn register_on(
+        &self,
+        connection: ConnectionNumber,
+        addr: SocketAddr,
+        anchor: FragAnchor,
+    ) -> Arc<PeerChainState> {
+        let state = Arc::new(PeerChainState::on(connection, anchor));
         self.peers
             .write()
             .expect("registry lock")
@@ -430,6 +462,12 @@ impl PeerStateRegistry {
         self.peers.write().expect("registry lock").remove(addr);
     }
 
+    /// Remove this state of a peer, unless the peer has connected again and has
+    /// another one.
+    pub fn deregister_state(&self, addr: &SocketAddr, state: &Arc<PeerChainState>) {
+        remove_state(&mut self.peers.write().expect("registry lock"), addr, state);
+    }
+
     /// Whether a client panicked while it changed the state all clients share.
     /// Every use of it panics from then on, so the node has to stop.
     pub fn is_poisoned(&self) -> bool {
@@ -440,7 +478,8 @@ impl PeerStateRegistry {
     /// registration as it unwinds.
     #[cfg(test)]
     pub(crate) fn poison_for_test(self: &Arc<Self>) {
-        let client = Registration::new(self, "127.0.0.1:1".parse().unwrap());
+        let client =
+            Registration::new(self, "127.0.0.1:1".parse().unwrap(), ConnectionNumber::NONE);
         let ended = std::thread::spawn(move || {
             let client = client;
             let _peers = client.registry.peers.write();
@@ -638,8 +677,10 @@ mod tests {
     #[test]
     fn a_late_end_leaves_the_state_of_the_next_client() {
         let reg = PeerStateRegistry::new();
-        let old = Registration::new(&reg, addr(1));
-        let new = Registration::new(&reg, addr(1));
+        let old = Registration::new(&reg, addr(1), ConnectionNumber::NONE);
+        let new = Registration::new(&reg, addr(1), ConnectionNumber::NONE);
+        reg.deregister_state(&addr(1), &old.state);
+        assert!(Arc::ptr_eq(&reg.get(&addr(1)).unwrap(), &new.state));
         drop(old);
         let kept = reg.get(&addr(1)).expect("the new client's state");
         assert!(Arc::ptr_eq(&kept, &new.state));
