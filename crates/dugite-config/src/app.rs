@@ -654,6 +654,7 @@ impl App {
             return;
         }
         self.send_sighup(pid as i32);
+        self.add_warning();
     }
 
     /// Persist the current config to disk; report success via `feedback`.

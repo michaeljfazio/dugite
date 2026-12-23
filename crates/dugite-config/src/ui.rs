@@ -98,7 +98,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     );
 
     // Vertical split: header | [search bar] | body | [message] | footer.
-    let message = message_height(app, area.width);
+    let lines = message_lines(app, area);
+    let message = lines.len() as u16;
     let rows = if app.search_active {
         Layout::default()
             .direction(Direction::Vertical)
@@ -134,7 +135,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_search_bar(frame, app, search_area);
     }
     draw_body(frame, app, body_area);
-    draw_message(frame, app, message_area);
+    draw_message(frame, &lines, message_area);
     draw_footer(frame, app, footer_area);
 
     // Overlays rendered last (highest z-order).
@@ -149,24 +150,63 @@ pub fn draw(frame: &mut Frame, app: &App) {
 // Message
 // ---------------------------------------------------------------------------
 
-/// The rows the message needs: none without one, and one to spare for the
-/// breaks between words when it takes more than one.
-fn message_height(app: &App, width: u16) -> u16 {
-    let length = app.feedback.as_ref().map_or(0, |m| m.chars().count());
-    match length.div_ceil(width.max(1) as usize) {
-        rows @ (0 | 1) => rows as u16,
-        rows => (rows as u16).saturating_add(1).min(6),
+/// The most rows the message takes from the body.
+const MESSAGE_ROWS: u16 = 6;
+
+/// The message as the rows to draw, at most [`MESSAGE_ROWS`] of them and, on a
+/// short terminal, fewer so that some of the body stays. A message that does
+/// not fit keeps its first row and its end: that is where a refused save says
+/// why, after the path of the file.
+fn message_lines(app: &App, area: Rect) -> Vec<String> {
+    let Some(message) = &app.feedback else {
+        return Vec::new();
+    };
+    // Header, footer and three rows of body.
+    let most = area.height.saturating_sub(5).clamp(1, MESSAGE_ROWS) as usize;
+    let mut lines = wrap(message, area.width.max(1) as usize);
+    if lines.len() > most {
+        let tail = lines.split_off(lines.len() - most.saturating_sub(2).max(1));
+        lines.truncate(most.saturating_sub(tail.len() + 1));
+        if most > tail.len() {
+            lines.push("...".to_string());
+        }
+        lines.extend(tail);
     }
+    lines
+}
+
+/// `text` broken between words into rows of at most `width` columns; a word
+/// wider than a row is broken where the row ends.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let columns = |s: &str| Line::raw(s).width();
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("never empty");
+        if !line.is_empty() && columns(line) + 1 + columns(word) <= width {
+            line.push(' ');
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(String::new());
+        }
+        for c in word.chars() {
+            let line = lines.last_mut().expect("never empty");
+            line.push(c);
+            if columns(line) > width && line.chars().count() > 1 {
+                line.pop();
+                lines.push(c.to_string());
+            }
+        }
+    }
+    lines
 }
 
 /// The outcome of the last key, such as why a save was refused.
-fn draw_message(frame: &mut Frame, app: &App, area: Rect) {
-    if let Some(message) = &app.feedback {
-        let message = Paragraph::new(message.as_str())
-            .wrap(Wrap { trim: true })
-            .style(Style::default().bg(C_BG).fg(C_HINT));
-        frame.render_widget(message, area);
-    }
+fn draw_message(frame: &mut Frame, lines: &[String], area: Rect) {
+    let text: Vec<Line> = lines.iter().map(|l| Line::raw(l.as_str())).collect();
+    let message = Paragraph::new(text).style(Style::default().bg(C_BG).fg(C_HINT));
+    frame.render_widget(message, area);
 }
 
 // ---------------------------------------------------------------------------
