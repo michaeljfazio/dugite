@@ -877,7 +877,7 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
         ),
         (
             vec!["pool-params", id, two, id, one],
-            format!("8211d9010282581c{one}581c{two}"),
+            format!("821381d9010282581c{one}581c{two}"),
         ),
         (
             vec!["stake-snapshot", id, one],
@@ -906,13 +906,28 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
     }
 }
 
-/// `fixtures/n2c_small_replies.json`: what cardano-cli 11.7.0.0 (`latest query ..`) printed for
-/// a reply, or `null` where it printed nothing and exited 1. dugite-cli does the same: a reply
-/// it cannot read is never printed as 0, as an empty text or as `DefaultNo`.
+/// `fixtures/n2c_small_replies.json`: a reply that cannot be read is never printed as 0, as an
+/// empty text or as `DefaultNo`.
 #[test]
 fn small_queries_print_what_cardano_cli_prints() {
-    let cases: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/n2c_small_replies.json")).unwrap();
+    let small = include_str!("fixtures/n2c_small_replies.json");
+    assert_eq!(prints_what_cardano_cli_prints(small), (12, 13));
+}
+
+/// `fixtures/n2c_gov_replies.json`: every kind of governance action, vote, relay and future
+/// parameters, lists and maps of 24 entries (without a length), and replies with a value the
+/// ledger cannot hold or a key twice.
+#[test]
+fn governance_and_pool_queries_print_what_cardano_cli_prints() {
+    let gov = include_str!("fixtures/n2c_gov_replies.json");
+    assert_eq!(prints_what_cardano_cli_prints(gov), (22, 48));
+}
+
+/// The cases hold what cardano-cli 11.7.0.0 (`latest query ..`) printed for a reply, or `null`
+/// where it printed nothing and exited 1, and dugite-cli must do the same. Returns how many
+/// were printed and how many refused.
+fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
+    let cases: serde_json::Value = serde_json::from_str(cases).unwrap();
     let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
     let (mut printed, mut refused) = (0, 0);
     for case in cases.as_array().unwrap() {
@@ -948,7 +963,7 @@ fn small_queries_print_what_cardano_cli_prints() {
             }
         }
     }
-    assert_eq!((printed, refused), (12, 13));
+    (printed, refused)
 }
 
 /// cardano-cli 11.7.0.0 refuses each of these command lines, before it opens the socket: it

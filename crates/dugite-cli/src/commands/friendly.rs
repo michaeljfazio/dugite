@@ -69,7 +69,7 @@ fn write_json(value: &Value, indent: usize, out: &mut String) {
 
 /// aeson's string escaping: `"`, `\`, `\n`, `\r`, `\t`, `\b`, `\f`, and
 /// other control characters as `\u00xx`; everything else verbatim (UTF-8).
-fn json_string(s: &str) -> String {
+pub(super) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

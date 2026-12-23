@@ -6,6 +6,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 |---|---|
 | `kes_period_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `stake_address_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
+| `n2c_gov_replies.json` | `query_n2c_commands.rs` |
 | `key_types/cardano-cli-11.7.json` | `key_types.rs` |
 | `script_data/cardano-cli-11.7.json` | `script_data.rs`, `datum_bytes.rs` |
 | `tx_outs/cardano-cli-11.7.json` | `tx_outs.rs` |
@@ -35,6 +36,8 @@ No node ran. The replies are made by hand from the ledger's encodings (`GenesisC
 cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply in a CBOR tag 24. dugite-cli sends the plain query, so the files hold the plain query and reply, with the same bytes inside.
 
 `stdout`, `exit` and `out_file` are cardano-cli's own. `error` is its message without the call stack and the usage text.
+
+`n2c_gov_replies.json` is made the same way, for `gov-state`, `ratify-state`, `proposals`, `future-pparams`, `drep-state`, `pool-state` and `pool-params`: a list of the command's `args`, the plain `query`, the whole `reply` (`MsgResult`) and `stdout`, `null` where cardano-cli printed nothing and exited 1.
 
 ## The files without a node
 

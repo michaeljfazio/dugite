@@ -19731,8 +19731,12 @@ mod tests {
                     action_index: u32::from(i),
                 })
                 .collect();
+            // A ledger without a constitution has the default one, an empty URL and a hash of
+            // zeros, which the snapshot of a node fills in.
+            let mut gov = GovStateSnapshot::default();
+            gov.enact_state.constitution_hash = vec![0; 32];
             crate::node::n2c_query::encode_query_result(&QueryResult::RatifyState {
-                gov: Box::new(GovStateSnapshot::default()),
+                gov: Box::new(gov),
                 enacted,
                 expired,
                 delayed: true,

@@ -275,21 +275,28 @@ fn query_against_a_dijkstra_node_reads_a_plutus_v4_reference_script() {
 /// `dugite-node`'s encoder by `n2c_ratify_reply_fixtures_are_the_node_encoders_output`, so a
 /// layout drift between the node and this reader fails one of the two tests. `rsEnacted` and
 /// `rsExpired` are written by `encodeSeq` / `encodeSet`: indefinite above 23 elements.
+/// cardano-cli 11.7.0.0 prints these replies.
 #[test]
 fn query_ratify_state_reads_the_nodes_reply_at_every_size() {
     for (name, enacted, expired) in [("small", 2u8, 3u8), ("indefinite", 24, 24)] {
         let stdout = run_cli(fixture_in("n2c_ratify_replies", name), &["ratify-state"]);
-        let lines: Vec<&str> = stdout.lines().collect();
-        let mut want = vec![
-            "Ratification State".to_string(),
-            "==================".to_string(),
-            format!("Enacted proposals: {enacted}"),
-        ];
-        want.extend((1..=enacted).map(|i| format!("  {}#0", hex::encode([i; 32]))));
-        want.push(format!("Expired proposals: {expired}"));
+        let state: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let enacted_ids: Vec<_> = state["enactedGovActions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["actionId"].clone())
+            .collect();
+        let id = |byte: u8, ix: u8| serde_json::json!({"govActionIx": ix, "txId": hex::encode([byte; 32])});
+        let want: Vec<_> = (1..=enacted).map(|i| id(i, 0)).collect();
+        assert_eq!(enacted_ids, want, "{name}");
         // Written ascending by (TxId, ix), whatever order the node held them in.
-        want.extend((1..=expired).map(|i| format!("  {}#{i}", hex::encode([0x80 + i; 32]))));
-        want.push("Delayed:           true".to_string());
-        assert_eq!(lines, want, "{name}");
+        let want: Vec<_> = (1..=expired).map(|i| id(0x80 + i, i)).collect();
+        assert_eq!(
+            state["expiredGovActions"],
+            serde_json::json!(want),
+            "{name}"
+        );
+        assert_eq!(state["ratificationDelayed"], true, "{name}");
     }
 }
