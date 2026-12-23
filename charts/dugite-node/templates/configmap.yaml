@@ -4,10 +4,14 @@
   (copies of config/<network>/, held equal by test). The topology names the snapshot
   relative to itself (`peerSnapshotFile`), so the snapshot is mounted beside it. A topology
   value that is set replaces that key of the shipped topology; unset values change nothing.
+  `bootstrapPeers: false` takes the key out: null cannot, it is an unset value.
 */}}
 {{- $name := .Values.network.name -}}
 {{- $topo := (.Files.Get (printf "files/%s-topology.json" $name)) | fromJson -}}
-{{- if not (kindIs "invalid" .Values.topology.bootstrapPeers) -}}{{- $_ := set $topo "bootstrapPeers" .Values.topology.bootstrapPeers -}}{{- end -}}
+{{- if kindIs "bool" .Values.topology.bootstrapPeers -}}
+{{- if .Values.topology.bootstrapPeers -}}{{- fail "topology.bootstrapPeers is a list of {address, port}, false for none, or null for the release's" -}}{{- end -}}
+{{- $_ := unset $topo "bootstrapPeers" -}}
+{{- else if not (kindIs "invalid" .Values.topology.bootstrapPeers) -}}{{- $_ := set $topo "bootstrapPeers" .Values.topology.bootstrapPeers -}}{{- end -}}
 {{- if not (kindIs "invalid" .Values.topology.localRoots) -}}{{- $_ := set $topo "localRoots" .Values.topology.localRoots -}}{{- end -}}
 {{- if not (kindIs "invalid" .Values.topology.publicRoots) -}}{{- $_ := set $topo "publicRoots" .Values.topology.publicRoots -}}{{- end -}}
 {{- if not (kindIs "invalid" .Values.topology.useLedgerAfterSlot) -}}{{- $_ := set $topo "useLedgerAfterSlot" (.Values.topology.useLedgerAfterSlot | int64) -}}{{- end -}}

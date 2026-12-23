@@ -9,7 +9,7 @@
     {
       "accessPoints": [],
       "advertise": false,
-      "trustable": false,
+      "trustable": true,
       "valency": 1
     }
   ],

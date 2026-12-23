@@ -97,9 +97,12 @@ topology:
   # The base is cardano-node 11.2.4's topology for `network.name`, with its peer snapshot
   # (`peerSnapshotFile`, mounted beside the topology). A key set below replaces that key;
   # null leaves the release's value.
-  # -- Bootstrap peers (list of {address, port}). null = the release's.
+  # -- Bootstrap peers (list of {address, port}). null = the release's, false = none.
+  # A producer behind your relays: false, with the relays below as `trustable: true`.
+  # In Praos mode a node with bootstrap peers connects only to those and to trustable
+  # local roots while its chain is too old.
   bootstrapPeers: null
-  # -- Local roots (e.g., your own block producer). null = the release's (one empty group).
+  # -- Local roots (your own block producer, or a producer's relays). null = the release's (one empty group).
   localRoots: null
   #  - accessPoints:
   #      - address: producer.internal

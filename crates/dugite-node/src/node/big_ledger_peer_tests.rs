@@ -2085,6 +2085,16 @@ fn topology_notices(
     producer: bool,
     genesis: bool,
 ) -> String {
+    let mut topology = topology_with(closed_loopback_addr(), None, use_ledger_after);
+    if !snapshot {
+        topology = topology.replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
+        assert!(!topology.contains("peerSnapshotFile"), "{topology}");
+    }
+    notices_of(topology, producer, genesis)
+}
+
+/// The INFO-and-above log of `Topology::log_notices` for this topology file.
+fn notices_of(topology: String, producer: bool, genesis: bool) -> String {
     let buf = LogBuf::default();
     let out = buf.clone();
     with_hang_guard("topology_notices", move || async move {
@@ -2098,14 +2108,8 @@ fn topology_notices(
         tracing::callsite::rebuild_interest_cache();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topology.json");
-        let mut topology = topology_with(closed_loopback_addr(), None, use_ledger_after);
-        if !snapshot {
-            topology = topology.replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
-            assert!(!topology.contains("peerSnapshotFile"), "{topology}");
-        }
         std::fs::write(&path, topology).unwrap();
         let topology = Topology::load(&path).expect("a valid topology");
-        assert_eq!(topology.peer_snapshot_file.is_some(), snapshot);
         topology.log_notices(genesis, producer);
     });
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
@@ -2167,6 +2171,51 @@ fn the_topology_notices_are_cardano_nodes() {
         for (line, (level, notice)) in lines.iter().zip(expected) {
             assert!(line.contains(&format!(" {level} ")), "{context}");
             assert!(line.ends_with(&format!("{PREFIX}{notice}")), "{context}");
+        }
+    }
+}
+
+/// A block producer with `bootstrapPeers` is told which of its local roots it will not
+/// connect to while its chain is too old: those that are not `trustable`. Nobody else is.
+#[test]
+fn a_producer_is_told_which_relays_it_drops_when_it_is_behind() {
+    const WARNING: &str = "This block producer will not connect to these local roots";
+    let point = |host: &str| serde_json::json!([ { "address": host, "port": 3001 } ]);
+    let group = |hosts: serde_json::Value, trustable: bool| {
+        serde_json::json!({
+            "accessPoints": hosts, "advertise": false, "trustable": trustable, "valency": 1
+        })
+    };
+    let topology = |bootstrap: serde_json::Value, trustable: bool| {
+        serde_json::json!({
+            "bootstrapPeers": bootstrap,
+            "localRoots": [
+                group(point("relay.example"), trustable),
+                group(point("trusted.example"), true),
+                group(serde_json::json!([]), false),
+            ],
+            "publicRoots": [],
+            "useLedgerAfterSlot": -1
+        })
+        .to_string()
+    };
+    let (some, none) = (point("bootstrap.example"), serde_json::Value::Null);
+    let empty = serde_json::json!([]);
+    for (bootstrap, trustable, producer, genesis, warned) in [
+        (&some, false, true, false, true),
+        (&empty, false, true, false, true),
+        (&some, true, true, false, false),
+        (&none, false, true, false, false),
+        (&some, false, false, false, false),
+        (&some, false, true, true, false),
+    ] {
+        let log = notices_of(topology(bootstrap.clone(), trustable), producer, genesis);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(WARNING)).collect();
+        assert_eq!(lines.len(), usize::from(warned), "{log}");
+        for line in lines {
+            assert!(line.contains(" WARN "), "{line}");
+            assert!(line.contains("relay.example:3001"), "{line}");
+            assert!(!line.contains("trusted.example"), "{line}");
         }
     }
 }
