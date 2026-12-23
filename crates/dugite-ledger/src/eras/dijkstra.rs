@@ -122,8 +122,12 @@ use std::collections::HashSet;
 use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
 use dugite_primitives::time::EpochNo;
-use dugite_primitives::transaction::{Certificate, Transaction};
+use dugite_primitives::transaction::{
+    AccountBalanceInterval, Certificate, Transaction, TransactionBody,
+};
+use dugite_primitives::value::Lovelace;
 
 use super::common;
 use super::conway::ConwayRules;
@@ -283,7 +287,9 @@ impl EraRules for DijkstraRules {
         let sub_diff = if !tx.body.sub_transactions.is_empty() {
             Some(apply_sub_transactions(tx, ctx, utxo, certs, gov, epochs)?)
         } else {
-            check_top_level_intervals(tx, certs, certs, ctx)?;
+            let accounts = &certs.reward_accounts;
+            check_top_level_intervals(&tx.body, accounts, accounts, ctx.node_network)
+                .map_err(LedgerError::InvalidTransaction)?;
             None
         };
 
@@ -995,11 +1001,12 @@ fn apply_sub_transactions(
         // (`Rules/SubEntities.hs` L260, L328-330).
         check_account_balance_intervals(
             &envelope.body.account_balance_intervals,
-            &working_certs,
+            &working_certs.reward_accounts,
             ctx.node_network,
             "Sub",
             "",
-        )?;
+        )
+        .map_err(LedgerError::InvalidTransaction)?;
 
         // SubInvalidWitnessesUTXOW: cryptographic signature verification.
         for w in &sub.witness_set.vkey_witnesses {
@@ -1327,7 +1334,13 @@ fn apply_sub_transactions(
     // ENTITIES of the parent follows SUBLEDGERS and comes before its UTXOW
     // (`Rules/Ledger.hs` L404-486). `certs` is still the state before the
     // sub-transactions, and nothing is committed yet: a refusal leaves no trace.
-    check_top_level_intervals(tx, certs, &working_certs, ctx)?;
+    check_top_level_intervals(
+        &tx.body,
+        &certs.reward_accounts,
+        &working_certs.reward_accounts,
+        ctx.node_network,
+    )
+    .map_err(LedgerError::InvalidTransaction)?;
 
     // The parent's own UTXO runs after SUBLEDGERS, against the accumulator
     // (#1497). cardano-ledger a88b60bdcf32, `Rules/Utxo.hs:395-396`:
@@ -2218,35 +2231,28 @@ fn check_guard_witnesses(
 ///
 /// ENTITIES only runs for a phase-2-valid transaction (`Rules/Ledger.hs` L423). So does this:
 /// block application sends the others to [`EraRules::apply_invalid_tx`].
-fn check_top_level_intervals(
-    tx: &Transaction,
-    original: &CertSubState,
-    after_subs: &CertSubState,
-    ctx: &RuleContext,
-) -> Result<(), LedgerError> {
-    let body = &tx.body;
-    let network = ctx.node_network;
+pub(crate) fn check_top_level_intervals(
+    body: &TransactionBody,
+    original: &imbl::HashMap<Hash32, Lovelace>,
+    after_subs: &imbl::HashMap<Hash32, Lovelace>,
+    node_network: Option<NetworkId>,
+) -> Result<(), String> {
     let current = check_account_balance_intervals(
         &body.account_balance_intervals,
         after_subs,
-        network,
+        node_network,
         "",
         "",
     );
     let starting = check_account_balance_intervals(
         &body.starting_account_balance_intervals,
         original,
-        network,
+        node_network,
         "",
         "Starting",
     );
     match (current, starting) {
-        (
-            Err(LedgerError::InvalidTransaction(current)),
-            Err(LedgerError::InvalidTransaction(starting)),
-        ) => Err(LedgerError::InvalidTransaction(format!(
-            "{current}; {starting}"
-        ))),
+        (Err(current), Err(starting)) => Err(format!("{current}; {starting}")),
         (current, starting) => current.and(starting),
     }
 }
@@ -2286,16 +2292,16 @@ fn check_top_level_intervals(
 /// The key is the raw `AccountAddress`, which the decoder only admits well-formed (29 bytes,
 /// header `E0`/`E1`/`F0`/`F1`). A key that is not one is an in-memory construction Haskell
 /// cannot represent, and is refused first.
-fn check_account_balance_intervals(
-    intervals: &[(
-        Vec<u8>,
-        dugite_primitives::transaction::AccountBalanceInterval,
-    )],
-    certs: &CertSubState,
-    node_network: Option<dugite_primitives::network::NetworkId>,
+///
+/// Block application runs this in the era rules, and the validation of a single transaction
+/// (the mempool's and the forger's) through `ValidationError::AccountBalanceIntervalsNotMet`.
+pub(crate) fn check_account_balance_intervals(
+    intervals: &[(Vec<u8>, AccountBalanceInterval)],
+    accounts: &imbl::HashMap<Hash32, Lovelace>,
+    node_network: Option<NetworkId>,
     prefix: &str,
     which: &str,
-) -> Result<(), LedgerError> {
+) -> Result<(), String> {
     // `Ord AccountAddress`: network, then the credential, a script before a key.
     fn ledger_order(acct: &[u8]) -> (u8, u8, &[u8]) {
         let header = acct[0];
@@ -2308,25 +2314,21 @@ fn check_account_balance_intervals(
 
     let mut wrong_network: Vec<&[u8]> = Vec::new();
     let mut missing: Vec<&[u8]> = Vec::new();
-    let mut outside: Vec<(
-        &[u8],
-        u64,
-        &dugite_primitives::transaction::AccountBalanceInterval,
-    )> = Vec::new();
+    let mut outside: Vec<(&[u8], u64, &AccountBalanceInterval)> = Vec::new();
 
     for (acct, interval) in intervals {
         let key = reward_account_bytes_to_typed_hash32(acct).ok_or_else(|| {
-            LedgerError::InvalidTransaction(format!(
+            format!(
                 "account_balance_intervals: key is not an account address ({} bytes)",
                 acct.len()
-            ))
+            )
         })?;
         // Bit 0 of the header is the network: 0 testnet, 1 mainnet.
         if node_network.is_some_and(|network| acct[0] & 0x01 != network.to_u8()) {
             wrong_network.push(acct);
             continue;
         }
-        match certs.reward_accounts.get(&key) {
+        match accounts.get(&key) {
             None => missing.push(acct),
             Some(balance) if !interval.contains(*balance) => {
                 outside.push((acct, balance.0, interval));
@@ -2388,7 +2390,7 @@ fn check_account_balance_intervals(
             "{prefix}BalancesOutside{which}AccountBalanceIntervals (AccountBalanceOutOfRange): {each}"
         ));
     }
-    Err(LedgerError::InvalidTransaction(failures.join("; ")))
+    Err(failures.join("; "))
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,8 +2469,6 @@ fn validate_direct_deposits_registration(
 /// Balances are `saturating_add`-ed to guard against overflow against the
 /// 2^64 lovelace cap (well above Cardano's circulating supply).
 fn apply_direct_deposits(tx: &Transaction, certs: &mut CertSubState) {
-    use dugite_primitives::value::Lovelace;
-
     let accounts = &mut certs.reward_accounts;
     for (reward_account, amount) in &tx.body.direct_deposits {
         let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) else {
