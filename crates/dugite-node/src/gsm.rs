@@ -61,6 +61,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::connection_number::ConnectionNumber;
+use crate::genesis_peer_state::{CandidateFragment, PeerChainState};
 use dugite_network::codec::Point;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -310,6 +311,41 @@ impl From<u64> for SelectionTip {
     }
 }
 
+/// Haskell's `getCandidateOverSelection` (`GsmView`), which the node answers from its
+/// current chain.
+pub trait CandidateOverSelection: Send + Sync + 'static {
+    /// Whether every one of `candidates` meets our current chain and is not better
+    /// (`WhetherCandidateIsBetter False`); `false` for `None`. They are asked for once
+    /// our chain can no longer change, as Haskell reads both in one transaction.
+    fn none_is_better(
+        &self,
+        candidates: impl FnOnce() -> Option<Vec<(SocketAddr, CandidateFragment)>> + Send,
+    ) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// Tests without a ChainDB: a candidate is better if its block number is higher.
+#[cfg(test)]
+fn none_is_longer(candidates: &[(SocketAddr, CandidateFragment)], block_no: u64) -> bool {
+    let mut heads = candidates.iter().filter_map(|(_, c)| c.entries.last());
+    heads.all(|head| head.block_no <= block_no)
+}
+
+#[cfg(test)]
+impl GenesisStateMachine {
+    /// [`Self::evaluate_with`] by [`none_is_longer`].
+    pub fn evaluate(
+        &mut self,
+        active_blp_count: usize,
+        selection: impl Into<SelectionTip>,
+        tip_age_secs: u64,
+    ) -> Option<GenesisSyncState> {
+        let selection = selection.into();
+        let candidates = self.idle_candidates();
+        let caught_up = candidates.is_some_and(|c| none_is_longer(&c, selection.block_no));
+        self.evaluate_with(active_blp_count, selection, tip_age_secs, caught_up)
+    }
+}
+
 /// See [`GenesisStateMachine::watched`].
 #[derive(Debug, Clone, Copy)]
 struct Watched {
@@ -426,13 +462,15 @@ impl GenesisStateMachine {
     /// - `active_blp_count`: number of ACTIVE (hot) big ledger peers (HAA)
     /// - `selection`: the current selection tip
     /// - `tip_age_secs`: LIVE age of the selection tip in seconds
-    pub fn evaluate(
+    /// - `caught_up`: whether `blockUntilCaughtUp` has what it waits for, that is
+    ///   [`CandidateOverSelection::none_is_better`] of [`Self::idle_candidates`]
+    pub fn evaluate_with(
         &mut self,
         active_blp_count: usize,
-        selection: impl Into<SelectionTip>,
+        selection: SelectionTip,
         tip_age_secs: u64,
+        caught_up: bool,
     ) -> Option<GenesisSyncState> {
-        let selection = selection.into();
         if !self.enabled {
             return None;
         }
@@ -463,7 +501,7 @@ impl GenesisStateMachine {
                         min = self.config.min_active_blp,
                         "Genesis: HAA lost, regressing to PreSyncing"
                     );
-                } else if self.caught_up_predicate(selection.block_no) {
+                } else if caught_up {
                     // Haskell `blockUntilCaughtUp`: at least one peer, every
                     // peer idling (MsgAwaitReply), and no candidate better
                     // than the selection. (Plus the dugite CSJ-diagnostics
@@ -541,7 +579,8 @@ impl GenesisStateMachine {
         rand::rng().random_range(0..=self.config.anti_thundering_herd_max_secs)
     }
 
-    /// The `Syncing → CaughtUp` entry predicate.
+    /// The candidates that decide the `Syncing → CaughtUp` entry. `None` when it is
+    /// out of the question: in another state, with no peer or with one that is not idle.
     ///
     /// Haskell `blockUntilCaughtUp` (GSM.hs), checked atomically:
     ///
@@ -554,31 +593,30 @@ impl GenesisStateMachine {
     /// check $ all ok candidates
     /// ```
     ///
-    /// The candidate-vs-selection comparison uses the candidate fragment
-    /// HEAD's block number against the selection tip's (the dominant,
-    /// longest-chain term of `preferAnchoredCandidate`). A candidate with
-    /// EQUAL block number that would win only on the VRF tiebreaker is
-    /// treated as not-better — the only effect is entering CaughtUp moments
-    /// before adopting that block, after which selection behaves
-    /// identically; no safety impact.
-    fn caught_up_predicate(&self, selection_block_no: u64) -> bool {
+    /// This is the first `check`; [`CandidateOverSelection`] answers the second.
+    fn idle_candidates(&self) -> Option<Vec<(SocketAddr, CandidateFragment)>> {
+        // The flags are read before the fragments, see `for_the_governor`.
+        let peers = self.idle_peers()?;
+        Some(
+            peers
+                .iter()
+                .map(|(addr, st)| (*addr, st.fragment_snapshot()))
+                .collect(),
+        )
+    }
+
+    /// All peers, if every one of them is idle and the node may be `CaughtUp`.
+    fn idle_peers(&self) -> Option<Vec<(SocketAddr, std::sync::Arc<PeerChainState>)>> {
+        if !self.enabled || self.state != GenesisSyncState::Syncing || !self.csj_gate_satisfied() {
+            return None;
+        }
         let peers = self.registry.all();
         if peers.is_empty() {
             // Haskell: `not (Map.null states)` — a node with no peers can
             // NEVER declare itself caught up.
-            return false;
+            return None;
         }
-        if !peers.iter().all(|(_, st)| st.is_idling()) {
-            return false;
-        }
-        let any_better = peers.iter().any(|(_, st)| {
-            let frag = st.fragment_snapshot();
-            frag.entries
-                .last()
-                .map(|e| e.block_no > selection_block_no)
-                .unwrap_or(false)
-        });
-        !any_better && self.csj_gate_satisfied()
+        peers.iter().all(|(_, st)| st.is_idling()).then_some(peers)
     }
 
     // ── CSJ objection tracking (diagnostics gate) ───────────────────────────
@@ -982,11 +1020,12 @@ impl Governor {
 /// at startup or on entry (`wInitial = Nothing`, L123), and in Syncing when the
 /// LoE fragment's head hash changes. Never in PreSyncing.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_gsm_actor(
+pub async fn run_gsm_actor<S: CandidateOverSelection>(
     config: GsmConfig,
     enabled: bool,
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
     chain_db: std::sync::Arc<dugite_storage::SharedChainDb>,
+    over_selection: S,
     era_history: std::sync::Arc<tokio::sync::RwLock<dugite_consensus::EraHistory>>,
     loe_out: std::sync::Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
     reselect: std::sync::Arc<ReselectSignal>,
@@ -1074,9 +1113,18 @@ pub async fn run_gsm_actor(
                             block_no: selection_block_no,
                             hash: selection_hash,
                         };
-                        if let Some(state) =
-                            gsm.evaluate(active_blp_count, selection, tip_age_secs)
-                        {
+                        // Asked first without the locks that the candidates take: during
+                        // a bulk sync a peer is always busy.
+                        let caught_up = gsm.idle_peers().is_some()
+                            && over_selection
+                                .none_is_better(|| gsm.idle_candidates())
+                                .await;
+                        if let Some(state) = gsm.evaluate_with(
+                            active_blp_count,
+                            selection,
+                            tip_age_secs,
+                            caught_up,
+                        ) {
                             let Ok(again) = governor.run(&mut gsm).await else {
                                 return;
                             };
@@ -1678,6 +1726,18 @@ mod tests {
     // same number of governor ticks, and a 2 s wait fails only if the actor
     // never gets there, whatever the CPU load.
 
+    /// The selection as the tests below state it, a block number.
+    struct UpTo(u64);
+
+    impl CandidateOverSelection for UpTo {
+        async fn none_is_better(
+            &self,
+            candidates: impl FnOnce() -> Option<Vec<(SocketAddr, CandidateFragment)>> + Send,
+        ) -> bool {
+            candidates().is_some_and(|c| none_is_longer(&c, self.0))
+        }
+    }
+
     struct ActorHarness {
         event_tx: mpsc::Sender<GsmEvent>,
         snapshot_rx: watch::Receiver<GsmSnapshot>,
@@ -1744,6 +1804,7 @@ mod tests {
             enabled,
             registry.clone(),
             chain_db,
+            UpTo(1_000),
             era_history,
             loe.clone(),
             reselect.clone(),
