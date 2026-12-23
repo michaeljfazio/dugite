@@ -4003,7 +4003,7 @@ impl ConnectionLifecycleManager {
                                 }
                             }
                             metrics_clone.inc_blockfetch_active_peers();
-                            let _fetch_guard = ActiveFetcherGuard {
+                            let fetch_guard = ActiveFetcherGuard {
                                 fetcher: active_fetcher.clone(),
                                 id: my_id,
                                 peer_slot: active_fetch_peer.clone(),
@@ -4178,9 +4178,9 @@ impl ConnectionLifecycleManager {
                                         unproductive_since_ms = None;
                                     }
                                 }
-                                // Voluntary release happened above (store(0));
-                                // reset the claim epoch so tenure is measured
-                                // per continuous hold.
+                                // The guard gives the slot up at this
+                                // `continue`; reset the claim epoch so tenure is
+                                // measured per continuous hold.
                                 claim_start_ms = None;
                                 continue;
                             }
@@ -4433,8 +4433,12 @@ impl ConnectionLifecycleManager {
                                                 unproductive_since_ms = None;
                                             }
                                         }
-                                        active_fetcher
-                                            .store(0, std::sync::atomic::Ordering::SeqCst);
+                                        // The guard gives the slot up, and with it
+                                        // the address the governor protects. A
+                                        // `store(0)` here would defeat the guard's
+                                        // compare-and-swap and leave this peer named
+                                        // as the one being fetched from, although its
+                                        // range was just declined.
                                         claim_start_ms = None;
                                         continue;
                                     }
@@ -5048,12 +5052,15 @@ impl ConnectionLifecycleManager {
                             // worker per peer + the shared `active_fetcher`
                             // atomic; releasing here every batch gives the
                             // same rotation effect.  See issue #702.
-                            let _ = active_fetcher.compare_exchange(
-                                my_id,
-                                0,
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
+                            //
+                            // Through the guard, before the yield below: it
+                            // gives up the slot and the peer's address
+                            // together. A compare-and-swap by hand here made
+                            // the guard's own fail, and the address stayed
+                            // published until another worker took the slot,
+                            // which at the tip can be a long time; the governor
+                            // protected the peer from demotion that long.
+                            drop(fetch_guard);
                             // Reset claim window: the slot was just voluntarily
                             // released. If this peer re-claims on the next tick
                             // the starvation clock starts fresh (Haskell resets
