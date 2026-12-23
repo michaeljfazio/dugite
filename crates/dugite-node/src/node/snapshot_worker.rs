@@ -342,7 +342,7 @@ mod tests {
                 backend: dugite_ledger::SnapshotBackend::DugiteMem,
                 keep: Some(crate::node::start_point::Keep {
                     floor: 2000,
-                    at_the_immutable_tip: vec![],
+                    older: vec![],
                 }),
             })
             .await

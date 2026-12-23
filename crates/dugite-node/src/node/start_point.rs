@@ -114,8 +114,6 @@ pub(crate) struct Candidate {
     /// exactly this point; check it with [`Candidate::matches`].
     pub hash: Hash32,
     pub depth: Depth,
-    /// At or below the ImmutableDB tip: on every chain the node can still select.
-    pub immutable: bool,
     /// Listed without a UTxO store snapshot at its tip, because it says it
     /// carries its own UTxOs. Once loaded it must have them.
     pub must_carry_utxos: bool,
@@ -339,8 +337,7 @@ pub(crate) fn candidates_and_passed_over(
 ) -> Vec<Candidate> {
     let tip_block_no = chain_db.get_tip().block_number.0;
     let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
-    let immutable_tip_slot = chain_db.get_immutable_tip_point().and_then(|p| p.slot());
-    let has_immutable = immutable_tip_slot.is_some();
+    let has_immutable = chain_db.get_immutable_tip_point().is_some();
     let mut out = Vec::new();
     let files = match list_ledger_snapshots(database_path) {
         Ok(files) => files,
@@ -461,7 +458,6 @@ pub(crate) fn candidates_and_passed_over(
             slot,
             hash,
             depth,
-            immutable: immutable_tip_slot.is_some_and(|tip| slot <= tip.0),
             must_carry_utxos: unpaired,
         });
     }
@@ -492,40 +488,50 @@ pub(crate) struct Keep {
     /// The slot of the start point the next restart would use: it and everything
     /// newer stay.
     pub floor: u64,
-    /// The slots of the snapshots a chain switch at the start may need: the newest one
-    /// at or below the ImmutableDB tip, and the oldest one above it. Every stored chain
-    /// connects at or above that tip, so the first is below any branch point, as in
-    /// cardano-node, whose ledger never starts above the immutable tip
-    /// (`snapshotTooRecent`, ouroboros-consensus 5.5.0.0 `LedgerDB/API.hs`). The
-    /// second takes its place once the tip has passed it. Without it every snapshot
-    /// would be pruned before the ImmutableDB tip, which trails the start point,
-    /// reached it, and the first would stay where it is for good.
-    pub at_the_immutable_tip: Vec<u64>,
+    /// The slots of the snapshots kept for a start that cannot use that one: the
+    /// newest one at or below each of two points, and the oldest one above it.
+    ///
+    /// - The ImmutableDB tip, for a chain switch at the start. Every stored chain
+    ///   connects at or above that tip, so the newest one at or below it is below any
+    ///   branch point, as in cardano-node, whose ledger never starts above the
+    ///   immutable tip (`snapshotTooRecent`, ouroboros-consensus 5.5.0.0
+    ///   `LedgerDB/API.hs`).
+    /// - One chunk below it, for a start that cuts the last chunk at damage. Without
+    ///   it the ledger would be replayed from genesis. cardano-node keeps no snapshot
+    ///   for that, but the older of its two is about a day back
+    ///   (`LedgerDB/Snapshots.hs` L645-647).
+    ///
+    /// The oldest one above takes the place of the other once the point has passed it.
+    /// Without it every snapshot would be pruned before a point, which trails the
+    /// start point, reached it, and the older one would stay where it is for good.
+    pub older: Vec<u64>,
 }
 
 impl Keep {
     fn keeps(&self, slot: u64) -> bool {
-        slot >= self.floor || self.at_the_immutable_tip.contains(&slot)
+        slot >= self.floor || self.older.contains(&slot)
     }
 }
 
-/// `None` without a start point: nothing may be pruned then.
-pub(crate) fn keep(candidates: &[Candidate]) -> Option<Keep> {
+/// `None` without a start point: nothing may be pruned then. `points` are the slots of
+/// [`Keep::older`].
+pub(crate) fn keep(candidates: &[Candidate], points: &[u64]) -> Option<Keep> {
     let floor = start_points(candidates).first()?.slot;
-    let slots = |immutable: bool| {
-        candidates
-            .iter()
-            .filter(move |c| c.immutable == immutable)
-            .map(|c| c.slot)
-    };
-    Some(Keep {
-        floor,
-        at_the_immutable_tip: slots(true)
-            .max()
-            .into_iter()
-            .chain(slots(false).min())
-            .collect(),
-    })
+    let slots = || candidates.iter().map(|c| c.slot);
+    let mut older = Vec::new();
+    for point in points {
+        older.extend(slots().filter(|slot| slot <= point).max());
+        older.extend(slots().filter(|slot| slot > point).min());
+    }
+    Some(Keep { floor, older })
+}
+
+/// The points of [`Keep::older`] for this ImmutableDB tip and `chunk` slots a chunk.
+fn points(immutable_tip: Option<SlotNo>, chunk: u64) -> Vec<u64> {
+    let tip = immutable_tip.map(|tip| tip.0);
+    tip.into_iter()
+        .chain(tip.and_then(|tip| tip.checked_sub(chunk)))
+        .collect()
 }
 
 /// [`keep`] for the database as it is now, without loading any snapshot (a file
@@ -537,13 +543,12 @@ pub(crate) fn current_keep(
     lsm: bool,
 ) -> Option<Keep> {
     let pairing = StorePairing::for_backend(lsm, &database_path.join("utxo-store"));
-    keep(&candidates(
-        database_path,
-        chain_db,
-        k,
-        &pairing,
-        &mut |_| None,
-    ))
+    let candidates = candidates(database_path, chain_db, k, &pairing, &mut |_| None);
+    let immutable_tip = chain_db.get_immutable_tip_point().and_then(|p| p.slot());
+    keep(
+        &candidates,
+        &points(immutable_tip, chain_db.immutable_chunk_slots()),
+    )
 }
 
 /// Remove the ledger snapshots, and the UTxO store snapshots, that `keep` does not
@@ -561,10 +566,9 @@ pub(crate) fn current_keep(
 /// keeping only the floor and the newest N is not such a policy: it deletes
 /// each snapshot before it gets k deep, so the start point never advances.)
 /// The file count at nominal density is about `slot-length / (2 f) + 1`
-/// (mainnet: about 11), and up to two at the ImmutableDB tip, each with its UTxO
-/// store snapshot. Restarts,
-/// epoch-boundary and shutdown snapshots, and a chain below nominal density
-/// all add to it; k + 1 is the only hard bound.
+/// (mainnet: about 11), and up to four older ones ([`Keep::older`]), each with its
+/// UTxO store snapshot. Restarts, epoch-boundary and shutdown snapshots, and a chain
+/// below nominal density all add to it; k + 1 is the only hard bound.
 ///
 /// Each ledger file goes before its store snapshot, so a crash part-way
 /// leaves at most a store snapshot without its ledger file, which is not a
@@ -1073,7 +1077,6 @@ mod tests {
             slot,
             hash: Hash32::from_bytes([slot as u8; 32]),
             depth,
-            immutable: depth == Depth::Immutable,
             must_carry_utxos: false,
         }
     }
@@ -1091,8 +1094,8 @@ mod tests {
         ];
         let order: Vec<u64> = start_points(&all).iter().map(|c| c.slot).collect();
         assert_eq!(order, vec![30, 10, 40, 20]);
-        assert_eq!(keep(&all).map(|k| k.floor), Some(30));
-        assert_eq!(keep(&[cand(50, Depth::Shallow)]), None);
+        assert_eq!(keep(&all, &[]).map(|k| k.floor), Some(30));
+        assert_eq!(keep(&[cand(50, Depth::Shallow)], &[7]), None);
         assert!(start_points(&[cand(50, Depth::Shallow)]).is_empty());
     }
 
@@ -1142,7 +1145,7 @@ mod tests {
                         )
                     })
                     .collect();
-                let keep = keep(&cands);
+                let keep = keep(&cands, &[]);
                 prune_snapshots(dir, keep.as_ref(), keep_newest);
                 let floor = keep.map(|k| k.floor);
                 let files = ledger_snapshot_files(dir);
@@ -1158,9 +1161,7 @@ mod tests {
                     );
                 }
             }
-            // One more for the oldest snapshot above the ImmutableDB tip, which stands
-            // still here (see [`Keep::at_the_immutable_tip`]).
-            let bound = (DEPTH / CADENCE) as usize + 1 + 1 + keep_newest;
+            let bound = (DEPTH / CADENCE) as usize + 1 + keep_newest;
             assert!(
                 max_files <= bound,
                 "keep_newest={keep_newest}: {max_files} files exceed the k-derived bound {bound}"
@@ -1168,19 +1169,27 @@ mod tests {
         }
     }
 
-    /// The ImmutableDB tip trails the start point. At every moment there is a snapshot
-    /// at or below it, and that one follows it, for at most two more files.
+    /// The ImmutableDB tip trails the start point. Once it has reached the oldest
+    /// snapshot there was when the ImmutableDB got its first block, there is always a
+    /// snapshot at or below it, and the same goes for the point a chunk further down.
+    /// Both follow it, for at most four more files. (Below that oldest snapshot there
+    /// is none to keep: a start that needs one replays the ledger from genesis.)
     #[test]
-    fn pruning_keeps_a_snapshot_at_or_below_the_immutable_tip() {
+    fn pruning_keeps_a_snapshot_below_the_immutable_tip_and_one_below_the_last_chunk() {
         const CADENCE: u64 = 100;
         const DEPTH: u64 = 300;
         const LAG: u64 = 1_050;
+        const CHUNK: u64 = 800;
+        assert!(points(None, CHUNK).is_empty());
+        assert_eq!(points(Some(SlotNo(CHUNK - 1)), CHUNK), [CHUNK - 1]);
+        assert_eq!(points(Some(SlotNo(CHUNK)), CHUNK), [CHUNK, 0]);
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
+        let mut oldest = None;
         for n in 1..=200u64 {
             let tip = n * CADENCE;
             std::fs::write(ledger_snapshot_path(dir, n / 10, tip), b"x").unwrap();
-            let immutable_tip = tip.saturating_sub(LAG);
+            let points = points(tip.checked_sub(LAG).map(SlotNo), CHUNK);
             let cands: Vec<Candidate> = ledger_snapshot_files(dir)
                 .into_iter()
                 .map(|f| {
@@ -1190,27 +1199,32 @@ mod tests {
                     } else {
                         Depth::Shallow
                     };
-                    let immutable = slot <= immutable_tip;
-                    Candidate {
-                        immutable,
-                        ..cand(slot, depth)
-                    }
+                    cand(slot, depth)
                 })
                 .collect();
-            prune_snapshots(dir, keep(&cands).as_ref(), 0);
+            prune_snapshots(dir, keep(&cands, &points).as_ref(), 0);
             let files = ledger_snapshot_files(dir);
-            if immutable_tip >= CADENCE {
+            if !points.is_empty() && oldest.is_none() {
+                oldest = files.iter().filter_map(|f| f.slot).min();
+                // The start point before this one: it was still there, and is the oldest
+                // one above the first point.
+                assert_eq!(oldest, Some(tip - DEPTH - CADENCE), "control");
+            }
+            for point in points
+                .into_iter()
+                .filter(|p| oldest.is_some_and(|o| *p >= o))
+            {
                 let below = files
                     .iter()
                     .filter_map(|f| f.slot)
-                    .find(|slot| *slot <= immutable_tip)
-                    .unwrap_or_else(|| panic!("tip {tip}: none at or below {immutable_tip}"));
+                    .find(|slot| *slot <= point)
+                    .unwrap_or_else(|| panic!("tip {tip}: none at or below {point}"));
                 assert!(
-                    immutable_tip - below <= LAG,
-                    "tip {tip}: {below} does not follow {immutable_tip}"
+                    point - below <= LAG,
+                    "tip {tip}: {below} does not follow {point}"
                 );
             }
-            let bound = (DEPTH / CADENCE) as usize + 1 + 2;
+            let bound = (DEPTH / CADENCE) as usize + 1 + 4;
             assert!(files.len() <= bound, "tip {tip}: {files:?}");
         }
     }

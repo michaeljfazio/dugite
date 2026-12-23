@@ -1217,7 +1217,7 @@ mod tests {
     fn prune_snapshots(dir: &std::path::Path, floor: Option<u64>, keep_newest: usize) {
         let keep = floor.map(|floor| super::super::start_point::Keep {
             floor,
-            at_the_immutable_tip: vec![],
+            older: vec![],
         });
         super::super::start_point::prune_snapshots(dir, keep.as_ref(), keep_newest);
     }

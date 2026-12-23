@@ -94,9 +94,11 @@ impl ReplaySnapshots {
                 if let Some(floor) = self.previous {
                     // Both are at or below the ImmutableDB tip, and everything
                     // newer stays, so a chain switch at the start has what it needs.
+                    // So does a cut of the last chunk, as long as the replay gets
+                    // through more than a chunk between two saves.
                     let keep = super::start_point::Keep {
                         floor,
-                        at_the_immutable_tip: Vec::new(),
+                        older: Vec::new(),
                     };
                     super::start_point::prune_snapshots(database_path, Some(&keep), 2);
                 }

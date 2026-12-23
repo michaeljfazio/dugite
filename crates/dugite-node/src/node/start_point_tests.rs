@@ -20,7 +20,8 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
 use super::announce_order_tests::{fund, input};
-use super::era_tag_tests::{build_node, Harness};
+use super::era_tag_tests::{build_node, try_build_node_with_config, Harness, EPOCH_LENGTH};
+use super::restart_rollback_tests::node_config_with;
 use super::startup_replay_tests::{copy_crash_image, extend, extend_with_bytes, lsm_storage};
 
 const PV: u64 = 10;
@@ -46,7 +47,10 @@ impl Chain {
     /// the node itself: `DUGITE_VOLATILE_RETAIN` is shared by every test
     /// thread of the process.
     async fn new(storage: &dugite_storage::StorageConfig, k: u64, retain: u64) -> Self {
-        let mut h = Harness::new_with(PV, k, storage.clone()).await;
+        Self::on(Harness::new_with(PV, k, storage.clone()).await, retain).await
+    }
+
+    async fn on(mut h: Harness, retain: u64) -> Self {
         h.node.volatile_retain_override = Some(retain);
         let tip = h.bootstrap(Era::Conway, PV).await;
         Chain {
@@ -220,10 +224,10 @@ async fn a_snapshot_that_is_not_k_deep_is_passed_over_with_its_reason() {
     assert_eq!(not_a_start_point(Depth::Immutable, false), None);
 }
 
-/// The pruner keeps a snapshot at or below the ImmutableDB tip. Which ones are is read
-/// from the database: the one at the tip itself is, the next one is not.
+/// Which snapshots the pruner keeps for the ImmutableDB tip is read from the database:
+/// the one at the tip itself, or the newest before it, and the next one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_snapshot_up_to_the_immutable_tip_is_known_as_immutable() {
+async fn the_snapshots_kept_at_the_immutable_tip_are_read_from_the_database() {
     let mut c = Chain::new(&in_memory(), 2, 2).await;
     c.h.node.snapshot_policy.max_snapshots = 100;
     let mut slots = vec![c.snapshot().await.0];
@@ -231,25 +235,86 @@ async fn a_snapshot_up_to_the_immutable_tip_is_known_as_immutable() {
         c.grow(1, true).await;
         slots.push(c.snapshot().await.0);
     }
-    let db = c.h.node.chain_db.read().await;
-    let tip = db.get_immutable_tip_point().and_then(|p| p.slot());
-    let tip = tip.expect("control: blocks are immutable").0;
-    let mut found: Vec<(u64, bool)> = super::start_point::candidates(
-        &c.h.node.database_path,
-        &db,
-        2,
-        &super::start_point::StorePairing::NotNeeded,
-        &mut |_| None,
-    )
-    .into_iter()
-    .map(|c| (c.slot, c.immutable))
-    .collect();
-    found.sort_unstable();
-    found.dedup();
-    let expected: Vec<(u64, bool)> = slots.iter().map(|&s| (s, s <= tip)).collect();
-    assert_eq!(found, expected);
-    let at = slots.binary_search(&tip).expect("control: one at the tip");
+    let tip = c.h.node.chain_db.read().await.get_immutable_tip_point();
+    let tip = tip
+        .and_then(|p| p.slot())
+        .expect("control: blocks are immutable");
+    let at = slots
+        .binary_search(&tip.0)
+        .expect("control: one at the tip");
     assert!(at > 0 && at + 1 < slots.len(), "control: some on each side");
+    let older = |keep: Option<super::start_point::Keep>| keep.expect("a start point").older;
+    let kept = older(c.h.node.snapshots_to_keep().await);
+    assert_eq!(kept[..2], slots[at..at + 2]);
+
+    // Without the one at the tip it is the one before it.
+    for file in ledger_files_at(c.h.dir.path(), tip.0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let kept = older(c.h.node.snapshots_to_keep().await);
+    assert_eq!(kept[..2], [slots[at - 1], slots[at + 1]]);
+}
+
+/// The start cuts the last chunk of the ImmutableDB at its first block. The snapshots
+/// the node has kept while it ran go further back than that, so the ledger is not
+/// replayed from genesis.
+async fn a_cut_of_the_whole_last_chunk(storage: dugite_storage::StorageConfig) {
+    // The Byron genesis sets the chunk size. All blocks are in epoch 0, or the pool's
+    // stake would be gone.
+    const K: u64 = 2;
+    let long_epoch = |genesis: String| {
+        let from = format!("\"epochLength\": {EPOCH_LENGTH},");
+        assert!(genesis.contains(&from));
+        genesis.replace(&from, "\"epochLength\": 100000,")
+    };
+    let config = |dir: &std::path::Path| node_config_with(dir, Some(K));
+    let h = Harness::new_with_config(PV, K, storage.clone(), long_epoch, config).await;
+    let mut c = Chain::on(h, K).await;
+    let chunk_size = c.h.node.chain_db.read().await.immutable_chunk_slots();
+    assert_eq!(chunk_size, 10 * K, "control");
+    let mut chain = vec![c.tip];
+    let immutable_tip = loop {
+        c.grow(1, true).await;
+        chain.push(c.tip);
+        // The node's own pruner runs with every snapshot.
+        if chain.len() % 3 == 0 {
+            c.snapshot().await;
+        }
+        let tip = c.h.node.chain_db.read().await.get_immutable_tip_point();
+        let tip = tip.and_then(|p| p.slot()).map_or(0, |slot| slot.0);
+        // Far enough into its chunk that every snapshot near the tip is in it.
+        if tip > 2 * chunk_size && tip % chunk_size >= chunk_size - 3 {
+            break tip;
+        }
+        assert!(chain.len() < 100, "the ImmutableDB stands at slot {tip}");
+    };
+    let first = immutable_tip / chunk_size * chunk_size;
+    let at = chain.iter().position(|(slot, _)| *slot >= first).unwrap();
+    let crash = c.crash().await;
+    std::fs::remove_dir_all(db(crash.path()).join("volatile")).unwrap();
+    std::fs::remove_file(db(crash.path()).join("immutable/clean")).unwrap();
+    let before = damage_stored_block(crash.path(), &chain[at].1, 0);
+    assert_eq!(before, None, "control: the first block of its chunk");
+
+    let config = config(crash.path());
+    let node = try_build_node_with_config(crash.path(), storage.clone(), config).expect("a start");
+    let tip = node.chain_db.read().await.get_immutable_tip_point();
+    assert_eq!(tip, Some(point(chain[at - 1])), "the last chunk is gone");
+    let start = node.ledger_state.read().await.tip.point.clone();
+    let start = start.slot().expect("not from genesis").0;
+    assert!(
+        start < first && first - start <= 2 * chunk_size,
+        "the ledger starts at slot {start}, the chain is cut at {first}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_of_the_whole_last_chunk_leaves_a_start_point_lsm() {
+    a_cut_of_the_whole_last_chunk(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_of_the_whole_last_chunk_leaves_a_start_point_in_memory() {
+    a_cut_of_the_whole_last_chunk(in_memory()).await;
 }
 
 /// The VolatileDB is short of k blocks above the ImmutableDB tip (after a
