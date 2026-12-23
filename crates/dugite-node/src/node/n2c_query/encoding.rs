@@ -195,9 +195,17 @@ pub(crate) fn encode_query_result_value(
             // WithOrigin encoding (generic Serialise):
             //   Origin = [0] (constructor 0)
             //   At blockNo = [1, blockNo] (constructor 1)
-            enc.array(2).ok();
-            enc.u8(1).ok(); // At constructor
-            enc.u64(*block_no).ok();
+            match block_no {
+                None => {
+                    enc.array(1).ok();
+                    enc.u8(0).ok();
+                }
+                Some(block_no) => {
+                    enc.array(2).ok();
+                    enc.u8(1).ok();
+                    enc.u64(*block_no).ok();
+                }
+            }
         }
         QueryResult::ChainPoint { slot, hash } => {
             // Point encoding: [] for Origin, [slot, hash] for Specific

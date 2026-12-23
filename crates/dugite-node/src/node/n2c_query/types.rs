@@ -21,7 +21,9 @@ pub enum QueryResult {
     },
     CurrentEra(u32),
     SystemStart(String),
-    ChainBlockNo(u64),
+    /// `GetChainBlockNo` (top-level tag 2): `WithOrigin BlockNo`, `None` at the origin. The
+    /// first block of a chain has the number 0 too.
+    ChainBlockNo(Option<u64>),
     /// GetChainPoint result: Point encoding ([slot, hash] or [] for Origin).
     ///
     /// Top-level query (outer tag 3) — no HFC wrapper.
