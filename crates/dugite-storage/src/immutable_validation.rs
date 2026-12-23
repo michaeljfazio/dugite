@@ -1125,8 +1125,8 @@ mod tests {
     }
 
     fn append(db: &mut ImmutableDB, blocks: &[Stored]) {
-        for (n, b) in blocks.iter().enumerate() {
-            db.append_block(b.slot, n as u64, &b.hash, &b.cbor, false)
+        for b in blocks {
+            db.append_block(b.slot, number_of(&b.cbor), &b.hash, &b.cbor, false)
                 .unwrap();
         }
     }
@@ -1615,8 +1615,10 @@ mod tests {
         };
         for (what, gone, between_chunks) in gaps {
             for vouched_for_by in ["an older version", "nobody", "this version"] {
-                if vouched_for_by == "this version" && !between_chunks {
-                    // Its marker says that the blocks were checked.
+                let in_the_last = gone.end > 12;
+                if vouched_for_by == "this version" && !between_chunks && !in_the_last {
+                    // Its marker says that the blocks were checked. The last chunk is
+                    // checked at every start.
                     continue;
                 }
                 let what = format!("{what} is gone, vouched for by {vouched_for_by}");
@@ -1639,8 +1641,8 @@ mod tests {
                 let mut opened = None;
                 let log = logged(|| opened = Some(open(dir.path())));
                 let mut db = opened.unwrap().unwrap_or_else(|e| panic!("{what}: {e}"));
-                let in_the_last = gone.end > 11 && vouched_for_by == "this version";
-                let reason = if in_the_last {
+                let at_the_last = gone.end > 11 && between_chunks;
+                let reason = if at_the_last && vouched_for_by == "this version" {
                     "does not chain onto the previous chunk"
                 } else {
                     "there is a gap"

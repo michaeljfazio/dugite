@@ -4762,9 +4762,11 @@ mod tests {
     #[test]
     fn test_open_for_writing_with_mmap_config() {
         let dir = tempfile::tempdir().unwrap();
-        create_test_chunk(dir.path(), 0, &[(b"b1", [1u8; 32], 10)]);
-        // The block has no CRC32 and is no CBOR: only a clean stop vouches for it.
-        std::fs::write(dir.path().join(CLEAN_MARKER), CLEAN_MARKER_CONTENT).unwrap();
+        let (hash, cbor) = numbered_block(1);
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        db.append_block(10, 1, &hash, &cbor, false).unwrap();
+        db.flush().unwrap();
+        drop(db);
 
         let config = ImmutableConfig {
             index_type: crate::config::BlockIndexType::Mmap,

@@ -3995,20 +3995,12 @@ mod tests {
     /// ImmutableDB as (chunks before the tip's, number, is an EBB), then the real
     /// block number 3 as the tip, and `meta` as the number in `tip.meta`. An EBB
     /// opens its chunk, a block is one slot later. The tip names the last of
-    /// `before` as its parent, or with `gap` a block that is not there. Blocks 4
-    /// to 10 arrive, two stay volatile, and 4 to 8 must be copied.
-    fn assert_the_copy_goes_on_after_the_tip(
-        before: &[(u64, u64, bool)],
-        gap: bool,
-        meta: Option<u64>,
-    ) {
+    /// `before` as its parent. Blocks 4 to 10 arrive, two stay volatile, and 4 to 8
+    /// must be copied.
+    fn assert_the_copy_goes_on_after_the_tip(before: &[(u64, u64, bool)], meta: Option<u64>) {
         let dir = tempfile::tempdir().unwrap();
         let config = ImmutableConfig::default();
-        let parent = if gap {
-            make_hash(99)
-        } else {
-            make_hash(199 + before.len() as u8)
-        };
+        let parent = make_hash(199 + before.len() as u8);
         let tip = crate::praos_fixtures::numbered_after(3, parent);
         {
             let mut db = ChainDB::open_with_config(dir.path(), &config, 2).unwrap();
@@ -4062,25 +4054,21 @@ mod tests {
     /// number of their own, it is too high, and the copy started above the tip.
     #[test]
     fn after_an_import_with_ebbs_the_copy_goes_on_right_after_the_tip() {
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, None);
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, None);
     }
 
     /// Without EBBs the number of stored blocks is one too high, for the first
     /// block has number 0.
     #[test]
     fn after_an_import_without_ebbs_the_copy_goes_on_right_after_the_tip() {
-        assert_the_copy_goes_on_after_the_tip(
-            &[(3, 0, false), (2, 1, false), (1, 2, false)],
-            false,
-            None,
-        );
+        assert_the_copy_goes_on_after_the_tip(&[(3, 0, false), (2, 1, false), (1, 2, false)], None);
     }
 
     /// A number in `tip.meta` that is not the tip block's own, too high or too low.
     #[test]
     fn a_wrong_number_in_tip_meta_leaves_no_block_out() {
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(6));
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(0));
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, Some(6));
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, Some(0));
     }
 
     /// The wrong number is reported once, with both numbers, and corrected.
@@ -4109,12 +4097,40 @@ mod tests {
         }
     }
 
-    /// After a gap that the opening did not find, no further blocks are lost.
-    /// The gap is inside the last chunk. With real blocks the opening finds it
-    /// there; here the block before the gap has no header that could be read.
+    /// A gap inside the last chunk, as an earlier version left it, with a clean stop
+    /// after it: the opening ends the chain before the gap. The blocks after the old
+    /// tip do not follow the new one, so none is copied and there is no second gap.
     #[test]
     fn a_database_with_a_gap_gets_no_second_one() {
-        assert_the_copy_goes_on_after_the_tip(&[(2, 0, false), (0, 1, false)], true, None);
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2);
+        let tip = crate::praos_fixtures::numbered_after(3, make_hash(99));
+        let before = make_hash(200);
+        let slot = SlotNo(tip.slot / immutable_chunk_size(2) * immutable_chunk_size(2) + 1);
+        let mut db = open().unwrap();
+        db.put_blocks_batch(&[
+            (slot, &before, BlockNo(1), &[0x82, 0x01, 0x00], false),
+            (SlotNo(tip.slot), &tip.hash, BlockNo(3), &tip.cbor, false),
+        ])
+        .unwrap();
+        db.persist().unwrap();
+        drop(db);
+
+        let mut db = open().unwrap();
+        let end = Point::Specific(slot, before);
+        assert_eq!(db.get_immutable_tip().point, end, "cut at the gap");
+        let mut prev = tip.hash;
+        for n in 4..=10u8 {
+            let slot = SlotNo(tip.slot + u64::from(n));
+            db.add_block(make_hash(n), slot, BlockNo(n.into()), prev, vec![0x55, n])
+                .unwrap();
+            prev = make_hash(n);
+        }
+        while db.flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
+        assert_eq!(db.get_immutable_tip().point, end, "nothing was copied");
+        for n in 4..=10 {
+            assert!(!db.immutable.has_block(&make_hash(n)), "block {n}");
+        }
     }
 
     fn blocks_in(db: &ChainDB) -> (Tip, usize) {
