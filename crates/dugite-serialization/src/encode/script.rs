@@ -49,10 +49,34 @@ pub fn encode_script_ref(script_ref: &ScriptRef) -> Vec<u8> {
 /// valid script can be about 5,000 levels deep and recursion would overflow a 2 MiB
 /// thread. The encoding is a pre-order concatenation in which a container's header
 /// carries only its child COUNT, so an explicit stack of pending nodes suffices.
+///
+/// A list of more than 23 scripts has no length but an end mark: it is a `StrictSeq`
+/// (`Allegra/Scripts.hs`, `TimelockRaw`), written with `variableListLenEncoding`
+/// (cardano-ledger-binary, `Encoding/Encoder.hs`, `lengthThreshold = 23`).
 pub fn encode_native_script(script: &NativeScript) -> Vec<u8> {
+    /// Write the start of the list, and put its scripts and its end on the stack.
+    fn open_list<'a>(
+        out: &mut Vec<u8>,
+        pending: &mut Vec<Option<&'a NativeScript>>,
+        scripts: &'a [NativeScript],
+    ) {
+        if scripts.len() > 23 {
+            out.push(0x9f);
+            pending.push(None);
+        } else {
+            out.extend(encode_array_header(scripts.len()));
+        }
+        pending.extend(scripts.iter().rev().map(Some));
+    }
+
     let mut out = Vec::new();
-    let mut pending: Vec<&NativeScript> = vec![script];
+    // `None` is the end mark of a list without a length.
+    let mut pending: Vec<Option<&NativeScript>> = vec![Some(script)];
     while let Some(node) = pending.pop() {
+        let Some(node) = node else {
+            out.push(0xff);
+            continue;
+        };
         match node {
             NativeScript::ScriptPubkey(hash) => {
                 out.extend(encode_array_header(2));
@@ -64,21 +88,18 @@ pub fn encode_native_script(script: &NativeScript) -> Vec<u8> {
             NativeScript::ScriptAll(scripts) => {
                 out.extend(encode_array_header(2));
                 out.extend(encode_uint(1));
-                out.extend(encode_array_header(scripts.len()));
-                pending.extend(scripts.iter().rev());
+                open_list(&mut out, &mut pending, scripts);
             }
             NativeScript::ScriptAny(scripts) => {
                 out.extend(encode_array_header(2));
                 out.extend(encode_uint(2));
-                out.extend(encode_array_header(scripts.len()));
-                pending.extend(scripts.iter().rev());
+                open_list(&mut out, &mut pending, scripts);
             }
             NativeScript::ScriptNOfK(n, scripts) => {
                 out.extend(encode_array_header(3));
                 out.extend(encode_uint(3));
                 out.extend(encode_int(i128::from(*n)));
-                out.extend(encode_array_header(scripts.len()));
-                pending.extend(scripts.iter().rev());
+                open_list(&mut out, &mut pending, scripts);
             }
             NativeScript::InvalidBefore(slot) => {
                 out.extend(encode_array_header(2));
