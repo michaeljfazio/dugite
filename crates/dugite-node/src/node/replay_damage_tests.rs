@@ -939,6 +939,38 @@ async fn a_chunk_that_cannot_be_read_stops_the_replay_and_nothing_is_cut() {
     );
 }
 
+/// A chunk whose index goes after the open stops the replay: without it nothing says
+/// that the blocks are the ones that were stored. The next start writes the index
+/// again from the blocks, and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_whose_index_is_gone_stops_the_replay_and_the_next_start_restores_it() {
+    let storage = lsm_storage();
+    let (clean, chain) = image(&storage).await;
+    let undamaged = undamaged_ledger(clean.path(), &storage, &chain).await;
+    for empty in [false, true] {
+        let what = format!("an empty index: {empty}");
+        let dir = copy_of(clean.path());
+        let (path, _) = find_in_chunk_files(&dir.path().join("db"), &chain[1].cbor).unwrap();
+        let index = path.with_extension("secondary");
+        let mut node = build_node(dir.path(), storage.clone());
+        std::fs::remove_file(&index).unwrap();
+        if empty {
+            std::fs::write(&index, b"").unwrap();
+        }
+        let err = start(&mut node).await.expect_err(&what);
+        assert!(err.contains("storage failure: "), "{what}: {err}");
+        assert!(err.contains("no secondary index"), "{what}: {err}");
+        assert!(!clean_marker(dir.path()).exists(), "{what}");
+        drop(node);
+
+        let dir = copy_of(dir.path());
+        let mut node = build_node(dir.path(), storage.clone());
+        has_the_chunk_files(dir.path(), clean.path(), &what);
+        start(&mut node).await.expect(&what);
+        has_the_ledger(&node, &undamaged, &what).await;
+    }
+}
+
 /// An era tag that no era has. The header can still be read.
 const NO_ERA: u8 = 20;
 /// An empty byte string where the era tag belongs: CBOR, but no header is found.
