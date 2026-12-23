@@ -286,6 +286,51 @@ fn the_fee_is_printed() {
     assert!(printed.starts_with(line), "{printed}");
 }
 
+/// With `--fee` the node is asked only for the cost models. cardano-cli 11.7.0.0 computed the
+/// hashes from the same parameters in a file, which `tx_set_encoding_parity.rs` also compares.
+#[test]
+fn the_cost_models_of_the_node_are_in_the_script_integrity_hash() {
+    let setup = Setup::new(6);
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/tx-set-encoding");
+    let file = |name: &str| golden.join(name).display().to_string();
+    let payment = setup.case("payment");
+    let output = payment.iter().position(|arg| arg == "--tx-out").unwrap();
+    for (script, expected) in [
+        (
+            "s1.plutus",
+            "5a474ab536df7cd041a8c0cf9a1da13cf8a385c33deac202639fa7d548d714dd",
+        ),
+        (
+            "s2.plutus",
+            "2f1b5abfd7165a6c5baeee8566d2d01788cacfcfb8455da7c78d34d0c77b4ef6",
+        ),
+        (
+            "s3.plutus",
+            "77ffa7333fb3b22f1324c2807692bf164569da945a5d2216152158a299200975",
+        ),
+    ] {
+        let args = [
+            ["--tx-in", &format!("{}#0", "05".repeat(32))],
+            ["--tx-in-script-file", &file(script)],
+            ["--tx-in-datum-file", &file("d1.json")],
+            ["--tx-in-redeemer-file", &file("r1.json")],
+            // cardano-cli's `(steps,mem)` (100,200), as dugite-cli's `mem,steps`.
+            ["--tx-in-execution-units", "200,100"],
+            ["--tx-in-collateral", &format!("{}#0", "09".repeat(32))],
+            ["--tx-out", &payment[output + 1]],
+            ["--fee", "200000"],
+        ];
+        let args = args.concat().into_iter().map(str::to_string);
+        let (body, _) = setup
+            .build_without_change(&args.collect::<Vec<_>>())
+            .unwrap();
+        assert!(
+            body.contains(&format!("0b5820{expected}")),
+            "{script}: {body}"
+        );
+    }
+}
+
 /// The magic of the handshake doesn't tell mainnet from a testnet with its magic. cardano-cli 11.7
 /// asks the node for its genesis and refuses.
 #[test]

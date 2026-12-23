@@ -63,25 +63,31 @@ fn get<'a>(json: &'a Json, name: &str) -> Result<&'a Json> {
     .with_context(|| format!("the protocol parameters have no \"{name}\""))
 }
 
-/// The exact value of a JSON number, as numerator and denominator.
+/// The exact value of a JSON number, as numerator and denominator. `None` if it has an exponent or
+/// decimals beyond a hundred places.
+pub(super) fn exact(literal: &str) -> Option<(BigInt, BigInt)> {
+    let lower = literal.to_ascii_lowercase();
+    let (mantissa, exponent) = lower.split_once('e').unwrap_or((&lower, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: BigInt = format!("{whole}{fraction}").parse().ok()?;
+    let exponent = i64::from(exponent.parse::<i32>().ok()?) - i64::try_from(fraction.len()).ok()?;
+    if exponent.unsigned_abs() > 100 {
+        return None;
+    }
+    let power = BigInt::from(10).pow(exponent.unsigned_abs() as u32);
+    Some(match exponent < 0 {
+        true => (digits, power),
+        false => (digits * power, 1.into()),
+    })
+}
+
 fn ratio(json: &Json, name: &str) -> Result<(BigInt, BigInt)> {
     let Json::Number(literal) = get(json, name)? else {
         bail!("the protocol parameter \"{name}\" is not a number");
     };
-    let wrong = || format!("the protocol parameter \"{name}\" is {literal}");
-    let lower = literal.to_ascii_lowercase();
-    let (mantissa, exponent) = lower.split_once('e').unwrap_or((&lower, "0"));
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits: BigInt = format!("{whole}{fraction}").parse().with_context(wrong)?;
-    let exponent = exponent.parse::<i32>().with_context(wrong)? - i32::try_from(fraction.len())?;
-    if digits < BigInt::from(0) || exponent.unsigned_abs() > 100 {
-        bail!(wrong());
-    }
-    let power = BigInt::from(10).pow(exponent.unsigned_abs());
-    Ok(match exponent < 0 {
-        true => (digits, power),
-        false => (digits * power, 1.into()),
-    })
+    exact(literal)
+        .filter(|(numerator, _)| *numerator >= BigInt::from(0))
+        .with_context(|| format!("the protocol parameter \"{name}\" is {literal}"))
 }
 
 fn whole(json: &Json, name: &str) -> Result<u64> {
