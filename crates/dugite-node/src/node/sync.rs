@@ -4522,6 +4522,16 @@ pub(crate) fn prune_already_known_pending_headers(
     headers.retain(|h| !chain_db.has_block(&Hash32::from_bytes(h.hash)));
 }
 
+/// Drop the headers after `point`, which is on the peer's chain. The slot alone does
+/// not tell: a Byron main block may have the slot of the EBB before it, its parent.
+fn roll_back_pending_headers(headers: &mut Vec<PendingHeader>, point: &CodecPoint) {
+    match point {
+        CodecPoint::Origin => headers.clear(),
+        CodecPoint::Specific(slot, hash) => headers
+            .retain(|h| h.slot < *slot || (h.slot == *slot && h.prev_hash.as_ref() != Some(hash))),
+    }
+}
+
 /// Pause refilling the ChainSync pipeline when this many unfetched headers
 /// are queued in `pending_headers`.
 ///
@@ -6111,7 +6121,7 @@ pub(crate) async fn chainsync_client_task(
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {
-                                entry.pending_headers.retain(|h| h.slot <= rollback_slot);
+                                roll_back_pending_headers(&mut entry.pending_headers, &point);
                                 entry.tip_slot = tip_slot;
                                 entry.tip_hash = tip_hash;
                                 entry.tip_block_number = tip_block_number;
@@ -8956,6 +8966,40 @@ mod additional_sync_tests {
             }
             other => panic!("expected Specific, got {other:?}"),
         }
+    }
+
+    /// A Byron main block may share the slot of the EBB before it.
+    #[test]
+    fn a_rollback_drops_the_pending_headers_after_the_point() {
+        let header = |slot, b: u8, parent: u8| PendingHeader {
+            slot,
+            hash: [b; 32],
+            header_cbor: Vec::new(),
+            body_size: None,
+            prev_hash: Some([parent; 32]),
+        };
+        let all = [
+            header(0, 1, 0),
+            header(0, 2, 1),
+            header(119, 3, 2),
+            header(120, 4, 3),
+            header(120, 5, 4),
+            header(121, 6, 5),
+        ];
+        let kept = |point: CodecPoint| {
+            let mut headers = all.to_vec();
+            roll_back_pending_headers(&mut headers, &point);
+            headers.iter().map(|h| h.hash[0]).collect::<Vec<_>>()
+        };
+        for (n, h) in all.iter().enumerate() {
+            let up_to: Vec<u8> = (1..=n as u8 + 1).collect();
+            assert_eq!(kept(CodecPoint::Specific(h.slot, h.hash)), up_to);
+        }
+        assert_eq!(kept(CodecPoint::Origin), Vec::<u8>::new());
+        // The EBB itself is stored already, so it is not pending.
+        let mut headers = vec![header(119, 3, 2), header(120, 5, 4)];
+        roll_back_pending_headers(&mut headers, &CodecPoint::Specific(120, [4; 32]));
+        assert_eq!(headers.len(), 1);
     }
 
     // ── prune_already_known_pending_headers ───────────────────────────────────

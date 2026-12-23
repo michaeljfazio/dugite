@@ -106,22 +106,6 @@ fn lower_bound(entries: &imbl::Vector<FragEntry>, slot: u64) -> usize {
     lo
 }
 
-/// Whether `entry`, in the slot of the fragment's head, can be the Byron main block
-/// after an EBB, the only header that shares a slot with its parent. The EBB has the
-/// number of the block before it and the main block the next one. Where the EBB is the
-/// first header, what is before it is not known; the ChainSync client, which knows the
-/// kind of each header, has checked the slot by then (`PeerHeaderChain`).
-fn follows_ebb(frag: &CandidateFragment, entry: &FragEntry) -> bool {
-    let mut newest_first = frag.entries.iter().rev();
-    let Some(head) = newest_first.next() else {
-        return false;
-    };
-    entry.block_no == head.block_no.saturating_add(1)
-        && newest_first
-            .next()
-            .is_none_or(|before| before.block_no == head.block_no)
-}
-
 #[allow(dead_code)] // governor-side readers land with the LoE/GDD rewrite (T2/T3)
 impl CandidateFragment {
     /// Empty fragment at the given anchor.
@@ -253,7 +237,11 @@ impl PeerChainState {
             if last.hash == entry.hash {
                 return;
             }
-            if entry.slot < last.slot || (entry.slot == last.slot && !follows_ebb(&frag, &entry)) {
+            // Not `<=`: a Byron main block has the slot of the EBB before it. An entry
+            // does not say whether it is an EBB, and need not: the ChainSync client,
+            // which knows, has refused every other header in the slot of its parent
+            // (`PeerHeaderChain::roll_forward`).
+            if entry.slot < last.slot {
                 // Stale / out-of-order header (the wire task delivers
                 // in-order per peer; this only happens after an unprocessed
                 // rollback). Drop — the rollback handler resyncs the
@@ -506,7 +494,7 @@ mod tests {
 
     /// Only the Byron main block after an EBB has the slot of the header before it.
     #[test]
-    fn a_header_shares_a_slot_only_with_the_ebb_before_it() {
+    fn a_main_block_in_the_slot_of_its_ebb_is_kept() {
         let at = |slot, b, block_no| FragEntry {
             slot,
             hash: h(b),
@@ -518,14 +506,10 @@ mod tests {
             (vec![last_main, ebb], at(120, 3, 12), true),
             (vec![ebb], at(120, 3, 12), true),
             (vec![last_main, ebb], at(121, 3, 12), true),
-            // Another EBB, or a number that does not follow.
-            (vec![last_main, ebb], at(120, 3, 11), false),
-            (vec![last_main, ebb], at(120, 3, 13), false),
+            // After an epoch without a main block: an EBB on an EBB.
+            (vec![at(100, 1, 11), at(120, 2, 12)], at(120, 3, 13), true),
             // Earlier than the EBB.
             (vec![last_main, ebb], at(119, 3, 12), false),
-            // The head is a main block.
-            (vec![at(119, 1, 11), at(120, 2, 12)], at(120, 3, 13), false),
-            (vec![last_main, ebb, at(120, 3, 12)], at(120, 4, 13), false),
         ] {
             let case = format!("{header:?} after {before:?}");
             let st = PeerChainState::new(FragAnchor::Point(100, h(0xaa)));
