@@ -193,6 +193,25 @@ async fn a_session_from_a_block_that_was_thrown_out_looks_for_a_new_intersection
     assert!(us.goes_on().await);
 }
 
+/// Our node starts to sync while a peer owes us the new intersection. Its patience runs
+/// from then on, though the peer sends nothing that would wake the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_peer_is_given_up_once_our_node_is_syncing() {
+    let mut us = Us::at(100);
+    // One and a half seconds.
+    let states = in_genesis_state(&mut us.lc, GenesisSyncState::CaughtUp, Some((3, 2)));
+    let mut peer = us.follow_from(90).await;
+    let last = peer.headers(90, 92, hash(0, 90)).await;
+    us.grow(100, 91 + K).await;
+    peer.header(93, Some(*last.as_bytes())).await;
+    peer.offer().await;
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    assert!(us.goes_on().await, "no limit in `CaughtUp`");
+    states.send_modify(|now| now.state = GenesisSyncState::Syncing);
+    let end = us.ended().await;
+    assert!(end.is_err(), "{end:?}");
+}
+
 /// The request after a new intersection counts: a client that is stopped then waits
 /// for the reply before its `MsgDone`.
 #[tokio::test(flavor = "multi_thread")]

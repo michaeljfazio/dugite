@@ -4111,18 +4111,18 @@ impl ChainSyncClientResult {
         })
     }
 
-    /// End the client here, with `outstanding` requests unanswered. The first
-    /// of them was answered `MsgAwaitReply` at `awaiting_since`, if it was.
-    pub(crate) fn with_outstanding(
-        self,
-        outstanding: usize,
-        awaiting_since: Option<tokio::time::Instant>,
-    ) -> ChainSyncEnd {
+    /// End the client here, with `outstanding` requests unanswered and `limit`
+    /// for the answer to the first of them.
+    pub(crate) fn with_outstanding(self, outstanding: usize, limit: ReplyLimit) -> ChainSyncEnd {
         ChainSyncEnd {
             result: self,
             outstanding,
-            awaiting_since,
+            limit,
         }
+    }
+
+    fn with_nothing_outstanding(self) -> ChainSyncEnd {
+        self.with_outstanding(0, ReplyLimit::new(false))
     }
 }
 
@@ -4136,8 +4136,8 @@ pub(crate) struct ChainSyncEnd {
     pub(crate) result: ChainSyncClientResult,
     /// Requests that the server has still to answer.
     pub(crate) outstanding: usize,
-    /// When it said that the first of them has to wait for a new block.
-    pub(crate) awaiting_since: Option<tokio::time::Instant>,
+    /// The time it has for the first of them.
+    pub(crate) limit: ReplyLimit,
 }
 
 /// How long a server has for its next message, unless it said that it is at its
@@ -4145,6 +4145,82 @@ pub(crate) struct ChainSyncEnd {
 /// (cardano-diffusion 1.4.1.0 `Codec/TimeLimits.hs`).
 pub(crate) const CHAINSYNC_CAN_AWAIT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
+
+/// How long the server has for the next message it owes us in `StNext`: the
+/// limits of `timeLimitsChainSync` (cardano-diffusion 1.4.1.0
+/// `Codec/TimeLimits.hs`).
+///
+/// - `StCanAwait`: 10 s.
+/// - `StMustReply`, once it said `MsgAwaitReply`: 601-911 s, drawn each time, and
+///   no limit for a trustable local root.
+///
+/// With pipelined requests the time starts anew for each reply (ouroboros-network
+/// 2.1.1.0 `Driver/Limits.hs` `recvMessage`). Haskell's starts when the reply
+/// before it has arrived, ours once we have dealt with that one, so the server has
+/// longer here by the time that took. A message that came while we were busy is
+/// taken however long that was. While we have asked for nothing there is no limit
+/// (`StIdle` is the server's to limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplyLimit {
+    trustable: bool,
+    /// The server said `MsgAwaitReply` to the first request.
+    awaiting: bool,
+    due: Option<tokio::time::Instant>,
+}
+
+impl ReplyLimit {
+    pub(crate) fn new(trustable: bool) -> Self {
+        Self {
+            trustable,
+            awaiting: false,
+            due: None,
+        }
+    }
+
+    /// We begin, or go on, to wait for the answers to `outstanding` requests.
+    fn waiting(&mut self, outstanding: usize) {
+        if outstanding > 0 && !self.awaiting {
+            self.due
+                .get_or_insert_with(|| tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT);
+        }
+    }
+
+    /// The first request is answered.
+    fn answered(&mut self) {
+        self.awaiting = false;
+        self.due = None;
+    }
+
+    /// `MsgAwaitReply`. `false`: the server had said so already, which
+    /// `StMustReply` does not allow.
+    #[must_use]
+    pub(crate) fn await_reply(&mut self) -> bool {
+        use dugite_network::protocol::chainsync::server::{
+            CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
+        };
+        if self.awaiting {
+            return false;
+        }
+        self.awaiting = true;
+        self.due = (!self.trustable).then(|| {
+            tokio::time::Instant::now()
+                + rand::Rng::random_range(
+                    &mut rand::rng(),
+                    CHAINSYNC_MUST_REPLY_TIMEOUT_MIN..=CHAINSYNC_MUST_REPLY_TIMEOUT_MAX,
+                )
+        });
+        true
+    }
+
+    /// Resolves when the time is up. Poll the channel first: a message that is
+    /// there is in time.
+    async fn expired(&self) {
+        match self.due {
+            Some(due) => tokio::time::sleep_until(due).await,
+            None => std::future::pending().await,
+        }
+    }
+}
 
 /// How deep the ChainSync pipeline may run, given the currently-known gap
 /// between our candidate tip and the peer's reported tip (#910).
@@ -4201,26 +4277,17 @@ pub(crate) fn pipeline_target_depth(gap_blocks: u64, high_mark: usize) -> usize 
 /// # Time limits
 ///
 /// `terminateAfterDrain` runs inside the client, so each reply is still held to
-/// the limits of `StNext`: 10 s, and 601-911 s once the server has said
-/// `MsgAwaitReply`. A server that exceeds them has failed. (Haskell has no limit
-/// after `MsgAwaitReply` for a trustable peer.) When the governor asked for the
-/// end, the 300 s of `deactivatePeerConnection` apply on top.
+/// its [`ReplyLimit`], and the time already used counts. When the governor asked
+/// for the end, the 300 s of `deactivatePeerConnection` apply on top.
 ///
 /// Returns the number of frames discarded.
 pub(crate) async fn drain_pipeline_and_terminate(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     mut outstanding: usize,
-    mut awaiting_since: Option<tokio::time::Instant>,
+    mut limit: ReplyLimit,
 ) -> Result<usize, anyhow::Error> {
-    let discarded = drain_pipeline(
-        channel,
-        peer_addr,
-        &mut outstanding,
-        &mut awaiting_since,
-        None,
-    )
-    .await?;
+    let discarded = drain_pipeline(channel, peer_addr, &mut outstanding, &mut limit, None).await?;
     // Depth is now Z — `MsgDone` is legal (and, in Haskell, only now
     // constructible). Sending it leaves the server's responder idle so the mux
     // can host a fresh ChainSync instance after the next Warm→Hot promotion.
@@ -4238,7 +4305,7 @@ type OnAwaitReply<'a> =
 /// Collect and discard the replies to all `outstanding` requests (`drainThePipe`),
 /// within the time limits above. Returns the number of frames.
 ///
-/// Dropped between two replies, it leaves `outstanding` and `awaiting_since` as
+/// Dropped between two replies, it leaves `outstanding` and `limit` as
 /// they are then: a client that is asked to stop goes on from there.
 ///
 /// `in_session`: the client goes on afterwards. Then its patience runs all the while
@@ -4249,33 +4316,26 @@ async fn drain_pipeline(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     outstanding: &mut usize,
-    awaiting_since: &mut Option<tokio::time::Instant>,
+    limit: &mut ReplyLimit,
     mut in_session: Option<(&mut Patience<'_>, &OnAwaitReply<'_>)>,
 ) -> Result<usize, anyhow::Error> {
-    use dugite_network::protocol::chainsync::server::{
-        CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
-    };
-    let must_reply_by = |since: tokio::time::Instant| {
-        since
-            + rand::Rng::random_range(
-                &mut rand::rng(),
-                CHAINSYNC_MUST_REPLY_TIMEOUT_MIN..=CHAINSYNC_MUST_REPLY_TIMEOUT_MAX,
-            )
-    };
     let mut discarded = 0usize;
-    let short = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
-    // The client does not hold the server to these limits while it streams, so
-    // the longer one may have passed already.
-    let mut deadline = awaiting_since.map_or(short, |since| must_reply_by(since).max(short));
 
     while *outstanding > 0 {
-        let reply = tokio::time::timeout_at(deadline, channel.recv());
+        limit.waiting(*outstanding);
+        let reply = async {
+            tokio::select! {
+                biased;
+                reply = channel.recv() => Some(reply),
+                () = limit.expired() => None,
+            }
+        };
         let reply = match in_session.as_mut() {
             Some((patience, _)) => patience.hold(reply).await?,
             None => reply.await,
         };
         let data = reply
-            .map_err(|_| {
+            .ok_or_else(|| {
                 anyhow::anyhow!(
                     "ChainSync drain from {peer_addr} timed out with {outstanding} \
                      responses still outstanding (discarded {discarded})"
@@ -4288,20 +4348,16 @@ async fn drain_pipeline(
         match msg {
             ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. } => {
                 *outstanding -= 1;
-                *awaiting_since = None;
-                deadline = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
+                limit.answered();
             }
             // Server has no block yet; it still owes us the reply for this
             // request, so the depth is unchanged. It may say so once.
-            ChainSyncMessage::MsgAwaitReply if awaiting_since.is_none() => {
-                let now = tokio::time::Instant::now();
-                *awaiting_since = Some(now);
-                deadline = must_reply_by(now);
+            ChainSyncMessage::MsgAwaitReply if limit.await_reply() => {
                 if let Some((patience, on_await_reply)) = in_session.as_mut() {
                     on_await_reply().await?;
                     // No reply here has it run again, but the client's next step does,
                     // after the new intersection (`nextStep`, L1269-1279).
-                    patience.bucket.pause(now.into_std());
+                    patience.bucket.pause(std::time::Instant::now());
                 }
             }
             other => {
@@ -4967,6 +5023,8 @@ pub(crate) async fn chainsync_client_task(
     // ChainSync Jumping coordinator — `None` in praos mode or when
     // `EnableCSJ=false` (Haskell `noJumping`: every peer streams normally).
     csj: Option<Arc<crate::csj::CsjRegistry>>,
+    // Haskell's `PeerTrustable`, for the time limits.
+    trustable: bool,
 ) -> Result<ChainSyncEnd> {
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
@@ -5044,7 +5102,7 @@ pub(crate) async fn chainsync_client_task(
         ours: mut our_part,
     }) = found
     else {
-        return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
+        return Ok(ChainSyncClientResult::ForkTooDeep.with_nothing_outstanding());
     };
 
     // Initialize candidate chain state for this peer.
@@ -5107,7 +5165,7 @@ pub(crate) async fn chainsync_client_task(
         match jumper_exit {
             // `_csj_guard` unregisters on this return (→ backfill/re-elect).
             JumperExit::Done => {
-                return Ok(ChainSyncClientResult::AskedToTerminate.with_outstanding(0, None));
+                return Ok(ChainSyncClientResult::AskedToTerminate.with_nothing_outstanding());
             }
             JumperExit::StreamReintersect => {
                 // Promoted dynamo/objector: re-anchor the session at the
@@ -5123,7 +5181,7 @@ pub(crate) async fn chainsync_client_task(
                 )
                 .await?;
                 let Some(found) = found else {
-                    return Ok(ChainSyncClientResult::NoMoreIntersection.with_outstanding(0, None));
+                    return Ok(ChainSyncClientResult::NoMoreIntersection.with_nothing_outstanding());
                 };
                 // From here on the session is one from the frontier: the candidate
                 // entry, the GSM registration, the header checks and the first
@@ -5176,8 +5234,8 @@ pub(crate) async fn chainsync_client_task(
     let low_mark: usize = high_mark * 2 / 3; // refill at ~67%
     let mut outstanding: usize = 0;
     let mut at_tip = false;
-    // When the server answered the first outstanding request `MsgAwaitReply`.
-    let mut awaiting_since: Option<tokio::time::Instant> = None;
+    // How long the server has for its next message.
+    let mut limit = ReplyLimit::new(trustable);
     let mut headers_received: u64 = 0;
     let mut peer_headers = PeerHeaderChain::new(chain_db.read().await.genesis_parents());
     seed_peer_headers(&mut peer_headers, &chain_db, &our_part, byron_epoch_length).await;
@@ -5320,13 +5378,14 @@ pub(crate) async fn chainsync_client_task(
         // Empty deadline for the silent-peer case (Haskell's leak thread
         // fires exactly when the bucket empties even if no message arrives).
         let lop_deadline = lop_bucket.empty_deadline(std::time::Instant::now());
+        limit.waiting(outstanding);
 
         // Check for cancellation before each recv.
         tokio::select! {
             biased;
 
             _ = cancel.cancelled() => {
-                return Ok(ChainSyncClientResult::AskedToTerminate.with_outstanding(outstanding, awaiting_since));
+                return Ok(ChainSyncClientResult::AskedToTerminate.with_outstanding(outstanding, limit));
             }
 
             // ── Limit on Patience exhausted ─────────────────────────────
@@ -5430,7 +5489,7 @@ pub(crate) async fn chainsync_client_task(
                         // `recordHeaderArrival`.
                         let arrived = chrono::Utc::now();
                         outstanding = outstanding.saturating_sub(1);
-                        awaiting_since = None;
+                        limit.answered();
                         if at_tip {
                             at_tip = false;
                         }
@@ -5613,13 +5672,13 @@ pub(crate) async fn chainsync_client_task(
                                 biased;
                                 _ = cancel.cancelled() => {
                                     return Ok(ChainSyncClientResult::AskedToTerminate
-                                        .with_outstanding(outstanding, awaiting_since));
+                                        .with_outstanding(outstanding, limit));
                                 }
                                 drained = drain_pipeline(
                                     channel,
                                     peer_addr,
                                     &mut outstanding,
-                                    &mut awaiting_since,
+                                    &mut limit,
                                     Some((&mut patience, &at_its_tip)),
                                 ) => drained?,
                             };
@@ -5635,7 +5694,7 @@ pub(crate) async fn chainsync_client_task(
                                 .await??;
                             let Some(found) = found else {
                                 return Ok(ChainSyncClientResult::NoMoreIntersection
-                                    .with_outstanding(0, None));
+                                    .with_nothing_outstanding());
                             };
                             // From here on the session is one from this point.
                             intersection = found.point;
@@ -5685,7 +5744,7 @@ pub(crate) async fn chainsync_client_task(
                         // then still be out of range.
                         let (Some(gate), false) = (parked, cancel.is_cancelled()) else {
                             return Ok(ChainSyncClientResult::AskedToTerminate
-                                .with_outstanding(outstanding, awaiting_since));
+                                .with_outstanding(outstanding, limit));
                         };
                         use super::header_wait::Gate;
                         let due = match gate? {
@@ -5723,11 +5782,11 @@ pub(crate) async fn chainsync_client_task(
                                     .chainsync_own_chain_stalled_total
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 return Ok(ChainSyncClientResult::OwnChainStalled
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
                             Gate::Cancelled => {
                                 return Ok(ChainSyncClientResult::AskedToTerminate
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
                             Gate::Closed => {
                                 return Err(anyhow::anyhow!(
@@ -5827,11 +5886,11 @@ pub(crate) async fn chainsync_client_task(
                                      the peer is not at fault"
                                 );
                                 return Ok(ChainSyncClientResult::OwnChainStalled
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
                             Checked::Cancelled => {
                                 return Ok(ChainSyncClientResult::AskedToTerminate
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
                             Checked::Closed => {
                                 return Err(anyhow::anyhow!(
@@ -6073,7 +6132,7 @@ pub(crate) async fn chainsync_client_task(
                         tip_block_number,
                     } => {
                         outstanding = outstanding.saturating_sub(1);
-                        awaiting_since = None;
+                        limit.answered();
                         // #910: refresh the peer's tip for `pipeline_target_depth`.
                         // The rollback point's block number is not on the wire, so
                         // `client_block_no` keeps its previous value — an
@@ -6155,7 +6214,7 @@ pub(crate) async fn chainsync_client_task(
                                 )
                                 .await;
                                 return Ok(ChainSyncClientResult::RolledBackPastIntersection
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
 
                             // Our immutable tip has passed the point. We could never
@@ -6174,7 +6233,7 @@ pub(crate) async fn chainsync_client_task(
                                          intersection; a new one is needed"
                                     );
                                     return Ok(ChainSyncClientResult::NoMoreIntersection
-                                        .with_outstanding(outstanding, awaiting_since));
+                                        .with_outstanding(outstanding, limit));
                                 }
                                 report_another_chain(
                                     peer_addr,
@@ -6186,7 +6245,7 @@ pub(crate) async fn chainsync_client_task(
                                 )
                                 .await;
                                 return Ok(ChainSyncClientResult::RolledBackPastIntersection
-                                    .with_outstanding(outstanding, awaiting_since));
+                                    .with_outstanding(outstanding, limit));
                             }
 
                             if initial_rollback {
@@ -6230,7 +6289,7 @@ pub(crate) async fn chainsync_client_task(
                                         .await;
                                         return Ok(
                                             ChainSyncClientResult::RolledBackPastIntersection
-                                                .with_outstanding(outstanding, awaiting_since),
+                                                .with_outstanding(outstanding, limit),
                                         );
                                     }
                                 }
@@ -6406,11 +6465,15 @@ pub(crate) async fn chainsync_client_task(
                     }
 
                     ChainSyncMessage::MsgAwaitReply => {
+                        if !limit.await_reply() {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent MsgAwaitReply twice for one request"
+                            ));
+                        }
                         // At tip: the server has no new blocks right now.
                         // Do NOT decrement outstanding — MsgAwaitReply doesn't
                         // consume a request. The server will eventually respond
                         // with MsgRollForward or MsgRollBackward.
-                        awaiting_since.get_or_insert_with(tokio::time::Instant::now);
                         on_await_reply(shadow.at().clone()).await?;
                         lop_bucket.pause(std::time::Instant::now());
                         if !at_tip {
@@ -6478,6 +6541,14 @@ pub(crate) async fn chainsync_client_task(
                         ));
                     }
                 }
+            }
+
+            // After the channel: a message that is there is in time.
+            _ = limit.expired() => {
+                return Err(anyhow::anyhow!(
+                    "ChainSync: {peer_addr} did not answer MsgRequestNext in time \
+                     ({outstanding} outstanding)"
+                ));
             }
         }
     }
@@ -7658,9 +7729,10 @@ mod chainsync_task_tests {
             roll_forward_frame(),
             roll_forward_frame(),
         ]);
-        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 3, None)
-            .await
-            .expect("drain must succeed when every response is available");
+        let discarded =
+            drain_pipeline_and_terminate(&mut ch, test_addr(), 3, ReplyLimit::new(false))
+                .await
+                .expect("drain must succeed when every response is available");
         assert_eq!(discarded, 3);
         assert_sent_only_msg_done(&mut egress);
     }
@@ -7676,9 +7748,10 @@ mod chainsync_task_tests {
             enc(&ChainSyncMessage::MsgAwaitReply),
             roll_forward_frame(),
         ]);
-        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, None)
-            .await
-            .expect("AwaitReply then the roll must satisfy one outstanding request");
+        let discarded =
+            drain_pipeline_and_terminate(&mut ch, test_addr(), 1, ReplyLimit::new(false))
+                .await
+                .expect("AwaitReply then the roll must satisfy one outstanding request");
         assert_eq!(discarded, 2, "both frames are discarded");
         assert_sent_only_msg_done(&mut egress);
     }
@@ -7688,7 +7761,7 @@ mod chainsync_task_tests {
     #[tokio::test]
     async fn drain_rejects_a_done_from_the_server() {
         let mut ch = preload_chainsync_channel(vec![enc(&ChainSyncMessage::MsgDone)]);
-        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 5, None)
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 5, ReplyLimit::new(false))
             .await
             .expect_err("MsgDone has client agency");
         assert!(err.to_string().contains("unexpected message"));
@@ -7698,7 +7771,7 @@ mod chainsync_task_tests {
     /// after its wait. Returns when the drain ended and whether it succeeded.
     async fn drain_from(
         outstanding: usize,
-        awaiting_since: Option<tokio::time::Instant>,
+        limit: ReplyLimit,
         frames: Vec<(u64, Vec<u8>)>,
     ) -> (std::time::Duration, bool) {
         use dugite_network::{Direction, MuxChannel};
@@ -7721,7 +7794,7 @@ mod chainsync_task_tests {
         };
         let start = tokio::time::Instant::now();
         tokio::select! {
-            r = drain_pipeline_and_terminate(&mut ch, test_addr(), outstanding, awaiting_since) => {
+            r = drain_pipeline_and_terminate(&mut ch, test_addr(), outstanding, limit) => {
                 (start.elapsed(), r.is_ok())
             }
             _ = server => unreachable!(),
@@ -7736,35 +7809,49 @@ mod chainsync_task_tests {
         let await_reply = || enc(&ChainSyncMessage::MsgAwaitReply);
         let secs = |d: std::time::Duration| d.as_secs();
         // Silent from the start, and after a reply.
-        let (took, ok) = drain_from(3, None, vec![]).await;
+        let (took, ok) = drain_from(3, ReplyLimit::new(false), vec![]).await;
         assert!(!ok && secs(took) == 10, "{took:?}");
-        let (took, ok) = drain_from(3, None, vec![(9, roll_forward_frame())]).await;
+        let (took, ok) =
+            drain_from(3, ReplyLimit::new(false), vec![(9, roll_forward_frame())]).await;
         assert!(!ok && secs(took) == 19, "{took:?}");
         // Each reply has its own 10 s.
         let replies = vec![(9, roll_forward_frame()), (9, roll_forward_frame())];
-        let (took, ok) = drain_from(2, None, replies).await;
+        let (took, ok) = drain_from(2, ReplyLimit::new(false), replies).await;
         assert!(ok && secs(took) == 18, "{took:?}");
         // At its tip it has until its next block.
         let block = vec![(1, await_reply()), (590, roll_forward_frame())];
-        let (took, ok) = drain_from(1, None, block).await;
+        let (took, ok) = drain_from(1, ReplyLimit::new(false), block).await;
         assert!(ok && secs(took) == 591, "{took:?}");
-        let (took, ok) = drain_from(1, None, vec![(0, await_reply())]).await;
+        let (took, ok) = drain_from(1, ReplyLimit::new(false), vec![(0, await_reply())]).await;
         assert!(!ok && (601..=911).contains(&secs(took)), "{took:?}");
         // It cannot start that wait again.
         let twice = vec![(1, await_reply()), (500, await_reply())];
-        let (took, ok) = drain_from(1, None, twice).await;
+        let (took, ok) = drain_from(1, ReplyLimit::new(false), twice).await;
         assert!(!ok && secs(took) == 501, "{took:?}");
         // It said so before the drain: the time since then counts.
-        let since = tokio::time::Instant::now();
+        let mut limit = ReplyLimit::new(false);
+        assert!(limit.await_reply());
+        let second = limit;
         tokio::time::sleep(std::time::Duration::from_secs(500)).await;
-        let (took, ok) = drain_from(1, Some(since), vec![]).await;
+        let (took, ok) = drain_from(1, limit, vec![]).await;
         assert!(!ok && (101..=411).contains(&secs(took)), "{took:?}");
-        let (took, ok) = drain_from(1, Some(since), vec![]).await;
-        assert!(!ok && (10..=411).contains(&secs(took)), "{took:?}");
+        // A block that has come is in time, though the limit is over.
+        tokio::time::sleep(std::time::Duration::from_secs(500)).await;
+        let (mut ch, _egress) = preload_chainsync_channel_with_egress(vec![roll_forward_frame()]);
+        let drained = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, second).await;
+        assert_eq!(drained.unwrap(), 1);
         // A second request after the block starts at 10 s.
-        let since = tokio::time::Instant::now();
-        let (took, ok) = drain_from(2, Some(since), vec![(20, roll_forward_frame())]).await;
+        let mut limit = ReplyLimit::new(false);
+        assert!(limit.await_reply());
+        let (took, ok) = drain_from(2, limit, vec![(20, roll_forward_frame())]).await;
         assert!(!ok && secs(took) == 30, "{took:?}");
+        // A trustable peer may wait for its next block for ever, but not to say
+        // so.
+        let block = vec![(1, await_reply()), (50_000, roll_forward_frame())];
+        let (took, ok) = drain_from(1, ReplyLimit::new(true), block).await;
+        assert!(ok && secs(took) == 50_001, "{took:?}");
+        let (took, ok) = drain_from(1, ReplyLimit::new(true), vec![]).await;
+        assert!(!ok && secs(took) == 10, "{took:?}");
     }
 
     /// Nothing outstanding → straight to `MsgDone`, no reads at all. (The
@@ -7772,9 +7859,10 @@ mod chainsync_task_tests {
     #[tokio::test]
     async fn drain_with_empty_pipeline_sends_done_immediately() {
         let (mut ch, mut egress) = preload_chainsync_channel_with_egress(vec![]);
-        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 0, None)
-            .await
-            .expect("an already-empty pipeline drains trivially");
+        let discarded =
+            drain_pipeline_and_terminate(&mut ch, test_addr(), 0, ReplyLimit::new(false))
+                .await
+                .expect("an already-empty pipeline drains trivially");
         assert_eq!(discarded, 0);
         assert_sent_only_msg_done(&mut egress);
     }
@@ -7786,7 +7874,7 @@ mod chainsync_task_tests {
     async fn drain_fails_when_responses_are_missing() {
         // One response available, two outstanding: the channel then closes.
         let mut ch = preload_chainsync_channel(vec![roll_forward_frame()]);
-        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 2, None)
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 2, ReplyLimit::new(false))
             .await
             .expect_err("an incomplete drain must not report success");
         let msg = err.to_string();
@@ -7800,7 +7888,7 @@ mod chainsync_task_tests {
     #[tokio::test]
     async fn drain_rejects_a_client_agency_message() {
         let mut ch = preload_chainsync_channel(vec![enc(&ChainSyncMessage::MsgRequestNext)]);
-        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, None)
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, ReplyLimit::new(false))
             .await
             .expect_err("MsgRequestNext has client agency and is never a response");
         assert!(err.to_string().contains("unexpected message"));

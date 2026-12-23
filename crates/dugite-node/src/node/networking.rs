@@ -1377,6 +1377,14 @@ impl NodePeerManager {
             .collect()
     }
 
+    /// Haskell's `PeerTrustable` of a peer we have hot protocols with: whether
+    /// it is a trustable local root.
+    pub(crate) fn is_trustable_local_root(&self, addr: &SocketAddr) -> bool {
+        self.local_root_groups
+            .iter()
+            .any(|g| g.trustable && g.addrs.contains(addr))
+    }
+
     /// The trusted external peer set: bootstrap peers ∪ trustable local roots
     /// (Haskell `viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`; the
     /// governor's sensitive-state set is the same, cardano-diffusion 1.4.1.0

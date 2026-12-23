@@ -767,6 +767,10 @@ async fn other_peers_take_the_places_of_those_that_rolled_back_too_far() {
         let (b, mut remote_b) = us.hot_peer(Opened::ByUs).await;
         let (c, mut remote_c) = us.hot_peer(Opened::ByUs).await;
         assert_eq!(remote_c.stream_from_our_tip(0).await, 1);
+        // Without this answer it would lose its connection after 10 s too.
+        remote_c
+            .send_chainsync(ChainSyncMessage::MsgAwaitReply)
+            .await;
         us.pm.inner.demote_to_warm(&c);
         let promoted = |us: &Us| us.promoted_of(&[a, b, c], 2, Duration::ZERO);
         assert!(promoted(&us).is_empty(), "test setup: a and b are hot");
