@@ -1067,6 +1067,53 @@ async fn resolve_public_roots(
     (addrs, PUBLIC_ROOTS_TTL)
 }
 
+/// When cardano-node's governor compares the peer snapshot with the chain
+/// (`jobVerifyPeerSnapshot`). It changes nothing: the result is logged.
+///
+/// A comparison starts when the ledger state judgement turns `TooOld` while a
+/// snapshot is in use (`monitorLedgerStateJudgement`, cardano-diffusion 1.4.1.0
+/// `Governor/Monitor.hs` L517-535, Genesis mode only). A snapshot with another point
+/// sets the judgement known to the governor to `YoungEnough`
+/// (`ledgerPeerSnapshotExtraStateChange`, `Governor/Types.hs` L172-173), so that a
+/// node which is behind compares again. That is also how the first one starts.
+#[derive(Default)]
+pub struct PeerSnapshotCheck {
+    /// The point of the last snapshot. It stays when the snapshot goes away.
+    point: Option<SnapshotPoint>,
+    /// The judgement known to the governor is `TooOld`.
+    too_old: bool,
+    /// The slot and hash of the comparisons that wait for their slot.
+    waiting: Vec<(u64, Vec<u8>)>,
+}
+
+impl PeerSnapshotCheck {
+    /// One round of the governor: the snapshot in use and the judgement now.
+    pub fn observe(&mut self, point: Option<&SnapshotPoint>, too_old: bool) {
+        if let Some(point) = point.filter(|p| self.point.as_ref() != Some(*p)) {
+            self.point = Some(point.clone());
+            self.too_old = false;
+        }
+        if too_old && !self.too_old {
+            if let Some(SnapshotPoint::Block { slot, hash }) = &self.point {
+                self.waiting.push((*slot, hash.clone()));
+            }
+        }
+        self.too_old = too_old;
+    }
+
+    /// The comparisons whose slot the immutable tip has reached. Each is for the
+    /// immutable block at that slot, or the first one after it
+    /// (`waitForImmutableBlock`, ouroboros-consensus 5.5.0.0 `Impl/Query.hs`
+    /// L510-534).
+    pub fn take_due(&mut self, immutable_tip: u64) -> Vec<(u64, Vec<u8>)> {
+        let (due, waiting) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|(slot, _)| *slot <= immutable_tip);
+        self.waiting = waiting;
+        due
+    }
+}
+
 /// `ledgerPeersThread`'s state and its handling of one big-ledger-peer
 /// request (ON `LedgerPeers.hs` L225-357).
 pub struct LedgerPeersWorker {

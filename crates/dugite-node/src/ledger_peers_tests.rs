@@ -424,6 +424,48 @@ fn snapshot_parse_refuses_what_cardano_node_refuses() {
     assert_eq!(origin.point, SnapshotPoint::Genesis);
 }
 
+/// The comparison of the snapshot with the chain: once per snapshot point and per
+/// change of the judgement to TooOld, and not before the immutable tip is there.
+#[test]
+fn a_peer_snapshot_is_compared_with_the_chain_when_cardano_node_does() {
+    let point = |slot: u64| SnapshotPoint::Block {
+        slot,
+        hash: vec![slot as u8; 32],
+    };
+    let slots = |due: Vec<(u64, Vec<u8>)>| due.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+    let (a, b) = (point(100), point(200));
+    let mut c = PeerSnapshotCheck::default();
+
+    c.observe(None, true);
+    assert!(c.take_due(1000).is_empty(), "no snapshot");
+    // The first snapshot, on a node that is behind already.
+    c.observe(Some(&a), true);
+    c.observe(Some(&a), true);
+    assert!(c.take_due(99).is_empty(), "its slot is not immutable yet");
+    assert_eq!(slots(c.take_due(100)), vec![100], "once");
+    // A reload with the same point changes nothing, one with another does.
+    c.observe(Some(&a), true);
+    assert!(c.take_due(1000).is_empty());
+    c.observe(Some(&b), true);
+    assert_eq!(slots(c.take_due(1000)), vec![200]);
+    // Without a snapshot the last one stays the governor's.
+    c.observe(None, true);
+    c.observe(None, false);
+    assert!(c.take_due(1000).is_empty());
+    c.observe(None, true);
+    assert_eq!(slots(c.take_due(1000)), vec![200], "behind again");
+    // On a node that has caught up nothing is compared until it falls behind.
+    let mut c = PeerSnapshotCheck::default();
+    c.observe(Some(&a), false);
+    assert!(c.take_due(1000).is_empty());
+    c.observe(Some(&a), true);
+    assert_eq!(slots(c.take_due(1000)), vec![100]);
+    // The genesis point has no block to compare.
+    let mut c = PeerSnapshotCheck::default();
+    c.observe(Some(&SnapshotPoint::Genesis), true);
+    assert!(c.take_due(1000).is_empty());
+}
+
 fn check(
     text: Result<String, String>,
     ulp: UseLedgerPeers,
