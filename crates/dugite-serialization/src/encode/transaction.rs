@@ -85,6 +85,29 @@ where
     buf
 }
 
+/// Dijkstra `guards` (body key 14 of a transaction and of a sub-transaction): an
+/// `OSet (Credential Guard)` (`Dijkstra/TxBody.hs` L184, L207, written with `Key 14 (To ..)`,
+/// L505, L534, cardano-ledger 8af7a3a915).
+///
+/// An `OSet` is written as tag 258 over its elements IN INSERTION ORDER
+/// (`encCBOR (OSet seq _set) = encodeTag setTag <> encodeStrictSeq encCBOR seq`,
+/// cardano-data `Data/OSet/Strict.hs` L112-113), and the index of a Guarding redeemer is the
+/// position in it. So the order held in memory is the order written: sorting would change
+/// the transaction id and point each redeemer at another guard.
+///
+/// An `OSet` holds no element twice: building one keeps the first and drops a later equal
+/// element (`snoc`, L170-174; `fromStrictSeq = fromFoldable`, L198-204), and its decoder
+/// refuses a repeat (`decodeSetLikeEnforceNoDuplicates`, L109-110). A repeat in the `Vec`
+/// is dropped the same way, where it stands.
+fn encode_guards(guards: &[dugite_primitives::credentials::Credential]) -> Vec<u8> {
+    let mut seen = std::collections::BTreeSet::new();
+    let entries: Vec<&dugite_primitives::credentials::Credential> =
+        guards.iter().filter(|guard| seen.insert(*guard)).collect();
+    encode_ordered_set(&entries, |guard| {
+        super::certificate::encode_credential(guard)
+    })
+}
+
 /// Encode a `withdrawals` map: `{ reward_account => coin }`, definite up to 23 entries and
 /// indefinite above (Haskell `encodeMap`, #932).
 pub(super) fn encode_withdrawals(
@@ -948,11 +971,12 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
         }));
     } else if emit_key14_dijkstra {
         buf.extend(encode_uint(14));
-        // Compose the on-wire set from `guards` when present; otherwise fall
-        // back to the legacy `required_signers` projection.
-        let mut entries: Vec<dugite_primitives::credentials::Credential> = if body.guards.is_empty()
-        {
-            body.required_signers
+        if body.guards.is_empty() {
+            // Only `required_signers` is filled (a body built for Conway): its key hashes
+            // become key credentials. That list is a `Set` in the era it comes from and
+            // carries no insertion order, so it is written sorted, as before.
+            let mut entries: Vec<dugite_primitives::credentials::Credential> = body
+                .required_signers
                 .iter()
                 .map(|h32| {
                     let mut bytes = [0u8; 28];
@@ -961,31 +985,13 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
                         dugite_primitives::hash::Hash::from_bytes(bytes),
                     )
                 })
-                .collect()
+                .collect();
+            entries.sort();
+            buf.extend(encode_guards(&entries));
         } else {
-            body.guards.clone()
-        };
-        // Sort for canonical OSet encoding (matches Haskell's OSet
-        // ordering: derived `Ord` on `Credential` is VK < Script, then by
-        // hash bytes — which is exactly the `BTreeMap`/`Ord` derive that
-        // `Credential` already carries in dugite-primitives).
-        entries.sort();
-        entries.dedup();
-        // OSet: tag 258 is UNCONDITIONAL upstream (no `ifEncodingVersionAtLeast`
-        // guard, unlike `Set`'s PV>=9 gate) — #940/#947.
-        //
-        // NOTE the sort above: `OSet` is insertion-ordered and `encodeStrictSeq`s
-        // its sequence, so sorting an OSet is precisely what #940 fixed for
-        // certificates. It is defensible HERE only because dugite synthesises
-        // this set from `required_signers`, leaving no meaningful insertion
-        // order to preserve. Do not copy the justification elsewhere; re-verify
-        // when Dijkstra stabilises.
-        buf.extend(encode_tag(258));
-        buf.extend(encode_array_open(entries.len()));
-        for cred in &entries {
-            buf.extend(super::certificate::encode_credential(cred));
+            // In the order held, never sorted: see `encode_guards`.
+            buf.extend(encode_guards(&body.guards));
         }
-        encode_array_close(&mut buf, entries.len());
     }
 
     // 15: network_id
@@ -1259,16 +1265,9 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     // ever carries `guards`, matching Dijkstra's removal of the classic
     // required-signers field.
     if !sub.guards.is_empty() {
-        let mut entries = sub.guards.clone();
-        entries.sort();
-        entries.dedup();
         buf.extend(encode_uint(14));
-        buf.extend(encode_tag(258));
-        buf.extend(encode_array_open(entries.len()));
-        for cred in &entries {
-            buf.extend(super::certificate::encode_credential(cred));
-        }
-        encode_array_close(&mut buf, entries.len());
+        // In the order held, never sorted: see `encode_guards`.
+        buf.extend(encode_guards(&sub.guards));
     }
     // 15: network_id
     if let Some(nid) = sub.network_id {
@@ -2923,13 +2922,11 @@ mod tests {
         let tx_cbor = encode_transaction(&tx);
         let decoded = crate::decode::decode_transaction(7, &tx_cbor)
             .expect("Dijkstra tx with guards must round-trip");
-        // Decoded `guards` may be sorted (canonical OSet ordering); compare
-        // as sorted vectors.
-        let mut want = guards.clone();
-        want.sort();
-        let mut got = decoded.body.guards.clone();
-        got.sort();
-        assert_eq!(got, want, "decoded guards must match input set");
+        // An OSet keeps its order: the guards come back as they were given.
+        assert_eq!(
+            decoded.body.guards, guards,
+            "decoded guards must be the input, in its order"
+        );
         // (5) required_signers projection: only the VK subset.
         let mut want_vk: Vec<Hash28> = guards
             .iter()
@@ -2973,6 +2970,84 @@ mod tests {
                 "Conway key 14 must NOT carry script-credential array(2) forms"
             );
         }
+    }
+
+    /// `guards` is an `OSet`: tag 258 over the credentials in the order held, a script
+    /// credential before a key credential and a higher hash before a lower one included
+    /// (`Data/OSet/Strict.hs` L112-113). The index of a Guarding redeemer is the position,
+    /// so a sorted list would be another transaction. A repeated guard is written once,
+    /// where it first stands (`snoc`, L170-174). The same holds for a sub-transaction.
+    #[test]
+    fn dijkstra_guards_are_written_in_the_order_held() {
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::era::Era;
+        use dugite_primitives::hash::Hash28;
+
+        let script_hi = Credential::Script(Hash28::from_bytes([0xBB; 28]));
+        let key_hi = Credential::VerificationKey(Hash28::from_bytes([0x22; 28]));
+        let script_lo = Credential::Script(Hash28::from_bytes([0xAA; 28]));
+        let key_lo = Credential::VerificationKey(Hash28::from_bytes([0x11; 28]));
+        let credential = |kind: u8, byte: u8| {
+            let mut out = vec![0x82, kind, 0x58, 0x1c];
+            out.extend([byte; 28]);
+            out
+        };
+        // key 14, tag 258, array(4), then the four credentials as given.
+        let mut key_14 = vec![0x0e, 0xd9, 0x01, 0x02, 0x84];
+        for (kind, byte) in [(1, 0xBB), (0, 0x22), (1, 0xAA), (0, 0x11)] {
+            key_14.extend(credential(kind, byte));
+        }
+        let holds = |cbor: &[u8]| cbor.windows(key_14.len()).any(|w| w == key_14);
+
+        let given = vec![
+            script_hi.clone(),
+            key_hi.clone(),
+            script_lo.clone(),
+            key_lo.clone(),
+        ];
+        // The same four with two repeats: each is written where it first stands.
+        let repeated = vec![
+            script_hi.clone(),
+            key_hi.clone(),
+            script_hi.clone(),
+            script_lo.clone(),
+            key_hi.clone(),
+            key_lo.clone(),
+        ];
+        for guards in [&given, &repeated] {
+            let mut body = minimal_body();
+            body.guards = guards.clone();
+            let cbor = encode_transaction_body_for_era(&body, Era::Dijkstra);
+            assert!(holds(&cbor), "body, guards {guards:?}: {cbor:02x?}");
+
+            let sub = dugite_primitives::transaction::SubTransaction {
+                guards: guards.clone(),
+                ..Default::default()
+            };
+            let cbor = encode_sub_tx_body(&sub);
+            assert!(
+                holds(&cbor),
+                "sub-transaction, guards {guards:?}: {cbor:02x?}"
+            );
+        }
+
+        // Through the decoder: the order survives the round trip.
+        let mut body = minimal_body();
+        body.guards = given.clone();
+        let tx = Transaction {
+            era: Era::Dijkstra,
+            hash: Hash32::ZERO,
+            body,
+            witness_set: empty_witness_set(),
+            is_valid: true,
+            auxiliary_data: None,
+            raw_cbor: None,
+            raw_body_cbor: None,
+            raw_witness_cbor: None,
+        };
+        let decoded = crate::decode::decode_transaction(7, &encode_transaction(&tx))
+            .expect("a Dijkstra tx with guards decodes");
+        assert_eq!(decoded.body.guards, given);
     }
 
     /// Decoder backward compatibility: a Dijkstra body whose key-14
