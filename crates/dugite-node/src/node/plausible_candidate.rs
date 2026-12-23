@@ -186,7 +186,7 @@ fn judge(
 /// What the chain order reads from a header as ChainSync carries it. The era, and
 /// in Byron whether it is a boundary block, are those of its envelope.
 fn view_of_wire_header(header: &PendingHeader, block_no: u64) -> Option<SelectView> {
-    let facts = header_facts(&header.header_cbor, header.hash, block_no)?;
+    let facts = header_facts(&header.header_cbor, header.slot, header.hash, block_no)?;
     if facts.byron {
         return Some(SelectView::of_byron(BlockNo(block_no), facts.byron_ebb));
     }

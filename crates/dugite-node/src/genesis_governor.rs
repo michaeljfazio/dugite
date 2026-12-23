@@ -524,6 +524,58 @@ mod tests {
 
     // ── sharedCandidatePrefix ────────────────────────────────────────────
 
+    /// Honest peers with one Byron chain agree on all of it, wherever their fragments
+    /// start: before an EBB, at it, or at the main block in the same slot, and also
+    /// once each of these is our immutable tip.
+    #[test]
+    fn peers_agree_across_a_byron_epoch_boundary() {
+        let at = |slot, b, block_no| FragEntry {
+            slot,
+            hash: h(b),
+            block_no,
+        };
+        // The EBB has the number of the block before it and the slot of the next one.
+        let chain = [
+            at(10, 1, 10),
+            at(19, 2, 11),
+            at(20, 3, 11), // EBB
+            at(20, 4, 12),
+            at(21, 5, 13),
+            at(22, 6, 14),
+        ];
+        let point = |i: usize| (chain[i].slot, chain[i].hash);
+        // Our selection goes up to block 4, and a peer starts at any of 0..=4.
+        for immutable in 0..5 {
+            let registry = crate::genesis_peer_state::PeerStateRegistry::new();
+            for start in 0..5 {
+                let (slot, hash) = point(start);
+                let peer = registry.register(addr(start as u8), FragAnchor::Point(slot, hash));
+                for header in &chain[start + 1..] {
+                    peer.on_roll_forward(*header);
+                }
+            }
+            let imm = point(immutable);
+            let selection = &chain[immutable + 1..5];
+            // One that starts at an older block has our immutable tip on its fragment.
+            let candidates: Vec<_> = registry
+                .all()
+                .into_iter()
+                .map(|(peer, state)| {
+                    state.reanchor_to_immutable_tip(imm.0, &imm.1);
+                    let f = state.fragment_snapshot();
+                    (
+                        peer,
+                        candidate_from_immutable_tip(Some(imm), selection, |_| None, &f),
+                    )
+                })
+                .collect();
+            let prefix = shared_candidate_prefix(Some(imm), &candidates).prefix;
+            let prefix: Vec<_> = prefix.iter().map(|p| (p.slot, p.hash)).collect();
+            let want: Vec<_> = (immutable + 1..6).map(point).collect();
+            assert_eq!(prefix, want, "immutable: {immutable}");
+        }
+    }
+
     #[test]
     fn prefix_of_agreeing_peers_is_shortest_candidate() {
         let imm = Some((10, h(0xff)));

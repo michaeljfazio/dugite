@@ -305,6 +305,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |
+| `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
 
 ### Gauges
 

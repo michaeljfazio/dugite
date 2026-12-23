@@ -235,7 +235,7 @@ impl ServeCore {
     /// `find_chain_ancestor` said "no ancestor", the point was silently
     /// skipped, and the server answered `MsgIntersectNotFound` to any anchor
     /// deeper than its own immutable tip — which is precisely the set of deep
-    /// anchors dugite's own client offers
+    /// anchors dugite's own client offered then
     /// (`ChainDB::get_immutable_historical_points`). A client could only
     /// intersect on our live tip block, exactly as observed on preprod, and
     /// every peer slightly behind us was churned.

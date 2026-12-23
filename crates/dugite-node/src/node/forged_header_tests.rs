@@ -253,7 +253,6 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         super::super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
     assert_eq!(view.stability_window_3kf, WINDOW);
     lc.chain_db = h.node.chain_db.clone();
-    lc.ledger_state = h.node.ledger_state.clone();
     lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
     lc.ledger_tip_slot_tx.send_replace(tip.0);
     lc.consensus_seed = Arc::new(h.node.consensus.clone());

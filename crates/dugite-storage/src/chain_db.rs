@@ -1038,8 +1038,8 @@ impl ChainDB {
     /// claimed slot match? — and [`Self::find_chain_ancestor`] cannot answer
     /// that for the deep history: it resolves only the volatile selected chain
     /// and the single immutable *tip*, so ANY immutable block below the tip
-    /// came back `None` and the point was rejected. Dugite offers exactly such
-    /// deep anchors (`get_immutable_historical_points`), so a dugite server
+    /// came back `None` and the point was rejected. Dugite's client offered such
+    /// deep anchors then (`get_immutable_historical_points`), so a dugite server
     /// answered `MsgIntersectNotFound` to every well-formed deep point a peer
     /// offered — the server-side half of the #908 reconnect loop, and the
     /// reason a peer could only intersect on our live tip block.
@@ -2183,7 +2183,7 @@ mod tests {
     /// `find_chain_ancestor` — which `handle_find_intersect` used to call —
     /// answers `None` for every immutable block below the immutable tip, so the
     /// server replied `MsgIntersectNotFound` to exactly the deep anchors dugite's
-    /// own client offers (`get_immutable_historical_points`). A peer could only
+    /// own client offered then (`get_immutable_historical_points`). A peer could only
     /// intersect on our live tip block; anything else churned it into a
     /// reconnect loop. `canonical_point_slot` resolves them.
     #[test]

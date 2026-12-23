@@ -2934,10 +2934,11 @@ pub(super) fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Opt
     }
 }
 
-/// What the ChainSync client's block-number continuity check needs from a wrapped
+/// What the ChainSync client's check of a header against the one before it needs from a wrapped
 /// header, read without a full decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HeaderFacts {
+    pub slot: u64,
     pub hash: [u8; 32],
     pub prev_hash: [u8; 32],
     pub block_no: u64,
@@ -2969,16 +2970,17 @@ fn shelley_header_prev_hash(inner_header: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
-/// The facts of a wrapped ChainSync header, given its already computed `hash` and
-/// `block_no`. `None` for a header that cannot be read (the loop rejects those
-/// elsewhere).
+/// The facts of a wrapped ChainSync header, given its already read `slot`, `hash`
+/// and `block_no`. `None` for a header that cannot be read.
 pub(crate) fn header_facts(
     header_cbor: &[u8],
+    slot: u64,
     hash: [u8; 32],
     block_no: u64,
 ) -> Option<HeaderFacts> {
     if let Some((is_ebb, byron_header)) = unwrap_byron_n2n_header(header_cbor) {
         return Some(HeaderFacts {
+            slot,
             hash,
             prev_hash: byron_header_prev_hash(byron_header)?,
             block_no,
@@ -2988,6 +2990,7 @@ pub(crate) fn header_facts(
     }
     let inner = unwrap_hfc_header(header_cbor).unwrap_or(header_cbor);
     Some(HeaderFacts {
+        slot,
         hash,
         prev_hash: shelley_header_prev_hash(inner)?,
         block_no,
@@ -2996,141 +2999,228 @@ pub(crate) fn header_facts(
     })
 }
 
-/// The ChainSync client's view of the headers one peer has sent: enough of their
-/// recent history to check each new header against its predecessor, as Haskell's
-/// ChainSync client does (`validateHeader` -> `validateEnvelope`, `UnexpectedBlockNo`)
-/// against the candidate fragment's head, which needs no ledger tip.
+/// Why a header does not follow the head of its peer's chain.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum HeaderOrderError {
+    /// Haskell's `UnexpectedBlockNo`.
+    #[error("block number {actual}, expected {expected}")]
+    BlockNo { expected: u64, actual: u64 },
+    /// Haskell's `UnexpectedSlotNo`. `expected` is the first slot allowed.
+    #[error("slot {actual}, expected {expected} or later")]
+    Slot { expected: u64, actual: u64 },
+    /// Haskell's `UnexpectedPrevHash`.
+    #[error("its parent {} is not {}, the head of the peer's chain",
+        dugite_primitives::hash::Hash32::from_bytes(*actual),
+        expected.map_or("genesis".into(), |h| {
+            dugite_primitives::hash::Hash32::from_bytes(h).to_string()
+        }))]
+    PrevHash {
+        expected: Option<[u8; 32]>,
+        actual: [u8; 32],
+    },
+}
+
+/// The chain of one peer as its ChainSync client knows it: our last k blocks up to
+/// the intersection, then the peer's headers (Haskell's `theirFrag` and
+/// `theirHeaderStateHistory`, `Client.hs` L1125-1133).
 ///
-/// A header is checked against the entry its `prev_hash` names, wherever the peer
-/// has rolled back to, so a fork needs no special handling. The first header after
-/// the intersection names a predecessor this client never saw and is not judged
-/// here: the apply-time check judges it against the ledger tip.
+/// Each new header is checked against the head, as Haskell's `validateEnvelope` does
+/// (`UnexpectedBlockNo`, `UnexpectedSlotNo`, `UnexpectedPrevHash`), which needs no
+/// ledger tip. A header with another parent is no part of the peer's chain, so a
+/// fork is announced by a rollback, and that goes to a point of this chain
+/// (`attemptRollback`).
 pub(crate) struct PeerHeaderChain {
-    /// hash -> (block number, byron, byron EBB)
-    known: HashMap<[u8; 32], (u64, bool, bool)>,
-    order: std::collections::VecDeque<[u8; 32]>,
-    /// The peer's chain was just anchored at `Origin`: the next header is the
-    /// first block of the chain and must be number 0.
-    origin_pending: bool,
+    /// Oldest first; the last one is the head.
+    chain: std::collections::VecDeque<ChainPoint>,
+    /// The hashes that the first block of a Byron chain may name as its parent.
+    genesis_parents: Vec<dugite_primitives::hash::Hash32>,
+}
+
+struct ChainPoint {
+    point: CodecPoint,
+    /// Number, Byron, Byron EBB. For a block of ours it is read when that becomes
+    /// the head.
+    block: Option<(u64, bool, bool)>,
 }
 
 impl PeerHeaderChain {
-    /// Comfortably above a rollback window (k = 2160 on mainnet).
+    /// Above a rollback of k blocks (k = 2160 on the public networks), the deepest
+    /// one of an honest server.
     const CAPACITY: usize = 8192;
 
-    pub(crate) fn new() -> Self {
-        Self {
-            known: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            origin_pending: false,
+    /// A chain at `Origin`.
+    pub(crate) fn new(genesis_parents: &[dugite_primitives::hash::Hash32]) -> Self {
+        let mut chain = Self {
+            chain: Default::default(),
+            genesis_parents: genesis_parents.to_vec(),
+        };
+        chain.start_with(&[CodecPoint::Origin]);
+        chain
+    }
+
+    /// The chain is `ours`, points of our chain up to the intersection, oldest first.
+    fn start_with(&mut self, ours: &[CodecPoint]) {
+        self.chain.clear();
+        for point in ours {
+            self.push(point.clone(), None);
         }
     }
 
-    /// Whether the header with `hash` is already known to this client.
-    pub(crate) fn knows(&self, hash: &[u8; 32]) -> bool {
-        self.known.contains_key(hash)
-    }
-
-    /// Anchor the peer's chain at one of OUR OWN stored blocks (the intersection, or
-    /// the point of a rollback), as Haskell's ChainSync client seeds
-    /// `theirHeaderStateHistory` from our chain at the intersection.
-    pub(crate) fn seed(&mut self, hash: [u8; 32], block_no: u64, byron: bool, byron_ebb: bool) {
-        self.remember(hash, (block_no, byron, byron_ebb));
-    }
-
-    /// Anchor the peer's chain at `Origin`: its first header must be number 0.
-    pub(crate) fn seed_origin(&mut self) {
-        self.origin_pending = true;
-    }
-
-    fn remember(&mut self, hash: [u8; 32], entry: (u64, bool, bool)) {
-        if self.known.insert(hash, entry).is_none() {
-            self.order.push_back(hash);
-            if self.order.len() > Self::CAPACITY {
-                if let Some(old) = self.order.pop_front() {
-                    self.known.remove(&old);
-                }
-            }
+    fn push(&mut self, point: CodecPoint, block: Option<(u64, bool, bool)>) {
+        self.chain.push_back(ChainPoint { point, block });
+        if self.chain.len() > Self::CAPACITY {
+            self.chain.pop_front();
         }
     }
 
-    /// Record `header`, after checking its block number against its predecessor's.
-    pub(crate) fn roll_forward(
+    /// Drop what is after `point`. `false`: it is not on this chain.
+    fn roll_back(&mut self, point: &CodecPoint) -> bool {
+        let at = self.chain.iter().rposition(|p| p.point == *point);
+        if let Some(at) = at {
+            self.chain.truncate(at + 1);
+        }
+        at.is_some()
+    }
+
+    /// What our own block at the head is, as Haskell takes `theirHeaderStateHistory`
+    /// from our chain. Nothing is known of one that cannot be read.
+    async fn read_head(
         &mut self,
-        header: &HeaderFacts,
-    ) -> Result<(), dugite_consensus::ConsensusError> {
-        if std::mem::take(&mut self.origin_pending) {
-            let expected =
-                dugite_primitives::block::expected_next_block_no(None, false, header.byron_ebb);
-            if expected.map(|e| e.0) != Some(header.block_no) {
-                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
-                    expected: expected.map_or(u64::MAX, |e| e.0),
-                    actual: header.block_no,
-                });
-            }
-        } else if let Some(&(prev_no, prev_byron, prev_ebb)) = self.known.get(&header.prev_hash) {
-            // A Byron EBB after a non-Byron header is an era change, which is
-            // `succ` like an EBB after an EBB.
-            let tip_is_ebb = prev_ebb || (header.byron_ebb && !prev_byron);
-            let expected = dugite_primitives::block::expected_next_block_no(
-                Some(dugite_primitives::time::BlockNo(prev_no)),
-                tip_is_ebb,
+        chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+        byron_epoch_length: u64,
+    ) {
+        let Some(ChainPoint {
+            point: CodecPoint::Specific(_, hash),
+            block: block @ None,
+        }) = self.chain.back_mut()
+        else {
+            return;
+        };
+        let cbor = chain_db
+            .read()
+            .await
+            .get_block(&dugite_primitives::hash::Hash32::from_bytes(*hash));
+        *block = cbor.ok().flatten().and_then(|cbor| {
+            let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                &cbor,
+                byron_epoch_length,
+            )
+            .ok()?;
+            let byron = block.era == dugite_primitives::era::Era::Byron;
+            Some((block.block_number().0, byron, block.is_byron_ebb()))
+        });
+    }
+
+    /// Take `header` as the new head, after checking its block number, its slot and
+    /// its parent against the head.
+    pub(crate) fn roll_forward(&mut self, header: &HeaderFacts) -> Result<(), HeaderOrderError> {
+        let (head, block) = match self.chain.back() {
+            Some(ChainPoint {
+                point: CodecPoint::Specific(slot, hash),
+                block,
+            }) => (Some((*slot, *hash)), *block),
+            _ => (None, None),
+        };
+        // `None`: the block of the head cannot be read, so only the slot and the
+        // parent are judged here. The apply-time check judges the number.
+        let expected = match head {
+            None => Some(dugite_primitives::block::expected_next_block_no(
+                None,
+                false,
                 header.byron_ebb,
-            );
+            )),
+            Some(_) => block.map(|(no, byron, ebb)| {
+                // A Byron EBB after a non-Byron header is an era change, which is
+                // `succ` like an EBB after an EBB.
+                let head_is_ebb = ebb || (header.byron_ebb && !byron);
+                dugite_primitives::block::expected_next_block_no(
+                    Some(dugite_primitives::time::BlockNo(no)),
+                    head_is_ebb,
+                    header.byron_ebb,
+                )
+            }),
+        };
+        if let Some(expected) = expected {
             if expected.map(|e| e.0) != Some(header.block_no) {
-                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
+                return Err(HeaderOrderError::BlockNo {
                     expected: expected.map_or(u64::MAX, |e| e.0),
                     actual: header.block_no,
                 });
             }
         }
-        self.remember(
-            header.hash,
-            (header.block_no, header.byron, header.byron_ebb),
+        if let Some((slot, _)) = head {
+            // Only a Byron main block may have the slot of its parent, an EBB
+            // (`minimumNextSlotNo`).
+            let parent_may_be_ebb = block.is_none_or(|(_, _, ebb)| ebb);
+            let shares = parent_may_be_ebb && header.byron && !header.byron_ebb;
+            let expected = slot.saturating_add(u64::from(!shares));
+            if header.slot < expected {
+                return Err(HeaderOrderError::Slot {
+                    expected,
+                    actual: header.slot,
+                });
+            }
+        }
+        let follows = match head {
+            Some((_, hash)) => header.prev_hash == hash,
+            None => self.is_first_block(header),
+        };
+        if !follows {
+            return Err(HeaderOrderError::PrevHash {
+                expected: head.map(|(_, hash)| hash),
+                actual: header.prev_hash,
+            });
+        }
+        self.push(
+            CodecPoint::Specific(header.slot, header.hash),
+            Some((header.block_no, header.byron, header.byron_ebb)),
         );
         Ok(())
     }
+
+    /// Whether the parent of `header` is genesis. The null parent of a Shelley+
+    /// header reads as the zero hash. A Byron chain starts with an EBB that names
+    /// the hash of the Byron genesis; a node without that hash takes any, as
+    /// Haskell does here (`fromByronPrevHash`), and leaves it to block apply.
+    fn is_first_block(&self, header: &HeaderFacts) -> bool {
+        if !header.byron {
+            return header.prev_hash == [0u8; 32];
+        }
+        header.byron_ebb
+            && (self.genesis_parents.is_empty()
+                || self
+                    .genesis_parents
+                    .iter()
+                    .any(|g| g.as_bytes() == &header.prev_hash))
+    }
 }
 
-/// Anchor `peer_headers` at `point`, a point on OUR chain (the negotiated
-/// intersection, or the target of a `MsgRollBackward`), with the block number and
-/// EBB flag of our own stored block, as Haskell seeds `theirHeaderStateHistory`
-/// from our chain (`Client.hs`, the intersection state). A point already known to
-/// the client is left alone; a point whose block cannot be read is left unseeded,
-/// and the next header is then unjudged here (the apply-time check covers it).
+/// Start the peer's chain with `ours`: our last k blocks up to the intersection,
+/// oldest first ([`Intersection::ours`]). The first header is then checked against
+/// our own block there, unless that cannot be read (the apply-time check covers it).
 pub(crate) async fn seed_peer_headers(
+    peer_headers: &mut PeerHeaderChain,
+    chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+    ours: &[CodecPoint],
+    byron_epoch_length: u64,
+) {
+    peer_headers.start_with(ours);
+    peer_headers.read_head(chain_db, byron_epoch_length).await;
+}
+
+/// A `MsgRollBackward` to `point`. `false`: it is neither one of the peer's headers
+/// nor one of our last k blocks up to the intersection.
+pub(crate) async fn roll_back_peer_headers(
     peer_headers: &mut PeerHeaderChain,
     chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
     point: &CodecPoint,
     byron_epoch_length: u64,
-) {
-    match point {
-        CodecPoint::Origin => peer_headers.seed_origin(),
-        CodecPoint::Specific(_, hash) => {
-            if peer_headers.knows(hash) {
-                return;
-            }
-            let cbor = chain_db
-                .read()
-                .await
-                .get_block(&dugite_primitives::hash::Hash32::from_bytes(*hash));
-            if let Ok(Some(cbor)) = cbor {
-                if let Ok(block) =
-                    dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                        &cbor,
-                        byron_epoch_length,
-                    )
-                {
-                    peer_headers.seed(
-                        *hash,
-                        block.block_number().0,
-                        block.era == dugite_primitives::era::Era::Byron,
-                        block.is_byron_ebb(),
-                    );
-                }
-            }
-        }
+) -> bool {
+    let on_chain = peer_headers.roll_back(point);
+    if on_chain {
+        peer_headers.read_head(chain_db, byron_epoch_length).await;
     }
+    on_chain
 }
 
 /// Unwrap a Shelley+ HFC-wrapped header to get the inner header bytes.
@@ -4034,229 +4124,6 @@ fn from_codec_point(p: &CodecPoint) -> Point {
     }
 }
 
-/// Inputs to `build_known_points`.
-///
-/// This struct exists as a seam between the live `chainsync_client_task` and
-/// the pure point-construction logic so the latter can be unit/property-tested
-/// without spinning up a ChainDB / LedgerState.
-#[derive(Debug, Clone)]
-pub(crate) struct KnownPointsInputs {
-    /// Current ledger tip (`Point::Origin` if no blocks applied).
-    pub(crate) ledger_tip: Point,
-    /// Most-recent canonical points from the VolatileDB (oldest at the end of
-    /// the slice is fine — relative order is preserved, duplicates dropped).
-    /// Typically `ChainDB::get_chain_points(N)`.
-    pub(crate) volatile_chain_points: Vec<Point>,
-    /// ImmutableDB tip — the finalized anchor that *every* peer on the network
-    /// is expected to know. Issue #552: must be unconditionally included so a
-    /// peer that is behind our ledger tip but ahead of our immutable tip can
-    /// still find an intersection.
-    pub(crate) immutable_tip: Option<Point>,
-    /// Sparse historical anchor points sampled from older ImmutableDB chunks
-    /// (typically one per chunk). Provides ancestor coverage for peers that
-    /// have rolled back past our immutable tip or are on a deep fork.
-    pub(crate) deep_historical: Vec<Point>,
-    /// Set when the VolatileDB blocks above the ledger tip do not connect to
-    /// the ledger tip (e.g. orphan fork blocks left over by a flushed fork
-    /// snapshot). In that mode we must *not* offer volatile points — only the
-    /// canonical ImmutableDB anchors are safe.
-    pub(crate) chain_diverged: bool,
-}
-
-impl Default for KnownPointsInputs {
-    fn default() -> Self {
-        Self {
-            ledger_tip: Point::Origin,
-            volatile_chain_points: Vec::new(),
-            immutable_tip: None,
-            deep_historical: Vec::new(),
-            chain_diverged: false,
-        }
-    }
-}
-
-/// Build the ChainSync `known_points` list offered to a peer in
-/// `MsgFindIntersect`.
-///
-/// # Order (newest → oldest)
-///
-/// 1. **ImmutableDB tip** — always included when non-Origin. This is the
-///    single most important anchor: a finalized point that every peer on the
-///    correct network is guaranteed to know. Mirrors Haskell ouroboros-consensus
-///    `chainSyncClientPipelined`, which anchors candidate fragments at the
-///    LedgerDB immutable tip.
-/// 2. **Ledger tip** — current applied tip (if non-Origin and not already
-///    covered by the immutable tip).
-/// 3. **Volatile recent points** — Haskell's `mkOffsets` selection over the
-///    k window of the selected chain, down to the oldest rollback point
-///    (skipped when `chain_diverged` to avoid offering orphan fork blocks).
-/// 4. **Deep historical anchors** — one point per older ImmutableDB chunk,
-///    giving exponential-ish coverage back to genesis. Lets a peer recover
-///    from forks deeper than our volatile window.
-/// 5. **Origin** — final fallback.
-///
-/// # Issue #552
-///
-/// Before this refactor, the "ledger leads" branch (the common case at a
-/// stable tip) offered `ledger_tip + last 10 volatile points` only. When a
-/// peer's chain was strictly behind our ledger tip, none of those points
-/// matched the peer's chain prefix and the intersection landed at Origin,
-/// after which the node never re-intersected — visible as "tip-age growing"
-/// while no headers arrived. The fix is to *always* include the immutable
-/// tip + sparse deep history in the known_points list, regardless of branch.
-///
-/// # Determinism & uniqueness
-///
-/// - Duplicates are dropped (first-occurrence wins).
-/// - `Point::Origin` is filtered out everywhere except the explicit final
-///   fallback (so it always appears exactly once at the end).
-/// - Empty chain (everything Origin / empty) yields `[Origin]`.
-///
-/// # Output bound
-///
-/// Capped at `MAX_KNOWN_POINTS` to keep `MsgFindIntersect` under the Haskell
-/// peer's payload limit. Inputs beyond the cap are silently truncated; the
-/// caller is expected to size `volatile_chain_points` / `deep_historical`
-/// sensibly (typical: at most 18 `mkOffsets` points for k = 2160, plus 8;
-/// the window points precede the deep anchors, so the anchors are cut first).
-pub(crate) fn build_known_points(inp: &KnownPointsInputs) -> Vec<Point> {
-    let mut out: Vec<Point> = Vec::with_capacity(MAX_KNOWN_POINTS);
-
-    let push_unique = |out: &mut Vec<Point>, p: Point| {
-        if p == Point::Origin {
-            return;
-        }
-        if out.len() >= MAX_KNOWN_POINTS - 1 {
-            // Reserve one slot for the final Origin entry.
-            return;
-        }
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
-
-    // Order matters: `MsgFindIntersect` returns the FIRST point in this list
-    // that is on the peer's chain, so the list MUST be NEWEST-FIRST for an
-    // up-to-date peer to intersect at OUR TIP.  If the immutable tip is listed
-    // first (as it was for issue #552), an up-to-date peer intersects at the
-    // immutable tip instead and then re-streams the entire volatile window
-    // (every block between the immutable tip and our real tip — up to the
-    // background-maintenance retention window, ~10 k blocks) which we already
-    // have.  That wasted re-stream drives `prune_already_known_pending_headers`
-    // (the #1 CPU consumer during bulk sync) and a peer reconnection churn.
-    // Issue #552 only requires the immutable tip to be PRESENT so a peer behind
-    // our ledger tip but ahead of our immutable tip can still find an
-    // intersection — it does NOT require it to be first.  A behind peer simply
-    // falls through the newer points it doesn't have and matches the immutable
-    // tip / deep-historical anchors lower in the list.
-    //
-    // Issue #927: the ledger-tip-first order is only newest-first while
-    // ledger >= immutable.  When the ledger tip is BEHIND the immutable tip
-    // (crash recovery, #926 index hole, replay apply-failure), offering the
-    // stale ledger tip first makes every up-to-date peer intersect there, and
-    // its protocol-mandated initial rollback to that sub-immutable point used
-    // to trip the #699 guard — every peer disconnected ~1 s after handshake,
-    // forever.  In that state the immutable tip must precede the stale ledger
-    // tip (true newest-first by slot); a peer matching the immutable tip lets
-    // the gap-bridge advance the ledger from ChainDB.
-    let ledger_slot = inp.ledger_tip.slot().map(|s| s.0).unwrap_or(0);
-    let immutable_slot = inp
-        .immutable_tip
-        .as_ref()
-        .and_then(|p| p.slot())
-        .map(|s| s.0)
-        .unwrap_or(0);
-    let ledger_behind_immutable = immutable_slot > ledger_slot;
-
-    if ledger_behind_immutable {
-        // #927 anomalous state — newest-first by slot: volatile points are
-        // anchored at the immutable tip (above it), then the immutable tip,
-        // then the stale ledger tip as a fallback for peers that are behind
-        // our immutable tip but still carry our applied prefix.
-        if !inp.chain_diverged {
-            for p in &inp.volatile_chain_points {
-                push_unique(&mut out, p.clone());
-            }
-        }
-        if let Some(imm) = inp.immutable_tip.clone() {
-            push_unique(&mut out, imm);
-        }
-        push_unique(&mut out, inp.ledger_tip.clone());
-    } else {
-        // 1. Ledger tip — our canonical applied tip; valid even when the
-        //    surrounding volatile chain is divergent.  An up-to-date peer matches
-        //    here and streams forward with no re-fetch of already-applied blocks.
-        push_unique(&mut out, inp.ledger_tip.clone());
-
-        // 2. Volatile recent points (newest → older) — skipped when chain_diverged.
-        //    `get_chain_points` returns these newest-first; the tip itself dedupes
-        //    against the ledger tip above.
-        if !inp.chain_diverged {
-            for p in &inp.volatile_chain_points {
-                push_unique(&mut out, p.clone());
-            }
-        }
-
-        // 3. ImmutableDB tip — unconditionally INCLUDED (issue #552), now after the
-        //    volatile window so it only serves as the fallback intersection for a
-        //    peer that is behind our volatile window.
-        if let Some(imm) = inp.immutable_tip.clone() {
-            push_unique(&mut out, imm);
-        }
-    }
-
-    // 4. Deep historical anchors from older ImmutableDB chunks (newest → oldest).
-    for p in &inp.deep_historical {
-        push_unique(&mut out, p.clone());
-    }
-
-    // 5. Final fallback — Origin always closes the list.
-    out.push(Point::Origin);
-    out
-}
-
-/// #927: should the immutable-tip guard exempt this `MsgRollBackward`?
-///
-/// The server's initial rollback to the exact point it answered in
-/// `MsgIntersectFound` is protocol-mandated, not evidence — Haskell's
-/// ChainSync client re-anchors the candidate fragment at the intersection
-/// without ever running the rollback-validity check on it. dugite's #699
-/// immutable-tip guard used to disconnect peers for this mandated rollback
-/// whenever the agreed intersection sat below the immutable tip, which with
-/// a persistent ledger<immutable state (#926 index hole, replay
-/// apply-failure) meant EVERY honest peer was dropped ~1 s after handshake.
-///
-/// Exempt iff ALL hold:
-/// - it is the initial (first post-intersection) rollback,
-/// - the rollback point equals the agreed intersection exactly (slot+hash —
-///   a lying server that answers one point and rolls back to another stays
-///   guarded),
-/// - the point is at-or-above our applied ledger tip: streaming forward from
-///   there is pure progress. An initial rollback BELOW the ledger tip keeps
-///   the #699 disconnect (divergent-peer stall shape). In the healthy
-///   ledger>=immutable state the exemption is unreachable, because the guard
-///   only fires for rollback < immutable <= ledger.
-pub(crate) fn is_exempt_initial_agreed_rollback(
-    is_initial: bool,
-    rollback_slot: u64,
-    rollback_hash: Option<[u8; 32]>,
-    agreed_intersection: Option<(u64, [u8; 32])>,
-    ledger_tip_slot: u64,
-) -> bool {
-    is_initial
-        && agreed_intersection.is_some_and(|(s, h)| s == rollback_slot && rollback_hash == Some(h))
-        && rollback_slot >= ledger_tip_slot
-}
-
-/// Upper bound on the number of points sent in a single `MsgFindIntersect`.
-/// Haskell ouroboros-network accepts up to ~32 points in the request payload;
-/// we cap conservatively below that.
-pub(crate) const MAX_KNOWN_POINTS: usize = 24;
-
-/// Default count of deep historical anchors requested from older ImmutableDB
-/// chunks (passed to `ChainDB::get_immutable_historical_points`).
-pub(crate) const DEEP_HISTORICAL_DEPTH: usize = 8;
-
 /// Classification of a server response received while the ChainSync client is
 /// in `StIntersect` — i.e. immediately after sending `MsgFindIntersect`, before
 /// any streaming `MsgRequestNext`.
@@ -4273,7 +4140,7 @@ pub(crate) enum IntersectOutcome {
     /// socket buffer when the peer was demoted+re-promoted without TCP teardown;
     /// the ingress task then routes it onto this fresh channel. It is provably
     /// NOT a reply to our `MsgFindIntersect` — the client never pipelines a
-    /// request before intersection (see `try_find_intersect`) — so it is safe to
+    /// request before intersection (see `find_intersection`) — so it is safe to
     /// discard and re-read. (Haskell typed-protocols treats a next-phase message
     /// in StIntersect as a wire-state violation and tears the run down; we
     /// recover in place for this known stale-only case instead.)
@@ -4285,7 +4152,7 @@ pub(crate) enum IntersectOutcome {
 
 /// Classify a message received while in `StIntersect`. Pure and *total* over
 /// every `ChainSyncMessage` variant (no wildcard arm, so adding a protocol
-/// message forces an update here). See [`IntersectOutcome`] / `try_find_intersect`.
+/// message forces an update here). See [`IntersectOutcome`] / `find_intersection`.
 pub(crate) fn classify_intersect_response(msg: &ChainSyncMessage) -> IntersectOutcome {
     match msg {
         ChainSyncMessage::MsgIntersectFound { .. } => IntersectOutcome::Found,
@@ -4316,6 +4183,17 @@ pub(crate) enum ChainSyncClientResult {
 }
 
 impl ChainSyncClientResult {
+    /// Each of them, in the order of the variants, with its `reason` in the metrics.
+    pub(crate) const ALL: [(Self, &'static str); 4] = [
+        (Self::AskedToTerminate, "asked_to_terminate"),
+        (Self::ForkTooDeep, "fork_too_deep"),
+        (Self::NoMoreIntersection, "no_more_intersection"),
+        (
+            Self::RolledBackPastIntersection,
+            "rolled_back_past_intersection",
+        ),
+    ];
+
     /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
     /// `Node/ExitPolicy.hs` L25-37.
     pub(crate) fn repromote_delay(self) -> std::time::Duration {
@@ -4489,23 +4367,15 @@ pub(crate) async fn drain_pipeline_and_terminate(
     Ok(discarded)
 }
 
-/// Is this the "the peer can only serve us from genesis" outcome? (#908)
-///
-/// Two wire results mean exactly the same thing once the deepest retry set —
-/// which always ends in `Origin` — has been offered:
-///
-/// * `Some(Origin)` — the peer accepted only the genesis anchor;
-/// * `None` — `MsgIntersectNotFound` for every point INCLUDING `Origin`, so the
-///   peer's read pointer is at genesis regardless.
-///
-/// Treating `None` as "sync from Origin and see what happens" (the pre-#908
-/// behaviour) wastes a round trip and defers the peer-quality verdict to
-/// whether the peer happens to deliver a genesis-region header before hanging
-/// up — which it usually does not, so the session died via the bearer and no
-/// backoff was ever recorded. Haskell classifies this as `ForkTooDeep` at the
-/// intersection, and so do we.
-pub(crate) fn intersection_is_genesis_only(intersection: Option<&CodecPoint>) -> bool {
-    matches!(intersection, None | Some(CodecPoint::Origin))
+/// The server's answer to `MsgFindIntersect`.
+#[derive(Debug)]
+pub(crate) enum IntersectReply {
+    Found(CodecPoint),
+    /// With the peer's tip.
+    NotFound {
+        tip_slot: u64,
+        tip_block_number: u64,
+    },
 }
 
 /// Read the reply to a `MsgFindIntersect` we just sent (the server is in
@@ -4524,27 +4394,14 @@ pub(crate) fn intersection_is_genesis_only(intersection: Option<&CodecPoint>) ->
 /// back to the pre-existing teardown+reconnect. Mirrors Haskell, whose
 /// typed-protocols codec rejects a next-phase message in StIntersect as a
 /// wire-state violation.
-///
-/// The client itself uses `read_intersect_reply_with_tip`; this form keeps
-/// the reply-classification tests short.
-#[cfg(test)]
 pub(crate) async fn read_intersect_reply(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<Option<CodecPoint>, anyhow::Error> {
-    read_intersect_reply_with_tip(channel, peer_addr, max_stale_discard, metrics)
-        .await
-        .map(|(point, _tip)| point)
-}
-
-/// The peer's tip as carried by `MsgIntersectFound` / `MsgIntersectNotFound`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IntersectReplyTip {
-    pub(crate) slot: u64,
-    pub(crate) hash: [u8; 32],
-    pub(crate) block_number: u64,
+) -> Result<IntersectReply, anyhow::Error> {
+    let answer = read_intersect_answer(channel, peer_addr, max_stale_discard, metrics);
+    within_intersect_limit(peer_addr, answer).await
 }
 
 /// Hold the server to the limit of `StIntersect`, `shortWait` as for the next
@@ -4561,24 +4418,12 @@ async fn within_intersect_limit<T>(
         })?
 }
 
-/// Read the reply to a `MsgFindIntersect` (see `read_intersect_reply` for the
-/// stale next-phase residue handling), also returning the peer's tip.
-pub(crate) async fn read_intersect_reply_with_tip(
-    channel: &mut MuxChannel,
-    peer_addr: SocketAddr,
-    max_stale_discard: u32,
-    metrics: &crate::metrics::NodeMetrics,
-) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
-    let answer = read_intersect_answer(channel, peer_addr, max_stale_discard, metrics);
-    within_intersect_limit(peer_addr, answer).await
-}
-
 async fn read_intersect_answer(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
+) -> Result<IntersectReply, anyhow::Error> {
     let mut discarded: u32 = 0;
     loop {
         let response = channel
@@ -4592,8 +4437,8 @@ async fn read_intersect_answer(
             ChainSyncMessage::MsgIntersectFound {
                 point,
                 tip_slot,
-                tip_hash,
                 tip_block_number,
+                ..
             } => {
                 let prim_point = from_codec_point(&point);
                 if discarded > 0 {
@@ -4616,19 +4461,12 @@ async fn read_intersect_answer(
                     tip_block_number,
                     "ChainSync intersection found",
                 );
-                return Ok((
-                    Some(point),
-                    IntersectReplyTip {
-                        slot: tip_slot,
-                        hash: tip_hash,
-                        block_number: tip_block_number,
-                    },
-                ));
+                return Ok(IntersectReply::Found(point));
             }
             ChainSyncMessage::MsgIntersectNotFound {
                 tip_slot,
-                tip_hash,
                 tip_block_number,
+                ..
             } => {
                 if discarded > 0 {
                     warn!(
@@ -4646,14 +4484,10 @@ async fn read_intersect_answer(
                 );
                 // NotFound carries the peer's tip too (display only).
                 metrics.record_advertised_peer_tip(tip_slot);
-                return Ok((
-                    None,
-                    IntersectReplyTip {
-                        slot: tip_slot,
-                        hash: tip_hash,
-                        block_number: tip_block_number,
-                    },
-                ));
+                return Ok(IntersectReply::NotFound {
+                    tip_slot,
+                    tip_block_number,
+                });
             }
             other => match classify_intersect_response(&other) {
                 IntersectOutcome::StaleNextPhase => {
@@ -4711,6 +4545,16 @@ pub(crate) fn prune_already_known_pending_headers(
 ) {
     use dugite_primitives::hash::Hash32;
     headers.retain(|h| !chain_db.has_block(&Hash32::from_bytes(h.hash)));
+}
+
+/// Drop the headers after `point`, which is on the peer's chain. The slot alone does
+/// not tell: a Byron main block may have the slot of the EBB before it, its parent.
+fn roll_back_pending_headers(headers: &mut Vec<PendingHeader>, point: &CodecPoint) {
+    match point {
+        CodecPoint::Origin => headers.clear(),
+        CodecPoint::Specific(slot, hash) => headers
+            .retain(|h| h.slot < *slot || (h.slot == *slot && h.prev_hash.as_ref() != Some(hash))),
+    }
 }
 
 /// Pause refilling the ChainSync pipeline when this many unfetched headers
@@ -4934,33 +4778,132 @@ async fn run_csj_jumper_loop(
     }
 }
 
-/// Whether an intersection is one Haskell's client would not have found.
-///
-/// Haskell offers only the last k blocks of our chain (`Client.hs` L1056-1064:
-/// "If not, we could never switch to this candidate chain anyway") and ends the
-/// protocol on `MsgIntersectNotFound`, in every mode. dugite offers older
-/// points too, so it applies the bound to the point found.
-///
-/// `recovering` is a state cardano-node does not have, since it opens no
-/// connection before its ledger is on its chain: the ledger tip is behind the
-/// immutable tip, or not on the stored chain. The ledger then needs a peer that
-/// has blocks we do not, from wherever they meet. A peer whose own tip is on
-/// our chain has none, and is held to the bound here too: followed, its
-/// candidate would hold the Limit on Eagerness at our immutable tip.
-async fn intersection_too_deep(
-    chain_db: &Arc<RwLock<dugite_storage::ChainDB>>,
-    in_window: bool,
-    recovering: bool,
-    peer_tip_hash: [u8; 32],
-) -> bool {
-    if in_window {
-        return false;
+/// The slot and hash of a point, `(0, zero)` for `Origin`.
+fn slot_and_hash(point: &CodecPoint) -> (u64, [u8; 32]) {
+    match point {
+        CodecPoint::Origin => (0, [0u8; 32]),
+        CodecPoint::Specific(slot, hash) => (*slot, *hash),
     }
-    !recovering
-        || chain_db
-            .read()
-            .await
-            .is_on_chain(&dugite_primitives::hash::Hash32::from_bytes(peer_tip_hash))
+}
+
+/// The anchor of a candidate fragment that starts at `point`.
+fn fragment_anchor_at(point: &CodecPoint) -> crate::genesis_peer_state::FragAnchor {
+    match point {
+        CodecPoint::Origin => crate::genesis_peer_state::FragAnchor::Origin,
+        CodecPoint::Specific(slot, hash) => {
+            crate::genesis_peer_state::FragAnchor::Point(*slot, *hash)
+        }
+    }
+}
+
+/// Where the peer's chain and ours meet.
+#[derive(Debug, PartialEq)]
+struct Intersection {
+    point: CodecPoint,
+    /// Our last k blocks and the one before them, up to `point`, oldest first: how
+    /// far the peer can roll back.
+    ours: Vec<CodecPoint>,
+}
+
+/// Tell the operator that we stop following a peer whose chain is not ours. One such
+/// peer means little. If it is all of them, the tips show whether we are ahead of them
+/// or on the wrong chain. The node goes on, as cardano-node does: what a peer sends
+/// proves nothing about our chain. No warning for a peer that says it is behind us: it
+/// is most likely still syncing, and is asked again every two minutes.
+async fn report_another_chain(
+    peer_addr: SocketAddr,
+    reason: &str,
+    chain_db: &RwLock<dugite_storage::ChainDB>,
+    (peer_tip_slot, peer_tip_block): (u64, u64),
+) {
+    let (our_tip_block, our_immutable_tip) = {
+        let db = chain_db.read().await;
+        let immutable_tip = db.get_immutable_tip_point().unwrap_or(Point::Origin);
+        (db.get_tip().block_number.0, immutable_tip)
+    };
+    if peer_tip_block < our_tip_block {
+        info!(
+            %peer_addr,
+            reason,
+            %our_immutable_tip,
+            our_tip_block,
+            peer_tip_slot,
+            peer_tip_block,
+            "ChainSync: no longer following a peer that is behind us"
+        );
+        return;
+    }
+    warn!(
+        %peer_addr,
+        reason,
+        %our_immutable_tip,
+        our_tip_block,
+        peer_tip_slot,
+        peer_tip_block,
+        "ChainSync: no longer following a peer whose chain is not ours. If this happens \
+         with every peer, this node may be on the wrong chain"
+    );
+}
+
+/// Look for the intersection of the peer's chain and ours, as Haskell's client
+/// does (`findIntersectionTop`, `Client.hs` L1056-1099).
+///
+/// The offer is a selection of the last k blocks of our chain and the block
+/// before them, nothing older: "If not, we could never switch to this candidate
+/// chain anyway". It holds `Origin` only when our chain has at most k blocks.
+///
+/// `Ok(None)`: the peer has none of these points. An answer that is not one of
+/// our last k blocks is an error (`InvalidIntersection`).
+async fn find_intersection(
+    channel: &mut MuxChannel,
+    peer_addr: SocketAddr,
+    chain_db: &RwLock<dugite_storage::ChainDB>,
+    security_param: u64,
+    max_stale_discard: u32,
+    metrics: &crate::metrics::NodeMetrics,
+) -> Result<Option<Intersection>> {
+    let window = chain_db.read().await.intersection_window(security_param);
+    let offer = dugite_storage::chain_db::select_intersection_points(&window, security_param);
+    let shown = |p: Option<&Point>| p.cloned().unwrap_or(Point::Origin);
+    info!(
+        %peer_addr,
+        newest = %shown(offer.first()),
+        oldest = %shown(offer.last()),
+        points = offer.len(),
+        "ChainSync: looking for an intersection",
+    );
+    let find = ChainSyncMessage::MsgFindIntersect(offer.iter().map(to_codec_point).collect());
+    channel
+        .send(cs_encode(&find))
+        .await
+        .map_err(|e| anyhow::anyhow!("ChainSync MsgFindIntersect send failed: {e}"))?;
+    let found = match read_intersect_reply(channel, peer_addr, max_stale_discard, metrics).await? {
+        IntersectReply::Found(point) => point,
+        IntersectReply::NotFound {
+            tip_slot,
+            tip_block_number,
+        } => {
+            report_another_chain(
+                peer_addr,
+                "it has none of our last k blocks",
+                chain_db,
+                (tip_slot, tip_block_number),
+            )
+            .await;
+            return Ok(None);
+        }
+    };
+    let point = from_codec_point(&found);
+    let Some(at) = window.iter().position(|p| *p == point) else {
+        return Err(anyhow::anyhow!(
+            "ChainSync: {peer_addr} answered MsgFindIntersect with {point}, which is not one of \
+             our last {security_param} blocks; disconnecting"
+        ));
+    };
+    Ok(Some(Intersection {
+        point: found,
+        ours: window[at..].iter().rev().map(to_codec_point).collect(),
+    }))
 }
 
 /// Re-intersect a freshly-promoted CSJ dynamo/objector at the frontier
@@ -4975,97 +4918,23 @@ async fn intersection_too_deep(
 /// equivalent of Haskell's inherited `jTheirFragment` candidate (see
 /// [`JumperExit::StreamReintersect`]).
 ///
-/// Known points: selected tip → Haskell `mkOffsets` points over the k window
-/// (see `dugite_storage::chain_db::mk_offsets`) → immutable tip.
-/// `Ok(None)`: no intersection within k (`NoMoreIntersection`, Haskell's
-/// `Jumping.Restart`, `Client.hs` L1284-1290). dugite also offers the immutable
-/// tip, so the intersection found is held to [`intersection_too_deep`].
+/// `Ok(None)`: no intersection within k any more (`NoMoreIntersection`, Haskell's
+/// `Jumping.Restart`, `Client.hs` L1284-1290).
 async fn reintersect_promoted_peer(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
-    chain_db: &Arc<RwLock<dugite_storage::ChainDB>>,
+    chain_db: &RwLock<dugite_storage::ChainDB>,
     peer_state: &crate::genesis_peer_state::PeerChainState,
     security_param: u64,
-    recovering: bool,
-) -> Result<Option<CodecPoint>> {
-    let mut points: Vec<CodecPoint> = Vec::new();
-    let window = {
-        let db = chain_db.read().await;
-        if let Some((slot, hash, _bn)) = db.get_tip_info() {
-            points.push(CodecPoint::Specific(slot.0, *hash.as_bytes()));
-        }
-        let window = db.intersection_window(security_param);
-        for p in dugite_storage::chain_db::select_intersection_points(&window, security_param) {
-            if let Point::Specific(slot, hash) = p {
-                let cp = CodecPoint::Specific(slot.0, *hash.as_bytes());
-                if !points.contains(&cp) {
-                    points.push(cp);
-                }
-            }
-        }
-        if let Some(Point::Specific(slot, hash)) = db.get_immutable_tip_point() {
-            let cp = CodecPoint::Specific(slot.0, *hash.as_bytes());
-            if !points.contains(&cp) {
-                points.push(cp);
-            }
-        }
-        window
-    };
-    if points.is_empty() {
-        points.push(CodecPoint::Origin);
+    metrics: &crate::metrics::NodeMetrics,
+) -> Result<Option<Intersection>> {
+    // The jumper loop has read the answer to every request, so nothing stale
+    // can precede this one.
+    let found = find_intersection(channel, peer_addr, chain_db, security_param, 0, metrics).await?;
+    if let Some(found) = &found {
+        peer_state.set_anchor(fragment_anchor_at(&found.point));
     }
-    points.truncate(MAX_KNOWN_POINTS);
-
-    let find = cs_encode(&ChainSyncMessage::MsgFindIntersect(points));
-    channel
-        .send(find)
-        .await
-        .map_err(|e| anyhow::anyhow!("CSJ reintersect MsgFindIntersect send failed: {e}"))?;
-    let data = within_intersect_limit(peer_addr, async {
-        channel
-            .recv()
-            .await
-            .map_err(|e| anyhow::anyhow!("CSJ reintersect recv failed: {e}"))
-    })
-    .await?;
-    match cs_decode(&data).map_err(|e| anyhow::anyhow!("CSJ reintersect decode failed: {e}"))? {
-        ChainSyncMessage::MsgIntersectFound {
-            point, tip_hash, ..
-        } => {
-            let found = from_codec_point(&point);
-            if found != Point::Origin
-                && intersection_too_deep(chain_db, window.contains(&found), recovering, tip_hash)
-                    .await
-            {
-                info!(
-                    %peer_addr,
-                    intersection = %found,
-                    security_param,
-                    "CSJ: promoted peer has no intersection within k of our tip any more"
-                );
-                return Ok(None);
-            }
-            info!(
-                %peer_addr,
-                point = ?point,
-                "CSJ: promoted peer re-intersected at frontier — streaming from there"
-            );
-            peer_state.set_anchor(match &point {
-                CodecPoint::Specific(slot, hash) => {
-                    crate::genesis_peer_state::FragAnchor::Point(*slot, *hash)
-                }
-                CodecPoint::Origin => crate::genesis_peer_state::FragAnchor::Origin,
-            });
-            Ok(Some(point))
-        }
-        ChainSyncMessage::MsgIntersectNotFound { .. } => {
-            info!(%peer_addr, "CSJ: promoted peer no longer intersects our chain");
-            Ok(None)
-        }
-        other => Err(anyhow::anyhow!(
-            "CSJ: {peer_addr} unexpected reintersect response: {other:?}"
-        )),
-    }
+    Ok(found)
 }
 
 /// Per-peer ChainSync client task.
@@ -5089,12 +4958,11 @@ async fn reintersect_promoted_peer(
 ///
 /// # Protocol Flow
 ///
-/// 1. **Build known points** — Walk backwards through volatile chain and
-///    ledger state to build intersection candidates.
-/// 2. **Find intersection** — Send `MsgFindIntersect` with the known points.
-/// 3. **Pipeline headers** — Send a burst of `MsgRequestNext` up to `high_mark`,
+/// 1. **Find intersection** — Offer a selection of our last k blocks. A peer that
+///    has none of them is given up (`ForkTooDeep`).
+/// 2. **Pipeline headers** — Send a burst of `MsgRequestNext` up to `high_mark`,
 ///    then refill when outstanding drops to `low_mark`.
-/// 4. **Update state** — For each `MsgRollForward`, add a `PendingHeader` to
+/// 3. **Update state** — For each `MsgRollForward`, add a `PendingHeader` to
 ///    the shared `candidate_chains` map. For `MsgRollBackward`, trim headers
 ///    after the rollback point.
 #[allow(clippy::too_many_arguments)]
@@ -5103,7 +4971,6 @@ pub(crate) async fn chainsync_client_task(
     peer_addr: SocketAddr,
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
     chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
-    ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
     // Issue #654 — lock-free read view of stable ledger state and a watch
     // channel that fires on every tip advance. The receive loop uses the
     // view to look up the per-call stability window without parking on
@@ -5134,9 +5001,6 @@ pub(crate) async fn chainsync_client_task(
     // GSM event sender — emits PeerRegistered, BlockReceived, PeerTipUpdated,
     // PeerActive, PeerIdling events to the GSM actor. Uses try_send (non-blocking).
     gsm_event_tx: tokio::sync::mpsc::Sender<crate::gsm::GsmEvent>,
-    // Shared peer-manager handle — used by the rollback-below-immutable
-    // guard (#699) to record divergence witnesses.
-    peer_manager: Arc<RwLock<super::networking::NodePeerManager>>,
     // Lossless per-peer Genesis chain state (candidate fragment, idling,
     // csLatestSlot) — the Haskell `ChainSyncState` TVar analogue. Written
     // synchronously at every protocol-message site; the GSM/GDD/LoE read it
@@ -5186,335 +5050,51 @@ pub(crate) async fn chainsync_client_task(
         addr: peer_addr,
     };
     // ═══════════════════════════════════════════════════════════════════════
-    // Phase 1: Build known points for intersection
+    // Phase 1: Find the intersection
     // ═══════════════════════════════════════════════════════════════════════
-    //
-    // Walk backwards through the volatile chain and ledger state to collect
-    // historical points. This gives the peer multiple candidates for finding
-    // a common chain prefix, which is critical for recovery after forging
-    // (our local tip may be a freshly-forged block the peer hasn't seen).
 
-    // Snapshot the storage layer in one read-lock acquisition.
+    // After MsgFindIntersect the server is in StIntersect; the reader of its
+    // reply tolerates bounded stale next-phase residue from a reused mux (see
+    // `read_intersect_reply` / `classify_intersect_response`).
     //
-    // The recent points are Haskell's `mkOffsets` selection over the current
-    // selection's k window (see `dugite_storage::chain_db::mk_offsets`), not a
-    // run of consecutive newest blocks: an intersection must be findable for
-    // any fork up to k deep (Client.hs L1056-1064).
-    let (chain_tip, intersection_window, volatile_chain_points, immutable_tip, deep_historical) = {
-        let db = chain_db.read().await;
-        let tip = db.get_tip().point;
-        let window = db.intersection_window(security_param);
-        let recent = dugite_storage::chain_db::select_intersection_points(&window, security_param);
-        let imm = db.get_immutable_tip_point();
-        let deep: Vec<Point> = db
-            .get_immutable_historical_points(DEEP_HISTORICAL_DEPTH)
-            .into_iter()
-            .map(|(slot, hash)| Point::Specific(dugite_primitives::time::SlotNo(slot), hash))
-            .collect();
-        (tip, window, recent, imm, deep)
+    // INVARIANT: that tolerance is sound ONLY because we do NOT pipeline any
+    // request before this read — do not add a pre-intersection
+    // MsgRequestNext without revisiting `read_intersect_reply`.
+    //
+    // #910: since the demotion path now drains the pipeline to zero and
+    // sends `MsgDone` before the mux may be reused — and falls back to a
+    // full TCP close when it cannot — a reused mux should carry NO residue
+    // at all, matching Haskell (whose typed-protocols codec rejects a
+    // next-phase message in `StIntersect` outright). The bound is a small
+    // belt-and-braces margin: any residue at all is a bug or a misbehaving
+    // peer, and both are better surfaced as a reconnect than absorbed silently.
+    const MAX_STALE_INTERSECT_RESIDUE: u32 = 8;
+    let found = find_intersection(
+        channel,
+        peer_addr,
+        &chain_db,
+        security_param,
+        MAX_STALE_INTERSECT_RESIDUE,
+        &metrics,
+    )
+    .await?;
+    // Haskell's `ForkTooDeep` (`Client.hs` L1079-1081), in every mode. The peer is
+    // on a fork we could not switch to, or far behind us; it is asked again when it
+    // is promoted again. The same offer is made while our ledger is behind our
+    // store: what the ledger lacks is in the store then, not at a peer.
+    //
+    // (`mut`: a promoted CSJ peer re-intersects at the frontier below, #735.)
+    let Some(Intersection {
+        point: mut intersection,
+        ours: mut our_part,
+    }) = found
+    else {
+        return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
     };
 
-    let ledger_tip = ledger_state.read().await.tip.point.clone();
-    let ledger_slot = ledger_tip.slot().map(|s| s.0).unwrap_or(0);
-    let chain_slot = chain_tip.slot().map(|s| s.0).unwrap_or(0);
-
-    // Detect fork divergence: check if blocks after the ledger tip in
-    // ChainDB actually connect. If not, the ImmutableDB (or volatile)
-    // contains orphan fork blocks — we must exclude them from the
-    // intersection offer.
-    let mut chain_diverged = false;
-    if chain_slot >= ledger_slot && ledger_tip != Point::Origin {
-        let db = chain_db.read().await;
-        // Point lookup: when the ledger tip is a Byron EBB, the next block is
-        // the same-slot main block — a slot-only probe would skip it and
-        // falsely flag divergence.
-        let next = db
-            .get_next_block_after_point(
-                dugite_primitives::time::SlotNo(ledger_slot),
-                ledger_tip
-                    .hash()
-                    .unwrap_or(&dugite_primitives::hash::Hash32::ZERO),
-            )
-            .inspect_err(|e| warn!(%peer_addr, "Cannot read the block after the ledger tip: {e}"));
-        if let Ok(Some((_next_slot, _hash, cbor))) = next {
-            if let Ok(block) = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                &cbor,
-                byron_epoch_length,
-            ) {
-                let ledger_hash = ledger_tip.hash();
-                if ledger_hash.is_some_and(|h| h != block.prev_hash()) {
-                    warn!(
-                        %peer_addr,
-                        "ChainDB fork divergence detected: blocks after ledger tip \
-                         do not connect. Skipping volatile points in intersection.",
-                    );
-                    chain_diverged = true;
-                }
-            }
-        }
-    }
-
-    // Build the known_points list via the pure helper (Issue #552):
-    // always anchor on the ImmutableDB tip + deep historical samples so that a
-    // peer behind our ledger tip but ahead of our immutable tip can still find
-    // an intersection without us having to disconnect and retry.
-    // `build_known_points` orders the offer differently in this state (#927);
-    // the k-window check after the intersection applies only to the normal one.
-    let ledger_behind_immutable = immutable_tip
-        .as_ref()
-        .and_then(|p| p.slot())
-        .is_some_and(|s| s.0 > ledger_slot);
-    let known_points = build_known_points(&KnownPointsInputs {
-        ledger_tip: ledger_tip.clone(),
-        volatile_chain_points,
-        immutable_tip,
-        deep_historical,
-        chain_diverged,
-    });
-
-    info!(
-        %peer_addr,
-        chain_tip = %chain_tip,
-        ledger_tip = %ledger_tip,
-        known_points_count = known_points.len(),
-        chain_diverged,
-        "ChainSync intersection candidates",
-    );
-    for (i, p) in known_points.iter().enumerate() {
-        debug!(%peer_addr, idx = i, point = %p, "known_point");
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Phase 2: Find intersection with MsgFindIntersect (with retry)
-    // ═══════════════════════════════════════════════════════════════════════
-    //
-    // Try progressively deeper points if the peer rejects our initial set.
-    // This handles peers on a different fork or peers that have pruned recent
-    // history.  Retry attempts use deeper ImmutableDB historical points
-    // before falling back to Origin.
-
-    /// Send MsgFindIntersect with the given points and return the result.
-    async fn try_find_intersect(
-        channel: &mut MuxChannel,
-        peer_addr: SocketAddr,
-        points: &[CodecPoint],
-        metrics: &crate::metrics::NodeMetrics,
-    ) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
-        let find_msg = cs_encode(&ChainSyncMessage::MsgFindIntersect(
-            points
-                .iter()
-                .map(|p| match p {
-                    CodecPoint::Origin => dugite_network::codec::Point::Origin,
-                    CodecPoint::Specific(s, h) => dugite_network::codec::Point::Specific(*s, *h),
-                })
-                .collect(),
-        ));
-        channel
-            .send(find_msg)
-            .await
-            .map_err(|e| anyhow::anyhow!("ChainSync MsgFindIntersect send failed: {e}"))?;
-
-        // After MsgFindIntersect the server is in StIntersect; read the reply,
-        // tolerating bounded stale next-phase residue from a reused mux (see
-        // `read_intersect_reply` / `classify_intersect_response`).
-        //
-        // INVARIANT: that tolerance is sound ONLY because we do NOT pipeline any
-        // request before this read — do not add a pre-intersection
-        // MsgRequestNext without revisiting `read_intersect_reply`.
-        //
-        // #910: since the demotion path now drains the pipeline to zero and
-        // sends `MsgDone` before the mux may be reused — and falls back to a
-        // full TCP close when it cannot — a reused mux should carry NO residue
-        // at all, matching Haskell (whose typed-protocols codec rejects a
-        // next-phase message in `StIntersect` outright). The former bound was
-        // `DUGITE_PIPELINE_DEPTH + 16` (316), which was both a divergence and,
-        // on its own terms, undersized: at the tip one `MsgRequestNext` can
-        // yield TWO messages (`MsgAwaitReply` plus the eventual roll), so the
-        // worst-case residue was ~2x depth and the bound was observed to blow
-        // (`317 stale next-phase responses ... (bound 316)`, 45x in one 19 h
-        // preprod log). The bound is now a small belt-and-braces margin: any
-        // residue at all is a bug or a misbehaving peer, and both are better
-        // surfaced as a reconnect than absorbed silently.
-        const MAX_STALE_INTERSECT_RESIDUE: u32 = 8;
-        read_intersect_reply_with_tip(channel, peer_addr, MAX_STALE_INTERSECT_RESIDUE, metrics)
-            .await
-    }
-
-    // Attempt 1: use the known_points we built above.
-    let codec_points: Vec<CodecPoint> = known_points.iter().map(to_codec_point).collect();
-    let (mut intersection, mut peer_tip) =
-        try_find_intersect(channel, peer_addr, &codec_points, &metrics).await?;
-
-    // Retry with progressively deeper ImmutableDB points if not found.
-    if intersection.is_none() {
-        let retry_depths: &[usize] = &[16, 64, 256];
-        for (attempt, &depth) in retry_depths.iter().enumerate() {
-            let db = chain_db.read().await;
-            let deep_points: Vec<CodecPoint> = db
-                .get_immutable_historical_points(depth)
-                .iter()
-                .map(|(slot, hash)| CodecPoint::Specific(*slot, hash.0))
-                .collect();
-            drop(db);
-
-            if deep_points.is_empty() {
-                // No deeper points available — fall through to Origin.
-                break;
-            }
-
-            warn!(
-                %peer_addr,
-                attempt = attempt + 2,
-                depth,
-                points = deep_points.len(),
-                "ChainSync intersection retry with deeper points",
-            );
-
-            // Include Origin as final fallback in the retry set.
-            let mut retry_points = deep_points;
-            retry_points.push(CodecPoint::Origin);
-
-            let (found, tip) =
-                try_find_intersect(channel, peer_addr, &retry_points, &metrics).await?;
-            peer_tip = tip;
-            if let Some(found) = found {
-                intersection = Some(found);
-                break;
-            }
-        }
-
-        if intersection.is_none() {
-            info!(
-                %peer_addr,
-                "ChainSync no intersection after retries — peer shares no history \
-                 above genesis with any offered point",
-            );
-        }
-    }
-
-    // Haskell's `ForkTooDeep` (`Client.hs` L1079-1081), in every mode: no
-    // intersection in the last k blocks of our chain. See
-    // `intersection_too_deep`. The ledger tip counts as in the window: a peer
-    // that shares it can be followed from there.
-    //
-    // #552 kept following such a peer in Praos mode when its tip was on our
-    // chain. It gained nothing when the intersection was below our immutable
-    // tip: the rollback to it, which opens every session, ended the connection
-    // with a failure counted.
-    let recovering = chain_diverged || ledger_behind_immutable;
-    if let Some(found) = intersection.as_ref().map(from_codec_point) {
-        let in_window = intersection_window.contains(&found) || found == ledger_tip;
-        if found != Point::Origin
-            && intersection_too_deep(&chain_db, in_window, recovering, peer_tip.hash).await
-        {
-            info!(
-                %peer_addr,
-                intersection = %found,
-                oldest_rollback_point = %intersection_window.last().cloned().unwrap_or(Point::Origin),
-                local_tip = %chain_tip,
-                peer_tip_slot = peer_tip.slot,
-                peer_tip_block_number = peer_tip.block_number,
-                security_param,
-                recovering,
-                "ChainSync: no intersection within k of our tip (ForkTooDeep)"
-            );
-            return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
-        }
-    }
-
-    // Bug A fix (refined 2026-05-16): disconnect when intersection lands at
-    // Origin with non-Origin local ledger tip AND the local chain has grown
-    // beyond the security window (`k = security_param` blocks). An Origin
-    // anchor requires VolatileDB::switch_chain to roll back the entire
-    // selected chain back to genesis (or to the immutable anchor). If the
-    // local chain is within `k` blocks of genesis, the rollback fits the
-    // volatile window — accept Origin and let the RollForward stream feed us
-    // the peer's blocks; `process_add_block` (with the Bug B LedgerSeq fix
-    // and Bug D Praos tiebreaker) will adopt the peer's chain when it
-    // exceeds ours. If the local chain is beyond `k`, rollback exceeds the
-    // window and we'd hit `StoreButDontChange` for every peer block — so
-    // disconnect per the original Bug A semantics; the peer manager will
-    // reconnect after backoff and by then the peer has typically advanced.
-    //
-    // For the local-devnet startup race (relay accepts inbound from a
-    // freshly-started dbp whose tip is still Origin): local chain has at
-    // most ~k blocks, gap is small, we accept Origin and dbp's chain
-    // diffuses correctly. Pre-refinement, the unconditional disconnect
-    // killed the relay→dbp chainsync session at second 1 of every soak,
-    // and the peer manager had no path to re-promote (inbound connection
-    // already up), causing permanent divergence (Bug E).
-    //
-    // Issue #552 (2026-05-20): the structural fix is in `build_known_points`,
-    // which now unconditionally offers the ImmutableDB tip + deep historical
-    // anchors. This block is retained as defense-in-depth — it still fires
-    // for genuine fork-divergence cases where the peer's chain has *no*
-    // overlap with any of our offered points and our local chain is past k.
-    //
-    // See: docs/superpowers/specs/2026-05-16-bug-a-stale-intersection-fix.md
-    //
-    // #908(b): `MsgIntersectNotFound` for every offered point — including the
-    // deepest retry set, which ends in `Origin` — is the SAME outcome as an
-    // Origin intersection: the peer can only serve us from genesis. Dugite used
-    // to log "syncing from Origin" and stream anyway, which wastes a round trip
-    // and, worse, only surfaces as this verdict if the peer actually
-    // delivers a genesis-region header first. In the observed preprod flap the
-    // peer hung up before that, so the ChainSync task died via the bearer
-    // instead of the classified path and NO backoff was recorded — the peer was
-    // re-promoted 2–6 s later, forever. Haskell classifies
-    // intersection-only-at-genesis as `ForkTooDeep` and demotes; so do we,
-    // directly from the NotFound outcome.
-    if intersection_is_genesis_only(intersection.as_ref()) && ledger_tip != Point::Origin {
-        let local_block_no = {
-            let db = chain_db.read().await;
-            db.get_tip_info().map(|(_, _, bn)| bn.0).unwrap_or(0)
-        };
-        if local_block_no > security_param {
-            // Expected on public networks: the peer shares no history with us
-            // above genesis, so it is far behind or on another chain. Chain
-            // selection cannot operate across an Origin anchor.
-            info!(
-                %peer_addr,
-                local_ledger_tip = %ledger_tip,
-                local_block_no,
-                security_param,
-                found_intersection = intersection.is_some(),
-                "ChainSync: the peer shares no block with us above genesis (ForkTooDeep)"
-            );
-            return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
-        }
-        info!(
-            %peer_addr,
-            local_ledger_tip = %ledger_tip,
-            local_block_no,
-            security_param,
-            found_intersection = intersection.is_some(),
-            "ChainSync intersection at Origin with non-Origin local chain — \
-             accepting because local chain is within k blocks of genesis \
-             (volatile window can absorb full rollback if peer's chain wins)"
-        );
-    }
-
     // Initialize candidate chain state for this peer.
-    // (`mut`: a promoted CSJ peer re-intersects at the frontier below and
-    // refreshes this for the GSM registration, #735.)
-    let mut intersection_slot = intersection
-        .as_ref()
-        .map(|p| match p {
-            CodecPoint::Specific(s, _) => *s,
-            CodecPoint::Origin => 0,
-        })
-        .unwrap_or(0);
-    // #927: the exact point the server answered in `MsgIntersectFound`. The
-    // server's initial `MsgRollBackward` targets exactly this point; the
-    // immutable-tip guard must never treat that mandated rollback as
-    // divergence evidence (we offered the point ourselves). Refreshed on CSJ
-    // re-intersection below.
-    let mut agreed_intersection: Option<(u64, [u8; 32])> =
-        intersection.as_ref().and_then(|p| match p {
-            CodecPoint::Specific(s, h) => Some((*s, *h)),
-            CodecPoint::Origin => None,
-        });
     {
+        let (intersection_slot, intersection_hash) = slot_and_hash(&intersection);
         let mut chains = candidate_chains.write().await;
         let Some(entry) = chains.get_mut(&peer_addr) else {
             return Err(anyhow::anyhow!(
@@ -5522,14 +5102,9 @@ pub(crate) async fn chainsync_client_task(
             ));
         };
         *entry = CandidateChainState {
+            intersected: true,
             tip_slot: intersection_slot,
-            tip_hash: intersection
-                .as_ref()
-                .map(|p| match p {
-                    CodecPoint::Specific(_, h) => *h,
-                    CodecPoint::Origin => [0u8; 32],
-                })
-                .unwrap_or([0u8; 32]),
+            tip_hash: intersection_hash,
             tip_block_number: 0,
             pending_headers: Vec::new(),
             ..Default::default()
@@ -5541,12 +5116,7 @@ pub(crate) async fn chainsync_client_task(
     // GSM will update it as PeerTipUpdated events arrive.
     // Anchor the Genesis candidate fragment at the negotiated intersection
     // (Haskell: the candidate fragment starts at the intersection point).
-    peer_state.set_anchor(match &intersection {
-        Some(CodecPoint::Specific(slot, hash)) => {
-            crate::genesis_peer_state::FragAnchor::Point(*slot, *hash)
-        }
-        _ => crate::genesis_peer_state::FragAnchor::Origin,
-    });
+    peer_state.set_anchor(fragment_anchor_at(&intersection));
 
     // ── ChainSync Jumping: register + run the jumper protocol ───────────────
     //
@@ -5557,8 +5127,8 @@ pub(crate) async fn chainsync_client_task(
     // and this block is a no-op — the praos path is byte-identical.
     if let Some(ref csj) = csj {
         let anchor_slot = match &intersection {
-            Some(CodecPoint::Specific(slot, _)) => crate::genesis_peer_state::WithOrigin::At(*slot),
-            _ => crate::genesis_peer_state::WithOrigin::Origin,
+            CodecPoint::Specific(slot, _) => crate::genesis_peer_state::WithOrigin::At(*slot),
+            CodecPoint::Origin => crate::genesis_peer_state::WithOrigin::Origin,
         };
         let gsm_caught_up =
             gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::CaughtUp;
@@ -5594,37 +5164,30 @@ pub(crate) async fn chainsync_client_task(
                     &chain_db,
                     &peer_state,
                     security_param,
-                    recovering,
+                    &metrics,
                 )
                 .await?;
-                let Some(point) = found else {
+                let Some(found) = found else {
                     return Ok(ChainSyncClientResult::NoMoreIntersection.with_outstanding(0, None));
                 };
-                // Refresh the pre-jump intersection bookkeeping so the GSM
-                // registration below and the candidate entry reflect the
-                // frontier anchor (peer_state.set_anchor was already
-                // updated inside reintersect_promoted_peer).
-                intersection_slot = match &point {
-                    CodecPoint::Specific(s, _) => *s,
-                    CodecPoint::Origin => 0,
-                };
-                agreed_intersection = match &point {
-                    CodecPoint::Specific(s, h) => Some((*s, *h)),
-                    CodecPoint::Origin => None,
-                };
+                // From here on the session is one from the frontier: the candidate
+                // entry, the GSM registration, the header checks and the first
+                // rollback all go by the new point (`reintersect_promoted_peer`
+                // has moved the anchor of `peer_state`).
+                Intersection {
+                    point: intersection,
+                    ours: our_part,
+                } = found;
                 let mut chains = candidate_chains.write().await;
                 if let Some(state) = chains.get_mut(&peer_addr) {
-                    state.tip_slot = intersection_slot;
-                    state.tip_hash = match &point {
-                        CodecPoint::Specific(_, h) => *h,
-                        CodecPoint::Origin => [0u8; 32],
-                    };
+                    (state.tip_slot, state.tip_hash) = slot_and_hash(&intersection);
                 }
             }
             JumperExit::Stream => {}
         }
     }
 
+    let (intersection_slot, _) = slot_and_hash(&intersection);
     if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerRegistered {
         addr: peer_addr,
         intersection_slot,
@@ -5634,7 +5197,7 @@ pub(crate) async fn chainsync_client_task(
     }
 
     // ═══════════════════════════════════════════════════════════════════════
-    // Phase 3: Pipeline headers with MsgRequestNext
+    // Phase 2: Pipeline headers with MsgRequestNext
     // ═══════════════════════════════════════════════════════════════════════
     //
     // Send a burst of MsgRequestNext, then refill when outstanding drops to
@@ -5656,18 +5219,12 @@ pub(crate) async fn chainsync_client_task(
     // When the server answered the first outstanding request `MsgAwaitReply`.
     let mut awaiting_since: Option<tokio::time::Instant> = None;
     let mut headers_received: u64 = 0;
-    // Recent headers this peer sent, for the block-number continuity check.
-    let mut peer_headers = PeerHeaderChain::new();
-    if let Some(point) = intersection.as_ref() {
-        seed_peer_headers(&mut peer_headers, &chain_db, point, byron_epoch_length).await;
-    }
+    let mut peer_headers = PeerHeaderChain::new(chain_db.read().await.genesis_parents());
+    seed_peer_headers(&mut peer_headers, &chain_db, &our_part, byron_epoch_length).await;
+    drop(our_part);
     let mut shadow =
         super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
-    shadow.anchor(
-        &intersection
-            .as_ref()
-            .map_or(Point::Origin, from_codec_point),
-    );
+    shadow.anchor(&from_codec_point(&intersection));
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
     // point before sending new headers. Skip the depth check for it.
@@ -5975,20 +5532,26 @@ pub(crate) async fn chainsync_client_task(
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
 
-                        // Header-level envelope check, against the peer's OWN
-                        // previous header (Haskell: the ChainSync client's
-                        // `validateHeader`, `UnexpectedBlockNo`): a header that
-                        // inflates or repeats its block number is a protocol
-                        // violation, and is refused before it can be fetched,
-                        // stored or counted by chain selection.
-                        let facts = header_facts(&header, hash, header_block_no);
-                        if let Some(facts) = &facts {
-                            if let Err(e) = peer_headers.roll_forward(facts) {
-                                return Err(anyhow::anyhow!(
-                                    "ChainSync: {peer_addr} sent a header with the wrong block \
-                                     number at slot {slot}: {e}; disconnecting"
-                                ));
-                            }
+                        // Header-level envelope check, against the head of the
+                        // peer's OWN chain (Haskell: the ChainSync client's
+                        // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
+                        // and `UnexpectedPrevHash`): a header that inflates or repeats
+                        // its block number, whose slot is not a later one, or that
+                        // does not extend the last one,
+                        // the intersection or the last rollback point, is a
+                        // protocol violation, and is refused before it can be
+                        // fetched, stored or counted by chain selection.
+                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
+                                 parent cannot be read; disconnecting"
+                            ));
+                        };
+                        if let Err(e) = peer_headers.roll_forward(&facts) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} that does \
+                                 not follow its chain: {e}; disconnecting"
+                            ));
                         }
 
                         // Checkpoints, right after the block-number check as in
@@ -6103,8 +5666,9 @@ pub(crate) async fn chainsync_client_task(
                                 hash: dugite_primitives::hash::Hash32::from_bytes(hash),
                                 block_no: dugite_primitives::time::BlockNo(header_block_no),
                             },
-                            prev_hash: facts
-                                .map(|f| dugite_primitives::hash::Hash32::from_bytes(f.prev_hash)),
+                            prev_hash: Some(dugite_primitives::hash::Hash32::from_bytes(
+                                facts.prev_hash,
+                            )),
                             wrapped: &header,
                         });
 
@@ -6338,11 +5902,14 @@ pub(crate) async fn chainsync_client_task(
                         // nothing to respond to and the connection stalls forever.
                         at_tip = false;
 
-                        // Anchor the peer's chain at the rollback point (the first
-                        // one is the intersection itself): the next header is
-                        // judged against OUR block there, not left unjudged.
-                        seed_peer_headers(&mut peer_headers, &chain_db, &point, byron_epoch_length)
-                            .await;
+                        // The first one goes to the intersection, normally.
+                        let on_their_chain = roll_back_peer_headers(
+                            &mut peer_headers,
+                            &chain_db,
+                            &point,
+                            byron_epoch_length,
+                        )
+                        .await;
                         shadow.anchor(&from_codec_point(&point));
 
                         let rollback_slot = match &point {
@@ -6353,6 +5920,129 @@ pub(crate) async fn chainsync_client_task(
                         // LoP: rollbacks also resume the leak (Haskell
                         // recvMsgRollBackward: idlingStop >> lbResume).
                         lop_bucket.resume(std::time::Instant::now());
+
+                        let prim_point = from_codec_point(&point);
+
+                        // ── k-block rollback limit (Haskell: terminateAfterDrain) ──
+                        //
+                        // The first MsgRollBackward after intersection is expected
+                        // protocol behavior — the server rolls the client back to
+                        // the agreed intersection point. Skip the depth check for it.
+                        //
+                        // For subsequent rollbacks, compute depth from the ChainDB
+                        // tip (NOT the ledger tip, which can diverge after Mithril
+                        // import or snapshot restore). The threshold accounts for
+                        // active_slots_coeff: with coeff=0.05, ~20 slots per block
+                        // on average, so k blocks ≈ k*20 slots. We use 2x that as
+                        // a safety margin.
+                        //
+                        // Haskell's `attemptRollback` returns `Nothing` when the
+                        // rollback point is before the anchored fragment's anchor
+                        // (deeper than k blocks), causing `ChainSyncClient` to call
+                        // `terminateAfterDrain RolledBackPastIntersection`.
+                        let is_initial = initial_rollback;
+                        {
+                            let immutable_tip = chain_db.read().await.get_immutable_tip_point();
+                            let immutable_slot = immutable_tip
+                                .as_ref()
+                                .and_then(|p| p.slot().map(|s| s.0))
+                                .unwrap_or(0);
+                            let peer_tip = (tip_slot, tip_block_number);
+
+                            // `attemptRollback` (`Client.hs` L1549-1583): only to a
+                            // header of the peer or to one of our last k blocks up
+                            // to the intersection. The headers after any other
+                            // point would extend a chain that we never saw.
+                            if !on_their_chain {
+                                report_another_chain(
+                                    peer_addr,
+                                    &format!("it rolled back to {prim_point}, not on its chain"),
+                                    &chain_db,
+                                    peer_tip,
+                                )
+                                .await;
+                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+
+                            // Our immutable tip has passed the point. We could never
+                            // switch to what the peer sends next.
+                            if rollback_slot < immutable_slot {
+                                // The first rollback, to the agreed intersection: only
+                                // our own chain has moved. Haskell's client looks for a
+                                // new intersection (`NoLongerIntersects`); dugite does
+                                // when the peer is promoted again.
+                                if is_initial && point == intersection {
+                                    info!(
+                                        %peer_addr,
+                                        intersection = %prim_point,
+                                        immutable_slot,
+                                        "ChainSync: our immutable tip has passed the \
+                                         intersection; a new one is needed"
+                                    );
+                                    return Ok(ChainSyncClientResult::NoMoreIntersection
+                                        .with_outstanding(outstanding, awaiting_since));
+                                }
+                                report_another_chain(
+                                    peer_addr,
+                                    &format!(
+                                        "it rolled back to {prim_point}, before our immutable tip"
+                                    ),
+                                    &chain_db,
+                                    peer_tip,
+                                )
+                                .await;
+                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+
+                            if initial_rollback {
+                                initial_rollback = false;
+                                debug!(
+                                    %peer_addr,
+                                    rollback_slot,
+                                    immutable_slot,
+                                    "Skipping rollback depth check for initial \
+                                     post-intersection rollback (in-volatile-window)",
+                                );
+                            } else {
+                                let chain_tip_slot = chain_db
+                                    .read()
+                                    .await
+                                    .get_tip()
+                                    .point
+                                    .slot()
+                                    .map(|s| s.0)
+                                    .unwrap_or(0);
+
+                                if chain_tip_slot > rollback_slot {
+                                    let depth_slots = chain_tip_slot - rollback_slot;
+                                    // Scale by active_slots_coeff: e.g. 0.05 → 20 slots/block.
+                                    // Use 2x safety margin → k * (1/coeff) * 2.
+                                    let slots_per_block =
+                                        active_slots_coeff.1.div_ceil(active_slots_coeff.0.max(1));
+                                    let threshold_slots = security_param
+                                        .saturating_mul(slots_per_block)
+                                        .saturating_mul(2);
+                                    if depth_slots > threshold_slots {
+                                        report_another_chain(
+                                            peer_addr,
+                                            &format!(
+                                                "it rolled back {depth_slots} slots, more \
+                                                 than {threshold_slots}"
+                                            ),
+                                            &chain_db,
+                                            peer_tip,
+                                        )
+                                        .await;
+                                        return Ok(
+                                            ChainSyncClientResult::RolledBackPastIntersection
+                                                .with_outstanding(outstanding, awaiting_since),
+                                        );
+                                    }
+                                }
+                            }
+                        }
 
                         // CSJ (dynamo/objector): rollback guards (Haskell
                         // onRollBackward — disengage a dynamo that rewinds
@@ -6391,252 +6081,15 @@ pub(crate) async fn chainsync_client_task(
                         // Genesis candidate fragment: truncate to the rollback
                         // point and clear idling (Haskell runs `idlingStop` in
                         // the rollback arm too — finding lop-historicity-03).
-                        // A rollback target absent from our fragment (e.g. the
-                        // initial post-intersection rollback after the fragment
-                        // was re-anchored, or a rollback below a re-anchored
-                        // prefix) conservatively RESETS the fragment to that
-                        // anchor: the peer's candidate beyond it is unknown,
-                        // which under-credits density (safe direction). The
-                        // hard protocol guards (below-immutable, k-limit)
-                        // remain the disconnect authority below.
+                        // The fragment starts at the intersection, or later at our
+                        // immutable tip. A rollback before that, to one of our last
+                        // k blocks, starts it again there.
                         {
-                            let (rb_slot, rb_hash) = match &point {
-                                CodecPoint::Origin => (0u64, [0u8; 32]),
-                                CodecPoint::Specific(s, h) => (*s, *h),
-                            };
+                            let (rb_slot, rb_hash) = slot_and_hash(&point);
                             if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
-                                peer_state.set_anchor(match &point {
-                                    CodecPoint::Origin => {
-                                        crate::genesis_peer_state::FragAnchor::Origin
-                                    }
-                                    CodecPoint::Specific(s, h) => {
-                                        crate::genesis_peer_state::FragAnchor::Point(*s, *h)
-                                    }
-                                });
+                                peer_state.set_anchor(fragment_anchor_at(&point));
                             }
                         }
-                        let prim_point = from_codec_point(&point);
-
-                        // ── k-block rollback limit (Haskell: terminateAfterDrain) ──
-                        //
-                        // The first MsgRollBackward after intersection is expected
-                        // protocol behavior — the server rolls the client back to
-                        // the agreed intersection point. Skip the depth check for it.
-                        //
-                        // For subsequent rollbacks, compute depth from the ChainDB
-                        // tip (NOT the ledger tip, which can diverge after Mithril
-                        // import or snapshot restore). The threshold accounts for
-                        // active_slots_coeff: with coeff=0.05, ~20 slots per block
-                        // on average, so k blocks ≈ k*20 slots. We use 2x that as
-                        // a safety margin.
-                        //
-                        // Haskell's `attemptRollback` returns `Nothing` when the
-                        // rollback point is before the anchored fragment's anchor
-                        // (deeper than k blocks), causing `ChainSyncClient` to call
-                        // `terminateAfterDrain RolledBackPastIntersection`.
-                        let is_initial = initial_rollback;
-                        {
-                            // Immutable-tip guard — applies to BOTH initial and
-                            // subsequent rollbacks.  A rollback to a slot older
-                            // than our ImmutableDB tip is protocol-impossible on
-                            // the canonical chain (Ouroboros k-block finality):
-                            // we have already committed those blocks to disk.
-                            // Such an offer means the peer is on a divergent
-                            // chain (or we are — see the divergence-witness
-                            // tracker in `NodePeerManager`).
-                            //
-                            // Issue #699 — previously the initial-rollback path
-                            // was exempted from this check, so a peer offering
-                            // a rollback to an ancestor far behind our
-                            // immutable tip was silently accepted as the
-                            // post-intersection rollback.  BlockFetch then
-                            // tried to fetch the peer's chain, chain-selection
-                            // refused to roll back (correct), and the node
-                            // stalled with no Chain extended log lines.
-                            let immutable_slot = chain_db
-                                .read()
-                                .await
-                                .get_immutable_tip_point()
-                                .and_then(|p| p.slot().map(|s| s.0))
-                                .unwrap_or(0);
-
-                            // #927: the initial rollback to the EXACT agreed
-                            // intersection point is protocol-mandated — the
-                            // server rolls the client back to the negotiated
-                            // point before streaming.  Haskell never routes
-                            // this through the rollback-validity check at all:
-                            // `intersectFound` re-anchors the candidate
-                            // fragment at the intersection directly, and only
-                            // wire rollbacks inside StNext reach the k-bound
-                            // check.  Disconnecting for it is self-inflicted
-                            // (we offered the point), and with a persistent
-                            // ledger<immutable state (#926 index hole, replay
-                            // apply-failure) it wedged the node in an all-peer
-                            // flap loop with HAA permanently lost.
-                            //
-                            // Scope: exempt ONLY when the rollback equals the
-                            // agreed intersection AND sits at-or-above our
-                            // applied ledger tip — streaming forward from
-                            // there is pure progress (the gap-bridge replays
-                            // the ChainDB suffix).  An initial rollback BELOW
-                            // the ledger tip keeps the #699 disconnect: that
-                            // is the divergent-peer stall shape the guard
-                            // exists for, and in the healthy ledger>=immutable
-                            // state this exemption can never fire (the guard
-                            // itself requires rollback < immutable <= ledger).
-                            let rollback_hash = match &point {
-                                CodecPoint::Specific(_, h) => Some(*h),
-                                CodecPoint::Origin => None,
-                            };
-                            let exempt_agreed_initial = is_exempt_initial_agreed_rollback(
-                                is_initial,
-                                rollback_slot,
-                                rollback_hash,
-                                agreed_intersection,
-                                ledger_view.load().tip_slot(),
-                            );
-
-                            if immutable_slot > 0
-                                && rollback_slot < immutable_slot
-                                && exempt_agreed_initial
-                            {
-                                warn!(
-                                    %peer_addr,
-                                    rollback_slot,
-                                    immutable_slot,
-                                    ledger_slot = ledger_view.load().tip_slot(),
-                                    "Initial MsgRollBackward to the agreed \
-                                     intersection below our immutable tip — \
-                                     accepting (#927: ledger behind immutable; \
-                                     streaming from the negotiated point \
-                                     advances the ledger)"
-                                );
-                            } else if immutable_slot > 0 && rollback_slot < immutable_slot {
-                                // A rollback below our immutable tip is only a
-                                // genuine divergence witness when it is BOTH a
-                                // mid-stream rollback (not the initial
-                                // post-intersection one) AND from a peer whose own
-                                // tip is at or beyond our immutable tip.  Two
-                                // benign cases must NOT be counted (they would
-                                // otherwise trip the multi-peer #699 shutdown):
-                                //
-                                //  1. peer_behind — the peer is still catching up
-                                //     (its tip is below our immutable tip); it
-                                //     simply cannot serve blocks we have finalised.
-                                //
-                                //  2. stale-initial — the peer's INITIAL
-                                //     intersection picked a point that was our tip
-                                //     when it connected, but the background
-                                //     copy-to-immutable maintenance advanced our
-                                //     immutable tip past that point before we
-                                //     processed the reply.  The peer is on the
-                                //     canonical chain (its tip is the network tip);
-                                //     it just needs to re-intersect, which it does
-                                //     on the next connection cycle against our
-                                //     current (advanced) known-points.
-                                //
-                                // Before catch-up advanced the immutable tip, the
-                                // tip stayed at genesis during sync so neither case
-                                // arose; counting them caused spurious #699
-                                // shutdowns on from-genesis sync.  See the "stale
-                                // chainsync intersection when peer behind" note.
-                                let peer_behind = tip_slot < immutable_slot;
-                                let genuine_divergence = !is_initial && !peer_behind;
-                                warn!(
-                                    %peer_addr,
-                                    rollback_slot,
-                                    immutable_slot,
-                                    peer_tip_slot = tip_slot,
-                                    is_initial,
-                                    peer_behind,
-                                    genuine_divergence,
-                                    "MsgRollBackward to point older than our \
-                                     ImmutableDB tip — ending ChainSync. \
-                                     Counted as a divergence witness only for a \
-                                     mid-stream rollback from an up-to-date peer \
-                                     (#699)."
-                                );
-                                // Record divergence-witness in the peer manager
-                                // so the run-loop can detect a multi-peer
-                                // divergence consensus and surface a clear
-                                // operator error — but ONLY for genuine
-                                // divergences, so behind peers and stale initial
-                                // intersections cannot trigger a false shutdown.
-                                if genuine_divergence {
-                                    let mut pm = peer_manager.write().await;
-                                    pm.record_rollback_below_immutable(
-                                        peer_addr,
-                                        rollback_slot,
-                                        immutable_slot,
-                                    );
-                                }
-                                // The rollback to the agreed intersection, which
-                                // our immutable tip has passed: Haskell's client
-                                // looks for a new intersection
-                                // (`NoLongerIntersects`); dugite does when the
-                                // peer is promoted again. Any other point is
-                                // before the intersection, or before all we can
-                                // roll back to.
-                                let agreed = is_initial
-                                    && rollback_hash.map(|h| (rollback_slot, h))
-                                        == agreed_intersection;
-                                let result = if agreed {
-                                    ChainSyncClientResult::NoMoreIntersection
-                                } else {
-                                    ChainSyncClientResult::RolledBackPastIntersection
-                                };
-                                return Ok(result.with_outstanding(outstanding, awaiting_since));
-                            }
-
-                            if initial_rollback {
-                                initial_rollback = false;
-                                debug!(
-                                    %peer_addr,
-                                    rollback_slot,
-                                    immutable_slot,
-                                    "Skipping rollback depth check for initial \
-                                     post-intersection rollback (in-volatile-window)",
-                                );
-                            } else {
-                                let chain_tip_slot = chain_db
-                                    .read()
-                                    .await
-                                    .get_tip()
-                                    .point
-                                    .slot()
-                                    .map(|s| s.0)
-                                    .unwrap_or(0);
-
-                                if chain_tip_slot > rollback_slot {
-                                    let depth_slots = chain_tip_slot - rollback_slot;
-                                    // Scale by active_slots_coeff: e.g. 0.05 → 20 slots/block.
-                                    // Use 2x safety margin → k * (1/coeff) * 2.
-                                    let slots_per_block =
-                                        active_slots_coeff.1.div_ceil(active_slots_coeff.0.max(1));
-                                    let threshold_slots = security_param
-                                        .saturating_mul(slots_per_block)
-                                        .saturating_mul(2);
-                                    if depth_slots > threshold_slots {
-                                        warn!(
-                                            %peer_addr,
-                                            depth_slots,
-                                            threshold_slots,
-                                            security_param,
-                                            chain_tip_slot,
-                                            rollback_slot,
-                                            "MsgRollBackward exceeds k-block limit — \
-                                             ending ChainSync \
-                                             (RolledBackPastIntersection)"
-                                        );
-                                        return Ok(
-                                            ChainSyncClientResult::RolledBackPastIntersection
-                                                .with_outstanding(outstanding, awaiting_since),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
                         info!(
                             %peer_addr,
                             rollback_point = %prim_point,
@@ -6667,7 +6120,7 @@ pub(crate) async fn chainsync_client_task(
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {
-                                entry.pending_headers.retain(|h| h.slot <= rollback_slot);
+                                roll_back_pending_headers(&mut entry.pending_headers, &point);
                                 entry.tip_slot = tip_slot;
                                 entry.tip_hash = tip_hash;
                                 entry.tip_block_number = tip_block_number;
@@ -7667,8 +7120,8 @@ mod chainsync_task_tests {
         (dir, Arc::new(RwLock::new(db)))
     }
 
-    /// The CSJ promoted-peer re-intersection offers the selected tip, then
-    /// Haskell's `mkOffsets` points over the k window, then the immutable tip.
+    /// The re-intersection of a promoted peer offers Haskell's `mkOffsets` points
+    /// over the k window and nothing else, not the immutable tip below it.
     /// The expected offsets are built from the quoted formula
     /// (`[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, ouroboros-consensus
     /// 5.4.0.1 `MiniProtocol/ChainSync/Client.hs` L2045-2049), not from
@@ -7701,10 +7154,18 @@ mod chainsync_task_tests {
         );
         let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
             .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
-        let found =
-            reintersect_promoted_peer(&mut channel, test_addr(), &chain_db, &peer_state, 40, false)
-                .await
-                .unwrap();
+        let metrics = crate::metrics::NodeMetrics::new();
+        let found = reintersect_promoted_peer(
+            &mut channel,
+            test_addr(),
+            &chain_db,
+            &peer_state,
+            40,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        let found = found.map(|intersection| intersection.point);
         assert_eq!(found, Some(CodecPoint::Specific(60, *h(60).as_bytes())));
 
         let (_, _, frame) = egress_rx.recv().await.unwrap();
@@ -7721,28 +7182,25 @@ mod chainsync_task_tests {
         let mut offsets = vec![0u64];
         offsets.extend(fibs.iter().skip(2).copied().take_while(|f| *f < l));
         offsets.push(l);
-        let mut expected: Vec<CodecPoint> = offsets
+        let expected: Vec<CodecPoint> = offsets
             .iter()
             .map(|o| CodecPoint::Specific(100 - o, *h(100 - o).as_bytes()))
             .collect();
-        expected.push(CodecPoint::Specific(10, *h(10).as_bytes()));
         assert_eq!(offered, expected);
     }
 
     /// A promoted peer that shares no block within k of our tip any more is
-    /// Haskell's `NoMoreIntersection`, not a failure: it answers
-    /// `MsgIntersectNotFound`, or finds the immutable tip, which dugite offers
-    /// too, below the window. While our ledger recovers, one that has blocks we
-    /// do not is followed from there.
+    /// Haskell's `NoMoreIntersection`, not a failure. One that names a point which
+    /// is not one of our last k blocks has failed (`InvalidIntersection`), be it on
+    /// our chain or not.
     #[tokio::test]
     async fn csj_reintersect_ends_without_an_intersection_within_k() {
         let (_dir, chain_db) = window_test_chain();
-        let ours = *window_test_hash(30).as_bytes();
-        let immutable = CodecPoint::Specific(10, *window_test_hash(10).as_bytes());
-        let found = |tip_hash| ChainSyncMessage::MsgIntersectFound {
-            point: immutable.clone(),
+        let point = |n: u64, hash: u64| CodecPoint::Specific(n, *window_test_hash(hash).as_bytes());
+        let found = |point| ChainSyncMessage::MsgIntersectFound {
+            point,
             tip_slot: 120,
-            tip_hash,
+            tip_hash: [9; 32],
             tip_block_number: 120,
         };
         let not_found = ChainSyncMessage::MsgIntersectNotFound {
@@ -7750,26 +7208,37 @@ mod chainsync_task_tests {
             tip_hash: [9; 32],
             tip_block_number: 120,
         };
-        for (reply, recovering, expected) in [
-            (not_found, false, None),
-            (found([9; 32]), false, None),
-            (found(ours), true, None),
-            (found([9; 32]), true, Some(immutable.clone())),
+        let metrics = crate::metrics::NodeMetrics::new();
+        for (reply, expected) in [
+            (not_found, Some(None)),
+            // The oldest of the window, and the one before it.
+            (found(point(60, 60)), Some(Some(60))),
+            (found(point(59, 59)), None),
+            // In the window, though not offered.
+            (found(point(90, 90)), Some(Some(90))),
+            (found(point(10, 10)), None),
+            (found(point(99, 98)), None),
+            (found(CodecPoint::Origin), None),
         ] {
             let (mut channel, _egress) = preload_chainsync_channel_with_egress(vec![enc(&reply)]);
             let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
                 .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
-            let point = reintersect_promoted_peer(
+            let result = reintersect_promoted_peer(
                 &mut channel,
                 test_addr(),
                 &chain_db,
                 &peer_state,
                 40,
-                recovering,
+                &metrics,
             )
-            .await
-            .expect("the peer did not fail");
-            assert_eq!(point, expected, "{reply:?} {recovering}");
+            .await;
+            let expected = expected.map(|found| {
+                found.map(|at| Intersection {
+                    point: point(at, at),
+                    ours: (60..=at).map(|n| point(n, n)).collect(),
+                })
+            });
+            assert_eq!(result.ok(), expected, "{reply:?}");
         }
     }
 
@@ -7821,7 +7290,7 @@ mod chainsync_task_tests {
             }
             let metrics = crate::metrics::NodeMetrics::new();
             let start = tokio::time::Instant::now();
-            let read = read_intersect_reply_with_tip(&mut channel, test_addr(), 8, &metrics);
+            let read = read_intersect_reply(&mut channel, test_addr(), 8, &metrics);
             let result = tokio::time::timeout(hour, read).await.expect("a limit");
             timed(start, result.is_err(), "the client");
         }
@@ -7854,9 +7323,16 @@ mod chainsync_task_tests {
         // A promoted jumper.
         let (_dir, chain_db) = window_test_chain();
         let (mut channel, _sent, _server) = silent_server();
+        let metrics = crate::metrics::NodeMetrics::new();
         let start = tokio::time::Instant::now();
-        let again =
-            reintersect_promoted_peer(&mut channel, test_addr(), &chain_db, &peer_state, 40, false);
+        let again = reintersect_promoted_peer(
+            &mut channel,
+            test_addr(),
+            &chain_db,
+            &peer_state,
+            40,
+            &metrics,
+        );
         let result = tokio::time::timeout(hour, again).await.expect("a limit");
         timed(start, result.is_err(), "a promoted jumper");
     }
@@ -8170,28 +7646,6 @@ mod chainsync_task_tests {
         assert!(err.to_string().contains("unexpected message"));
     }
 
-    // ─── #908(b) — NotFound is the same verdict as an Origin intersection ───
-
-    /// `MsgIntersectNotFound` for every point (the deepest retry set always ends
-    /// in `Origin`) means the peer can only serve us from genesis — exactly what
-    /// an `Origin` intersection means. Pre-#908 the `None` case fell through to
-    /// "syncing from Origin", so the ForkTooDeep verdict was only reached if the
-    /// peer went on to deliver a genesis-region header; in the observed preprod
-    /// flap it hung up first, no failure was ever classified, and the governor
-    /// re-promoted it 2-6 s later, indefinitely.
-    #[test]
-    fn intersection_none_is_treated_like_origin() {
-        assert!(
-            intersection_is_genesis_only(None),
-            "IntersectNotFound for every offered point == genesis-only"
-        );
-        assert!(intersection_is_genesis_only(Some(&CodecPoint::Origin)));
-        assert!(
-            !intersection_is_genesis_only(Some(&CodecPoint::Specific(42, [3u8; 32]))),
-            "a real intersection is usable"
-        );
-    }
-
     /// THE BUG REPRO: a stale `MsgRollForward` (prior-session residue on a
     /// reused mux) is discarded, then the real `MsgIntersectFound` is returned.
     /// Pre-fix this hit the `unexpected response` error and tore the peer down.
@@ -8212,7 +7666,7 @@ mod chainsync_task_tests {
         )
         .await;
         assert!(
-            matches!(res, Ok(Some(_))),
+            matches!(res, Ok(IntersectReply::Found(_))),
             "stale RollForward must be discarded then IntersectFound returned, got {res:?}"
         );
     }
@@ -8238,7 +7692,7 @@ mod chainsync_task_tests {
         let mut ch = preload_chainsync_channel(vec![found]);
         let res = read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await;
         assert!(
-            matches!(res, Ok(Some(_))),
+            matches!(res, Ok(IntersectReply::Found(_))),
             "expected IntersectFound, got {res:?}"
         );
         assert_eq!(
@@ -8257,7 +7711,7 @@ mod chainsync_task_tests {
         let mut ch = preload_chainsync_channel(vec![not_found]);
         assert!(matches!(
             read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
         assert_eq!(
             metrics.max_advertised_peer_tip_untrusted(),
@@ -8341,7 +7795,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(Some(_))
+            Ok(IntersectReply::Found(_))
         ));
 
         let not_found = enc(&ChainSyncMessage::MsgIntersectNotFound {
@@ -8358,7 +7812,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
     }
 
@@ -8387,7 +7841,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
     }
 
@@ -8756,592 +8210,7 @@ mod chainsync_task_tests {
     fn test_k_rollback_mainnet_within_limit() {
         assert!(!rollback_exceeds_k_limit(10_000, 6_001, 2160));
     }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Issue #552: known_points construction for ChainSync MsgFindIntersect
-    // ─────────────────────────────────────────────────────────────────────────
-
-    use dugite_primitives::hash::Hash32 as TestHash32;
-    use dugite_primitives::time::SlotNo as TestSlotNo;
-
-    /// Helper: build a `Point::Specific` from a slot number and a single-byte
-    /// hash seed (rest zero).
-    fn pt(slot: u64, seed: u8) -> Point {
-        let mut bytes = [0u8; 32];
-        bytes[31] = seed;
-        Point::Specific(TestSlotNo(slot), TestHash32::from_bytes(bytes))
-    }
-
-    /// Empty chain (everything Origin / empty) yields exactly `[Origin]`.
-    #[test]
-    fn known_points_empty_chain() {
-        let pts = build_known_points(&KnownPointsInputs::default());
-        assert_eq!(pts, vec![Point::Origin]);
-    }
-
-    /// Only the ImmutableDB tip is known (no volatile, no ledger): list is
-    /// `[imm_tip, Origin]`.  This is the "fresh after Mithril import" case.
-    #[test]
-    fn known_points_only_immutable_tip() {
-        let imm = pt(100, 1);
-        let pts = build_known_points(&KnownPointsInputs {
-            immutable_tip: Some(imm.clone()),
-            ..Default::default()
-        });
-        assert_eq!(pts, vec![imm, Point::Origin]);
-    }
-
-    /// Immutable tip + ledger tip both present and distinct: both appear,
-    /// ledger tip first (newest-first ordering), immutable tip after.
-    #[test]
-    fn known_points_immutable_and_ledger_tip_distinct() {
-        let imm = pt(100, 1);
-        let ledger = pt(200, 2);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: ledger.clone(),
-            immutable_tip: Some(imm.clone()),
-            ..Default::default()
-        });
-        assert_eq!(pts, vec![ledger, imm, Point::Origin]);
-    }
-
-    /// When the immutable tip equals the ledger tip (no volatile blocks
-    /// above the immutable anchor — common when the volatile DB is empty),
-    /// the duplicate is collapsed.
-    #[test]
-    fn known_points_immutable_equals_ledger_tip() {
-        let p = pt(100, 1);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: p.clone(),
-            immutable_tip: Some(p.clone()),
-            ..Default::default()
-        });
-        assert_eq!(pts, vec![p, Point::Origin]);
-    }
-
-    /// Deep chain: immutable tip + ledger tip + several volatile points +
-    /// deep historical anchors all appear in order, no duplicates, Origin
-    /// last.  This is the steady-state case that issue #552 is about.
-    #[test]
-    fn known_points_deep_chain() {
-        let imm = pt(1000, 10);
-        let v0 = pt(1100, 11);
-        let v1 = pt(1050, 12);
-        let v2 = pt(1010, 13);
-        let ledger = v0.clone();
-        let deep0 = pt(900, 20);
-        let deep1 = pt(800, 21);
-
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: ledger.clone(),
-            volatile_chain_points: vec![v0.clone(), v1.clone(), v2.clone()],
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![deep0.clone(), deep1.clone()],
-            chain_diverged: false,
-        });
-
-        // Newest-first: [ledger(=v0), v1, v2, imm, deep0, deep1, Origin].
-        assert_eq!(pts, vec![ledger, v1, v2, imm, deep0, deep1, Point::Origin]);
-    }
-
-    /// Acceptance condition for issue #552: when the local ledger is well
-    /// past origin and the immutable tip is non-Origin, the immutable tip
-    /// MUST appear in the known_points list.  Without this, a peer behind
-    /// our ledger tip but ahead of our immutable tip cannot intersect.
-    #[test]
-    fn known_points_issue_552_always_includes_immutable_tip() {
-        // Volatile points clustered near ledger tip (slot 2000).
-        let imm = pt(1000, 1);
-        let volatile: Vec<Point> = (0..10).map(|i| pt(1990 + i as u64, 100 + i)).collect();
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: pt(2000, 200),
-            volatile_chain_points: volatile,
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![],
-            chain_diverged: false,
-        });
-
-        assert!(
-            pts.contains(&imm),
-            "issue #552: immutable tip must be in known_points: {pts:?}"
-        );
-        assert_eq!(*pts.last().unwrap(), Point::Origin);
-    }
-
-    /// `chain_diverged = true`: volatile points must be excluded but the
-    /// immutable tip and deep historical anchors must still be offered.
-    #[test]
-    fn known_points_chain_diverged_skips_volatile() {
-        let imm = pt(1000, 1);
-        let v_orphan = pt(1100, 99);
-        let deep = pt(800, 20);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: pt(950, 10),
-            volatile_chain_points: vec![v_orphan.clone()],
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![deep.clone()],
-            chain_diverged: true,
-        });
-
-        assert!(pts.contains(&imm));
-        assert!(pts.contains(&deep));
-        assert!(
-            !pts.contains(&v_orphan),
-            "diverged volatile blocks must NOT be offered as intersection candidates: {pts:?}"
-        );
-        assert_eq!(*pts.last().unwrap(), Point::Origin);
-    }
-
-    /// Issue #927: when the ledger tip is BEHIND the immutable tip (crash
-    /// recovery, index hole per #926, replay apply-failure), the offer must
-    /// stay newest-first BY SLOT — the immutable tip must precede the stale
-    /// ledger tip. With the old ledger-tip-first order every up-to-date peer
-    /// intersected at the stale ledger tip, and the #699 guard then
-    /// disconnected the peer's mandatory initial rollback to that exact
-    /// point — an all-peer flap loop with HAA permanently lost.
-    #[test]
-    fn known_points_stale_ledger_tip_orders_immutable_first() {
-        let imm = pt(129_476_005, 1);
-        let stale_ledger = pt(129_437_577, 2);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: stale_ledger.clone(),
-            volatile_chain_points: vec![],
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![],
-            chain_diverged: false,
-        });
-        assert_eq!(pts, vec![imm, stale_ledger, Point::Origin]);
-    }
-
-    /// Issue #927 companion: in the stale-ledger state the volatile points
-    /// (anchored at the immutable tip, so above it) still lead the list,
-    /// followed by the immutable tip, then the stale ledger tip.
-    #[test]
-    fn known_points_stale_ledger_tip_keeps_volatile_first() {
-        let imm = pt(1000, 1);
-        let stale_ledger = pt(900, 2);
-        let v0 = pt(1100, 11);
-        let v1 = pt(1050, 12);
-        let deep = pt(500, 20);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: stale_ledger.clone(),
-            volatile_chain_points: vec![v0.clone(), v1.clone()],
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![deep.clone()],
-            chain_diverged: false,
-        });
-        assert_eq!(pts, vec![v0, v1, imm, stale_ledger, deep, Point::Origin]);
-    }
-
-    /// #927 guard exemption: the initial rollback to the exact agreed
-    /// intersection at-or-above the ledger tip is exempt; everything else
-    /// keeps the #699 disconnect.
-    #[test]
-    fn exempt_initial_agreed_rollback_scoping() {
-        let h1 = [1u8; 32];
-        let h2 = [2u8; 32];
-        let agreed = Some((900, h1));
-
-        // The #927 wedge shape: initial rollback to the agreed intersection
-        // (our stale ledger tip at slot 900, ledger_tip_slot == 900).
-        assert!(is_exempt_initial_agreed_rollback(
-            true,
-            900,
-            Some(h1),
-            agreed,
-            900
-        ));
-
-        // Mid-stream rollback to the same point: NOT exempt (#699 authority).
-        assert!(!is_exempt_initial_agreed_rollback(
-            false,
-            900,
-            Some(h1),
-            agreed,
-            900
-        ));
-
-        // Initial rollback to a DIFFERENT point than agreed (lying server):
-        // not exempt — slot mismatch and hash mismatch each guard alone.
-        assert!(!is_exempt_initial_agreed_rollback(
-            true,
-            899,
-            Some(h1),
-            agreed,
-            800
-        ));
-        assert!(!is_exempt_initial_agreed_rollback(
-            true,
-            900,
-            Some(h2),
-            agreed,
-            800
-        ));
-
-        // Agreed intersection BELOW the ledger tip (#699 divergent-peer
-        // stall shape — deep-historical anchor): not exempt.
-        assert!(!is_exempt_initial_agreed_rollback(
-            true,
-            500,
-            Some(h1),
-            Some((500, h1)),
-            900
-        ));
-
-        // Origin rollback / no agreed intersection: never exempt.
-        assert!(!is_exempt_initial_agreed_rollback(true, 0, None, agreed, 0));
-        assert!(!is_exempt_initial_agreed_rollback(
-            true,
-            900,
-            Some(h1),
-            None,
-            900
-        ));
-    }
-
-    /// Duplicates across inputs are dropped (first occurrence wins).
-    #[test]
-    fn known_points_drops_duplicates() {
-        let p1 = pt(100, 1);
-        let p2 = pt(200, 2);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: p2.clone(),
-            volatile_chain_points: vec![p1.clone(), p2.clone(), p1.clone()],
-            immutable_tip: Some(p1.clone()),
-            deep_historical: vec![p1.clone(), p2.clone()],
-            chain_diverged: false,
-        });
-
-        // Each non-Origin point appears at most once.
-        let p1_count = pts.iter().filter(|p| **p == p1).count();
-        let p2_count = pts.iter().filter(|p| **p == p2).count();
-        assert_eq!(p1_count, 1, "p1 deduped: {pts:?}");
-        assert_eq!(p2_count, 1, "p2 deduped: {pts:?}");
-        // Origin appears exactly once at the end.
-        assert_eq!(
-            pts.iter().filter(|p| **p == Point::Origin).count(),
-            1,
-            "Origin appears exactly once: {pts:?}"
-        );
-        assert_eq!(*pts.last().unwrap(), Point::Origin);
-    }
-
-    /// `Point::Origin` passed in any of the input fields is filtered out (we
-    /// don't want to offer Origin twice).
-    #[test]
-    fn known_points_filters_explicit_origin_inputs() {
-        let p = pt(100, 1);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: Point::Origin,
-            volatile_chain_points: vec![Point::Origin, p.clone(), Point::Origin],
-            immutable_tip: Some(Point::Origin),
-            deep_historical: vec![Point::Origin],
-            chain_diverged: false,
-        });
-        // Only `p` and the final Origin should remain.
-        assert_eq!(pts, vec![p, Point::Origin]);
-    }
-
-    /// The point list is bounded — pathologically large inputs are
-    /// truncated to `MAX_KNOWN_POINTS` (last slot reserved for Origin).
-    #[test]
-    fn known_points_bounded_by_max_known_points() {
-        // Build many distinct points.
-        let huge: Vec<Point> = (0..200u64).map(|i| pt(i, (i % 250) as u8 + 1)).collect();
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: pt(999, 250),
-            volatile_chain_points: huge,
-            immutable_tip: Some(pt(500, 251)),
-            deep_historical: vec![],
-            chain_diverged: false,
-        });
-        assert!(
-            pts.len() <= MAX_KNOWN_POINTS,
-            "expected <= {} points, got {}: {:?}",
-            MAX_KNOWN_POINTS,
-            pts.len(),
-            pts
-        );
-        assert_eq!(*pts.last().unwrap(), Point::Origin);
-    }
-
-    /// Integration test for issue #552 acceptance criterion: build a real
-    /// `ChainDB` whose state mirrors "synced to current preview tip" — many
-    /// volatile blocks above an immutable anchor — and verify that the
-    /// known_points list we would offer in `MsgFindIntersect` includes the
-    /// ImmutableDB tip.
-    ///
-    /// Before the fix, the "ledger leads" branch built `[ledger_tip,
-    /// last 10 volatile points, Origin]`, omitting the immutable tip.  A peer
-    /// whose chain was behind us by more than ~10 volatile blocks would have
-    /// zero overlap with that list and the intersection would collapse to
-    /// Origin.  After the fix, the immutable tip is *always* included.
-    #[test]
-    fn known_points_integration_peer_behind_local_tip() {
-        use dugite_primitives::hash::Hash32 as PH;
-        use dugite_primitives::time::{BlockNo, SlotNo};
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut chain_db = dugite_storage::ChainDB::open(dir.path()).unwrap();
-
-        // Helper for generating distinct test block hashes.
-        let make_hash = |seed: u8| {
-            let mut bytes = [0u8; 32];
-            bytes[31] = seed;
-            PH::from_bytes(bytes)
-        };
-
-        // Stage 1: lay down an immutable anchor at slot 100 (block 1).
-        let imm_hash = make_hash(1);
-        chain_db
-            .put_blocks_batch(&[(SlotNo(100), &imm_hash, BlockNo(1), b"imm".as_ref(), false)])
-            .unwrap();
-
-        // Stage 2: extend with 15 volatile blocks (slots 200..3200, blocks
-        // 2..16) — peer is behind us, so none of these will match its chain.
-        let mut prev = imm_hash;
-        for i in 0..15u8 {
-            let h = make_hash(10 + i);
-            let slot = SlotNo(200 + (i as u64) * 200);
-            chain_db
-                .add_block(h, slot, BlockNo(2 + i as u64), prev, vec![i])
-                .unwrap();
-            prev = h;
-        }
-        let ledger_tip_hash = prev;
-        let ledger_tip = Point::Specific(SlotNo(200 + 14 * 200), ledger_tip_hash);
-
-        // Snapshot the same fields chainsync_client_task uses.
-        let volatile_chain_points = dugite_storage::chain_db::select_intersection_points(
-            &chain_db.intersection_window(2160),
-            2160,
-        );
-        let immutable_tip = chain_db.get_immutable_tip_point();
-        assert!(
-            immutable_tip.is_some(),
-            "test setup: ChainDB should have an immutable tip"
-        );
-
-        let deep_historical: Vec<Point> = chain_db
-            .get_immutable_historical_points(DEEP_HISTORICAL_DEPTH)
-            .into_iter()
-            .map(|(slot, h)| Point::Specific(SlotNo(slot), h))
-            .collect();
-
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: ledger_tip.clone(),
-            volatile_chain_points,
-            immutable_tip: immutable_tip.clone(),
-            deep_historical,
-            chain_diverged: false,
-        });
-
-        // ─── Issue #552 acceptance: immutable tip MUST be present. ────────
-        let imm_pt = immutable_tip.unwrap();
-        assert!(
-            pts.contains(&imm_pt),
-            "issue #552: immutable tip {imm_pt:?} must be offered in known_points: {pts:?}"
-        );
-
-        // ─── Defense-in-depth checks for the rest of the list shape. ──────
-        // Ledger tip is offered (any peer at our tip can intersect).
-        assert!(
-            pts.contains(&ledger_tip),
-            "ledger tip {ledger_tip:?} must be offered: {pts:?}"
-        );
-        // Origin is the final fallback (so even a peer with no overlap can
-        // sync from genesis).
-        assert_eq!(*pts.last().unwrap(), Point::Origin);
-        // Bounded length (sanity).
-        assert!(pts.len() <= MAX_KNOWN_POINTS);
-
-        // ─── Simulate "peer is k blocks behind us": construct a candidate
-        //     point that matches the immutable anchor (which the peer DOES
-        //     know about) and verify the peer's MsgIntersectFound would
-        //     succeed against our offered list.
-        // This is the actual recovery path: peer's MsgFindIntersect response
-        // anchors at our immutable tip, RollForward stream resumes from
-        // there, tip-age stops growing.
-        let peer_known_hashes: std::collections::HashSet<&PH> =
-            std::iter::once(&imm_hash).collect();
-        let intersection: Option<&Point> = pts
-            .iter()
-            .find(|p| p.hash().is_some_and(|h| peer_known_hashes.contains(h)));
-        assert!(
-            intersection.is_some(),
-            "peer behind us (only knows immutable anchor) must find intersection \
-             in our offered list: {pts:?}"
-        );
-        assert_eq!(intersection.unwrap(), &imm_pt);
-    }
-
-    /// Ordering: the list is NEWEST-FIRST so an up-to-date peer intersects at
-    /// our tip (not the immutable tip, which would force a re-stream of the
-    /// whole volatile window).  `MsgFindIntersect` returns the first listed
-    /// point the peer has, so the newest point (the ledger tip) must come
-    /// first; the immutable tip is still present (issue #552) but lower in the
-    /// list as the behind-peer fallback.
-    #[test]
-    fn known_points_newest_first_ledger_tip_leads_immutable_present() {
-        let imm = pt(1000, 10);
-        let ledger = pt(2000, 20);
-        let pts = build_known_points(&KnownPointsInputs {
-            ledger_tip: ledger.clone(),
-            volatile_chain_points: vec![pt(1990, 30), pt(1980, 31)],
-            immutable_tip: Some(imm.clone()),
-            deep_historical: vec![pt(900, 40)],
-            chain_diverged: false,
-        });
-        // First non-Origin entry is our newest point (the ledger tip).
-        assert_eq!(
-            pts[0], ledger,
-            "ledger tip must lead (newest-first): {pts:?}"
-        );
-        // Immutable tip is still offered (issue #552) — just not first.
-        assert!(
-            pts.contains(&imm),
-            "imm tip must still be present (#552): {pts:?}"
-        );
-        let ledger_idx = pts.iter().position(|p| p == &ledger).unwrap();
-        let imm_idx = pts.iter().position(|p| p == &imm).unwrap();
-        assert!(
-            ledger_idx < imm_idx,
-            "ledger tip must precede immutable tip: {pts:?}"
-        );
-    }
 }
-
-// ─── proptest: known_points construction invariants (Issue #552) ─────────────
-
-#[cfg(test)]
-mod known_points_proptests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn arb_point() -> impl Strategy<Value = Point> {
-        prop_oneof![
-            Just(Point::Origin),
-            (1u64..1_000_000u64, any::<[u8; 32]>()).prop_map(|(s, h)| {
-                Point::Specific(
-                    dugite_primitives::time::SlotNo(s),
-                    dugite_primitives::hash::Hash32::from_bytes(h),
-                )
-            }),
-        ]
-    }
-
-    fn arb_opt_point() -> impl Strategy<Value = Option<Point>> {
-        prop_oneof![Just(None), arb_point().prop_map(Some),]
-    }
-
-    fn arb_inputs() -> impl Strategy<Value = KnownPointsInputs> {
-        (
-            arb_point(),
-            proptest::collection::vec(arb_point(), 0..20),
-            arb_opt_point(),
-            proptest::collection::vec(arb_point(), 0..20),
-            any::<bool>(),
-        )
-            .prop_map(
-                |(ledger_tip, volatile, immutable_tip, deep_historical, chain_diverged)| {
-                    KnownPointsInputs {
-                        ledger_tip,
-                        volatile_chain_points: volatile,
-                        immutable_tip,
-                        deep_historical,
-                        chain_diverged,
-                    }
-                },
-            )
-    }
-
-    proptest! {
-        /// Issue #552 invariant: if the immutable tip is non-Origin, the
-        /// known_points list MUST contain it (regardless of any other input
-        /// state — divergence, deep history, large volatile slates, etc.).
-        ///
-        /// This is the property that previously broke: when a peer was behind
-        /// our ledger tip, the constructed list omitted the immutable tip
-        /// and the intersection collapsed to Origin.
-        #[test]
-        fn prop_immutable_tip_always_present_when_non_origin(inp in arb_inputs()) {
-            let pts = build_known_points(&inp);
-            if let Some(ref imm) = inp.immutable_tip {
-                if *imm != Point::Origin {
-                    prop_assert!(
-                        pts.contains(imm),
-                        "immutable tip {imm:?} must be in known_points {pts:?}"
-                    );
-                }
-            }
-        }
-
-        /// The list always ends in `Point::Origin` (so the peer has a final
-        /// fallback to sync from genesis when nothing else matches).
-        #[test]
-        fn prop_origin_always_last(inp in arb_inputs()) {
-            let pts = build_known_points(&inp);
-            prop_assert!(!pts.is_empty());
-            prop_assert_eq!(pts.last().cloned(), Some(Point::Origin));
-        }
-
-        /// `Point::Origin` appears exactly once in the output (only as the
-        /// final fallback, never via any of the input slots).
-        #[test]
-        fn prop_origin_appears_exactly_once(inp in arb_inputs()) {
-            let pts = build_known_points(&inp);
-            let n = pts.iter().filter(|p| **p == Point::Origin).count();
-            prop_assert_eq!(n, 1);
-        }
-
-        /// No duplicates in the output list.
-        #[test]
-        fn prop_no_duplicates(inp in arb_inputs()) {
-            let pts = build_known_points(&inp);
-            let mut sorted = pts.clone();
-            sorted.sort();
-            sorted.dedup();
-            prop_assert_eq!(sorted.len(), pts.len(), "duplicates: {:?}", pts);
-        }
-
-        /// Length bound: never exceeds `MAX_KNOWN_POINTS`.
-        #[test]
-        fn prop_bounded_length(inp in arb_inputs()) {
-            let pts = build_known_points(&inp);
-            prop_assert!(pts.len() <= MAX_KNOWN_POINTS);
-        }
-
-        /// When `chain_diverged = true`, no volatile point appears in the
-        /// output (volatile blocks may be orphan fork blocks; we MUST NOT
-        /// offer them as intersection candidates).
-        #[test]
-        fn prop_diverged_excludes_volatile(inp in arb_inputs()) {
-            if !inp.chain_diverged {
-                return Ok(());
-            }
-            let pts = build_known_points(&inp);
-            for v in &inp.volatile_chain_points {
-                if *v == Point::Origin {
-                    continue;
-                }
-                // The same point COULD also be the ledger/immutable tip; in
-                // that case its presence is fine.  Only flag if it's *only*
-                // present as a volatile point.
-                let elsewhere = inp.immutable_tip.as_ref() == Some(v)
-                    || inp.ledger_tip == *v
-                    || inp.deep_historical.contains(v);
-                if !elsewhere {
-                    prop_assert!(
-                        !pts.contains(v),
-                        "diverged volatile point {v:?} leaked into output {pts:?}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-// ─── Additional unit tests ────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod additional_sync_tests {
@@ -10097,6 +8966,40 @@ mod additional_sync_tests {
             }
             other => panic!("expected Specific, got {other:?}"),
         }
+    }
+
+    /// A Byron main block may share the slot of the EBB before it.
+    #[test]
+    fn a_rollback_drops_the_pending_headers_after_the_point() {
+        let header = |slot, b: u8, parent: u8| PendingHeader {
+            slot,
+            hash: [b; 32],
+            header_cbor: Vec::new(),
+            body_size: None,
+            prev_hash: Some([parent; 32]),
+        };
+        let all = [
+            header(0, 1, 0),
+            header(0, 2, 1),
+            header(119, 3, 2),
+            header(120, 4, 3),
+            header(120, 5, 4),
+            header(121, 6, 5),
+        ];
+        let kept = |point: CodecPoint| {
+            let mut headers = all.to_vec();
+            roll_back_pending_headers(&mut headers, &point);
+            headers.iter().map(|h| h.hash[0]).collect::<Vec<_>>()
+        };
+        for (n, h) in all.iter().enumerate() {
+            let up_to: Vec<u8> = (1..=n as u8 + 1).collect();
+            assert_eq!(kept(CodecPoint::Specific(h.slot, h.hash)), up_to);
+        }
+        assert_eq!(kept(CodecPoint::Origin), Vec::<u8>::new());
+        // The EBB itself is stored already, so it is not pending.
+        let mut headers = vec![header(119, 3, 2), header(120, 5, 4)];
+        roll_back_pending_headers(&mut headers, &CodecPoint::Specific(120, [4; 32]));
+        assert_eq!(headers.len(), 1);
     }
 
     // ── prune_already_known_pending_headers ───────────────────────────────────
@@ -11101,9 +10004,24 @@ mod header_continuity_tests {
 
     fn facts_of(wrapped: &[u8]) -> HeaderFacts {
         let hash = extract_hash_from_header(wrapped);
-        let (_, block_no) =
+        let (slot, block_no) =
             extract_slot_block_no_from_wrapped_header(wrapped, BYRON_EPOCH_LENGTH).expect("slot");
-        header_facts(wrapped, hash, block_no).expect("facts")
+        header_facts(wrapped, slot, hash, block_no).expect("facts")
+    }
+
+    /// A chain whose head is the block `f`.
+    fn chain_at(f: &HeaderFacts) -> PeerHeaderChain {
+        let mut chain = PeerHeaderChain::new(&[]);
+        let block = Some((f.block_no, f.byron, f.byron_ebb));
+        chain.push(CodecPoint::Specific(f.slot, f.hash), block);
+        chain
+    }
+
+    fn unexpected_slot(r: Result<(), HeaderOrderError>) -> (u64, u64) {
+        match r {
+            Err(HeaderOrderError::Slot { expected, actual }) => (expected, actual),
+            other => panic!("expected a wrong slot, got {other:?}"),
+        }
     }
 
     fn real_facts() -> Vec<HeaderFacts> {
@@ -11119,7 +10037,7 @@ mod header_continuity_tests {
     fn the_whole_preprod_byron_era_passes_the_client_check() {
         let raw = preprod_byron_era();
         assert_eq!(raw.len(), 46);
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = PeerHeaderChain::new(&[]);
         for (i, cbor) in raw.iter().enumerate() {
             let block = dugite_serialization::decode_block_with_byron_epoch_length(
                 cbor,
@@ -11174,13 +10092,23 @@ mod header_continuity_tests {
         assert_eq!(lengths(&sparse), [20, 25]);
     }
 
-    fn unexpected(r: Result<(), dugite_consensus::ConsensusError>) -> (u64, u64) {
+    fn unexpected(r: Result<(), HeaderOrderError>) -> (u64, u64) {
         match r {
-            Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
-                (expected, actual)
-            }
-            other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+            Err(HeaderOrderError::BlockNo { expected, actual }) => (expected, actual),
+            other => panic!("expected a wrong block number, got {other:?}"),
         }
+    }
+
+    /// A chain whose head is the parent of `first`, a main block.
+    fn chain_before(first: &HeaderFacts) -> PeerHeaderChain {
+        chain_at(&HeaderFacts {
+            slot: first.slot - 1,
+            hash: first.prev_hash,
+            prev_hash: [0xFF; 32],
+            block_no: first.block_no - 1,
+            byron: first.byron,
+            byron_ebb: false,
+        })
     }
 
     /// Real headers with their numbers changed: the genesis EBB's successor
@@ -11190,7 +10118,7 @@ mod header_continuity_tests {
     fn a_real_header_with_the_wrong_number_is_refused() {
         let facts = real_facts();
         for wrong in [0u64, 2, 9, u64::MAX] {
-            let mut chain = PeerHeaderChain::new();
+            let mut chain = PeerHeaderChain::new(&[]);
             chain.roll_forward(&facts[0]).expect("genesis EBB");
             let mut bad = facts[1];
             bad.block_no = wrong;
@@ -11200,35 +10128,130 @@ mod header_continuity_tests {
         }
     }
 
-    /// A header whose predecessor this client never saw (the first after the
-    /// intersection) is not judged here.
+    /// A header extends the head of the peer's chain, or it is refused: one from a
+    /// chain we never saw, one from an earlier header without a rollback, and a
+    /// repeat of the head.
     #[test]
-    fn a_header_with_an_unseen_predecessor_is_not_judged() {
+    fn a_header_that_does_not_extend_the_head_is_refused() {
         let facts = real_facts();
-        let mut chain = PeerHeaderChain::new();
-        let mut far = facts[5];
-        far.block_no = 1_000_000;
-        chain.roll_forward(&far).expect("predecessor unseen");
+        let mut chain = PeerHeaderChain::new(&[]);
+        for f in &facts[..5] {
+            chain.roll_forward(f).unwrap();
+        }
+        let expected = Some(facts[4].hash);
+        for parent in [[0xAB; 32], facts[3].hash, [0; 32]] {
+            let mut bad = facts[5];
+            bad.prev_hash = parent;
+            let refused = HeaderOrderError::PrevHash {
+                expected,
+                actual: parent,
+            };
+            assert_eq!(chain.roll_forward(&bad), Err(refused));
+        }
+        assert_eq!(unexpected(chain.roll_forward(&facts[4])), (5, 4));
+        chain.roll_forward(&facts[5]).expect("the honest one");
     }
 
-    /// After a rollback the peer's next header names an earlier header: it is
-    /// judged against THAT one, so a fork of the same height is fine.
+    /// The block of the head cannot be read: the parent is judged, the number is
+    /// left to block apply.
+    #[test]
+    fn without_the_number_of_the_head_the_parent_is_judged() {
+        let facts = real_facts();
+        let mut chain = PeerHeaderChain::new(&[]);
+        chain.start_with(&[CodecPoint::Specific(facts[4].slot, facts[4].hash)]);
+        let mut far = facts[5];
+        far.prev_hash = [0xAB; 32];
+        assert!(matches!(
+            chain.roll_forward(&far),
+            Err(HeaderOrderError::PrevHash { .. })
+        ));
+        far.prev_hash = facts[4].hash;
+        far.block_no = 1_000_000;
+        far.slot = facts[4].slot - 1;
+        let expected = (facts[4].slot, far.slot);
+        assert_eq!(unexpected_slot(chain.roll_forward(&far)), expected);
+        far.slot = facts[4].slot; // the head may be an EBB
+        chain.roll_forward(&far).expect("the number is not judged");
+    }
+
+    /// After a rollback the next header is judged against the block rolled back
+    /// to, so a fork of the same height is fine.
     #[test]
     fn a_fork_header_is_judged_against_its_own_predecessor() {
         let facts = real_facts();
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = PeerHeaderChain::new(&[]);
         for f in &facts[..5] {
             chain.roll_forward(f).unwrap();
         }
         let mut sibling = facts[4];
         sibling.hash = [0xEE; 32]; // same parent (block 3), same number: a fork
+        let block_3 = CodecPoint::Specific(facts[3].slot, facts[3].hash);
+        assert!(chain.roll_back(&block_3));
         chain.roll_forward(&sibling).expect("sibling of block 4");
         let mut child = facts[5];
         child.prev_hash = sibling.hash;
-        chain.roll_forward(&child).expect("child of the sibling");
         child.block_no += 1;
-        child.hash = [0xEF; 32];
         assert_eq!(unexpected(chain.roll_forward(&child)), (5, 6));
+        child.block_no -= 1;
+        chain.roll_forward(&child).expect("child of the sibling");
+        let gone = CodecPoint::Specific(facts[4].slot, facts[4].hash);
+        assert!(!chain.roll_back(&gone), "no longer on the peer's chain");
+        let wrong_slot = CodecPoint::Specific(facts[3].slot + 1, facts[3].hash);
+        assert!(!chain.roll_back(&wrong_slot));
+        assert!(chain.roll_back(&block_3));
+    }
+
+    /// Slots rise from header to header, in every era. Only a Byron main block may
+    /// have the slot of the EBB before it.
+    #[test]
+    fn a_header_in_a_slot_that_is_not_later_is_refused() {
+        let facts = mainnet_facts(); // slots 21599, 21600 (EBB), 21600
+        for (head, next, first) in [(0, 1, 21_600), (1, 2, 21_600)] {
+            for slot in [0, first - 1] {
+                let mut bad = facts[next];
+                bad.slot = slot;
+                let refused = chain_at(&facts[head]).roll_forward(&bad);
+                assert_eq!(unexpected_slot(refused), (first, slot));
+            }
+            chain_at(&facts[head]).roll_forward(&facts[next]).unwrap();
+        }
+        let h = |slot, byron, byron_ebb| HeaderFacts {
+            slot,
+            hash: [2; 32],
+            prev_hash: [1; 32],
+            block_no: 11,
+            byron,
+            byron_ebb,
+        };
+        for (parent_is_byron, parent_is_ebb, byron, ebb, first) in [
+            (true, false, true, false, 101),
+            (true, true, true, false, 100),
+            (true, true, true, true, 101),
+            (true, true, false, false, 101),
+            (false, false, false, false, 101),
+        ] {
+            let mut parent = h(100, parent_is_byron, parent_is_ebb);
+            parent.hash = [1; 32];
+            parent.block_no = 10;
+            let case = (parent_is_byron, parent_is_ebb, byron, ebb);
+            let refused = chain_at(&parent).roll_forward(&h(first - 1, byron, ebb));
+            assert_eq!(unexpected_slot(refused), (first, first - 1), "{case:?}");
+            let taken = chain_at(&parent).roll_forward(&h(first, byron, ebb));
+            assert_eq!(taken, Ok(()), "{case:?}");
+        }
+    }
+
+    /// Only the newest points are kept, with room for more than k blocks.
+    #[test]
+    fn the_chain_of_a_peer_is_bounded() {
+        let mut chain = PeerHeaderChain::new(&[]);
+        let at = |n: u64| CodecPoint::Specific(n, [7; 32]);
+        for n in 0..20_000 {
+            chain.push(at(n), None);
+        }
+        assert_eq!(chain.chain.len(), PeerHeaderChain::CAPACITY);
+        assert!(!chain.roll_back(&at(1)));
+        assert!(chain.roll_back(&at(20_000 - 1 - 2 * 2160)));
     }
 
     /// `(IsEBB, IsEBB) -> succ b`, `(IsNotEBB, IsEBB) -> b`, and an EBB after a
@@ -11236,13 +10259,14 @@ mod header_continuity_tests {
     #[test]
     fn ebb_rules_in_the_client_check() {
         let h = |n: u8, prev: u8, no: u64, byron: bool, ebb: bool| HeaderFacts {
+            slot: 100 + u64::from(n),
             hash: [n; 32],
             prev_hash: [prev; 32],
             block_no: no,
             byron,
             byron_ebb: ebb,
         };
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = chain_before(&h(1, 0, 10, true, false));
         chain.roll_forward(&h(1, 0, 10, true, false)).unwrap();
         chain
             .roll_forward(&h(2, 1, 10, true, true))
@@ -11258,7 +10282,7 @@ mod header_continuity_tests {
             .roll_forward(&h(4, 3, 12, true, false))
             .expect("main after EBB");
 
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = chain_before(&h(1, 0, 10, false, false));
         chain.roll_forward(&h(1, 0, 10, false, false)).unwrap();
         assert_eq!(
             unexpected(chain.roll_forward(&h(2, 1, 10, true, true))),
@@ -11273,7 +10297,7 @@ mod header_continuity_tests {
         let (buf, _, _, _) = additional_sync_tests::eager_fixture_header();
         let hdr = dugite_serialization::decode_wire_wrapped_block_header(&buf).expect("decode");
         let hash = extract_hash_from_header(&buf);
-        let f = header_facts(&buf, hash, hdr.block_number.0).expect("facts");
+        let f = header_facts(&buf, hdr.slot.0, hash, hdr.block_number.0).expect("facts");
         assert_eq!(f.prev_hash, *hdr.prev_hash.as_bytes());
         assert_eq!(f.hash, *hdr.header_hash.as_bytes());
         assert!(!f.byron && !f.byron_ebb);
@@ -11337,7 +10361,7 @@ mod header_continuity_tests {
             assert_eq!(f.block_no, b.block_number().0);
             assert_eq!(f.byron_ebb, b.is_byron_ebb());
         }
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = chain_before(&facts[0]);
         for f in &facts {
             chain.roll_forward(f).expect("an honest mainnet header");
         }
@@ -11349,14 +10373,14 @@ mod header_continuity_tests {
     fn wrong_numbers_around_the_mainnet_ebb_are_refused() {
         let facts = mainnet_facts();
         for wrong in [21_585u64, 21_587, 21_590] {
-            let mut chain = PeerHeaderChain::new();
+            let mut chain = chain_before(&facts[0]);
             chain.roll_forward(&facts[0]).unwrap();
             let mut ebb = facts[1];
             ebb.block_no = wrong;
             assert_eq!(unexpected(chain.roll_forward(&ebb)), (21_586, wrong));
         }
         for wrong in [21_586u64, 21_588] {
-            let mut chain = PeerHeaderChain::new();
+            let mut chain = chain_before(&facts[0]);
             chain.roll_forward(&facts[0]).unwrap();
             chain.roll_forward(&facts[1]).unwrap();
             let mut main = facts[2];
@@ -11368,25 +10392,23 @@ mod header_continuity_tests {
     // ── The intersection gap: our own block seeds the peer's chain ──────────────
 
     /// Seeded at an intersection (our own block 3), an inflated or repeated FIRST
-    /// header is refused; unseeded it would be unjudged (the gap this closes).
+    /// header is refused, and one that does not extend the intersection.
     #[test]
     fn an_inflated_first_header_after_the_intersection_is_refused() {
         let facts = real_facts();
         let at = &facts[3];
-        let mut first = facts[4];
-        first.block_no = 40;
-
-        let mut unseeded = PeerHeaderChain::new();
-        unseeded
-            .roll_forward(&first)
-            .expect("without the seed the first header is unjudged");
-
         for wrong in [3u64, 5, 40] {
-            let mut chain = PeerHeaderChain::new();
-            chain.seed(at.hash, at.block_no, at.byron, at.byron_ebb);
+            let mut chain = chain_at(at);
             let mut bad = facts[4];
             bad.block_no = wrong;
             assert_eq!(unexpected(chain.roll_forward(&bad)), (4, wrong));
+            assert!(matches!(
+                chain.roll_forward(&HeaderFacts {
+                    prev_hash: facts[2].hash,
+                    ..facts[4]
+                }),
+                Err(HeaderOrderError::PrevHash { .. })
+            ));
             chain
                 .roll_forward(&facts[4])
                 .expect("the honest first header");
@@ -11397,10 +10419,10 @@ mod header_continuity_tests {
     #[test]
     fn the_seed_carries_the_ebb_flag() {
         let facts = mainnet_facts();
-        let mut chain = PeerHeaderChain::new();
         let ebb = &facts[1];
-        chain.seed(ebb.hash, ebb.block_no, true, true);
+        let mut chain = chain_at(ebb);
         let mut second_ebb = facts[1];
+        second_ebb.slot += BYRON_EPOCH_LENGTH;
         second_ebb.hash = [0xAA; 32];
         second_ebb.prev_hash = ebb.hash;
         second_ebb.block_no = 21_586; // a repeat: wrong after an EBB
@@ -11414,18 +10436,62 @@ mod header_continuity_tests {
             .expect("EBB after EBB: succ");
     }
 
-    /// An intersection or rollback at `Origin`: the first header must be 0.
+    /// An intersection or rollback at `Origin`: the first header must be 0 and its
+    /// parent genesis. In Byron that is an EBB that names the hash of our Byron
+    /// genesis, if we know it; later a null parent, which reads as zero.
     #[test]
     fn a_chain_anchored_at_origin_starts_at_zero() {
         let facts = real_facts();
-        let mut chain = PeerHeaderChain::new();
-        chain.seed_origin();
-        let mut bad = facts[0];
-        bad.block_no = 1;
-        assert_eq!(unexpected(chain.roll_forward(&bad)), (0, 1));
-        let mut chain = PeerHeaderChain::new();
-        chain.seed_origin();
-        chain.roll_forward(&facts[0]).expect("block 0");
-        chain.roll_forward(&facts[1]).expect("block 1");
+        let genesis = dugite_primitives::hash::Hash32::from_bytes(facts[0].prev_hash);
+        let other = dugite_primitives::hash::Hash32::from_bytes([0xAB; 32]);
+        for parents in [vec![], vec![other, genesis]] {
+            let mut chain = PeerHeaderChain::new(&parents);
+            let mut bad = facts[0];
+            bad.block_no = 1;
+            assert_eq!(unexpected(chain.roll_forward(&bad)), (0, 1));
+            chain.roll_forward(&facts[0]).expect("block 0");
+            chain.roll_forward(&facts[1]).expect("block 1");
+        }
+
+        let foreign = PeerHeaderChain::new(&[other]).roll_forward(&facts[0]);
+        assert_eq!(
+            foreign,
+            Err(HeaderOrderError::PrevHash {
+                expected: None,
+                actual: facts[0].prev_hash
+            })
+        );
+
+        let shelley = |prev_hash| HeaderFacts {
+            slot: 0,
+            hash: [1; 32],
+            prev_hash,
+            block_no: 0,
+            byron: false,
+            byron_ebb: false,
+        };
+        PeerHeaderChain::new(&[genesis])
+            .roll_forward(&shelley([0; 32]))
+            .expect("a null parent");
+        let refused = PeerHeaderChain::new(&[genesis]).roll_forward(&shelley([2; 32]));
+        assert!(matches!(refused, Err(HeaderOrderError::PrevHash { .. })));
+        // A main block is not the first of a Byron chain.
+        let main = HeaderFacts {
+            byron: true,
+            ..shelley(facts[0].prev_hash)
+        };
+        assert!(PeerHeaderChain::new(&[]).roll_forward(&main).is_err());
+    }
+
+    /// The text of the errors names both sides.
+    #[test]
+    fn a_wrong_parent_is_named() {
+        let e = |expected| HeaderOrderError::PrevHash {
+            expected,
+            actual: [0xAB; 32],
+        };
+        let (at, origin) = (e(Some([0xCD; 32])).to_string(), e(None).to_string());
+        assert!(at.contains(&"ab".repeat(32)) && at.contains(&"cd".repeat(32)));
+        assert!(origin.contains("genesis"), "{origin}");
     }
 }
