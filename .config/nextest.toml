@@ -71,3 +71,13 @@ success-output = "immediate"
 [[profile.ci.overrides]]
 filter = 'test(=a_save_keeps_the_group_of_the_file) | test(=config::tests::a_file_whose_owner_cannot_be_kept_is_not_replaced)'
 success-output = "immediate"
+
+# Without the fetched corpus the ledger-rules tests return early and PASS; only their output says so
+# (`SKIPPED <test>`). With it, the gate's output is the score. Show both although they pass.
+[[profile.default.overrides]]
+filter = 'binary(=ndc_ledger_rules)'
+success-output = "immediate"
+
+[[profile.ci.overrides]]
+filter = 'binary(=ndc_ledger_rules)'
+success-output = "immediate"

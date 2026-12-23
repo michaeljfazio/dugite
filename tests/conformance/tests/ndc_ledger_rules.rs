@@ -78,7 +78,9 @@ fn ledger_rules_gate() {
         entries.len()
     );
 
-    // The raised-set snapshot: over-rejection and changed wire shapes show as a diff.
+    // The raised-set snapshot: over-rejection and changed wire shapes show as a diff. A diff and
+    // the contract's problems are reported together, so that neither hides the other.
+    let mut failures = Vec::new();
     let current = contract::snapshot(&runs);
     if std::env::var(UPDATE_ENV).as_deref() == Ok("1") {
         std::fs::write(contract::snapshot_path(), contract::snapshot_text(&runs))
@@ -91,20 +93,24 @@ fn ledger_rules_gate() {
         let committed = std::fs::read_to_string(contract::snapshot_path())
             .expect("raised-snapshot.json is committed");
         let diff = contract::snapshot_diff(&committed, &current);
-        assert!(
-            diff.is_empty(),
-            "the raised-failure snapshot changed (review, then rerun with {UPDATE_ENV}=1):\n{}",
-            diff.join("\n")
-        );
+        if !diff.is_empty() {
+            failures.push(format!(
+                "the raised-failure snapshot changed (review, then rerun with {UPDATE_ENV}=1):\n{}",
+                diff.join("\n")
+            ));
+        }
     }
+    if !gate.ok() {
+        failures.push(format!(
+            "ledger-rules gate failed ({} problems):\n{}",
+            gate.problems.len(),
+            gate.problems.join("\n")
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 
-    assert!(
-        gate.ok(),
-        "ledger-rules gate failed ({} problems):\n{}",
-        gate.problems.len(),
-        gate.problems.join("\n")
-    );
-    assert_eq!(gate.total, 368);
+    // The score itself. A fix that removes an entry raises the first number.
+    assert_eq!((gate.matched, gate.total), (364, 368));
     assert_eq!(gate.matched + gate.tracked, gate.total);
 }
 

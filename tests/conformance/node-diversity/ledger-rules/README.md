@@ -55,8 +55,8 @@ the reference checker's normalisation (`Amaru validation-rules/.../Run.hs`, `nor
   ours: 00290 matches with `[ValueNotConservedUTxO, StakeKeyNotRegisteredDELEG]` raised, where the oracle
   would have reported only the expected name.
 
-Two fixtures match while ALSO emitting the generic fallback, because the expected failure is among the raised
-ones: 00329 (`RedeemerIndexOutOfRange`) is tracked as #1180; 00285's fallback is `ExUnitsExceeded` (#1143). A match there does not mean the raised set is right: `raised-snapshot.json` records it.
+A fixture matches when the expected failure is among the raised ones, so a match does not mean the raised
+set is right: `raised-snapshot.json` records it, and no fixture in it raises the generic fallback.
 
 ## The tag table (`tag_table.rs`) and the name table (`ndc_names.rs`)
 

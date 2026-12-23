@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use dugite_consensus::EraHistory;
 use dugite_ledger::plutus::SlotConfig;
-use dugite_ledger::state::{DRepRegistration, LedgerState, PoolRegistration, ProposalState};
+use dugite_ledger::state::{
+    DRepRegistration, GovernanceState, LedgerState, PoolRegistration, ProposalState,
+};
 use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -664,6 +666,7 @@ pub fn build(fixture: &Fixture, skip: Option<Section>) -> Result<Prepared, Strin
     if !orphans.is_empty() {
         add_orphan_committee_proposal(&mut ledger, &orphans);
     }
+    link_delegators(Arc::make_mut(&mut ledger.gov.governance));
     if skip != Some(Section::GuardrailScript) {
         let gov = Arc::make_mut(&mut ledger.gov.governance);
         gov.constitution = Some(Constitution {
@@ -679,6 +682,19 @@ pub fn build(fixture: &Fixture, skip: Option<Section>) -> Result<Prepared, Strin
         current_slot: fixture.slot,
         pv_major,
     })
+}
+
+/// Each registered DRep's `drepDelegs`, from the accounts' vote delegations. Done once every
+/// section is in place: `accounts` comes before `dreps`, so no DRep exists while it is applied.
+fn link_delegators(gov: &mut GovernanceState) {
+    for (credential, drep) in gov.vote_delegations.iter() {
+        let Some(key) = drep.credential_hash32() else {
+            continue;
+        };
+        if let Some(reg) = gov.dreps.get_mut(&key) {
+            reg.delegs.insert(*credential);
+        }
+    }
 }
 
 fn apply_section(
@@ -776,11 +792,6 @@ fn apply_section(
                 if let Some(drep) = acct.get("drep") {
                     let drep = drep_cbor(text(field(drep, "id", &w)?, &w)?, &w)?;
                     let gov = Arc::make_mut(&mut ledger.gov.governance);
-                    if let Some(drep_key) = drep.credential_hash32() {
-                        if let Some(reg) = gov.dreps.get_mut(&drep_key) {
-                            reg.delegs.insert(key);
-                        }
-                    }
                     gov.vote_delegations.insert(key, drep);
                 }
             }
@@ -932,4 +943,39 @@ fn apply_section(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod delegator_tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_drep_holds_its_delegators() {
+        let cred = Credential::VerificationKey(Hash28::from_bytes([1; 28]));
+        let drep_key = cred.to_typed_hash32();
+        let delegator = Hash32::from_bytes([2; 32]);
+        let mut gov = GovernanceState::default();
+        gov.vote_delegations.insert(
+            delegator,
+            DRep::KeyHash(Hash28::from_bytes([1; 28]).to_hash32_padded()),
+        );
+        gov.vote_delegations
+            .insert(Hash32::from_bytes([3; 32]), DRep::Abstain);
+        gov.dreps.insert(
+            drep_key,
+            DRepRegistration {
+                credential: cred,
+                deposit: Lovelace(1),
+                anchor: None,
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(1),
+                active: true,
+                delegs: Default::default(),
+            },
+        );
+        link_delegators(&mut gov);
+        let delegs = &gov.dreps.get(&drep_key).expect("the DRep").delegs;
+        assert_eq!(delegs.len(), 1);
+        assert!(delegs.contains(&delegator));
+    }
 }
