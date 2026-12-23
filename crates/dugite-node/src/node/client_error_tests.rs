@@ -523,3 +523,41 @@ async fn a_report_read_late_counts_no_second_failure() {
     assert!(!us.lc.has_connection(&addr));
     assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 2);
 }
+
+// ── Which end of a local connection is this node's ──────────────────────────────
+
+/// A query the node refuses (the whole UTxO set above its entry limit reaches the
+/// LocalStateQuery server as this error) is the node's own end of the connection;
+/// a client that closed its socket is not.
+#[test]
+fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
+    use dugite_network::error::{MuxError, ProtocolError};
+    let refused = ProtocolError::CborDecode {
+        protocol: "LocalStateQuery",
+        reason: "query dispatch: GetUTxOWhole: UTxO set too large".to_string(),
+    };
+    assert!(super::ended_by_this_node(&refused));
+    assert!(super::ended_by_this_node(&ProtocolError::StateViolation {
+        protocol: "LocalStateQuery",
+        expected: "StAcquired".to_string(),
+        actual: "StIdle (not acquired)".to_string(),
+    }));
+    // Our own limits and checks in the mux.
+    for ours in [
+        MuxError::IngressQueueOverrun {
+            protocol_id: 7,
+            bytes: 2,
+            limit: 1,
+        },
+        MuxError::SduReadTimeout,
+        MuxError::UnknownProtocol(99),
+    ] {
+        assert!(!super::transport_ended(&ours), "{ours}");
+        assert!(super::ended_by_this_node(&ProtocolError::Mux(ours)));
+    }
+    // The transport went away.
+    for gone in [MuxError::BearerClosed, MuxError::ChannelClosed] {
+        assert!(super::transport_ended(&gone), "{gone}");
+        assert!(!super::ended_by_this_node(&ProtocolError::Mux(gone)));
+    }
+}
