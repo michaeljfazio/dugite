@@ -148,9 +148,11 @@ fn subscribe_n2n(mux: &mut Mux<TcpBearer>, protocol: u16, direction: Direction) 
 
 /// Timeout for graceful protocol task shutdown (seconds).
 ///
-/// Matches the Haskell `spsDeactivateTimeout` (5 seconds). If a protocol
-/// task does not terminate within this window after cancellation, it is
-/// forcibly aborted.
+/// dugite's own bound for a task that was CANCELLED (a close, or the join of hot tasks that
+/// have ended already). It is not Haskell's `spsDeactivateTimeout`, which is 300 s
+/// (`deactivateTimeout`, ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L31-32) and bounds
+/// protocols that were asked to end themselves: that one is `DEACTIVATE_TIMEOUT` in
+/// `connection_lifecycle.rs`. A task that does not end within this window is aborted.
 const PROTOCOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an answered version query leaves the close to the peer:
@@ -1199,19 +1201,20 @@ impl PeerConnection {
     /// Stop hot-temperature protocol tasks.
     ///
     /// Cancels all hot protocol tasks via their individual cancellation tokens
-    /// and waits up to [`PROTOCOL_SHUTDOWN_TIMEOUT`] (5 seconds, matching
-    /// Haskell `spsDeactivateTimeout`) for graceful shutdown. Any tasks that
-    /// do not finish in time are forcibly aborted.
+    /// and waits up to [`PROTOCOL_SHUTDOWN_TIMEOUT`] (5 seconds, dugite's own bound) for
+    /// each to end. Any tasks that do not finish in time are forcibly aborted.
     pub async fn stop_hot_protocols(&mut self) {
         Self::stop_tasks(&mut self.hot_tasks, "hot", self.addr).await;
     }
 
     /// Stop hot-temperature protocol tasks and recover their channels.
     ///
-    /// Mirrors Haskell's `deactivatePeerConnection` (link below): cancels the
-    /// hot mini-protocols via their cancellation tokens, awaits graceful exit
-    /// with `spsDeactivateTimeout = 5s`, then uses `MuxHandle::resubscribe()`
-    /// to atomically install fresh ingress receivers — keeping TCP+Mux alive.
+    /// The last step of Haskell's `deactivatePeerConnection` (link below). The caller
+    /// (`settle_clean_ends`) has asked the hot protocols to end themselves and waited up to
+    /// `DEACTIVATE_TIMEOUT` (300 s, Haskell's `spsDeactivateTimeout`) for that; this joins the
+    /// tasks, which have ended, within [`PROTOCOL_SHUTDOWN_TIMEOUT`], then uses
+    /// `MuxHandle::resubscribe()` to atomically install fresh ingress receivers — keeping
+    /// TCP+Mux alive.
     ///
     /// On success, `chainsync_client_channel`, `blockfetch_client_channel`, and
     /// `txsubmission_client_channel` are `Some` again and `start_hot_protocols`
@@ -1229,7 +1232,7 @@ impl PeerConnection {
             token.cancel();
         }
 
-        // Await graceful shutdown with spsDeactivateTimeout (5 s).
+        // Join each task within `PROTOCOL_SHUTDOWN_TIMEOUT` (5 s).
         // Must await each task individually so we can detect timeouts.
         let mut all_stopped = true;
         let drain = std::mem::take(&mut self.hot_tasks);
@@ -1251,7 +1254,7 @@ impl PeerConnection {
                     warn!(
                         addr = %self.addr,
                         protocol = name,
-                        "hot protocol task timed out during deactivation (spsDeactivateTimeout 5s), aborting"
+                        "hot protocol task did not end within 5 s of its cancellation during deactivation, aborting"
                     );
                     abort_handle.abort();
                     all_stopped = false;
@@ -2429,7 +2432,8 @@ mod tests {
         assert!(err.to_string().contains("unavailable"));
     }
 
-    /// Verify protocol shutdown timeout constant matches Haskell's spsDeactivateTimeout.
+    /// The bound on a cancelled task is dugite's own (Haskell's `spsDeactivateTimeout` is
+    /// `DEACTIVATE_TIMEOUT`).
     #[test]
     fn shutdown_timeout_matches_haskell() {
         assert_eq!(PROTOCOL_SHUTDOWN_TIMEOUT, Duration::from_secs(5));
