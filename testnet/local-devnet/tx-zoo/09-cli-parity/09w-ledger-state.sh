@@ -151,6 +151,8 @@ if [ "$dugite_paths" != "$cardano_paths" ]; then
 fi
 
 # ---- Assertion 3: the state the shape check cannot see (#1436) -------------
+# `vrfKeyRefs` is the registry itself: equal sizes can hide another key or
+# another use count.
 # Key names are cardano-ledger's `ToKeyValuePairs` (rev 95b369053fd3):
 #   DState  "accounts"            (`State/CertState.hs`)
 #   PState  "stakePools", "vrfKeyHashes"
@@ -163,6 +165,7 @@ SUMMARY_JQ='{
   accounts:     ([.. | objects | select(has("accounts") and has("genDelegs")) | .accounts | length] | first),
   stakePools:   ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .stakePools | length] | first),
   vrfKeyHashes: ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .vrfKeyHashes | length] | first),
+  vrfKeyRefs:   ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .vrfKeyHashes | to_entries | sort_by(.key) | from_entries] | first),
   deposited:    ([.. | objects | select(has("deposited") and has("fees") and has("stake")) | .deposited] | first),
   instantStake: ([.. | objects | select(has("deposited") and has("fees") and has("stake")) | (.stake.credentials // .stake) | length] | first),
   numDormantEpochs: ([.. | objects | select(has("numDormantEpochs")) | .numDormantEpochs] | first)

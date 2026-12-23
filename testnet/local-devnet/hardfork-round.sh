@@ -367,6 +367,27 @@ run_zoo_smoke() {
     fi
 }
 
+# run_ledger_state_parity <step-id> <min-vrf-keys> — 09w against both nodes. It
+# compares the VRF key registry (`psVRFKeyHashes`), which the PV11 hard fork
+# populates. 09w exits 0 when it could not compare, so the row decides.
+run_ledger_state_parity() {
+    local sid="$1" min="$2" dir="$EVID/$1" row keys
+    mkdir -p "$dir"
+    rm -f "$dir/cli-parity.csv"
+    PARITY_CSV="$dir/cli-parity.csv" ./tx-zoo/09-cli-parity/09w-ledger-state.sh >"$dir/09w.log" 2>&1
+    row=$(grep ',ledger-state,' "$dir/cli-parity.csv" 2>/dev/null | tail -n 1)
+    keys=$(printf '%s' "$row" | sed -n 's/.*"vrfKeyHashes":\([0-9][0-9]*\).*/\1/p')
+    case "$row" in
+        *,ledger-state,COMPARED,*)
+            if [ -n "$keys" ] && [ "$keys" -ge "$min" ]; then
+                ok "$sid" "ledger-state equal on both nodes, $keys VRF key(s) in psVRFKeyHashes"
+            else
+                bad "$sid" "ledger-state equal, but ${keys:-no} VRF key(s) where at least $min are expected — see $dir"
+            fi ;;
+        *) bad "$sid" "ledger-state not compared or divergent: ${row:-no row} — see $dir" ;;
+    esac
+}
+
 # classify_sampler <step-id> <log> <rc> — the two boundary-parity samplers
 # both encode PASS/FAIL/INCONCLUSIVE as prefixed lines on stdout/stderr
 # (captured together in <log>) with the SAME rc=1 for FAIL and
@@ -410,6 +431,7 @@ else
     bad "1-pv-pre" "expected PV10 on both sockets before proposing; got dugite=$PVD haskell=$PVH"
 fi
 run_16e "1-16e-pre-hf" 10 "$EVID/16e-pre-hf.csv"
+run_ledger_state_parity "1-ledger-state-pre-hf" 0
 
 # ─────────────────────────────────────────────────────────────────────────
 step "2. DRep power + propose/vote HardForkInitiation PV11"
@@ -626,6 +648,8 @@ step "5. re-run 16e post-HF — expect the PV11 constructor"
 # reports FAIL rather than silently accepting whichever constructor showed
 # up. The literal `11` below is load-bearing; do not derive it from PVD2.
 run_16e "5-16e-post-hf" 11 "$EVID/16e-post-hf.csv"
+# The devnet's genesis registers two pools, each with its own VRF key.
+run_ledger_state_parity "5-ledger-state-post-hf" 2
 
 # ─────────────────────────────────────────────────────────────────────────
 step "6. post-HF zoo smoke (01-bookkeeping, 08-negative, 16-cert-negatives)"
