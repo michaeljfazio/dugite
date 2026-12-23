@@ -3722,6 +3722,7 @@ impl Node {
             ledger_seq: ledger_seq.clone(),
         }));
         qh.set_chain_db(chain_db.clone());
+        qh.set_max_running_queries(args.config.max_n2c_connections);
         let query_handler = Arc::new(RwLock::new(qh));
 
         // Load block producer credentials if key paths are provided.
@@ -13270,6 +13271,10 @@ pub(crate) fn refuse_injection_on_mainnet(
 ///
 /// A query answers from the state its acquisition pinned (the `Acquired` it is given),
 /// not from the handler's current one, so what it answers is unchanged.
+///
+/// The server's queries go through [`run_query`](dugite_network::QueryHandler::run_query):
+/// each runs on a thread of the blocking pool, so a long one takes no worker thread from
+/// the rest of the node.
 struct PerQueryHandler(Arc<RwLock<QueryHandler>>);
 
 impl PerQueryHandler {
@@ -13287,10 +13292,44 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         &self,
         target: &dugite_network::protocol::local_state_query::AcquireTarget,
     ) -> Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure> {
-        // Momentary read guard: validate the target, Arc-clone the current state, and
-        // drop the guard.
-        let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-        dugite_network::QueryHandler::acquire(&*guard, target)
+        // On a handler of its own: looking for a point other than the tip waits for the
+        // ChainDB, and the shared handler's lock must not be held meanwhile.
+        dugite_network::QueryHandler::acquire(&self.detached(), target)
+    }
+    /// Decode, answer and encode on a blocking thread.
+    ///
+    /// A blocking thread cannot be stopped from outside. When the connection ends while
+    /// its query runs, dropping this future sets the query's `abandoned` flag, and the
+    /// query keeps its permit until it is done: the permit counts running queries, not
+    /// waiting clients. A panic in the query is this one's error, which ends the
+    /// connection as any refused query does.
+    ///
+    /// The node's stop ends the local connections the same way. It waits for the runtime's
+    /// blocking threads at its end, so a query whose length grows with the ledger must look
+    /// at the flag. Nothing else is cut short by it: a ledger snapshot being written is
+    /// still waited for.
+    async fn run_query(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let shared = self.0.read().await.detached();
+        let permit = if n2c_query::has_constant_cost(query_cbor) {
+            None
+        } else {
+            let permit = shared.running().acquire_owned().await;
+            Some(permit.map_err(|e| format!("no permit to run the query: {e}"))?)
+        };
+        let abandoned = SetOnDrop(Arc::default());
+        let handler = shared.abandoned_by(Arc::clone(&abandoned.0));
+        let acquired = Arc::clone(acquired);
+        let query_cbor = query_cbor.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            dugite_network::QueryHandler::handle_query(&handler, &acquired, &query_cbor)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the query did not finish: {e}")))
     }
     fn handle_query(
         &self,
@@ -15743,6 +15782,8 @@ mod chunk_replay_start_tests;
 mod clean_exit_tests;
 #[cfg(test)]
 mod client_error_tests;
+#[cfg(test)]
+mod local_query_tests;
 #[cfg(test)]
 mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
