@@ -369,14 +369,22 @@ pub(super) fn post_certs_context(
 /// and the needed witnesses (`ueOriginalCertState`). The caller keeps those on
 /// the pre-batch context.
 ///
+/// The balance intervals of each sub-transaction are tested on the accounts the ones before it
+/// left (`Rules/SubEntities.hs` L260, cardano-ledger 8af7a3a915, before its own withdrawals);
+/// those that do not hold are added to `errors`.
+///
 /// Returns `None` when no sub-transaction changes anything this reads.
 pub(super) fn post_subledgers_context(
     body: &TransactionBody,
     ctx: &ValidationContext,
     params: &ProtocolParameters,
+    errors: &mut Vec<ValidationError>,
 ) -> Option<ValidationContext> {
     let touches_state = body.sub_transactions.iter().any(|s| {
-        !s.certificates.is_empty() || !s.withdrawals.is_empty() || !s.direct_deposits.is_empty()
+        !s.certificates.is_empty()
+            || !s.withdrawals.is_empty()
+            || !s.direct_deposits.is_empty()
+            || !s.account_balance_intervals.is_empty()
     });
     if !touches_state {
         return None;
@@ -401,6 +409,15 @@ pub(super) fn post_subledgers_context(
         // (subtract), then SUBCERTS, then `applyDirectDeposits` on the post-certs
         // accounts (below the certificate loop).
         if let Some(accounts) = accounts.as_mut() {
+            if let Err(failures) = crate::eras::dijkstra::check_account_balance_intervals(
+                &sub.account_balance_intervals,
+                accounts,
+                ctx.node_network,
+                "Sub",
+                "",
+            ) {
+                errors.push(ValidationError::AccountBalanceIntervalsNotMet { failures });
+            }
             for (addr, amount) in &sub.withdrawals {
                 if let Some(key) = super::phase1::dijkstra_account_key(addr) {
                     if let Some(balance) = accounts.get_mut(&key) {

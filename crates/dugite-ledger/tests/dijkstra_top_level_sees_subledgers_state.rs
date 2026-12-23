@@ -1019,9 +1019,18 @@ fn balance(ledger: &LedgerState) -> Option<u64> {
     ledger.certs.reward_accounts.get(&cred_key()).map(|b| b.0)
 }
 
+/// Phase 1 as the mempool runs it, in the context of `ledger`.
+fn admit(ledger: &LedgerState, tx: &Transaction) -> Result<(), String> {
+    let (utxo, params) = (&ledger.utxo.utxo_set, &ledger.epochs.protocol_params);
+    let ctx = ledger.mempool_validation_context();
+    validate_transaction_with_context(tx, utxo, params, 1, 600, None, ctx)
+        .map_err(|errors| errors.iter().map(|e| format!("{e}; ")).collect())
+}
+
 /// The account holds 150 and a sub-transaction withdraws it all. Key 26 is held against the
-/// 0 that is left, key 27 against the 150 of before. A refused block leaves the account and
-/// the UTxO as they were, before any caller restores the ledger.
+/// 0 that is left, key 27 against the 150 of before. The mempool gives the verdict of the
+/// block, in both modes of applying it. A refused block leaves the account and the UTxO as
+/// they were, before any caller restores the ledger.
 #[test]
 fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() {
     for (current, starting, refusal) in [
@@ -1039,22 +1048,67 @@ fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() 
         ),
     ] {
         let case = format!("key 26 {current:?}, key 27 {starting:?}");
-        let mut ledger = ledger_with_balance();
-        let block = block_of(vec![drained_by_a_sub_tx(current, starting)]);
-        let result = ledger.apply_block(&block, BlockValidationMode::ValidateAll);
+        let tx = drained_by_a_sub_tx(current, starting);
+        let admitted = admit(&ledger_with_balance(), &tx);
         match refusal {
-            None => {
-                result.unwrap_or_else(|e| panic!("{case}: must apply, got: {e}"));
-                assert_eq!(balance(&ledger), Some(0), "{case}");
-            }
+            None => assert_eq!(admitted, Ok(()), "{case}"),
             Some(name) => {
-                let err = result.expect_err(&case).to_string();
+                let err = admitted.expect_err(&case);
                 assert!(err.contains(name), "{case}: {err}");
-                assert_eq!(balance(&ledger), Some(BALANCE), "{case}");
-                assert_eq!(ledger.utxo.utxo_set.len(), 3, "{case}");
-                for (input, _) in original_utxo() {
-                    assert!(ledger.utxo.utxo_set.contains(&input), "{case}: {input}");
+            }
+        }
+        for mode in [
+            BlockValidationMode::ValidateAll,
+            BlockValidationMode::ApplyOnly,
+        ] {
+            let mut ledger = ledger_with_balance();
+            let result = ledger.apply_block(&block_of(vec![tx.clone()]), mode);
+            match refusal {
+                None => {
+                    result.unwrap_or_else(|e| panic!("{case}: must apply, got: {e}"));
+                    assert_eq!(balance(&ledger), Some(0), "{case}");
                 }
+                Some(name) => {
+                    let err = result.expect_err(&case).to_string();
+                    assert!(err.contains(name), "{case}: {err}");
+                    assert_eq!(balance(&ledger), Some(BALANCE), "{case}");
+                    assert_eq!(ledger.utxo.utxo_set.len(), 3, "{case}");
+                    for (input, _) in original_utxo() {
+                        assert!(ledger.utxo.utxo_set.contains(&input), "{case}: {input}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An interval of a sub-transaction is held against the accounts the ones before it left: the
+/// first withdraws the 150, the second, which has nothing but its interval, sees 0. The
+/// mempool and the block agree.
+#[test]
+fn a_sub_tx_balance_interval_sees_the_sub_transactions_before_it() {
+    for (declared, holds) in [(0, true), (BALANCE, false)] {
+        let mut first = sub(A_INPUT, vec![recipient(5 * ADA + BALANCE)], vec![]);
+        first.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(BALANCE))]);
+        let mut second = sub(B_INPUT, vec![recipient(4 * ADA)], vec![]);
+        second.account_balance_intervals = vec![(
+            reward_addr(),
+            AccountBalanceInterval::exactly(Lovelace(declared)),
+        )];
+        let subs = vec![first, second];
+        let tx = batch(TOP_INPUT, vec![recipient(8 * ADA)], vec![], subs);
+        let mut ledger = ledger_with_balance();
+        let admitted = admit(&ledger, &tx);
+        let applied = ledger
+            .apply_block(&block_of(vec![tx]), BlockValidationMode::ApplyOnly)
+            .map_err(|e| e.to_string());
+        for verdict in [admitted, applied] {
+            match verdict {
+                Ok(()) => assert!(holds, "exactly {declared} was accepted"),
+                Err(e) => assert!(
+                    !holds && e.contains("SubBalancesOutsideAccountBalanceIntervals"),
+                    "exactly {declared}: {e}"
+                ),
             }
         }
     }
@@ -1066,6 +1120,9 @@ fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() 
 ///
 /// `ApplyOnly`: the transaction has no Plutus script that could fail. The branch on the tag is
 /// the same in both modes.
+///
+/// The mempool's validation refuses this one for other reasons (no script to evaluate), so
+/// there the test is that no interval is among them.
 #[test]
 fn a_phase2_invalid_tx_is_not_held_to_its_balance_intervals() {
     let apply = |is_valid: bool| {
@@ -1073,20 +1130,25 @@ fn a_phase2_invalid_tx_is_not_held_to_its_balance_intervals() {
         tx.is_valid = is_valid;
         tx.body.collateral = vec![txin(B_INPUT)];
         let mut ledger = ledger_with_balance();
+        let admitted = admit(&ledger, &tx);
         let result = ledger.apply_block(&block_of(vec![tx]), BlockValidationMode::ApplyOnly);
-        (result, ledger)
+        (admitted, result, ledger)
     };
 
-    let (result, _) = apply(true);
+    let (admitted, result, _) = apply(true);
     let err = result.expect_err("neither interval holds").to_string();
+    let refused = admitted.expect_err("neither interval holds");
     for name in [
         "BalancesOutsideAccountBalanceIntervals",
         "BalancesOutsideStartingAccountBalanceIntervals",
     ] {
         assert!(err.contains(name), "want {name}: {err}");
+        assert!(refused.contains(name), "mempool, want {name}: {refused}");
     }
 
-    let (result, ledger) = apply(false);
+    let (admitted, result, ledger) = apply(false);
+    let refused = admitted.err().unwrap_or_default();
+    assert!(!refused.contains("AccountBalanceIntervals"), "{refused}");
     result.expect("a phase-2-invalid tx is not held to its intervals");
     assert_eq!(balance(&ledger), Some(BALANCE), "no sub-tx withdrawal");
     let unspent = |id| ledger.utxo.utxo_set.contains(&txin(id));

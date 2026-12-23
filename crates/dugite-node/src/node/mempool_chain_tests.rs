@@ -919,3 +919,96 @@ async fn a_tx_overtaken_between_judgement_and_insert_gets_the_validations_answer
         assert_eq!((judged, mempool.len()), (2, 1), "{case}");
     }
 }
+
+/// The balance a Dijkstra tx declares for an account (body key 26, and key 27 for the start of
+/// the tx) is held against the ledger wherever the node takes or keeps the tx: at submission,
+/// in the sweep after a block, and when it forges. A tx that got in while its interval held and
+/// whose account has changed since is not put in our block, which our own ledger would refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged() {
+    use crate::node::forge_snapshot::{forge_snapshot, sweep_pool_after_block};
+    use dugite_ledger::state::ledger_view::LedgerView;
+    use dugite_primitives::transaction::AccountBalanceInterval;
+
+    let sk = key();
+    let owner = Credential::VerificationKey(sk.verification_key().hash());
+    let account = [&[0xE0][..], sk.verification_key().hash().as_bytes()].concat();
+    let dijkstra = Era::Dijkstra.to_era_index() as u16;
+    for starting in [false, true] {
+        let (validator, mempool, funding, coin) = setup(&sk);
+        {
+            let mut history = validator.era_history.write().await;
+            history
+                .record_era_transition(Era::Dijkstra, 2)
+                .expect("valid transition");
+            let mut ls = validator.ledger.write().await;
+            ls.era = Era::Dijkstra;
+            ls.epochs.protocol_params.protocol_version_major = 12;
+            ls.certs
+                .reward_accounts
+                .insert(owner.to_typed_hash32(), Lovelace(150));
+        }
+        let declaring = |balance: u64| {
+            let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+            tx.era = Era::Dijkstra;
+            tx.body.fee = Lovelace(FEE);
+            tx.body.inputs = vec![funding.clone()];
+            tx.body.outputs = vec![out(&sk, coin - FEE)];
+            let exactly = AccountBalanceInterval::exactly(Lovelace(balance));
+            let intervals = vec![(account.clone(), exactly)];
+            if starting {
+                tx.body.starting_account_balance_intervals = intervals;
+            } else {
+                tx.body.account_balance_intervals = intervals;
+            }
+            // The id is the hash of the body as it is on the wire.
+            let unsigned = dugite_serialization::encode_transaction(&tx);
+            let id = dugite_serialization::decode_transaction(dijkstra, &unsigned)
+                .expect("decodes")
+                .hash;
+            tx.witness_set.vkey_witnesses.push(VKeyWitness {
+                vkey: sk.verification_key().to_bytes().to_vec(),
+                signature: sk.sign(id.as_bytes()),
+            });
+            dugite_serialization::encode_transaction(&tx)
+        };
+
+        let refused = validator
+            .validate_tx(dijkstra, &declaring(149))
+            .expect_err("the account holds 150");
+        let refused = format!("{refused:?}");
+        assert!(refused.contains("AccountBalanceIntervals"), "{refused}");
+
+        let bytes = declaring(150);
+        validator
+            .validate_tx(dijkstra, &bytes)
+            .unwrap_or_else(|e| panic!("the interval holds: {e:?}"));
+        let id = admit_n2c_tx(&validator, &mempool, dijkstra, &bytes, Default::default())
+            .expect("admitted");
+
+        let mut ls = validator.ledger.write().await;
+        let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let slot = dugite_primitives::time::SlotNo(10);
+        let config = &validator.slot_config;
+        let forged = |ls: &LedgerState| -> Vec<Hash32> {
+            let base = LedgerView::tip(ls);
+            forge_snapshot(&mempool, &base, config, slot, Some(&basis), 500)
+                .iter()
+                .map(|tx| tx.hash)
+                .collect()
+        };
+        assert_eq!(forged(&ls), [id], "forged while the interval holds");
+
+        ls.certs
+            .reward_accounts
+            .insert(owner.to_typed_hash32(), Lovelace(151));
+        assert!(
+            forged(&ls).is_empty(),
+            "not forged once the account changed"
+        );
+        assert_eq!(mempool.len(), 1, "the forger leaves the pool alone");
+        let ctx = ls.mempool_validation_context();
+        let removed = sweep_pool_after_block(&mempool, &ls, slot.0, config, &ctx, false);
+        assert_eq!(removed, [id], "the next sweep removes it");
+    }
+}
