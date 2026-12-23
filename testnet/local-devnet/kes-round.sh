@@ -190,6 +190,11 @@ wait_until_slot() {
 dbp_forge_count() { awk '/TraceForgedBlock/{c++} END{print c+0}' "$LD_LOGS/dugite-bp.log" 2>/dev/null; }
 cbp_forge_count() { awk '/Forge\.Loop\.AdoptedBlock/{c++} END{print c+0}' "$LD_LOGS/cardano-bp.log" 2>/dev/null; }
 
+# metric_value <port> <name>: empty when the node does not serve it.
+metric_value() {
+    curl -s --max-time 5 "http://127.0.0.1:$1/metrics" 2>/dev/null | awk -v m="$2" '$1 == m { v = $2 } END { print v }'
+}
+
 # count_matching_since <ere> <file> <mark> — lines matching <ere> after line
 # <mark>. awk-only (never `grep -c ... || echo 0`): chaos/lib.sh documents
 # that idiom as broken (grep -c prints "0" AND exits 1 on no-match, so
@@ -410,16 +415,9 @@ else
     bad "cardano-bp forged 0 blocks in the same window — cannot distinguish KES-expiry from a stalled devnet"
 fi
 
-# Pinned diagnostic. After the #1054 fix, the per-slot upper-bound gate in
-# try_forge_block_at fires BEFORE the VRF leader check and skips forging once
-# expired (matching Haskell's HotKey poison-once-then-short-circuit), logging
-# `TraceNodeCannotForge: KES key expired` at WARN. That gate short-circuits
-# before forge_block is ever called, so the OLDER
-# `TraceForgeStateUpdateError: block forging failed: KES key expired` wrapper
-# (forge.rs bail -> node/mod.rs Err(e), only reachable when dugite-bp was
-# VRF-elected leader at/after expiry) no longer fires. Match EITHER form so
-# the assertion holds both before and after the fix: the anchored phrase
-# `KES key expired` appears in both.
+# Pinned diagnostic: once the key has expired, the leadership check says
+# `TraceNodeCannotForge: KES key expired`, at once and then now and again. How
+# often, and at which level, is not asked: the phrase must be there.
 KES_EXPIRED_PATTERN='KES key expired'
 if expect_log_errors "$LD_LOGS/dugite-bp.log" "$MARK_DBP" "$KES_EXPIRED_PATTERN"; then
     ok "dugite-bp.log carries the KES-expiry diagnostic"
@@ -484,7 +482,7 @@ step_row "3-future-period-opcert" "$F0"
 
 # ============================================================ STEP 4 =========
 F0=$FAILURES
-step "4. counter over-increment (+2 from last-used) — dugite forging must be REJECTED by Haskell"
+step "4. counter over-increment (+2 from last-used) — dugite-bp must refuse its own blocks, as cardano-node does"
 CUR_P4=$(cur_period)
 cp "$LD_KEYS/pool1/opcert.counter" "$WORK/p1.counter.step4"
 if issue_pool1_opcert "$CUR_P4" "$WORK/p1.counter.step4" \
@@ -495,36 +493,109 @@ if issue_pool1_opcert "$CUR_P4" "$WORK/p1.counter.step4" \
     MARK_DBP=$(log_mark "$LD_LOGS/dugite-bp.log")
     MARK_ARB=$(log_mark "$LD_LOGS/cardano-arbiter.log")
     MARK_CBP=$(log_mark "$LD_LOGS/cardano-bp.log")
+    MARK_REL=$(log_mark "$LD_LOGS/dugite-relay.log")
     restart_dugite_bp_with_creds "$WORK/p1-over.kes.skey" "$WORK/p1-over.opcert.cert"
+    MARK_RUN=$(log_mark "$LD_LOGS/dugite-bp.log") # past the connections its stop ended
     if [ -S "$LD_DUGITE_BP_SOCK" ]; then
         ok "dugite-bp restarted with the over-incremented opcert"
-        ADOPTED=0
-        ADOPTED_HASH=""
-        FORGED_HASHES=""
+        # cardano-node puts its own block through the ChainDB like any other: chain
+        # selection refuses it, the forge reports ForgedInvalidBlock, and the node
+        # stays where it was. So dugite-bp must refuse every one of these blocks
+        # itself, keep the network's tip and its peer, and announce nothing.
+        SETTLED=0; D_TIPS=""; T_SAME=0; T_NEAR=0; T_BAD=0; T_UNREAD=0; P_OK=0; P_LOST=0; P_UNREAD=0
         for _ in $(seq 1 30); do
             sleep 5
-            FORGED_HASHES=$(forged_hashes_since "$MARK_DBP")
-            [ -z "$FORGED_HASHES" ] && continue
-            AH=$(tip_field "$LD_CARDANO_ARBITER_SOCK" .hash)
+            N_BEFORE=$(tip_field "$LD_CARDANO_ARBITER_SOCK" '"\(.hash) \(.block)"')
+            D_TIP=$(tip_field "$LD_DUGITE_BP_SOCK" '"\(.hash) \(.block)"')
+            N_AFTER=$(tip_field "$LD_CARDANO_ARBITER_SOCK" '"\(.hash) \(.block)"')
+            PEERS=$(metric_value "$LD_DUGITE_BP_METRICS_PORT" dugite_peers_connected)
+            V=$(tip_verdict "$(forged_hashes_since "$MARK_DBP")" "$D_TIP" "$N_BEFORE" "$N_AFTER")
+            # After the restart it first has to connect and fetch.
+            if [ "$SETTLED" -eq 0 ] && [ "$V" = same ] && [ "${PEERS:-0}" -gt 0 ]; then
+                SETTLED=1
+            fi
+            [ "$V" = own ] && note "dugite-bp's tip is a block of its own: $D_TIP (the network's: $N_AFTER)"
+            if [ "$SETTLED" -eq 0 ]; then
+                [ "$V" = own ] && T_BAD=$((T_BAD + 1))
+                continue
+            fi
+            [ "$V" = unread ] || D_TIPS="$D_TIPS${D_TIP%% *}"$'\n'
+            case "$V" in
+                same)   T_SAME=$((T_SAME + 1)) ;;
+                near)   T_NEAR=$((T_NEAR + 1)) ;;
+                unread) T_UNREAD=$((T_UNREAD + 1)) ;;
+                away)   T_BAD=$((T_BAD + 1)); note "dugite-bp's tip is away from the network's: $D_TIP against $N_AFTER" ;;
+                own)    T_BAD=$((T_BAD + 1)) ;;
+            esac
+            case "$PEERS" in ''|*[!0-9]*) P_UNREAD=$((P_UNREAD + 1)) ;; 0) P_LOST=$((P_LOST + 1)) ;; *) P_OK=$((P_OK + 1)) ;; esac
+        done
+        sleep 2 # the verdict on a block forged at the last moment
+        VERDICTS=$(own_block_verdicts "$LD_LOGS/dugite-bp.log" "$MARK_DBP")
+        printf '%s\n' "$VERDICTS" > "$EVIDENCE_DIR/step4-own-blocks.txt"
+        FORGED_HASHES=$(awk 'NF{print $2}' <<<"$VERDICTS")
+        N_FORGED=$(awk 'NF{c++} END{print c+0}' <<<"$VERDICTS")
+        N_REFUSED=$(awk '$3=="counter"{c++} END{print c+0}' <<<"$VERDICTS")
+        note "blocks with the wrong counter: $N_FORGED, by verdict: $(awk 'NF{print $3}' <<<"$VERDICTS" | sort | uniq -c | tr -s ' \n' ' ')"
+        if [ "$N_FORGED" -eq 0 ]; then
+            inconc "dugite-bp forged no block with the over-incremented opcert — nothing was refused because nothing was made; run the round again"
+        elif [ "$N_REFUSED" -eq "$N_FORGED" ]; then
+            ok "dugite-bp reported TraceForgedInvalidBlock for its counter for each of the $N_FORGED blocks and adopted none"
+        else
+            bad "dugite-bp did not refuse $((N_FORGED - N_REFUSED)) of its $N_FORGED blocks for their counter (see step4-own-blocks.txt)"
+        fi
+
+        # By hash: every tip dugite-bp showed has to be one the arbiter had as its
+        # own tip, before or after. The height only tells a node that stands still.
+        ARB_TIPS=$(cardano_adopted "$LD_LOGS/cardano-arbiter.log" 0)
+        T_FOREIGN=$(awk 'NR==FNR { net[$1]; next } NF && !($1 in net) { c++ } END { print c+0 }' \
+            <(printf '%s\n' "$ARB_TIPS") <(printf '%s' "$D_TIPS"))
+        [ "$T_FOREIGN" -eq 0 ] || bad "$T_FOREIGN sampled tip(s) of dugite-bp were never the arbiter's tip"
+
+        if [ "$SETTLED" -eq 0 ] && [ "$T_BAD" -eq 0 ]; then
+            inconc "dugite-bp never had the network's tip and a peer after the restart, so staying there was not measured"
+        elif [ "$T_BAD" -gt 0 ] || [ "$SETTLED" -eq 0 ]; then
+            bad "dugite-bp left the network's chain: $T_BAD sample(s) on its own block or more than 2 blocks away (same tip $T_SAME, within 2 blocks $T_NEAR)"
+        elif [ "$T_FOREIGN" -gt 0 ]; then
+            : # reported above
+        elif [ "$T_SAME" -eq 0 ] || [ "$T_UNREAD" -gt 3 ]; then
+            inconc "too few tips read: same $T_SAME, near $T_NEAR, unread $T_UNREAD"
+        else
+            ok "dugite-bp stayed on the network's tip: same hash $T_SAME, a hash the arbiter had up to 2 blocks earlier or later $T_NEAR, unread $T_UNREAD"
+        fi
+
+        # A peer ends the connection over such a header, so no refusal means none was sent.
+        REFUSED_ARB=$(count_matching_since 'CounterOverIncrementedOCERT' "$LD_LOGS/cardano-arbiter.log" "$MARK_ARB")
+        REFUSED_CBP=$(count_matching_since 'CounterOverIncrementedOCERT' "$LD_LOGS/cardano-bp.log" "$MARK_CBP")
+        REFUSED_REL=$(count_matching_since 'CounterOverIncrementedOCERT' "$LD_LOGS/dugite-relay.log" "$MARK_REL")
+        if [ "$((REFUSED_ARB + REFUSED_CBP + REFUSED_REL))" -gt 0 ]; then
+            bad "peers got and refused a block with the wrong counter: arbiter $REFUSED_ARB, cardano-bp $REFUSED_CBP, dugite-relay $REFUSED_REL refusal(s)"
+        elif [ "$N_FORGED" -gt 0 ]; then
+            ok "no peer had to refuse a block with the wrong counter"
+        fi
+        ENDED=$(count_matching_since 'shutting down peer connection' "$LD_LOGS/dugite-bp.log" "$MARK_RUN")
+        if [ "$ENDED" -gt 0 ]; then
+            bad "$ENDED connection(s) of dugite-bp ended in this step"
+        elif [ "$P_LOST" -gt 0 ]; then
+            bad "dugite-bp was without a peer in $P_LOST sample(s)"
+        elif [ "$P_OK" -eq 0 ] || [ "$P_UNREAD" -gt 3 ]; then
+            inconc "dugite-bp's peers were not measured: $P_OK sample(s) read, $P_UNREAD unread"
+        else
+            ok "dugite-bp kept its connection and had a peer in all $P_OK samples read ($P_UNREAD unread)"
+        fi
+
+        # The wedge itself: a cardano-node that took one of these blocks.
+        TAKEN=""
+        for l in cardano-arbiter:"$MARK_ARB" cardano-bp:"$MARK_CBP"; do
+            TIPS=$(cardano_adopted "$LD_LOGS/${l%%:*}.log" "${l##*:}")
+            [ -n "$TIPS" ] || inconc "${l%%:*} adopted no block at all in this step, so its refusals prove nothing"
             for h in $FORGED_HASHES; do
-                if [ "$AH" = "$h" ]; then ADOPTED=1; ADOPTED_HASH="$h"; break 2; fi
+                grep -qFx "$h" <<<"$TIPS" && TAKEN="$TAKEN ${l%%:*}:$h"
             done
         done
-        if [ -z "$FORGED_HASHES" ]; then
-            ok "dugite-bp did not forge with the over-incremented opcert (detail=did-not-forge — conservative; the receiving-side reject was never exercised this run)"
-            note "did-not-forge is weaker evidence than forged-and-rejected; a longer KES_OBS_WINDOW or a re-run raises the odds of a VRF-elected slot"
-        else
-            note "dugite-bp forged $(printf '%s\n' "$FORGED_HASHES" | wc -l | tr -d '[:space:]') block(s) with the over-incremented opcert: $(printf '%s ' $FORGED_HASHES)"
-            if [ "$ADOPTED" -eq 1 ]; then
-                bad "WEDGE: the arbiter ADOPTED dugite-forged block $ADOPTED_HASH with an over-incremented opcert counter — dugite accepted its own header that a Haskell peer would reject"
-            else
-                ok "forged-and-rejected: the arbiter never adopted any of dugite-bp's over-incremented-counter blocks"
-            fi
-            INVALID_ARB=$(count_matching_since "$LOG_ERROR_PATTERN" "$LD_LOGS/cardano-arbiter.log" "$MARK_ARB")
-            INVALID_CBP=$(count_matching_since "$LOG_ERROR_PATTERN" "$LD_LOGS/cardano-bp.log" "$MARK_CBP")
-            note "invalid-block-class lines since mark (new-tracer + legacy namespaces): arbiter=$INVALID_ARB cardano-bp=$INVALID_CBP"
-            COUNTER_HINT=$(count_matching_since '[Cc]ounter' "$LD_LOGS/cardano-arbiter.log" "$MARK_ARB")
-            note "arbiter log lines mentioning 'counter' since mark: $COUNTER_HINT (best-effort detail only — not required for the verdict above)"
+        if [ -n "$TAKEN" ]; then
+            bad "WEDGE: cardano-node adopted a block with the over-incremented counter:$TAKEN"
+        elif [ "$N_FORGED" -gt 0 ]; then
+            ok "neither cardano-node adopted any of the $N_FORGED blocks"
         fi
     else
         bad "dugite-bp socket not up after the over-incremented-counter restart"
@@ -536,38 +607,45 @@ step_row "4-counter-over-increment" "$F0"
 
 # ============================================================ STEP 5 =========
 F0=$FAILURES
-step "5. valid rotation (+1 from last-used) — forging resumes, arbiter adopts"
+step "5. valid rotation (+1 from last-used) — forging resumes, cardano-bp adopts"
 CUR_P5=$(cur_period)
 if issue_pool1_opcert "$CUR_P5" "$LD_KEYS/pool1/opcert.counter" \
         "$WORK/p1-final.kes.skey" "$WORK/p1-final.kes.vkey" "$WORK/p1-final.opcert.cert"; then
     ok "issued a valid +1 opcert (counter = last-chain-used + 1) at current period $CUR_P5 — the ONLY issuance in this round against the real counter file"
     MARK_DBP=$(log_mark "$LD_LOGS/dugite-bp.log")
+    MARK_CBP=$(log_mark "$LD_LOGS/cardano-bp.log")
+    MARK_ARB=$(log_mark "$LD_LOGS/cardano-arbiter.log")
     restart_dugite_bp_with_creds "$WORK/p1-final.kes.skey" "$WORK/p1-final.opcert.cert"
     if [ -S "$LD_DUGITE_BP_SOCK" ]; then
         ok "dugite-bp restarted with the valid rotation opcert"
-        ADOPTED=0
-        ADOPTED_HASH=""
+        NEXT=""; FIRST_IN=""
         for _ in $(seq 1 36); do
             sleep 5
-            NEW_HASHES=$(forged_hashes_since "$MARK_DBP")
+            NEW_HASHES=$(own_block_verdicts "$LD_LOGS/dugite-bp.log" "$MARK_DBP" | awk '{print $2}')
             [ -z "$NEW_HASHES" ] && continue
-            AH=$(tip_field "$LD_CARDANO_ARBITER_SOCK" .hash)
+            NEXT=$(awk 'NR==1{print}' <<<"$NEW_HASHES")
+            TIPS=$(cardano_adopted "$LD_LOGS/cardano-bp.log" "$MARK_CBP")
+            n=0
             for h in $NEW_HASHES; do
-                if [ "$AH" = "$h" ]; then ADOPTED=1; ADOPTED_HASH="$h"; break 2; fi
+                n=$((n + 1))
+                if grep -qFx "$h" <<<"$TIPS"; then FIRST_IN="$h"; break 2; fi
             done
         done
-        if [ "$ADOPTED" -eq 1 ]; then
-            ok "forging resumed and the arbiter adopted dugite-bp block $ADOPTED_HASH within 180s"
-            # RED-PROOF: this is the SAME "did the arbiter adopt hash X"
-            # detector step 4 uses in the negative direction. A positive hit
-            # here proves the detector can return true at all — if it could
-            # never fire (wrong jq field, wrong socket, hash-format mismatch),
-            # step 4's "arbiter did NOT adopt" verdict would be vacuously true
-            # rather than a real observation.
-            ok "RED-PROOF: the adopted-hash detector fired here — proves step 4's 'arbiter did NOT adopt' check is a real negative, not a detector that can never fire"
+        # A block can lose its height to cardano-bp's, so the first that cardano-bp
+        # adopts counts; its place among the forged ones is said.
+        if [ -n "$FIRST_IN" ]; then
+            ok "forging resumed: cardano-bp adopted dugite-bp's block $FIRST_IN, number $n after the rotation"
+            [ "$FIRST_IN" = "$NEXT" ] || note "$((n - 1)) block(s) before it were not adopted by cardano-bp: compare their heights and VRF values"
+            # RED-PROOF: the same reader of cardano-node's log as in step 4, where it
+            # found none of the blocks. A hit here shows that it can find one.
+            ok "RED-PROOF: the adopted-hash reader fired here, so step 4's 'adopted none' is a real negative"
+        elif [ -z "$NEXT" ]; then
+            bad "dugite-bp forged no block within 180s of the valid rotation"
         else
-            bad "forging did not resume / arbiter did not adopt a dugite-bp block within 180s of the valid rotation"
+            bad "cardano-bp adopted none of dugite-bp's blocks within 180s of the valid rotation"
         fi
+        REFUSED5=$(count_matching_since 'IncrementedOCERT|CounterTooSmallOCERT' "$LD_LOGS/cardano-arbiter.log" "$MARK_ARB")
+        [ "$REFUSED5" -eq 0 ] || bad "the arbiter refused $REFUSED5 header(s) for their counter after the valid rotation"
     else
         bad "dugite-bp socket not up after the valid-rotation restart"
     fi
