@@ -7,6 +7,7 @@
 //! - Layer 4: Connection Manager (lifecycle, peer management)
 
 pub mod accept;
+pub mod address;
 pub mod cbor_limits;
 pub mod codec;
 pub mod error;

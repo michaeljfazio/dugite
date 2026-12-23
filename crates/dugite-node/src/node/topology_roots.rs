@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
+use dugite_network::address::canonical;
 use dugite_network::peer::discovery::{resolve_with_srv, DnsResolver};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -35,7 +36,7 @@ struct State {
 impl State {
     fn addrs(&self, address: &str, port: u16) -> Vec<SocketAddr> {
         match address.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Ok(ip) => vec![canonical(SocketAddr::new(ip, port))],
             Err(_) => self
                 .resolved
                 .get(&(address.to_string(), port))
@@ -120,7 +121,8 @@ impl TopologyRoots {
             .await;
         {
             let mut state = self.write();
-            for ((address, port), mut addrs) in answers {
+            for ((address, port), addrs) in answers {
+                let mut addrs: Vec<_> = addrs.into_iter().map(canonical).collect();
                 // The servers of a name rotate its records: no change of a group.
                 addrs.sort_unstable();
                 if !addrs.is_empty() {
