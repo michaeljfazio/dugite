@@ -665,6 +665,130 @@ async fn capacity_follows_the_ledger_parameters_across_apply_and_rollback() {
     );
 }
 
+/// A ledger in epoch 4 with `slots_left` slots of it after its tip. The boundary adopts `next`.
+fn ledger_before_a_boundary(
+    p: &ProtocolParameters,
+    next: &ProtocolParameters,
+    slots_left: u64,
+) -> LedgerState {
+    use dugite_primitives::block::Point;
+    use dugite_primitives::time::{EpochNo, SlotNo};
+    let mut ls = ledger_with_funds(2, 0, 0, p);
+    ls.epoch = EpochNo(4);
+    ls.tip.point = Point::Specific(
+        SlotNo(ls.first_slot_of_epoch(5) - 1 - slots_left),
+        Hash32::from_bytes([0x44; 32]),
+    );
+    Arc::make_mut(&mut ls.gov.governance).future_pparams =
+        dugite_ledger::state::FuturePParams::DefinitePParamsUpdate(Box::new(next.clone()));
+    ls
+}
+
+/// The capacity is that of the ledger ticked to the slot after the tip's. With the tip in the
+/// last slot of an epoch whose boundary changes the block limits, every place that computes it
+/// has the new one: the node's refresh, the judgement of a submitted tx and the pass after a
+/// rollback. One slot earlier all have the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_capacity_is_that_of_the_next_slot() {
+    let p = params();
+    let mut next = p.clone();
+    next.max_block_body_size = 70_000;
+    next.max_block_ex_units.mem = 40_000_000;
+    let capacity = |pp: &ProtocolParameters| {
+        dugite_mempool::capacity::compute_mempool_capacity(
+            dugite_mempool::capacity::block_capacity(pp, Era::Conway),
+            None,
+        )
+    };
+    assert_ne!(capacity(&p), capacity(&next));
+    let mut h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    h.bootstrap(Era::Conway, 10).await;
+    let shape = Shape {
+        fee: 1_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+
+    for (slots_left, expected) in [(1, capacity(&p)), (0, capacity(&next))] {
+        let ledger = || ledger_before_a_boundary(&p, &next, slots_left);
+
+        let refreshed = {
+            let mut ls = h.node.ledger_state.write().await;
+            let kept = std::mem::replace(&mut *ls, ledger());
+            drop(ls);
+            h.node.refresh_mempool_capacity().await;
+            *h.node.ledger_state.write().await = kept;
+            h.node.mempool.capacity_measure()
+        };
+        assert_eq!(refreshed, expected, "refreshed, {slots_left} slots left");
+
+        let f = fixture(ledger());
+        let charge = f
+            .validator
+            .validate_tx_for_mempool(CONWAY, &tx_bytes(0, shape, &p))
+            .expect("valid");
+        let judged = charge.capacity.expect("the judged capacity");
+        assert_eq!(
+            (judged.bytes, judged.ex_mem),
+            (expected.bytes, expected.ex_mem),
+            "judged, {slots_left} slots left"
+        );
+
+        let ls = ledger();
+        let slot = super::forge_snapshot::mempool_slot(&ls.tip.point).0;
+        let window = f.mempool.begin_sync().await;
+        super::forge_snapshot::revalidate_pool_after_rollback(
+            &f.mempool,
+            &window,
+            &ls,
+            Era::Conway,
+            slot,
+            &f.validator.slot_config,
+            false,
+        );
+        drop(window);
+        assert_eq!(
+            f.mempool.capacity_measure(),
+            expected,
+            "after a rollback, {slots_left} slots left"
+        );
+    }
+}
+
+/// A tx is measured under the parameters that its capacity comes from. In the last slot of an
+/// epoch whose boundary lowers both ExUnits limits below what the tx declares, it is refused
+/// for its own size. Measured under the old limit it would find a pool that can never hold it,
+/// and wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_is_measured_under_the_parameters_of_the_next_slot() {
+    let p = params();
+    let mut next = p.clone();
+    next.max_tx_ex_units.mem = 1_000_000;
+    next.max_block_ex_units.mem = 2_000_000;
+    let bytes = tx_bytes(
+        0,
+        Shape {
+            fee: 3_000_000,
+            ex_units: Some(MAX_TX_UNITS),
+            reference_inputs: 0,
+            datum_len: 0,
+        },
+        &p,
+    );
+    let one_earlier = fixture(ledger_before_a_boundary(&p, &next, 1));
+    one_earlier.submit_n2c(&bytes).expect("the old limits hold");
+
+    let f = fixture(ledger_before_a_boundary(&p, &next, 0));
+    let refused = f.validator.validate_tx_for_mempool(CONWAY, &bytes);
+    assert!(
+        matches!(&refused, Err(TxValidationError::ExUnitsExceeded { .. })),
+        "{refused:?}"
+    );
+}
+
 /// The byte measure is `sizeTxF`, not the wire length: a tx whose `sizeTxF` is exactly
 /// `maxTxSize` is admitted (`MaxTxSizeUTxO` is `sizeTxF > maxTxSize`), and it is charged
 /// `sizeTxF + 4` (`txInBlockSize`). Measuring the wire length refused it as one byte too large

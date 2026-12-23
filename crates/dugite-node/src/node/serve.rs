@@ -1340,9 +1340,9 @@ impl LedgerTxValidator {
         // `NoRoom` and the submitter waits.
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
-            let pp = &ledger.epochs.protocol_params;
-            // The measure and the capacity come from ONE snapshot: the parameters this read
-            // guard holds, and the era derived under it (the lock order is ledger, then era
+            // The measure and the capacity come from ONE snapshot: the parameters of the ledger
+            // this read guard holds, ticked to the mempool's slot as the state that Haskell
+            // measures in is, and the era derived under it (the lock order is ledger, then era
             // history, as sync.rs takes them). Haskell writes `isLedgerState` and `isCapacity`
             // together at sync (`Mempool/Impl/Common.hs` L512) and `tryAddTx` reads both from
             // one state (`Update.hs` L209, L423-425), so a tx within the per-tx limits never
@@ -1356,6 +1356,9 @@ impl LedgerTxValidator {
             // `Mempool::add_tx_measured_judged`.)
             let snapshot_era =
                 tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+            let (params, snapshot_era) =
+                super::forge_snapshot::mempool_params(&ledger, snapshot_era);
+            let pp = &params;
             let capacity = mempool.capacity_for(pp, snapshot_era);
             let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
                 dugite_tx_admission::rejection_from_validation_errors(
