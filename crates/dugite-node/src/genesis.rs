@@ -1087,7 +1087,22 @@ impl ShelleyGenesis {
                  being considered stable. Expected a positive value (mainnet uses 2160)."
             );
         }
+        self.system_start_time()?;
         Ok(())
+    }
+
+    /// `systemStart` as a time. Every slot's time counts from it, so a genesis
+    /// where it is not one is refused, as cardano-node's parser does
+    /// (`sgSystemStart :: UTCTime`).
+    pub fn system_start_time(&self) -> Result<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(&self.system_start)
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .with_context(|| {
+                format!(
+                    "Invalid Shelley genesis: systemStart {:?} is not a time",
+                    self.system_start
+                )
+            })
     }
 
     /// Load the Shelley genesis and compute its Blake2b-256 hash.
@@ -4484,6 +4499,16 @@ mod tests {
             genesis.validate().is_ok(),
             "Valid genesis should pass validate()"
         );
+    }
+
+    /// The slots would have no times, and the check of a header against the clock
+    /// would be off.
+    #[test]
+    fn a_system_start_that_is_not_a_time_is_refused() {
+        let mut genesis = make_valid_shelley_genesis();
+        genesis.system_start = "October 25th, 2022".to_string();
+        let msg = genesis.validate().unwrap_err().to_string();
+        assert!(msg.contains("systemStart"), "{msg}");
     }
 
     #[test]

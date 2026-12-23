@@ -734,10 +734,33 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         ("fork_too_deep", 4),
         ("no_more_intersection", 1),
         ("rolled_back_past_intersection", 7),
+        ("own_chain_stalled", 0),
     ] {
         let line =
             format!("dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n");
         assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+/// Each way a session ends without a failure has a count of its own.
+#[test]
+fn every_end_of_a_session_is_counted() {
+    use ChainSyncClientResult::*;
+    let ends = [
+        AskedToTerminate,
+        ForkTooDeep,
+        NoMoreIntersection,
+        RolledBackPastIntersection,
+        OwnChainStalled,
+    ];
+    let metrics = crate::metrics::NodeMetrics::new();
+    for (n, end) in ends.into_iter().enumerate() {
+        for _ in 0..=n {
+            metrics.record_chainsync_session_ended(end);
+        }
+    }
+    for (n, end) in ends.into_iter().enumerate() {
+        assert_eq!(metrics.chainsync_sessions_ended(end), n as u64 + 1);
     }
 }
 

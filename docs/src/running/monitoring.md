@@ -284,6 +284,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
 | `dugite_header_check_states_skipped_total` | Header states of peer chains that were not compared, because the ledger was more than k blocks past them |
 | `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
+| `dugite_chainsync_own_chain_stalled_total` | ChainSync sessions ended, without blaming the peer, because our own chain did not move for 300 s while one of the peer's headers waited for it |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |
@@ -308,7 +309,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |
-| `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
+| `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. `own_chain_stalled`: its next header could not be judged, because our own chain did not move for five minutes; look for the reason in this node, not at the peer. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
 
 ### Gauges
 

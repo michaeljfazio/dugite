@@ -52,6 +52,7 @@ use arc_swap::ArcSwapOption;
 use tracing::{debug, warn};
 
 use dugite_consensus::praos::{ConsensusError, OuroborosPraos};
+use dugite_consensus::EraHistory;
 use dugite_ledger::state::header_state::{
     HeaderClock, HeaderHistory, HeaderMark, HeaderTip, HeaderViews, ViewLookup,
 };
@@ -59,7 +60,7 @@ use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::{EpochNo, SlotNo};
+use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
 
 use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, Prepared, Wait,
@@ -71,6 +72,10 @@ pub(super) const QUEUE: usize = 256;
 /// Headers of one session whose results are kept until our ledger gets to their
 /// blocks: more than a peer can be ahead of it on an honest chain (`3k/f` slots).
 pub(super) const HELD: usize = 8_192;
+
+/// Headers the ledger refused before a session brought them that are remembered.
+/// Each cost its sender a block the ledger had to look at.
+const REFUSED_EARLY: usize = 1_024;
 
 /// Our own chain, as far as judging a header needs it.
 struct OwnChain {
@@ -160,6 +165,22 @@ impl Entry {
 
 type Verdicts = HashMap<HeaderId, Entry>;
 
+/// The headers the ledger refused while no session held them, the oldest first.
+#[derive(Default)]
+struct RefusedEarly(VecDeque<HeaderId>);
+
+impl RefusedEarly {
+    fn add(&mut self, id: HeaderId) {
+        if self.0.contains(&id) {
+            return;
+        }
+        if self.0.len() == REFUSED_EARLY {
+            self.0.pop_front();
+        }
+        self.0.push_back(id);
+    }
+}
+
 struct Job {
     id: HeaderId,
     slot: SlotNo,
@@ -196,12 +217,23 @@ enum Unmeasured {
 struct Shared {
     own: ArcSwapOption<OwnChain>,
     verdicts: parking_lot::Mutex<Verdicts>,
+    /// Locked after `verdicts`, and only while that is held.
+    refused_early: parking_lot::Mutex<RefusedEarly>,
     metrics: Arc<NodeMetrics>,
 }
 
 pub(crate) struct HeaderShadow {
     shared: Arc<Shared>,
     queue: OnceLock<SyncSender<Job>>,
+    /// Marked changed by every [`Self::publish`].
+    changed: tokio::sync::watch::Sender<()>,
+    slot_times: Option<SlotTimes>,
+}
+
+/// What gives a slot its time.
+pub(crate) struct SlotTimes {
+    pub era_history: Arc<tokio::sync::RwLock<EraHistory>>,
+    pub system_start: SystemStart,
 }
 
 fn count(counter: &AtomicU64, by: usize) {
@@ -218,12 +250,20 @@ impl Shared {
             slot,
             accepted: false,
             refused: None,
-            ledger: self
+            ledger: if self
                 .own
                 .load()
                 .as_ref()
                 .is_some_and(|own| own.applied(&id, slot))
-                .then_some(Ledger::Applied),
+            {
+                Some(Ledger::Applied)
+            } else {
+                self.refused_early
+                    .lock()
+                    .0
+                    .contains(&id)
+                    .then_some(Ledger::Refused)
+            },
             confirmed: false,
             alarmed: false,
             holders: 0,
@@ -301,10 +341,24 @@ impl HeaderShadow {
             shared: Arc::new(Shared {
                 own: ArcSwapOption::empty(),
                 verdicts: parking_lot::Mutex::default(),
+                refused_early: parking_lot::Mutex::default(),
                 metrics,
             }),
             queue: OnceLock::new(),
+            changed: tokio::sync::watch::Sender::new(()),
+            slot_times: None,
         }
+    }
+
+    /// Without the times no header is held to our clock: only a node without a
+    /// Shelley genesis, and tests.
+    pub(crate) fn with_slot_times(mut self, times: Option<SlotTimes>) -> Self {
+        self.slot_times = times;
+        self
+    }
+
+    pub(crate) fn slot_times(&self) -> Option<&SlotTimes> {
+        self.slot_times.as_ref()
     }
 
     /// Our ledger has a new tip, after a block or a rollback. Called with the
@@ -346,6 +400,7 @@ impl HeaderShadow {
             views,
         });
         self.shared.own.store(Some(Arc::clone(&own)));
+        self.changed.send_replace(());
         let mut verdicts = self.shared.verdicts.lock();
         if verdicts.is_empty() {
             return;
@@ -372,9 +427,12 @@ impl HeaderShadow {
             return;
         }
         let id = (hash, era);
-        if let Some(entry) = self.shared.verdicts.lock().get_mut(&id) {
+        let mut verdicts = self.shared.verdicts.lock();
+        if let Some(entry) = verdicts.get_mut(&id) {
             entry.ledger = Some(Ledger::Refused);
             entry.settle(&id, &self.shared.metrics);
+        } else {
+            self.shared.refused_early.lock().add(id);
         }
     }
 
@@ -421,6 +479,19 @@ impl HeaderShadow {
         }
     }
 
+    /// Whether a header in `epoch` on our own chain can be judged.
+    #[cfg(test)]
+    pub(super) fn has_view(&self, epoch: u64) -> bool {
+        let own = self.shared.own.load_full();
+        own.is_some_and(|own| own.era_of(EpochNo(epoch)).is_some())
+    }
+
+    /// Tell the sessions of a change without one.
+    #[cfg(test)]
+    pub(super) fn touch(&self) {
+        self.changed.send_replace(());
+    }
+
     /// The number of headers whose results are kept.
     #[cfg(test)]
     pub(super) fn kept(&self) -> usize {
@@ -463,6 +534,27 @@ pub(crate) struct PeerShadow {
     held: VecDeque<HeaderId>,
 }
 
+/// Why it is not known where a peer's chain stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unplaced {
+    /// Our ledger has shown nothing yet.
+    NoOwnChain,
+    /// The header state at the peer's last point is not known.
+    NoState,
+}
+
+/// Where a peer's next header stands, against our own chain as it is now.
+pub(crate) struct Standing {
+    /// The last block the two chains share. `None` for Origin.
+    pub intersection: Option<SlotNo>,
+    /// The era the slot is in, or why it is not known yet. The inner `None`: our
+    /// own chain is empty.
+    pub era: Result<Option<Era>, Wait>,
+    /// The two tips. The peer's is the header before this one.
+    pub ours: Option<HeaderTip>,
+    pub theirs: Option<HeaderTip>,
+}
+
 /// A header off the wire.
 pub(crate) struct WireHeader<'a> {
     pub tip: HeaderTip,
@@ -473,7 +565,7 @@ pub(crate) struct WireHeader<'a> {
 
 /// `[era, #6.24(header)]`: the era, and the length of the header, which is 0 for
 /// Byron's other wrapper. `None` when it is not a header's.
-fn era_and_size(wrapped: &[u8]) -> Option<(Era, u64)> {
+pub(crate) fn era_and_size(wrapped: &[u8]) -> Option<(Era, u64)> {
     let mut d = minicbor::Decoder::new(wrapped);
     d.array().ok()?;
     let era = match d.u64().ok()? {
@@ -540,6 +632,54 @@ impl PeerShadow {
         }
     }
 
+    /// Changes of our own chain, as far as [`Self::standing`] shows it.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shadow.changed.subscribe()
+    }
+
+    pub(crate) fn shadow(&self) -> &HeaderShadow {
+        &self.shadow
+    }
+
+    /// Our own chain as it is now, and where the peer's leaves it
+    /// (`intersectsWithCurrentChain`).
+    fn meet(&mut self) -> Result<(Arc<OwnChain>, HeaderMark), Unplaced> {
+        let own = self
+            .shadow
+            .shared
+            .own
+            .load_full()
+            .ok_or(Unplaced::NoOwnChain)?;
+        self.check_assumed(&own);
+        if self.chain.is_none() {
+            self.start_again(&own);
+        }
+        let intersection = self
+            .chain
+            .as_ref()
+            .and_then(|c| c.intersection(&own.history))
+            .ok_or(Unplaced::NoState)?;
+        self.compare(&own, intersection);
+        Ok((own, intersection))
+    }
+
+    /// Where a next header at `slot` would stand.
+    pub(crate) fn standing(&mut self, slot: SlotNo) -> Result<Standing, Unplaced> {
+        let (own, intersection) = self.meet()?;
+        let parent = self.chain.as_ref().ok_or(Unplaced::NoState)?.current();
+        let from = Chain {
+            intersection,
+            parent,
+        };
+        Ok(Standing {
+            intersection: intersection.tip.map(|t| t.slot),
+            era: slot_view(&own.clock, &own.views, own.security_param, &from, slot)
+                .map(|(_, era)| era),
+            ours: own.history.current().tip(),
+            theirs: parent.tip(),
+        })
+    }
+
     /// The peer's next header.
     pub(crate) fn roll_forward(&mut self, arrived: &WireHeader<'_>) {
         let outcome = self.judge(arrived);
@@ -578,21 +718,9 @@ impl PeerShadow {
 
     fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
         use Outcome::Unmeasured as Not;
-        let Some(own) = self.shadow.shared.own.load_full() else {
+        let Ok((own, intersection)) = self.meet() else {
             return Not(Unmeasured::NoState);
         };
-        self.check_assumed(&own);
-        if self.chain.is_none() {
-            self.start_again(&own);
-        }
-        let Some(intersection) = self
-            .chain
-            .as_ref()
-            .and_then(|c| c.intersection(&own.history))
-        else {
-            return Not(Unmeasured::NoState);
-        };
-        self.compare(&own, intersection);
 
         let Some((era, size)) = era_and_size(arrived.wrapped) else {
             return Not(Unmeasured::Undecodable);
@@ -774,5 +902,84 @@ impl PeerShadow {
 impl Drop for PeerShadow {
     fn drop(&mut self) {
         self.shadow.shared.release(self.held.drain(..));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sessions can judge one header from different points of our chain, so an
+    /// accepted header can be refused as well. The refusal is an alarm when the
+    /// ledger applies the block, and the acceptance one when it refuses it: one
+    /// alarm a header, whichever comes first.
+    #[test]
+    fn a_header_both_accepted_and_refused_is_one_alarm() {
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let slot = SlotNo(7);
+        for ledger in [Ledger::Applied, Ledger::Refused] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let metrics = Arc::new(NodeMetrics::new());
+                let shadow = HeaderShadow::new(metrics.clone());
+                let id = (Hash32::from_bytes([9; 32]), Era::Conway);
+                let mut verdicts = shadow.shared.verdicts.lock();
+                let entry = shadow.shared.hold(&mut verdicts, id, slot);
+                for step in order {
+                    match step {
+                        0 => {
+                            entry.accepted = true;
+                            entry.settle(&id, &metrics);
+                        }
+                        1 => shadow.shared.refuse(
+                            peer,
+                            slot,
+                            &id,
+                            &ConsensusError::InvalidKesSignature,
+                            Some(&mut *entry),
+                        ),
+                        _ => {
+                            entry.ledger = Some(ledger);
+                            entry.settle(&id, &metrics);
+                        }
+                    }
+                }
+                let alarms = (
+                    metrics
+                        .header_check_false_refusals_total
+                        .load(Ordering::Relaxed),
+                    metrics.header_check_missed_total.load(Ordering::Relaxed),
+                );
+                let expected = if ledger == Ledger::Applied {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!(alarms, expected, "{ledger:?} {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_newest_early_refusals_are_remembered() {
+        let id = |n: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            (Hash32::from_bytes(hash), Era::Conway)
+        };
+        let mut early = RefusedEarly::default();
+        for n in 0..=REFUSED_EARLY {
+            early.add(id(n));
+            early.add(id(n));
+        }
+        assert_eq!(early.0.len(), REFUSED_EARLY);
+        assert!(!early.0.contains(&id(0)));
+        assert!(early.0.contains(&id(1)) && early.0.contains(&id(REFUSED_EARLY)));
     }
 }

@@ -1,0 +1,589 @@
+//! What a header waits for ([`super::header_wait`]): the forecast range of our own
+//! chain, and the time of its slot by the node's own genesis and era history.
+
+use std::future::{pending, Future};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use tokio_util::sync::CancellationToken;
+
+use super::connection_lifecycle::PendingHeader;
+use super::era_tag_tests::{Harness, EPOCH_LENGTH};
+use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
+use super::header_shadow::{HeaderShadow, PeerShadow};
+use super::header_shadow_tests::{at, chain, header_of, send, session, sibling, tagged};
+use super::header_wait::{wait_for_header, Gate, Tips, OWN_CHAIN_STALL};
+use super::vrf_output_tests::{conway_wire_header, signed_block};
+use crate::metrics::NodeMetrics;
+
+/// `3k/f` for the harness genesis, f = 1/2.
+const WINDOW: u64 = 6 * K;
+
+const READY: Gate = Gate::Ready {
+    due: Some(Era::Conway),
+};
+
+/// The wait for a header at `slot` that arrives now. Every slot of these tests has
+/// long begun.
+async fn wait(peer: &mut PeerShadow, slot: u64, cancel: &CancellationToken) -> Gate {
+    let addr = "127.0.0.1:1".parse().unwrap();
+    wait_for_header(
+        peer,
+        addr,
+        SlotNo(slot),
+        Utc::now(),
+        Utc::now,
+        None,
+        cancel,
+        pending(),
+    )
+    .await
+}
+
+/// Whether `wait` is over. One that has nothing to wait for is over at once.
+async fn over<F: Future + Unpin>(wait: &mut F) -> Option<F::Output> {
+    tokio::time::timeout(Duration::from_millis(300), wait)
+        .await
+        .ok()
+}
+
+/// A header past the forecast range waits, however often our chain moves, until it
+/// has moved far enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_past_the_forecast_range_waits_for_our_chain() {
+    let (mut h, tip, _) = node().await;
+    let _queue = h.node.header_shadow.without_thread();
+    let blocks = chain(&h, tip, 2, 12).await;
+    let far = tip.0 + 1 + WINDOW + 8;
+    let mut peer = session(&h, &at(tip));
+    for (_, header) in &blocks {
+        send(&mut peer, header);
+    }
+    let cancel = CancellationToken::new();
+    let mut waiting = Box::pin(wait(&mut peer, far, &cancel));
+    assert_eq!(over(&mut waiting).await, None);
+    for (waited, (block, header)) in blocks.iter().enumerate() {
+        h.deliver(block).await;
+        let ours = header_of(header);
+        assert_eq!(
+            h.ledger_tip_point().await,
+            at((ours.slot.0, ours.header_hash)),
+            "control: the block applies"
+        );
+        if far < ours.slot.0 + 1 + WINDOW {
+            assert_eq!(over(&mut waiting).await, Some(READY));
+            assert!(waited > 0, "control: it waited over a change of our chain");
+            return;
+        }
+        assert_eq!(over(&mut waiting).await, None, "our tip is {}", ours.slot.0);
+    }
+    panic!("our chain never got there");
+}
+
+/// The first slot past the range waits and the one before does not
+/// (`forecastFor`: `for < maxFor`), and the wait ends on a cancel or when the
+/// connection closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_ends_on_a_cancel_and_on_a_closed_connection() {
+    let (h, tip, _) = node().await;
+    let _queue = h.node.header_shadow.without_thread();
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &chain(&h, tip, 2, 1).await[0].1);
+    let end = tip.0 + 1 + WINDOW;
+    let cancel = CancellationToken::new();
+    assert_eq!(wait(&mut peer, end - 1, &cancel).await, READY);
+
+    let mut waiting = Box::pin(wait(&mut peer, end, &cancel));
+    assert_eq!(over(&mut waiting).await, None);
+    cancel.cancel();
+    assert_eq!(over(&mut waiting).await, Some(Gate::Cancelled));
+    drop(waiting);
+
+    // The channel of a connection, with a message the peer sent before it closed.
+    let (egress_tx, egress_rx) = tokio::sync::mpsc::channel(1);
+    let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(1);
+    let mut channel = dugite_network::MuxChannel::new(
+        2,
+        dugite_network::mux::Direction::InitiatorDir,
+        egress_tx,
+        ingress_rx,
+        1024,
+        Arc::default(),
+    );
+    ingress_tx.send(vec![0x80].into()).await.unwrap();
+    {
+        let cancel = CancellationToken::new();
+        let mut waiting = Box::pin(wait_for_header(
+            &mut peer,
+            "127.0.0.1:1".parse().unwrap(),
+            SlotNo(end),
+            Utc::now(),
+            Utc::now,
+            None,
+            &cancel,
+            channel.closed(),
+        ));
+        assert_eq!(over(&mut waiting).await, None);
+        drop(egress_rx);
+        assert_eq!(over(&mut waiting).await, Some(Gate::Closed));
+    }
+    assert_eq!(channel.recv().await.unwrap(), [0x80], "nothing was read");
+}
+
+/// `CandidateTooSparse`: a peer that has nothing for a whole forecast range after a
+/// chain that is not better than ours. One that is better waits, until ours has
+/// overtaken it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_with_nothing_better_does_not_wait() {
+    let (mut h, tip, _) = node().await;
+    let _queue = h.node.header_shadow.without_thread();
+    let ours = chain(&h, tip, 2, 2).await;
+    let end = tip.0 + 1 + WINDOW;
+    let cancel = CancellationToken::new();
+    // The peer is at our own tip.
+    let mut same = session(&h, &at(tip));
+    assert_eq!(wait(&mut same, end, &cancel).await, Gate::TooSparse);
+
+    let mut fork = session(&h, &at(tip));
+    send(&mut fork, &sibling(&ours[0].1, 1));
+    let mut waiting = Box::pin(wait(&mut fork, end, &cancel));
+    assert_eq!(over(&mut waiting).await, None, "one block more than ours");
+    h.deliver(&ours[0].0).await;
+    assert_eq!(over(&mut waiting).await, None, "as many as ours");
+    h.deliver(&ours[1].0).await;
+    assert_eq!(over(&mut waiting).await, Some(Gate::TooSparse));
+}
+
+/// Two different chains of one length: `preferCandidate` decides, with our tip first.
+/// Within five slots the lower VRF output is the better one, further apart neither is
+/// (`RestrictedVRFTiebreaker 5`). A peer that is no better than ours does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_is_decided_as_in_chain_selection() {
+    // Which of the blocks 2 on our first one is ours, and which the peer's.
+    for (ours, theirs) in [
+        ("early", "near"),
+        ("near", "early"),
+        ("early", "far"),
+        ("far", "early"),
+    ] {
+        let (mut h, tip, _) = node().await;
+        let _queue = h.node.header_shadow.without_thread();
+        let (early, _) = won_block(&h, CONWAY, tip.0 + 1, 2, tip.1).await;
+        let from = |name| match name {
+            "early" => early.0,
+            "near" => early.0 + 1,
+            _ => early.0 + 6,
+        };
+        let (our_point, our_block) = won_block(&h, CONWAY, from(ours), 2, tip.1).await;
+        let (their_point, their_block) = won_block(&h, CONWAY, from(theirs), 2, tip.1).await;
+        let apart = our_point.0.abs_diff(their_point.0);
+        let near = ours == "near" || theirs == "near";
+        assert!(
+            if near {
+                (1..=5).contains(&apart)
+            } else {
+                apart > 5
+            },
+            "control: {apart}"
+        );
+        h.deliver(&our_block).await;
+        assert_eq!(
+            h.ledger_tip_point().await,
+            at(our_point),
+            "control: it applies"
+        );
+        let [our_header, their_header] = [&our_block, &their_block].map(|b| conway_wire_header(b));
+        let output = |wrapped| header_of(wrapped).vrf_result.output;
+        let better = near && output(&their_header) < output(&our_header);
+
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let tips = Tips {
+            chain_db: h.node.chain_db.clone(),
+            candidates: Arc::default(),
+        };
+        let mut peer = session(&h, &at(tip));
+        send(&mut peer, &their_header);
+        // First without the peer's header: nothing decides, so it waits.
+        for (known, waits) in [(false, true), (true, better)] {
+            if known {
+                let header = PendingHeader {
+                    slot: their_point.0,
+                    hash: *their_point.1.as_bytes(),
+                    header_cbor: their_header.clone(),
+                    body_size: None,
+                    prev_hash: None,
+                };
+                let mut candidates = tips.candidates.write().await;
+                candidates.entry(addr).or_default().pending_headers = vec![header];
+            }
+            let cancel = CancellationToken::new();
+            let slot = SlotNo(tip.0 + 1 + WINDOW);
+            let mut waiting = Box::pin(wait_for_header(
+                &mut peer,
+                addr,
+                slot,
+                Utc::now(),
+                Utc::now,
+                Some(&tips),
+                &cancel,
+                pending(),
+            ));
+            let expected = (!waits).then_some(Gate::TooSparse);
+            assert_eq!(
+                over(&mut waiting).await,
+                expected,
+                "{ours}, {theirs}, {known}"
+            );
+        }
+    }
+}
+
+fn onset(h: &Harness, slot: u64) -> DateTime<Utc> {
+    let start = &h.node.shelley_genesis.as_ref().unwrap().system_start;
+    let start = DateTime::parse_from_rfc3339(start).unwrap();
+    start.with_timezone(&Utc) + chrono::Duration::seconds(slot as i64)
+}
+
+/// The node's own clock data: more than 2 s early is refused, less waits for the
+/// slot. The times reach further than the forecast range, to the next epoch
+/// boundary, and only past that the clock does not matter.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_header_is_refused_or_waits_for_its_slot() {
+    let (h, tip, _) = node().await;
+    let _queue = h.node.header_shadow.without_thread();
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &chain(&h, tip, 2, 1).await[0].1);
+    let ms = chrono::Duration::milliseconds;
+    let range_end = tip.0 + 1 + WINDOW;
+    let horizon = range_end.next_multiple_of(EPOCH_LENGTH);
+    assert!(range_end < horizon, "control");
+    let cancel = CancellationToken::new();
+    // `clock`: how early it is once the wait begins.
+    let mut arrive = async |slot: u64, early: i64, clock: i64| {
+        let onset = onset(&h, slot);
+        let mut waiting = Box::pin(wait_for_header(
+            &mut peer,
+            "127.0.0.1:1".parse().unwrap(),
+            SlotNo(slot),
+            onset - ms(early),
+            || onset - ms(clock),
+            None,
+            &cancel,
+            pending(),
+        ));
+        over(&mut waiting).await
+    };
+    let near = tip.0 + 20;
+    assert_eq!(arrive(near, 2_000, 50).await, Some(READY));
+    assert_eq!(
+        arrive(near, 2_000, 2_000).await,
+        None,
+        "until the slot begins"
+    );
+    let refused = Some(Gate::TooEarly { by: ms(2_001) });
+    assert_eq!(arrive(near, 2_001, 2_001).await, refused);
+    // Past the forecast range, with a time.
+    assert_eq!(arrive(range_end, 2_001, 2_001).await, refused);
+    assert_eq!(arrive(range_end, 0, 0).await, None);
+    assert_eq!(arrive(horizon - 1, 2_001, 2_001).await, refused);
+    // No time yet.
+    assert_eq!(arrive(horizon, 3_600_000, 3_600_000).await, None);
+}
+
+/// Without a state of ours there is nothing to judge by. The peer is not at fault:
+/// the session ends once our own chain has stood still for long enough, and any
+/// change starts that time again.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_our_own_state_ends_when_our_chain_stands_still() {
+    let shadow = Arc::new(HeaderShadow::new(Arc::new(NodeMetrics::new())));
+    let consensus = dugite_consensus::praos::OuroborosPraos::new(10);
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let mut peer = PeerShadow::new(shadow.clone(), &consensus, addr);
+    peer.anchor(&at((1, Hash32::ZERO)));
+    let cancel = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    let changed = OWN_CHAIN_STALL - Duration::from_secs(1);
+    let (gate, ()) = tokio::join!(wait(&mut peer, 5, &cancel), async {
+        tokio::time::sleep(changed).await;
+        shadow.touch();
+    });
+    assert_eq!(
+        (gate, start.elapsed()),
+        (Gate::Stalled, changed + OWN_CHAIN_STALL)
+    );
+}
+
+/// The wait for the forecast range has no limit, as in Haskell: a peer that is ahead
+/// of us stays, however long our own chain takes.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_forecast_range_has_no_limit() {
+    let h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let _queue = h.node.header_shadow.without_thread();
+    h.node
+        .header_shadow
+        .publish(&*h.node.ledger_state.read().await);
+    let mut peer = session(&h, &Point::Origin);
+    send(&mut peer, &chain(&h, (0, Hash32::ZERO), 1, 1).await[0].1);
+    let cancel = CancellationToken::new();
+    let long = 10 * OWN_CHAIN_STALL;
+    let end = tokio::time::timeout(long, wait(&mut peer, WINDOW, &cancel)).await;
+    assert!(end.is_err(), "{end:?}");
+}
+
+/// The first block the pool may make from slot `from` on: its slot and hash, and its
+/// bytes.
+async fn won_block(
+    h: &Harness,
+    kind: (Era, u64, u8),
+    from: u64,
+    number: u64,
+    prev: Hash32,
+) -> ((u64, Hash32), Vec<u8>) {
+    for slot in from.. {
+        let mut won = false;
+        let cbor = signed_block(h, kind, slot, number, prev, |hd| won = wins(hd)).await;
+        if won {
+            let hash = *h.decode(&cbor).expect("decodes").hash();
+            return ((slot, hash), cbor);
+        }
+    }
+    unreachable!()
+}
+
+/// How the wait for the next header of `peer` at `slot` ends, `None` when it goes on.
+async fn gate(mut peer: PeerShadow, slot: u64) -> Option<Gate> {
+    let cancel = CancellationToken::new();
+    let mut waiting = Box::pin(wait(&mut peer, slot, &cancel));
+    over(&mut waiting).await
+}
+
+fn due(era: Era) -> Option<Gate> {
+    Some(Gate::Ready { due: Some(era) })
+}
+
+/// `h`'s ledger as a node has it that starts from its snapshot.
+async fn restarted_ledger(h: &Harness) -> dugite_ledger::LedgerState {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    let ls = h.node.ledger_state.read().await;
+    ls.save_snapshot(&path).unwrap();
+    let mut loaded = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+    // A snapshot does not carry k. The node sets it after every load.
+    loaded.apply_genesis_config(ls.genesis_config.as_ref().expect("the node applied one"));
+    assert_eq!(loaded.security_param, ls.security_param);
+    loaded
+}
+
+/// A session at our tip on a node that starts from a snapshot of `h`'s ledger, and so
+/// has no block and no view from before it.
+async fn after_an_import(h: &Harness, tip: (u64, Hash32)) -> PeerShadow {
+    let loaded = restarted_ledger(h).await;
+    let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new()));
+    shadow.publish(&loaded);
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
+    peer.anchor(&at(tip));
+    peer
+}
+
+/// k of the hard fork tests: the forecast range is 3k/f = 24 slots, the voting
+/// deadline is slot 100 - 2 * 24 = 52 of an epoch.
+const FORK_K: u64 = 4;
+/// Where the blocks of the epoch before the fork are: k of them from the deadline to
+/// the first slot whose range reaches the next epoch, and two more.
+const BEFORE_THE_FORK: [u64; 8] = [20, 40, 52, 60, 68, 76, 84, 92];
+
+/// `TransitionKnown` from Babbage to Conway by a voted protocol version: which tag is
+/// expected in the last epoch before the fork, with the vote settled and not enacted;
+/// of the first header after it; of a peer that is far ahead of our ledger, on both
+/// sides; and on a node that starts in the epoch of the fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_era_due_on_both_sides_of_a_voted_hard_fork() {
+    const BABBAGE: (Era, u64, u8) = (Era::Babbage, 8, 6);
+    const CONWAY: (Era, u64, u8) = (Era::Conway, 9, 7);
+    let mut h = Harness::new_with(8, FORK_K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    let start = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    let m = h.node.metrics.clone();
+    let queue = h.node.header_shadow.without_thread();
+    let mut chain = vec![(start, Vec::new())];
+    for (number, from) in (2..).zip(BEFORE_THE_FORK) {
+        let parent = chain.last().unwrap().0;
+        let from = from.max(parent.0 + 1);
+        chain.push(won_block(&h, BABBAGE, from, number, parent.1).await);
+    }
+    let (tip, parent) = (chain[8].0, chain[7].0);
+    assert!(tip.0 < EPOCH_LENGTH - 1, "control: one epoch");
+    let blocks = &chain[1..];
+
+    // The peer has the whole epoch, our ledger only its first block. Each header is
+    // judged once our chain is near enough, the last question is the next epoch's.
+    let mut ahead = session(&h, &at(start));
+    let mut ours = blocks.iter();
+    let slots = blocks.iter().map(|(p, _)| p.0).chain([EPOCH_LENGTH]);
+    let headers = blocks
+        .iter()
+        .map(|(_, cbor)| tagged(&conway_wire_header(cbor), 5));
+    for (slot, header) in slots.zip(headers.map(Some).chain([None])) {
+        let cancel = CancellationToken::new();
+        let mut waiting = Box::pin(wait(&mut ahead, slot, &cancel));
+        let gate = loop {
+            let end = over(&mut waiting).await;
+            if end.is_some() {
+                break end;
+            }
+            let (_, block) = ours.next().expect("our whole chain is not enough");
+            h.deliver(block).await;
+        };
+        drop(waiting);
+        match header {
+            Some(header) => {
+                assert_eq!(gate, due(Era::Babbage), "slot {slot}");
+                send(&mut ahead, &header);
+            }
+            None => assert_eq!(gate, due(Era::Conway), "the first slot after the fork"),
+        }
+    }
+    let behind = ours.len();
+    assert_eq!(
+        behind, 2,
+        "control: the k-th block after the deadline was enough"
+    );
+    for (_, block) in ours {
+        h.deliver(block).await;
+    }
+    assert_eq!(h.ledger_tip_point().await, at(tip), "control: all apply");
+    queue.run();
+    let judged = |accepted: u64, refused: u64| {
+        assert_eq!(read(&m.header_check_accepted_total), accepted);
+        assert_eq!(read(&m.header_check_refused_total), refused);
+    };
+    judged(8, 0);
+
+    // The last epoch, with the vote settled.
+    let last = EPOCH_LENGTH - 1;
+    assert_eq!(gate(session(&h, &at(tip)), last).await, due(Era::Babbage));
+    let early = conway_wire_header(&chain[8].1);
+    send(&mut session(&h, &at(parent)), &early);
+    judged(8, 1);
+
+    // The first header after it, before our ledger is there.
+    let (first, block) = won_block(&h, CONWAY, EPOCH_LENGTH, 10, tip.1).await;
+    assert_eq!(gate(session(&h, &at(tip)), first.0).await, due(Era::Conway));
+    let header = conway_wire_header(&block);
+    send(&mut session(&h, &at(tip)), &tagged(&header, 5));
+    judged(8, 2);
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &header);
+    queue.run();
+    judged(9, 2);
+
+    // Our ledger is in the new era, the other peer's chain leaves ours before it.
+    h.deliver(&block).await;
+    assert_eq!(h.ledger_era().await, Era::Conway);
+    let next = first.0 + 1;
+    for (from, slot, era) in [
+        (first, next, Era::Conway),
+        (tip, first.0, Era::Conway),
+        (tip, last, Era::Babbage),
+    ] {
+        let end = gate(session(&h, &at(from)), slot).await;
+        assert_eq!(end, due(era), "slot {slot} after slot {}", from.0);
+    }
+    let imported = after_an_import(&h, first).await;
+    assert_eq!(gate(imported, next).await, due(Era::Conway), "an import");
+}
+
+/// `TransitionImpossible` for the tag: a voted version that stays in the same era
+/// changes the parameters of the next epoch and not the tag, on both sides and on a
+/// node that starts in the epoch of the fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_fork_within_an_era_does_not_change_the_era_due() {
+    const AFTER: (Era, u64, u8) = (Era::Conway, 11, 7);
+    let mut h = Harness::new_with(10, FORK_K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    let mut tip = h.bootstrap(Era::Conway, 10).await;
+    let m = h.node.metrics.clone();
+    let queue = h.node.header_shadow.without_thread();
+    // Each block is within the forecast range of the one before it.
+    let first_epoch = [20, 40, 60, 80, EPOCH_LENGTH];
+    let fork = 2 * EPOCH_LENGTH;
+    let rest = BEFORE_THE_FORK.map(|slot| EPOCH_LENGTH + slot);
+    for (number, from) in (2..).zip(first_epoch.into_iter().chain(rest)) {
+        let from = from.max(tip.0 + 1);
+        let (next, block) = won_block(&h, CONWAY, from, number, tip.1).await;
+        h.deliver(&block).await;
+        assert_eq!(h.ledger_tip_point().await, at(next), "control: it applies");
+        tip = next;
+        if from == EPOCH_LENGTH {
+            super::forge_era_tests::enact_at_the_next_boundary(
+                &h,
+                dugite_primitives::transaction::GovAction::HardForkInitiation {
+                    prev_action_id: None,
+                    protocol_version: (11, 0),
+                },
+                |next| next.protocol_version_major = 11,
+            )
+            .await;
+        }
+    }
+    {
+        let ls = h.node.ledger_state.read().await;
+        assert_eq!(ls.next_epoch_protocol_major(), 11, "control: settled");
+        assert_eq!(ls.epochs.protocol_params.protocol_version_major, 10);
+    }
+    for slot in [fork - 1, fork] {
+        assert_eq!(gate(session(&h, &at(tip)), slot).await, due(Era::Conway));
+    }
+    let (first, block) = won_block(&h, AFTER, fork, 15, tip.1).await;
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &conway_wire_header(&block));
+    queue.run();
+    assert_eq!(read(&m.header_check_accepted_total), 1);
+    assert_eq!(read(&m.header_check_refused_total), 0);
+
+    h.deliver(&block).await;
+    assert_eq!(h.ledger_tip_point().await, at(first), "control: it applies");
+    {
+        let ls = h.node.ledger_state.read().await;
+        assert_eq!(ls.epochs.protocol_params.protocol_version_major, 11);
+    }
+    let next = first.0 + 1;
+    assert_eq!(gate(session(&h, &at(first)), next).await, due(Era::Conway));
+    let imported = after_an_import(&h, first).await;
+    assert_eq!(gate(imported, next).await, due(Era::Conway), "an import");
+}
+
+/// The header that wakes up when our ledger enters a new era reads the era history
+/// with that era in it: the history is written before the ledger is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_era_history_is_written_before_the_ledger_is_published() {
+    // The first block of the next epoch is within 3k/f = 102 slots of our tip.
+    let mut h = Harness::new_with(8, 17, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    let mut peer = session(&h, &at(tip));
+    let mut ours = || match peer.standing(SlotNo(tip.0 + 1)) {
+        Ok(standing) => standing.ours.map(|t| t.hash),
+        Err(_) => None,
+    };
+    let (_, block) = won_block(&h, (Era::Conway, 9, 7), EPOCH_LENGTH, 2, tip.1).await;
+    let history = h.node.era_history.clone();
+    let reader = history.clone().read_owned().await;
+    let (block, published) = tokio::join!(h.deliver(&block), async {
+        // A queued writer keeps new readers out.
+        eventually("the new era is written", || history.try_read().is_err()).await;
+        let published = ours();
+        drop(reader);
+        published
+    });
+    assert_eq!(published, Some(tip.1), "not yet published");
+    assert_eq!(ours(), Some(*block.hash()), "control: it is now");
+    assert_eq!(history.read().await.current_era(), Era::Conway);
+}

@@ -576,6 +576,9 @@ pub struct NodeMetrics {
     pub header_check_states_skipped_total: AtomicU64,
     /// Header states of peer chains that differ from the ledger state for the same block; must stay 0.
     pub header_check_state_mismatches_total: AtomicU64,
+    /// ChainSync sessions ended because our own chain did not move while a header
+    /// waited for it. The peer is not at fault.
+    pub chainsync_own_chain_stalled_total: AtomicU64,
     /// Peer blocks that passed the era-tag check but whose era differs from the era of
     /// the ledger's protocol-version major, on a block that needs no epoch tick (so the
     /// un-ticked PV is the right one). Diagnostic only: Haskell's full rule (block era ==
@@ -973,6 +976,7 @@ impl NodeMetrics {
             header_check_states_compared_total: AtomicU64::new(0),
             header_check_states_skipped_total: AtomicU64::new(0),
             header_check_state_mismatches_total: AtomicU64::new(0),
+            chainsync_own_chain_stalled_total: AtomicU64::new(0),
             era_parity_mismatch_total: AtomicU64::new(0),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
@@ -1468,11 +1472,25 @@ impl NodeMetrics {
 
     /// A ChainSync session with an upstream peer ended with `result`.
     pub(crate) fn record_chainsync_session_ended(&self, result: ChainSyncClientResult) {
-        self.chainsync_sessions_ended[result as usize].fetch_add(1, Ordering::Relaxed);
+        self.count_of(result).fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn chainsync_sessions_ended(&self, result: ChainSyncClientResult) -> u64 {
-        self.chainsync_sessions_ended[result as usize].load(Ordering::Relaxed)
+        self.count_of(result).load(Ordering::Relaxed)
+    }
+
+    /// The count of one way a session ends. A new one does not compile before it has
+    /// an arm here and an entry in [`ChainSyncClientResult::ALL`].
+    fn count_of(&self, result: ChainSyncClientResult) -> &AtomicU64 {
+        use ChainSyncClientResult::*;
+        let [asked, too_deep, none_left, rolled_back, stalled] = &self.chainsync_sessions_ended;
+        match result {
+            AskedToTerminate => asked,
+            ForkTooDeep => too_deep,
+            NoMoreIntersection => none_left,
+            RolledBackPastIntersection => rolled_back,
+            OwnChainStalled => stalled,
+        }
     }
 
     /// Render metrics in cardano-node's EKG (System.Remote.Monitoring) JSON
@@ -1940,6 +1958,11 @@ impl NodeMetrics {
                 "dugite_header_check_state_mismatches_total",
                 "Header states of peer chains that differ from the ledger state for the same block; must stay 0",
                 &self.header_check_state_mismatches_total,
+            ),
+            (
+                "dugite_chainsync_own_chain_stalled_total",
+                "ChainSync sessions ended without blame: our own chain did not move while a header waited for it",
+                &self.chainsync_own_chain_stalled_total,
             ),
             (
                 "dugite_era_parity_mismatch_total",

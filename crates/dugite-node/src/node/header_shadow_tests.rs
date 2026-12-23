@@ -17,7 +17,7 @@ use super::header_shadow::{PeerShadow, WireHeader, HELD, QUEUE};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
 
-fn session(h: &Harness, at: &Point) -> PeerShadow {
+pub(super) fn session(h: &Harness, at: &Point) -> PeerShadow {
     let mut p = PeerShadow::new(
         h.node.header_shadow.clone(),
         &h.node.consensus,
@@ -27,15 +27,15 @@ fn session(h: &Harness, at: &Point) -> PeerShadow {
     p
 }
 
-fn at(p: (u64, Hash32)) -> Point {
+pub(super) fn at(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
-fn header_of(wrapped: &[u8]) -> BlockHeader {
+pub(super) fn header_of(wrapped: &[u8]) -> BlockHeader {
     dugite_serialization::decode_wire_wrapped_block_header(wrapped).expect("a header")
 }
 
-fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
+pub(super) fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
     let header = header_of(wrapped);
     peer.roll_forward(&WireHeader {
         tip: HeaderTip::from(&header),
@@ -45,14 +45,14 @@ fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
 }
 
 /// The same header with another signature, and so another hash.
-fn sibling(wrapped: &[u8], i: usize) -> Vec<u8> {
+pub(super) fn sibling(wrapped: &[u8], i: usize) -> Vec<u8> {
     let mut other = wrapped.to_vec();
     let end = other.len() - 4;
     other[end..].copy_from_slice(&(i as u32).to_be_bytes());
     other
 }
 
-fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
+pub(super) fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
     assert_eq!((wrapped[0], wrapped[1]), (0x82, 6));
     let mut other = wrapped.to_vec();
     other[1] = tag;
@@ -61,7 +61,7 @@ fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
 
 /// `n` blocks of the pool on top of `tip`, block `number` first: the bytes of the
 /// block and of its header.
-async fn chain(
+pub(super) async fn chain(
     h: &Harness,
     tip: (u64, Hash32),
     mut number: u64,
@@ -293,6 +293,39 @@ async fn junk_pushes_out_only_the_senders_own_results() {
     counted(&m);
 }
 
+/// What a full session lets go of is its oldest result: the newest is still there
+/// when the ledger applies the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_session_forgets_its_oldest_result_first() {
+    for (good_first, confirmed) in [(true, 0), (false, 1)] {
+        let (mut h, tip, _) = node().await;
+        let m = h.node.metrics.clone();
+        let queue = h.node.header_shadow.without_thread();
+        let (block, good) = chain(&h, tip, 2, 1).await.remove(0);
+        let mut peer = session(&h, &at(tip));
+        if good_first {
+            send(&mut peer, &good);
+        }
+        for i in 0..HELD {
+            peer.anchor(&at(tip));
+            send(&mut peer, &tagged(&sibling(&good, i), 5));
+        }
+        if !good_first {
+            peer.anchor(&at(tip));
+            send(&mut peer, &good);
+        }
+        queue.run();
+        assert_eq!(h.node.header_shadow.kept(), HELD);
+        h.deliver(&block).await;
+        assert_eq!(
+            read(&m.header_check_confirmed_total),
+            confirmed,
+            "the good header first: {good_first}"
+        );
+        assert_eq!(alarms(&m), (0, 0, 0));
+    }
+}
+
 /// A header held by two sessions stays known until both let go.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_result_stays_as_long_as_a_session_holds_it() {
@@ -446,6 +479,35 @@ async fn the_ledgers_refusal_can_come_before_the_verdict() {
     assert_eq!(alarms(&m), (0, 1, 0));
 }
 
+/// While our own chain is empty nothing tells the era of the first epoch, and the
+/// peer's tag is believed. Once we have the peer's blocks, states made with
+/// another era are dropped, not held against the ledger's: Babbage's candidate
+/// nonce still takes the first header here, Conway's does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn states_made_with_a_wrong_era_are_dropped_when_ours_is_known() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    h.node.publish_view_now().await;
+    let m = h.node.metrics.clone();
+    let blocks = chain(&h, (0, Hash32::ZERO), 1, 3).await;
+    // Active slots coefficient 1/2: 3k/f is 90 slots of the epoch's 100, 4k/f 120.
+    let first = header_of(&blocks[0].1).slot.0;
+    assert!(first + 6 * K < EPOCH_LENGTH && EPOCH_LENGTH < first + 8 * K);
+
+    let mut peer = session(&h, &Point::Origin);
+    send(&mut peer, &tagged(&blocks[0].1, 5));
+    h.deliver(&blocks[0].0).await;
+    // The peer goes on. No rollback makes its states start again.
+    send(&mut peer, &blocks[1].1);
+    h.deliver(&blocks[1].0).await;
+    send(&mut peer, &blocks[2].1);
+
+    eventually("all judged", || read(&m.header_check_accepted_total) == 3).await;
+    assert_eq!(counted(&m), [("accepted", 3)]);
+    assert_eq!(read(&m.header_check_states_compared_total), 1);
+    assert_eq!(alarms(&m), (0, 0, 0));
+}
+
 /// Each path on which the ledger refuses the header of a block, after the check
 /// accepted it: our own state is changed in between.
 #[tokio::test(flavor = "multi_thread")]
@@ -551,6 +613,37 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
     }
 }
 
+/// The ledger refuses a block before any session brings its header: the header is
+/// compared when it comes, whatever the check says of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_before_the_header_comes_is_compared() {
+    let (h, tip, _) = node().await;
+    let m = h.node.metrics.clone();
+    let queue = h.node.header_shadow.without_thread();
+    let good = chain(&h, tip, 2, 1).await.remove(0).1;
+    let forged = sibling(&good, 1);
+    for header in [&good, &forged] {
+        h.node.header_shadow.refused_by_ledger(
+            header_of(header).header_hash,
+            Era::Conway,
+            &ConsensusError::InvalidKesSignature,
+        );
+    }
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &good);
+    peer.anchor(&at(tip));
+    send(&mut peer, &forged);
+    assert_eq!(alarms(&m), (0, 0, 0), "control: nothing is judged yet");
+    queue.run();
+    assert_eq!(counted(&m), [("accepted", 1), ("refused", 1)]);
+    assert_eq!(
+        alarms(&m),
+        (0, 1, 0),
+        "the ledger refused what was accepted"
+    );
+    assert_eq!(read(&m.header_check_confirmed_total), 1);
+}
+
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -565,6 +658,22 @@ impl std::io::Write for Log {
 }
 
 impl Log {
+    /// Collect what this thread logs from `INFO` on, until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        crate::test_log::keep_callsites_live();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || to.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (log, guard)
+    }
+
     fn take(&self) -> String {
         String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
     }
@@ -582,17 +691,7 @@ async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
     let (h, tip, slot) = node().await;
     let m = h.node.metrics.clone();
     let queue = h.node.header_shadow.without_thread();
-    let log = Log::default();
-    let to = log.clone();
-    crate::test_log::keep_callsites_live();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(move || to.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish(),
-    );
-    tracing::callsite::rebuild_interest_cache();
+    let (log, _guard) = Log::start();
 
     /// Sign the certificate again with the cold key made from `seed`.
     fn certify(hd: &mut BlockHeader, seed: u8) {
@@ -935,9 +1034,18 @@ async fn a_stored_block_that_cannot_be_read_is_not_missing() {
         );
     }
 
+    let (log, guard) = Log::start();
     h.node
         .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
         .await;
+    drop(guard);
+    let log = log.take();
+    assert!(
+        log.contains("a stored block cannot be read")
+            && !log.contains("is not in the ChainDB")
+            && !log.contains("does not decode"),
+        "the replay took it for unreadable, not for missing: {log}"
+    );
     assert_eq!(h.ledger_tip_point().await, at(tip), "not applied");
     assert!(
         h.node.chain_db.read().await.has_block(&hash),
