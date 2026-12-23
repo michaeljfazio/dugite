@@ -421,6 +421,10 @@ refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 `CertificateShelley`, as cardano-cli does. The type was not looked at. Earlier versions wrote a witness as
 `TxWitness ShelleyEra`: make it again with `transaction witness`.
 
+**`dugite-cli transaction submit` has no default socket `node.sock` any more.** Give `--socket-path` or set
+`CARDANO_NODE_SOCKET_PATH`, as for cardano-cli. `transaction build` reads the variable too: with it and
+without `--fee` it asks the node and calculates the fee.
+
 **`--change-address` together with `--fee` is refused.** It had no effect: the change was paid to
 nobody, and the node refused the transaction. Give the change as a `--tx-out`.
 

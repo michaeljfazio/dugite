@@ -90,3 +90,68 @@ fn the_network_comes_from_an_option_or_the_variable() {
         );
     }
 }
+
+/// `transaction submit` took `node.sock` in the current folder without `--socket-path`, and
+/// `build` did not calculate the fee.
+#[test]
+fn the_socket_comes_from_an_option_or_the_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx = r#"{"type": "Tx ConwayEra", "description": "", "cborHex": "84a0a0f5f6"}"#;
+    std::fs::write(dir.path().join("tx"), tx).unwrap();
+    let input = format!("{}#0", "33".repeat(32));
+    let address = "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw";
+    let tx_out = format!("{address}+1000000");
+    let run = |command: &str, options: &[&str], variable: Option<&str>| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_dugite-cli"));
+        cli.args(["transaction", command, "--testnet-magic", "1"]);
+        match command {
+            "submit" => cli.args(["--tx-file", "tx"]),
+            _ => cli
+                .args(["--tx-in", &input, "--tx-out", &tx_out])
+                .args(["--out-file", "body"]),
+        };
+        cli.args(options).current_dir(dir.path());
+        cli.env_remove("CARDANO_NODE_SOCKET_PATH");
+        if let Some(value) = variable {
+            cli.env("CARDANO_NODE_SOCKET_PATH", value);
+        }
+        let output = cli.output().unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), error)
+    };
+    let change = ["--change-address", address];
+    for (command, options) in [("submit", &[][..]), ("build", &change[..])] {
+        let (_, error) = run(command, options, Some("no-node"));
+        assert!(error.contains(NOT_CONNECTED), "{command}: {error}");
+        let (_, error) = run(command, options, None);
+        assert!(error.contains("CARDANO_NODE_SOCKET_PATH"), "{error}");
+        assert!(!error.contains(NOT_CONNECTED), "{command}: {error}");
+    }
+    // With a fee nothing is asked of the node, and `build-raw` never asks it.
+    let (built, error) = run("build", &["--fee", "5"], Some("no-node"));
+    assert!(built, "{error}");
+    let (_, error) = run("build-raw", &[], Some("no-node"));
+    assert!(error.contains("--fee is required"), "{error}");
+}
+
+/// Something listens at the path of the variable, and nothing connects to it.
+#[test]
+fn the_socket_option_overrides_the_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx = r#"{"type": "Tx ConwayEra", "description": "", "cborHex": "84a0a0f5f6"}"#;
+    std::fs::write(dir.path().join("tx"), tx).unwrap();
+    let node = std::os::unix::net::UnixListener::bind(dir.path().join("node")).unwrap();
+    node.set_nonblocking(true).unwrap();
+    let submit = |option: &str, variable: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+            .args(["transaction", "submit", "--tx-file", "tx"])
+            .args(["--testnet-magic", "1", "--socket-path", option])
+            .env("CARDANO_NODE_SOCKET_PATH", variable)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    };
+    submit("no-node", "node");
+    assert!(node.accept().is_err(), "the variable was used");
+}
