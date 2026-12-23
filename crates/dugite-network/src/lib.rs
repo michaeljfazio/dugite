@@ -1551,13 +1551,13 @@ pub enum TxValidationError {
         provided: Vec<String>,
     },
     /// `NotAllowedSupplementalDatums` (UTXOW tag 12) —
-    /// `NonEmptySet DataHash` (unneeded) then `Set DataHash` (every datum
-    /// hash referenced by the tx's own outputs — `getSupplementalDataHashes`,
-    /// also a pure tx-body derivation with no ledger-state join).
+    /// `NonEmptySet DataHash` (unneeded) then `Set DataHash` (the supplemental
+    /// datums the witness set does hold that are allowed: `okSupplimentalDHs`,
+    /// `Alonzo/Rules/Utxow.hs:237-245`).
     NotAllowedSupplementalDatumsUTXOW {
         /// Hex-encoded 32-byte datum hashes supplied but not needed.
         extra: Vec<String>,
-        /// Hex-encoded 32-byte datum hashes referenced by the tx's outputs.
+        /// Hex-encoded 32-byte datum hashes supplied, not needed, and allowed.
         allowed: Vec<String>,
     },
     /// `OutputBootAddrAttrsTooBig` (UTXO tag 10) — `NonEmpty (TxOut era)`, a

@@ -1360,54 +1360,10 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::MissingRequiredDatumsUTXOW { missing, provided } => {
-            let missing_parsed: Vec<[u8; 32]> =
-                missing.iter().filter_map(|h| parse_hex_32(h)).collect();
-            let provided_parsed: Vec<[u8; 32]> =
-                provided.iter().filter_map(|h| parse_hex_32(h)).collect();
-            if missing_parsed.len() != missing.len()
-                || provided_parsed.len() != provided.len()
-                || missing_parsed.is_empty()
-            {
-                partial_fallback(enc, err);
-            } else {
-                encode_utxow_failure(enc, 11, |e| {
-                    set_open(e, missing_parsed.len());
-                    for h in &missing_parsed {
-                        e.bytes(h).expect("infallible");
-                    }
-                    set_close(e, missing_parsed.len());
-                    set_open(e, provided_parsed.len());
-                    for h in &provided_parsed {
-                        e.bytes(h).expect("infallible");
-                    }
-                    set_close(e, provided_parsed.len());
-                });
-            }
+            encode_datum_hash_sets_utxow(enc, err, 11, missing, provided);
         }
         TxValidationError::NotAllowedSupplementalDatumsUTXOW { extra, allowed } => {
-            let extra_parsed: Vec<[u8; 32]> =
-                extra.iter().filter_map(|h| parse_hex_32(h)).collect();
-            let allowed_parsed: Vec<[u8; 32]> =
-                allowed.iter().filter_map(|h| parse_hex_32(h)).collect();
-            if extra_parsed.len() != extra.len()
-                || allowed_parsed.len() != allowed.len()
-                || extra_parsed.is_empty()
-            {
-                partial_fallback(enc, err);
-            } else {
-                encode_utxow_failure(enc, 12, |e| {
-                    set_open(e, extra_parsed.len());
-                    for h in &extra_parsed {
-                        e.bytes(h).expect("infallible");
-                    }
-                    set_close(e, extra_parsed.len());
-                    set_open(e, allowed_parsed.len());
-                    for h in &allowed_parsed {
-                        e.bytes(h).expect("infallible");
-                    }
-                    set_close(e, allowed_parsed.len());
-                });
-            }
+            encode_datum_hash_sets_utxow(enc, err, 12, extra, allowed);
         }
         TxValidationError::OutputBootAddrAttrsTooBigUTXO { outputs_raw_cbor } => {
             let parsed: Vec<Vec<u8>> = outputs_raw_cbor
@@ -2062,6 +2018,37 @@ fn encode_sorted_hash28_set_utxow(
             e.bytes(h).expect("infallible");
         }
         set_close(e, parsed.len());
+    });
+}
+
+/// The two UTXOW failures of the shape `(NonEmptySet DataHash) (Set DataHash)`. The hashes come
+/// in no particular order and go out as a `Set` holds them: ascending, each once.
+fn encode_datum_hash_sets_utxow(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    err: &TxValidationError,
+    utxow_tag: u8,
+    offending: &[String],
+    others: &[String],
+) {
+    let as_set = |hashes: &[String]| -> Option<std::collections::BTreeSet<[u8; 32]>> {
+        hashes.iter().map(|h| parse_hex_32(h)).collect()
+    };
+    let (Some(offending), Some(others)) = (as_set(offending), as_set(others)) else {
+        partial_fallback(enc, err);
+        return;
+    };
+    if offending.is_empty() {
+        partial_fallback(enc, err);
+        return;
+    }
+    encode_utxow_failure(enc, utxow_tag, |e| {
+        for set in [&offending, &others] {
+            set_open(e, set.len());
+            for h in set {
+                e.bytes(h).expect("infallible");
+            }
+            set_close(e, set.len());
+        }
     });
 }
 
@@ -3007,14 +2994,12 @@ mod tests {
     // (`Conway/Rules/Gov.hs:179`).
 
     /// `MissingRequiredDatums (NonEmptySet DataHash) (Set DataHash)` —
-    /// UTXOW tag 11. Neither set is sorted (matching every other Set arm in
-    /// this file — see `golden_script_hash_set_utxow_arms` above: none of
-    /// them sort either. This is a one-off reject-reason payload, not a
-    /// canonical/hashed wire form, so element order is not load-bearing).
+    /// UTXOW tag 11. The hashes are given out of order, one of them twice:
+    /// a Haskell `Set` goes out ascending, each member once.
     #[test]
     fn golden_missing_required_datums_utxow() {
         let missing = hex::encode([0x11u8; 32]);
-        let provided = vec![hex::encode([0x11u8; 32]), hex::encode([0x22u8; 32])];
+        let provided = [0x22u8, 0x11, 0x22].map(|b| hex::encode([b; 32])).to_vec();
         let mut want = vec![0x82, 0x01, 0x83, 0x0B];
         // missing: tag(258) array(1)[bstr32]
         want.extend_from_slice(&[0xD9, 0x01, 0x02, 0x81, 0x58, 0x20]);
@@ -3038,16 +3023,19 @@ mod tests {
     /// — UTXOW tag 12.
     #[test]
     fn golden_not_allowed_supplemental_datums_utxow() {
-        let hash = hex::encode([0x33u8; 32]);
+        let hashes = |bs: [u8; 2]| bs.map(|b| hex::encode([b; 32])).to_vec();
         let mut want = vec![0x82, 0x01, 0x83, 0x0C];
-        want.extend_from_slice(&[0xD9, 0x01, 0x02, 0x81, 0x58, 0x20]);
-        want.extend_from_slice(&[0x33; 32]);
-        want.extend_from_slice(&[0xD9, 0x01, 0x02, 0x81, 0x58, 0x20]);
-        want.extend_from_slice(&[0x33; 32]);
+        for set in [[0x33, 0x44], [0x55, 0x66]] {
+            want.extend_from_slice(&[0xD9, 0x01, 0x02, 0x82]);
+            for b in set {
+                want.extend_from_slice(&[0x58, 0x20]);
+                want.extend_from_slice(&[b; 32]);
+            }
+        }
         assert_ledger_bytes(
             &TxValidationError::NotAllowedSupplementalDatumsUTXOW {
-                extra: vec![hash.clone()],
-                allowed: vec![hash],
+                extra: hashes([0x44, 0x33]),
+                allowed: hashes([0x66, 0x55]),
             },
             &want,
             "NotAllowedSupplementalDatumsUTXOW",
