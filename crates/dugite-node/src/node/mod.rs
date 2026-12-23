@@ -7348,6 +7348,7 @@ impl Node {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         let _ = big_ledger_peer_step(
+                            &tasks,
                             &peer_manager,
                             &ledger_peers_worker,
                             &self.ledger_seq,
@@ -7371,6 +7372,7 @@ impl Node {
                             &runtime_config_rx.borrow(),
                         );
                         let _ = public_root_peer_step(
+                            &tasks,
                             &peer_manager,
                             &ledger_peers_worker,
                             &self.ledger_seq,
@@ -15269,20 +15271,22 @@ pub(crate) async fn check_peer_snapshot_against_chain(
 ///   background (one at a time). Its answer is applied by
 ///   [`NodePeerManager::complete_ledger_peer_request`]: big ledger
 ///   peers, or, when the worker has no source yet, the configured public
-///   roots (`public_roots`) resolved. A request that fails (its task
-///   panics) takes the job's exception path,
-///   [`NodePeerManager::fail_ledger_peer_request`].
+///   roots (`public_roots`) resolved. When their lookup panics, the
+///   request takes the job's exception path,
+///   [`NodePeerManager::fail_ledger_peer_request`]. Any other panic halts
+///   the node (`tasks`).
 ///
 /// The worker reads the IMMUTABLE tip (`lpGetLatestSlot = getImmTipSlot`):
 /// the LedgerSeq anchor. `now` is the governor's clock; the request's
 /// completion time is `now` plus the time the request took. Returns the
-/// request's task, if one started.
+/// request's outcome, if one started.
 ///
 /// `actions` are the governor's actions of this tick, not yet carried out:
 /// with the connects already in flight they are the promotions in progress
 /// that `aboveTarget` must not forget (see [`promotions_in_progress`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn big_ledger_peer_step(
+    tasks: &linked_task::LinkedTasks,
     pm: &Arc<RwLock<NodePeerManager>>,
     worker: &Arc<tokio::sync::Mutex<crate::ledger_peers::LedgerPeersWorker>>,
     ledger_seq: &Arc<RwLock<dugite_ledger::ledger_seq::LedgerSeq>>,
@@ -15292,7 +15296,7 @@ pub(crate) async fn big_ledger_peer_step(
     in_flight_connects: &std::collections::HashSet<SocketAddr>,
     actions: &[dugite_network::peer::governor::GovernorAction],
     public_roots: Vec<(String, u16)>,
-) -> Option<tokio::task::JoinHandle<Vec<SocketAddr>>> {
+) -> Option<tokio::sync::oneshot::Receiver<Vec<SocketAddr>>> {
     use crate::ledger_peers::LedgerPeersKind;
     let promoting = promotions_in_progress(in_flight_connects, actions);
     let mut w = pm.write().await;
@@ -15309,6 +15313,7 @@ pub(crate) async fn big_ledger_peer_step(
     w.begin_ledger_peer_request(kind);
     drop(w);
     Some(request_ledger_peers(
+        tasks,
         pm,
         worker,
         ledger_seq,
@@ -15327,19 +15332,21 @@ pub(crate) async fn big_ledger_peer_step(
 /// `Diffusion/Configuration.hs` `defaultSyncTargets`), so it asks for no ordinary
 /// ledger peer to compete with its big ones.
 pub(crate) async fn public_root_peer_step(
+    tasks: &linked_task::LinkedTasks,
     pm: &Arc<RwLock<NodePeerManager>>,
     worker: &Arc<tokio::sync::Mutex<crate::ledger_peers::LedgerPeersWorker>>,
     ledger_seq: &Arc<RwLock<dugite_ledger::ledger_seq::LedgerSeq>>,
     now: std::time::Instant,
     target: usize,
     public_roots: Vec<(String, u16)>,
-) -> Option<tokio::task::JoinHandle<Vec<SocketAddr>>> {
+) -> Option<tokio::sync::oneshot::Receiver<Vec<SocketAddr>>> {
     let kind = crate::ledger_peers::LedgerPeersKind::All;
     let mut w = pm.write().await;
     let n = w.public_root_request_due(now, target)?;
     w.begin_ledger_peer_request(kind);
     drop(w);
     Some(request_ledger_peers(
+        tasks,
         pm,
         worker,
         ledger_seq,
@@ -15351,8 +15358,17 @@ pub(crate) async fn public_root_peer_step(
 }
 
 /// Ask the ledger-peers worker for `n` peers in the background, and give the answer to
-/// the peer manager, which has the request as begun.
+/// the peer manager, which has the request as begun. Returns where the peers added are
+/// sent.
+///
+/// A panic halts the node. cardano-node's worker and governor are threads, and the end
+/// of either ends the node (ouroboros-network 2.1.1.0 `Diffusion.hs` L795-796,
+/// L829-835). Only the lookup of the public roots is a job of the governor's
+/// (cardano-diffusion 1.4.1.0 `PeerSelectionActions.hs`): when it panics, the request
+/// has failed, and is made again after the backoff.
+#[allow(clippy::too_many_arguments)]
 fn request_ledger_peers(
+    tasks: &linked_task::LinkedTasks,
     pm: &Arc<RwLock<NodePeerManager>>,
     worker: &Arc<tokio::sync::Mutex<crate::ledger_peers::LedgerPeersWorker>>,
     ledger_seq: &Arc<RwLock<dugite_ledger::ledger_seq::LedgerSeq>>,
@@ -15360,38 +15376,47 @@ fn request_ledger_peers(
     kind: crate::ledger_peers::LedgerPeersKind,
     n: usize,
     public_roots: Vec<(String, u16)>,
-) -> tokio::task::JoinHandle<Vec<SocketAddr>> {
+) -> tokio::sync::oneshot::Receiver<Vec<SocketAddr>> {
     use crate::ledger_peers::LedgerPeersKind;
     use crate::node::networking::LedgerPeerAnswer;
     let (pm, worker, ledger_seq) = (pm.clone(), worker.clone(), ledger_seq.clone());
     let started = std::time::Instant::now();
-    let job = tokio::spawn(async move {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let panics = tasks.ledger_peers_panic.clone();
+    tasks.spawn_may_end("ledger peers", async move {
         let mut worker = worker.lock().await;
+        #[cfg(test)]
+        if panics.load(std::sync::atomic::Ordering::SeqCst) {
+            panic!("test: the ledger-peers worker");
+        }
         {
             let seq = ledger_seq.read().await;
             worker.refresh(now + started.elapsed(), &*seq);
         }
-        let answer = match worker.answer(kind, n).await {
-            Some((peers, ttl)) => match kind {
-                LedgerPeersKind::Big => LedgerPeerAnswer::BigLedgerPeers(peers, ttl),
-                LedgerPeersKind::All => LedgerPeerAnswer::LedgerPeers(peers, ttl),
-            },
+        let answer = worker.answer(kind, n).await;
+        let source = worker.source();
+        let outcome = match answer {
+            Some((peers, ttl)) => {
+                drop(worker);
+                Ok(match kind {
+                    LedgerPeersKind::Big => LedgerPeerAnswer::BigLedgerPeers(peers, ttl),
+                    LedgerPeersKind::All => LedgerPeerAnswer::LedgerPeers(peers, ttl),
+                })
+            }
             None => {
-                let (lookups, source) = (worker.public_roots(public_roots), worker.source());
+                let lookups = worker.public_roots(public_roots);
                 // The worker is free while the names are looked up: a SIGHUP takes it.
                 drop(worker);
-                let (roots, ttl) = lookups.await;
-                return (LedgerPeerAnswer::PublicRoots(roots, ttl), source);
+                tokio::spawn(lookups)
+                    .await
+                    .map(|(roots, ttl)| LedgerPeerAnswer::PublicRoots(roots, ttl))
             }
         };
-        (answer, worker.source())
-    });
-    tokio::spawn(async move {
-        let outcome = job.await;
         let done = now + started.elapsed();
         let mut pm = pm.write().await;
-        match outcome {
-            Ok((answer, source)) => {
+        let added = match outcome {
+            Ok(answer) => {
                 let added = pm.complete_ledger_peer_request(kind, done, answer);
                 debug!(
                     ?kind,
@@ -15407,8 +15432,12 @@ fn request_ledger_peers(
                 warn!(?kind, error = %e, "Ledger peer request failed");
                 Vec::new()
             }
-        }
-    })
+        };
+        drop(pm);
+        // The governor does not wait for it.
+        let _ = done_tx.send(added);
+    });
+    done_rx
 }
 
 /// The peer-selection targets in force: the sync targets while a Genesis

@@ -32,6 +32,9 @@ pub(crate) struct LinkedTasks {
     /// The names of all that were started.
     #[cfg(test)]
     pub(crate) started: Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
+    /// The ledger-peers worker panics at its next request.
+    #[cfg(test)]
+    pub(crate) ledger_peers_panic: Arc<AtomicBool>,
 }
 
 impl LinkedTasks {
@@ -42,6 +45,8 @@ impl LinkedTasks {
             halt,
             #[cfg(test)]
             started: Arc::default(),
+            #[cfg(test)]
+            ledger_peers_panic: Arc::default(),
         }
     }
 

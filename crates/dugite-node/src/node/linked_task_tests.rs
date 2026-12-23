@@ -332,7 +332,7 @@ fn the_long_running_tasks_are_linked() {
                 "block runner",
                 "disk monitor",
                 "freeze watchdog",
-                "ledger peer discovery",
+                "ledger peers",
                 "ledger watchdog",
                 "metrics server",
                 "node-to-client server",
