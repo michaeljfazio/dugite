@@ -199,6 +199,7 @@ fn build(row: Row, with_v1_cost_model: bool, with_redeemer: bool, is_valid: bool
         treasury_value: None,
         donation: None,
         sub_transactions: vec![],
+        starting_account_balance_intervals: Vec::new(),
         account_balance_intervals: vec![],
         direct_deposits: BTreeMap::new(),
         guards: vec![],

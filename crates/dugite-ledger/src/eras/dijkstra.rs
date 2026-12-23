@@ -195,7 +195,25 @@ impl EraRules for DijkstraRules {
         //    aborts the whole tx without touching the UTxO set. An account on
         //    another network or one that is not registered is a failure of its
         //    own (see `check_account_balance_intervals`).
-        check_account_balance_intervals(tx, certs, ctx.node_network, "")?;
+        check_account_balance_intervals(
+            &tx.body.account_balance_intervals,
+            certs,
+            ctx.node_network,
+            "",
+            "",
+        )?;
+        //    Body key 27, `starting_account_balance_intervals`: the same test against the
+        //    accounts as they were before this transaction and its sub-transactions
+        //    (`validateStartingAccountBalanceIntervals network originalAccounts`,
+        //    `Rules/Entities.hs` L288, L502-517). Nothing has been applied yet at this point,
+        //    so `certs` is that state.
+        check_account_balance_intervals(
+            &tx.body.starting_account_balance_intervals,
+            certs,
+            ctx.node_network,
+            "",
+            "Starting",
+        )?;
 
         // 0a) Dijkstra witness predicate `MissingGuardWitness`
         //     (issue #475 Phase 3.5).
@@ -989,6 +1007,7 @@ fn apply_sub_transactions(
                 treasury_value: None,
                 donation: None,
                 sub_transactions: vec![],
+                starting_account_balance_intervals: Vec::new(),
                 account_balance_intervals: sub.account_balance_intervals.clone(),
                 direct_deposits: sub.direct_deposits.clone(),
                 guards: vec![],
@@ -1003,7 +1022,13 @@ fn apply_sub_transactions(
 
         // SUBENTITIES runs the same test and names its failures `Sub...`
         // (`Rules/SubEntities.hs` L260, L328-330).
-        check_account_balance_intervals(&envelope, &working_certs, ctx.node_network, "Sub")?;
+        check_account_balance_intervals(
+            &envelope.body.account_balance_intervals,
+            &working_certs,
+            ctx.node_network,
+            "Sub",
+            "",
+        )?;
 
         // SubInvalidWitnessesUTXOW: cryptographic signature verification.
         for w in &sub.witness_set.vkey_witnesses {
@@ -2227,6 +2252,12 @@ fn check_guard_witnesses(
 /// `Ord AccountAddress` (network, then script before key, then hash). `prefix` is `"Sub"` for a
 /// sub-transaction, whose failures carry that name (`SubEntities.hs` L328-330).
 ///
+/// `which` is `""` for body key 26 and `"Starting"` for body key 27, whose three failures are
+/// `WrongNetworkInStartingAccountBalanceIntervals`,
+/// `MissingAccountsInStartingAccountBalanceIntervals` and
+/// `BalancesOutsideStartingAccountBalanceIntervals` (`Rules/Entities.hs` L128-131, L502-517:
+/// the same `categorizeAccountBalanceIntervals`, on the accounts before the transaction).
+///
 /// `node_network` is `None` where the caller has no network (as for the other wrong-network
 /// rules, see `RuleContext::node_network`): the network of an account is then not checked.
 ///
@@ -2234,10 +2265,14 @@ fn check_guard_witnesses(
 /// header `E0`/`E1`/`F0`/`F1`). A key that is not one is an in-memory construction Haskell
 /// cannot represent, and is refused first.
 fn check_account_balance_intervals(
-    tx: &Transaction,
+    intervals: &[(
+        Vec<u8>,
+        dugite_primitives::transaction::AccountBalanceInterval,
+    )],
     certs: &CertSubState,
     node_network: Option<dugite_primitives::network::NetworkId>,
     prefix: &str,
+    which: &str,
 ) -> Result<(), LedgerError> {
     // `Ord AccountAddress`: network, then the credential, a script before a key.
     fn ledger_order(acct: &[u8]) -> (u8, u8, &[u8]) {
@@ -2257,7 +2292,7 @@ fn check_account_balance_intervals(
         &dugite_primitives::transaction::AccountBalanceInterval,
     )> = Vec::new();
 
-    for (acct, interval) in &tx.body.account_balance_intervals {
+    for (acct, interval) in intervals {
         let key = reward_account_bytes_to_typed_hash32(acct).ok_or_else(|| {
             LedgerError::InvalidTransaction(format!(
                 "account_balance_intervals: key is not an account address ({} bytes)",
@@ -2295,14 +2330,14 @@ fn check_account_balance_intervals(
     let mut failures: Vec<String> = Vec::new();
     if let Some(network) = node_network.filter(|_| !wrong_network.is_empty()) {
         failures.push(format!(
-            "{prefix}WrongNetworkInAccountBalanceIntervals: expected network {}, accounts [{}]",
+            "{prefix}WrongNetworkIn{which}AccountBalanceIntervals: expected network {}, accounts [{}]",
             network.to_u8(),
             listed(&wrong_network)
         ));
     }
     if !missing.is_empty() {
         failures.push(format!(
-            "{prefix}MissingAccountsInAccountBalanceIntervals: accounts [{}] are not registered",
+            "{prefix}MissingAccountsIn{which}AccountBalanceIntervals: accounts [{}] are not registered",
             listed(&missing)
         ));
     }
@@ -2328,7 +2363,7 @@ fn check_account_balance_intervals(
             .join(", ");
         // `AccountBalanceOutOfRange` is the name this failure had before the ENTITIES rule.
         failures.push(format!(
-            "{prefix}BalancesOutsideAccountBalanceIntervals (AccountBalanceOutOfRange): {each}"
+            "{prefix}BalancesOutside{which}AccountBalanceIntervals (AccountBalanceOutOfRange): {each}"
         ));
     }
     Err(LedgerError::InvalidTransaction(failures.join("; ")))
@@ -3113,6 +3148,7 @@ mod tests {
                 treasury_value: None,
                 donation: None,
                 sub_transactions: vec![sub_a.clone(), sub_b.clone(), sub_c.clone()],
+                starting_account_balance_intervals: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -3372,6 +3408,7 @@ mod tests {
                     treasury_value: None,
                     donation: None,
                     sub_transactions: subs,
+                    starting_account_balance_intervals: Vec::new(),
                     account_balance_intervals: vec![],
                     direct_deposits: BTreeMap::new(),
                     guards: Vec::new(),
@@ -3652,6 +3689,7 @@ mod tests {
                             treasury_value: None,
                             donation: None,
                             sub_transactions: vec![sub],
+                            starting_account_balance_intervals: Vec::new(),
                             account_balance_intervals: vec![],
                             direct_deposits: BTreeMap::new(),
                             guards: Vec::new(),
@@ -4416,6 +4454,7 @@ mod tests {
                         treasury_value: None,
                         donation: None,
                         sub_transactions: vec![sub],
+                        starting_account_balance_intervals: Vec::new(),
                         account_balance_intervals: vec![],
                         direct_deposits: BTreeMap::new(),
                         guards: Vec::new(),
@@ -4907,6 +4946,7 @@ mod tests {
                 treasury_value: None,
                 donation: None,
                 sub_transactions: vec![],
+                starting_account_balance_intervals: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5289,6 +5329,7 @@ mod tests {
                         treasury_value: None,
                         donation: None,
                         sub_transactions: vec![],
+                        starting_account_balance_intervals: Vec::new(),
                         account_balance_intervals: intervals
                             .into_iter()
                             .map(|(c, i)| {
@@ -5641,6 +5682,88 @@ mod tests {
                     "any predicate failure aborts the tx BEFORE state mutation"
                 );
             }
+
+            // ── An exact balance (`AccountBalanceExact n -> bal == n`), in body key 26 and
+            //    in body key 27, the starting intervals ───────────────────────────────────
+            //
+            // (the interval, it is in key 27, the balance of 150 passes)
+            for (interval, starting, passes) in [
+                (AccountBalanceInterval::exactly(Lovelace(150)), false, true),
+                (AccountBalanceInterval::exactly(Lovelace(149)), false, false),
+                (AccountBalanceInterval::exactly(Lovelace(151)), false, false),
+                (AccountBalanceInterval::exactly(Lovelace(150)), true, true),
+                (AccountBalanceInterval::exactly(Lovelace(149)), true, false),
+                (
+                    AccountBalanceInterval::closed_open(Lovelace(100), Lovelace(200)),
+                    true,
+                    true,
+                ),
+                (AccountBalanceInterval::at_least(Lovelace(151)), true, false),
+            ] {
+                let (mut utxo, mut certs, mut gov, mut epochs) =
+                    build_state(Some(Lovelace(150)), false);
+                let mut parent_tx = make_parent_tx(vec![(cred_a.clone(), interval.clone())]);
+                if starting {
+                    parent_tx.body.starting_account_balance_intervals =
+                        std::mem::take(&mut parent_tx.body.account_balance_intervals);
+                }
+                let applied = rules.apply_valid_tx(
+                    &parent_tx,
+                    BlockValidationMode::ApplyOnly,
+                    &make_ctx(),
+                    &mut utxo,
+                    &mut certs,
+                    &mut gov,
+                    &mut epochs,
+                );
+                let case = format!("{interval:?}, key {}", if starting { 27 } else { 26 });
+                match applied {
+                    Ok(_) => assert!(passes, "{case}: applied, the balance is 150"),
+                    Err(err) => {
+                        assert!(!passes, "{case}: refused: {err}");
+                        let msg = format!("{err}");
+                        let name = if starting {
+                            "BalancesOutsideStartingAccountBalanceIntervals"
+                        } else {
+                            "BalancesOutsideAccountBalanceIntervals"
+                        };
+                        assert!(msg.contains(name), "{case}: {msg}");
+                        assert!(
+                            utxo.utxo_set.lookup(&parent_in).is_some(),
+                            "{case}: nothing is applied"
+                        );
+                    }
+                }
+            }
+
+            // A starting interval on an account that is not registered, and one on another
+            // network, are failures of their own, named for key 27.
+            {
+                let (mut utxo, mut certs, mut gov, mut epochs) =
+                    build_state(Some(Lovelace(150)), false);
+                let mut parent_tx = make_parent_tx(vec![(
+                    cred_b.clone(),
+                    AccountBalanceInterval::exactly(Lovelace(0)),
+                )]);
+                parent_tx.body.starting_account_balance_intervals =
+                    std::mem::take(&mut parent_tx.body.account_balance_intervals);
+                let err = rules
+                    .apply_valid_tx(
+                        &parent_tx,
+                        BlockValidationMode::ApplyOnly,
+                        &make_ctx(),
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                    .expect_err("an account that is not registered has no starting balance");
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("MissingAccountsInStartingAccountBalanceIntervals"),
+                    "{msg}"
+                );
+            }
         }
 
         /// TxBody key 25 — `direct_deposits`: `{+ reward_account => coin}`.
@@ -5836,6 +5959,7 @@ mod tests {
                     treasury_value: None,
                     donation: None,
                     sub_transactions: vec![],
+                    starting_account_balance_intervals: Vec::new(),
                     account_balance_intervals: vec![],
                     direct_deposits: deposits,
                     guards: Vec::new(),
@@ -6238,6 +6362,7 @@ mod tests {
                         treasury_value: None,
                         donation: None,
                         sub_transactions: vec![],
+                        starting_account_balance_intervals: Vec::new(),
                         account_balance_intervals: vec![],
                         direct_deposits: BTreeMap::new(),
                         guards,

@@ -506,6 +506,7 @@ fn decode_byron_tx(
         treasury_value: None,
         donation: None,
         sub_transactions: Vec::new(),
+        starting_account_balance_intervals: Vec::new(),
         account_balance_intervals: Vec::new(),
         direct_deposits: BTreeMap::new(),
         guards: Vec::new(), // Dijkstra+

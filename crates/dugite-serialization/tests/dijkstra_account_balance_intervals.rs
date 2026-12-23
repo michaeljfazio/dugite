@@ -215,12 +215,8 @@ fn an_empty_map_and_a_double_null_interval_are_refused() {
 // `=5` is the exact balance and is written as the coin alone, `... 181a a1 581d e0aa.. 05`
 // (`CARDANO_CLI_EXACT`).
 //
-// Also recorded, and NOT read by dugite yet (body key 27 is not decoded, so this is kept here
-// as text and tested by nothing):
-//
-// * `--starting-account-balance-interval <e0 aa..>>=1,<9` writes body key 27, the same map:
-//   `83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181ba1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa820109a0f6`
-//   txid `d9a240e61974058ea4b27faa971d49a57274bffcb7622d65df011b09c317c8f8`
+// `--starting-account-balance-interval` writes body key 27, the same map
+// (`CARDANO_CLI_KEY_27`).
 //
 // cardano-cli refuses the same account twice before it writes anything ("Duplicate accounts in
 // --account-balance-interval"), and `>=9,<1` in its option parser ("The lower bound must be
@@ -444,4 +440,217 @@ fn what_cardano_cli_refuses_in_key_26_is_refused() {
         let bytes = hex::decode(&tx).unwrap();
         assert!(decode_transaction(7, &bytes).is_err(), "{why} is taken");
     }
+}
+
+/// Four accounts, one of them with the exact balance 0 (`00`), as cardano-cli wrote them:
+/// transaction bytes and id.
+const CARDANO_CLI_FOUR_ACCOUNTS_ONE_EXACT: (&str, &str) = (
+    "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa4581df02222222222222222222222222222222222222222222222222222222282f609581de03333333333333333333333333333333333333333333333333333333300581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8201f6581de1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb820203a0f6",
+    "6314e48051271dac8d986f0144df53e4d32eb1d3e072bb3db1cbdf61a4fd9d8f",
+);
+
+/// Exact and interval forms in one map, in the order of `Ord AccountAddress`.
+#[test]
+fn cardano_cli_four_accounts_one_of_them_exact() {
+    let (cbor_hex, id) = CARDANO_CLI_FOUR_ACCOUNTS_ONE_EXACT;
+    let bytes = hex::decode(cbor_hex).unwrap();
+    let mut tx = decode_transaction(7, &bytes).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(tx.hash.to_hex(), id);
+    assert_eq!(
+        tx.body.account_balance_intervals,
+        vec![
+            (
+                account(0xF0, 0x22),
+                AccountBalanceInterval::below(Lovelace(9))
+            ),
+            (
+                account(0xE0, 0x33),
+                AccountBalanceInterval::exactly(Lovelace(0))
+            ),
+            (
+                account(0xE0, 0xAA),
+                AccountBalanceInterval::at_least(Lovelace(1))
+            ),
+            (
+                account(0xE1, 0xBB),
+                AccountBalanceInterval::closed_open(Lovelace(2), Lovelace(3))
+            ),
+        ]
+    );
+    tx.raw_cbor = None;
+    tx.raw_body_cbor = None;
+    tx.raw_witness_cbor = None;
+    // Written from the fields alone, in whatever order they are held.
+    tx.body.account_balance_intervals.reverse();
+    assert_eq!(hex::encode(encode_transaction(&tx)), cbor_hex);
+}
+
+/// Body key 27 as cardano-cli 11.7.0.0 wrote it (`--starting-account-balance-interval`):
+/// (transaction bytes, transaction id). The first has key 27 alone, `>=1,<9`; the second has
+/// key 26 (`f0 22..` exactly 7) and key 27 (`e0 aa..` exactly 5), in that order.
+const CARDANO_CLI_KEY_27: [(&str, &str); 2] = [
+    (
+        "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181ba1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa820109a0f6",
+        "d9a240e61974058ea4b27faa971d49a57274bffcb7622d65df011b09c317c8f8",
+    ),
+    (
+        "83a500d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581df02222222222222222222222222222222222222222222222222222222207181ba1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05a0f6",
+        "74edf1cc14c63e673188a748edaea32c72c6939460e9018c5357339e078c07ef",
+    ),
+];
+
+/// Key 27 decodes into its own field, keeps cardano-cli's id, and is written back after
+/// key 26, byte for byte.
+#[test]
+fn cardano_cli_key_27_transactions_decode_and_encode_to_the_same_bytes() {
+    let expected: [(Vec<_>, Vec<_>); 2] = [
+        (
+            vec![],
+            vec![(
+                account(0xE0, 0xAA),
+                AccountBalanceInterval::closed_open(Lovelace(1), Lovelace(9)),
+            )],
+        ),
+        (
+            vec![(
+                account(0xF0, 0x22),
+                AccountBalanceInterval::exactly(Lovelace(7)),
+            )],
+            vec![(
+                account(0xE0, 0xAA),
+                AccountBalanceInterval::exactly(Lovelace(5)),
+            )],
+        ),
+    ];
+    for ((cbor_hex, id), (key26, key27)) in CARDANO_CLI_KEY_27.iter().zip(expected) {
+        let bytes = hex::decode(cbor_hex).unwrap();
+        let mut tx = decode_transaction(7, &bytes).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(tx.hash.to_hex(), *id);
+        assert_eq!(tx.body.account_balance_intervals, key26, "{id}: key 26");
+        assert_eq!(
+            tx.body.starting_account_balance_intervals, key27,
+            "{id}: key 27"
+        );
+        tx.raw_cbor = None;
+        tx.raw_body_cbor = None;
+        tx.raw_witness_cbor = None;
+        assert_eq!(hex::encode(encode_transaction(&tx)), *cbor_hex, "{id}");
+    }
+}
+
+/// A body with key 27 in place of key 26 of `tx_with_key26`.
+fn tx_with_key27(key27: &[u8]) -> Vec<u8> {
+    let mut t = tx_with_key26(key27);
+    let at = t
+        .windows(2)
+        .position(|w| w == [0x18, 0x1a])
+        .expect("key 26");
+    t[at + 1] = 0x1b;
+    t
+}
+
+/// Key 27 is the same `AccountBalanceIntervals` as key 26: what is refused there is refused
+/// here, an empty map included (`emptyNamedFailure "StartingAccountBalanceIntervals"`).
+#[test]
+fn what_is_refused_in_key_26_is_refused_in_key_27() {
+    let mut record_key = vec![0xa1, 0x82, 0x00];
+    record_key.extend(cbor_bytes(&[0xA0; 28]));
+    record_key.extend(at_least(1));
+    let refused: [(&str, Vec<u8>); 5] = [
+        ("an empty map", vec![0xa0]),
+        (
+            "both bounds nil",
+            map_of(&[(account(0xE0, 0xA0), vec![0x82, 0xf6, 0xf6])]),
+        ),
+        (
+            "an enterprise address as the account",
+            map_of(&[(account(0x61, 0xA0), at_least(1))]),
+        ),
+        (
+            "the same account twice",
+            map_of(&[
+                (account(0xE0, 0xA0), at_least(1)),
+                (account(0xE0, 0xA0), vec![0x05]),
+            ]),
+        ),
+        ("a credential record as the key", record_key),
+    ];
+    for (what, key27) in refused {
+        assert!(
+            decode_transaction(7, &tx_with_key27(&key27)).is_err(),
+            "key 27 with {what} must be refused"
+        );
+    }
+    // The control: the same body with a well-formed map decodes.
+    let good = map_of(&[(account(0xE0, 0xA0), at_least(1))]);
+    let tx = decode_transaction(7, &tx_with_key27(&good)).expect("a well-formed key 27");
+    assert_eq!(tx.body.starting_account_balance_intervals.len(), 1);
+    assert!(tx.body.account_balance_intervals.is_empty());
+}
+
+/// A Conway transaction `[body, witnesses, true, null]` whose body is cardano-cli's inputs,
+/// no outputs, fee 0 and, when given, one more key with its value.
+fn conway_tx(extra: Option<(u8, &[u8])>) -> Vec<u8> {
+    let mut t = vec![0x84, if extra.is_some() { 0xa4 } else { 0xa3 }];
+    t.extend([0x00, 0xd9, 0x01, 0x02, 0x81, 0x82, 0x58, 0x20]);
+    t.extend([0x11; 32]);
+    t.extend([0x00, 0x01, 0x80, 0x02, 0x00]);
+    if let Some((key, value)) = extra {
+        t.extend([0x18, key]);
+        t.extend_from_slice(value);
+    }
+    t.extend([0xa0, 0xf5, 0xf6]);
+    t
+}
+
+/// Dijkstra only: a Conway body (era 6) with key 26 or key 27 is refused as before, whatever
+/// the form of the value, and key 27 twice in one Dijkstra body is refused.
+#[test]
+fn conway_bodies_refuse_keys_26_and_27_and_a_repeated_key_27_is_refused() {
+    // The control: the same Conway transaction without the key decodes.
+    decode_transaction(6, &conway_tx(None)).expect("the Conway control decodes");
+    for value in [at_least(1), vec![0x05]] {
+        let m = map_of(&[(account(0xE0, 0xA0), value)]);
+        for key in [26u8, 27] {
+            let err = decode_transaction(6, &conway_tx(Some((key, &m))))
+                .expect_err("a Conway body has no such key")
+                .to_string();
+            assert!(
+                err.contains(&format!("key {key}")),
+                "key {key} in a Conway body: {err}"
+            );
+        }
+    }
+    // Dijkstra, {0: inputs, 1: outputs, 2: fee, 27: m, 27: m}
+    let m = map_of(&[(account(0xE0, 0xA0), at_least(1))]);
+    let mut t = vec![0x83, 0xa5];
+    t.extend([0x00, 0xd9, 0x01, 0x02, 0x80, 0x01, 0x80, 0x02, 0x00]);
+    for _ in 0..2 {
+        t.extend([0x18, 0x1b]);
+        t.extend_from_slice(&m);
+    }
+    t.extend([0xa0, 0xf6]);
+    assert!(decode_transaction(7, &t).is_err(), "key 27 twice");
+}
+
+/// An encoder asked for a Conway body writes neither key, even when the fields are set.
+#[test]
+fn a_conway_body_is_written_without_keys_26_and_27() {
+    let (cbor_hex, _) = CARDANO_CLI_KEY_27[1];
+    let mut tx = decode_transaction(7, &hex::decode(cbor_hex).unwrap()).unwrap();
+    tx.raw_cbor = None;
+    tx.raw_body_cbor = None;
+    tx.raw_witness_cbor = None;
+    tx.era = Era::Conway;
+    let written = hex::encode(encode_transaction(&tx));
+    assert!(
+        !written.contains("181a"),
+        "key 26 in a Conway body: {written}"
+    );
+    assert!(
+        !written.contains("181b"),
+        "key 27 in a Conway body: {written}"
+    );
+    // `[body, witnesses, is_valid, aux]`, the body a map of three keys: inputs, outputs, fee.
+    assert!(written.starts_with("84a3"), "{written}");
 }
