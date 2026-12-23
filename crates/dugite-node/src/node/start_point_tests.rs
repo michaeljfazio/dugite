@@ -191,6 +191,84 @@ async fn the_newest_k_deep_snapshot_is_the_start_point_in_memory() {
     newest_k_deep_snapshot_is_the_start_point(in_memory()).await;
 }
 
+/// Beside the sidecar of another file, which names another tip and the other backend, a
+/// snapshot is still the start point: its own content says what it is. The pruner loads
+/// nothing. With a store it knows the tip from the store snapshot; without one it does
+/// not, and keeps the older snapshot as well.
+async fn a_snapshot_beside_a_foreign_sidecar_is_used(storage: dugite_storage::StorageConfig) {
+    use dugite_ledger::{SnapshotBackend, SnapshotMeta};
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    assert_eq!(c.h.node.snapshots_to_keep().await.unwrap().floor, b.0);
+    let folder = db(c.h.dir.path());
+    let file = super::start_point::ledger_snapshot_files(&folder)
+        .into_iter()
+        .find(|f| f.slot == Some(b.0))
+        .expect("control");
+    let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;
+    let other = if lsm {
+        SnapshotBackend::DugiteMem
+    } else {
+        SnapshotBackend::DugiteLsm
+    };
+    let mut foreign = SnapshotMeta::load(&file.path).expect("sidecar");
+    assert_ne!(foreign.backend, other.as_tag(), "control");
+    foreign.backend = other.as_tag().into();
+    foreign.tip_hash = Some("00".repeat(32));
+    foreign.state_checksum = "a5".repeat(32);
+    foreign.write_atomic(&file.path).expect("write");
+
+    let keep = c.h.node.snapshots_to_keep().await.expect("a start point");
+    assert_eq!(keep.floor, if lsm { b.0 } else { a.0 });
+    super::start_point::prune_snapshots(&folder, Some(&keep), 0);
+    assert!(file.path.exists());
+    let crash = c.crash().await;
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(b));
+    // The start has not made that sidecar look right.
+    let left = SnapshotMeta::load(&db(crash.path()).join(file.path.file_name().unwrap()));
+    assert_eq!(left.expect("sidecar").tip_hash, foreign.tip_hash);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_beside_a_foreign_sidecar_is_used_lsm() {
+    a_snapshot_beside_a_foreign_sidecar_is_used(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_beside_a_foreign_sidecar_is_used_in_memory() {
+    a_snapshot_beside_a_foreign_sidecar_is_used(in_memory()).await;
+}
+
+/// An older snapshot, or an unlinked `ledger-snapshot.bin`, that cannot be read does not
+/// stop a start that has a good one: it is not opened before its turn comes.
+async fn an_unreadable_file_beside_a_good_snapshot_is_no_obstacle(
+    storage: dugite_storage::StorageConfig,
+) {
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    let older = ledger_files_at(crash.path(), a.0)
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "bin"))
+        .expect("control: the ledger file");
+    let latest = db(crash.path()).join(super::start_point::LATEST_SNAPSHOT);
+    for file in [older, latest] {
+        // A folder in its place: reading it fails for every user.
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::create_dir(&file).expect("mkdir");
+        assert!(dugite_ledger::SnapshotMeta::sidecar_path(&file).exists());
+        let (tip, _) = start(crash.path(), &storage).await;
+        assert_eq!(tip, point(b), "{}", file.display());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_file_beside_a_good_snapshot_is_no_obstacle_lsm() {
+    an_unreadable_file_beside_a_good_snapshot_is_no_obstacle(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_file_beside_a_good_snapshot_is_no_obstacle_in_memory() {
+    an_unreadable_file_beside_a_good_snapshot_is_no_obstacle(in_memory()).await;
+}
+
 /// The newer snapshot that is not k deep is passed over with a reason the
 /// startup logs, and the k-deep one is not.
 #[tokio::test(flavor = "multi_thread")]

@@ -353,7 +353,8 @@ pub(crate) fn candidates_and_passed_over(
     };
     for file in files {
         let Some(slot) = file.slot else { continue };
-        let meta = match dugite_ledger::SnapshotMeta::read(&file.path) {
+        // A sidecar of another file is none: the file's own content says what it is.
+        let meta = match dugite_ledger::SnapshotMeta::read_own(&file.path) {
             Ok(meta) => meta,
             Err(e) => {
                 warn!(snapshot = %file.path.display(), "Ledger snapshot passed over: {e}");
@@ -619,6 +620,7 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
             Err(e) => warn!(sidecar = %meta.display(), "Failed to remove snapshot sidecar: {e}"),
         }
     }
+    remove_sidecars_without_a_snapshot(database_path);
     let store_dir = database_path.join("utxo-store");
     let snapshots_dir = store_dir.join("snapshots");
     for entry in std::fs::read_dir(&snapshots_dir)
@@ -655,6 +657,42 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
         match std::fs::remove_dir_all(entry.path()) {
             Ok(()) => debug!(snapshot = %name, "Pruned old UTxO store snapshot"),
             Err(e) => warn!(snapshot = %name, "Failed to remove old UTxO store snapshot: {e}"),
+        }
+    }
+}
+
+/// Remove the sidecars a prune left that ended between a ledger file and its sidecar.
+/// A save writes the file first, so one without its file is never about to get it.
+fn remove_sidecars_without_a_snapshot(database_path: &Path) {
+    let entries = match std::fs::read_dir(database_path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(path = %database_path.display(), "Old sidecars are not pruned: {e}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(file) = name
+            .to_str()
+            .filter(|name| name.starts_with(FILE_PREFIX) && name.ends_with(".bin.meta.json"))
+            .and_then(|name| name.strip_suffix(".meta.json"))
+        else {
+            continue;
+        };
+        let file = database_path.join(file);
+        // Whether the file is there may be unknown: then its sidecar stays.
+        if !matches!(file.try_exists(), Ok(false)) {
+            continue;
+        }
+        #[cfg(test)]
+        {
+            if tests_killed_prune::now() {
+                return;
+            }
+        }
+        if let Err(e) = dugite_ledger::SnapshotMeta::remove(&file) {
+            warn!(snapshot = %file.display(), "Failed to remove a sidecar without its snapshot: {e}");
         }
     }
 }
@@ -758,7 +796,8 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
     {
         return Ok(false);
     }
-    let (epoch, slot) = match dugite_ledger::SnapshotMeta::read(&latest)? {
+    let own = dugite_ledger::SnapshotMeta::read_own(&latest)?;
+    let (epoch, slot) = match &own {
         Some(m) => (m.epoch, m.slot),
         None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
             Ok(state) => (
@@ -785,6 +824,8 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
         return Ok(false);
     }
     let link = || {
+        // Of a file that was pruned: it would be taken for this one's.
+        dugite_ledger::SnapshotMeta::remove(&named)?;
         #[cfg(test)]
         tests_failed_read::check(&named)?;
         std::fs::hard_link(&latest, &named)
@@ -797,7 +838,7 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
         });
     }
     let meta = dugite_ledger::SnapshotMeta::sidecar_path(&latest);
-    if meta.exists() {
+    if own.is_some() {
         if let Err(e) = std::fs::hard_link(&meta, dugite_ledger::SnapshotMeta::sidecar_path(&named))
         {
             warn!(sidecar = %meta.display(), "Failed to link the snapshot sidecar: {e}");

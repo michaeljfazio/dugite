@@ -86,10 +86,10 @@ impl SnapshotBackend {
 
 /// JSON sidecar written next to each `.bin` snapshot file.
 ///
-/// Written atomically (tmp + rename) after every successful `.bin` write so
-/// that a crash between the two leaves the `.bin` consistent (the next start
-/// will either find a matching `.meta.json` or fall through to
-/// [`infer_backend_from_snapshot`] for back-compat).
+/// Written atomically (tmp + rename) after every successful `.bin` write, and
+/// one that was there is removed before it. So a crash between the two leaves a
+/// `.bin` without a sidecar, never with that of another file, and the next start
+/// falls through to [`infer_backend_from_snapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     /// Backend tag — must match the running node's configured backend.
@@ -136,6 +136,48 @@ impl SnapshotMeta {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(&tmp_path, json.as_bytes())?;
         std::fs::rename(&tmp_path, &meta_path)
+    }
+
+    /// Remove the sidecar of `bin_path`, if there is one.
+    pub fn remove(bin_path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(Self::sidecar_path(bin_path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether this sidecar was written for the snapshot that is at `bin_path` now:
+    /// the checksum in the file's header is the one it names. Reads the header only.
+    /// A file without the `DUGT` header is described by none.
+    pub fn describes(&self, bin_path: &Path) -> Result<bool, UnreadableStoreSnapshot> {
+        let mut header = [0u8; 37];
+        let read = std::fs::File::open(bin_path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
+        match read {
+            Ok(()) if &header[..4] == b"DUGT" => {}
+            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(UnreadableStoreSnapshot::new(bin_path, &e));
+            }
+            _ => return Ok(false),
+        }
+        let checksum: String = header[5..].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(self.state_checksum == checksum)
+    }
+
+    /// [`Self::read`], where a sidecar written for another file is `None`: nothing in
+    /// it is this one's. When the snapshot's header cannot be read the sidecar counts,
+    /// and whoever loads the file meets the error.
+    pub fn read_own(bin_path: &Path) -> Result<Option<SnapshotMeta>, UnreadableStoreSnapshot> {
+        let meta = Self::read(bin_path)?;
+        if let Some(Ok(false)) = meta.as_ref().map(|m| m.describes(bin_path)) {
+            warn!(
+                snapshot = %bin_path.display(),
+                "The sidecar beside this ledger snapshot was written for another one (the \
+                 checksum differs): it is not used"
+            );
+            return Ok(None);
+        }
+        Ok(meta)
     }
 
     /// Load the sidecar for `bin_path`, or `None` if the file does not exist.
@@ -285,7 +327,7 @@ pub fn check_snapshot_backend_match(
     configured_backend: SnapshotBackend,
 ) -> BackendCheckResult {
     // Try explicit sidecar first.
-    if let Some(meta) = SnapshotMeta::load(bin_path) {
+    if let Some(meta) = SnapshotMeta::read_own(bin_path).ok().flatten() {
         if let Some(snap_backend) = SnapshotBackend::from_tag(&meta.backend) {
             return classify_backend_pair(snap_backend, configured_backend);
         }
@@ -914,6 +956,12 @@ impl LedgerState {
 
         let total_bytes = 4 + 1 + CHECKSUM_LEN as u64 + payload_bytes;
 
+        // A sidecar that is there describes another file: an older snapshot at this
+        // slot, or one whose pruning was cut short. Gone first, it cannot be taken for
+        // the new file's if we stop before that one is written.
+        SnapshotMeta::remove(path).map_err(|e| {
+            LedgerError::EpochTransition(format!("Failed to remove the old sidecar: {e}"))
+        })?;
         std::fs::rename(&tmp_path, path)
             .map_err(|e| LedgerError::EpochTransition(format!("Failed to rename snapshot: {e}")))?;
 
@@ -1416,6 +1464,42 @@ mod tests {
         assert_eq!(meta.snapshot_version, LedgerState::SNAPSHOT_VERSION);
         // blake2b-256 → 64 hex chars.
         assert_eq!(meta.state_checksum.len(), 64);
+    }
+
+    /// A new snapshot whose sidecar is not written, by a crash or a failure, is not
+    /// left with the sidecar of the file it replaced, or of one that is gone.
+    #[test]
+    fn a_new_snapshot_is_never_left_with_an_old_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger-snapshot-epoch5-slot999.bin");
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let write = |state: &LedgerState| {
+            let view = LedgerStateSnapshot::from(state);
+            LedgerState::write_snapshot_view_to_path(&view, &path, SnapshotBackend::DugiteLsm)
+                .unwrap();
+        };
+        write(&state);
+        let old = SnapshotMeta::load(&path).expect("sidecar");
+        assert!(old.describes(&path).unwrap());
+
+        // The sidecar cannot be written: a folder is where its staging file goes.
+        let staging = dir
+            .path()
+            .join("ledger-snapshot-epoch5-slot999.bin.meta.json.tmp");
+        std::fs::create_dir(&staging).unwrap();
+        state.epoch = EpochNo(5);
+        write(&state);
+        assert!(!old.describes(&path).unwrap(), "control: another file");
+        assert!(SnapshotMeta::load(&path).is_none());
+        // One an earlier build left there is not read as this file's.
+        std::fs::remove_dir(&staging).unwrap();
+        old.write_atomic(&path).unwrap();
+        assert!(SnapshotMeta::load(&path).is_some(), "control");
+        assert!(SnapshotMeta::read_own(&path).unwrap().is_none());
+
+        write(&state);
+        let new = SnapshotMeta::read_own(&path).unwrap().expect("sidecar");
+        assert!(new.describes(&path).unwrap());
     }
 
     #[test]

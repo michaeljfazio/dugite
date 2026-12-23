@@ -435,6 +435,9 @@ pub(crate) fn link_latest_snapshot(
     epoch_path: &std::path::Path,
     latest_path: &std::path::Path,
 ) -> std::io::Result<()> {
+    // Its sidecar goes before it, or a crash, or a snapshot without a sidecar, would
+    // leave the new link beside the old one's.
+    dugite_ledger::SnapshotMeta::remove(latest_path)?;
     // Remove any existing latest.bin first; `hard_link` fails if the target
     // exists. NotFound is benign (first snapshot on a fresh database).
     match std::fs::remove_file(latest_path) {
@@ -450,13 +453,10 @@ pub(crate) fn link_latest_snapshot(
     // load falls through to backend inference.
     let epoch_meta = dugite_ledger::SnapshotMeta::sidecar_path(epoch_path);
     if epoch_meta.exists() {
-        let latest_meta = dugite_ledger::SnapshotMeta::sidecar_path(latest_path);
-        match std::fs::remove_file(&latest_meta) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        std::fs::hard_link(&epoch_meta, &latest_meta)?;
+        std::fs::hard_link(
+            &epoch_meta,
+            dugite_ledger::SnapshotMeta::sidecar_path(latest_path),
+        )?;
     }
     Ok(())
 }
@@ -1210,6 +1210,22 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
+    /// The link to a snapshot without a sidecar is not left beside the sidecar of the
+    /// snapshot it linked to before.
+    #[test]
+    fn the_latest_link_does_not_keep_the_sidecar_of_another_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let latest = tmp.path().join("ledger-snapshot.bin");
+        let sidecar = dugite_ledger::SnapshotMeta::sidecar_path;
+        write_ledger_files(tmp.path(), &[(5, 100), (6, 200)]);
+        link_latest_snapshot(&ledger_file(tmp.path(), 5, 100), &latest).unwrap();
+        assert!(sidecar(&latest).exists(), "control");
+        let second = ledger_file(tmp.path(), 6, 200);
+        std::fs::remove_file(sidecar(&second)).unwrap();
+        link_latest_snapshot(&second, &latest).unwrap();
+        assert!(latest.exists() && !sidecar(&latest).exists());
+    }
+
     // ── Pruning: the start point and everything newer are kept ───────────
 
     /// Prune with a start point at `floor` and nothing to keep below it.
@@ -1384,7 +1400,29 @@ mod tests {
         for slot in [20u64, 30, 40, 50] {
             store_snapshot(dir, &format!("slot-{slot}"), slot);
         }
+        // The same for a sidecar whose ledger file is gone, with a legacy name too.
+        // Those of the files that stay, and of the latest link, stay.
+        let sidecar = dugite_ledger::SnapshotMeta::sidecar_path;
+        let latest = sidecar(&dir.join("ledger-snapshot.bin"));
+        let orphans = [
+            sidecar(&ledger_file(dir, 1, 20)),
+            sidecar(&ledger_file(dir, 1, 60)),
+            sidecar(&dir.join("ledger-snapshot-epoch0.bin")),
+        ];
+        for path in orphans.iter().chain([&latest]) {
+            std::fs::write(path, b"{}").unwrap();
+        }
         prune_snapshots(dir, Some(30), 1);
+        for path in &orphans {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in [
+            latest,
+            sidecar(&ledger_file(dir, 1, 30)),
+            sidecar(&ledger_file(dir, 1, 40)),
+        ] {
+            assert!(path.exists(), "{}", path.display());
+        }
         assert_eq!(store_snapshots(dir), vec!["slot-30", "slot-40", "slot-50"]);
         assert!(ledger_file(dir, 1, 30).exists());
         assert!(ledger_file(dir, 1, 40).exists());
