@@ -23,7 +23,7 @@ use super::startup_replay_tests::{
 
 const PV: u64 = 10;
 
-fn lsm() -> dugite_storage::StorageConfig {
+pub(super) fn lsm() -> dugite_storage::StorageConfig {
     let mut storage = dugite_storage::StorageConfig::default();
     storage.utxo.backend = dugite_storage::UtxoBackend::Lsm;
     storage.utxo.memtable_size_mb = 16;
@@ -52,12 +52,24 @@ pub(super) fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     }
 }
 
-fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
-    let fee = 400_000;
+pub(super) fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
+    spend_into(sk, input, coin, 400_000, OutputDatum::None)
+}
+
+/// As [`spend`], with another fee and a datum in the output.
+fn spend_into(
+    sk: &PaymentSigningKey,
+    input: TransactionInput,
+    coin: u64,
+    fee: u64,
+    datum: OutputDatum,
+) -> Transaction {
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
     tx.body.inputs = vec![input];
-    tx.body.outputs = vec![out(sk, coin - fee)];
+    let mut output = out(sk, coin - fee);
+    output.datum = datum;
+    tx.body.outputs = vec![output];
     tx.body.fee = Lovelace(fee);
     let raw = dugite_serialization::encode_transaction_body(&tx.body);
     tx.hash = blake2b_256(&raw);
@@ -83,7 +95,7 @@ async fn extend(h: &mut Harness, from_slot: u64, block_no: u64, prev: Hash32) ->
 }
 
 /// Forge + deliver a block carrying `tx` on `tip`; returns (slot, hash).
-async fn deliver_tx(
+pub(super) async fn deliver_tx(
     h: &mut Harness,
     tip: (u64, Hash32),
     block_no: u64,
@@ -130,7 +142,7 @@ async fn deliver_tx(
     panic!("pool never elected");
 }
 
-fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
+pub(super) fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
     for entry in std::fs::read_dir(src).expect("read dir") {
         let entry = entry.expect("entry");
         let to = dst.join(entry.file_name());
@@ -143,7 +155,7 @@ fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOutput)> {
+pub(super) async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOutput)> {
     let ls = node.ledger_state.read().await;
     let mut v = ls.utxo.utxo_set.iter();
     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -151,7 +163,7 @@ async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOu
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Variant {
+pub(super) enum Variant {
     /// ledger snapshot + LSM snapshot taken together, then N blocks, crash.
     Paired,
     /// The store snapshot re-saved under the pre-PR name "ledger" and label "utxo".
@@ -164,7 +176,7 @@ enum Variant {
     NoLsmSnapshot,
 }
 
-struct Crash {
+pub(super) struct Crash {
     pub image: tempfile::TempDir,
     pub hashes: Vec<Hash32>,
     pub final_tip: Point,
@@ -174,10 +186,20 @@ struct Crash {
 
 /// Build a chain, snapshot, then apply `n` chained spends live and take a
 /// crash image (no shutdown snapshot).
-async fn crash_n_ahead(
+pub(super) async fn crash_n_ahead(
     storage: dugite_storage::StorageConfig,
     n: usize,
     variant: Variant,
+) -> Crash {
+    crash_n_ahead_with(storage, n, variant, OutputDatum::None).await
+}
+
+/// As [`crash_n_ahead`], with `datum` in the output of the last block.
+pub(super) async fn crash_n_ahead_with(
+    storage: dugite_storage::StorageConfig,
+    n: usize,
+    variant: Variant,
+    datum: OutputDatum,
 ) -> Crash {
     std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
@@ -213,8 +235,12 @@ async fn crash_n_ahead(
     let mut coin = 100_000_000u64;
     let mut hashes = Vec::new();
     for i in 1..=n {
-        let tx = spend(&sk, input.clone(), coin);
-        coin -= 400_000;
+        let tx = if i == n && datum != OutputDatum::None {
+            spend_into(&sk, input.clone(), coin, 800_000, datum.clone())
+        } else {
+            spend(&sk, input.clone(), coin)
+        };
+        coin -= tx.body.fee.0;
         input = TransactionInput {
             transaction_id: tx.hash,
             index: 0,
@@ -247,7 +273,7 @@ async fn crash_n_ahead(
     }
 }
 
-struct Outcome {
+pub(super) struct Outcome {
     pub tip: Point,
     pub chain_tip: Point,
     pub invalid: usize,
@@ -256,7 +282,7 @@ struct Outcome {
     pub paired: bool,
 }
 
-async fn restart_and_replay(c: &Crash) -> Outcome {
+pub(super) async fn restart_and_replay(c: &Crash) -> Outcome {
     let mut node = build_node(c.image.path(), c.storage.clone());
     let (peer_tx, mut peer_rx) = mpsc::channel(64);
     node.peer_failure_tx = Some(peer_tx);
@@ -331,7 +357,7 @@ async fn after_block(h: &mut Harness, i: usize, variant: Variant) {
     }
 }
 
-fn assert_recovered(c: &Crash, o: &Outcome) {
+pub(super) fn assert_recovered(c: &Crash, o: &Outcome) {
     assert_eq!(o.invalid, 0, "honest blocks cached invalid");
     assert_eq!(o.peer_reports, 0, "peers reported");
     assert_eq!(o.tip, c.final_tip, "ledger must reach the pre-crash tip");
@@ -408,7 +434,7 @@ async fn unlabelled_store_starts_from_a_shallow_snapshot() {
     }
 }
 
-async fn store_paired(node: &crate::node::Node) -> bool {
+pub(super) async fn store_paired(node: &crate::node::Node) -> bool {
     node.ledger_state
         .read()
         .await

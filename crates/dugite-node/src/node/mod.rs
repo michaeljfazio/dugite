@@ -330,8 +330,8 @@ const FETCHED_BLOCKS_CHANNEL_CAP: usize = 4096;
 /// dropping GSM events via try_send in the ChainSync task.
 const GSM_EVENT_CHANNEL_CAP: usize = 4096;
 
-/// #760: hard deadline (seconds) for the main run loop to BREAK after a
-/// shutdown signal, after which an independent watchdog force-exits the
+/// #760: hard deadline for the main run loop to BREAK after a shutdown signal or
+/// a halt, after which an independent watchdog force-exits the
 /// process. Bounds the SIGTERM-to-exit latency so a sync wedge (e.g. the
 /// genesis CSJ-far-ahead loop) can never leave the node un-stoppable: a
 /// wedged node once ignored SIGTERM for 1h42m, forcing a SIGKILL that risks
@@ -339,7 +339,44 @@ const GSM_EVENT_CHANNEL_CAP: usize = 4096;
 /// broken (i.e. never reached the already-bounded post-loop drain), so a
 /// healthy slow drain is never killed. Override via
 /// `DUGITE_SHUTDOWN_DEADLINE_SECS`. A SECOND signal forces immediate exit.
-const SHUTDOWN_LOOP_BREAK_DEADLINE_SECS: u64 = 90;
+const SHUTDOWN_LOOP_BREAK_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Sets the flag when it is dropped.
+struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// End the process when the run loop has not broken `deadline` after `shutdown`
+/// was set, by a signal or by a halt.
+///
+/// Independent of the run loop, so a wedged one that holds the ledger or
+/// ChainDB lock (e.g. genesis CSJ-far-ahead, #760) cannot starve it: such a loop
+/// never reaches the bounded drain after it, and an operator would have to
+/// SIGKILL the node. It does not touch the ledger or the ChainDB: recovery uses
+/// the last periodic snapshot. A loop that broke in time is left to its drain,
+/// which has its own time limits.
+async fn exit_if_loop_is_stuck(
+    mut shutdown: watch::Receiver<bool>,
+    loop_broken: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Duration,
+) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        return;
+    }
+    tokio::time::sleep(deadline).await;
+    if !loop_broken.load(std::sync::atomic::Ordering::Acquire) {
+        error!(
+            deadline_secs = deadline.as_secs(),
+            "run loop did not break within the shutdown deadline (sync wedge?) — forcing exit \
+             to avoid an un-stoppable node; recovery uses the last periodic snapshot"
+        );
+        std::process::exit(1);
+    }
+}
 
 /// Bind the N2N listener with `SO_REUSEADDR` + `SO_REUSEPORT` (Unix) so
 /// outbound connections from this node can share the listen port via
@@ -987,11 +1024,38 @@ pub(crate) fn stored_body_bound_to_header(
 /// done for a store with no labelled snapshot at all (written before labels
 /// existed); a labelled store that pairs with no ledger snapshot, or a failed
 /// restore, is an error: the store's contents cannot be placed on the chain.
-fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
-    if ledger.tip.point == Point::Origin {
-        return Ok(());
-    }
-    match ledger.restore_utxo_store_to_ledger_snapshot() {
+///
+/// The pair is restored BEFORE the store is attached, which reads every entry:
+/// what a crash left in the live state must not keep the node from starting
+/// when that state is thrown away.
+fn attach_utxo_store_at_open(
+    ledger: &mut LedgerState,
+    mut store: dugite_ledger::UtxoStore,
+) -> Result<()> {
+    let at_origin = ledger.tip.point == Point::Origin;
+    let restored = if at_origin {
+        Ok(false)
+    } else {
+        ledger.restore_utxo_store_before_attach(&mut store)
+    };
+    let outcome = match restored {
+        Ok(restored) => {
+            ledger
+                .attach_utxo_store(store)
+                .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
+            if at_origin {
+                return Ok(());
+            }
+            if restored {
+                ledger.utxo.utxo_set.set_store_paired(true);
+                Ok(dugite_ledger::state::UtxoStoreRestore::Restored)
+            } else {
+                ledger.restore_utxo_store_to_ledger_snapshot()
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match outcome {
         Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
             info!(
                 utxos = ledger.utxo.utxo_set.len(),
@@ -1535,6 +1599,10 @@ pub struct Node {
     /// settle, so the real startup sequence can be driven without the network.
     #[cfg(test)]
     pub(crate) stop_run_after_replay_for_test: bool,
+    /// Test seam: called once by `run` itself, on its own task, after the
+    /// startup replay.
+    #[cfg(test)]
+    pub(crate) in_run_for_test: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// Test hook: skip the block-number continuity check against the ledger
     /// tip. A test probing for a leader slot of a block that extends some
     /// OTHER parent than the tip (a competing fork) needs the rest of the
@@ -1971,6 +2039,29 @@ fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &Stor
     };
     if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
         error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+    }
+}
+
+/// See [`Node::halt_on_store_failure`].
+fn halt_for_store_failure(
+    halt: &watch::Sender<Option<String>>,
+    failure: &dugite_ledger::UtxoStoreFailure,
+) {
+    let cause = if failure.disk_full {
+        "The disk that holds the database is full: free some space and restart the node."
+    } else if failure.out_of_file_handles {
+        "No file handle was left. Raise the limit on open files (`ulimit -n` in the shell that \
+         starts the node, `LimitNOFILE=` in a systemd unit) and restart the node."
+    } else {
+        "Check the disk and its permissions, and restart the node."
+    };
+    let reason = format!(
+        "{failure}. {cause} The start restores the store from the snapshot saved with the ledger \
+         snapshot it uses, and applies the blocks after it again. If the node stops here again, \
+         re-import with `dugite-node mithril-import`."
+    );
+    if halt_node(halt, reason.clone()) {
+        error!("UTXO STORE HALT: {reason} Shutting down.");
     }
 }
 
@@ -2681,7 +2772,7 @@ impl Node {
         // existed: no ledger snapshot can be proven to pair with it, so the
         // newest one on the selected chain is used with the store as it is,
         // and the replay re-applies the VolatileDB without validation (see
-        // `restore_utxo_store_at_open`). Once it reaches the ChainDB tip the
+        // `attach_utxo_store_at_open`). Once it reaches the ChainDB tip the
         // next snapshot is labelled, and from then on starts are paired.
         let unlabelled_store = lsm
             && store_schema_current
@@ -2749,6 +2840,8 @@ impl Node {
                 &genesis_config,
             );
         };
+        // The probe below is the first to read the store.
+        let ledger_halt = watch::channel(None).0;
         let mut started: Option<LedgerState> = None;
         // Set once the store fails the size probe: every snapshot that reads
         // the store shares that one store, so none after it can use it either
@@ -2764,6 +2857,7 @@ impl Node {
                         &store_dir,
                         &args.storage_config.utxo,
                         candidate.slot,
+                        &ledger_halt,
                     );
                     if let StoreProbe::Damaged(e) = &probe {
                         // A damaged tree is repaired from the store snapshot
@@ -2787,6 +2881,7 @@ impl Node {
                                     &store_dir,
                                     &args.storage_config.utxo,
                                     candidate.slot,
+                                    &ledger_halt,
                                 );
                             }
                             Err(PairedRestoreFailure::Locked(e)) => {
@@ -3097,6 +3192,9 @@ impl Node {
             }
             match opened {
                 Ok(mut store) => {
+                    // Before anything uses it: attaching, restoring and
+                    // scanning it below can fail as well.
+                    Self::halt_on_store_failure(&mut store, &ledger_halt);
                     info!(
                         path = %utxo_path.display(),
                         memtable_mb = utxo_cfg.memtable_size_mb,
@@ -3150,12 +3248,11 @@ impl Node {
                     // which a preview replay caught as `InvalidPrevGovActionId`.
                     // See `utxo_store_is_usable` and its use at the ledger-choice
                     // site above.
-                    ledger
-                        .attach_utxo_store(store)
-                        .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
-                    // Before anything is derived from the store (the stake
-                    // rebuild below, the replay).
-                    restore_utxo_store_at_open(&mut ledger)?;
+                    //
+                    // The ledger is chosen by now: this puts the store at its
+                    // tip, before anything is derived from the store (the
+                    // stake rebuild below, the replay).
+                    attach_utxo_store_at_open(&mut ledger, store)?;
                 }
                 Err(e) => {
                     // An LSM-mode ledger snapshot carries no UTxOs: they are
@@ -3823,12 +3920,14 @@ impl Node {
             shutdown_rx_for_flush: None,
             peer_failure_rx: None,
             peer_failure_tx: None,
-            ledger_halt: watch::channel(None).0,
+            ledger_halt,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             #[cfg(test)]
             skip_era_checks_for_test: false,
             #[cfg(test)]
             stop_run_after_replay_for_test: false,
+            #[cfg(test)]
+            in_run_for_test: None,
             #[cfg(test)]
             skip_block_no_check_for_test: false,
             #[cfg(test)]
@@ -4430,7 +4529,25 @@ impl Node {
         }
     }
 
+    /// Run the node until it is told to stop.
+    ///
+    /// A failure of the UTxO store unwinds as a panic out of whatever used the
+    /// store. In a task that ends the task, and the halt it has set ends the
+    /// run; here it is turned into the same error, so the process exits with
+    /// the reason and saves nothing.
     pub async fn run(&mut self) -> Result<()> {
+        use futures::FutureExt;
+        let ran = std::panic::AssertUnwindSafe(self.run_until_stopped())
+            .catch_unwind()
+            .await;
+        match (ran, self.ledger_halted()) {
+            (Ok(result), _) => result,
+            (Err(_), Some(reason)) => Err(anyhow::anyhow!("{reason}")),
+            (Err(panic), None) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    async fn run_until_stopped(&mut self) -> Result<()> {
         // cardano-node's notices for a peer snapshot that ledger peers being
         // off makes it ignore (cardano-node 11.2.4 `TopologyP2P.hs`
         // `readTopologyFile` L71-88); `checked_peer_snapshot` does the ignoring.
@@ -4542,10 +4659,21 @@ impl Node {
         // from "loop broke, draining cleanly" (the post-loop block has its own
         // bounded 30s/120s timeouts — leave it alone).
         let loop_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _run_ended = SetOnDrop(loop_broken.clone());
+        // #760: whatever starts the shutdown, a signal or a halt, the run loop
+        // has to break within the deadline.
+        let shutdown_deadline = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(SHUTDOWN_LOOP_BREAK_DEADLINE, Duration::from_secs);
+        tokio::spawn(exit_if_loop_is_stuck(
+            shutdown_rx.clone(),
+            loop_broken.clone(),
+            shutdown_deadline,
+        ));
         #[cfg(unix)]
         {
             let shutdown_tx_clone = shutdown_tx.clone();
-            let loop_broken_wd = loop_broken.clone();
             tokio::spawn(async move {
                 // Startup-time panic is acceptable — if we can't register signal
                 // handlers, the node cannot shut down gracefully.
@@ -4561,24 +4689,8 @@ impl Node {
                 }
                 shutdown_tx_clone.send(true).ok();
 
-                // #760: bounded shutdown watchdog, fully independent of the run
-                // loop (so a wedged run loop holding ledger/chain_db locks
-                // cannot starve it). Race the loop-break deadline against a
-                // SECOND signal:
-                //   - second SIGINT/SIGTERM  -> immediate forced exit (operator
-                //     escape hatch, matches cardano-node muscle memory),
-                //   - deadline elapses && the loop has NOT broken -> the run
-                //     loop is wedged (e.g. genesis CSJ-far-ahead, #760) and will
-                //     never reach the bounded post-loop drain, so force-exit
-                //     rather than leave an un-stoppable node that an operator
-                //     would have to SIGKILL (risking DB corruption).
-                // It deliberately does NOT touch ledger_state/chain_db: it relies
-                // on the last periodic atomic snapshot for recovery, so it is
-                // safe even when those locks are held by the wedge.
-                let deadline_secs = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(SHUTDOWN_LOOP_BREAK_DEADLINE_SECS);
+                // A second signal within the deadline exits at once (operator
+                // escape hatch, matches cardano-node muscle memory).
                 tokio::select! {
                     _ = signal::ctrl_c() => {
                         error!("second shutdown signal (SIGINT) — forcing immediate exit");
@@ -4588,19 +4700,7 @@ impl Node {
                         error!("second shutdown signal (SIGTERM) — forcing immediate exit");
                         std::process::exit(143);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(deadline_secs)) => {
-                        if !loop_broken_wd.load(std::sync::atomic::Ordering::Acquire) {
-                            error!(
-                                deadline_secs,
-                                "run loop did not break within the shutdown deadline \
-                                 (sync wedge?) — forcing exit to avoid an un-stoppable \
-                                 node; recovery uses the last periodic snapshot (#760)"
-                            );
-                            std::process::exit(1);
-                        }
-                        // Loop broke in time; the post-loop drain owns the rest
-                        // (its own bounded 30s/120s force-exits). Watchdog done.
-                    }
+                    _ = tokio::time::sleep(shutdown_deadline) => {}
                 }
             });
         }
@@ -4720,6 +4820,10 @@ impl Node {
         self.settle_chain_db_with_ledger(&shutdown_rx).await;
         if let Some(reason) = self.ledger_halted() {
             return Err(anyhow::anyhow!("halted after startup replay: {reason}"));
+        }
+        #[cfg(test)]
+        if let Some(call) = self.in_run_for_test.take() {
+            call();
         }
         #[cfg(test)]
         if self.stop_run_after_replay_for_test {
@@ -7571,7 +7675,11 @@ impl Node {
         )
         .await;
         match save_result {
-            Ok(()) => info!("Shutdown complete"),
+            // The save itself can fail, on a full disk for one: not a clean stop.
+            Ok(()) => match self.ledger_halted() {
+                Some(reason) => return Err(anyhow::anyhow!("{reason}")),
+                None => info!("Shutdown complete"),
+            },
             Err(_) => {
                 error!(
                     "Final shutdown snapshot timed out after 120s, forcing exit \
@@ -7898,7 +8006,8 @@ impl Node {
     /// down instead lets the next start recover from the newest ledger
     /// snapshot that pairs with a UTxO store snapshot, the way Haskell's
     /// LedgerDB initialises from a snapshot. `remedy` says what the operator
-    /// can do if that start cannot recover either.
+    /// can do if that start cannot recover either. The first reason to halt is
+    /// the one `run` returns: what follows can be a consequence of it.
     pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
         halt_for_ledger(&self.ledger_halt, reason, remedy);
     }
@@ -7930,6 +8039,20 @@ impl Node {
                 }
             }
         });
+    }
+
+    /// Stop the node at the first failure of the ledger's UTxO store, whatever
+    /// used it: the apply path, a snapshot, a replay, a query or the mempool.
+    ///
+    /// cardano-node does the same: a file system error is `shutdownNode` in
+    /// ouroboros-consensus `Node/RethrowPolicy.hs`, and in a background thread
+    /// it reaches the main thread through `forkLinkedThread`.
+    fn halt_on_store_failure(
+        store: &mut dugite_ledger::UtxoStore,
+        halt: &watch::Sender<Option<String>>,
+    ) {
+        let halt = halt.clone();
+        store.on_failure(move |failure| halt_for_store_failure(&halt, failure));
     }
 
     /// Halt the node when the ledger is behind the ChainDB tip and does not move
@@ -11933,6 +12056,7 @@ impl Node {
         utxo_path: &std::path::Path,
         utxo_cfg: &dugite_storage::UtxoConfig,
         snapshot_slot: u64,
+        ledger_halt: &watch::Sender<Option<String>>,
     ) -> StoreProbe {
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
@@ -11960,6 +12084,7 @@ impl Node {
             utxo_cfg.bloom_filter_bits_per_key,
         ) {
             Ok(mut store) => {
+                Self::halt_on_store_failure(&mut store, ledger_halt);
                 let count = store.count_entries();
                 if count < min_expected {
                     warn!(
@@ -14616,6 +14741,8 @@ mod set_repeat_tests;
 mod start_point_tests;
 #[cfg(test)]
 mod startup_replay_tests;
+#[cfg(test)]
+mod store_failure_tests;
 #[cfg(test)]
 mod stored_header_tests;
 #[cfg(test)]

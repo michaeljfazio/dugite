@@ -114,7 +114,7 @@ impl Candidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorePairing {
     /// In-memory backend, or an LSM store that has no labelled snapshot at
-    /// all (written before labels existed; see `restore_utxo_store_at_open`).
+    /// all (written before labels existed; see `attach_utxo_store_at_open`).
     NotNeeded,
     /// LSM backend: an LSM-mode ledger snapshot is usable only with the
     /// store snapshot saved at its tip, labelled with that exact tip.
@@ -398,7 +398,8 @@ pub(crate) fn prune_snapshots(database_path: &Path, floor: Option<u64>, keep_new
             continue;
         };
         let base = name
-            .strip_suffix(dugite_ledger::state::UTXO_SNAPSHOT_STAGING_SUFFIX)
+            .strip_suffix(dugite_ledger::state::UTXO_SNAPSHOT_REPLACED_SUFFIX)
+            .or_else(|| name.strip_suffix(dugite_ledger::state::UTXO_SNAPSHOT_STAGING_SUFFIX))
             .unwrap_or(&name);
         let stale = match dugite_ledger::state::parse_utxo_store_snapshot_name(base) {
             Some(slot) => slot < floor && !kept_slots.contains(&slot),

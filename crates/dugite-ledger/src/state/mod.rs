@@ -25,7 +25,8 @@ pub use snapshot::{
     migrate_legacy_utxo_store_snapshots, parse_utxo_snapshot_label, parse_utxo_store_snapshot_name,
     utxo_snapshot_label, utxo_store_has_labelled_snapshot, utxo_store_pair_tips,
     utxo_store_snapshot_label, utxo_store_snapshot_name, utxo_store_snapshot_tip, UtxoStoreRestore,
-    LEGACY_UTXO_SNAPSHOT, LEGACY_UTXO_SNAPSHOT_PREV, UTXO_SNAPSHOT_STAGING_SUFFIX,
+    LEGACY_UTXO_SNAPSHOT, LEGACY_UTXO_SNAPSHOT_PREV, UTXO_SNAPSHOT_REPLACED_SUFFIX,
+    UTXO_SNAPSHOT_STAGING_SUFFIX,
 };
 pub mod snapshot_format;
 pub mod substates;

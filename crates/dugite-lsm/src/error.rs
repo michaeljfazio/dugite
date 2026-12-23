@@ -73,6 +73,13 @@ pub enum Error {
     )]
     RestoreInProgress,
 
+    /// A failed append left part of an entry at the end of the write-ahead
+    /// log and it could not be cut off again. A later entry would be lost
+    /// behind it at the next open, so no write is taken until the log has
+    /// been cleared.
+    #[error("the write-ahead log ends in a broken entry; no write is possible")]
+    WalBroken,
+
     /// Key is too large to fit in a single page.
     #[error("key too large: {size} bytes (max {max})")]
     KeyTooLarge { size: usize, max: usize },
@@ -80,6 +87,37 @@ pub enum Error {
     /// Value is too large to fit in a single page.
     #[error("value too large: {size} bytes (max {max})")]
     ValueTooLarge { size: usize, max: usize },
+}
+
+/// The process, or the system, has no file handle left. It says nothing about
+/// the files on disk.
+pub fn is_out_of_file_handles(e: &io::Error) -> bool {
+    // ENFILE and EMFILE; on Windows ERROR_TOO_MANY_OPEN_FILES.
+    const CODES: &[i32] = if cfg!(windows) { &[4] } else { &[23, 24] };
+    e.raw_os_error().is_some_and(|c| CODES.contains(&c))
+}
+
+impl Error {
+    /// See [`is_out_of_file_handles`]; also when it kept a run from being opened.
+    pub fn is_out_of_file_handles(&self) -> bool {
+        match self {
+            Error::Io(e) => is_out_of_file_handles(e),
+            Error::RunUnavailable { source, .. } => source.is_out_of_file_handles(),
+            _ => false,
+        }
+    }
+
+    /// The disk is full, or the user's quota on it is used up.
+    pub fn is_disk_full(&self) -> bool {
+        match self {
+            Error::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ),
+            Error::RunUnavailable { source, .. } => source.is_disk_full(),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

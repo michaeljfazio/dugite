@@ -30,15 +30,19 @@ pub struct WriteResult {
 /// before calling this function (newest value wins).
 ///
 /// Returns the fence index and bloom filter for the written data.
-pub fn write_sstable(
+///
+/// The entries are taken by reference, so a memtable is written without being
+/// emptied or copied first.
+pub fn write_sstable<'a>(
     path: &Path,
-    entries: &[(Key, Option<Value>)],
+    entries: impl ExactSizeIterator<Item = (&'a Key, &'a Option<Value>)>,
     page_size: usize,
     bloom_bits_per_key: usize,
 ) -> Result<WriteResult> {
+    let entry_count = entries.len();
     let mut file = BufWriter::new(File::create(path)?);
     let mut fence = FenceIndex::new();
-    let mut bloom = BloomFilter::new(entries.len(), bloom_bits_per_key);
+    let mut bloom = BloomFilter::new(entry_count, bloom_bits_per_key);
     let data_capacity = page_size - PAGE_HEADER_SIZE;
 
     let mut page_entries: Vec<(Key, Option<Value>)> = Vec::new();
@@ -89,7 +93,7 @@ pub fn write_sstable(
     Ok(WriteResult {
         fence,
         bloom,
-        entry_count: entries.len(),
+        entry_count,
         page_count,
     })
 }
@@ -109,7 +113,7 @@ mod tests {
             (Key::from([3]), Some(Value::from([30]))),
         ];
 
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.entry_count, 3);
         assert_eq!(result.page_count, 1); // Small entries fit in one page
         assert_eq!(result.fence.len(), 1);
@@ -133,7 +137,7 @@ mod tests {
             entries.push((key, Some(value)));
         }
 
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.entry_count, 500);
         assert!(result.page_count > 1);
         assert_eq!(result.fence.len(), result.page_count);
@@ -150,7 +154,7 @@ mod tests {
             (Key::from([3]), Some(Value::from([30]))),
         ];
 
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.entry_count, 3);
         // Tombstones ARE in the bloom filter (needed for correct lookup)
         assert!(result.bloom.may_contain(&Key::from([2])));
@@ -169,7 +173,7 @@ mod tests {
         ];
 
         // Even with 4096-byte pages, oversized entries should succeed
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.entry_count, 3);
         assert!(result.bloom.may_contain(&Key::from([2])));
     }

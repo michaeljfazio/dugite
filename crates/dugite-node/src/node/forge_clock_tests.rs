@@ -289,7 +289,7 @@ fn step_clock(step: &StepClock, secs: i64) {
 
 /// A `tracing` writer that keeps what was logged.
 #[derive(Clone, Default)]
-struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Capture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -309,7 +309,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 }
 
 impl Capture {
-    fn lines_with(&self, needle: &str) -> Vec<String> {
+    pub(super) fn lines_with(&self, needle: &str) -> Vec<String> {
         String::from_utf8_lossy(&self.0.lock().unwrap())
             .lines()
             .filter(|l| l.contains(needle))
@@ -321,12 +321,12 @@ impl Capture {
 /// Tests that hit the clock's rewind warning (captured or not) run one at a time:
 /// a callsite first reached on a thread with no subscriber caches "never", and a
 /// parallel test's captured subscriber would then miss the line.
-async fn one_log_test_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+pub(super) async fn one_log_test_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
     static LOG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     LOG_TESTS.lock().await
 }
 
-fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(capture.clone())

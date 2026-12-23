@@ -4,7 +4,7 @@
 //! determines when runs at a level should be merged into the next level.
 
 /// A level in the LSM tree, containing zero or more sorted runs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Level {
     /// Level number (0 = flush target, higher = older/larger data).
     pub number: usize,
