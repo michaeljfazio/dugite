@@ -20,6 +20,7 @@ pub mod key;
 mod key_file;
 pub(crate) mod leadership;
 mod ledger_json;
+mod ledger_peers;
 mod min_fee;
 pub mod node;
 pub(crate) mod op_cert_counter;

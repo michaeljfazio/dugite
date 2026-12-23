@@ -803,7 +803,7 @@ fn aeson_string(out: &mut String, s: &str) {
 }
 
 /// Haskell `show :: Double -> String`.
-fn haskell_show_double(x: f64) -> String {
+pub(super) fn haskell_show_double(x: f64) -> String {
     // Rust's `{:e}` prints the shortest digits that round-trip, the same
     // digits as Haskell's `floatToDigits`.
     let s = format!("{:e}", x.abs());

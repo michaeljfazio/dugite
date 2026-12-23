@@ -123,6 +123,14 @@ async fn serve(
 /// Run `dugite-cli query tip` against a node replaying `scenario`, the clock pinned to `now`
 /// (the raw value of `DUGITE_CLI_NOW_UNIX_SECS`); returns the process output and the queries sent.
 fn run_tip(scenario: &'static str, now: &str) -> (std::process::Output, Vec<String>) {
+    run_tip_with(scenario, now, &[])
+}
+
+fn run_tip_with(
+    scenario: &'static str,
+    now: &str,
+    args: &[&str],
+) -> (std::process::Output, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -139,6 +147,7 @@ fn run_tip(scenario: &'static str, now: &str) -> (std::process::Output, Vec<Stri
         .arg(&socket)
         .arg("--testnet-magic")
         .arg(MAGIC.to_string())
+        .args(args)
         .output()
         .expect("run dugite-cli");
     let _ = cli_exited.send(());
@@ -196,6 +205,35 @@ fn query_tip_at_origin_has_no_block_hash_or_slot() {
     let expected =
         serde_json::json!({"epoch": 0, "era": "Conway", "slotInEpoch": 0, "slotsToEpochEnd": 400});
     assert_eq!(serde_json::Value::Object(fields), expected);
+}
+
+/// What cardano-cli 11.7.0.0 wrote for these replies. The sync progress of the origin is 0.00 at
+/// both clocks, and there is none past the horizon.
+#[test]
+fn query_tip_writes_yaml_and_files_as_cardano_cli_does() {
+    let hash = "cd".repeat(32);
+    let origin_yaml =
+        "epoch: 0\nera: Conway\nslotInEpoch: 0\nslotsToEpochEnd: 400\nsyncProgress: '0.00'\n";
+    let horizon_yaml = format!("block: 321\nhash: {hash}\nslot: 5000\n");
+    let horizon_json =
+        format!("{{\n    \"block\": 321,\n    \"hash\": \"{hash}\",\n    \"slot\": 5000\n}}");
+    for (scenario, yaml, wanted) in [
+        ("origin", true, origin_yaml),
+        ("past_horizon", true, horizon_yaml.as_str()),
+        ("past_horizon", false, horizon_json.as_str()),
+    ] {
+        let mut args = if yaml { vec!["--output-yaml"] } else { vec![] };
+        let (output, _) = run_tip_with(scenario, "1700000000", &args);
+        assert!(output.status.success(), "{scenario}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), wanted);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tip");
+        args.extend(["--out-file", file.to_str().unwrap()]);
+        let (output, _) = run_tip_with(scenario, "1700000000", &args);
+        assert!(output.status.success() && output.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), wanted);
+    }
 }
 
 /// cardano-cli prints nothing and exits 1 when the reply to any of its five queries is missing

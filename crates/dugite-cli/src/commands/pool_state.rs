@@ -165,17 +165,20 @@ fn address<const N: usize>(d: &mut Decoder<'_>) -> Result<[u8; N]> {
         .map_err(|_| anyhow!("an IP address of {} bytes instead of {N}", bytes.len()))
 }
 
-/// The ledger writes the four 32-bit words of an IPv6 address in little-endian order. The text
-/// is that of Haskell's `iproute`, which writes the last two groups as an IPv4 address also if
-/// all but those are 0 (unless only the last is not), where Rust does so after `::ffff:` only.
+/// The ledger writes the four 32-bit words of an IPv6 address in little-endian order.
 fn ipv6_text(mut bytes: [u8; 16]) -> String {
     for word in bytes.chunks_exact_mut(4) {
         word.reverse();
     }
-    let ip = Ipv6Addr::from(bytes);
+    iproute_ipv6(bytes.into())
+}
+
+/// The text of Haskell's `iproute`, which writes the last two groups as an IPv4 address also if all
+/// but those are 0 (unless only the last is not), where Rust does so after `::ffff:` only.
+pub(super) fn iproute_ipv6(ip: Ipv6Addr) -> String {
     match ip.segments() {
         [0, 0, 0, 0, 0, 0, high, _] if high != 0 => {
-            let [.., a, b, c, e] = bytes;
+            let [.., a, b, c, e] = ip.octets();
             format!("::{}", Ipv4Addr::new(a, b, c, e))
         }
         _ => ip.to_string(),
