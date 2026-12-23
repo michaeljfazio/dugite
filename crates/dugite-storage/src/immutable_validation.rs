@@ -40,7 +40,8 @@
 //! damage makes these.
 //!
 //! The chunk files are the source of truth: a damaged or missing index is
-//! written again from them, as in `validateChunk`.
+//! written again from them, as in `validateChunk`. That includes the primary index,
+//! which only cardano-node reads.
 
 use crate::immutable_db::{
     extract_header_bounds, remove_clean_marker, ImmutableDB, ImmutableDBError, SecondaryEntry,
@@ -433,6 +434,23 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    /// Whether the primary index of a chunk whose other files are as they should be is
+    /// missing or another one than its blocks give. dugite does not read that file, but
+    /// cardano-node cannot find the blocks without it, and compares it too
+    /// (`validateChunk`, "if it is missing, parsing fails, or it does not match the
+    /// reconstructed primary index, overwrite it").
+    fn primary_differs(&self, found: &ReadChunk) -> Result<bool, ImmutableDBError> {
+        // Chunks that are not numbered by slot (dugite v2.7.1 and older) have no primary
+        // index that says where a block is, whatever is written.
+        let by_slot = |e: &SecondaryEntry| e.slot / self.chunk_size == found.chunk;
+        if found.damage.is_some() || found.index_differs || !found.entries.iter().all(by_slot) {
+            return Ok(false);
+        }
+        let on_disk = self.read(&chunk_file(self.dir, found.chunk, "primary"), found.chunk)?;
+        let expected = ImmutableDB::primary_index(found.chunk, self.chunk_size, &found.entries);
+        Ok(on_disk != Some(expected))
+    }
+
     /// The index entry of the block `cbor`. What its header does not say in a way
     /// that fits this chunk is taken from the entry on disk.
     fn entry(
@@ -584,7 +602,12 @@ pub struct Cut {
 pub struct Validation {
     dir: PathBuf,
     chunk_size: u64,
+    body_check: BodyCheck,
     repairs: Vec<Repair>,
+    /// Chunks of which only the primary index is missing or not the right one. The last
+    /// chunk with blocks is not among them: it is still written to, and gets its index
+    /// when it is finished or at an orderly stop.
+    primaries: Vec<u64>,
     /// Chunks to delete, in order.
     remove: Vec<u64>,
     pub cut: Option<Cut>,
@@ -819,7 +842,9 @@ fn check(
     let mut out = Validation {
         dir: dir.to_path_buf(),
         chunk_size,
+        body_check,
         repairs: Vec::new(),
+        primaries: Vec::new(),
         remove: Vec::new(),
         cut: None,
         blocks: 0,
@@ -884,19 +909,24 @@ fn check(
     // The first chunk whose index names blocks while its data is gone.
     let mut emptied: Option<u64> = None;
     'chunks: for group in numbers.chunks(readers) {
-        let read: Vec<Result<ReadChunk, ImmutableDBError>> = std::thread::scope(|s| {
+        let read: Vec<Result<(ReadChunk, bool), ImmutableDBError>> = std::thread::scope(|s| {
             let reader = &reader;
-            let running: Vec<_> = group
-                .iter()
-                .map(|&n| s.spawn(move || reader.read_chunk(n)))
-                .collect();
+            let read = move |n: u64| -> Result<(ReadChunk, bool), ImmutableDBError> {
+                let found = reader.read_chunk(n)?;
+                let primary_differs = reader.primary_differs(&found)?;
+                Ok((found, primary_differs))
+            };
+            let running: Vec<_> = group.iter().map(|&n| s.spawn(move || read(n))).collect();
             running
                 .into_iter()
                 .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                 .collect()
         });
         for found in read {
-            let found = found?;
+            let (found, primary_differs) = found?;
+            if primary_differs {
+                out.primaries.push(found.chunk);
+            }
             out.bytes += found.bytes;
             let holds_data = !found.entries.is_empty() || found.damage.is_some();
             if found.bytes == 0 && found.indexed > 0 {
@@ -1043,6 +1073,8 @@ fn check(
             reason: damage.reason,
         });
     }
+    out.primaries
+        .retain(|&n| tip.is_some_and(|(_, last)| n < last));
     out.elapsed = started.elapsed();
     Ok(out)
 }
@@ -1086,7 +1118,7 @@ pub(crate) fn remove_if_there(path: &Path) -> io::Result<()> {
 impl Validation {
     /// Whether the files are as they should be.
     pub fn is_intact(&self) -> bool {
-        self.cut.is_none() && self.repairs.is_empty()
+        self.cut.is_none() && self.repairs.is_empty() && self.primaries.is_empty()
     }
 
     /// Write the repairs and the cut to disk.
@@ -1152,11 +1184,47 @@ impl Validation {
         for repair in &self.repairs {
             self.repair(repair)?;
         }
+        self.write_primaries()?;
         crate::immutable_db::sync_dir(&self.dir)?;
         info!(
             blocks = self.blocks,
             gib, secs, "ImmutableDB: every remaining block is intact"
         );
+        Ok(())
+    }
+
+    /// The blocks are read again instead of kept since the check: there can be many.
+    fn write_primaries(&self) -> Result<(), ImmutableDBError> {
+        let (Some(first), Some(last)) = (self.primaries.first(), self.primaries.last()) else {
+            return Ok(());
+        };
+        warn!(
+            chunks = self.primaries.len(),
+            first,
+            last,
+            "ImmutableDB: writing the primary index of these chunks again. It was missing or \
+             out of date, which only cardano-node notices. No block is affected"
+        );
+        let reader = Reader {
+            dir: &self.dir,
+            numbers: &[],
+            chunk_size: self.chunk_size,
+            body_check: self.body_check,
+            #[cfg(test)]
+            fail_read: None,
+        };
+        for &chunk in &self.primaries {
+            let found = reader.read_chunk(chunk)?;
+            if found.damage.is_some() || found.index_differs {
+                return Err(ImmutableDBError::CannotCheck {
+                    chunk,
+                    file: format!("{chunk:05}.chunk"),
+                    source: io::Error::other("its files are not as they were when checked"),
+                });
+            }
+            change()?;
+            ImmutableDB::write_primary_index(&self.dir, chunk, self.chunk_size, &found.entries)?;
+        }
         Ok(())
     }
 
@@ -1384,6 +1452,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The full check writes the primary index of an older chunk again if it is missing,
+    /// cut short or from an earlier stop, also in a chunk without blocks. The files are
+    /// then those of a database that was never interrupted, and no block is cut. A failure
+    /// on the way leaves the rest to the next start.
+    #[test]
+    fn a_wrong_primary_index_of_an_older_chunk_is_written_again() {
+        // Chunk 2 has no blocks.
+        let chain = chain_at(|n| (n / 3 + u64::from(n >= 6)) * CHUNK + 10 * (n % 3 + 1));
+        let store = |len: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).unwrap();
+            append(&mut db, &chain[..len]);
+            db.flush().unwrap();
+            dir
+        };
+        let whole = chunk_files(store(LEN).path());
+        let earlier = chunk_files(store(4).path());
+        for interrupted in [false, true] {
+            let dir = store(LEN);
+            let at = |chunk| chunk_file(dir.path(), chunk, "primary");
+            std::fs::remove_file(at(0)).unwrap();
+            std::fs::write(at(1), &earlier["00001.primary"]).unwrap();
+            std::fs::remove_file(at(2)).unwrap();
+            std::fs::write(at(3), &whole["00003.primary"][..20]).unwrap();
+            let harmed = chunk_files(dir.path());
+
+            // After a clean stop the older chunks are not read, as in cardano-node.
+            assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+            assert!(chunk_files(dir.path()) == harmed, "after a clean stop");
+
+            std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
+            let found = validate(dir.path(), CHUNK, &[genesis()], shelley_body_check).unwrap();
+            assert!(found.cut.is_none() && found.repairs.is_empty());
+            assert_eq!(found.primaries, [0, 1, 2, 3]);
+            if interrupted {
+                FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((3, libc::ENOSPC)));
+                let opened = open(dir.path());
+                FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
+                assert!(opened.is_err(), "control");
+                let now = chunk_files(dir.path());
+                assert_eq!(now["00001.primary"], whole["00001.primary"], "control");
+                assert!(now != whole, "control: not all of them");
+            }
+            assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+            assert!(
+                chunk_files(dir.path()) == whole,
+                "interrupted: {interrupted}"
+            );
+        }
+    }
+
+    /// A chunk that is damaged after its check gets no primary index of what is left.
+    #[test]
+    fn no_primary_index_is_written_for_a_chunk_damaged_since_the_check() {
+        for extension in ["chunk", "secondary"] {
+            let (dir, _) = stored(false);
+            let primary = chunk_file(dir.path(), 1, "primary");
+            std::fs::remove_file(&primary).unwrap();
+            let found = validate(dir.path(), CHUNK, &[genesis()], shelley_body_check).unwrap();
+            assert_eq!(found.primaries, [1], "control");
+
+            let file = chunk_file(dir.path(), 1, extension);
+            let bytes = std::fs::read(&file).unwrap();
+            std::fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+            let refused = found.write_primaries().unwrap_err();
+            assert!(
+                matches!(refused, ImmutableDBError::CannotCheck { chunk: 1, .. }),
+                "{extension}: {refused}"
+            );
+            assert!(!primary.exists(), "{extension}");
+
+            std::fs::write(&file, &bytes).unwrap();
+            found.write_primaries().unwrap();
+            assert!(primary.exists(), "control");
+        }
+    }
+
+    /// The last chunk is still written to, and has no primary index after a kill. Chunks
+    /// that are not numbered by slot cannot have a right one.
+    #[test]
+    fn no_primary_index_is_written_for_the_last_chunk_or_with_old_chunk_numbers() {
+        let (dir, _) = stored(false);
+        let last = chunk_file(dir.path(), 4, "primary");
+        std::fs::remove_file(&last).unwrap();
+        let check = |size| validate(dir.path(), size, &[genesis()], shelley_body_check).unwrap();
+        assert!(check(CHUNK).is_intact());
+        std::fs::remove_file(chunk_file(dir.path(), 1, "primary")).unwrap();
+        assert_eq!(check(CHUNK).primaries, [1], "control");
+        // With twice the slots per chunk, only chunk 0 has the number of its slots.
+        assert_eq!(check(2 * CHUNK).primaries, [0]);
+        assert!(!last.exists());
     }
 
     /// With the clean marker the blocks of older chunks are not read, as in

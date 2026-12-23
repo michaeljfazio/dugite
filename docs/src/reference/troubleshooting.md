@@ -299,6 +299,7 @@ messages you may see, and what each means:
 | `reconciling tail chunk — truncating to the verified prefix; dropped blocks will be re-fetched from peers` | The tail chunk was CRC-verified block by block and cut back to the last good one. The dropped blocks come back from peers |
 | `STORED BLOCKS LOST. The data file of the last chunk is empty, but its index names blocks` | The blocks of that chunk are gone; `blocks_lost` says how many. They come back from peers. Check the disk |
 | `quarantining unservable tail chunk — data preserved, blocks will be re-fetched from peers` | The tail chunk could not be verified at all. Renamed to `<NNNNN>.chunk.orphaned`; its `.secondary` and `.primary` are deleted |
+| `writing the primary index of these chunks again` | After a stop that was not orderly, `.primary` files of older chunks were missing or out of date. Only cardano-node reads them. No block is affected |
 | `tail chunk does not chain onto the previous chunk — quarantining the orphan island above the hole` | The chain has a break at the tail boundary; everything above it is quarantined |
 
 Quarantined data is **preserved**, never deleted. Once the node is healthy you
