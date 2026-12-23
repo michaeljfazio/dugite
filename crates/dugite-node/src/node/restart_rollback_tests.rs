@@ -261,6 +261,48 @@ async fn restart_then_rollback_of_k_blocks_to_a_longer_fork_lsm() {
     restart_then_rollback_k(lsm_storage()).await;
 }
 
+/// A shorter fork that was stored before a graceful stop is still stored after
+/// the restart, and is adopted once blocks that arrive later make it the longer
+/// one. It branches off at the ImmutableDB tip of the restart, so the open must
+/// tell it from a fork that can no longer be adopted.
+async fn a_fork_stored_before_the_stop_is_adopted_after_it(storage: dugite_storage::StorageConfig) {
+    let (mut h, blocks) = chain(&storage).await;
+    let tip = blocks[TIP_BLOCK as usize - 1];
+    // B8' and B9' on B7, k below the tip.
+    let parent = (TIP_BLOCK - K) as usize - 1;
+    let stored = deliver_fork(&mut h, &blocks, parent, K - 1, tip.0).await;
+    assert_eq!(h.chain_db_tip_point().await, point(tip), "control: shorter");
+    graceful_stop(&h).await;
+    let mut h = restart(h, &storage).await;
+    assert_eq!(immutable_tip(&h).await, Some(point(blocks[parent])));
+    assert_eq!(h.chain_db_tip_point().await, point(tip));
+    for (_, hash) in &stored {
+        assert!(
+            h.node.chain_db.read().await.has_block(hash),
+            "the restart keeps the fork"
+        );
+    }
+    // B10' and B11' alone reach the node now.
+    let fork: Vec<_> = blocks[..=parent].iter().chain(&stored).copied().collect();
+    let last = fork.len() - 1;
+    let after = stored.last().expect("a fork").0;
+    let new = deliver_fork(&mut h, &fork, last, 2, after).await;
+    let want = point(*new.last().expect("new blocks"));
+    assert_eq!(h.chain_db_tip_point().await, want);
+    assert_eq!(h.ledger_tip_point().await, want, "the ledger follows");
+    assert!(h.node.ledger_halted().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_stored_before_the_stop_is_adopted_after_it_in_memory() {
+    a_fork_stored_before_the_stop_is_adopted_after_it(in_memory()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_stored_before_the_stop_is_adopted_after_it_lsm() {
+    a_fork_stored_before_the_stop_is_adopted_after_it(lsm_storage()).await;
+}
+
 /// A shallower rollback (1 block) after a restart is adopted too.
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_then_rollback_of_one_block_to_a_longer_fork() {
