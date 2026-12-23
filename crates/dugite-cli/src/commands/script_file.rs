@@ -12,7 +12,6 @@ use super::transaction::{parse_json_native_script, PlutusVersion};
 use super::tx_metadata::{parse_json, with_nesting_stack, Json};
 use anyhow::{bail, Context, Result};
 use dugite_primitives::hash::{blake2b_224_tagged, Hash28};
-use dugite_primitives::transaction::NativeScript;
 use dugite_serialization::encode_native_script;
 use dugite_uplc::eval_redeemer::validate_script_well_formed;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
@@ -57,7 +56,7 @@ impl Script {
             let script = parse_json_native_script(&json).context(
                 "neither a text envelope (type, description and cborHex) nor a native script",
             )?;
-            Ok(Self::Native(native_cbor(&script)))
+            Ok(Self::Native(encode_native_script(&script)))
         })?
     }
 
@@ -71,7 +70,7 @@ impl Script {
                     .map_err(|e| anyhow::anyhow!("not a native script: {e}"))?;
                 // Of other encodings of the same script cardano-cli takes the hash of the file's
                 // bytes in one command and that of its own encoding in the next.
-                if native_cbor(&script) != bytes {
+                if encode_native_script(&script) != bytes {
                     bail!("the native script is not encoded as the ledger encodes it");
                 }
                 return Ok(Self::Native(bytes));
@@ -142,34 +141,6 @@ fn without_double_encoding(bytes: Vec<u8>) -> Vec<u8> {
         Some(inner) if content(&inner).is_some() => inner,
         _ => bytes,
     }
-}
-
-/// The CBOR of a native script as the ledger writes it: a list of more than 23 scripts has no
-/// length but an end mark (`encodeFoldableEncoder`).
-fn native_cbor(script: &NativeScript) -> Vec<u8> {
-    let (head, scripts) = match script {
-        NativeScript::ScriptAll(scripts) => (vec![0x82, 1], scripts),
-        NativeScript::ScriptAny(scripts) => (vec![0x82, 2], scripts),
-        NativeScript::ScriptNOfK(required, scripts) => {
-            let required = dugite_serialization::cbor::encode_int(i128::from(*required));
-            ([&[0x83, 3][..], &required].concat(), scripts)
-        }
-        leaf => return encode_native_script(leaf),
-    };
-    let long = scripts.len() > 23;
-    let mut cbor = head;
-    cbor.push(if long {
-        0x9f
-    } else {
-        0x80 | scripts.len() as u8
-    });
-    for script in scripts {
-        cbor.extend(native_cbor(script));
-    }
-    if long {
-        cbor.push(0xff);
-    }
-    cbor
 }
 
 #[cfg(test)]
