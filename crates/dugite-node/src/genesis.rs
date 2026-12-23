@@ -794,8 +794,11 @@ pub struct ShelleyGenesisPool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawGenesisPool {
-    pool_id: Option<Hash28>,
-    public_key: Option<Hash28>,
+    // Raw: `<|>` reads the second name only if the first does not parse, see `either_key`.
+    #[serde(default)]
+    pool_id: Option<serde_json::Value>,
+    #[serde(default)]
+    public_key: Option<serde_json::Value>,
     vrf: Hash32,
     #[serde(default)]
     bls_key: Option<serde_json::Value>,
@@ -803,8 +806,10 @@ struct RawGenesisPool {
     cost: u64,
     #[serde(deserialize_with = "de_pool_margin")]
     margin: AlonzoRational,
-    account_address: Option<GenesisAccountAddress>,
-    reward_account: Option<GenesisAccountAddress>,
+    #[serde(default)]
+    account_address: Option<serde_json::Value>,
+    #[serde(default)]
+    reward_account: Option<serde_json::Value>,
     owners: BTreeSet<Hash28>,
     relays: Vec<GenesisRelay>,
     // `Option::deserialize` makes the key required, and `null` still `None`.
@@ -812,21 +817,48 @@ struct RawGenesisPool {
     metadata: Option<GenesisPoolMetadata>,
 }
 
+/// aeson's `(obj .: first) <|> (obj .: second)` (`State/StakePool.hs` L595, L601, cardano-ledger
+/// 8af7a3a915). `<|>` on a `Parser` takes the first alternative that succeeds: if `first` is
+/// there and parses, `second` is never read, malformed or not; if `first` is missing or does
+/// not parse, `second` decides.
+///
+/// What is accepted is what Haskell accepts. The message differs on purpose when `second` is
+/// absent: Haskell then says only that `second` is missing, this names what is wrong with
+/// `first`, the name a current file uses.
+fn either_key<T: serde::de::DeserializeOwned>(
+    first: (&str, Option<serde_json::Value>),
+    second: (&str, Option<serde_json::Value>),
+) -> std::result::Result<T, String> {
+    let first_error = match first.1 {
+        None => format!("genesis pool: missing field `{}`", first.0),
+        Some(value) => match serde_json::from_value(value) {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) => format!("genesis pool: `{}`: {e}", first.0),
+        },
+    };
+    match second.1 {
+        None => Err(first_error),
+        Some(value) => {
+            serde_json::from_value(value).map_err(|e| format!("genesis pool: `{}`: {e}", second.0))
+        }
+    }
+}
+
 impl TryFrom<RawGenesisPool> for ShelleyGenesisPool {
     type Error = String;
 
     fn try_from(raw: RawGenesisPool) -> std::result::Result<Self, String> {
-        if raw.pool_id.or(raw.public_key).is_none() {
-            return Err("genesis pool: missing field `poolId`".into());
-        }
+        // Parsed as Haskell parses it, then dropped: the pool is registered under the key
+        // of its map entry.
+        let _pool_id: Hash28 = either_key(("poolId", raw.pool_id), ("publicKey", raw.public_key))?;
         if raw.bls_key.is_some() {
             // Haskell keeps the key; the ledger state here has nowhere to put it.
             return Err("genesis pool: `blsKey` is not supported".into());
         }
-        let account_address = raw
-            .account_address
-            .or(raw.reward_account)
-            .ok_or("genesis pool: missing field `accountAddress`")?;
+        let account_address: GenesisAccountAddress = either_key(
+            ("accountAddress", raw.account_address),
+            ("rewardAccount", raw.reward_account),
+        )?;
         Ok(ShelleyGenesisPool {
             vrf: raw.vrf,
             pledge: raw.pledge,
