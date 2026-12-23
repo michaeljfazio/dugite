@@ -157,15 +157,19 @@ impl Us {
 
     /// A hot peer whose responders the test plays.
     async fn hot_peer(&mut self, opened: Opened) -> (SocketAddr, Remote) {
-        let (addr, mut conn) = self.warm_peer(opened).await;
+        let (addr, conn) = self.warm_peer(opened).await;
+        (addr, self.promote(addr, conn).await)
+    }
+
+    /// Promote the peer, whose end of the connection is `conn`.
+    async fn promote(&mut self, addr: SocketAddr, mut conn: PeerConnection) -> Remote {
         self.lc.promote_to_hot(addr, &mut self.pm).await.unwrap();
-        let remote = Remote {
+        Remote {
             chainsync: conn.chainsync_server_channel.take().unwrap(),
             blockfetch: conn.blockfetch_server_channel.take().unwrap(),
             tx: conn.txsubmission_server_channel.take().unwrap(),
             conn,
-        };
-        (addr, remote)
+        }
     }
 
     /// A warm peer, and its end of the connection.
@@ -1098,15 +1102,18 @@ async fn a_client_does_not_put_back_the_candidate_that_was_removed() {
     assert!(!has_candidate(&us.lc, addr).await);
 }
 
-/// A block carries the number of its connection, by which block apply reports it.
+/// A block carries the number of its connection, by which block apply reports it. The
+/// peer has two when it is promoted, and the client runs on the one that we opened.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetched_block_names_its_connection() {
     let mut us = Us::new();
     let mut fetched = take_fetched_blocks(&mut us.lc);
     let cbor = super::block_no_tests::preprod_byron_era().pop().unwrap();
     let block = dugite_serialization::decode_block_with_byron_epoch_length(&cbor, 21_600).unwrap();
-    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    let (addr, conn) = us.warm_peer(Opened::ByUs).await;
+    let number = us.lc.connection_numbers(addr)[0];
     let _other = us.pair_with(addr).await;
+    let mut remote = us.promote(addr, conn).await;
     remote.stream_from_our_tip(10).await;
     announce_block(&us.lc, addr, *hash(OUR_LEN).as_bytes(), &block).await;
     let request = recv(&mut remote.blockfetch).await;
@@ -1125,6 +1132,7 @@ async fn a_fetched_block_names_its_connection() {
         .expect("the block is delivered")
         .unwrap();
     assert_eq!(delivered.block.hash(), block.hash());
+    assert_eq!(delivered.connection, number);
     us.lc
         .peer_reported(
             addr,
@@ -1149,6 +1157,21 @@ async fn a_client_of_a_dead_connection_leaves_no_candidate() {
     // No await that lets the client run between these two.
     us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
     us.lc.cleanup_dead_connections(&mut us.pm).await;
+    assert!(!us.lc.has_connection(&addr));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!has_candidate(&us.lc, addr).await);
+}
+
+/// The connection is closed before its ChainSync client has run at all, and is still
+/// up. The client is cancelled before the candidate is removed, not when the close gets
+/// to it: it would start, and leave a candidate that nobody removes.
+#[tokio::test]
+async fn a_client_of_a_closed_connection_leaves_no_candidate() {
+    let mut us = Us::new();
+    let (addr, _remote) = us.hot_peer(Opened::ByUs).await;
+    // No await that lets the client run between these two.
+    let report = PeerFailureKind::ProtocolFault(us.lc.connection_numbers(addr)[0]);
+    us.lc.peer_reported(addr, report, &mut us.pm).await;
     assert!(!us.lc.has_connection(&addr));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!has_candidate(&us.lc, addr).await);

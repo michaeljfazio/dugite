@@ -9825,6 +9825,52 @@ mod byron_intake_tests {
         }
     }
 
+    /// A Byron header does not put back the candidate of a connection that was closed.
+    /// The eager validation, which looks first in later eras, never sees it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_byron_header_does_not_put_back_a_removed_candidate() {
+        let mut lc = manager();
+        let addr: SocketAddr = "127.0.0.1:39706".parse().unwrap();
+        let (egress_tx, mut egress_rx) = mpsc::channel::<(u16, Direction, Bytes)>(1024);
+        let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(16);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            64 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let task = tokio::spawn(lc.make_chainsync_task(addr)(
+            channel,
+            CancellationToken::new(),
+        ));
+        let (tip_slot, tip_hash, tip_block_number) = (84_242, [9u8; 32], 45);
+        let found = ChainSyncMessage::MsgIntersectFound {
+            point: dugite_network::codec::Point::Origin,
+            tip_slot,
+            tip_hash,
+            tip_block_number,
+        };
+        let header = ChainSyncMessage::MsgRollForward {
+            header: preprod_byron_headers().swap_remove(0).1,
+            tip_slot,
+            tip_hash,
+            tip_block_number,
+        };
+        egress_rx.recv().await.expect("MsgFindIntersect");
+        ingress_tx.send(cs_encode(&found).into()).await.unwrap();
+        egress_rx.recv().await.expect("MsgRequestNext");
+        assert!(lc.candidate_chains.write().await.remove(&addr).is_some());
+        ingress_tx.send(cs_encode(&header).into()).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(matches!(
+            end.expect("the client ends").unwrap(),
+            ClientProtocolOutcome::Failed(_)
+        ));
+        assert!(!lc.candidate_chains.read().await.contains_key(&addr));
+    }
+
     /// With the ledger stuck at Origin only headers below `2k` slots are
     /// accepted from a Byron peer; the rest of the era stays unfetched.
     #[tokio::test(flavor = "multi_thread")]
