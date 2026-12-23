@@ -60,6 +60,22 @@ else
     echo "ok:   RED — absent pattern fails expect_log_errors"
 fi
 
+# 2b. The same two answers with much log after the match, as in a real round: the
+#     rounds run under pipefail, and a reader that leaves at the first match must
+#     not turn "found" into "not found".
+LONG="$TMP/long.log"
+{ cat "$LOG"; awk 'BEGIN { for (i = 0; i < 20000; i++) print "2026-01-01T00:11:00Z INFO dugite_node: line " i }'; } > "$LONG"
+if expect_log_errors "$LONG" "$MARK" 'KES period exhausted'; then
+    echo "ok:   the diagnostic is found with 20000 lines after it"
+else
+    echo "FAIL: expect_log_errors missed a pattern that much log follows"; FAIL=1
+fi
+if expect_log_errors "$LONG" "$MARK" 'pattern that never fired' 2>/dev/null; then
+    echo "FAIL: expect_log_errors passed for an absent pattern in a long log"; FAIL=1
+else
+    echo "ok:   RED — an absent pattern fails in a long log too"
+fi
+
 # 3. Fully-allowlisted window passes.
 cat > "$ALLOW" <<'EOF'
 # teardown noise expected while the peer is being killed

@@ -184,7 +184,7 @@ parity_assert_pool_filter() {
         ' 2>/dev/null || true)
         # An answer naming no pool at all holds no superset either, so the
         # requested pool has to be there for the check to mean anything.
-        if ! printf '%s\n' "$keys" | grep -qFx "$pool_hex"; then
+        if ! grep -qFx "$pool_hex" <<<"$keys"; then
             failed=1
             notes="$notes $label did not return the requested pool;"
         fi

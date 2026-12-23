@@ -44,7 +44,7 @@ for _ in 1 2 3 4 5; do
     NEXT_PID=$(ps -o ppid= -p "$PARENT_PID" 2>/dev/null | tr -d ' ' || echo "")
     { [ -z "$NEXT_PID" ] || [ "$NEXT_PID" = "1" ] || [ "$NEXT_PID" = "0" ]; } && break
     PARENT_NAME=$(ps -o comm= -p "$NEXT_PID" 2>/dev/null || echo "")
-    if echo "$PARENT_NAME" | grep -q 'caffeinate'; then
+    if grep -q 'caffeinate' <<<"$PARENT_NAME"; then
         FOUND_CAFFEINATE=1
         break
     fi

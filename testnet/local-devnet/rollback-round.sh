@@ -272,7 +272,7 @@ partition_rules_present() {
             [ -n "$(sudo pfctl -a "$PF_ANCHOR_RB" -s rules 2>/dev/null)" ]
             ;;
         iptables)
-            sudo iptables -S OUTPUT 2>/dev/null | grep -q -- "--dport $LD_CARDANO_BP_PORT"
+            grep -q -- "--dport $LD_CARDANO_BP_PORT" <(sudo iptables -S OUTPUT 2>/dev/null)
             ;;
     esac
 }

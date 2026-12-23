@@ -33,7 +33,7 @@ expect_utxo_rejection() {
         zoo_record "$name" FAIL "" "accepted-expected-$want"
         return 1
     fi
-    if echo "$out" | grep -q "$want"; then
+    if grep -q "$want" <<<"$out"; then
         zoo_ok "$name: rejected with $want${note:+ ($note)}"
         zoo_record "$name" PASS "" "rejected-$want"
         return 0
@@ -41,7 +41,7 @@ expect_utxo_rejection() {
     # A generic mempool failure is the specific regression this category
     # guards against (see 16-cert-negatives, #979) — call it out by name
     # rather than lumping it in with "wrong reason".
-    if echo "$out" | grep -q 'ConwayMempoolFailure'; then
+    if grep -q 'ConwayMempoolFailure' <<<"$out"; then
         zoo_fail "$name: degraded to ConwayMempoolFailure instead of $want (#979 shape)"
         zoo_record "$name" FAIL "" "degraded-to-mempool-failure-want-$want"
         return 1
@@ -54,7 +54,7 @@ expect_utxo_rejection() {
     # from "ShelleyBlock (Praos StandardCrypto) BabbageEra"), which reads as a
     # real-but-wrong predicate name and hides a wire-corruption bug behind a
     # misleading "wrong reason" report.
-    if echo "$out" | grep -q 'DeserialiseFailure'; then
+    if grep -q 'DeserialiseFailure' <<<"$out"; then
         local decfail
         decfail=$(echo "$out" | grep -oE 'DeserialiseFailure [0-9]+ "[^"]*"' | head -1)
         zoo_fail "$name: node's rejection reply is malformed CBOR ($decfail) instead of $want — wire-encoder bug, not a wrong reason"

@@ -104,7 +104,7 @@ rpc_expect_error "$ADDR" "${PKG_A}.SubmitService/SubmitTx" \
 SHORT_B64=$(printf '\x01\x02\x03' | base64 | tr -d '\n')
 OUT=$(rpc_call "$ADDR" "${QPKG_A}.QueryService/ReadUtxos" \
         "$(jq -nc --arg h "$SHORT_B64" '{keys:[{hash:$h,index:0}]}')")
-if printf '%s' "$OUT" | grep -qiE 'connection refused|connection reset|transport is closing|Unavailable'; then
+if grep -qiE 'connection refused|connection reset|transport is closing|Unavailable' <<<"$OUT"; then
     rpc_row "garbage-txoref" v1alpha "${QPKG_A}.QueryService/ReadUtxos" FAIL \
         "short hash killed the connection: $(printf '%s' "$OUT" | head -1)"
     RC=1

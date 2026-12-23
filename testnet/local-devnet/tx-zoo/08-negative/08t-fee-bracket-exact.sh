@@ -65,13 +65,13 @@ expect_fee_rejection() {
         zoo_fail "$desc: ACCEPTED — expected FeeTooSmallUTxO rejection"
         return 1
     fi
-    if ! printf '%s' "$out" | grep -qiE 'fee|FeeTooSmall'; then
+    if ! grep -qiE 'fee|FeeTooSmall' <<<"$out"; then
         zoo_fail "$desc: rejected, but not for fee: $(printf '%s' "$out" | head -c 160)"
         return 1
     fi
     # RED-PROOF: drop this grep to accept ANY fee-flavoured rejection text,
     # hiding a node that reports the wrong required amount.
-    if ! printf '%s' "$out" | grep -q "$want"; then
+    if ! grep -q "$want" <<<"$out"; then
         zoo_fail "$desc: rejected for fee, but required amount $want not present in: $(printf '%s' "$out" | head -c 200)"
         return 1
     fi

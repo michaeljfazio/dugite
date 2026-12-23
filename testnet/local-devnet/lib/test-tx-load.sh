@@ -33,7 +33,7 @@ accepted() { # accepted <count>
 expect() {
     local rc=0 out
     out="$(load_verdict "$D/m.tsv" "$D/s.tsv" "$3" "$SECS" "$RATE")" || rc=$?
-    if [ "$rc" = "$2" ] && printf '%s\n' "$out" | grep -qF -- "$4"; then
+    if [ "$rc" = "$2" ] && grep -qF -- "$4" <<<"$out"; then
         echo "ok:   $1"
     else
         echo "FAIL: $1: exit $rc (want $2), report: $out"
@@ -74,7 +74,7 @@ for n in 7 3 6 2 5 4 1; do printf '%s\trefused\treason-%s\n' "$n" "$n"; done > "
 expect "only refusals fail" 1 10 "0 accepted, 7 refused"
 expect "the first refusals by number" 1 10 "refusal 5: reason-5"
 out="$(load_verdict "$D/m.tsv" "$D/s.tsv" 10 "$SECS" "$RATE" || true)"
-if printf '%s\n' "$out" | grep -qE 'reason-[67]'; then echo "FAIL: more than five refusals shown"; FAIL=1; else echo "ok:   five refusals at most"; fi
+if grep -qE 'reason-[67]' <<<"$out"; then echo "FAIL: more than five refusals shown"; FAIL=1; else echo "ok:   five refusals at most"; fi
 
 # check <label> <command...>
 check() {

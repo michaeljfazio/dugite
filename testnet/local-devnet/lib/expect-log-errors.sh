@@ -54,7 +54,10 @@ expect_log_errors() {
     local fail=0 pat
     [ -f "$log" ] || { echo "expect_log_errors: log not found: $log" >&2; return 1; }
     for pat in "$@"; do
-        if ! tail -n +"$((mark + 1))" "$log" | grep -qE "$pat"; then
+        # Not `tail | grep -q`: the callers set pipefail, grep -q leaves at the first
+        # match, and a tail with more log to write dies of the closed pipe, so a
+        # pattern that is there would count as not found.
+        if ! grep -qE "$pat" <(tail -n +"$((mark + 1))" "$log"); then
             echo "expect_log_errors: expected pattern NOT FOUND after line $mark of $log: $pat" >&2
             fail=1
         fi

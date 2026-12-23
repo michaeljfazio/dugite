@@ -92,7 +92,7 @@ rpc_expect_error() {
     fi
     # Connection-level failures mean the server died or hung up rather than
     # answering — that is the outcome this check exists to catch.
-    if printf '%s' "$out" | grep -qiE 'connection refused|connection reset|EOF|transport is closing|Unavailable'; then
+    if grep -qiE 'connection refused|connection reset|EOF|transport is closing|Unavailable' <<<"$out"; then
         rpc_row "$check" "$ver" "$method" FAIL "$what killed/closed the connection: $(printf '%s' "$out" | head -1)"
         return 1
     fi
