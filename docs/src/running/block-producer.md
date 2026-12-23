@@ -262,13 +262,13 @@ Plan the rotation about two weeks before the expiry period. Missing it is not a 
      --out-file opcert-new.cert
    ```
 
-   `issue-op-cert` increments the counter file in place. Carry the **updated** `opcert.counter` back to the air-gapped store — reusing a stale counter produces a certificate the network rejects.
+   `issue-op-cert` increments the counter file in place. Carry the **updated** `opcert.counter` back to the air-gapped store — with an old counter file the next certificate can get a number below the chain's, which the network rejects.
 
-3. Copy `kes-new.skey` and `opcert-new.cert` to the block producer, replace the live files, and restart:
+3. Copy `kes-new.skey` and `opcert-new.cert` to the block producer, replace the live files, and send `SIGHUP` or restart:
    ```bash
    cp kes-new.skey kes.skey
    cp opcert-new.cert opcert.cert
-   # Restart the node (SIGTERM, never SIGKILL — see the warning below)
+   # Send SIGHUP, or restart the node (SIGTERM, never SIGKILL — see the warning below)
    ```
 
 4. Confirm the new cert took effect:
@@ -280,10 +280,46 @@ Plan the rotation about two weeks before the expiry period. Missing it is not a 
 
 ### Practicalities
 
-- **Rotation requires a restart.** There is no hot-reload path for forging credentials. Schedule it in a slot where you are not expected to be leader, and keep the restart short — a Mithril-seeded node rejoins in well under a minute, but a cold replay does not.
+- **A `SIGHUP` is enough.** It re-reads the key and the certificate, as described [above](#standby-producers-switching-forging-with-sighup). Replace both files first: with only one of them new they do not match, and nothing changes. If you restart instead, choose a time in which you are not expected to be leader.
 - **Stop with `SIGTERM`, never `SIGKILL`.** A hard kill can leave the ImmutableDB's active-chunk index unflushed. The node reconciles this at open, but a clean shutdown avoids the recovery path entirely.
 - **The counter is the state that matters.** KES keys are cheap to regenerate; a desynchronised issue counter is what actually locks you out. Back up `opcert.counter` alongside the cold key.
 - **Rotate the KES key, not the VRF key.** VRF keys are permanent — regenerating one changes your leader schedule and effectively orphans the pool's registration.
+
+### A Certificate with a Wrong Counter
+
+Each operational certificate carries a counter. A block is valid only if its certificate's counter is equal to the one the chain holds for your pool, or one higher. The chain takes over the counter of each of your blocks. A pool that has no counter on the chain yet counts as 0.
+
+`issue-op-cert` puts the number from the counter file into the certificate and raises the number in the file by one. So if you issue two certificates and never make a block with the first, the second is two above the chain and every block made with it is refused. A counter file from an old backup can give a number that is too low.
+
+The node checks its own blocks before it stores or announces them. It logs a refused one as an `ERROR`, counts it in `dugite_forge_failures_total`, and goes on with the next slot:
+
+```
+TraceForgedInvalidBlock: forged block refused — NOT announced: Operational cert counter over-incremented: got 2, last seen 0 (max increment is 1)
+```
+
+If the counter is too low, the reason begins with `Operational cert sequence number regression`. Other reasons after `NOT announced:` have nothing to do with the counter. Every slot your pool leads is lost until the certificate is replaced:
+
+1. Read the chain's counter, on a node that is at the tip:
+   ```bash
+   dugite-cli query kes-period-info \
+     --op-cert-file opcert.cert \
+     --socket-path ./node.sock \
+     --testnet-magic 1
+   ```
+   `qKesNodeStateOperationalCertificateNumber` is the chain's counter, `qKesOnDiskOperationalCertificateNumber` the certificate's. The first is `null` if the chain has none for your pool.
+
+2. Write a new counter file, on the air-gapped machine. The value is the chain's counter plus one, or 0 if it was `null`:
+   ```bash
+   dugite-cli node new-counter \
+     --cold-verification-key-file cold.vkey \
+     --counter-value <chain-counter-plus-one> \
+     --operational-certificate-issue-counter-file opcert.counter
+   ```
+   This replaces the file.
+
+3. Follow the [rotation procedure](#rotation-procedure) with this counter file, and run `issue-op-cert` **once**. If you have to run it again before the pool has made a block with the certificate, write the counter file again first.
+
+4. Run the command of step 1 with the new certificate. The line on the counter must begin with `✓`. If the chain has no counter for your pool, it says `No blocks minted so far` instead, and that is no error here.
 
 ## Security Recommendations
 
