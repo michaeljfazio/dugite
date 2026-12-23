@@ -13,6 +13,7 @@
 //! Neither of the first two is the wire length of the transactions, nor a transaction count.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dugite_mempool::{Mempool, MempoolConfig, TxOrigin};
 use dugite_network::protocol::local_tx_monitor::server::LocalTxMonitorServer;
@@ -62,7 +63,7 @@ async fn serve(listener: tokio::net::UnixListener, mempool: Arc<Mempool>) {
     )
     .await
     .unwrap();
-    LocalTxMonitorServer::run(&mut monitor, &*mempool, || 10)
+    LocalTxMonitorServer::run(&mut monitor, &*mempool)
         .await
         .unwrap();
     mux_task.abort();
@@ -147,5 +148,53 @@ async fn the_three_values_describe_the_acquired_snapshot_not_later_changes() {
         "after re-acquire"
     );
 
+    client.monitor_done().await.unwrap();
+}
+
+/// A client that waits for a change (`MsgAwaitAcquire`) is answered once per ledger sync, when
+/// the sync ends, with its slot, tx set and capacity together. That also holds for an empty
+/// pool, where the slot is the only change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_client_gets_one_answer_per_sync_when_the_sync_ends() {
+    const WHILE: Duration = Duration::from_millis(400);
+    let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+    mempool.follow_ledger(10, &params(65_536), Era::Conway);
+    let (h1, t1) = tx(1, 30, 10);
+    mempool
+        .add_tx_measured(h1, t1, 200, 0, TxOrigin::Local)
+        .unwrap();
+    let (mut client, _dir) = start(Arc::clone(&mempool)).await;
+    assert_eq!(client.monitor_acquire().await.unwrap(), 10);
+
+    for (slot, sizes) in [(11, (178_176, 0, 0)), (12, (178_176, 0, 0))] {
+        let mut answer = tokio::spawn(async move {
+            let slot = client.monitor_acquire().await.unwrap();
+            (client, slot)
+        });
+        let early = tokio::time::timeout(WHILE, &mut answer).await;
+        assert!(
+            early.is_err(),
+            "nothing has changed since slot {}",
+            slot - 1
+        );
+
+        let sync = mempool.begin_sync().await;
+        mempool.follow_ledger(slot, &params(90_112), Era::Conway);
+        let early = tokio::time::timeout(WHILE, &mut answer).await;
+        assert!(
+            early.is_err(),
+            "the sync to slot {slot} has the new slot only"
+        );
+        mempool.remove_tx(&h1);
+        let early = tokio::time::timeout(WHILE, &mut answer).await;
+        assert!(early.is_err(), "the sync to slot {slot} is still open");
+        drop(sync);
+
+        let answered = tokio::time::timeout(Duration::from_secs(10), answer).await;
+        let acquired;
+        (client, acquired) = answered.expect("the sync has ended").unwrap();
+        assert_eq!(acquired, slot);
+        assert_eq!(client.monitor_get_sizes().await.unwrap(), sizes);
+    }
     client.monitor_done().await.unwrap();
 }

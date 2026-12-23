@@ -696,14 +696,6 @@ pub(crate) fn rematch_mempool_to_ledger_era(
     evicted
 }
 
-/// The slot of a LocalTxMonitor snapshot (`MsgAcquired`): the one the mempool judges at,
-/// `snapshotSlotNo` (ouroboros-consensus 5.5.0.0 `MiniProtocol/LocalTxMonitor/Server.hs`).
-/// Waits for the ledger while a block is being applied, as every other local query does.
-pub(crate) fn monitor_slot(ledger: &RwLock<LedgerState>) -> u64 {
-    let ledger = tokio::task::block_in_place(|| ledger.blocking_read());
-    super::forge_snapshot::mempool_slot(&ledger.tip.point).0
-}
-
 /// Add a tx `validate_tx` accepted to the mempool, as the object the validator judged.
 ///
 /// `validate_tx` decodes the tx in the era `matchTx` applies it in (the ledger's, when the

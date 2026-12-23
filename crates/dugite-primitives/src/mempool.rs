@@ -156,6 +156,9 @@ pub struct MempoolSnapshot {
     /// Haskell's `txMeasureByteSize capacity`: the byte capacity of the mempool when the
     /// snapshot was taken, the `capacityInBytes` of `MsgReplyGetSizes`.
     pub capacity_bytes: usize,
+    /// Haskell's `snapshotSlotNo`: the slot the mempool judges txs at, the one after the tip of
+    /// the ledger it is synced with (0 at the origin). LocalTxMonitor's `MsgAcquired` gives it.
+    pub slot: u64,
     pub tx_hashes: Vec<TransactionHash>,
 }
 
@@ -248,6 +251,7 @@ mod tests {
             total_bytes: 1024,
             charged_bytes: 1032,
             capacity_bytes: 178_176,
+            slot: 7,
             tx_hashes: hashes.clone(),
         };
         assert_eq!(snap.tx_count, 2);
@@ -262,6 +266,7 @@ mod tests {
             total_bytes: 0,
             charged_bytes: 0,
             capacity_bytes: 0,
+            slot: 0,
             tx_hashes: vec![],
         };
         assert_eq!(snap.tx_count, 0);
@@ -327,6 +332,7 @@ mod tests {
                 total_bytes: 0,
                 charged_bytes: 0,
                 capacity_bytes: 0,
+                slot: 0,
                 tx_hashes: vec![],
             }
         }

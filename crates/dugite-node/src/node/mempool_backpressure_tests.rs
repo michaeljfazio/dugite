@@ -1728,10 +1728,10 @@ mod wake {
             .unwrap()
     }
 
-    /// The capacity follows a block's parameters in the same sync as the tx set. Between the
+    /// The slot and the capacity follow a block in the same sync as the tx set. Between the
     /// block's adoption and that sync (held up here by a submitter that is being judged) a
-    /// client that acquires a snapshot sees the old capacity with the old txs, and after it the
-    /// new capacity without the txs the sync removed.
+    /// client that acquires a snapshot sees the old ones with the old txs, and after it the new
+    /// ones without the txs the sync removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_snapshot_never_pairs_a_blocks_capacity_with_the_txs_from_before_it() {
         let input = TransactionInput {
@@ -1767,11 +1767,15 @@ mod wake {
         };
         let (_, seen) = tokio::join!(s.h.deliver(&s.block), client);
         assert_eq!(
-            (seen.tx_hashes, seen.capacity_bytes),
-            (old.tx_hashes, old.capacity_bytes),
+            (seen.slot, seen.tx_hashes, seen.capacity_bytes),
+            (old.slot, old.tx_hashes, old.capacity_bytes),
             "adopted, not yet synced"
         );
         let new = s.pool.snapshot();
+        let slot_after = |tip: &Point| crate::node::forge_snapshot::mempool_slot(tip).0;
+        assert_eq!(old.slot, slot_after(&old_tip));
+        assert_eq!(new.slot, slot_after(&ledger.read().await.tip.point));
+        assert_ne!(new.slot, old.slot);
         assert_eq!(
             (new.tx_count, new.capacity_bytes as u64),
             (0, 2 * (old_size + 4096 - 1024)),
@@ -1894,7 +1898,7 @@ mod wake {
 
         let one_block = u32::try_from(half + 1000).unwrap() * 2 / 2;
         pool.set_capacity_override(Some(one_block * 3));
-        h.node.refresh_mempool_capacity().await;
+        h.node.mempool_follows_the_ledger().await;
         assert!(
             pool.capacity_measure().bytes > 3 * half as u64,
             "the capacity grew: the tx would now fit"

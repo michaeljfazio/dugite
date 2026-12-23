@@ -182,6 +182,7 @@ pub(crate) fn revalidate_pool_after_rollback(
         ctx = ctx.with_network(net);
     }
     let (capacity_params, capacity_era) = mempool_params(ledger, ledger_era);
+    pool.follow_ledger(slot, &capacity_params, capacity_era);
     pool.revalidate_atomically(
         Some((&capacity_params, capacity_era)),
         move |tx: &Transaction| match pooled_tx_verdict(

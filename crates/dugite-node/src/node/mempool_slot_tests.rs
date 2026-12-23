@@ -9,7 +9,7 @@ use super::mempool_capacity_tests::{
     fixture, ledger_with_funds, params, tx_bytes_until, Shape, CONWAY,
 };
 use super::startup_replay_tests::{extend, output_to, spender};
-use crate::node::serve::{monitor_slot, LedgerTxValidator};
+use crate::node::serve::LedgerTxValidator;
 use dugite_network::TxValidator;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
@@ -17,7 +17,6 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{ExUnits, Transaction, TransactionInput, VKeyWitness};
 use dugite_primitives::value::Lovelace;
-use std::time::Duration;
 
 const COIN: u64 = 10_000_000;
 const FEE: u64 = 400_000;
@@ -199,21 +198,31 @@ async fn the_pass_after_a_rollback_judges_at_the_slot_after_the_new_tip() {
     assert_kept(&h, x1.0, &pooled);
 }
 
-/// `MsgAcquired` carries the mempool's slot, also when a block is being applied: it used to be
-/// 0 then.
+/// The snapshot that LocalTxMonitor answers from carries the slot of the ledger its txs were
+/// judged on: 0 at the origin, then the one after the tip, also with an empty pool. It does not
+/// wait for a block that is being applied, and has no other slot until the mempool follows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_monitor_reports_the_mempools_slot_and_waits_for_the_ledger() {
-    let (h, tip) = harness().await;
-    let ledger = h.node.ledger_state.clone();
-    let applying = ledger.write().await;
-    let asked = tokio::spawn({
-        let ledger = ledger.clone();
-        async move { monitor_slot(&ledger) }
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!asked.is_finished(), "answered without the ledger");
+async fn a_snapshot_carries_the_slot_of_the_ledger_the_pool_follows() {
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.node.start_tx_admission().await;
+    let slot = |h: &Harness| h.node.mempool.snapshot().slot;
+    assert_eq!(slot(&h), 0, "at the origin");
+
+    let a = h.bootstrap(Era::Conway, 10).await;
+    assert!(h.node.mempool.is_empty());
+    assert_eq!(slot(&h), a.0 + 1, "after a block");
+    let applying = h.node.ledger_state.clone().write_owned().await;
+    assert_eq!(slot(&h), a.0 + 1, "while a block is being applied");
     drop(applying);
-    assert_eq!(asked.await.expect("answers"), tip.0 + 1);
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    assert_eq!(slot(&h), b.0 + 1);
+    assert!(h.node.handle_ledger_rollback(&point(a)).await);
+    assert_eq!(slot(&h), a.0 + 1, "after a rollback");
+
+    // A node that starts on this ledger, before the first block.
+    h.node.mempool.follow_ledger(0, &params(), Era::Conway);
+    let _ = h.node.start_tx_admission().await;
+    assert_eq!(slot(&h), a.0 + 1, "at startup");
 }
 
 /// The horizon is counted from the tip, not from the slot the tx is judged at. At the one tip
