@@ -338,7 +338,8 @@ pub struct StateGuard {
 ///   snapshot of the ledger and of the pool) and its insert are wholly before the sync or
 ///   wholly after it;
 /// * the room signal is held back, and sent once, when this drops, if the pool's (count,
-///   bytes) is not what it was when the sync began.
+///   bytes) is not what it was when the sync began;
+/// * [`Mempool::snapshot`] answers with the pool as it was when the sync began.
 #[must_use = "the sync ends, and the waiters are woken, when this drops"]
 pub struct SyncWindow {
     mempool: Arc<Mempool>,
@@ -349,6 +350,8 @@ pub struct SyncWindow {
 
 impl Drop for SyncWindow {
     fn drop(&mut self) {
+        // The sync is complete: from here a snapshot shows the pool it leaves.
+        *self.mempool.before_sync.write() = None;
         // The flag goes first and the pair is read after it: a removal that saw the flag set
         // changed the pair before this read; one that saw it clear signals for itself.
         self.mempool.sync_open.store(false, Ordering::SeqCst);
@@ -519,6 +522,10 @@ pub struct Mempool {
     state: Arc<tokio::sync::Mutex<()>>,
     /// Whether a [`SyncWindow`] is open: the room signal is held back until it closes.
     sync_open: AtomicBool,
+    /// The pool as it was when the open [`SyncWindow`] began, `None` when none is open. A
+    /// [`Mempool::snapshot`] holds it for reading while it reads the pool, so no sync begins
+    /// under it. Taken before every other lock of the pool's contents.
+    before_sync: RwLock<Option<MempoolSnapshot>>,
     /// Advanced whenever the pool's (tx count, total bytes) can have changed by a removal: a tx
     /// leaves it (a block, an expiry, a revalidation, a rollback drain). A submitter waiting
     /// for room parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`,
@@ -651,6 +658,7 @@ impl Mempool {
             all_turn: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(tokio::sync::Mutex::new(())),
             sync_open: AtomicBool::new(false),
+            before_sync: RwLock::new(None),
             room: tokio::sync::watch::channel(0).0,
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
@@ -785,6 +793,10 @@ impl Mempool {
     /// Not re-entrant: a sync that opens another deadlocks.
     pub async fn begin_sync(self: &Arc<Self>) -> SyncWindow {
         let state = self.state.clone().lock_owned().await;
+        {
+            let mut before_sync = self.before_sync.write();
+            *before_sync = Some(self.read_snapshot());
+        }
         self.sync_open.store(true, Ordering::SeqCst);
         SyncWindow {
             mempool: self.clone(),
@@ -2384,9 +2396,25 @@ impl Mempool {
     /// The count, both byte totals and the hash list are taken in ONE pass over the ordered
     /// hashes, so they describe the same set of transactions even while others are admitted
     /// or removed: a hash whose entry is gone by the time it is read is left out of every
-    /// field. The capacity is Haskell's `getCapacity`, read with the snapshot
-    /// (`recvMsgAcquire` reads both in one STM transaction).
+    /// field.
+    ///
+    /// The capacity (Haskell's `getCapacity`) belongs to that set. `recvMsgAcquire` reads both
+    /// in one STM transaction (ouroboros-consensus 5.5.0.0 `LocalTxMonitor/Server.hs` L39-42),
+    /// and a sync replaces both with one write of the state (`Impl/Common.hs` L500-512). Here a
+    /// sync changes the pool step by step, so while a [`SyncWindow`] is open the answer is the
+    /// pool from before it: an acquire is wholly before a sync or wholly after it. (Haskell's
+    /// reader waits for a sync that holds the state, this one is answered as if it had come
+    /// just before the sync.)
     pub fn snapshot(&self) -> MempoolSnapshot {
+        let before_sync = self.before_sync.read();
+        match &*before_sync {
+            Some(snapshot) => snapshot.clone(),
+            None => self.read_snapshot(),
+        }
+    }
+
+    /// The pool as it is now, whether or not a sync is open.
+    fn read_snapshot(&self) -> MempoolSnapshot {
         let ordered = self.tx_hashes_ordered();
         let mut tx_hashes = Vec::with_capacity(ordered.len());
         let mut total_bytes = 0usize;
@@ -7362,9 +7390,14 @@ mod tests {
     fn pooled(mempool: &Mempool, n: usize) -> Vec<TransactionHash> {
         (0..n)
             .map(|_| {
-                let tx = make_dummy_tx();
-                let hash = tx.hash;
-                mempool.add_tx(hash, tx, 200).expect("admit");
+                let mut tx = make_dummy_tx();
+                // `make_dummy_tx` gives every tx the same hash; its input is unique.
+                let mut id = *tx.body.inputs[0].transaction_id.as_bytes();
+                id[0] = 0xBB;
+                let hash = Hash32::from_bytes(id);
+                tx.hash = hash;
+                let added = mempool.add_tx(hash, tx, 200).expect("admit");
+                assert!(matches!(added, MempoolAddResult::Added));
                 hash
             })
             .collect()
@@ -7419,6 +7452,47 @@ mod tests {
             seen,
             "a stray signal inside the window is held back too"
         );
+    }
+
+    /// A sync changes the tx set and the capacity in steps; a snapshot shows both from before it
+    /// or both from after it.
+    #[tokio::test]
+    async fn a_snapshot_shows_the_pool_before_a_sync_or_after_it() {
+        for capacity_first in [true, false] {
+            let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+            let set_block_size = |size: u64| {
+                let mut pp =
+                    dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+                pp.max_block_body_size = size;
+                mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+            };
+            let seen = || {
+                let snapshot = mempool.snapshot();
+                assert_eq!(snapshot.tx_count, snapshot.tx_hashes.len());
+                assert_eq!(snapshot.total_bytes, 200 * snapshot.tx_count);
+                (snapshot.tx_hashes, snapshot.capacity_bytes)
+            };
+            set_block_size(65_536);
+            let hashes = pooled(&mempool, 3);
+            let before = (hashes.clone(), 2 * (65_536 - 1024));
+            let after = (hashes[1..].to_vec(), 2 * (90_112 - 1024));
+            assert_eq!(seen(), before);
+
+            let window = mempool.begin_sync().await;
+            assert_eq!(seen(), before);
+            if capacity_first {
+                set_block_size(90_112);
+                assert_eq!(seen(), before, "only the capacity has changed");
+                mempool.remove_tx(&hashes[0]);
+            } else {
+                mempool.remove_tx(&hashes[0]);
+                assert_eq!(seen(), before, "only the tx set has changed");
+                set_block_size(90_112);
+            }
+            assert_eq!(seen(), before, "the sync is still open");
+            drop(window);
+            assert_eq!(seen(), after);
+        }
     }
 
     /// The window and a judging submitter exclude one another, and neither is held by a

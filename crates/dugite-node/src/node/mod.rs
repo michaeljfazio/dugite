@@ -11515,8 +11515,6 @@ impl Node {
         // era history up to the ledger, whether or not a transition was pending
         // (#1238).
         self.reconcile_era_history_with_ledger().await;
-        // ... and the mempool's capacity up to the ledger's protocol parameters.
-        self.refresh_mempool_capacity().await;
 
         // 1. Metrics — gauge updates that drive Prometheus + the tip_age timer.
         self.metrics.set_block_number(block_number.0);
@@ -11721,6 +11719,9 @@ impl Node {
         // gave the state up to wait), only for one that is judging, and that one needs no
         // lock this task holds: the block's ledger write was released before this runs.
         let sync = self.mempool.begin_sync().await;
+        // The capacity changes with the tx set (`Impl/Common.hs` L500-512): a client that
+        // acquires a snapshot meanwhile sees neither.
+        self.refresh_mempool_capacity().await;
         if !confirmed.is_empty() {
             self.mempool
                 .remove_txs_with_reason(confirmed, dugite_mempool::MempoolRemoveReason::Mined);

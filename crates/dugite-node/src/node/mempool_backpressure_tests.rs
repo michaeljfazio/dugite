@@ -1728,6 +1728,57 @@ mod wake {
             .unwrap()
     }
 
+    /// The capacity follows a block's parameters in the same sync as the tx set. Between the
+    /// block's adoption and that sync (held up here by a submitter that is being judged) a
+    /// client that acquires a snapshot sees the old capacity with the old txs, and after it the
+    /// new capacity without the txs the sync removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_never_pairs_a_blocks_capacity_with_the_txs_from_before_it() {
+        let input = TransactionInput {
+            transaction_id: h32(0xA1, 0),
+            index: 0,
+        };
+        let mut s = scene(0, doomed(0xA0, 0, input)).await;
+        let ledger = s.h.node.ledger_state.clone();
+        let old = s.pool.snapshot();
+        assert_eq!(old.tx_count, 2);
+        let (old_tip, old_size) = {
+            let mut ls = ledger.write().await;
+            let size = ls.epochs.protocol_params.max_block_body_size;
+            ls.epochs.protocol_params.max_block_body_size = size + 4096;
+            (ls.tip.point.clone(), size)
+        };
+        assert_eq!(old.capacity_bytes as u64, 2 * (old_size - 1024));
+
+        let pool = s.pool.clone();
+        let judging = pool.lock_state().await;
+        let client = async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while ledger.read().await.tip.point == old_tip {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the block is adopted while the submitter is judged");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let seen = pool.snapshot();
+            drop(judging);
+            seen
+        };
+        let (_, seen) = tokio::join!(s.h.deliver(&s.block), client);
+        assert_eq!(
+            (seen.tx_hashes, seen.capacity_bytes),
+            (old.tx_hashes, old.capacity_bytes),
+            "adopted, not yet synced"
+        );
+        let new = s.pool.snapshot();
+        assert_eq!(
+            (new.tx_count, new.capacity_bytes as u64),
+            (0, 2 * (old_size + 4096 - 1024)),
+            "synced"
+        );
+    }
+
     /// A parked submitter spends an input that a pooled tx claims, and the block that frees its
     /// room also invalidates that tx. Haskell commits the whole sync at once: both txs leave in
     /// one step, the adder wakes to a pool without the claim, and is admitted. Waking it at the
