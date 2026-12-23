@@ -106,7 +106,7 @@ async fn a_slot_skipped_by_the_catch_up_gate_is_not_spent() {
         .try_forge_block_at(SlotNo(tip + 1 + STABILITY_WINDOW))
         .await;
     assert_eq!(leader_checks(&h), 0);
-    assert_eq!(h.node.last_leadership_slot, None);
+    assert_eq!(h.node.leadership.last_slot, None);
 }
 
 fn missed(h: &Harness) -> u64 {
@@ -144,7 +144,7 @@ async fn a_check_that_waits_for_the_ledger_shows_its_delay() {
     let (mut h, tip) = forging_node().await;
     let slot = SlotNo(tip + 1);
     let began = tokio::time::Instant::now();
-    h.node.check_times.slot_began(slot, Some(began));
+    h.node.leadership.times.slot_began(slot, Some(began));
     let ledger = h.node.ledger_state.clone().write_owned().await;
     tokio::spawn(async move {
         tokio::time::sleep(APPLY).await;
@@ -182,7 +182,7 @@ async fn slots_that_begin_while_the_loop_is_busy_are_counted() {
         tokio::time::sleep(Duration::from_millis(busy_ms)).await;
         let changed = clock.slot_rx.changed().await;
         assert_eq!(h.node.on_slot_clock_change(changed, &mut clock).await, None);
-        checked.push(h.node.last_leadership_slot.expect("a slot was checked"));
+        checked.push(h.node.leadership.last_slot.expect("a slot was checked"));
     }
     let without: u64 = checked.windows(2).map(|w| w[1] - w[0] - 1).sum();
     assert!(without >= 1, "control: the loop was busy: {checked:?}");
@@ -201,7 +201,7 @@ async fn slots_in_which_no_check_was_due_are_not_missed() {
     let too_far = tip + 1 + 2 * STABILITY_WINDOW;
     h.node.try_forge_block_at(SlotNo(too_far)).await;
     h.node.try_forge_block_at(SlotNo(tip + 50)).await;
-    assert_eq!(h.node.last_leadership_slot, Some(tip + 50), "control");
+    assert_eq!(h.node.leadership.last_slot, Some(tip + 50), "control");
     assert_eq!(missed(&h), 0);
 
     h.node.try_forge_block_at(SlotNo(tip + 60)).await;

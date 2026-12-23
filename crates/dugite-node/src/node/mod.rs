@@ -26,6 +26,7 @@ pub(crate) mod epoch;
 pub(crate) mod failure_dump;
 mod fetch_mode;
 mod fetched_hashes;
+pub(crate) mod forge_check;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forging_control;
@@ -83,13 +84,14 @@ use crate::node::peer_connection::{ConnectionNumber, PeerConnection, PeerConnect
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
-use dugite_ledger::state::ledger_view::{LedgerView, ParentState};
+use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
 
 use crate::node::n2c_query::QueryHandler;
 
+use crate::node::forge_check::ForgeMode;
 use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -203,7 +205,7 @@ fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLen
 }
 
 /// Whether `current_slot` is a slot the forger has not yet checked: strictly
-/// after `last_checked`. See [`Node::last_leadership_slot`].
+/// after `last_checked`. See [`forge_check::LeadershipChecks::last_slot`].
 fn is_new_leadership_slot(last_checked: Option<u64>, current_slot: u64) -> bool {
     last_checked.is_none_or(|last| current_slot > last)
 }
@@ -1823,25 +1825,8 @@ pub struct Node {
     /// timestamp is unused.
     last_volatile_wal_sync: Instant,
 
-    /// The last slot the forger ran a leadership check for.
-    ///
-    /// Haskell's forging loop (`NodeKernel.forkBlockForging`) is a `Watcher`
-    /// on the current-slot variable (`knownSlotWatcher`, `blockUntilChanged`):
-    /// it runs once per slot CHANGE, and that variable never decreases. A tick
-    /// timer has neither property, so [`Node::try_forge_block_at`] enforces it
-    /// here: at most one leadership check per slot, and none for a slot at or
-    /// before this one. Without it a process stall let the forger re-enter the
-    /// same slot dozens of times and sign several distinct blocks for it with
-    /// one key.
-    last_leadership_slot: Option<u64>,
-    /// How late the checks are. Measured, never read for a decision.
-    check_times: forge_clock::CheckTimes,
-    /// Whether the forge has said that our chain is too far behind the clock for a
-    /// ledger view. Cleared once our tip is back in range.
-    no_ledger_view_reported: bool,
-    /// The era for which the forge has last said that it makes no blocks: one before Babbage,
-    /// or a tip's era that is more than one hard fork behind the slot's.
-    no_forge_era_logged: Option<dugite_primitives::era::Era>,
+    /// What the leadership checks remember from one slot to the next.
+    leadership: forge_check::LeadershipChecks,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
@@ -4284,10 +4269,7 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             switching_fork,
             last_volatile_wal_sync: Instant::now(),
-            last_leadership_slot: None,
-            check_times: forge_clock::CheckTimes::default(),
-            no_ledger_view_reported: false,
-            no_forge_era_logged: None,
+            leadership: Default::default(),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip,
             // Snapshot worker (issue #695): channel + handle are set
@@ -7080,7 +7062,7 @@ impl Node {
                 // ── Forging reconfigured by a SIGHUP ────────────────────
                 // Haskell forks a new forging thread, whose `knownSlotWatcher`
                 // runs for the current slot at once. A slot already checked is
-                // not checked again (`last_leadership_slot`).
+                // not checked again (`LeadershipChecks::last_slot`).
                 Ok(()) = forging_rx.changed() => {
                     let wake = slot_clock.slot_rx.borrow().as_wake();
                     if let Some(Ok(slot)) = wake {
@@ -7881,7 +7863,7 @@ impl Node {
         }
         let signal = slot_clock.slot_rx.borrow_and_update().clone();
         if let forge_clock::SlotSignal::Slot(slot, began) = &signal {
-            self.check_times.slot_began(*slot, *began);
+            self.leadership.times.slot_began(*slot, *began);
         }
         let wake = signal.as_wake()?;
         self.on_clock_wake(wake)
@@ -13647,27 +13629,6 @@ pub(crate) fn own_tip_is_current(
         .is_some_and(|wall| !should_skip_forge_for_catch_up(Some(tip_slot), wall, stability_window))
 }
 
-/// Selects whether the forge attempt is extending the current tip or
-/// producing a competing block at the same slot as an existing tip
-/// (Haskell's `mkCurrentBlockContext` LT vs EQ branches).
-///
-/// In `ExtendTip` the block number is `tip.block_no + 1` and the
-/// previous-hash is the tip's own header hash. In `SlotBattle` the
-/// block number is the tip's own block number (NOT incremented) and
-/// the previous-hash is the tip's parent — both values carried in
-/// the variant so the rest of the forge path stays uniform.
-#[derive(Debug, Clone, Copy)]
-enum ForgeMode {
-    /// Normal case: forge on top of the current tip.
-    ExtendTip,
-    /// Slot-battle case: a peer's block is already at our wall-clock slot.
-    /// Forge a competing block parented at the tip's parent.
-    SlotBattle {
-        block_number: dugite_primitives::time::BlockNo,
-        prev_hash: dugite_primitives::hash::Hash32,
-    },
-}
-
 /// The Dijkstra genesis the configuration puts in use
 /// ([`crate::config::NodeConfig::dijkstra_genesis`]), decoded and checked against
 /// its configured hash. Startup and the SIGHUP reload both read it here.
@@ -13864,53 +13825,15 @@ impl Node {
         }
     }
 
-    /// The state before the ledger's newest block, for a block that competes with it: Haskell's
-    /// forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). `None`, with
-    /// `TraceNoLedgerState`, when the LedgerSeq cannot give the state of `prev_hash`.
-    async fn slot_battle_parent(
-        &self,
-        slot: dugite_primitives::time::SlotNo,
-        prev_hash: &dugite_primitives::hash::Hash32,
-    ) -> Option<ParentState> {
-        let started = std::time::Instant::now();
-        let (parent, incoherent) = {
-            let seq = self.ledger_seq.read().await;
-            let parent = tokio::task::block_in_place(|| ParentState::rebuild(&seq));
-            (parent, seq.is_incoherent())
-        };
-        if parent.is_none() && !incoherent {
-            // Expected for a while after a restart, a re-anchor or catching up.
-            warn!(
-                target: "forge",
-                current_slot = slot.0,
-                parent_hash = %prev_hash.to_hex(),
-                "TraceNoLedgerState: the state before the newest block is not at hand yet — \
-                 skipping this slot battle",
-            );
-            return None;
-        }
-        let parent = parent.filter(|parent| {
-            let at = &parent.state().tip.point;
-            // The first block of a chain names no block, or the genesis hash.
-            at.denotes_origin() || at.hash() == Some(prev_hash)
-        });
-        if parent.is_none() {
-            error!(
-                target: "forge",
-                current_slot = slot.0,
-                parent_hash = %prev_hash.to_hex(),
-                "TraceNoLedgerState: no ledger state for the parent of the competing block — \
-                 skipping forge",
-            );
-            return None;
-        }
-        debug!(
-            target: "forge",
-            slot = slot.0,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "Rebuilt the ledger state of the competing block's parent",
-        );
-        parent
+    fn forge_context(&self) -> forge_check::ForgeContext {
+        forge_check::ForgeContext::new(
+            self.ledger_state.clone(),
+            self.ledger_seq.clone(),
+            self.chain_fragment.clone(),
+            self.chain_db.clone(),
+            self.metrics.clone(),
+            &self.consensus,
+        )
     }
 
     /// Try to forge a block at the given wall-clock slot.
@@ -13946,566 +13869,30 @@ impl Node {
         // is not acknowledged while this check or its block is in progress.
         let forging = self.forging.clone();
         let Some(session) = forging.begin().await else {
-            self.check_times.not_due();
+            self.leadership.times.not_due();
             return; // forging disabled, stopped until restart, or relay-only mode
         };
         let creds = session.credentials();
         // A halted ledger is on a tip the chain has left: forging on it
         // would extend a dead fork.
         if self.ledger_halted().is_some() {
-            self.check_times.not_due();
+            self.leadership.times.not_due();
             return;
         }
 
-        let current_slot = wall_clock_slot.0;
-
-        // ── Snapshot ledger tip and immutable tip ────────────────────────────
-        let ls = self.ledger_state.read().await;
-        // The credentials are being replaced: this forger is the one Haskell
-        // cancels. The run loop checks the slot with the new ones, if any.
-        if session.superseded() {
+        let ctx = self.forge_context();
+        let Some(forge_check::Elected {
+            slot: next_slot,
+            mode: forge_mode,
+            block_number,
+            prev_hash,
+            epoch_nonce,
+            mut battle_parent,
+            previous_slot,
+        }) = self.leadership.check(&ctx, &session, wall_clock_slot).await
+        else {
             return;
-        }
-        let tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-        let prev_point = ls.tip.point.clone();
-
-        // ── Catch-up gate ─────────────────────────────────────────────────────
-        // Skip the leadership check entirely while the wall-clock slot is
-        // outside the forecast range of our OWN tip. Haskell's forge loop leaves
-        // at `TraceNoLedgerView` there (step 5 below); logging
-        // TraceStartLeadershipCheck + TraceNoLedgerView every second during a
-        // multi-day bulk sync is noise. No peer-reported tip takes part: a
-        // peer's ChainSync `Tip` is unvalidated, and Haskell's forge loop reads
-        // none (see `should_skip_forge_for_catch_up`). The first such slot says
-        // why no block is made, once until our tip is back in range.
-        let stability_window = dugite_consensus::stability_window_slots(
-            self.consensus.security_param,
-            self.consensus.active_slot_coeff_rational,
-        );
-        let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
-        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
-            drop(ls);
-            self.check_times.not_due();
-            if !std::mem::replace(&mut self.no_ledger_view_reported, true) {
-                error!(
-                    target: "forge",
-                    current_slot,
-                    tip_slot,
-                    lag_slots = current_slot.saturating_sub(tip_slot),
-                    stability_window,
-                    "TraceNoLedgerView: our chain is too far behind the clock to forecast a \
-                     ledger view, so no block is forged until it catches up",
-                );
-            }
-            return;
-        }
-        self.no_ledger_view_reported = false;
-
-        // ── Once per slot ────────────────────────────────────────────────────
-        // Every forge entry passes here. Haskell runs the forge once per slot
-        // CHANGE of a slot variable that never goes backwards; this is that
-        // rule for a caller that can arrive more than once in a slot (a tick
-        // timer after a stall, two ticks inside one slot) or with an older one
-        // (a wall clock stepped back). The slot is recorded before the leadership
-        // check runs, so a slot that exits at one of the steps below is spent, as
-        // in Haskell (`exitEarly` ends that slot's forge). The silent catch-up gate
-        // ABOVE does not spend it, deliberately: no check ran, and it only spares
-        // the log the `TraceStartLeadershipCheck` + `TraceNoLedgerView` pair that
-        // Haskell emits for every slot of a stale tip.
-        if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
-            drop(ls);
-            // A slot at or before the last checked one: the strict-increase rule that
-            // realises Haskell's "the current slot never decreases". The rewind itself
-            // is reported (and a large one made fatal) by the forge clock.
-            debug!(
-                target: "forge",
-                current_slot,
-                last_checked = ?self.last_leadership_slot,
-                "Forge: slot already checked — skipping",
-            );
-            return;
-        }
-        // Our headers are Praos headers. Shelley to Alonzo have TPraos ones, and Byron is
-        // signed by its genesis delegates: such a block would be refused by everyone. Said
-        // once per era, not in every slot.
-        let era = ls.era_at_slot_after_tick(current_slot);
-        if era < dugite_primitives::era::Era::Babbage {
-            drop(ls);
-            self.check_times.not_due();
-            if self.no_forge_era_logged.replace(era) != Some(era) {
-                warn!(
-                    target: "forge",
-                    %era,
-                    "Not forging: dugite makes blocks from the Babbage era on, and the chain is \
-                     in {era}. Forging starts by itself when the chain gets there"
-                );
-            }
-            return;
-        }
-        // The ledger view of a slot past the end of the tip's era is the NEXT era's, whatever
-        // the ticked era is: "we assume that we only ever have to translate to the /next/ era"
-        // (ouroboros-consensus 5.5.0.0, `HardFork/Combinator/Ledger.hs` L569-577 and L605-619).
-        // The leader proof is of the view's era, and `hardForkForgeBlock` needs it to be the
-        // ticked ledger's (`Forging.hs` L320-326, `mustMatchNS "IsLeader"`). So cardano-node
-        // makes no block when a tick crosses more than one hard fork, and refuses one made
-        // (`HardForkEnvelopeErrWrongEra`). From a Byron tip that is every era dugite makes
-        // blocks in.
-        if era.to_era_index() > ls.era.to_era_index() + 1 {
-            let tip_era = ls.era;
-            drop(ls);
-            self.check_times.not_due();
-            if self.no_forge_era_logged.replace(tip_era) != Some(tip_era) {
-                warn!(
-                    target: "forge",
-                    %tip_era,
-                    %era,
-                    "Not forging: the slot is more than one hard fork past the chain's tip, and \
-                     there is no ledger view for that. Forging starts by itself when the chain \
-                     gets to the era before the slot's"
-                );
-            }
-            return;
-        }
-        let previous_leadership_slot = self.last_leadership_slot.replace(current_slot);
-        let check_time = self.check_times.check_begins(current_slot);
-        self.metrics
-            .record_leadership_check(check_time.delay, check_time.missed);
-        if check_time.missed > 0 {
-            info!(
-                target: "forge",
-                current_slot,
-                missed = check_time.missed,
-                "Slots went by without a leadership check: the node was busy",
-            );
-        }
-
-        // ── Step 1: TraceStartLeadershipCheck ────────────────────────────────
-        // Haskell emits this Info trace at the start of every slot tick,
-        // before any early-exit checks (we only suppress it during catch-up
-        // to avoid log spam — see the gate above).
-        info!(
-            target: "forge",
-            current_slot,
-            pool_id = %creds.pool_id,
-            delay_ms = check_time.delay.map(|d| d.as_millis() as u64),
-            "TraceStartLeadershipCheck",
-        );
-
-        // ── Step 2: TraceBlockFromFuture / slot-battle classification ─────────
-        // Haskell `mkCurrentBlockContext` (NodeKernel.hs:960):
-        //   - tipSlot < currentSlot  → forge on top of tip (normal)
-        //     bcBlockNo = tip.block_no + 1, bcPrevPoint = tip.point
-        //   - tipSlot > currentSlot  → TraceBlockFromFuture (Error) + exitEarly
-        //   - tipSlot == currentSlot → forge a *competing* block (slot battle):
-        //     bcBlockNo = tip.block_no, bcPrevPoint = AF.headPoint c'
-        //     (the head of the chain fragment EXCLUDING the tip — i.e. the
-        //     parent of the current tip). The two blocks share the same
-        //     slot, block_no and parent; chain selection's VRF tiebreaker
-        //     (RestrictedVRFTiebreaker 5 in Conway with slotDist=0) decides
-        //     the winner deterministically by the smaller raw VRF output.
-        //
-        // The forge mode determines `bcBlockNo` and `bcPrevHash` for the
-        // rest of this function. The KES signature, VRF leader check, body
-        // hash, header hash, etc. are all computed on whichever values this
-        // step selects.
-        let forge_mode = match tip_slot.cmp(&current_slot) {
-            std::cmp::Ordering::Greater => {
-                drop(ls);
-                error!(
-                    target: "forge",
-                    current_slot,
-                    tip_slot,
-                    "TraceBlockFromFuture: chain tip is ahead of current slot — skipping forge",
-                );
-                return;
-            }
-            std::cmp::Ordering::Equal => {
-                // Slot battle: read the tip header to extract its parent's
-                // hash and the tip's own block_no. The competing block we
-                // are about to forge will reuse those values verbatim.
-                let fragment = self.chain_fragment.read().await;
-                let tip_header = match fragment.headers().back().cloned() {
-                    Some(h) => h,
-                    None => {
-                        // Empty fragment with tip_slot == current_slot would
-                        // mean the immutable tip is at the wall-clock slot.
-                        // Refusing to forge here matches the immutable-tip
-                        // gate below; this branch is unreachable in normal
-                        // operation since the immutable tip lags behind the
-                        // volatile tip by at least 1 block.
-                        drop(fragment);
-                        drop(ls);
-                        warn!(
-                            target: "forge",
-                            current_slot,
-                            tip_slot,
-                            "TraceSlotBattle: chain fragment empty at slot battle — \
-                             cannot determine tip parent, skipping forge",
-                        );
-                        return;
-                    }
-                };
-                drop(fragment);
-                if ls.tip.point.hash() != Some(&tip_header.header_hash) {
-                    error!(
-                        target: "forge",
-                        current_slot,
-                        chain_tip = %tip_header.header_hash.to_hex(),
-                        ledger_tip = %ls.tip.point,
-                        "TraceNoLedgerState: the ledger is not at the block to compete with — \
-                         skipping forge",
-                    );
-                    return;
-                }
-                // The competing block uses the SAME block_no as the existing
-                // tip and points at the SAME parent (tip.prev_hash).
-                //
-                // Note: the `dugite_forge_slot_battles_total` counter is
-                // incremented LATER, after the VRF leader check passes (see
-                // post-TraceNodeIsLeader gate below). Incrementing here
-                // would over-count by an order of magnitude — on a healthy
-                // chain a peer's block lands at our wall-clock on most
-                // slots, but we only "battle" when we are also elected
-                // leader for that same slot.
-                info!(
-                    target: "forge",
-                    current_slot,
-                    tip_slot,
-                    competing_with = %tip_header.header_hash.to_hex(),
-                    block_no = tip_header.block_number.0,
-                    parent_hash = %tip_header.prev_hash.to_hex(),
-                    "TraceSlotBattle: forging competing block — same slot, same \
-                     block_no, same parent as existing tip",
-                );
-                ForgeMode::SlotBattle {
-                    block_number: tip_header.block_number,
-                    prev_hash: tip_header.prev_hash,
-                }
-            }
-            std::cmp::Ordering::Less => ForgeMode::ExtendTip,
         };
-        let next_slot = wall_clock_slot;
-
-        // ── Step 3: TraceSlotIsImmutable ──────────────────────────────────────
-        // Haskell: if immutableTipSlot == currentSlot → TraceSlotIsImmutable (Error) + exitEarly.
-        // Forging at the immutable tip slot would attempt to extend an already-
-        // finalized chain point, which every peer would reject.
-        let immutable_tip_slot = {
-            let db = self.chain_db.read().await;
-            db.get_immutable_tip()
-                .point
-                .slot()
-                .map(|s| s.0)
-                .unwrap_or(0)
-        };
-        if immutable_tip_slot == current_slot {
-            drop(ls);
-            error!(
-                target: "forge",
-                current_slot,
-                immutable_tip_slot,
-                "TraceSlotIsImmutable: current slot equals the immutable tip slot — skipping forge",
-            );
-            return;
-        }
-
-        // ── Step 4: TraceBlockContext / TraceNoLedgerState ───────────────────
-        // Haskell: `ChainDB.withReadOnlyForkerAtPoint bcPrevPoint`:
-        // if prev-point is no longer on the selected chain → TraceNoLedgerState (Error) + exitEarly.
-        // We check the ledger state is non-empty (prev_point is available) as a
-        // proxy — detailed forker-at-point semantics are handled in the apply path.
-        debug!(
-            target: "forge",
-            current_slot,
-            tip_slot,
-            prev_point = %prev_point,
-            "TraceBlockContext",
-        );
-
-        // Ensure the ledger has a usable state for the prev-point.
-        // At Origin we can always forge; at a specific point we require a non-zero tip.
-        if matches!(prev_point, Point::Origin) && current_slot > 1 {
-            // At Origin with current_slot > 1 the ledger hasn't seen any blocks —
-            // this is only valid on fresh private testnets; proceed normally.
-        } else if !matches!(prev_point, Point::Origin) && tip_slot == 0 {
-            drop(ls);
-            error!(
-                target: "forge",
-                current_slot,
-                "TraceNoLedgerState: ledger state unavailable for prev-point — skipping forge",
-            );
-            return;
-        }
-        debug!(
-            target: "forge",
-            current_slot,
-            tip_slot,
-            "TraceLedgerState",
-        );
-
-        // ── Step 5: TraceNoLedgerView / TraceLedgerView ───────────────────────
-        // Haskell: `forecastFor` fails when currentSlot >= succWithOrigin(tip) +
-        // stabilityWindow, stabilityWindow = ceil(3 * k / f) (129 600 slots,
-        // 36 hours, on preview/mainnet). This is the ONLY stale-tip gate in the
-        // Haskell forge loop. The silent catch-up gate above applies the same
-        // predicate to the same snapshot, so this arm is kept for the trace.
-        // matches Haskell TraceNoLedgerView
-        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
-            drop(ls);
-            error!(
-                target: "forge",
-                current_slot,
-                tip_slot,
-                lag_slots = current_slot.saturating_sub(tip_slot),
-                stability_window,
-                "TraceNoLedgerView: chain tip too far behind for ledger view forecast — skipping forge",
-            );
-            return;
-        }
-        debug!(
-            target: "forge",
-            current_slot,
-            tip_slot,
-            stability_window,
-            "TraceLedgerView",
-        );
-
-        // ── Step 5b: TraceNodeCannotForge (PraosCannotForgeKeyNotUsableYet) ───
-        // Haskell `praosCheckCanForge` (Protocol/Praos.hs) emits this before the
-        // VRF leader check whenever the wall-clock KES period is *earlier* than
-        // the operational certificate's `c0` (start period). The KES key is
-        // valid but not yet usable — most commonly because a freshly issued
-        // OCert was published with `c0` set to the next period to support
-        // graceful key rotation.
-        //
-        // Forging in this state would produce a KES signature with relative
-        // evolution clamped to 0, which the Haskell verifier *also* clamps
-        // to 0 — but that is a wire-format coincidence; semantically the
-        // certificate has not begun yet and the block must not be produced.
-        // Skipping here matches `checkShouldForge` returning `CannotForge`
-        // (Praos/Block/Forging.hs:200).
-        let current_slot_kes_period = current_slot / self.consensus.slots_per_kes_period;
-        if current_slot_kes_period < creds.opcert_kes_period {
-            info!(
-                target: "forge",
-                current_slot,
-                wall_clock_kes_period = current_slot_kes_period,
-                opcert_kes_period = creds.opcert_kes_period,
-                pool_id = %creds.pool_id,
-                "TraceNodeCannotForge: PraosCannotForgeKeyNotUsableYet — \
-                 wall-clock KES period precedes operational certificate start period",
-            );
-            return;
-        }
-
-        // ── Step 5c: TraceNodeCannotForge (KES key expired) ───────────────────
-        // Upper-bound mirror of the 5b gate above (issue #1054). Haskell's
-        // `HotKey.evolveKey` classifies the target period against
-        // `[c0, c0 + maxKESEvolutions)`; once the wall clock moves past the
-        // end of that window it POISONS the key (`forgetSignKeyKES`) and
-        // every subsequent `checkShouldForge` call short-circuits
-        // `KESKeyAlreadyPoisoned` — zero further blocks, permanently, without
-        // even attempting VRF leader election. Checking here — before the VRF
-        // leader check and before calling `forge_block` — matches that: a
-        // wedged forger fails fast every slot instead of only when a VRF-won
-        // slot happens to reach `forge_block`'s own bounds check.
-        //
-        // `self.consensus.max_kes_evolutions` is the SAME genesis-sourced
-        // value threaded into `BlockProducerConfig::max_kes_evolutions` below
-        // and used by `dugite_consensus::praos::validate_kes_period` on the
-        // receiving side — same bound, same `>=` comparison, so a block
-        // dugite forges is exactly one dugite (and Haskell) would accept.
-        let kes_evolutions = current_slot_kes_period.saturating_sub(creds.opcert_kes_period);
-        if kes_evolutions >= self.consensus.max_kes_evolutions {
-            // Never usable again under this certificate (`poisonState`).
-            creds.kes_skey.erase();
-            warn!(
-                target: "forge",
-                current_slot,
-                wall_clock_kes_period = current_slot_kes_period,
-                opcert_kes_period = creds.opcert_kes_period,
-                kes_evolutions,
-                max_kes_evolutions = self.consensus.max_kes_evolutions,
-                pool_id = %creds.pool_id,
-                "TraceNodeCannotForge: KES key expired — cannot forge until the KES key is \
-                 rotated and a new operational certificate is issued",
-            );
-            return;
-        }
-
-        // At every leadership check, not only when a block is signed, so that the key of
-        // a period that is over does not stay in memory until the next elected slot
-        // (`updateForgeState`, which calls `HotKey.evolve` on every slot).
-        if let Err(e) = u32::try_from(kes_evolutions)
-            .map_err(anyhow::Error::from)
-            .and_then(|period| Ok(creds.kes_skey.evolve(period)?))
-        {
-            error!(
-                target: "forge",
-                current_slot,
-                pool_id = %creds.pool_id,
-                "TraceForgeStateUpdateError: the KES key cannot move to the current period: {e}",
-            );
-            return;
-        }
-
-        // ── Extract ledger values needed for the forge attempt ────────────────
-        let (block_number, prev_hash) = match forge_mode {
-            ForgeMode::ExtendTip => {
-                let bn = next_forged_block_number(&ls.tip.point, ls.current_block_number());
-                let ph = ls
-                    .tip
-                    .point
-                    .hash()
-                    .copied()
-                    .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
-                (bn, ph)
-            }
-            ForgeMode::SlotBattle {
-                block_number,
-                prev_hash,
-            } => (block_number, prev_hash),
-        };
-        let slots_per_kes_period = self.consensus.slots_per_kes_period;
-
-        // What the leader check reads: the epoch nonce and the pool distribution, both
-        // forecast to the forge slot.
-        //
-        // Use epoch_nonce_for_slot to handle first slot of new epoch correctly.
-        // At epoch boundaries, the TICKN transition hasn't been applied yet, so
-        // ls.consensus.epoch_nonce still holds the previous epoch's nonce.
-        // epoch_nonce_for_slot pre-computes the correct nonce, matching the sync path.
-        //
-        // Pool distribution for the leader VRF check, forecast to the forge
-        // slot. `pool_distribution_for_slot` mirrors Haskell's
-        // `protocolLedgerView` over a TICKF-forecast ledger:
-        //   - Same epoch as ledger → reads `snapshots.set` (post-rotation,
-        //     = current `nesPd`).
-        //   - Epoch boundary (slot is in `ls.epoch + 1` but ledger has not
-        //     yet ticked) → reads `snapshots.mark`, which is the value that
-        //     becomes the new `set` and thus the new `nesPd` after NEWEPOCH.
-        //
-        // Without this forecast we would use 2-epoch-old stake when forging
-        // the very first block of a new epoch (the case where no peer's
-        // epoch-N block has applied yet), producing a leader-check result
-        // computed over the wrong stake distribution.
-        let leadership = |ls: &LedgerState| {
-            let (pool_stake, total_active_stake) =
-                ls.pool_distribution_for_slot(next_slot.0, &creds.pool_id);
-            if pool_stake == 0 && total_active_stake == 0 {
-                debug!(
-                    target: "forge",
-                    pool_id = %creds.pool_id,
-                    forge_epoch = ls.epoch_of_slot(next_slot.0),
-                    ledger_epoch = ls.epoch.0,
-                    "Forge: skipping — no usable stake snapshot available for forge slot"
-                );
-            }
-            (
-                ls.epoch_nonce_for_slot(next_slot.0),
-                pool_stake,
-                total_active_stake,
-            )
-        };
-        // In a slot battle all of this belongs to the state of the PARENT, as Haskell reads it
-        // from a forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). Rebuilding that state
-        // takes longer than the check itself, and most checks end in "not leader", so it waits
-        // until the pool leads wherever the tip gives the same answer.
-        let tip_decides = match forge_mode {
-            ForgeMode::ExtendTip => true,
-            ForgeMode::SlotBattle { .. } => self
-                .ledger_seq
-                .read()
-                .await
-                .newest_block_keeps_leadership(&ls),
-        };
-        let mut battle_parent = None;
-        let (epoch_nonce, pool_stake, total_active_stake) = if tip_decides {
-            let from_tip = leadership(&ls);
-            drop(ls);
-            from_tip
-        } else {
-            drop(ls);
-            let Some(parent) = self.slot_battle_parent(next_slot, &prev_hash).await else {
-                return;
-            };
-            let from_parent = leadership(parent.state());
-            battle_parent = Some(parent);
-            from_parent
-        };
-
-        if pool_stake == 0 || total_active_stake == 0 {
-            // Log periodically so the operator knows stake hasn't activated yet.
-            if next_slot.0.is_multiple_of(100) {
-                debug!(
-                    target: "forge",
-                    slot = next_slot.0,
-                    pool_id = %creds.pool_id,
-                    pool_stake,
-                    "Forge: pool has zero relative stake in 'set' snapshot — waiting for delegation"
-                );
-            }
-            return;
-        }
-
-        // ── Step 6: checkShouldForge — VRF leader election ───────────────────
-        // Haskell: checkIsLeader → VRF leader election.
-        // Not leader → TraceNodeNotLeader (Info) + exitEarly.
-        // (KES update and KES-period usability checks are also inside
-        // checkShouldForge but are handled inside forge_block below.)
-        self.metrics
-            .leader_checks_total
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let is_leader = crate::forge::check_slot_leadership(
-            creds,
-            next_slot,
-            &epoch_nonce,
-            pool_stake,
-            total_active_stake,
-            self.consensus.active_slot_coeff_rational,
-        );
-
-        let relative_stake_display = if total_active_stake > 0 {
-            pool_stake as f64 / total_active_stake as f64
-        } else {
-            0.0
-        };
-
-        if !is_leader {
-            self.metrics
-                .leader_checks_not_elected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            info!(
-                target: "forge",
-                slot = next_slot.0,
-                pool_id = %creds.pool_id,
-                stake = format_args!("{relative_stake_display:.6}"),
-                "TraceNodeNotLeader",
-            );
-            return;
-        }
-
-        // ── Step 7: TraceNodeIsLeader ─────────────────────────────────────────
-        info!(
-            target: "forge",
-            slot = next_slot.0,
-            pool_id = %creds.pool_id,
-            stake = format_args!("{relative_stake_display:.6}"),
-            "TraceNodeIsLeader",
-        );
-
-        // Slot-battle counter: increment only when we (a) passed the VRF
-        // leader check AND (b) classified the forge as a slot battle in
-        // mkCurrentBlockContext. This is the operationally-meaningful
-        // semantic — "slots where I was elected leader AND a peer had
-        // already filled my slot." Haskell does not expose a corresponding
-        // metric (operators infer slot battles from logs), but exposing it
-        // here gives us direct visibility into the rare event.
-        if matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
-            self.metrics
-                .forge_slot_battles_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
 
         // ── Step 8: applyChainTick + mempool snapshot ─────────────────────────
         // Haskell: applyChainTick → TraceForgeTickedLedgerState (Debug).
@@ -14518,7 +13905,7 @@ impl Node {
 
         if battle_parent.is_none() && matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
             // Before the ledger lock is taken: only the LedgerSeq's is held for the rebuild.
-            battle_parent = self.slot_battle_parent(next_slot, &prev_hash).await;
+            battle_parent = ctx.slot_battle_parent(next_slot, &prev_hash).await;
             if battle_parent.is_none() {
                 return;
             }
@@ -14602,7 +13989,7 @@ impl Node {
             protocol_version: self.config.node_protocol_version(),
             max_block_body_size,
             era: current_era,
-            slots_per_kes_period,
+            slots_per_kes_period: self.consensus.slots_per_kes_period,
             // Genesis-sourced policy bound (issue #1054) — must match the
             // exact value `dugite_consensus::praos::validate_kes_period` uses
             // on the receiving side, so forge-side rejects at the same
@@ -14618,7 +14005,7 @@ impl Node {
                 slot = next_slot.0,
                 "Forging credentials are being replaced — dropping this forge before signing",
             );
-            self.last_leadership_slot = previous_leadership_slot;
+            self.leadership.last_slot = previous_slot;
             return;
         }
 
@@ -15689,6 +15076,8 @@ mod fetched_block_check_tests;
 #[cfg(test)]
 mod forecast_gap_tests;
 #[cfg(test)]
+mod forge_check_tests;
+#[cfg(test)]
 mod forge_clock_tests;
 #[cfg(test)]
 mod forge_cost_tests;
@@ -16486,10 +15875,11 @@ mod tests {
         }
     }
 
+    use super::forge_check::ForgeMode;
     use super::serve::ChainDBBlockProvider;
     use super::{
         next_forged_block_number, resolve_inmemory_tables_path, resolve_snapshot_txix_endianness,
-        ForgeMode, Point,
+        Point,
     };
     use crate::config::NodeConfig;
 

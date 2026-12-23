@@ -358,7 +358,7 @@ async fn a_demotion_drops_a_leadership_check_in_progress() {
     assert_eq!(update, ForgingUpdate::Disabled);
     assert_eq!(leader_checks(&h), 0, "no election ran");
     assert_eq!(h.ledger_tip_point().await, before, "nothing was forged");
-    assert_eq!(h.node.last_leadership_slot, None, "the slot is not spent");
+    assert_eq!(h.node.leadership.last_slot, None, "the slot is not spent");
 }
 
 /// A demotion that arrives once the block is signed and on its way into the
@@ -455,14 +455,11 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
 
     let forge = h.node.try_forge_block_at(SlotNo(slot));
     let rotate = async {
-        // The forge reads the ledger, then waits for the ChainDB.
-        until("the forge holds the ledger", || ledger.try_write().is_err()).await;
-        // This writer gets the ledger when the forge lets go of it, before the
-        // forge asks for it again after the election.
-        let writer = tokio::spawn(ledger.clone().write_owned());
-        until("the writer queues", || ledger.try_read().is_err()).await;
+        // The forge has read the ledger and waits for the ChainDB, without the ledger's
+        // lock. It asks for the ledger again after the election.
+        let held = ledger.clone().try_write_owned();
+        let held = held.expect("the check waits without the ledger");
         drop(db);
-        let held = writer.await.expect("the ledger");
         until("the leader election", || {
             metrics.leader_checks_total.load(Ordering::Relaxed) == 1
         })
@@ -480,7 +477,7 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     assert_eq!(update, ForgingUpdate::Enabled);
     assert_eq!(leader_checks(&h), 1, "the first election ran");
     assert_eq!(h.ledger_tip_point().await, before, "nothing was signed");
-    assert_eq!(h.node.last_leadership_slot, None, "the slot is given back");
+    assert_eq!(h.node.leadership.last_slot, None, "the slot is given back");
 
     h.node.try_forge_block_at(SlotNo(slot)).await;
     assert_eq!(h.ledger_tip_point().await.slot(), Some(SlotNo(slot)));
