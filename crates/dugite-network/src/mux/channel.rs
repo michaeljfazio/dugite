@@ -346,7 +346,8 @@ mod tests {
     async fn a_lent_channel_comes_back_with_what_was_left() {
         let (egress_tx, _egress_rx) = mpsc::channel(32);
         let (ingress_tx, ingress_rx) = mpsc::channel(32);
-        let in_flight = Arc::new(AtomicUsize::new(5));
+        // What the ingress task counts for the two chunks below: each with its SDU header.
+        let in_flight = Arc::new(AtomicUsize::new(queued_bytes(3) + queued_bytes(2)));
         let mut channel = MuxChannel::new(
             2,
             Direction::ResponderDir,
@@ -369,6 +370,13 @@ mod tests {
             assert_eq!(lent.recv().await.unwrap(), message);
             drop(lent);
             channel = returned.try_recv().unwrap();
+            // Every chunk is taken off once, by the run that read it, whichever run that was.
+            let unread = if message == [0x81, 0x01] {
+                queued_bytes(2)
+            } else {
+                0
+            };
+            assert_eq!(in_flight.load(Ordering::Relaxed), unread, "{message:02x?}");
         }
         assert_eq!(in_flight.load(Ordering::Relaxed), 0);
         assert!(channel.try_recv_at_most(65_536).unwrap().is_none());
