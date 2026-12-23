@@ -442,10 +442,21 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 set +e
 zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
 trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
+# 04a and 05a exit 0 when their tx is not included, so the row they record decides.
+setup_cert() {
+    local csv="$ZOO_TMP/setup-cert.csv" row
+    rm -f "$csv"
+    ZOO_SOCKET="$LD_RELAY_SOCK" ZOO_RESULTS_CSV="$csv" bash "./tx-zoo/$1" 2>&1 | tail -2
+    row=$(tail -n 1 "$csv" 2>/dev/null)
+    case "$row" in
+        *,PASS,*|*,SKIP,*,already-registered) ;;
+        *) bad "2-zoo-certs" "setup certificate $1 failed: ${row:-no result row}" ;;
+    esac
+}
 if [ "$SKIP_SETUP" -eq 0 ]; then
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/04-stake/04a-stake-register.sh 2>&1 | tail -2
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/05-governance-certs/05a-drep-register.sh 2>&1 | tail -1
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/05-governance-certs/05g-cc-hot-key-authorization.sh 2>&1 | tail -1
+    setup_cert 04-stake/04a-stake-register.sh
+    setup_cert 05-governance-certs/05a-drep-register.sh
+    setup_cert 05-governance-certs/05g-cc-hot-key-authorization.sh
     if delegate_votes_to_drep; then
         ok "2-drep-power" "genesis delegator1 stake vote-delegated to drep-1"
     else
