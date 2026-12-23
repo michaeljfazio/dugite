@@ -4,18 +4,19 @@
 //! header and while a header waits for our chain.
 
 use super::connection_lifecycle::tests::{
-    has_candidate, in_genesis_state, ledger_moved_to, stop_chainsync,
+    candidate_of, has_candidate, in_genesis_state, ledger_moved_to, stop_chainsync,
 };
 use super::connection_lifecycle::PeerFailureKind;
+use super::current_chain::CurrentChainCheck;
 use super::intersection_tests::{hash, ours, peer_addr, Peer, Us, K};
 use super::sync::ChainSyncClientResult;
 use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry};
-use crate::gsm::GenesisSyncState;
+use crate::gsm::{GenesisSyncState, GsmSnapshot};
 use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl Us {
     /// Blocks `1..=len`, one per slot, all volatile, the ledger at the last one.
@@ -99,7 +100,7 @@ impl Peer {
 /// (`NoMoreIntersection`), another one is followed from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
-    for has_one in [false, true] {
+    for (has_one, rolls_back) in [(false, false), (true, true), (true, false)] {
         let mut us = Us::at(100);
         let mut peer = us.follow_from(90).await;
         let last = peer.headers(90, 92, hash(0, 90)).await;
@@ -123,10 +124,19 @@ async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
         let Wire::Specific(slot, at) = point else {
             panic!("{point:?}")
         };
+        assert_eq!(candidate_of(&us.lc, peer_addr()).await.1, 3, "test setup");
         peer.found(point.clone(), point.clone()).await;
         peer.requested().await;
-        peer.roll_back(point).await;
-        peer.requested().await;
+        assert!(peer.is_silent().await, "one request opens the session");
+        // Nothing of the old session is left, also before the first rollback.
+        let c = us.candidate();
+        assert_eq!((c.anchor, c.len()), (FragAnchor::Point(slot, at), 0));
+        assert_eq!(candidate_of(&us.lc, peer_addr()).await, ((slot, at), 0));
+        // dugite's server sent no rollback up to 2.8.0.
+        if rolls_back {
+            peer.roll_back(point).await;
+            peer.requested().await;
+        }
         let c = us.candidate();
         assert_eq!((c.anchor, c.len()), (FragAnchor::Point(slot, at), 0));
         // Its first header extends the new intersection.
@@ -183,26 +193,94 @@ async fn a_switch_while_a_header_waits_is_noticed() {
     );
 }
 
-/// The peer's patience does not run while its header waits for our chain. When our
-/// chain ends that wait it runs again: a peer that is silent then is disconnected.
+/// Our ledger comes within range of a header that waits, by the very change that
+/// takes our chain away from the peer's, and the store is busy: the wait ends before
+/// the client has compared the chains. It still compares them.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
+async fn a_switch_that_ends_the_wait_is_noticed() {
     let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
-    // One and a half seconds of silence.
-    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, Some((3, 2)));
     let mut peer = us.follow_from(90).await;
     peer.header_in_slot(91, 5_000, Some(*hash(0, 90).as_bytes()))
         .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(us.goes_on().await, "patience must not run in the wait");
+    assert!(us.goes_on().await);
 
-    us.grow(100, 91 + K).await;
-    ledger_moved_to(&us.lc, 91 + K);
-    let offer = peer.offer().await;
-    peer.found(offer[0].clone(), offer[0].clone()).await;
-    peer.requested().await;
-    let end = us.ended().await;
-    assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+    let mut db = us.db.write().await;
+    for n in 101..=91 + K {
+        let parent = hash(0, n - 1);
+        db.add_block(hash(0, n), SlotNo(n), BlockNo(n), parent, b"block".to_vec())
+            .unwrap();
+    }
+    ledger_moved_to(&us.lc, 4_950);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(db);
+    peer.has_none().await;
+    let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+    assert_eq!(us.ended().await, end);
+}
+
+/// A candidate that starts at a block we do not store any more does not meet our
+/// chain: that block is older than our volatile ones.
+#[tokio::test]
+async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
+    let us = Us::at(100);
+    let snapshot = GsmSnapshot {
+        state: GenesisSyncState::CaughtUp,
+        loe_slot: None,
+    };
+    for (at, meets) in [(hash(0, 90), true), (hash(9, 90), false)] {
+        let peer = us
+            .registry
+            .register(peer_addr(), FragAnchor::Point(90, *at.as_bytes()));
+        let gsm = tokio::sync::watch::channel(snapshot).1;
+        let mut check = CurrentChainCheck::new(us.db.clone(), peer, gsm, K);
+        assert_eq!(check.intersects().await, meets);
+    }
+    // At one tip of ours it is asked once, but again for a new intersection.
+    let peer = us
+        .registry
+        .register(peer_addr(), FragAnchor::Point(90, *hash(0, 90).as_bytes()));
+    let gsm = tokio::sync::watch::channel(snapshot).1;
+    let mut check = CurrentChainCheck::new(us.db.clone(), peer.clone(), gsm, K);
+    assert!(check.intersects().await);
+    peer.set_anchor(FragAnchor::Point(90, *hash(9, 90).as_bytes()));
+    assert!(check.intersects().await);
+    check.start_again();
+    assert!(!check.intersects().await);
+}
+
+/// The peer's patience does not run while its header waits for our chain. When our
+/// chain ends that wait it runs again, also while the peer looks for the new
+/// intersection: a peer that is silent then is disconnected.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
+    for slow in [false, true] {
+        let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
+        // One and a half seconds of silence.
+        in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, Some((3, 2)));
+        let mut peer = us.follow_from(90).await;
+        peer.header_in_slot(91, 5_000, Some(*hash(0, 90).as_bytes()))
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(us.goes_on().await, "patience must not run in the wait");
+
+        us.grow(100, 91 + K).await;
+        ledger_moved_to(&us.lc, 91 + K);
+        let offer = peer.offer().await;
+        if slow {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+        }
+        peer.found(offer[0].clone(), offer[0].clone()).await;
+        peer.requested().await;
+        let start = Instant::now();
+        if !slow {
+            assert!(us.goes_on().await, "the wait was not the peer's");
+        }
+        let end = us.ended().await;
+        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+        if slow {
+            assert!(start.elapsed() < Duration::from_secs(1), "it ran on");
+        }
+    }
 }
 
 /// The replies to the requests on their way are collected before the client asks for
@@ -277,6 +355,38 @@ async fn the_header_list_of_a_peer_does_not_grow_with_the_chain() {
         }
         assert!(us.goes_on().await, "{state:?}");
     }
+}
+
+/// Our chain left the peer's some blocks ago. The list keeps the last k blocks of
+/// OUR chain: the more of them come after the fork, the fewer of the shared ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_header_list_of_a_peer_on_a_fork_starts_before_our_last_k_blocks() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(100).await;
+    let mut chain = vec![hash(0, 100)];
+    for n in 101..=200 {
+        let parent = *chain.last().unwrap();
+        chain.push(peer.headers(n - 1, n, parent).await);
+        us.store(n, *chain.last().unwrap(), parent).await;
+    }
+    // Fifteen blocks of ours after the last one we share, 190.
+    let mut parent = chain[90];
+    let mut db = us.db.write().await;
+    for n in 191..=205 {
+        db.add_block(hash(7, n), SlotNo(n), BlockNo(n), parent, b"block".to_vec())
+            .unwrap();
+        parent = hash(7, n);
+    }
+    db.switch_to_fork(&parent, true).expect("a switch");
+    drop(db);
+    assert_eq!(us.tip().await, hash(7, 205));
+
+    peer.headers(200, 201, *chain.last().unwrap()).await;
+    let c = us.candidate();
+    let oldest = 205 - K;
+    let anchor = FragAnchor::Point(oldest, *chain[(oldest - 100) as usize].as_bytes());
+    assert_eq!((c.anchor, c.len() as u64), (anchor, 201 - oldest));
+    assert!(us.goes_on().await);
 }
 
 /// The most that a peer can have us hold: a header in every slot, from the block

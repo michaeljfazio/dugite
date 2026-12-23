@@ -5703,8 +5703,6 @@ pub(crate) async fn chainsync_client_task(
                                 }
                                 peer_state.set_anchor(fragment_anchor_at(&intersection));
                                 our_chain.start_again();
-                                peer_headers =
-                                    PeerHeaderChain::new(chain_db.read().await.genesis_parents());
                                 seed_peer_headers(
                                     &mut peer_headers,
                                     &chain_db,
