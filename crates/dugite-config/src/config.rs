@@ -472,8 +472,9 @@ impl LoadedConfig {
         }
     }
 
-    /// What cardano-node has against the file's `AcceptedConnectionsLimit`,
-    /// which dugite-node accepts. `None` if there is nothing.
+    /// What cardano-node has against the file's `AcceptedConnectionsLimit`.
+    /// dugite-node refuses the same two forms at startup. `None` if there is
+    /// nothing.
     ///
     /// - A flat file must give all three members (ouroboros-network 2.1.1.0
     ///   `OrphanInstances.hs` L303-308, read by cardano-node 11.2.4 `POM.hs`
@@ -496,8 +497,8 @@ impl LoadedConfig {
                 .collect();
             return (!missing.is_empty()).then(|| {
                 format!(
-                    "cardano-node refuses a flat file whose {LIMITS} does not give {}; \
-                     dugite-node accepts it",
+                    "cardano-node refuses a flat file whose {LIMITS} does not give {}, \
+                     and so does dugite-node",
                     missing.join(", ")
                 )
             });
@@ -510,7 +511,7 @@ impl LoadedConfig {
         (soft > hard).then(|| {
             format!(
                 "cardano-node refuses an {LIMITS} whose soft limit ({soft}) is above its hard \
-                 limit ({hard}), defaults included; dugite-node accepts it"
+                 limit ({hard}), defaults included, and so does dugite-node"
             )
         })
     }
