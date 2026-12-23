@@ -1270,3 +1270,44 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
     server.abort();
     genesis.task.abort();
 }
+
+/// Chain selection prefers the higher block number, then the higher opcert number of one
+/// pool, then the lower VRF output. A header that gives itself a better one is no
+/// candidate, although its signature is right. The honest header of the slot is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_that_only_claims_to_win_the_selection_is_no_candidate() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
+    let (cbor, honest) = won(&h, CONWAY, tip.0 + 1, (2, tip.1), WIRE_CONWAY).await;
+    let slot = honest.0;
+    // It still wins the slot.
+    let lower = (0u8..=255)
+        .map(|b| vec![b; 64])
+        .find(|output| wins(output))
+        .expect("half of all outputs win");
+    let honest_output = h.decode(&cbor).unwrap().header.vrf_result.output;
+    assert!(lower < honest_output, "control");
+
+    type Edit = Box<dyn FnOnce(&mut BlockHeader)>;
+    let claims: [(&str, u64, Edit); 4] = [
+        (
+            "a lower VRF output",
+            2,
+            Box::new(move |hd| hd.vrf_result.output = lower),
+        ),
+        (
+            "a higher opcert number",
+            2,
+            Box::new(|hd| hd.operational_cert.sequence_number += 1),
+        ),
+        ("the next block number", 3, Box::new(|_| {})),
+        ("a block number k higher", 2 + K, Box::new(|_| {})),
+    ];
+    for (i, (claim, number, edit)) in claims.into_iter().enumerate() {
+        let forged = signed_block(&h, CONWAY, slot, number, tip.1, edit).await;
+        let end = offer(&h, tip, 40_101 + i as u16, served(&h, &forged)).await;
+        assert_eq!(end, Err(()), "{claim}");
+    }
+    assert_eq!(offer(&h, tip, 40_110, honest).await, Ok(()), "control");
+}
