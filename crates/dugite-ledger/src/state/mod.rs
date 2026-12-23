@@ -3664,6 +3664,17 @@ impl LedgerState {
         }
     }
 
+    /// Run the UTxO translations of the eras a chain skips at its start, see
+    /// [`crate::eras::shelley::translate_genesis_utxo_to_start_era`]. Call it between
+    /// the seeding of the Byron genesis outputs and that of the Shelley `initialFunds`.
+    pub fn translate_genesis_utxo_to_start_era(&mut self, start_era: Era) {
+        crate::eras::shelley::translate_genesis_utxo_to_start_era(
+            &mut self.utxo,
+            &mut self.epochs,
+            start_era,
+        );
+    }
+
     /// Seed the UTxO set with genesis UTxOs (from Byron genesis nonAvvmBalances).
     ///
     /// Each genesis UTxO is assigned a deterministic transaction hash derived from
@@ -3693,6 +3704,11 @@ impl LedgerState {
             // False reject on block validity: a transaction spending one of
             // those outputs is accepted by cardano-node and was rejected here
             // with `InputNotFound`.
+            //
+            // They live as long as the chain is in Byron. The translation to
+            // Shelley drops them: at the Byron-to-Shelley block, or right after
+            // this seeding on a chain that does not start in Byron (preview),
+            // see `translate_genesis_utxo_to_start_era`.
 
             // Derive a deterministic tx hash from the address (matches Byron genesis UTxO format)
             let tx_hash = dugite_primitives::hash::blake2b_256(address);

@@ -409,6 +409,11 @@ impl ByronGenesis {
     /// Shelley's `initialFunds` has the same property and the same fix; see
     /// `Cardano/Ledger/Shelley/Genesis.hs::genesisUTxO`, another unfiltered
     /// comprehension.
+    ///
+    /// This is the BYRON genesis UTxO. The zero entries leave it at the translation
+    /// to Shelley (`translateUTxOByronToShelley`), which preprod reaches with a
+    /// block and preview at its start: `Node::init_fresh_ledger` runs it there, so
+    /// preview's ledger starts with 1 of its 8 entries, as cardano-node's does.
     pub fn initial_utxos(&self) -> Vec<GenesisUtxoEntry> {
         let mut entries = Vec::new();
         let protocol_magic = self.protocol_consts.protocol_magic;

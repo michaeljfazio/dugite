@@ -13063,6 +13063,12 @@ impl Node {
         if !byron_genesis_utxos.is_empty() {
             ledger.seed_genesis_utxos(byron_genesis_utxos);
         }
+        // A chain that does not start in Byron has no block that changes the era, so
+        // the UTxO translations of the skipped eras run here, as cardano-node runs them
+        // when it builds its initial state: no zero-value Byron output from Shelley on,
+        // no AVVM output from Allegra on. Before the Shelley `initialFunds` below,
+        // which are injected after the translations and keep their zero entries.
+        ledger.translate_genesis_utxo_to_start_era(start_era);
         // #1084: seed Byron's UPI.State (update-proposal system) + DI.State
         // (heavyweight delegation), mirroring `UPI.initialState` +
         // `DI.initialState`. `None` on a Shelley-from-genesis network (no
@@ -15545,6 +15551,8 @@ mod genesis_pool_margin_tests;
 mod genesis_ptr_stake_tests;
 #[cfg(test)]
 mod genesis_stake_seed_tests;
+#[cfg(test)]
+mod genesis_start_translation_tests;
 #[cfg(test)]
 mod genesis_startup_tests;
 #[cfg(test)]
