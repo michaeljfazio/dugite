@@ -768,11 +768,14 @@ pub(crate) fn admit_n2c_tx_stamped(
 
 /// What an insert the mempool refused means to the submitter: wait for room
 /// ([`dugite_network::AdmitError::NoRoom`]) when the tx does not fit, validate again when the
-/// Phase-2 basis moved, otherwise the error the submitter is told.
+/// Phase-2 basis moved or the pool took this tx or one of its inputs since the validation (which
+/// then gives the refusal, in the ledger's own words), otherwise the error the submitter is told.
 pub(crate) fn admit_error_of(e: &dugite_mempool::MempoolError) -> dugite_network::AdmitError {
     use dugite_mempool::MempoolError;
     match e {
-        MempoolError::StaleBasis { .. } => dugite_network::AdmitError::StaleBasis,
+        MempoolError::StaleBasis { .. }
+        | MempoolError::AlreadyExists(_)
+        | MempoolError::InputConflict { .. } => dugite_network::AdmitError::StaleBasis,
         MempoolError::Full { .. } => dugite_network::AdmitError::NoRoom,
         other => dugite_network::AdmitError::Other(Box::new(mempool_add_refusal(other))),
     }
@@ -843,8 +846,8 @@ pub(crate) fn n2c_on_accepted<'a>(
 /// again the way the validator just matched them (`matchTx` in the ledger's era, which a basis
 /// change at a hard fork can have moved).
 ///
-/// `Ok(Err(..))` is a tx that was judged but could not be inserted: a duplicate input, or a
-/// basis that kept moving. The outer `Err` is the validator's rejection.
+/// `Ok(Err(..))` is a tx that was judged but could not be inserted: a pool or a basis that kept
+/// moving. The outer `Err` is the validator's rejection.
 // `TxValidationError` is the error type of every `TxValidator`; it is large by design.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn validate_then_admit(
@@ -893,6 +896,8 @@ pub(crate) async fn validate_then_admit(
 /// generation moved since `stamp` was read (`StaleBasis`: the protocol version or cost models
 /// the Phase-2 verdict stands on may have changed and the revalidation sweep that followed the
 /// change never saw this tx). `None` (a validator with no mempool) skips the stamp check only.
+/// A tx the pool holds already is refused too: Haskell applies it to a state on which its inputs
+/// are spent.
 pub(crate) fn admit_validated(
     mempool: &dugite_mempool::Mempool,
     tx_hash: dugite_primitives::hash::Hash32,
@@ -902,22 +907,28 @@ pub(crate) fn admit_validated(
     origin: dugite_mempool::TxOrigin,
     stamp: Option<u64>,
 ) -> Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError> {
+    use dugite_mempool::{MempoolAddResult, MempoolError};
     let judged = charge.capacity.map(|c| dugite_mempool::TxMeasure {
         bytes: c.bytes,
         ex_mem: c.ex_mem,
         ex_steps: c.ex_steps,
         ref_scripts_bytes: c.ref_scripts_bytes,
     });
-    mempool.add_tx_measured_judged(
-        tx_hash,
-        tx,
-        size_bytes,
-        charge.ref_scripts_bytes,
-        origin,
-        stamp,
-        judged,
-        charge.validation_time,
-    )
+    mempool
+        .add_tx_measured_judged(
+            tx_hash,
+            tx,
+            size_bytes,
+            charge.ref_scripts_bytes,
+            origin,
+            stamp,
+            judged,
+            charge.validation_time,
+        )
+        .and_then(|added| match added {
+            MempoolAddResult::Added => Ok(added),
+            MempoolAddResult::AlreadyExists => Err(MempoolError::AlreadyExists(tx_hash)),
+        })
 }
 
 /// An ordered log of the steps one validation takes, for the tests that pin WHERE the timed span
@@ -1256,18 +1267,19 @@ impl LedgerTxValidator {
         let tx_size = tx_bytes.len() as u64;
         let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
 
-        // The UTxO view: the on-chain set, then the outputs of the pooled txs, so a tx can
-        // spend an unconfirmed one. Read through, never copied: a copy per submission made
-        // filling the pool quadratic. Admission holds the pool's state while it judges, so
+        // The UTxO view: the on-chain set and the outputs of the pooled txs, so a tx can spend
+        // an unconfirmed one, without what the pooled txs have spent. Read through, never
+        // copied: a copy per submission made filling the pool quadratic. Admission holds the pool's state while it judges, so
         // neither a block sync nor another submission changes the pool under it. For every
         // caller, each input is read once, below, and judged on that value.
         let pooled;
         let base_view: &dyn dugite_ledger::utxo::UtxoLookup = match self.mempool.as_deref() {
             Some(pool) => {
-                pooled = super::forge_snapshot::LivePoolView {
-                    on_chain: &ledger.utxo.utxo_set,
-                    pool,
-                };
+                pooled =
+                    super::forge_snapshot::AfterPoolView(super::forge_snapshot::LivePoolView {
+                        on_chain: &ledger.utxo.utxo_set,
+                        pool,
+                    });
                 &pooled
             }
             None => &ledger.utxo.utxo_set,

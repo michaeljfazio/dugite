@@ -150,18 +150,48 @@ fn conway() -> u16 {
     Era::Conway.to_era_index() as u16
 }
 
-/// The verdict on `bytes` over a COPY of the pool's outputs, the view admission had before it
-/// read through the pool: the same checks and the same conversion of their errors. (No tx here
-/// votes, so a refusal of the MEMPOOL rule's own is the whole answer.)
+/// A view without the outputs in `gone`.
+struct Without<'a> {
+    view: dugite_ledger::utxo::CompositeUtxoView<'a>,
+    gone: std::collections::HashSet<TransactionInput>,
+}
+
+impl dugite_ledger::utxo::UtxoLookup for Without<'_> {
+    fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
+        (!self.gone.contains(input))
+            .then(|| dugite_ledger::utxo::UtxoLookup::lookup(&self.view, input))
+            .flatten()
+    }
+    fn contains(&self, input: &TransactionInput) -> bool {
+        !self.gone.contains(input) && dugite_ledger::utxo::UtxoLookup::contains(&self.view, input)
+    }
+}
+
+/// The verdict on `bytes` over a COPY of the pool's outputs, without what the bodies of the
+/// pooled txs say they spend: the same checks and the same conversion of their errors as
+/// admission, which reads through the pool. (No tx here votes, so a refusal of the MEMPOOL
+/// rule's own is the whole answer.)
 async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> String {
     let (_, tx) = crate::node::serve::match_tx(conway(), conway(), bytes).expect("decodes");
     let pool = validator.mempool.as_ref().expect("a pool");
     let ledger = validator.ledger.read().await;
     let params = &ledger.epochs.protocol_params;
-    let view = dugite_ledger::utxo::CompositeUtxoView::new(
-        &ledger.utxo.utxo_set,
-        pool.virtual_utxo_snapshot(),
-    );
+    let gone = pool
+        .tx_hashes_ordered()
+        .iter()
+        .filter_map(|hash| pool.get_tx(hash))
+        .flat_map(|tx| match tx.is_valid {
+            true => tx.body.inputs,
+            false => tx.body.collateral,
+        })
+        .collect();
+    let view = Without {
+        view: dugite_ledger::utxo::CompositeUtxoView::new(
+            &ledger.utxo.utxo_set,
+            pool.virtual_utxo_snapshot(),
+        ),
+        gone,
+    };
     let context = ledger
         .mempool_validation_context()
         .with_network(validator.network);
@@ -195,9 +225,10 @@ async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> Str
 }
 
 /// Admission reads the pooled outputs one at a time where it used to copy them all. Over a
-/// chain of pooled txs, every way a tx can name an output gets the verdict the copy gave: as
+/// chain of pooled txs, every way a tx can name an output gets the verdict over a copy: as
 /// input, reference input and collateral; unspent, spent by a pooled tx, never made; also on
-/// the chain, whose value wins; and after the tx that made it left the pool.
+/// the chain, whose value wins; and after the tx that made it left the pool. One that a pooled
+/// tx has spent is refused whichever way it is named.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
     let sk = key();
@@ -280,7 +311,7 @@ async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
             assert_eq!(through != "Ok(())", refused, "{stage}: {name}: {through}");
         }
     };
-    judge(&[" no output", "more than"], "chained").await;
+    judge(&[" no output", "more than", " a spent output"], "chained").await;
 
     // The unspent output is on the chain too, with another value: the chain's counts.
     validator
@@ -290,7 +321,11 @@ async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
         .utxo
         .utxo_set
         .insert(unspent.clone(), out(&sk, half + 1));
-    judge(&[" no output", "spends an unspent"], "on the chain as well").await;
+    judge(
+        &[" no output", "spends an unspent", " a spent output"],
+        "on the chain as well",
+    )
+    .await;
 
     // A leaves the pool, and B with it: only what the chain holds is left.
     mempool.remove_tx_with_reason(&a, dugite_mempool::MempoolRemoveReason::Evicted);
@@ -554,4 +589,333 @@ async fn a_submission_to_a_nearly_full_pool_copies_only_the_outputs_it_names() {
         limit - 1
     );
     assert_eq!((chained, unchained), (1, 0), "outputs copied");
+}
+
+/// Another output of `sk` on the chain.
+async fn fund(
+    validator: &LedgerTxValidator,
+    sk: &PaymentSigningKey,
+    id: u8,
+    coin: u64,
+) -> TransactionInput {
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([id; 32]),
+        index: 0,
+    };
+    let mut ledger = validator.ledger.write().await;
+    ledger.utxo.utxo_set.insert(input.clone(), out(sk, coin));
+    input
+}
+
+/// Offer `bytes` through the path of the node's submitters: what a client is told.
+#[allow(clippy::result_large_err)]
+async fn offer(
+    validator: &dyn TxValidator,
+    mempool: &Mempool,
+    bytes: &[u8],
+    origin: dugite_mempool::TxOrigin,
+) -> Result<(), dugite_network::TxValidationError> {
+    let (_, tx) = crate::node::serve::match_tx(conway(), conway(), bytes).expect("decodes");
+    crate::node::serve::validate_then_admit(
+        validator,
+        mempool,
+        conway(),
+        bytes,
+        tx,
+        bytes.len(),
+        origin,
+    )
+    .await
+    .map(|inserted| {
+        inserted.expect("judged and then inserted");
+    })
+}
+
+fn failures(e: dugite_network::TxValidationError) -> Vec<dugite_network::TxValidationError> {
+    match e {
+        dugite_network::TxValidationError::Multiple(all) => all,
+        one => vec![one],
+    }
+}
+
+/// `ConwayMempoolFailure`, alone, with the text written out.
+fn all_inputs_are_spent() -> Vec<dugite_network::TxValidationError> {
+    vec![dugite_network::TxValidationError::ConwayMempoolFailure {
+        text: "All inputs are spent. Transaction has probably already been included".into(),
+    }]
+}
+
+/// A tx over two inputs of 5 ada: 9.75 ada out and 0.25 ada fee, or `more` of the fee.
+fn of_two(sk: &PaymentSigningKey, inputs: [&TransactionInput; 2], more: u64) -> Vec<u8> {
+    signed(sk, |body| {
+        body.inputs = inputs.into_iter().cloned().collect();
+        body.outputs = vec![out(sk, 9_750_000 - more)];
+        body.fee = Lovelace(250_000 + more);
+    })
+}
+
+/// What cardano-node 11.2.4 answers for [`of_two`] when a pooled tx has spent the 5 ada of
+/// `spent` and the other input is unspent, in this order.
+fn one_input_is_spent(spent: &TransactionInput) -> Vec<dugite_network::TxValidationError> {
+    use dugite_network::TxValidationError as E;
+    let ada = |coin| dugite_primitives::value::WideValue {
+        coin,
+        multi_asset: Default::default(),
+    };
+    vec![
+        E::BadInputsUTxO {
+            inputs: vec![spent.to_string()],
+        },
+        E::ValueNotConserved {
+            inputs: 5_000_000,
+            outputs: 9_750_000,
+            fee: 250_000,
+            consumed: ada(5_000_000),
+            produced: ada(10_000_000),
+        },
+    ]
+}
+
+/// The answers of cardano-node 11.2.4, measured with these amounts, while the first tx is in
+/// the pool: the same tx again and another tx over the same inputs have all their inputs spent;
+/// a tx over one of them and an unspent one is refused for that input and for the value it
+/// lacks without it. The same for a client and for a peer, each refusal counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_over_inputs_that_a_pooled_tx_spent_gets_cardano_nodes_answer() {
+    let sk = key();
+    for origin in [
+        dugite_mempool::TxOrigin::Local,
+        dugite_mempool::TxOrigin::Remote,
+    ] {
+        let (validator, mempool, ..) = setup(&sk);
+        let a = fund(&validator, &sk, 0xA1, 5_000_000).await;
+        let b = fund(&validator, &sk, 0xA2, 5_000_000).await;
+        let c = fund(&validator, &sk, 0xA3, 5_000_000).await;
+        let first = of_two(&sk, [&a, &b], 0);
+        offer(&validator, &mempool, &first, origin)
+            .await
+            .expect("all inputs are unspent");
+
+        for (case, bytes, expected) in [
+            ("the same again", first.clone(), all_inputs_are_spent()),
+            (
+                "another tx, the same inputs",
+                of_two(&sk, [&a, &b], 1_000_000),
+                all_inputs_are_spent(),
+            ),
+            (
+                "one same input, one unspent",
+                of_two(&sk, [&a, &c], 0),
+                one_input_is_spent(&a),
+            ),
+        ] {
+            let refusal = offer(&validator, &mempool, &bytes, origin)
+                .await
+                .expect_err(case);
+            assert_eq!(
+                format!("{:?}", failures(refusal)),
+                format!("{expected:?}"),
+                "{origin:?}: {case}"
+            );
+        }
+        assert_eq!(mempool.len(), 1, "{origin:?}");
+        assert_eq!(
+            validator
+                .metrics
+                .transactions_rejected
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "{origin:?}"
+        );
+    }
+}
+
+/// Before Conway there is no MEMPOOL rule: the inputs a pooled tx spent are `BadInputsUTxO`,
+/// also when they are all the inputs there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_conway_the_inputs_a_pooled_tx_spent_are_named() {
+    use dugite_network::TxValidationError as E;
+    let sk = key();
+    let (validator, mempool, ..) = setup(&sk);
+    validator
+        .ledger
+        .write()
+        .await
+        .epochs
+        .protocol_params
+        .protocol_version_major = 8;
+    let a = fund(&validator, &sk, 0xA1, 5_000_000).await;
+    let b = fund(&validator, &sk, 0xA2, 5_000_000).await;
+    let bytes = of_two(&sk, [&a, &b], 0);
+    let (_, tx) = crate::node::serve::match_tx(conway(), conway(), &bytes).expect("decodes");
+    mempool.add_tx(tx.hash, tx, bytes.len()).expect("pooled");
+
+    let refusal = validator
+        .validate_tx(conway(), &bytes)
+        .expect_err("the inputs are spent");
+    let all = failures(refusal);
+    let named: Vec<_> = all
+        .iter()
+        .filter_map(|e| match e {
+            E::BadInputsUTxO { inputs } => Some(inputs.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, [vec![a.to_string(), b.to_string()]], "{all:?}");
+    assert!(
+        !all.iter()
+            .any(|e| matches!(e, E::ConwayMempoolFailure { .. })),
+        "{all:?}"
+    );
+}
+
+/// A pooled tx that failed Phase-2 has spent its collateral and nothing else: another tx may
+/// spend its inputs, and may not spend, read or pledge its collateral.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_pooled_tx_has_spent_only_its_collateral() {
+    use dugite_network::TxValidationError as E;
+    let sk = key();
+    let (validator, mempool, collateral, coin) = setup(&sk);
+    let own = 10_000_000;
+    let input = fund(&validator, &sk, 0x5b, own).await;
+    let mut failed = Transaction::empty_with_hash(Hash32::from_bytes([0xF1; 32]));
+    failed.era = Era::Conway;
+    failed.is_valid = false;
+    failed.body.inputs = vec![input.clone()];
+    failed.body.collateral = vec![collateral.clone()];
+    mempool.add_tx(failed.hash, failed, 300).expect("pooled");
+
+    let refusal = validator
+        .validate_tx(conway(), &spend(&sk, collateral.clone(), coin))
+        .expect_err("the collateral is spent");
+    assert_eq!(
+        format!("{:?}", failures(refusal)),
+        format!("{:?}", all_inputs_are_spent())
+    );
+    for reads in [true, false] {
+        let bytes = signed(&sk, |body| {
+            body.inputs = vec![input.clone()];
+            body.outputs = vec![out(&sk, own - FEE)];
+            if reads {
+                body.reference_inputs = vec![collateral.clone()];
+            } else {
+                body.collateral = vec![collateral.clone()];
+            }
+        });
+        let refusal = validator
+            .validate_tx(conway(), &bytes)
+            .expect_err("the collateral is spent");
+        let expected = vec![E::BadInputsUTxO {
+            inputs: vec![collateral.to_string()],
+        }];
+        assert_eq!(
+            format!("{:?}", failures(refusal)),
+            format!("{expected:?}"),
+            "reads it: {reads}"
+        );
+    }
+    offer(
+        &validator,
+        &mempool,
+        &spend(&sk, input, own),
+        dugite_mempool::TxOrigin::Local,
+    )
+    .await
+    .expect("the failed tx left its input unspent");
+}
+
+/// The node's validator, with a tx that gets into the pool right after the first judgement.
+struct Overtaken {
+    inner: LedgerTxValidator,
+    rival: std::sync::Mutex<Option<Vec<u8>>>,
+    judged: std::sync::atomic::AtomicUsize,
+}
+
+impl TxValidator for Overtaken {
+    fn validate_tx(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<(), dugite_network::TxValidationError> {
+        self.inner.validate_tx(era_id, tx_bytes)
+    }
+    fn ledger_era_id(&self) -> Option<u16> {
+        self.inner.ledger_era_id()
+    }
+    fn validate_tx_for_admission(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock> {
+        let verdict = self.inner.validate_tx_for_admission(era_id, tx_bytes);
+        self.judged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(rival) = self.rival.lock().unwrap().take() {
+            let (_, tx) =
+                crate::node::serve::match_tx(conway(), conway(), &rival).expect("decodes");
+            let pool = self.inner.mempool.as_ref().expect("a pool");
+            pool.add_tx(tx.hash, tx, rival.len()).expect("pooled");
+        }
+        verdict
+    }
+    fn admission_turn(
+        &self,
+        remote: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        self.inner.admission_turn(remote)
+    }
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        self.inner.admission_state()
+    }
+    fn room_version(&self) -> u64 {
+        self.inner.room_version()
+    }
+    fn room_size(&self) -> (usize, usize) {
+        self.inner.room_size()
+    }
+    fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+        self.inner.room_changed(seen)
+    }
+    fn admission_stamp(&self) -> Option<u64> {
+        self.inner.admission_stamp()
+    }
+}
+
+/// A tx judged on a pool that then took the same tx, or one of its inputs, is not inserted, and
+/// is told what the validation says about the pool as it is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_overtaken_between_judgement_and_insert_gets_the_validations_answer() {
+    let sk = key();
+    for case in ["the same tx", "the same inputs", "one of the inputs"] {
+        let (inner, mempool, ..) = setup(&sk);
+        let a = fund(&inner, &sk, 0xA1, 5_000_000).await;
+        let b = fund(&inner, &sk, 0xA2, 5_000_000).await;
+        let c = fund(&inner, &sk, 0xA3, 5_000_000).await;
+        let bytes = of_two(&sk, [&a, &b], 0);
+        let (rival, expected) = match case {
+            "the same tx" => (bytes.clone(), all_inputs_are_spent()),
+            "the same inputs" => (of_two(&sk, [&a, &b], 1_000_000), all_inputs_are_spent()),
+            _ => (of_two(&sk, [&a, &c], 0), one_input_is_spent(&a)),
+        };
+        let validator = Overtaken {
+            inner,
+            rival: std::sync::Mutex::new(Some(rival)),
+            judged: Default::default(),
+        };
+        let refusal = offer(
+            &validator,
+            &mempool,
+            &bytes,
+            dugite_mempool::TxOrigin::Local,
+        )
+        .await
+        .expect_err(case);
+        assert_eq!(
+            format!("{:?}", failures(refusal)),
+            format!("{expected:?}"),
+            "{case}"
+        );
+        let judged = validator.judged.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((judged, mempool.len()), (2, 1), "{case}");
+    }
 }

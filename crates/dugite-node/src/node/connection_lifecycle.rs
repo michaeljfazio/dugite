@@ -448,7 +448,7 @@ pub(crate) async fn admit_n2n_tx(
                     debug!(
                         %addr,
                         tx_hash = %canonical_hash.to_hex(),
-                        "N2N tx not admitted: the Phase-2 basis kept changing under validation \
+                        "N2N tx not admitted: the ledger or the mempool kept changing under validation \
                          — the peer may announce it again"
                     );
                 }

@@ -194,9 +194,9 @@ impl LocalTxSubmissionServer {
                                         crate::AdmitError::StaleBasis => {
                                             tracing::warn!(
                                                 era_id,
-                                                "N2C tx NOT admitted: the ledger was rolled back \
-                                                 under every validation attempt — client may \
-                                                 resubmit"
+                                                "N2C tx NOT admitted: the ledger or the mempool \
+                                                 changed under every validation attempt — client \
+                                                 may resubmit"
                                             );
                                             crate::TxValidationError::Other(
                                                 "ledger changed during validation, resubmit"

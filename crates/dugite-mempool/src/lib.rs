@@ -96,6 +96,16 @@ fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
         .chain(&tx.body.reference_inputs)
 }
 
+/// The inputs that are gone once `tx` is applied: its spending inputs, or for a phase-2-invalid
+/// tx only its collateral.
+fn spent_inputs(tx: &Transaction) -> &[TransactionInput] {
+    if tx.is_valid {
+        &tx.body.inputs
+    } else {
+        &tx.body.collateral
+    }
+}
+
 type DependentsMap = PoolHashMap<TransactionHash, PoolSet<TransactionHash>>;
 
 /// Drop the edge `parent -> child`, and `parent`'s entry once it has no child.
@@ -412,8 +422,8 @@ pub struct Mempool {
     /// Fee-density sorted index: iterates highest fee density first
     fee_index: RwLock<PoolBTree<FeeDensityKey>>,
     /// Input-conflict index: maps each claimed TransactionInput to the hash of
-    /// the mempool tx that spends it.  Allows O(1) conflict detection at
-    /// admission without scanning every existing tx's input set.
+    /// the mempool tx that spends it ([`spent_inputs`]).  Allows O(1) conflict
+    /// detection at admission without scanning every existing tx's input set.
     claimed_inputs: PoolMap<TransactionInput, TransactionHash>,
     /// Virtual UTxO set: tracks unspent outputs of pending (unconfirmed) mempool
     /// transactions so that chained/dependent transactions can be validated
@@ -586,7 +596,7 @@ pub enum MempoolError {
     /// admitted, and the submitter can validate it again against the new ledger.
     #[error("Validated under a Phase-2 basis that has since changed (generation {validated} != {current})")]
     StaleBasis { validated: u64, current: u64 },
-    /// Rejected because another mempool tx already spends the same input.
+    /// Rejected because another mempool tx has spent an input this tx needs.
     /// `claimed_by` is the hash of the tx that holds the conflicting input.
     #[error("Input conflict: input already claimed by mempool tx {claimed_by}")]
     InputConflict { claimed_by: TransactionHash },
@@ -1408,14 +1418,16 @@ impl Mempool {
             return Ok(MempoolAddResult::AlreadyExists);
         }
 
-        // Input-conflict check: reject if any spending input is already claimed by
-        // a pending mempool tx.  This matches Haskell cardano-node behaviour —
-        // only one tx per UTxO can be in-flight at a time.
+        // Input-conflict check: reject if a pending mempool tx has spent any
+        // input this tx needs, its collateral and reference inputs included.
+        // Haskell validates the tx on the ledger with every pooled tx applied,
+        // where such an input does not exist. The node's validator judges on
+        // that state too, so this finds only a spender that got in after the
+        // judgement.
         //
-        // Only `body.inputs` (spending inputs) create exclusive claims.
-        // Collateral inputs are only consumed for phase-2 failing txs; valid txs
-        // never touch them.  Reference inputs are read-only and freely shareable.
-        for input in &tx.body.inputs {
+        // Only what a tx SPENDS ([`spent_inputs`]) is claimed: any number of
+        // pooled txs may name the same reference input or collateral.
+        for input in all_inputs(&tx) {
             if let Some(entry) = self.claimed_inputs.get(input) {
                 let claimed_by = *entry;
                 trace!(
@@ -1506,7 +1518,7 @@ impl Mempool {
         // Populate claimed-inputs index before inserting the entry so that any
         // concurrent admission attempt (from under the all_fifo lock) sees the
         // inputs as claimed immediately.
-        for input in &tx.body.inputs {
+        for input in spent_inputs(&tx) {
             self.claimed_inputs.insert(input.clone(), tx_hash);
         }
 
@@ -1776,9 +1788,9 @@ impl Mempool {
             unlink_from_parents(&mut dep_map, tx_hash, &entry.tx);
         }
 
-        // Release every spending input claimed by this tx so that
-        // replacement or successor transactions can now be admitted.
-        for input in &entry.tx.body.inputs {
+        // Release every input claimed by this tx so that replacement or
+        // successor transactions can now be admitted.
+        for input in spent_inputs(&entry.tx) {
             self.claimed_inputs.remove(input);
         }
 
@@ -1886,7 +1898,7 @@ impl Mempool {
                         child_count += 1;
                         self.order_tombstones.write().insert(*child_hash);
 
-                        for input in &child_entry.tx.body.inputs {
+                        for input in spent_inputs(&child_entry.tx) {
                             self.claimed_inputs.remove(input);
                         }
                         // A descendant may also hang off a parent OUTSIDE the
@@ -2457,10 +2469,11 @@ impl Mempool {
         self.evict_expired(SlotNo(current_slot))
     }
 
-    /// Number of spending inputs currently claimed by mempool transactions.
+    /// Number of inputs currently claimed by mempool transactions.
     ///
     /// Useful for metrics and diagnostics.  Under normal operation this equals
-    /// the sum of `body.inputs.len()` across all mempool txs.
+    /// the number of inputs the mempool txs spend: `body.inputs`, or the
+    /// collateral of a phase-2-invalid tx.
     pub fn claimed_inputs_count(&self) -> usize {
         self.claimed_inputs.len()
     }
@@ -2636,6 +2649,11 @@ impl Mempool {
     /// Whether a pooled transaction made the output `input` names, without copying it.
     pub fn contains_virtual_utxo(&self, input: &TransactionInput) -> bool {
         self.virtual_utxo.contains_key(input)
+    }
+
+    /// Whether a pooled transaction has spent `input`, wherever the output is from.
+    pub fn is_spent_by_a_pooled_tx(&self, input: &TransactionInput) -> bool {
+        self.claimed_inputs.contains_key(input)
     }
 
     /// How many pooled outputs were copied out so far, by lookups and snapshots, so a test can
@@ -5878,6 +5896,95 @@ mod tests {
         mempool.add_tx(hash_b, tx_b, 200).unwrap();
         assert_eq!(mempool.len(), 1);
         assert_eq!(mempool.claimed_inputs_count(), 1);
+    }
+
+    /// Applying a phase-2-invalid tx spends its collateral and leaves its inputs. The pool
+    /// claims the same, and gives it back when the tx leaves, alone or with its parent.
+    #[test]
+    fn a_failed_tx_claims_its_collateral_and_not_its_inputs() {
+        let mempool = Mempool::new(default_config());
+        let at = |id: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([id; 32]),
+            index: 0,
+        };
+        let failed = |collateral: Vec<TransactionInput>| {
+            let mut tx = make_dummy_tx();
+            tx.is_valid = false;
+            tx.body.inputs = vec![at(1)];
+            tx.body.collateral = collateral;
+            tx
+        };
+        let hash = |id: u8| Hash32::from_bytes([id; 32]);
+        mempool
+            .add_tx(hash(0xA0), failed(vec![at(2)]), 300)
+            .unwrap();
+        assert!(mempool.is_spent_by_a_pooled_tx(&at(2)));
+        assert!(!mempool.is_spent_by_a_pooled_tx(&at(1)));
+
+        // Its input is free for another tx, its collateral is not.
+        let mut takes_the_input = make_dummy_tx();
+        takes_the_input.body.inputs = vec![at(1)];
+        mempool.add_tx(hash(0xA1), takes_the_input, 300).unwrap();
+        let mut takes_the_collateral = make_dummy_tx();
+        takes_the_collateral.body.inputs = vec![at(2)];
+        let refused = mempool.add_tx(hash(0xA2), takes_the_collateral.clone(), 300);
+        assert!(
+            matches!(refused, Err(MempoolError::InputConflict { claimed_by }) if claimed_by == hash(0xA0)),
+            "{refused:?}"
+        );
+        mempool.remove_tx(&hash(0xA0)).expect("pooled");
+        assert!(mempool.is_spent_by_a_pooled_tx(&at(1)), "the other tx's");
+        mempool
+            .add_tx(hash(0xA2), takes_the_collateral, 300)
+            .unwrap();
+        mempool.clear();
+
+        // Removed as the child of a removed parent.
+        let (parent, parent_hash) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(parent_hash, parent, 300).unwrap();
+        let made = TransactionInput {
+            transaction_id: parent_hash,
+            index: 0,
+        };
+        mempool
+            .add_tx(hash(0xA3), failed(vec![made, at(3)]), 300)
+            .unwrap();
+        assert_eq!(mempool.claimed_inputs_count(), 3);
+        mempool.remove_tx(&parent_hash).expect("pooled");
+        assert_eq!((mempool.len(), mempool.claimed_inputs_count()), (0, 0));
+    }
+
+    /// A tx needs its collateral and reference inputs too: once a pooled tx has spent one, it is
+    /// refused. Naming one that nobody spends claims nothing.
+    #[test]
+    fn a_tx_that_reads_or_pledges_a_spent_input_is_refused() {
+        let mempool = Mempool::new(default_config());
+        let at = |id: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([id; 32]),
+            index: 0,
+        };
+        let naming = |own: u8, collateral: Option<u8>, read: Option<u8>| {
+            let mut tx = make_dummy_tx();
+            tx.body.inputs = vec![at(own)];
+            tx.body.collateral = collateral.map(at).into_iter().collect();
+            tx.body.reference_inputs = read.map(at).into_iter().collect();
+            tx
+        };
+        let hash = |id: u8| Hash32::from_bytes([id; 32]);
+        // Two txs share the unspent 8 and 9.
+        for own in [1, 2] {
+            mempool
+                .add_tx(hash(0xA0 + own), naming(own, Some(8), Some(9)), 300)
+                .unwrap();
+        }
+        for (own, collateral, read) in [(3, Some(1), None), (4, None, Some(2))] {
+            let refused = mempool.add_tx(hash(0xA0 + own), naming(own, collateral, read), 300);
+            assert!(
+                matches!(refused, Err(MempoolError::InputConflict { .. })),
+                "{refused:?}"
+            );
+        }
+        assert_eq!((mempool.len(), mempool.claimed_inputs_count()), (2, 2));
     }
 
     // ========================= Virtual UTxO tests =========================

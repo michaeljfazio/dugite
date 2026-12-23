@@ -1096,12 +1096,13 @@ mod tests {
         );
     }
 
-    /// The verdict side effects are unchanged: a missing SPEND input still
-    /// suppresses the value-conservation check (its inputs did not resolve), while
-    /// a missing collateral or reference input does not, and `BadInputsUTxO`
-    /// precedes `ValueNotConserved` in the accumulated list.
+    /// No missing input of any kind suppresses the value-conservation check, and
+    /// `BadInputsUTxO` precedes `ValueNotConserved` in the accumulated list. A
+    /// missing SPEND input counts for nothing in `consumed`: Haskell sums
+    /// `txInsFilter utxo inputs` (cardano-ledger 8af7a3a915 `Mary/UTxO.hs:72-81`),
+    /// and cardano-node 11.2.4 reports both failures.
     #[test]
-    fn test_bad_inputs_gating_and_position_unchanged() {
+    fn test_value_is_balanced_over_the_inputs_that_exist() {
         let (utxo_set, present) = make_simple_utxo_set();
         let params = ProtocolParameters::mainnet_defaults();
 
@@ -1122,16 +1123,33 @@ mod tests {
             "BadInputsUTxO precedes ValueNotConserved: {errors:?}"
         );
 
-        // Unbalanced and a missing SPEND input: conservation cannot be computed.
-        let mut tx = make_simple_tx(present, 1_000_000, 200_000);
+        // A missing SPEND input next to the 10 ada one: 10 ada consumed, 15 produced.
+        let mut tx = make_simple_tx(present.clone(), 14_800_000, 200_000);
         tx.body.inputs.push(txin_at(0x66, 0));
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
-        assert_eq!(bad_inputs(&errors).len(), 1, "{errors:?}");
+        assert_eq!(bad_inputs(&errors), vec![vec![txin_at(0x66, 0)]]);
+        let position = |wanted: fn(&ValidationError) -> bool| errors.iter().position(wanted);
+        let bad = position(|e| matches!(e, ValidationError::BadInputsUTxO(_)));
+        let cons = position(|e| matches!(e, ValidationError::ValueNotConserved { .. }));
+        assert!(cons.is_some() && bad < cons, "{errors:?}");
+        for e in &errors {
+            if let ValidationError::ValueNotConserved {
+                consumed, produced, ..
+            } = e
+            {
+                assert_eq!((consumed.coin, produced.coin), (10_000_000, 15_000_000));
+            }
+        }
+
+        // What the inputs that exist hold is what the tx produces: no second failure.
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.inputs.push(txin_at(0x66, 0));
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
         assert!(
             !errors
                 .iter()
                 .any(|e| matches!(e, ValidationError::ValueNotConserved { .. })),
-            "a missing spend input suppresses ValueNotConserved: {errors:?}"
+            "{errors:?}"
         );
     }
 
@@ -3229,6 +3247,21 @@ mod tests {
                 .any(|e| matches!(e, ValidationError::MissingInputWitness(_))),
             "Expected MissingInputWitness, got: {errors:?}"
         );
+
+        // An input that is not in the UTxO requires no witness and hides none
+        // (`getShelleyWitsVKeyNeededNoGov`, `Nothing -> ans`).
+        let mut tx = tx;
+        tx.body.inputs.insert(0, txin_at(0x66, 0));
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        let unsigned: Vec<_> = errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::MissingInputWitness(hash) => Some(hash.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(unsigned, [keyhash.to_hex()], "{errors:?}");
+        assert_eq!(bad_inputs(&errors).len(), 1, "{errors:?}");
     }
 
     #[test]

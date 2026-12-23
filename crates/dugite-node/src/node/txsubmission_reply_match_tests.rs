@@ -500,6 +500,36 @@ async fn a_body_repeated_in_one_reply_is_admitted_once() {
     assert_eq!(stats.txs_accepted, 2);
 }
 
+/// A tx that got into the pool from elsewhere between the request and the reply is refused, as
+/// cardano-node refuses it, and that is no offence: the connection goes on and the next tx is
+/// admitted. The refusal is counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_is_in_the_pool_by_now_is_refused_and_the_connection_stays() {
+    let f = funded();
+    let (a, b) = (tx(0), tx(1));
+    let mut peer = Peer::start(&f).await;
+    peer.announce(&[&a]).await;
+    assert_eq!(peer.expect_request_txs().await, HashSet::from([a.0]));
+    f.submit_n2c(&a.1).expect("a client was faster");
+    peer.reply(&[&a]).await;
+    let (_, ack) = peer.expect_request_txids().await;
+    assert_eq!(ack, 1, "handled, so acknowledged");
+
+    peer.announce(&[&b]).await;
+    assert_eq!(peer.expect_request_txs().await, HashSet::from([b.0]));
+    peer.reply(&[&b]).await;
+    peer.expect_request_txids().await;
+    assert_eq!(f.mempool.len(), 2);
+    assert_eq!(
+        f.metrics
+            .transactions_rejected
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let stats = peer.done().await;
+    assert_eq!((stats.txs_accepted, stats.txs_rejected), (1, 1));
+}
+
 /// V1 compares no delivered body with its advertised size (only V2 does, within 32 bytes); the
 /// only bound is the codec's per-message limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

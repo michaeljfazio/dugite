@@ -216,16 +216,17 @@ pub struct TipInfo {
 /// Why the mempool refused a transaction the validator accepted.
 #[derive(Debug, Clone)]
 pub enum AdmitError {
-    /// The mempool's Phase-2 basis changed between the validation and the insert (a rollback
-    /// the fast path handled moved the ledger back under it), so the verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    /// What the tx was validated on changed before the insert, so the verdict may not hold: the
+    /// mempool's Phase-2 basis (a rollback the fast path handled moved the ledger back under
+    /// it), or the pool, which took this tx or one of its inputs. Not a verdict on the
+    /// transaction: the caller validates it again.
     StaleBasis,
     /// The pool has no room for the tx now. Not a verdict on the transaction: the submitter
     /// waits until the pool's room changes and then validates it again against the ledger as
     /// it is then (Haskell's `doAddTx` loop, ouroboros-consensus release-5.4.0.1
     /// `Mempool/Update.hs` L196-205, L317-318).
     NoRoom,
-    /// Any other refusal (duplicate, input conflict, ...), as the error the submitter
-    /// is told (boxed: `TxValidationError` is large).
+    /// Any other refusal, as the error the submitter is told (boxed: `TxValidationError` is large).
     Other(Box<TxValidationError>),
     /// Validating the tx took longer than the mempool's HARD timeout and the submitter gets no
     /// rejection to be told: Haskell's `ExnMempoolTimeout`, thrown out of `addTx` (a remote
@@ -248,9 +249,9 @@ impl std::fmt::Display for AdmitError {
                 "validating the transaction took {} (mempool hard timeout)",
                 haskell_diff_time(*elapsed)
             ),
-            AdmitError::StaleBasis => {
-                f.write_str("validated under a Phase-2 basis that changed before the insert")
-            }
+            AdmitError::StaleBasis => f.write_str(
+                "the ledger or the mempool changed between the validation and the insert",
+            ),
             AdmitError::NoRoom => f.write_str("the mempool has no room for the transaction yet"),
             AdmitError::Other(e) => write!(f, "{e}"),
         }
@@ -661,13 +662,13 @@ where
             Err(AdmitError::StaleBasis) if stale < MAX_STALE_BASIS_RETRIES => {
                 stale += 1;
                 // A ledger sync (a block's, a slow-path rollback's) runs inside a window the
-                // submitter's state excludes, so the basis can only move under a validation
-                // for a rollback the fast path handled without one: the ledger moved back
-                // while the tx was being judged.
+                // submitter's state excludes, and so does another submitter's insert, so the
+                // basis can only move under a validation for a rollback the fast path handled
+                // without one: the ledger moved back while the tx was being judged.
                 tracing::info!(
                     path,
                     retries = stale,
-                    "the ledger was rolled back while the tx was validated — validating it again"
+                    "the ledger or the mempool changed while the tx was validated — validating it again"
                 );
             }
             done => return Ok(done),

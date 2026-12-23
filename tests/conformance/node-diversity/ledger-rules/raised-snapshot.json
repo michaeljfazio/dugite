@@ -147,7 +147,8 @@
     "ConwayUtxowFailure/UtxoFailure/BabbageOutputTooSmallUTxO [1, 0, 21] -> BabbageOutputTooSmallUTxO"
   ],
   "00050": [
-    "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
+    "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO",
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00051": [
     "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"

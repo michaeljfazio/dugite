@@ -1888,6 +1888,9 @@ pub(super) fn run_phase1_rules(
     // Haskell's `?!` never short-circuits, so all applicable failures reach
     // MsgRejectTx.
     //
+    // Only the Dijkstra batch balance (Rule 3) asks it. Before Dijkstra Rule 3, and Rule
+    // 9b in every era, go over the inputs that exist, as Haskell does.
+    //
     // Deliberately NARROW: only the variants that mean a UTxO lookup did not
     // produce an entry. `ValueNotConserved` is not here — it is a RESULT of this
     // check, not a precondition for it.
@@ -1895,7 +1898,7 @@ pub(super) fn run_phase1_rules(
     // `spend_input_missing` is reported SEPARATELY from the error list because the
     // bad-inputs failure is one `BadInputsUTxO` over spend ∪ collateral ∪ reference
     // (see Rule 2): the list entry alone cannot say whether a SPEND input was among
-    // the missing ones, and only a missing spend input blocks Rules 3 / 9b. A
+    // the missing ones, and only a missing spend input blocks that balance. A
     // missing collateral or reference input never did, and still does not.
     fn inputs_resolved(errors: &[ValidationError], spend_input_missing: bool) -> bool {
         !spend_input_missing
@@ -2331,8 +2334,8 @@ pub(super) fn run_phase1_rules(
     //
     // The verdict is unchanged (any missing input rejects the transaction). What
     // still differs by input KIND is the effect on the OTHER rules: only a missing
-    // SPEND input blocks Rules 3 / 9b through `inputs_resolved`; a missing
-    // collateral or reference input never did. `spend_input_missing` carries that
+    // SPEND input blocks the Dijkstra batch balance through `inputs_resolved`; a
+    // missing collateral or reference input never did. `spend_input_missing` carries that
     // distinction now that the list entry no longer does.
     let mut input_value: u128 = 0;
     let mut spend_input_missing = false;
@@ -2398,7 +2401,7 @@ pub(super) fn run_phase1_rules(
     // consumed = Σ(inputs) + Σ(withdrawals) + Σ(refunds)
     // produced = Σ(outputs) + fee + Σ(deposits) + proposal_deposits + donation
     //
-    // #1030 item 1: gated on INPUT RESOLUTION, not on `errors.is_empty()`.
+    // Not gated on `errors.is_empty()`, nor on every input being there.
     //
     // Haskell's STS `?!` never short-circuits within a rule body, so every
     // applicable predicate failure accumulates and all of them reach
@@ -2409,8 +2412,11 @@ pub(super) fn run_phase1_rules(
     // implementations reject), but a client parsing the reason saw fewer causes
     // than cardano-node reports.
     //
-    // What this check genuinely CANNOT be computed without is resolved inputs,
-    // so that — and only that — is the precondition now.
+    // A spending input that is not in the UTxO counts for nothing: consumed is
+    // `sumUTxO (txInsFilter utxo inputs)` (cardano-ledger 8af7a3a915
+    // `Mary/UTxO.hs:72-81`), so a tx that balances only with it gets this failure
+    // behind `BadInputsUTxO` (measured on cardano-node 11.2.4). `input_value` and
+    // `consumed_assets` are sums over the inputs found.
     // ------------------------------------------------------------------
     //
     // Dijkstra (#1507): consumed and produced are summed over the top-level
@@ -2457,7 +2463,7 @@ pub(super) fn run_phase1_rules(
                 });
             }
         }
-    } else if inputs_resolved(errors, spend_input_missing) {
+    } else if !body.inputs.is_empty() {
         let output_value: u128 = body.outputs.iter().map(|o| o.value.coin.0 as u128).sum();
         let withdrawal_value: u128 = body.withdrawals.values().map(|l| l.0 as u128).sum();
 
@@ -3142,12 +3148,12 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 9b: Witness completeness
     //
-    // #1030 item 1: gated on INPUT RESOLUTION, not `errors.is_empty()` — see
-    // Rule 3's note. Witness completeness needs each input's ADDRESS to know
-    // which key or script must have signed, so unresolved inputs genuinely make
-    // it uncomputable; an unrelated earlier failure does not.
+    // Not gated on earlier failures — see Rule 3's note. An input that is not in the
+    // UTxO has no address and requires no witness (`getShelleyWitsVKeyNeededNoGov`,
+    // cardano-ledger 8af7a3a915 `Shelley/UTxO.hs:217-227`: `Nothing -> ans`); what the
+    // rest of the tx requires is still checked.
     // ------------------------------------------------------------------
-    if inputs_resolved(errors, spend_input_missing) {
+    if !body.inputs.is_empty() {
         // The PROVIDED witness key-hash set: `keyHashWitnessesTxWits`, the
         // union of the vkey witnesses' and the bootstrap witnesses' key hashes
         // (see `provided_witness_key_hashes`). Every requirement below is
