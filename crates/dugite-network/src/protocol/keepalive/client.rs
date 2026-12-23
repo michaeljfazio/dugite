@@ -12,31 +12,20 @@ use crate::mux::channel::MuxChannel;
 
 use super::{decode_message, encode_message, KeepAliveMessage};
 
-// B16: Use rand for the initial cookie value so consecutive connections
-// use different starting points.  Haskell cardano-node uses a random u16.
-
 /// Default keepalive ping interval.
 ///
 /// Must be well under the 30-second `SDU_READ_TIMEOUT` to ensure pings (and
 /// their pong responses) keep the bearer alive on both sides of the connection
 /// when the node is at tip and no ChainSync/BlockFetch data is flowing.
-/// Haskell cardano-node uses ~10 seconds.
+/// cardano-node: `KeepAliveInterval 10` (ouroboros-consensus 5.5.0.0
+/// `Consensus/Network/NodeToNode.hs`).
 pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Timeout for waiting for a pong response after sending a ping.
-///
-/// If the remote peer does not respond within this window, the attempt is
-/// counted as a failure. After `MAX_CONSECUTIVE_FAILURES` consecutive
-/// timeouts, the KeepAlive client returns `ProtocolError::KeepAliveTimeout`
-/// so the connection can be closed and the peer demoted.
-const KEEPALIVE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Maximum consecutive pong timeouts before escalating to connection close.
-///
-/// After this many consecutive unresponded pings, the peer is considered
-/// unresponsive and the KeepAlive client exits with an error. The connection
-/// lifecycle manager should close the connection and record a failure.
-const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// How long the peer may take to answer a ping: `timeLimitsKeepAlive`'s
+/// `SingServer = Just 60` (ouroboros-network 2.1.1.0
+/// `Protocol/KeepAlive/Codec.hs` L108-116). The first ping that is not answered
+/// in time ends the connection.
+const SERVER_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// KeepAlive client that periodically pings the remote peer.
 pub struct KeepAliveClient {
@@ -72,12 +61,7 @@ impl KeepAliveClient {
     /// verifies the cookie matches, measures RTT, then sleeps for `interval`.
     /// On cancellation, sends `MsgDone` and returns.
     pub async fn run(&self, channel: &mut MuxChannel) -> Result<Option<Duration>, ProtocolError> {
-        // B16: Start cookie from a random value to prevent sequence prediction.
-        // Haskell cardano-node randomises the initial cookie; fixing it at 0
-        // allows a network observer to infer connection count/uptime.
-        let mut cookie: u16 = rand::random();
         let mut last_rtt: Option<Duration> = None;
-        let mut consecutive_failures: u32 = 0;
 
         tracing::info!(
             protocol_id = channel.protocol_id(),
@@ -94,13 +78,16 @@ impl KeepAliveClient {
                 return Ok(last_rtt);
             }
 
-            // Send MsgKeepAlive with current cookie
+            // A cookie drawn anew for each ping, as `keepAliveClient` does.
+            let cookie: u16 = rand::random();
             let start = Instant::now();
             let ping = encode_message(&KeepAliveMessage::MsgKeepAlive(cookie));
             channel.send(ping).await.map_err(ProtocolError::from)?;
 
-            // Wait for response, cancellation, or timeout
+            // Wait for response, cancellation, or timeout. An answer that has come
+            // is taken, however late we look.
             tokio::select! {
+                biased;
                 result = channel.recv() => {
                     let response_bytes = result.map_err(ProtocolError::from)?;
                     let response = decode_message(&response_bytes).map_err(|e| {
@@ -121,8 +108,6 @@ impl KeepAliveClient {
                                     ),
                                 });
                             }
-                            // Successful pong — reset failure counter.
-                            consecutive_failures = 0;
                             let elapsed = start.elapsed();
                             last_rtt = Some(elapsed);
                             let rtt_ms = elapsed.as_secs_f64() * 1000.0;
@@ -151,25 +136,14 @@ impl KeepAliveClient {
                     let _ = channel.send(msg).await;
                     return Ok(last_rtt);
                 }
-                _ = tokio::time::sleep(KEEPALIVE_RESPONSE_TIMEOUT) => {
-                    // No pong within the deadline — peer may be unresponsive.
-                    consecutive_failures += 1;
-                    tracing::warn!(
-                        cookie,
-                        consecutive_failures,
-                        "keepalive: pong timeout ({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES})",
-                    );
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                        return Err(ProtocolError::KeepAliveTimeout {
-                            consecutive_failures,
-                        });
-                    }
-                    // Continue — try next ping after the sleep interval.
+                _ = tokio::time::sleep(SERVER_TIME_LIMIT) => {
+                    return Err(ProtocolError::ExceededTimeLimit {
+                        protocol: "KeepAlive",
+                        state: "StServer",
+                        limit: SERVER_TIME_LIMIT,
+                    });
                 }
             }
-
-            // Increment cookie for next ping (wraps at u16::MAX)
-            cookie = cookie.wrapping_add(1);
 
             // Sleep for the interval, or exit if cancelled
             tokio::select! {
@@ -219,8 +193,7 @@ mod tests {
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(async move { client.run(&mut channel).await });
 
-        // B16: The initial cookie is now random, so we must read it from the
-        // first ping rather than assuming it starts at 0.
+        // The cookie is random, so it is read from the first ping.
         let (_, _, ping_bytes) = egress_rx.recv().await.unwrap();
         let ping = decode_message(&ping_bytes).unwrap();
         let initial_cookie = match ping {
@@ -254,81 +227,68 @@ mod tests {
         assert_eq!(result.unwrap(), None); // No RTT measured
     }
 
-    /// 3 consecutive pong timeouts should trigger KeepAliveTimeout error.
-    #[tokio::test(start_paused = true)]
-    async fn consecutive_timeouts_trigger_escalation() {
-        let (mut channel, mut egress_rx, _ingress_tx) = make_test_channel();
-        let cancel = CancellationToken::new();
-        // Use short interval so the test is fast with paused time.
-        let client = KeepAliveClient::new(Duration::from_millis(100), cancel);
-
-        let handle = tokio::spawn(async move { client.run(&mut channel).await });
-
-        // B16: cookie starts random — just consume 3 pings without caring
-        // about the exact value; we only care that 3 consecutive timeouts
-        // trigger KeepAliveTimeout (not what the cookie numbers are).
-        for _ in 0..3usize {
-            // Read the outgoing MsgKeepAlive (any cookie value).
-            let (_, _, _ping_bytes) = egress_rx.recv().await.unwrap();
-
-            // Advance past the 30s response timeout + 100ms ping interval.
-            tokio::time::advance(Duration::from_secs(31)).await;
-        }
-
-        let result = handle.await.unwrap();
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            ProtocolError::KeepAliveTimeout {
-                consecutive_failures,
-            } => {
-                assert_eq!(consecutive_failures, 3);
-            }
-            other => panic!("expected KeepAliveTimeout, got: {other}"),
+    /// The next message of the client, and the cookie if it is a ping.
+    async fn ping(egress: &mut mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>) -> u16 {
+        let (_, _, bytes) = egress.recv().await.expect("the client runs");
+        match decode_message(&bytes).unwrap() {
+            KeepAliveMessage::MsgKeepAlive(cookie) => cookie,
+            other => panic!("expected MsgKeepAlive, got {other:?}"),
         }
     }
 
-    /// A successful pong between timeouts resets the failure counter.
+    /// `StServer` has 60 s (`timeLimitsKeepAlive`): one ping without an answer ends
+    /// the connection then, and no second one is sent.
     #[tokio::test(start_paused = true)]
-    async fn success_resets_failure_counter() {
+    async fn a_silent_peer_is_given_60_seconds() {
+        let (mut channel, mut egress_rx, _ingress_tx) = make_test_channel();
+        let client = KeepAliveClient::new(DEFAULT_KEEPALIVE_INTERVAL, CancellationToken::new());
+        let client = tokio::spawn(async move { client.run(&mut channel).await });
+        ping(&mut egress_rx).await;
+        let asked = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(600), client)
+            .await
+            .expect("the client gives up")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(asked.elapsed().as_secs(), 60, "{error}");
+        assert!(egress_rx.recv().await.is_none(), "one ping only");
+        assert!(
+            matches!(
+                error,
+                ProtocolError::ExceededTimeLimit {
+                    protocol: "KeepAlive",
+                    state: "StServer",
+                    limit,
+                } if limit == Duration::from_secs(60)
+            ),
+            "{error}"
+        );
+    }
+
+    /// An answer in the 60th second is in time, every ping has 60 s of its own, and
+    /// the next one follows 10 s after an answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_is_kept() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let cancel = CancellationToken::new();
-        let cancel_clone = cancel.clone();
-        let client = KeepAliveClient::new(Duration::from_millis(100), cancel);
-
-        let handle = tokio::spawn(async move { client.run(&mut channel).await });
-
-        // B16: Read the initial cookie from ping 0 (it is now random).
-
-        // Ping 0: timeout (failure 1)
-        let (_, _, ping_bytes) = egress_rx.recv().await.unwrap();
-        let _ = decode_message(&ping_bytes).unwrap();
-        tokio::time::advance(Duration::from_secs(31)).await;
-
-        // Ping 1: success (resets counter to 0) — read the actual cookie.
-        let (_, _, ping_bytes) = egress_rx.recv().await.unwrap();
-        let ping1_cookie = match decode_message(&ping_bytes).unwrap() {
-            KeepAliveMessage::MsgKeepAlive(c) => c,
-            other => panic!("expected MsgKeepAlive, got {other:?}"),
-        };
-        let pong = encode_message(&KeepAliveMessage::MsgKeepAliveResponse(ping1_cookie));
-        ingress_tx.send(Bytes::from(pong)).await.unwrap();
-        // Advance past the interval
-        tokio::time::advance(Duration::from_millis(200)).await;
-
-        // Ping 2: timeout (failure 1 again, not 2)
-        let (_, _, ping_bytes) = egress_rx.recv().await.unwrap();
-        let _ = decode_message(&ping_bytes).unwrap();
-        tokio::time::advance(Duration::from_secs(31)).await;
-
-        // Ping 3: timeout (failure 2, not 3 — because we reset)
-        let (_, _, ping_bytes) = egress_rx.recv().await.unwrap();
-        let _ = decode_message(&ping_bytes).unwrap();
-
-        // Cancel before a third consecutive failure.
-        cancel_clone.cancel();
-
-        let result = handle.await.unwrap();
-        // Should complete without error (cancelled, not timed out).
-        assert!(result.is_ok());
+        let client = KeepAliveClient::new(DEFAULT_KEEPALIVE_INTERVAL, cancel.clone());
+        let client = tokio::spawn(async move { client.run(&mut channel).await });
+        let mut cookies = vec![ping(&mut egress_rx).await];
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(59_900)).await;
+            let answer = KeepAliveMessage::MsgKeepAliveResponse(cookies[cookies.len() - 1]);
+            ingress_tx
+                .send(Bytes::from(encode_message(&answer)))
+                .await
+                .unwrap();
+            let answered = tokio::time::Instant::now();
+            cookies.push(ping(&mut egress_rx).await);
+            assert_eq!(answered.elapsed().as_secs(), 10);
+        }
+        // Drawn anew for each ping (`Ouroboros.Network.KeepAlive`), not counted up.
+        let counted_up = cookies.windows(2).all(|c| c[1] == c[0].wrapping_add(1));
+        assert!(!counted_up, "{cookies:?}");
+        cancel.cancel();
+        assert!(client.await.unwrap().is_ok());
     }
 }

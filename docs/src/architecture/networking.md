@@ -119,7 +119,7 @@ The TxSubmission2 mini-protocol propagates transactions between peers:
 
 ### KeepAlive
 
-The KeepAlive mini-protocol maintains connection liveness with periodic heartbeat messages.
+The KeepAlive mini-protocol checks that a connection is alive. The client sends a ping 10 seconds after the answer to the last one. A ping that is not answered within 60 seconds ends the connection. The server ends it when no ping comes for 97 seconds.
 
 ### PeerSharing
 
