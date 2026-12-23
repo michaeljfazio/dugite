@@ -90,9 +90,12 @@ async fn serve(listener: tokio::net::UnixListener, magic: u64, script: Script) -
         let mut d = minicbor::Decoder::new(&msg);
         d.array().unwrap();
         match d.u64().unwrap() {
-            TAG_ACQUIRE_SPECIFIC | TAG_ACQUIRE_VOLATILE | TAG_ACQUIRE_IMMUTABLE => {
+            tag @ (TAG_ACQUIRE_SPECIFIC | TAG_ACQUIRE_VOLATILE | TAG_ACQUIRE_IMMUTABLE) => {
                 acquired = true;
-                asked.push("acquire".to_string());
+                asked.push(match tag {
+                    TAG_ACQUIRE_IMMUTABLE => "acquire immutable tip".to_string(),
+                    _ => "acquire".to_string(),
+                });
                 let mut out = Vec::new();
                 minicbor::Encoder::new(&mut out)
                     .array(1)
@@ -959,7 +962,68 @@ fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
 #[test]
 fn queries_with_a_second_question_print_what_cardano_cli_prints() {
     let chained = include_str!("fixtures/n2c_chained_replies.json");
-    assert_eq!(prints_what_cardano_cli_prints(chained), (10, 3));
+    assert_eq!(prints_what_cardano_cli_prints(chained), (13, 3));
+}
+
+/// `fixtures/n2c_yaml_replies.json`: the commands that write YAML, for replies of the other fixtures.
+#[test]
+fn queries_print_the_yaml_of_cardano_cli() {
+    let yaml = include_str!("fixtures/n2c_yaml_replies.json");
+    assert_eq!(prints_what_cardano_cli_prints(yaml), (27, 0));
+}
+
+/// cardano-cli 11.7.0.0 sends `[10]` instead of `[8]` for `--immutable-tip`. protocol-parameters and
+/// tx-mempool have no such option there.
+#[test]
+fn a_query_asks_for_the_tip_of_the_command_line() {
+    for (option, acquire) in [
+        (None, "acquire"),
+        (Some("--volatile-tip"), "acquire"),
+        (Some("--immutable-tip"), "acquire immutable tip"),
+    ] {
+        let mut args = vec!["era-history"];
+        args.extend(option);
+        let script = Script(vec![(query_bytes("history"), tip_fixture("history"))]);
+        let (output, asked) = run(&args, script);
+        assert!(output.status.success(), "{args:?}: {asked:?}");
+        assert_eq!(asked[0], acquire, "{args:?}: {asked:?}");
+    }
+    let both = ["--volatile-tip", "--immutable-tip"];
+    refused_before_the_socket("era-history", &both, "cannot be used with");
+    for command in ["protocol-parameters", "tx-mempool"] {
+        for option in both {
+            refused_before_the_socket(command, &[option], "unexpected argument");
+        }
+    }
+}
+
+/// A `Set` has the tag 258 from Conway on; before, the ledger's decoder refuses it. The bytes are
+/// those of cardano-cli 11.7.0.0 for a node in each era.
+#[test]
+fn utxo_queries_tag_a_set_from_conway_on() {
+    let address = "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9";
+    let address_bytes = format!("81581d60{}", "33".repeat(28));
+    let id = "01".repeat(32);
+    let tx_in = format!("{id}#1");
+    for era in 1..=7u8 {
+        let tag = if era < 6 { "" } else { "d90102" };
+        for (args, query) in [
+            (
+                ["utxo", "--address", address],
+                format!("8206{tag}{address_bytes}"),
+            ),
+            (
+                ["utxo", "--tx-in", &tx_in],
+                format!("820f{tag}81825820{id}01"),
+            ),
+        ] {
+            // No reply: the mock node records the query and hangs up.
+            let script = Script(vec![(query_bytes("era"), vec![0x82, 0x04, era])]);
+            let (_, asked) = run(&args, script);
+            let wanted = format!("UNEXPECTED 82038200820082{era:02x}{query}");
+            assert!(asked.contains(&wanted), "{args:?}, era {era}: {asked:?}");
+        }
+    }
 }
 
 /// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.

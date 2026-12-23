@@ -4,6 +4,14 @@ Dugite CLI provides a comprehensive set of queries against a running node via th
 
 Every query needs the network of the node: `--mainnet`, `--testnet-magic <N>` (the examples use 2, preview), or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number), which an option overrides. Without any of them the command fails, as in `cardano-cli`.
 
+A query is answered from the state at the tip of the node's chain. With `--immutable-tip` it is the state
+at the last block that the node cannot roll back; `--volatile-tip` names the default.
+`protocol-parameters`, `tx-mempool` and `non-myopic-member-rewards` do not have these options.
+
+The queries that print JSON print YAML with `--output-yaml`, and `--out-file` writes the output to a
+file. Exceptions: `tip`, `slot-number`, `treasury`, `era-history`, `ledger-state` and `non-myopic-member-rewards` have no
+YAML, and `ledger-peer-snapshot` refuses it.
+
 ## Chain Tip
 
 Query the current chain tip:
@@ -193,8 +201,7 @@ dugite-cli query stake-pools \
 Output is a JSON array of bech32 pool IDs by default (matching cardano-cli),
 sorted by raw hash bytes; `--output-text` prints the same IDs
 newline-separated instead. `--out-file` writes to a file instead of stdout.
-`--output-yaml` is accepted by the flag parser but not yet implemented — it
-currently errors at runtime.
+`--output-yaml` prints them as YAML.
 
 JSON output (default):
 
@@ -362,7 +369,7 @@ Query the constitutional committee:
 dugite-cli query committee-state --socket-path ./node.sock --testnet-magic 2
 ```
 
-The output is the JSON cardano-cli prints (`--out-file` writes it to a file):
+The output is the JSON cardano-cli prints:
 
 ```json
 {

@@ -4,8 +4,8 @@ use dugite_primitives::genesis::ratio::{parse_bounded_ratio_word64, RatioBounds}
 use std::path::PathBuf;
 
 use super::envelope::{NodeNetwork, MAINNET_MAGIC};
-use super::friendly::json_yaml;
-use super::tx_metadata::Json;
+use super::friendly::{json_value, json_yaml};
+use super::tx_metadata::{parse_json, Json};
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
     leadership, ledger_json, pool_state, stake_address_info, utxo_output,
@@ -24,7 +24,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
     },
     /// Query UTxOs at an address or by specific transaction input(s).
     ///
@@ -45,7 +45,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[command(flatten)]
         format: UtxoFormat,
         /// Optional output file. Default is stdout.
@@ -60,13 +60,19 @@ enum QuerySubcommand {
         out_file: Option<PathBuf>,
         #[command(flatten)]
         network: NodeNetwork,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
     },
     /// Query stake distribution
     StakeDistribution {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (default; matches cardano-cli)
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
@@ -88,7 +94,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Output as JSON (the default)
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
@@ -104,7 +110,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (default; matches cardano-cli)
         #[arg(long)]
         output_json: bool,
@@ -114,6 +120,9 @@ enum QuerySubcommand {
         /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
+        /// Format output as YAML.
+        #[arg(long, conflicts_with_all = ["output_json", "output_text"])]
+        output_yaml: bool,
     },
     /// Query DRep state (Conway era).
     ///
@@ -163,7 +172,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
@@ -179,10 +188,13 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
-        /// Output as JSON (the default)
-        #[arg(long)]
+        network: QueryNode,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
         /// Optional output file. Default is stdout.
         #[arg(long, value_name = "FILEPATH")]
         out_file: Option<PathBuf>,
@@ -221,7 +233,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
@@ -259,33 +271,51 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Every pool
         #[arg(long, conflicts_with = "stake_pool_id")]
         all_stake_pools: bool,
         /// A pool id, `pool1...` or hex. Can be repeated
         #[arg(long, value_name = "STAKE_POOL_ID")]
         stake_pool_id: Vec<String>,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query stake pool parameters
     PoolParams {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Every pool
         #[arg(long, conflicts_with = "stake_pool_id")]
         all_stake_pools: bool,
         /// A pool id, `pool1...` or hex. Can be repeated
         #[arg(long, value_name = "STAKE_POOL_ID")]
         stake_pool_id: Vec<String>,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query treasury and reserves (account state)
     Treasury {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long)]
         output_json: bool,
@@ -301,14 +331,32 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query ratification state (enacted/expired proposals, delayed flag)
     RatifyState {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Get the slots the node is expected to mint a block in
     #[command(
@@ -320,7 +368,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Shelley genesis filepath
         #[arg(long)]
         genesis: PathBuf,
@@ -376,7 +424,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
     },
     /// Show KES key period information for an operational certificate.
     ///
@@ -392,7 +440,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (default)
         #[arg(long, group = "kes_period_info_format")]
         output_json: bool,
@@ -411,7 +459,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Return all proposals (default)
         #[arg(long, conflicts_with = "governance_action_tx_id")]
         all_proposals: bool,
@@ -424,6 +472,12 @@ enum QuerySubcommand {
         /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
     },
     /// Query the ledger state (debug endpoint)
     LedgerState {
@@ -432,7 +486,7 @@ enum QuerySubcommand {
         #[arg(long)]
         out_file: Option<PathBuf>,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
     },
     /// Query the protocol state: the epoch's nonces and the operational certificate counters.
     ///
@@ -443,7 +497,7 @@ enum QuerySubcommand {
         #[arg(long)]
         out_file: Option<PathBuf>,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         /// Format output as JSON (default)
         #[arg(long, group = "protocol_state_format")]
         output_json: bool,
@@ -499,7 +553,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -516,7 +570,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, value_name = "FILEPATH")]
         out_file: Option<PathBuf>,
     },
@@ -529,7 +583,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -548,7 +602,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -568,7 +622,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -588,7 +642,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
         #[arg(long, conflicts_with = "output_yaml")]
@@ -617,7 +671,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -638,7 +692,7 @@ enum QuerySubcommand {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
-        network: NodeNetwork,
+        network: QueryNode,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -1231,6 +1285,36 @@ async fn connect_and_handshake(
             )
         })?;
 
+    Ok(client)
+}
+
+/// The node of a query, and which of its states to ask.
+#[derive(clap::Args, Debug)]
+struct QueryNode {
+    #[command(flatten)]
+    network: NodeNetwork,
+    /// Query the state at the tip of the node's chain (default).
+    #[arg(long, conflicts_with = "immutable_tip")]
+    volatile_tip: bool,
+    /// Query the state at the last block that the node cannot roll back.
+    #[arg(long)]
+    immutable_tip: bool,
+}
+
+/// [`connect_and_acquire`] at the tip that the command line asks for.
+async fn acquire_tip(
+    socket_path: &std::path::Path,
+    node: &QueryNode,
+) -> Result<dugite_network::N2CClient> {
+    if !node.immutable_tip {
+        return connect_and_acquire(socket_path, &node.network).await;
+    }
+    let mut client = connect_and_handshake(socket_path, &node.network).await?;
+    client
+        .acquire_immutable_tip()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to acquire state: {e}"))?;
+    check_network(&mut client, &node.network).await?;
     Ok(client)
 }
 
@@ -2014,21 +2098,41 @@ fn selected_pools(all: bool, ids: &[String]) -> Result<Option<Vec<Vec<u8>>>> {
 /// `query pool-state`, and `query pool-params`, which cardano-cli answers the same way.
 async fn query_pool_state(
     socket_path: &std::path::Path,
-    network: &NodeNetwork,
+    network: &QueryNode,
     pools: Option<&[Vec<u8>]>,
     out_file: Option<&std::path::Path>,
+    yaml: bool,
 ) -> Result<()> {
-    let mut client = connect_and_acquire(socket_path, network).await?;
+    let mut client = acquire_tip(socket_path, network).await?;
     let raw = client
         .query_pool_state(pools)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
     release_and_done(&mut client).await;
     let state = ledger_json::whole(enter_msg_result(&raw)?, pool_state::pool_state)?;
-    write_output(out_file, ledger_json::pretty(&state))
+    write_json(out_file, &state, yaml)
 }
 
-/// `text` as it is, to the file or to stdout.
+/// `value` as JSON, or as YAML.
+fn write_json(out_file: Option<&std::path::Path>, value: &Json, yaml: bool) -> Result<()> {
+    let text = if yaml {
+        json_yaml(value)
+    } else {
+        ledger_json::pretty(value)
+    };
+    write_output(out_file, text)
+}
+
+/// `json` as it is, or as YAML.
+fn write_json_text(out_file: Option<&std::path::Path>, json: &str, yaml: bool) -> Result<()> {
+    if !yaml {
+        return write_output(out_file, json);
+    }
+    let value = parse_json(json).map_err(|e| anyhow::anyhow!("not JSON: {e}"))?;
+    write_output(out_file, json_yaml(&value))
+}
+
+/// `output` as it is, to the file or to stdout.
 fn write_output(out_file: Option<&std::path::Path>, output: impl AsRef<[u8]>) -> Result<()> {
     use std::io::Write;
     match out_file {
@@ -2123,7 +2227,7 @@ impl QueryCmd {
                 socket_path,
                 network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let tip = client
                     .query_tip()
@@ -2241,7 +2345,7 @@ impl QueryCmd {
                     .map(|text| tx_in(text))
                     .collect::<Result<Vec<_>>>()?;
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
                 let raw = if !inputs.is_empty() {
@@ -2260,6 +2364,8 @@ impl QueryCmd {
                 socket_path,
                 out_file,
                 network,
+                output_json: _,
+                output_yaml,
             } => {
                 let mut client = connect_and_acquire(&socket_path, &network).await?;
 
@@ -2270,14 +2376,7 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                if let Some(out) = out_file {
-                    std::fs::write(&out, &json)?;
-                    println!("Protocol parameters written to: {}", out.display());
-                } else {
-                    // cardano-cli writes no line end after the object.
-                    print!("{json}");
-                }
-                Ok(())
+                write_json_text(out_file.as_deref(), &json, output_yaml)
             }
             QuerySubcommand::StakeDistribution {
                 socket_path,
@@ -2287,7 +2386,7 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_stake_distribution()
@@ -2327,10 +2426,10 @@ impl QueryCmd {
                 out_file,
             } => {
                 let address = stake_address_info::StakeAddress::parse(&address)?;
-                address.check_network(network.testnet_magic()?)?;
+                address.check_network(network.network.testnet_magic()?)?;
                 let (is_script, hash) = (address.is_script, &address.hash);
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let delegation = client
                     .query_stake_address_info(is_script, hash)
@@ -2385,8 +2484,9 @@ impl QueryCmd {
                 output_json: _,
                 output_text,
                 out_file,
+                output_yaml,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_gov_state()
@@ -2398,6 +2498,8 @@ impl QueryCmd {
                 let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::gov_state)?;
                 let output = if output_text {
                     gov_state::summary(&state)? + "\n"
+                } else if output_yaml {
+                    json_yaml(&state)
                 } else {
                     ledger_json::pretty(&state)
                 };
@@ -2428,7 +2530,7 @@ impl QueryCmd {
                     )?]
                 };
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw_state = client
                     .query_drep_state(&asked)
@@ -2514,9 +2616,10 @@ impl QueryCmd {
                 socket_path,
                 network,
                 output_json: _,
+                output_yaml,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_committee_state()
@@ -2526,15 +2629,7 @@ impl QueryCmd {
                 release_and_done(&mut client).await;
 
                 let rendered = committee_state::render(&raw)?;
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => {
-                        use std::io::Write;
-                        std::io::stdout().lock().write_all(rendered.as_bytes())?;
-                    }
-                }
-
-                Ok(())
+                write_json_text(out_file.as_deref(), &rendered, output_yaml)
             }
             QuerySubcommand::TxMempool {
                 socket_path,
@@ -2604,13 +2699,7 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!(
-                        "--output-yaml is not yet supported (use --output-json or --output-text)"
-                    );
-                }
-
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_stake_pools()
                     .await
@@ -2634,38 +2723,13 @@ impl QueryCmd {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let rendered = if output_text {
-                    // Plain newline-separated bech32 IDs (cardano-cli --output-text).
-                    let mut s = bech32_ids.join("\n");
-                    s.push('\n');
-                    s
-                } else {
-                    // JSON array (default). Match cardano-cli: 4-space indent,
-                    // no trailing newline.
-                    let value = serde_json::Value::Array(
-                        bech32_ids
-                            .into_iter()
-                            .map(serde_json::Value::String)
-                            .collect(),
-                    );
-                    let mut buf = Vec::new();
-                    let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-                    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-                    serde::Serialize::serialize(&value, &mut ser)?;
-                    String::from_utf8(buf)?
-                };
-
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => {
-                        use std::io::Write;
-                        let stdout = std::io::stdout();
-                        let mut handle = stdout.lock();
-                        handle.write_all(rendered.as_bytes())?;
-                    }
+                if output_text {
+                    // One id on each line.
+                    let text = bech32_ids.join("\n") + "\n";
+                    return write_output(out_file.as_deref(), text);
                 }
-
-                Ok(())
+                let ids = Json::Array(bech32_ids.into_iter().map(Json::String).collect());
+                write_json(out_file.as_deref(), &ids, output_yaml)
             }
             QuerySubcommand::NonMyopicMemberRewards {
                 socket_path,
@@ -2725,9 +2789,12 @@ impl QueryCmd {
                 network,
                 all_stake_pools,
                 stake_pool_id,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
                 let wanted = selected_pools(all_stake_pools, &stake_pool_id)?.unwrap_or_default();
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let result = client
                     .query_stake_snapshots_for_pools(&wanted)
@@ -2736,20 +2803,30 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                print!(
-                    "{}",
-                    super::friendly::encode_json(&stake_snapshot_json(&result)?)
-                );
-                Ok(())
+                write_json(
+                    out_file.as_deref(),
+                    &json_value(&stake_snapshot_json(&result)?),
+                    output_yaml,
+                )
             }
             QuerySubcommand::PoolParams {
                 socket_path,
                 network,
                 all_stake_pools,
                 stake_pool_id,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
                 let wanted = selected_pools(all_stake_pools, &stake_pool_id)?;
-                query_pool_state(&socket_path, &network, wanted.as_deref(), None).await
+                query_pool_state(
+                    &socket_path,
+                    &network,
+                    wanted.as_deref(),
+                    out_file.as_deref(),
+                    output_yaml,
+                )
+                .await
             }
             QuerySubcommand::Treasury {
                 socket_path,
@@ -2758,7 +2835,7 @@ impl QueryCmd {
                 output_text,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_account_state()
@@ -2794,8 +2871,11 @@ impl QueryCmd {
             QuerySubcommand::Constitution {
                 socket_path,
                 network,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_constitution()
@@ -2806,13 +2886,16 @@ impl QueryCmd {
 
                 let constitution =
                     ledger_json::whole(enter_msg_result(&raw)?, gov_state::constitution)?;
-                write_output(None, ledger_json::pretty(&constitution))
+                write_json(out_file.as_deref(), &constitution, output_yaml)
             }
             QuerySubcommand::RatifyState {
                 socket_path,
                 network,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_ratify_state()
@@ -2822,7 +2905,7 @@ impl QueryCmd {
                 release_and_done(&mut client).await;
 
                 let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::ratify_state)?;
-                write_output(None, ledger_json::pretty(&state))
+                write_json(out_file.as_deref(), &state, output_yaml)
             }
             QuerySubcommand::LeadershipSchedule {
                 socket_path,
@@ -2862,7 +2945,7 @@ impl QueryCmd {
                 let vrf_skey = read_vrf_signing_key(&vrf_signing_key_file)?;
                 let gp = read_shelley_genesis(&genesis)?;
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let nonces = parse_protocol_state_nonces(
                     &client
@@ -2962,7 +3045,7 @@ impl QueryCmd {
                 // `executeLocalStateQueryExpr`: acquire, then `GetInterpreter` and
                 // `GetSystemStart`. A `MsgQuery` sent from `StIdle` is a protocol
                 // violation that a node answers by closing the bearer.
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
                     .query_era_history()
@@ -3003,7 +3086,7 @@ impl QueryCmd {
             } => {
                 let cert = kes_period_info::read_op_cert(&op_cert_file)?;
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let genesis = client
                     .query_genesis_config()
@@ -3047,7 +3130,7 @@ impl QueryCmd {
                 out_file,
                 network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
 
                 // Shelley tag 12 (`DebugNewEpochState`) — the query that
                 // carries `NewEpochState`, and the one `cardano-cli query
@@ -3079,7 +3162,7 @@ impl QueryCmd {
                 output_cbor_hex,
                 output_cbor_bin,
             } => {
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let raw = client
                     .query_chain_dep_state()
@@ -3121,6 +3204,8 @@ impl QueryCmd {
                 governance_action_tx_id,
                 governance_action_index,
                 out_file,
+                output_json: _,
+                output_yaml,
             } => {
                 let tx_id = governance_action_tx_id
                     .map(|id| {
@@ -3128,7 +3213,7 @@ impl QueryCmd {
                             .map_err(|_| anyhow::anyhow!("'{id}' is not a transaction id"))
                     })
                     .transpose()?;
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_proposals_by_id(tx_id.as_ref().zip(governance_action_index))
                     .await
@@ -3136,7 +3221,7 @@ impl QueryCmd {
                 release_and_done(&mut client).await;
 
                 let proposals = ledger_json::whole(enter_msg_result(&raw)?, gov_state::proposals)?;
-                write_output(out_file.as_deref(), ledger_json::pretty(&proposals))
+                write_json(out_file.as_deref(), &proposals, output_yaml)
             }
             QuerySubcommand::DrepStakeDistribution {
                 all_dreps,
@@ -3150,9 +3235,6 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 let filter: Vec<(u8, Option<Vec<u8>>)> = if all_dreps {
                     Vec::new()
                 } else {
@@ -3165,14 +3247,14 @@ impl QueryCmd {
                     vec![(kind, Some(hash))]
                 };
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_drep_stake_distr(&filter)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query DRep stake distribution: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let stakes: serde_json::Map<_, _> = parse_drep_stake_distr(&raw)?
+                let stakes = parse_drep_stake_distr(&raw)?
                     .into_iter()
                     .map(|((kind, hash), stake)| {
                         let name = match kind {
@@ -3181,15 +3263,10 @@ impl QueryCmd {
                             2 => "drep-alwaysAbstain".to_string(),
                             _ => "drep-alwaysNoConfidence".to_string(),
                         };
-                        (name, stake.into())
+                        (name, ledger_json::number(stake))
                     })
                     .collect();
-                let rendered = super::friendly::encode_json(&stakes.into());
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => print!("{rendered}"),
-                }
-                Ok(())
+                write_json(out_file.as_deref(), &Json::Object(stakes), output_yaml)
             }
             QuerySubcommand::EraHistory {
                 socket_path,
@@ -3198,7 +3275,7 @@ impl QueryCmd {
             } => {
                 // `executeLocalStateQueryExpr` acquires before it queries; a `MsgQuery`
                 // sent from `StIdle` makes the node close the bearer.
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_era_history()
                     .await
@@ -3233,10 +3310,7 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let result = client.query_future_pparams().await.map_err(|e| {
                     anyhow::anyhow!("Failed to query future protocol parameters: {e}")
                 })?;
@@ -3247,7 +3321,8 @@ impl QueryCmd {
                         "No protocol parameter changes will be enacted at the next epoch boundary."
                     );
                 }
-                write_output(out_file.as_deref(), result.as_deref().unwrap_or("null"))
+                let params = result.as_deref().unwrap_or("null");
+                write_json_text(out_file.as_deref(), params, output_yaml)
             }
             QuerySubcommand::LedgerPeerSnapshot {
                 all_ledger_peers,
@@ -3260,7 +3335,7 @@ impl QueryCmd {
                 if output_yaml {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 // V23+ shape: peerKind Some(false)=All, Some(true)=Big-only.
                 // A pre-V23 peer only ever understands the legacy no-peerKind
                 // request; negotiate on the client's own version so this
@@ -3298,15 +3373,13 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 let wanted = selected_pools(all_stake_pools, &ps_stake_pool_id)?;
                 query_pool_state(
                     &socket_path,
                     &network,
                     wanted.as_deref(),
                     out_file.as_deref(),
+                    output_yaml,
                 )
                 .await
             }
@@ -3319,9 +3392,6 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 if tx_ins.is_empty() {
                     anyhow::bail!("at least one --tx-in is required");
                 }
@@ -3339,7 +3409,7 @@ impl QueryCmd {
                     inputs.push((hash, index));
                 }
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
                 let raw = client
                     .query_utxo_by_txin(&inputs)
@@ -3349,18 +3419,13 @@ impl QueryCmd {
 
                 let total_size = ref_scripts_size(&raw, output_era)?;
 
-                let rendered = if output_text {
-                    format!("Reference inputs scripts size is {total_size} bytes.")
-                } else {
-                    super::friendly::encode_json(
-                        &serde_json::json!({ "refInputScriptSize": total_size }),
-                    )
-                };
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => print!("{rendered}"),
+                if output_text {
+                    let text = format!("Reference inputs scripts size is {total_size} bytes.");
+                    return write_output(out_file.as_deref(), text);
                 }
-                Ok(())
+                let size =
+                    ledger_json::object([("refInputScriptSize", ledger_json::number(total_size))]);
+                write_json(out_file.as_deref(), &size, output_yaml)
             }
             QuerySubcommand::SpoStakeDistribution {
                 all_spos,
@@ -3373,9 +3438,6 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 let pool_ids: Vec<Vec<u8>> = if all_spos {
                     Vec::new()
                 } else {
@@ -3386,7 +3448,7 @@ impl QueryCmd {
                     )?]
                 };
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_spo_stake_distr(&pool_ids)
                     .await
@@ -3428,7 +3490,7 @@ impl QueryCmd {
                     ])
                 });
                 let rows = Json::Array(rows.collect());
-                write_output(out_file.as_deref(), ledger_json::pretty(&rows))
+                write_json(out_file.as_deref(), &rows, output_yaml)
             }
             QuerySubcommand::StakePoolDefaultVote {
                 spo_verification_key,
@@ -3440,33 +3502,26 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 let pool_id = spo_key_hash_of(
                     spo_verification_key.as_deref(),
                     spo_verification_key_file.as_deref(),
                     spo_key_hash.as_deref(),
                 )?;
 
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let mut client = acquire_tip(&socket_path, &network).await?;
                 let raw = client
                     .query_stake_pool_default_vote(&pool_id)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query stake pool default vote: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let rendered = match enter_msg_result(&raw)?.u8()? {
-                    0 => "\"DefaultNo\"",
-                    1 => "\"DefaultAbstain\"",
-                    2 => "\"DefaultNoConfidence\"",
+                let vote = match enter_msg_result(&raw)?.u8()? {
+                    0 => "DefaultNo",
+                    1 => "DefaultAbstain",
+                    2 => "DefaultNoConfidence",
                     other => anyhow::bail!("{other} is not a default vote"),
                 };
-                match out_file {
-                    Some(path) => std::fs::write(&path, rendered)?,
-                    None => print!("{rendered}"),
-                }
-                Ok(())
+                write_json(out_file.as_deref(), &ledger_json::string(vote), output_yaml)
             }
         }
     }
