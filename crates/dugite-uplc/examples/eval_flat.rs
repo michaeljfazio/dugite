@@ -6,11 +6,15 @@
 //! #970 on why a third-party evaluator is not a reference) on the
 //! same term when root-causing a budget divergence offline.
 //!
-//! Usage: `cargo run -p dugite-uplc --example eval_flat -- <file.flat> [A|B|C|D|E]`
+//! Usage: `cargo run -p dugite-uplc --example eval_flat -- <file.flat> [A|B|C|D|E] [pv]`
 //!
 //! The optional second argument selects the `BuiltinSemanticsVariant`
 //! (default: latest/strict). For a PlutusV2 script at protocol version 8 use
 //! `A` (see `SemanticsVariant::for_script`).
+//!
+//! The optional third argument is the protocol version, which selects the
+//! `case` caser (default: 10 for variants A-C, 11 otherwise). `case` on Data
+//! needs 12 or more and a 1.2.0 program.
 
 use dugite_uplc::builtin::semantics::SemanticsVariant;
 use dugite_uplc::machine::cost::BudgetTracker;
@@ -20,7 +24,7 @@ use dugite_uplc::Program;
 fn main() {
     let path = std::env::args()
         .nth(1)
-        .expect("usage: eval_flat <file.flat> [A|B|C|D|E]");
+        .expect("usage: eval_flat <file.flat> [A|B|C|D|E] [pv]");
     let variant = match std::env::args().nth(2).as_deref() {
         Some("A") => SemanticsVariant::A,
         Some("B") => SemanticsVariant::B,
@@ -39,12 +43,14 @@ fn main() {
 
     let mut tracker = BudgetTracker::new_counting();
     let mut logs: Vec<String> = Vec::new();
-    // Variants A-E all run below the Dijkstra protocol version, where `case`
-    // on Data is never available; the PV that matches the variant selects
-    // the same caser Haskell would.
-    let pv = match variant {
-        SemanticsVariant::A | SemanticsVariant::B | SemanticsVariant::C => 10,
-        _ => 11,
+    // By default the protocol version that matches the variant, so the caser
+    // is the one Haskell would select there.
+    let pv = match std::env::args().nth(3) {
+        Some(pv) => pv.parse().expect("pv must be a number"),
+        None => match variant {
+            SemanticsVariant::A | SemanticsVariant::B | SemanticsVariant::C => 10,
+            _ => 11,
+        },
     };
     let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(pv, &prog.version);
     match evaluate_with_budget(prog.term, &mut tracker, Some(&mut logs), variant, caser) {

@@ -395,7 +395,7 @@ fn return_compute(
                             use num_traits::ToPrimitive;
                             let idx = n
                                 .to_u64()
-                                .filter(|i| (*i as usize) < branch_count)
+                                .filter(|i| usize::try_from(*i).is_ok_and(|i| i < branch_count))
                                 .ok_or(UplcError::ScriptError)?;
                             // No required-count constraint — any
                             // non-empty branch list whose length
@@ -428,7 +428,7 @@ fn return_compute(
                                 use num_traits::ToPrimitive;
                                 let idx = tag
                                     .to_u64()
-                                    .filter(|i| (*i as usize) < branch_count)
+                                    .filter(|i| usize::try_from(*i).is_ok_and(|i| i < branch_count))
                                     .ok_or(UplcError::ScriptError)?;
                                 let fields: crate::term::ConstList = fields
                                     .iter()
@@ -480,8 +480,10 @@ fn return_compute(
             // error (Haskell `MissingCaseBranch`).
             // Clone the selected branch Rc — O(1) refcount bump regardless
             // of the branch term's size (sub-terms are Rc).
-            let branch_rc = branches
-                .get(tag as usize)
+            // A term's tag is a Word64: never truncate it on a 32-bit target.
+            let branch_rc = usize::try_from(tag)
+                .ok()
+                .and_then(|i| branches.get(i))
                 .ok_or(UplcError::ScriptError)?
                 .clone();
             // Apply `branch` to each payload value in order. Push
@@ -1107,6 +1109,14 @@ mod tests {
             full
         )
         .is_err());
+        // 2^64 and 2^64 + 1: their low 64 bits are 0 and 1, both branches here.
+        for low in [0u8, 1] {
+            let tag = (BigInt::from(1) << 64) + low;
+            assert!(
+                run_data_case(Data::Constr(tag, vec![]), id_branches(2), full).is_err(),
+                "tag 2^64 + {low}"
+            );
+        }
         // Non-Constr scrutinees are never caseable.
         for d in [
             Data::I(BigInt::from(42)),
