@@ -155,8 +155,18 @@ const CONWAY_TAIL: Fields = &[
 
 /// The JSON of the `PParams` that `d` is positioned at, which must be the last item of its
 /// input.
-pub(crate) fn pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
-    let len = match d.array()? {
+pub(crate) fn last_pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
+    let json = pparams_json(d)?;
+    if d.position() != d.input().len() {
+        return Err(Error::message("bytes after the protocol parameters"));
+    }
+    Ok(json)
+}
+
+/// The JSON of the `PParams` that `d` is positioned at, and `d` after them.
+pub fn pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
+    let definite = d.array()?;
+    let len = match definite {
         Some(n) => n,
         None => count_to_break(d)?,
     };
@@ -177,15 +187,50 @@ pub(crate) fn pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
             .map_err(|e| Error::message(format!("protocol parameter {name}: {e}")))?;
         object.insert(name.to_string(), value);
     }
-    if d.position() < d.input().len() && d.datatype()? == Type::Break {
+    if definite.is_none() {
         d.skip()?;
     }
-    if d.position() != d.input().len() {
-        return Err(Error::message("bytes after the protocol parameters"));
+    Ok(text(&Json::Object(object)))
+}
+
+/// The JSON of a Conway `PParamsUpdate`: a map from the tag of a parameter to its new value
+/// (cardano-ledger 95b369053fd3, `Conway/PParams.hs`), written with the parameters' names. A tag
+/// that no parameter has (12 to 15 were the decentralisation, the entropy, the protocol version
+/// and the least UTxO value) or that comes twice is an error, as in cardano-cli.
+pub fn pparams_update_json(d: &mut Decoder<'_>) -> Result<String, Error> {
+    let mut object = BTreeMap::new();
+    let mut left = d.map()?;
+    while more(d, &mut left)? {
+        let tag = d.u8()?;
+        let parameter = match usize::from(tag) {
+            i @ 0..=11 => HEAD.get(i),
+            i @ 16..=24 => PLUTUS.get(i - 16),
+            i @ 25.. => CONWAY_TAIL.get(i - 25),
+            _ => None,
+        };
+        let Some(&(name, field)) = parameter else {
+            return Err(Error::message(format!(
+                "no protocol parameter has tag {tag}"
+            )));
+        };
+        let value = read_field(d, field)
+            .map_err(|e| Error::message(format!("protocol parameter {name}: {e}")))?;
+        if object.insert(name.to_string(), value).is_some() {
+            return Err(Error::message(format!("protocol parameter {name} twice")));
+        }
     }
+    Ok(text(&Json::Object(object)))
+}
+
+/// The JSON of the ratio `num / den`, `den` not 0.
+pub fn bounded_ratio_json(num: u64, den: u64) -> String {
+    text(&ratio_json(num, den))
+}
+
+fn text(json: &Json) -> String {
     let mut out = String::new();
-    Json::Object(object).write(0, &mut out);
-    Ok(out)
+    json.write(0, &mut out);
+    out
 }
 
 /// The number of items before the break of an indefinite array, without consuming them.
@@ -342,10 +387,31 @@ fn decimal(coefficient: u128, places: usize) -> String {
 mod tests {
     use super::*;
 
-    fn text(num: u64, den: u64) -> String {
-        let mut out = String::new();
-        ratio_json(num, den).write(0, &mut out);
-        out
+    /// Every tag has its parameter, and a tag of none or one that comes twice is refused.
+    #[test]
+    fn an_update_names_the_parameter_of_each_tag() {
+        for (cbor, expected) in [
+            (vec![0xa0], Some("{}")),
+            (vec![0xa1, 0x00, 7], Some("{\n    \"txFeePerByte\": 7\n}")),
+            (
+                vec![0xbf, 0x18, 32, 7, 0xff],
+                Some("{\n    \"dRepActivity\": 7\n}"),
+            ),
+            (vec![0xa1, 0x10, 7], Some("{\n    \"minPoolCost\": 7\n}")),
+            (
+                vec![0xa1, 0x18, 24, 7],
+                Some("{\n    \"maxCollateralInputs\": 7\n}"),
+            ),
+            (vec![0xa1, 0x0c, 7], None),
+            (vec![0xa1, 0x0f, 7], None),
+            (vec![0xa1, 0x18, 34, 7], None),
+            (vec![0xa2, 0x00, 7, 0x00, 7], None),
+            (vec![0xa1, 0x00], None),
+            (vec![0xbf, 0x00, 7], None),
+        ] {
+            let json = pparams_update_json(&mut Decoder::new(&cbor));
+            assert_eq!(json.ok().as_deref(), expected, "{cbor:02x?}");
+        }
     }
 
     /// What cardano-cli 11.7.0.0 printed for these languages, in its order of the numbers as text.
@@ -386,7 +452,7 @@ mod tests {
             (12_345_678_901, 2, "6.1728394505e9"),
             (e18 / 10 + 1, e18, "0.100000000000000001"),
         ] {
-            assert_eq!(text(num, den), expected, "{num}/{den}");
+            assert_eq!(bounded_ratio_json(num, den), expected, "{num}/{den}");
         }
         for (num, den, n, d) in [
             (3, 9, "1", "3"),
@@ -399,7 +465,7 @@ mod tests {
             (1, 1 << 19, "1", "524288"),
         ] {
             assert_eq!(
-                text(num, den),
+                bounded_ratio_json(num, den),
                 format!("{{\n    \"denominator\": {d},\n    \"numerator\": {n}\n}}"),
                 "{num}/{den}"
             );

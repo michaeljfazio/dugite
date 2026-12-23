@@ -162,7 +162,7 @@ fn threshold(d: &mut Decoder<'_>) -> Result<Threshold> {
         (a, b) = (b, a % b);
     }
     let (numerator, denominator) = (numerator / a, denominator / a);
-    for places in 0..=19u32 {
+    for places in 0..=18u32 {
         let scale = 10u128.pow(places);
         if scale % u128::from(denominator) != 0 {
             continue;
@@ -208,5 +208,19 @@ mod tests {
         ] {
             assert_eq!(rendered_threshold(n, d), want, "{n}/{d}");
         }
+    }
+
+    /// cardano-cli 11.7.0.0 writes at most 18 decimal places.
+    #[test]
+    fn a_threshold_of_19_decimal_places_is_written_as_a_fraction() {
+        let mut cbor = vec![0xd8, 0x1e, 0x82];
+        for n in [1_000_000_000_000_000_001, 10_000_000_000_000_000_000u64] {
+            cbor.push(0x1b);
+            cbor.extend(n.to_be_bytes());
+        }
+        assert_eq!(
+            serde_json::to_string(&threshold(&mut Decoder::new(&cbor)).unwrap()).unwrap(),
+            r#"{"denominator":10000000000000000000,"numerator":1000000000000000001}"#
+        );
     }
 }

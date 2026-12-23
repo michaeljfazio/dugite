@@ -1,0 +1,190 @@
+//! `query pool-state` and its older name `query pool-params`: the ledger's `QueryPoolStateResult`
+//! written as cardano-cli 11.7.0.0 writes it. The fixtures in
+//! `tests/fixtures/n2c_gov_replies.json` hold what it printed.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use anyhow::{anyhow, bail, Result};
+use minicbor::Decoder;
+
+use super::ledger_json::{
+    account, fields, hash, list, map, nullable, number, object, or_null, set, string, unit_interval,
+};
+use super::tx_metadata::Json;
+
+/// `[parameters, future parameters, retiring, deposits]`, each a map from the pool. Like
+/// cardano-cli, only the pools that have parameters are written, and the parameters of a pool
+/// without a deposit are `null`.
+pub(super) fn pool_state(d: &mut Decoder<'_>) -> Result<Json> {
+    fields(d, 4, "pool state")?;
+    let current = map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?;
+    let mut future = map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?;
+    let retiring = map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?;
+    let deposits = map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?;
+    let pools = current.into_iter().map(|(pool, current)| {
+        let deposit = deposits.get(&pool);
+        let with_deposit = |params: Option<Params>| match (params, deposit) {
+            (Some(params), Some(deposit)) => params.json(*deposit),
+            _ => Json::Null,
+        };
+        let state = object([
+            ("futurePoolParams", with_deposit(future.remove(&pool))),
+            ("poolParams", with_deposit(Some(current))),
+            ("retiring", or_null(retiring.get(&pool).map(number))),
+        ]);
+        (pool, state)
+    });
+    Ok(Json::Object(pools.collect()))
+}
+
+struct Params {
+    vrf: String,
+    pledge: u64,
+    cost: u64,
+    margin: Json,
+    account: Json,
+    owners: Vec<String>,
+    relays: Vec<Json>,
+    metadata: Json,
+}
+
+impl Params {
+    /// `StakePoolState`. cardano-cli has no delegators and no BLS key to put in.
+    fn json(self, deposit: u64) -> Json {
+        object([
+            ("spsVrf", string(self.vrf)),
+            ("spsPledge", number(self.pledge)),
+            ("spsCost", number(self.cost)),
+            ("spsMargin", self.margin),
+            ("spsAccountId", self.account),
+            (
+                "spsOwners",
+                Json::Array(self.owners.into_iter().map(Json::String).collect()),
+            ),
+            ("spsRelays", Json::Array(self.relays)),
+            ("spsMetadata", self.metadata),
+            ("spsDeposit", number(deposit)),
+            ("spsDelegators", Json::Array(Vec::new())),
+            ("spsBlsKey", Json::Null),
+        ])
+    }
+}
+
+fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
+    fields(d, 9, "pool parameters")?;
+    hash::<28>(d)?; // the pool, again
+    let vrf = hash::<32>(d)?;
+    let (pledge, cost) = (d.u64()?, d.u64()?);
+    let margin = unit_interval(d)?;
+    let (_, account) = account(d)?;
+    let mut owners = set(d, hash::<28>)?;
+    owners.sort();
+    let relays = list(d, relay)?;
+    let metadata = nullable(d, |d| {
+        fields(d, 2, "pool metadata")?;
+        // The hash is any bytes in the ledger.
+        let url = string(d.str()?);
+        Ok(object([
+            ("url", url),
+            ("hash", string(hex::encode(d.bytes()?))),
+        ]))
+    })?;
+    Ok(Params {
+        vrf,
+        pledge,
+        cost,
+        margin,
+        account: account.json(),
+        owners,
+        relays,
+        metadata: or_null(metadata),
+    })
+}
+
+fn relay(d: &mut Decoder<'_>) -> Result<Json> {
+    let port = |d: &mut Decoder<'_>| -> Result<Json> {
+        Ok(or_null(nullable(d, |d| Ok(d.u16()?))?.map(number)))
+    };
+    let len = d.array()?;
+    let (kind, relay) = match (d.u8()?, len) {
+        (0, Some(4)) => {
+            let port = port(d)?;
+            let v4 = nullable(d, |d| {
+                let bytes: [u8; 4] = address(d)?;
+                Ok(string(Ipv4Addr::from(bytes).to_string()))
+            })?;
+            let v6 = nullable(d, |d| Ok(string(ipv6_text(address(d)?))))?;
+            (
+                "single host address",
+                object([("port", port), ("IPv4", or_null(v4)), ("IPv6", or_null(v6))]),
+            )
+        }
+        (1, Some(3)) => {
+            let port = port(d)?;
+            (
+                "single host name",
+                object([("port", port), ("dnsName", string(d.str()?))]),
+            )
+        }
+        (2, Some(2)) => ("multi host name", object([("dnsName", string(d.str()?))])),
+        other => bail!("unknown relay {other:?}"),
+    };
+    Ok(object([(kind, relay)]))
+}
+
+fn address<const N: usize>(d: &mut Decoder<'_>) -> Result<[u8; N]> {
+    let bytes = d.bytes()?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("an IP address of {} bytes instead of {N}", bytes.len()))
+}
+
+/// The ledger writes the four 32-bit words of an IPv6 address in little-endian order. The text
+/// is that of Haskell's `iproute`, which writes the last two groups as an IPv4 address also if
+/// all but those are 0 (unless only the last is not), where Rust does so after `::ffff:` only.
+fn ipv6_text(mut bytes: [u8; 16]) -> String {
+    for word in bytes.chunks_exact_mut(4) {
+        word.reverse();
+    }
+    let ip = Ipv6Addr::from(bytes);
+    match ip.segments() {
+        [0, 0, 0, 0, 0, 0, high, _] if high != 0 => {
+            let [.., a, b, c, e] = bytes;
+            format!("::{}", Ipv4Addr::new(a, b, c, e))
+        }
+        _ => ip.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each text is what cardano-cli 11.7.0.0 printed for the address.
+    #[test]
+    fn ipv6_addresses_are_written_as_iproute_writes_them() {
+        for (address, text) in [
+            ("2001:db8::1", "2001:db8::1"),
+            ("::", "::"),
+            ("::1", "::1"),
+            ("::ffff", "::ffff"),
+            ("::1:0", "::0.1.0.0"),
+            ("::102:304", "::1.2.3.4"),
+            ("::ffff:102:304", "::ffff:1.2.3.4"),
+            ("::ffff:0:0", "::ffff:0.0.0.0"),
+            ("::ffff:0:102:304", "::ffff:0:102:304"),
+            ("64:ff9b::102:304", "64:ff9b::102:304"),
+            ("1:0:0:2:0:0:0:3", "1:0:0:2::3"),
+            ("1:0:0:2:3:0:0:4", "1::2:3:0:0:4"),
+            ("1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"),
+            ("1:2:3:4:5:6:7:0", "1:2:3:4:5:6:7:0"),
+            ("0:1::", "0:1::"),
+        ] {
+            let mut bytes = address.parse::<Ipv6Addr>().unwrap().octets();
+            for word in bytes.chunks_exact_mut(4) {
+                word.reverse();
+            }
+            assert_eq!(ipv6_text(bytes), text, "{address}");
+        }
+    }
+}

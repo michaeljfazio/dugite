@@ -334,19 +334,15 @@ fn tier1_query_treasury_values() {
 fn tier1_query_ratify_state() {
     let socket = require_socket();
     let output = query(&socket, &["ratify-state"]);
-    assert!(
-        !output.trim().is_empty(),
-        "ratify-state query should return data"
-    );
-    // Verify expected fields in output
-    assert!(
-        output.contains("Ratification State")
-            || output.contains("Enacted")
-            || output.contains("Expired")
-            || output.contains("Delayed"),
-        "ratify-state output should contain state fields, got: {}",
-        &output[..output.len().min(200)]
-    );
+    let state: serde_json::Value = serde_json::from_str(&output).expect("ratify-state is JSON");
+    for field in [
+        "enactedGovActions",
+        "expiredGovActions",
+        "nextEnactState",
+        "ratificationDelayed",
+    ] {
+        assert!(state.get(field).is_some(), "no {field}: {state}");
+    }
 }
 
 // ─── Cross-Verification with Koios ────────────────────────────────────

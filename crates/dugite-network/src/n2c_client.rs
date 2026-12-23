@@ -689,12 +689,25 @@ impl N2CClient {
 
     /// Query all governance proposals (`GetProposals`, tag 31, with the empty set of ids).
     pub async fn query_proposals(&mut self) -> Result<Vec<u8>, NetworkError> {
+        self.query_proposals_by_id(None).await
+    }
+
+    /// Query one governance proposal, or all of them (`GetProposals`, tag 31).
+    pub async fn query_proposals_by_id(
+        &mut self,
+        action: Option<(&[u8; 32], u16)>,
+    ) -> Result<Vec<u8>, NetworkError> {
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(31).map_err(cbor_err)?;
         enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(0).map_err(cbor_err)?;
+        enc.array(u64::from(action.is_some())).map_err(cbor_err)?;
+        if let Some((tx_id, index)) = action {
+            enc.array(2).map_err(cbor_err)?;
+            enc.bytes(tx_id).map_err(cbor_err)?;
+            enc.u16(index).map_err(cbor_err)?;
+        }
         self.block_query(&inner).await
     }
 
@@ -823,33 +836,10 @@ impl N2CClient {
     ///
     /// Returns `Ok(None)` when no protocol-parameter update is pending
     /// (wire `Maybe PParams = array(0)`), or `Ok(Some(json))` when one is —
-    /// the wire payload is then the *identical* positional `array(31)`
-    /// PParams `GetCurrentPParams` (tag 3) carries, so the JSON is produced
-    /// by feeding a reconstructed MsgResult through the same
-    /// [`parse_protocol_params_cbor`] `query_protocol_params` already uses,
-    /// rather than a second hand-written field table that could drift from
-    /// it.
+    /// the payload is then the `PParams` that `GetCurrentPParams` (tag 3) carries.
     pub async fn query_future_pparams(&mut self) -> Result<Option<String>, NetworkError> {
         let raw = self.send_shelley_query(33).await?;
-        let mut decoder = minicbor::Decoder::new(&raw);
-        strip_msg_result(&mut decoder)?;
-        strip_hfc_wrapper(&mut decoder)?;
-        let maybe_len = decoder
-            .array()
-            .map_err(|e| protocol_err(format!("bad Maybe PParams wrapper: {e}")))?
-            .unwrap_or(0);
-        if maybe_len == 0 {
-            return Ok(None);
-        }
-        // `maybe_len == 1`: the decoder is now positioned at the inner
-        // `PParams` array(31) header. Reconstruct a minimal MsgResult
-        // (`[4, [<pparams>]]`) over just those trailing bytes so the shared
-        // parser — which expects to strip its own MsgResult+HFC wrapper —
-        // can run unmodified.
-        let inner_start = decoder.position();
-        let mut synthetic = vec![0x82u8, 0x04, 0x81];
-        synthetic.extend_from_slice(&raw[inner_start..]);
-        parse_protocol_params_cbor(&synthetic).map(Some)
+        parse_future_pparams_result(&raw)
     }
 
     /// Query the ledger peer snapshot (`GetLedgerPeerSnapshot` -- Shelley
@@ -964,8 +954,8 @@ impl N2CClient {
                 format!("expected MsgReplyHasTx(8), got {tag}"),
             ));
         }
-        let has_tx = dec.bool().unwrap_or(false);
-        Ok(has_tx)
+        dec.bool()
+            .map_err(|e| protocol_err_for("LocalTxMonitor", format!("bad monitor has_tx: {e}")))
     }
 
     /// Get mempool sizes (capacity, size, num_txs).
@@ -1474,12 +1464,12 @@ fn era_mismatch_error(reply: &[u8]) -> Option<NetworkError> {
 
 /// Strip the `MsgResult [4, ...]` envelope from a response payload.
 fn strip_msg_result(decoder: &mut minicbor::Decoder) -> Result<(), NetworkError> {
-    let _ = decoder.array();
-    let tag = decoder.u32().unwrap_or(999);
-    if tag != 4 {
-        return Err(protocol_err(format!("expected MsgResult(4), got {tag}")));
+    match (decoder.array(), decoder.u32()) {
+        (Ok(Some(2)), Ok(4)) => Ok(()),
+        (len, tag) => Err(protocol_err(format!(
+            "expected MsgResult [4, result], got {tag:?} in an array of {len:?}"
+        ))),
     }
-    Ok(())
 }
 
 /// Strip the HardFork Combinator EitherMismatch success wrapper `[result]`.
@@ -1601,6 +1591,23 @@ fn parse_block_no_result(payload: &[u8]) -> Result<u64, NetworkError> {
     }
 }
 
+/// Parse a `GetFuturePParams` MsgResult: `Maybe PParams`, an array of none or one.
+fn parse_future_pparams_result(payload: &[u8]) -> Result<Option<String>, NetworkError> {
+    let bad = |e: minicbor::decode::Error| protocol_err(format!("bad future parameters: {e}"));
+    let mut dec = minicbor::Decoder::new(payload);
+    strip_msg_result(&mut dec)?;
+    strip_hfc_wrapper(&mut dec)?;
+    match dec.array().map_err(bad)? {
+        Some(0) => Ok(None),
+        Some(1) => crate::pparams_json::last_pparams_json(&mut dec)
+            .map(Some)
+            .map_err(bad),
+        other => Err(protocol_err(format!(
+            "bad future parameters: a Maybe of {other:?}"
+        ))),
+    }
+}
+
 /// Parse a `GetEpochNo` MsgResult into a `u64`.
 fn parse_epoch_result(payload: &[u8]) -> Result<u64, NetworkError> {
     let mut dec = minicbor::Decoder::new(payload);
@@ -1640,7 +1647,7 @@ fn parse_protocol_params_cbor(payload: &[u8]) -> Result<String, NetworkError> {
     let mut decoder = minicbor::Decoder::new(payload);
     strip_msg_result(&mut decoder)?;
     strip_hfc_wrapper(&mut decoder)?;
-    crate::pparams_json::pparams_json(&mut decoder).map_err(|e| protocol_err(e.to_string()))
+    crate::pparams_json::last_pparams_json(&mut decoder).map_err(|e| protocol_err(e.to_string()))
 }
 
 // ── Transaction rejection decoding ───────────────────────────────────────
@@ -2499,6 +2506,27 @@ mod tests {
             &[0x82, 3, 0x81, 0],
         ] {
             assert!(parse_block_no_result(bad).is_err(), "{bad:02x?}");
+        }
+    }
+
+    #[test]
+    fn future_parameters_are_none_only_for_an_empty_maybe() {
+        let none = [0x82, 4, 0x81, 0x80];
+        assert_eq!(parse_future_pparams_result(&none).unwrap(), None);
+        let current = conway_pparams_reply();
+        let mut reply = vec![0x82, 4, 0x81, 0x81];
+        reply.extend_from_slice(&current[3..]);
+        assert_eq!(
+            parse_future_pparams_result(&reply).unwrap(),
+            Some(parse_protocol_params_cbor(&current).unwrap())
+        );
+        for bad in [
+            &reply[..reply.len() - 1],
+            &[0x82, 4, 0x81, 0x82, 0, 0],
+            &[0x82, 4, 0x81, 0x9f, 0xff],
+            &[0x82, 4, 0x81, 0x61, 0x78],
+        ] {
+            assert!(parse_future_pparams_result(bad).is_err());
         }
     }
 

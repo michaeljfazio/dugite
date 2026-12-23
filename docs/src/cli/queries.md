@@ -156,7 +156,7 @@ belongs to another network than the one given, is refused with exit code 1.
 
 ## Stake Pools
 
-List the IDs of all registered stake pools (use [Pool Parameters](#pool-parameters)
+List the IDs of all registered stake pools (use [Pool State](#pool-state)
 below for the pledge/cost/margin of a specific pool):
 
 ```bash
@@ -180,17 +180,38 @@ JSON output (default):
 ]
 ```
 
-## Pool Parameters
+## Pool State
 
-Query detailed parameters of one or more pools. `--stake-pool-id` takes `pool1...` or hex and
-can be repeated; `--all-stake-pools` asks for every pool. One of the two is required:
+Query the registered parameters of one or more pools, the parameters that take effect at the
+next epoch, and the epoch of retirement. `--stake-pool-id` takes `pool1...` or hex and can be
+repeated; `--all-stake-pools` asks for every pool. One of the two is required:
 
 ```bash
-dugite-cli query pool-params \
+dugite-cli query pool-state \
   --socket-path ./node.sock \
   --testnet-magic 2 \
   --stake-pool-id pool1abc...
 ```
+
+The output is cardano-cli's JSON, by pool ID in hex:
+
+```json
+{
+    "4444...": {
+        "futurePoolParams": null,
+        "poolParams": {
+            "spsCost": 170000000,
+            "spsDeposit": 500000000,
+            "spsMargin": 0.03,
+            "spsPledge": 1000000,
+            ...
+        },
+        "retiring": null
+    }
+}
+```
+
+`query pool-params` is the older name of the command and prints the same.
 
 ## Non-Myopic Member Rewards
 
@@ -239,24 +260,23 @@ Query the overall governance state:
 dugite-cli query gov-state --socket-path ./node.sock --testnet-magic 2
 ```
 
-Output is JSON by default (matching cardano-cli); pass `--output-text` for
-the human-readable summary shown below, or `--out-file` to write to a file.
-
-Output:
+The output is cardano-cli's JSON, with the fields `committee`, `constitution`,
+`currentPParams`, `futurePParams`, `nextRatifyState`, `previousPParams` and `proposals`.
+`--out-file` writes it to a file. `--output-text` prints a summary instead, which cardano-cli
+does not have:
 
 ```
 Governance State (Conway)
 ========================
-Treasury:         1234567890 ADA
-Registered DReps: 456
 Committee Members: 7
-Active Proposals: 12
+Constitution:     ipfs://bafkrei...
+Active Proposals: 2
 
 Proposals:
-Type                 TxId     Yes     No  Abstain
-----------------------------------------------------
-InfoAction           a1b2c3#0    42     3        5
-TreasuryWithdrawals  d4e5f6#1    28    12        8
+Type                 TxId             Deposit (ADA) Proposed  Expires
+--------------------------------------------------------------------
+InfoAction           a1b2c3d4#0              100000      742      748
+TreasuryWithdrawals  d4e5f6a7#1              100000      743      749
 ```
 
 ## DRep State (Conway)
@@ -411,24 +431,15 @@ Output:
 
 ## Ratification State (Conway)
 
-Query the ratification state (enacted/expired proposals from the most recent epoch transition):
+Query what the next epoch boundary enacts and removes, by the votes counted so far:
 
 ```bash
 dugite-cli query ratify-state --socket-path ./node.sock --testnet-magic 2
 ```
 
-Output:
-
-```
-Ratification State
-==================
-Enacted proposals: 1
-  a1b2c3d4e5f6...#0
-Expired proposals: 2
-  d4e5f6a7b8c9...#1
-  e5f6a7b8c9d0...#0
-Delayed:           false
-```
+The output is cardano-cli's JSON: the proposals in `enactedGovActions`, the IDs of the expired
+ones in `expiredGovActions`, the state after enactment in `nextEnactState`, and
+`ratificationDelayed`.
 
 ## Governance Proposals (Conway)
 
@@ -447,11 +458,13 @@ dugite-cli query proposals \
   --governance-action-index 0
 ```
 
+The output is cardano-cli's JSON, a list of the proposals with their votes.
+
 | Flag | Description |
 |------|-------------|
 | `--all-proposals` | Return all proposals (default) |
-| `--governance-action-tx-id` | Filter by governance action tx ID |
-| `--governance-action-index` | Filter by governance action index (requires `--governance-action-tx-id`) |
+| `--governance-action-tx-id` | Transaction ID of one proposal (requires `--governance-action-index`) |
+| `--governance-action-index` | Its index in the transaction (requires `--governance-action-tx-id`) |
 | `--out-file` | Optional output file. Default is stdout |
 
 ## Slot Number
