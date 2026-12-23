@@ -2369,13 +2369,23 @@ impl QueryCmd {
                 // slotInEpoch, slotsToEpochEnd or syncProgress. (cardano-cli appends
                 // `show PastHorizonException` to the line, a Haskell record this client
                 // cannot reproduce; the slot stands in for it.)
-                let mut fields: Vec<String> = vec![format!("\"block\": {block_no}")];
+                //
+                // At Origin the tip is `ChainTipAtGenesis` (`GetChainPoint` answers `[]`), which
+                // has no block, hash or slot; the epoch is that of slot 0. A query that fails
+                // ends the command, here and in cardano-cli.
+                let at_origin = tip.hash.is_empty();
+                let mut fields: Vec<String> = Vec::new();
+                if !at_origin {
+                    fields.push(format!("\"block\": {block_no}"));
+                }
                 match slot_to_epoch(&history, tip.slot) {
                     Some((epoch, slot_in_epoch, slots_to_epoch_end)) => {
                         fields.push(format!("\"epoch\": {epoch}"));
                         fields.push(format!("\"era\": \"{era_str}\""));
-                        fields.push(format!("\"hash\": \"{hash_hex}\""));
-                        fields.push(format!("\"slot\": {}", tip.slot));
+                        if !at_origin {
+                            fields.push(format!("\"hash\": \"{hash_hex}\""));
+                            fields.push(format!("\"slot\": {}", tip.slot));
+                        }
                         fields.push(format!("\"slotInEpoch\": {slot_in_epoch}"));
                         fields.push(format!("\"slotsToEpochEnd\": {slots_to_epoch_end}"));
                         // Any failure of the sync progress only warns (Run.hs L291-294);

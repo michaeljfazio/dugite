@@ -184,6 +184,31 @@ fn query_tip_warns_and_omits_sync_progress_for_a_clock_before_system_start() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("DUGITE_CLI_NOW_UNIX_SECS"));
 }
 
+/// At Origin (`GetChainPoint` answers `[]`, `GetChainBlockNo` `[0]`) there is no block, hash or
+/// slot to print. The names and values are what cardano-cli 11.7.0.0 printed for these replies,
+/// less `syncProgress`, which depends on the clock.
+#[test]
+fn query_tip_at_origin_has_no_block_hash_or_slot() {
+    let (json, asked) = query_tip("origin", 1_700_000_000);
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    let mut fields = json.as_object().unwrap().clone();
+    assert_eq!(fields.remove("syncProgress").unwrap(), "0.00");
+    let expected =
+        serde_json::json!({"epoch": 0, "era": "Conway", "slotInEpoch": 0, "slotsToEpochEnd": 400});
+    assert_eq!(serde_json::Value::Object(fields), expected);
+}
+
+/// cardano-cli prints nothing and exits 1 when the reply to any of its five queries is missing
+/// or does not decode; only an epoch past the horizon and the sync progress are optional.
+#[test]
+fn query_tip_fails_when_a_reply_does_not_decode() {
+    for scenario in ["undecodable_block_no", "undecodable_history"] {
+        let (output, _) = run_tip(scenario, "1700000000");
+        assert_eq!(output.status.code(), Some(1), "{scenario}");
+        assert!(output.stdout.is_empty(), "{scenario}");
+    }
+}
+
 /// A tip slot past the era history's horizon (Run.hs L265-277): one stderr warning
 /// "Epoch unavailable: Past horizon: ..." and only block, hash and slot on stdout.
 #[test]
