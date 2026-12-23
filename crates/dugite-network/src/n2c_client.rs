@@ -745,18 +745,16 @@ impl N2CClient {
             .await
     }
 
-    /// Query protocol state (`DebugProtocolState` -- Shelley query tag 8).
+    /// Query the genesis configuration (`GetGenesisConfig` -- Shelley query tag 11).
     ///
-    /// Returns raw MsgResult CBOR payload.
-    pub async fn query_protocol_state(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(8).await
+    /// Returns the raw MsgResult CBOR payload: `CompactGenesis`, `array(15)`.
+    pub async fn query_genesis_config(&mut self) -> Result<Vec<u8>, NetworkError> {
+        self.send_shelley_query(11).await
     }
 
     /// Query consensus chain-dependent state (`DebugChainDepState` -- Shelley query tag 13).
     ///
     /// Returns the PraosState CBOR (nonces, opcert counters, last slot).
-    /// This is much smaller than `query_protocol_state()` (tag 8) which returns the
-    /// full debug ledger state.
     pub async fn query_chain_dep_state(&mut self) -> Result<Vec<u8>, NetworkError> {
         self.send_shelley_query(13).await
     }
