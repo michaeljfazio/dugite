@@ -43,9 +43,7 @@ fn handler(on_walk: impl Fn() + Send + Sync + 'static, max_running: usize) -> Pe
 
 /// A handler whose whole-set queries each say that they have begun and then wait for one
 /// release.
-fn stuck_handler(
-    max_running: usize,
-) -> (PerQueryHandler, mpsc::Receiver<()>, mpsc::Sender<()>) {
+fn stuck_handler(max_running: usize) -> (PerQueryHandler, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (begun_tx, begun_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let (begun_tx, release_rx) = (Mutex::new(begun_tx), Mutex::new(release_rx));
@@ -120,7 +118,9 @@ async fn a_query_whose_client_left_still_counts_as_running() {
     // One for each query.
     release.send(()).unwrap();
     release.send(()).unwrap();
-    begun.recv_timeout(LONG).expect("the second query has begun");
+    begun
+        .recv_timeout(LONG)
+        .expect("the second query has begun");
     let answer = answer.recv_timeout(LONG).unwrap();
     assert!(answer.is_ok(), "{answer:?}");
 }
@@ -136,7 +136,9 @@ async fn a_panic_in_a_query_is_an_error_of_that_query() {
     };
     let handler = Arc::new(handler(on_walk, 1));
     let (_task, answer) = ask(&handler);
-    let answer = answer.recv_timeout(LONG).expect("an answer, not a dead task");
+    let answer = answer
+        .recv_timeout(LONG)
+        .expect("an answer, not a dead task");
     assert!(
         answer.as_ref().is_err_and(|e| e.contains("panicked")),
         "{answer:?}"
@@ -261,15 +263,15 @@ fn only_queries_of_constant_cost_go_without_a_permit() {
         [&[0x82, 0x00, 0x82, 0x00, 0x82, 0x06][..], query].concat()
     }
     let constant = [
-        vec![0x81, 0x01],                         // GetSystemStart
-        vec![0x81, 0x02],                         // GetChainBlockNo
-        CHAIN_POINT.to_vec(),                     // GetChainPoint
-        vec![0x82, 0x00, 0x82, 0x02, 0x81, 0x00], // GetInterpreter
-        vec![0x82, 0x00, 0x82, 0x02, 0x81, 0x01], // GetCurrentEra
+        vec![0x81, 0x01],                               // GetSystemStart
+        vec![0x81, 0x02],                               // GetChainBlockNo
+        CHAIN_POINT.to_vec(),                           // GetChainPoint
+        vec![0x82, 0x00, 0x82, 0x02, 0x81, 0x00],       // GetInterpreter
+        vec![0x82, 0x00, 0x82, 0x02, 0x81, 0x01],       // GetCurrentEra
         vec![0x82, 0x00, 0x83, 0x01, 0x81, 0x00, 0x06], // GetEraStart
-        conway(&[0x81, 0x00]),                    // GetLedgerTip
-        conway(&[0x81, 0x01]),                    // GetEpochNo
-        conway(&[0x81, 0x03]),                    // GetCurrentPParams
+        conway(&[0x81, 0x00]),                          // GetLedgerTip
+        conway(&[0x81, 0x01]),                          // GetEpochNo
+        conway(&[0x81, 0x03]),                          // GetCurrentPParams
     ];
     for query in constant {
         assert!(has_constant_cost(&query), "{query:02x?}");

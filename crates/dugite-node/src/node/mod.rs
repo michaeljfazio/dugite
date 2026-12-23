@@ -3720,6 +3720,7 @@ impl Node {
             // #1068: the volatile window is what makes a pinned UTxO view
             // reconstructible without copying the whole set.
             ledger_seq: ledger_seq.clone(),
+            abandoned: Arc::default(),
         }));
         qh.set_chain_db(chain_db.clone());
         qh.set_max_running_queries(args.config.max_n2c_connections);
@@ -15783,8 +15784,6 @@ mod clean_exit_tests;
 #[cfg(test)]
 mod client_error_tests;
 #[cfg(test)]
-mod local_query_tests;
-#[cfg(test)]
 mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
 mod config_envelope_startup_tests;
@@ -15888,6 +15887,8 @@ mod ledger_behind_watchdog_tests;
 mod ledger_seq_undo_tests;
 #[cfg(test)]
 mod linked_task_tests;
+#[cfg(test)]
+mod local_query_tests;
 #[cfg(test)]
 mod local_root_duplex_tests;
 #[cfg(test)]
@@ -19609,6 +19610,7 @@ mod tests {
         let provider = Arc::new(serve::LedgerUtxoProvider {
             ledger: Arc::new(RwLock::new(ledger)),
             ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
         });
 
         let dir = tempfile::tempdir().unwrap();

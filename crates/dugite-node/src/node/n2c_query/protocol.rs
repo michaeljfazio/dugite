@@ -1234,8 +1234,7 @@ mod tests {
         ]
         .concat();
         for abandoned in [false, true] {
-            let handler =
-                QueryHandler::new(11).abandoned_by(Arc::new(AtomicBool::new(abandoned)));
+            let handler = QueryHandler::new(11).abandoned_by(Arc::new(AtomicBool::new(abandoned)));
             let answer = dugite_network::QueryHandler::handle_query(&handler, &state, &query);
             assert_eq!(answer.is_err(), abandoned, "{answer:?}");
         }
