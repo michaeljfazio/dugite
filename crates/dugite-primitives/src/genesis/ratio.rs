@@ -112,6 +112,35 @@ pub fn parse_bounded_ratio_word64(
     }
 }
 
+/// A JSON object of which, as in cardano-node 11.2.4, the first of two equal keys counts:
+/// cardano-cli 11.7.0.0 reads `{"numerator":1,"numerator":3,"denominator":20}` as 0.05.
+struct FirstOfEachKey(HashMap<String, Box<serde_json::value::RawValue>>);
+
+impl<'de> Deserialize<'de> for FirstOfEachKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = FirstOfEachKey;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut fields = HashMap::new();
+                while let Some((key, value)) = map.next_entry()? {
+                    fields.entry(key).or_insert(value);
+                }
+                Ok(FirstOfEachKey(fields))
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
 /// The object spelling: aeson's `FromJSON (Ratio Integer)`
 ///
 /// ```haskell
@@ -130,7 +159,7 @@ fn parse_bounded_ratio_object(
     text: &str,
     bounds: RatioBounds,
 ) -> std::result::Result<AlonzoRational, String> {
-    let fields: HashMap<String, Box<serde_json::value::RawValue>> =
+    let FirstOfEachKey(fields) =
         serde_json::from_str(text).map_err(|e| format!("Rational object: {e}"))?;
     let field = |name: &str| -> std::result::Result<BigInt, String> {
         let raw = fields
@@ -140,7 +169,7 @@ fn parse_bounded_ratio_object(
         let d = ExactDecimal::parse(raw)
             .ok_or_else(|| format!("Rational {name}: expected Number, got {raw}"))?;
         // `withBoundedScientific_`: the exponent as parsed, before normalising.
-        if d.exp10.abs() > 1024 {
+        if d.exp10.unsigned_abs() > 1024 {
             return Err(format!(
                 "Rational {name}: found a number with exponent {}, but it must not be \
                  greater than 1024 or less than -1024",
@@ -228,7 +257,12 @@ struct ExactDecimal {
 impl ExactDecimal {
     /// Parse JSON number text (`-? int (. frac)? ([eE] [+-]? digits)?`). The
     /// exponent is `exp - len(frac)`, as aeson's parser builds the
-    /// `Scientific`. `None` for anything else, or an exponent beyond `i64`.
+    /// `Scientific`. `None` for anything else.
+    ///
+    /// The exponent is an `Int` there and wraps around: cardano-node 11.2.4 is built with
+    /// aeson 2.2.5.1 (`Data/Aeson/Decoding/ByteString.hs`, `go_sci_pos` and `go_sci_neg`:
+    /// `fromInteger`, then `+` or `-`), and cardano-cli 11.7.0.0 reads
+    /// `5e18446744073709551614` as 0.05. aeson refuses such an exponent from 2.3.3.0 on.
     fn parse(s: &str) -> Option<Self> {
         let (negative, rest) = match s.strip_prefix('-') {
             Some(r) => (true, r),
@@ -236,8 +270,17 @@ impl ExactDecimal {
         };
         let (mantissa, exp) = match rest.split_once(['e', 'E']) {
             Some((m, e)) => {
-                let e = e.strip_prefix('+').unwrap_or(e);
-                (m, e.parse::<i64>().ok()?)
+                let (minus, digits) = match e.strip_prefix('-') {
+                    Some(digits) => (true, digits),
+                    None => (false, e.strip_prefix('+').unwrap_or(e)),
+                };
+                if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let exp = digits.bytes().fold(0i64, |exp, c| {
+                    exp.wrapping_mul(10).wrapping_add(i64::from(c - b'0'))
+                });
+                (m, if minus { exp.wrapping_neg() } else { exp })
             }
             None => (rest, 0),
         };
@@ -251,7 +294,7 @@ impl ExactDecimal {
         }
         let digits = format!("{int_part}{frac_part}");
         let coeff = BigUint::parse_bytes(digits.as_bytes(), 10)?;
-        let exp10 = exp.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+        let exp10 = exp.wrapping_sub(i64::try_from(frac_part.len()).ok()?);
         Some(ExactDecimal {
             negative,
             coeff,
@@ -270,7 +313,7 @@ impl ExactDecimal {
         let ten = BigUint::from(10u8);
         while (&self.coeff % &ten) == BigUint::ZERO {
             self.coeff /= &ten;
-            self.exp10 = self.exp10.saturating_add(1);
+            self.exp10 = self.exp10.wrapping_add(1);
         }
         self
     }
@@ -299,5 +342,154 @@ impl AlonzoRational {
 
     pub fn denominator(&self) -> u64 {
         self.denominator
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An `activeSlotsCoeff`: a `PositiveUnitInterval`.
+    fn ratio(text: &str) -> Option<(u64, u64)> {
+        let read = parse_bounded_ratio_word64(text, RatioBounds::PositiveUnit).ok()?;
+        Some((read.numerator(), read.denominator()))
+    }
+
+    #[test]
+    fn exact_ratio_reads_the_genesis_text() {
+        assert_eq!(ratio("0.05"), Some((1, 20)));
+        assert_eq!(ratio("5e-2"), Some((1, 20)));
+        assert_eq!(ratio("1"), Some((1, 1)));
+        assert_eq!(ratio("0.5"), Some((1, 2)));
+        assert_eq!(ratio(r#"{"numerator": 2, "denominator": 6}"#), Some((1, 3)));
+        // More than six significant decimals, and 17 digits an f64 cannot hold, are exact.
+        assert_eq!(ratio("0.0500001"), Some((500_001, 10_000_000)));
+        assert_eq!(
+            ratio("0.30000000000000001"),
+            Some((30_000_000_000_000_001, 100_000_000_000_000_000))
+        );
+        // Integral-float object fields are Integers to aeson.
+        assert_eq!(
+            ratio(r#"{"numerator": 1.0, "denominator": 2e1}"#),
+            Some((1, 20))
+        );
+        assert_eq!(ratio(r#"{"numerator": 1, "denominator": 0}"#), None);
+        // PositiveUnitInterval bounds: (0, 1].
+        assert_eq!(ratio("1.5"), None);
+        assert_eq!(ratio(r#"{"numerator": 4, "denominator": 3}"#), None);
+        assert_eq!(
+            ratio("0.0000000000000000001"),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        assert_eq!(ratio("0.00000000000000000001"), None);
+        assert_eq!(ratio("0"), None);
+        assert_eq!(ratio("-0.05"), None);
+        assert_eq!(ratio("abc"), None);
+    }
+
+    /// The parser holds the bounds Haskell's `FromJSON (BoundedRatio b Word64)` holds
+    /// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463): it agrees with the node on spellings
+    /// whose text is far longer than the value, and refuses huge exponents and digit strings
+    /// without building a number of that size.
+    #[test]
+    fn exact_ratio_is_bounded_like_the_haskell_parser() {
+        // `normalize` first: trailing zeros of any length are not precision.
+        let long_zeros = format!("0.05{}", "0".repeat(10_000));
+        assert_eq!(ratio(&long_zeros), Some((1, 20)));
+        assert_eq!(
+            ratio(&format!("5{}e-10002", "0".repeat(10_000))),
+            Some((1, 20))
+        );
+        assert_eq!(ratio("0.0500000000000000000000"), Some((1, 20)));
+        // "too precise": 20 decimal places after normalising.
+        assert_eq!(ratio("1e-20"), None);
+        assert_eq!(ratio("1e-19"), Some((1, 10_000_000_000_000_000_000)));
+        // Huge exponents: not computed. They wrap around, see below.
+        assert_eq!(ratio("5e-9223372036854775807"), None);
+        assert_eq!(ratio("5e9223372036854775807"), None);
+        assert_eq!(ratio("5e-99999999999999999999"), None);
+        assert_eq!(ratio("1e19"), None);
+        // A long significant digit string is above 1.
+        assert_eq!(ratio(&format!("0.{}", "1".repeat(10_000))), None);
+        assert_eq!(ratio(&"9".repeat(10_000)), None);
+        // Object spelling: integral fields beyond u128 that reduce into Word64 are accepted, as
+        // aeson reads `Integer`s; an exponent past +-1024 is refused.
+        assert_eq!(
+            ratio(r#"{"numerator": 1e40, "denominator": 2e40}"#),
+            Some((1, 2))
+        );
+        assert_eq!(
+            ratio(r#"{"numerator": 1e1024, "denominator": 2e1024}"#),
+            Some((1, 2))
+        );
+        assert_eq!(
+            ratio(r#"{"numerator": 1e1025, "denominator": 2e1025}"#),
+            None
+        );
+        assert_eq!(
+            ratio(r#"{"numerator": -1, "denominator": -20}"#),
+            Some((1, 20))
+        );
+        assert_eq!(ratio(r#"{"numerator": -1, "denominator": 20}"#), None);
+        assert_eq!(ratio(r#"{"numerator": 0.5, "denominator": 1}"#), None);
+        // Reduced terms beyond Word64 are "outside of bounds".
+        assert_eq!(
+            ratio(r#"{"numerator": 1, "denominator": 18446744073709551617}"#),
+            None
+        );
+        // The `PositiveUnitInterval` floor `1 % 10^19` (`positiveIntervalEpsilon`), reachable
+        // only through the object spelling: the floor itself loads, one denominator past it
+        // (still a Word64) is "outside of bounds".
+        assert_eq!(
+            ratio(r#"{"numerator": 1, "denominator": 10000000000000000000}"#),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        assert_eq!(
+            ratio(r#"{"numerator": 1, "denominator": 10000000000000000001}"#),
+            None
+        );
+    }
+
+    /// As cardano-cli 11.7.0.0 (of cardano-node 11.2.4) reads the `activeSlotsCoeff` of
+    /// `genesis create`.
+    #[test]
+    fn the_first_of_two_equal_keys_counts() {
+        assert_eq!(
+            ratio(r#"{"numerator": 1, "numerator": 3, "denominator": 20}"#),
+            Some((1, 20))
+        );
+    }
+
+    /// What cardano-cli 11.7.0.0 (of cardano-node 11.2.4) does with these as the
+    /// `activeSlotsCoeff` of `genesis create`; the last three are no JSON numbers.
+    #[test]
+    fn an_exponent_beyond_64_bits_wraps_around_as_in_cardano_node() {
+        for text in [
+            "5e18446744073709551614",
+            "5e-18446744073709551618",
+            "0.5e18446744073709551615",
+            "50e18446744073709551613",
+            "5e36893488147419103230",
+            r#"{"numerator": 1e18446744073709551616, "denominator": 20}"#,
+            r#"{"numerator": 1, "denominator": 2e18446744073709551617}"#,
+        ] {
+            assert_eq!(ratio(text), Some((1, 20)), "{text}");
+        }
+        for text in [
+            "5e-18446744073709551614",
+            "5e9223372036854775807",
+            "5e9223372036854775808",
+            "5e9223372036854775809",
+            "5e-9223372036854775807",
+            "5e-99999999999999999999",
+            "5e",
+            "5e+",
+            "5e+-2",
+        ] {
+            assert_eq!(ratio(text), None, "{text}");
+        }
+        // The smallest exponent has no absolute value.
+        let smallest = r#"{"numerator": 1e9223372036854775808, "denominator": 20}"#;
+        assert_eq!(ratio(smallest), None);
     }
 }
