@@ -330,6 +330,7 @@ mod tests {
             treasury_value: None,
             donation: None,
             sub_transactions: vec![],
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),

@@ -837,6 +837,12 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     if emit_account_balance_intervals {
         count += 1;
     }
+    // Dijkstra TxBody key 27: starting_account_balance_intervals. `Omit null`, as key 26.
+    let emit_starting_account_balance_intervals =
+        era >= Era::Dijkstra && !body.starting_account_balance_intervals.is_empty();
+    if emit_starting_account_balance_intervals {
+        count += 1;
+    }
     // Dijkstra TxBody key 25: direct_deposits (issue #475 Phase 3.4).
     // Same `Omit null` discipline as key 23/26: only emitted on Dijkstra+
     // bodies that carry a non-empty deposit map. Wire-symmetric with
@@ -1122,6 +1128,25 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
             buf.extend(encode_account_balance_interval(iv));
         }
         encode_map_close(&mut buf, body.account_balance_intervals.len());
+    }
+
+    // 27: starting_account_balance_intervals (Dijkstra+), the same map as key 26 and the last
+    // key the reference writes (`Dijkstra/TxBody.hs` L519-520).
+    if emit_starting_account_balance_intervals {
+        buf.extend(encode_uint(27));
+        buf.extend(encode_map_open(
+            body.starting_account_balance_intervals.len(),
+        ));
+        for (acct, iv) in super::ledger_order::account_pairs_in_ledger_order(
+            &body.starting_account_balance_intervals,
+        )
+        .into_iter()
+        .map(|p| (&p.0, &p.1))
+        {
+            buf.extend(encode_bytes(acct));
+            buf.extend(encode_account_balance_interval(iv));
+        }
+        encode_map_close(&mut buf, body.starting_account_balance_intervals.len());
     }
 
     buf
@@ -1541,6 +1566,7 @@ mod tests {
             treasury_value: None,
             donation: None,
             sub_transactions: vec![],
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: vec![],

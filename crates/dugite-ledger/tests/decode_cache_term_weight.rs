@@ -220,6 +220,7 @@ fn tx_with_ref_script(script: Vec<u8>, salt: u32) -> Transaction {
             treasury_value: None,
             donation: None,
             sub_transactions: vec![],
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),

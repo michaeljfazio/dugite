@@ -115,6 +115,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("SubTransaction", "direct_deposits", "reward-account keys of a map: the item's own value"),
     ("SubTransaction", "withdrawals", "reward-account keys of a map: the item's own value"),
     ("TransactionBody", "account_balance_intervals", "reward-account keys of a map: the item's own value"),
+    ("TransactionBody", "starting_account_balance_intervals", "reward-account keys of a map: the item's own value"),
     ("TransactionBody", "direct_deposits", "reward-account keys of a map: the item's own value"),
     ("TransactionBody", "withdrawals", "reward-account keys of a map: the item's own value"),
     ("ByronAddressPayload", "root", "opaque input re-emitted verbatim by the address encoder (see the `attributes` entry)"),
