@@ -5659,6 +5659,10 @@ pub(crate) async fn chainsync_client_task(
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
 
+                        // `idlingStop` is the first thing `Client.hs` does with a message
+                        // (L1455, L1464).
+                        peer_state.on_message_received();
+
                         // Jumps come before the checks too, and go no further than the
                         // headers that passed them (`rollForward`, `Client.hs`
                         // L1502). While this header waits for our ledger, the ledger
@@ -6226,6 +6230,7 @@ pub(crate) async fn chainsync_client_task(
                         // LoP: rollbacks also resume the leak (Haskell
                         // recvMsgRollBackward: idlingStop >> lbResume).
                         lop_bucket.resume(std::time::Instant::now());
+                        peer_state.on_message_received();
 
                         let prim_point = from_codec_point(&point);
 

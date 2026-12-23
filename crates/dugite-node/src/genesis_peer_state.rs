@@ -238,6 +238,12 @@ impl PeerChainState {
         (fragment, idling, *latest_slot)
     }
 
+    /// `idlingStop`: the peer sent a header or a rollback (`Client.hs` L1455 and
+    /// L1464), before anything else is done with it.
+    pub fn on_message_received(&self) {
+        self.idling.store(false, Ordering::Release);
+    }
+
     /// A header has arrived (`idlingStop`, `setLatestSlot`, `ChainSync/Client.hs` L1455,
     /// L1503). It joins the fragment only once it has passed its checks
     /// ([`Self::on_roll_forward`]), which can take until our ledger has caught up; the
