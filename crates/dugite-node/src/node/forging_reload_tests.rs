@@ -187,6 +187,27 @@ async fn a_reload_starts_a_standby_producer() {
         .expect("the standby forges after the reload");
 }
 
+/// A VRF key file that other users can read refuses the start, but not a reload.
+/// cardano-node 11.2.4 calls `checkVRFFilePermissions` once, in `runNode` (`Run.hs`
+/// L208-209). A SIGHUP goes through `mkConsensusProtocol` only (`updateBlockForging`),
+/// and `readLeaderCredentials` (`Protocol/Shelley.hs` L157-207) looks at no permission.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_accepts_a_vrf_key_that_others_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    for standby in [false, true] {
+        let (h, _, paths) = node_with_files(standby).await;
+        std::fs::set_permissions(&paths.vrf, PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(
+            crate::forge::check_vrf_key_permissions(&paths.vrf).is_err(),
+            "the start is refused"
+        );
+        let update = h.node.forging_reloader().reload().await;
+        assert_eq!(update, ForgingUpdate::Enabled, "standby: {standby}");
+        assert!(h.node.forging.is_enabled());
+    }
+}
+
 /// Every failure but a missing credential file leaves forging as it was, on or
 /// off (`BlockForgingUpdateError`). The files are read VRF key, certificate, KES
 /// key, and genesis before all three, and the first failure decides.
