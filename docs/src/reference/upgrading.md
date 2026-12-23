@@ -464,6 +464,8 @@ output needs a change:
 - `ratify-state` prints JSON instead of text, and `pool-params` the same JSON as `pool-state`.
 - `spo-stake-distribution` prints a list of `[pool, stake, DRep of its reward account or null]`
   instead of an object from the pool to its stake.
+- `ledger-peer-snapshot` prints the pools with their stake and relays instead of the reply in hex, and
+  refuses a reply that cardano-cli refuses.
 - `proposals` needs `--governance-action-tx-id` and `--governance-action-index` together.
 
 **The `governance` commands refuse hashes of a wrong length**, and half of a pair: an anchor needs its

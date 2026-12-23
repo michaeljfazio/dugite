@@ -148,6 +148,11 @@ impl MuxChannel {
         Ok(())
     }
 
+    /// Whether the peer has sent something that no message read so far holds.
+    pub fn has_unread(&self) -> bool {
+        !self.reassembly_buf.is_empty() || !self.ingress_rx.is_empty()
+    }
+
     /// Wait until the connection is closed. What the peer has sent stays unread.
     /// Cancel-safe.
     pub async fn closed(&self) {
@@ -360,6 +365,7 @@ mod tests {
 
         let received = channel.recv().await.unwrap();
         assert_eq!(received, vec![0x82, 0x01, 0x02]);
+        assert!(!channel.has_unread());
     }
 
     /// A message that is begun in one run and ends in the next is found, and so is the one
@@ -417,9 +423,13 @@ mod tests {
 
         let msg1 = channel.recv().await.unwrap();
         assert_eq!(msg1, vec![0x81, 0x01]);
+        assert!(channel.has_unread());
 
         let msg2 = channel.recv().await.unwrap();
         assert_eq!(msg2, vec![0x81, 0x02]);
+        assert!(!channel.has_unread());
+        ingress_tx.send(Bytes::from(vec![0x81])).await.unwrap();
+        assert!(channel.has_unread(), "a chunk still in the queue");
     }
 
     /// What one run leaves, read and unread, is there for the next.

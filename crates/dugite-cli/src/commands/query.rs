@@ -8,7 +8,7 @@ use super::friendly::{json_value, json_yaml};
 use super::tx_metadata::{parse_json, Json};
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
-    leadership, ledger_json, pool_state, stake_address_info, utxo_output,
+    leadership, ledger_json, ledger_peers, pool_state, stake_address_info, utxo_output,
 };
 
 #[derive(Args, Debug)]
@@ -25,6 +25,15 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[command(flatten)]
         network: QueryNode,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query UTxOs at an address or by specific transaction input(s).
     ///
@@ -189,6 +198,8 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[command(flatten)]
         network: QueryNode,
+        #[command(flatten)]
+        members: CommitteeMembers,
         /// Format output as JSON (default).
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
@@ -487,6 +498,10 @@ enum QuerySubcommand {
         out_file: Option<PathBuf>,
         #[command(flatten)]
         network: QueryNode,
+        /// Write the CBOR of the node's `NewEpochState` as it is, as cardano-cli does. Without it, the
+        /// whole reply is written, to stdout in hex.
+        #[arg(long)]
+        output_text: bool,
     },
     /// Query the protocol state: the epoch's nonces and the operational certificate counters.
     ///
@@ -1022,31 +1037,20 @@ pub(super) fn ratio_to_f64(n: u64, d: u64) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    // Scale `n` up so the integer quotient carries at least 64 significant bits, keep the
-    // remainder as a sticky bit, and round that quotient to 53 bits.
-    let shift = 64u32;
+    // With the top bit of the numerator set, the quotient has 63 bits or more, however
+    // small the ratio is; the remainder only breaks a tie.
+    let shift = 64 + n.leading_zeros();
     let num = u128::from(n) << shift;
     let den = u128::from(d);
-    let mut q = num / den;
-    let sticky = !num.is_multiple_of(den);
-    let bits = 128 - q.leading_zeros();
-    let drop = bits.saturating_sub(53);
-    let mut sticky = sticky;
-    let mut mant = q;
-    let mut e = -(shift as i32);
-    if drop > 0 {
-        let rest = q & ((1u128 << drop) - 1);
-        let half = 1u128 << (drop - 1);
-        mant = q >> drop;
-        let round_up = rest > half || (rest == half && (sticky || mant & 1 == 1));
-        if round_up {
-            mant += 1;
-        }
-        e += drop as i32;
-        sticky = false;
+    let q = num / den;
+    let drop = 128 - q.leading_zeros() - 53;
+    let rest = q & ((1u128 << drop) - 1);
+    let half = 1u128 << (drop - 1);
+    let mut mant = q >> drop;
+    if rest > half || (rest == half && (!num.is_multiple_of(den) || mant & 1 == 1)) {
+        mant += 1;
     }
-    let _ = (&mut q, sticky);
-    (mant as f64) * 2f64.powi(e)
+    (mant as f64) * 2f64.powi(drop as i32 - shift as i32)
 }
 
 /// Haskell's `showEFloat (Just 3)`: the shortest decimal digits of the double, rounded
@@ -1299,6 +1303,108 @@ struct QueryNode {
     /// Query the state at the last block that the node cannot roll back.
     #[arg(long)]
     immutable_tip: bool,
+}
+
+/// The members that `committee-state` asks for. Every option can be repeated, and those of a group
+/// add up: a member has one of the cold credentials, one of the hot ones and one of the statuses.
+#[derive(clap::Args, Debug)]
+struct CommitteeMembers {
+    /// Cold key (hex).
+    #[arg(long, value_name = "STRING")]
+    cold_verification_key: Vec<String>,
+    /// File of a cold key.
+    #[arg(long, value_name = "FILEPATH")]
+    cold_verification_key_file: Vec<PathBuf>,
+    /// Hash of a cold key (hex).
+    #[arg(long, value_name = "STRING")]
+    cold_verification_key_hash: Vec<String>,
+    /// Hash of a cold script (hex).
+    #[arg(long, value_name = "HASH")]
+    cold_script_hash: Vec<String>,
+    /// Hot key (hex).
+    #[arg(long, value_name = "STRING")]
+    hot_key: Vec<String>,
+    /// File of a hot key.
+    #[arg(long, value_name = "FILEPATH")]
+    hot_key_file: Vec<PathBuf>,
+    /// Hash of a hot key (hex).
+    #[arg(long, value_name = "STRING")]
+    hot_key_hash: Vec<String>,
+    /// Hash of a hot script (hex).
+    #[arg(long, value_name = "HASH")]
+    hot_script_hash: Vec<String>,
+    /// Members whose vote counts.
+    #[arg(long, action = clap::ArgAction::Count)]
+    active: u8,
+    /// Members whose term has ended.
+    #[arg(long, action = clap::ArgAction::Count)]
+    expired: u8,
+    /// Hot credentials of an unknown cold credential.
+    #[arg(long, action = clap::ArgAction::Count)]
+    unrecognized: u8,
+}
+
+impl CommitteeMembers {
+    fn cold(&self) -> Result<Vec<(bool, [u8; 28])>> {
+        committee_credentials(
+            &key_file::CC_COLD,
+            "cold-verification-key",
+            &self.cold_verification_key,
+            &self.cold_verification_key_file,
+            &self.cold_verification_key_hash,
+            ("--cold-script-hash", self.cold_script_hash.as_slice()),
+        )
+    }
+
+    fn hot(&self) -> Result<Vec<(bool, [u8; 28])>> {
+        committee_credentials(
+            &key_file::CC_HOT,
+            "hot-key",
+            &self.hot_key,
+            &self.hot_key_file,
+            &self.hot_key_hash,
+            ("--hot-script-hash", self.hot_script_hash.as_slice()),
+        )
+    }
+
+    fn statuses(&self) -> Vec<u8> {
+        let given = [(0, self.active), (1, self.expired), (2, self.unrecognized)];
+        let given = given.into_iter().filter(|(_, count)| *count > 0);
+        given.map(|(status, _)| status).collect()
+    }
+}
+
+/// The credentials of one group, `(whether it is a script, hash)`. cardano-cli takes no bech32 here.
+fn committee_credentials(
+    kind: &key_file::KeyKind,
+    key_option: &str,
+    keys: &[String],
+    files: &[PathBuf],
+    hashes: &[String],
+    (script_option, scripts): (&str, &[String]),
+) -> Result<Vec<(bool, [u8; 28])>> {
+    let hash = |hash: Vec<u8>| -> Result<[u8; 28]> {
+        <[u8; 28]>::try_from(hash).map_err(|_| anyhow::anyhow!("a hash that is not 28 bytes"))
+    };
+    let mut credentials = Vec::new();
+    for key in keys {
+        hex::decode(key).map_err(|e| anyhow::anyhow!("--{key_option} takes a key in hex: {e}"))?;
+        credentials.push((false, hash(kind.parse_hash(key)?.to_vec())?));
+    }
+    for file in files {
+        credentials.push((false, hash(kind.read_hash(file)?.to_vec())?));
+    }
+    for text in hashes {
+        let option = format!("--{key_option}-hash");
+        credentials.push((false, hash(key_file::parse_hash28(text, None, &option)?)?));
+    }
+    for text in scripts {
+        credentials.push((
+            true,
+            hash(key_file::parse_hash28(text, None, script_option)?)?,
+        ));
+    }
+    Ok(credentials)
 }
 
 /// [`connect_and_acquire`] at the tip that the command line asks for.
@@ -2226,6 +2332,9 @@ impl QueryCmd {
             QuerySubcommand::Tip {
                 socket_path,
                 network,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
                 let mut client = acquire_tip(&socket_path, &network).await?;
 
@@ -2284,20 +2393,20 @@ impl QueryCmd {
                 // has no block, hash or slot; the epoch is that of slot 0. A query that fails
                 // ends the command, here and in cardano-cli.
                 let at_origin = tip.hash.is_empty();
-                let mut fields: Vec<String> = Vec::new();
+                let mut fields = Vec::new();
                 if !at_origin {
-                    fields.push(format!("\"block\": {block_no}"));
+                    fields.push(("block", ledger_json::number(block_no)));
                 }
                 match slot_to_epoch(&history, tip.slot) {
                     Some((epoch, slot_in_epoch, slots_to_epoch_end)) => {
-                        fields.push(format!("\"epoch\": {epoch}"));
-                        fields.push(format!("\"era\": \"{era_str}\""));
+                        fields.push(("epoch", ledger_json::number(epoch)));
+                        fields.push(("era", ledger_json::string(era_str)));
                         if !at_origin {
-                            fields.push(format!("\"hash\": \"{hash_hex}\""));
-                            fields.push(format!("\"slot\": {}", tip.slot));
+                            fields.push(("hash", ledger_json::string(hash_hex)));
+                            fields.push(("slot", ledger_json::number(tip.slot)));
                         }
-                        fields.push(format!("\"slotInEpoch\": {slot_in_epoch}"));
-                        fields.push(format!("\"slotsToEpochEnd\": {slots_to_epoch_end}"));
+                        fields.push(("slotInEpoch", ledger_json::number(slot_in_epoch)));
+                        fields.push(("slotsToEpochEnd", ledger_json::number(slots_to_epoch_end)));
                         // Any failure of the sync progress only warns (Run.hs L291-294);
                         // the rest is still printed. `sb <= 0` (the clock at or before the
                         // system start) has no percentage here (cardano-cli prints 100.00
@@ -2307,7 +2416,10 @@ impl QueryCmd {
                             .and_then(|tip_rel| sync_progress(tip_rel, now_rel));
                         match progress {
                             Ok(progress) => {
-                                fields.push(format!("\"syncProgress\": \"{progress:.2}\""));
+                                fields.push((
+                                    "syncProgress",
+                                    ledger_json::string(format!("{progress:.2}")),
+                                ));
                             }
                             Err(e) => eprintln!("Warning: Sync progress unavailable: {e}"),
                         }
@@ -2318,14 +2430,15 @@ impl QueryCmd {
                              end of the era history",
                             tip.slot
                         );
-                        fields.push(format!("\"hash\": \"{hash_hex}\""));
-                        fields.push(format!("\"slot\": {}", tip.slot));
+                        fields.push(("hash", ledger_json::string(hash_hex)));
+                        fields.push(("slot", ledger_json::number(tip.slot)));
                     }
                 }
-                println!("{{");
-                println!("    {}", fields.join(",\n    "));
-                println!("}}");
-                Ok(())
+                let fields = fields
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), value));
+                let tip = Json::Object(fields.collect());
+                write_json(out_file.as_deref(), &tip, output_yaml)
             }
             QuerySubcommand::Utxo {
                 address,
@@ -2615,14 +2728,16 @@ impl QueryCmd {
             QuerySubcommand::CommitteeState {
                 socket_path,
                 network,
+                members,
                 output_json: _,
                 output_yaml,
                 out_file,
             } => {
+                let (cold, hot) = (members.cold()?, members.hot()?);
                 let mut client = acquire_tip(&socket_path, &network).await?;
 
                 let raw = client
-                    .query_committee_state()
+                    .query_committee_members(&cold, &hot, &members.statuses())
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query committee state: {e}"))?;
 
@@ -3129,6 +3244,7 @@ impl QueryCmd {
                 socket_path,
                 out_file,
                 network,
+                output_text,
             } => {
                 let mut client = acquire_tip(&socket_path, &network).await?;
 
@@ -3144,6 +3260,11 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
+                if output_text {
+                    let start = enter_msg_result(&raw)?.position();
+                    ledger_json::whole(enter_msg_result(&raw)?, |d| Ok(d.skip()?))?;
+                    return write_output(out_file.as_deref(), &raw[start..]);
+                }
                 if let Some(out) = out_file {
                     std::fs::write(&out, &raw)?;
                     println!("Ledger state written to: {}", out.display());
@@ -3332,37 +3453,17 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
                 let mut client = acquire_tip(&socket_path, &network).await?;
-                // V23+ shape: peerKind Some(false)=All, Some(true)=Big-only.
-                // A pre-V23 peer only ever understands the legacy no-peerKind
-                // request; negotiate on the client's own version so this
-                // command works against either.
-                let big_only = if client.version() >= 23 {
-                    Some(!all_ledger_peers)
-                } else {
-                    None
-                };
+                let version = client.version();
                 let raw = client
-                    .query_ledger_peer_snapshot(big_only)
+                    .query_ledger_peer_snapshot(Some(!all_ledger_peers))
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query ledger peer snapshot: {e}"))?;
                 release_and_done(&mut client).await;
-
-                // Report the raw payload as hex pending a full decoder for
-                // this response's own versioned shapes (V2 vs V23
-                // All/Big — see `dugite-node`'s
-                // `encode_ledger_peer_snapshot`/`_v23_big`/`_v23_all`).
-                let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                    "cborHex": hex::encode(&raw),
-                }))?;
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
-                }
-                Ok(())
+                let snapshot = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    ledger_peers::snapshot(d, all_ledger_peers, version)
+                })?;
+                write_json(out_file.as_deref(), &snapshot, output_yaml)
             }
             QuerySubcommand::PoolState {
                 all_stake_pools,
@@ -4323,19 +4424,36 @@ mod tests {
 
     #[test]
     fn ratio_to_f64_is_correctly_rounded() {
-        for (n, d) in [
-            (1u64, 3u64),
-            (u64::MAX - 1, u64::MAX),
-            (3, 45_000_000_000_000_001),
-            (45_000_000_000_000_000, 45_000_000_000_000_001),
-            (1, 1),
+        // What cardano-cli 11.7.0.0 printed (`ledger-peer-snapshot`), also where an operand
+        // is no exact double.
+        for (n, d, printed) in [
+            (1u64, 3u64, 0.3333333333333333),
+            (u64::MAX - 1, u64::MAX, 1.0),
+            (3, 45_000_000_000_000_001, 6.666666666666667e-17),
+            (45_000_000_000_000_000, 45_000_000_000_000_001, 1.0),
+            (
+                12_345_678_901,
+                45_000_000_000_000_000,
+                2.7434842002222223e-7,
+            ),
+            ((1 << 53) + 1, 1 << 54, 0.5),
+            ((1 << 54) + 3, 1 << 55, 0.5000000000000001),
+            ((1 << 63) + 1025, u64::MAX, 0.5000000000000001),
+            (1, u64::MAX, 5.421010862427522e-20),
+            (1, 1, 1.0),
         ] {
-            // Both operands of the division below fit a double exactly only when they are
-            // below 2^53; where they do not, compare against exact integer rounding.
-            let got = ratio_to_f64(n, d);
-            let exact = (n as u128 * (1u128 << 64)) / d as u128;
-            let lo = (exact as f64) / 2f64.powi(64);
-            assert!((got - lo).abs() <= got * 1e-15, "{n}/{d}: {got} vs {lo}");
+            assert_eq!(ratio_to_f64(n, d), printed, "{n}/{d}");
+        }
+        // Both operands are exact doubles here, so the division is the rounded ratio.
+        for (n, d) in [
+            (1u64, 40_000_000u64),
+            (1, 1_000_000),
+            (3, 7_000_000_000_000),
+            (1, (1 << 53) - 1),
+            ((1 << 53) - 1, 3),
+            ((1 << 53) - 1, (1 << 53) - 2),
+        ] {
+            assert_eq!(ratio_to_f64(n, d), n as f64 / d as f64, "{n}/{d}");
         }
     }
 
