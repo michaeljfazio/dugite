@@ -303,11 +303,8 @@ fn connect<F: std::future::Future<Output = ()> + Send + 'static>(
 /// The per-peer tasks on the node's own state.
 async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
     let mut lc = ConnectionLifecycleManager::new_for_test();
-    let view =
-        super::super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
     lc.chain_db = h.node.chain_db.clone();
-    lc.security_param = view.stability_window_3kf / 6;
-    lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
+    lc.security_param = h.node.ledger_state.read().await.stability_window_3kf / 6;
     lc.ledger_tip_slot_tx.send_replace(tip_slot);
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();

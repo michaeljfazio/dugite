@@ -365,38 +365,38 @@ pub(super) fn conway_wire_header(cbor: &[u8]) -> Vec<u8> {
     wire.into_writer()
 }
 
-/// The ChainSync client's own check (`eager_validate_header`), which runs from
-/// Conway on: the header of a lost slot with an output of any wrong length ends
-/// the session (an `Err` disconnects the peer) instead of being fetched.
-///
-/// The slots are in epoch 1: the hook skips a header no captured snapshot
-/// describes (`Ok(false)`), which is every header of epoch 0. A skip is not an
-/// answer here, so it fails the test.
+/// The ChainSync client's check: the header of a lost slot with an output of any wrong
+/// length is refused instead of being fetched. The slots are in epoch 1, whose stake is
+/// that of a snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn chainsync_refuses_a_header_for_a_lost_slot_with_a_wrong_sized_output() {
+    use super::header_shadow::Verdict;
+    use super::wire_header::WireHeader;
     let era = PRAOS[1];
     let (mut h, tip) = strict_node(era).await;
     let end_of_epoch_0 = EPOCH_LENGTH - 1;
     let won = slot_where(&mut h, era, end_of_epoch_0, 2, tip.1, true).await;
     let lost = slot_where(&mut h, era, end_of_epoch_0, 2, tip.1, false).await;
-    let view = super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
-    let judge = |slot: u64, cbor: &[u8]| -> Result<(), ConsensusError> {
-        let judged = super::sync::eager_validate_header(
-            &"127.0.0.1:3001".parse().unwrap(),
-            &conway_wire_header(cbor),
-            slot,
-            &h.node.consensus,
-            &view,
-            &mut Default::default(),
-        )?;
-        assert!(judged, "slot {slot}: the hook skipped the header");
-        Ok(())
+    let judge = async |cbor: &[u8]| -> Result<(), ConsensusError> {
+        let mut peer = super::header_shadow_tests::session(&h, &point(tip));
+        let header = WireHeader::read(&conway_wire_header(cbor), 0).expect("decodes");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let judged = peer.roll_forward(&header, &cancel, std::future::pending());
+        match judged.await.expect("the check ends") {
+            Verdict::Passed => Ok(()),
+            Verdict::Refused(refusal) => Err(refusal.error),
+            Verdict::LeftOut(why) => panic!("not judged: {why:?}"),
+        }
     };
 
     let honest = signed_block(&h, era, won, 2, tip.1, |_| {}).await;
-    judge(won, &honest).expect("control: the honest header of a won slot passes");
+    judge(&honest)
+        .await
+        .expect("control: the honest header of a won slot passes");
     let honest = signed_block(&h, era, lost, 2, tip.1, |_| {}).await;
-    let refused = judge(lost, &honest).expect_err("control: a lost slot is refused");
+    let refused = judge(&honest)
+        .await
+        .expect_err("control: a lost slot is refused");
     assert!(refused.to_string().contains("VRF leader eligibility"));
 
     let mut accepted = Accepted::default();
@@ -405,7 +405,7 @@ async fn chainsync_refuses_a_header_for_a_lost_slot_with_a_wrong_sized_output() 
             hd.vrf_result.output = vec![7; len];
         })
         .await;
-        accepted.judge(format!("ChainSync, output of {len}"), judge(lost, &cbor));
+        accepted.judge(format!("ChainSync, output of {len}"), judge(&cbor).await);
     }
     accepted.assert_none();
 }

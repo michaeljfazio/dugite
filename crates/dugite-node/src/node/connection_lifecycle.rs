@@ -856,16 +856,6 @@ pub struct CandidateChainState {
     /// `has_block` filter, so a few transiently-stale entries are never
     /// re-fetched.
     pub headers_since_prune: u32,
-    /// Per-peer eager-validation op-cert counter map (issue #654 P1.b).
-    ///
-    /// Updated by the per-peer eager-validation call at MsgRollForward
-    /// (`OuroborosPraos::validate_header_full_with_counters`). Per-peer
-    /// state isolation per #652 C1: the global authoritative
-    /// `OuroborosPraos.opcert_counters` is owned by the body-apply path
-    /// and never written here. Reset on MsgRollBackward (Phase 1
-    /// simplification of #652 C5 — full per-peer history rewind comes
-    /// in a follow-up phase).
-    pub eager_opcert_counters: std::collections::HashMap<dugite_primitives::hash::Hash28, u64>,
     /// Per-peer BlockFetch status (Haskell `PeerFetchStatus`).
     ///
     /// Tracks whether this peer is Ready, Busy (fetch in-flight), or
@@ -1571,24 +1561,14 @@ pub struct ConnectionLifecycleManager {
     /// BlockFetch asks for none meanwhile. The disk monitor sets it.
     ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
 
-    /// Lock-free read view of stable ledger state (#651 P2 / #652 P0).
-    /// Cloned into each chainsync task for forecast-horizon checks etc.
-    ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
-
-    /// Watch channel firing on every ledger tip advance (#654 — Phase 1
-    /// of the eager-validation back-pressure design). Cloned into each
-    /// chainsync task so its receive loop can park on
-    /// `tip_rx.changed().await` when an incoming header lies beyond the
-    /// forecast horizon, and wake exactly when the tip catches up.
+    /// Fires on every change of our own chain. Each ChainSync client has a receiver.
     ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
 
-    /// Read-only seed Praos engine cloned per-call inside each chainsync
-    /// task for eager per-peer header validation (issue #654 P1.b).
-    /// Per-peer mutation of opcert counters is isolated via
-    /// `validate_header_full_with_counters` (clone-and-swap).
+    /// The parameters of the header check and the checkpoints, for every ChainSync
+    /// client. Never written.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
 
-    /// The full check of each session's headers, run beside the enforced one.
+    /// The full check of each session's headers.
     header_shadow: Arc<super::header_shadow::HeaderShadow>,
 
     /// Byron epoch length in slots (needed for era-aware slot calculations).
@@ -1879,7 +1859,6 @@ impl ConnectionLifecycleManager {
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
-        ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
         ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
         consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
         header_shadow: Arc<super::header_shadow::HeaderShadow>,
@@ -1914,7 +1893,6 @@ impl ConnectionLifecycleManager {
             chain_db,
             ledger_can_reach_origin,
             ingestion_paused,
-            ledger_view,
             ledger_tip_slot_tx,
             consensus_seed,
             header_shadow,
@@ -3608,7 +3586,6 @@ impl ConnectionLifecycleManager {
         let candidate_chains = self.candidate_chains.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
         let chain_db = self.chain_db.clone();
-        let ledger_view = self.ledger_view.clone();
         let ledger_tip_rx = self.ledger_tip_slot_tx.subscribe();
         let consensus_seed = self.consensus_seed.clone();
         let header_shadow = self.header_shadow.clone();
@@ -3652,7 +3629,6 @@ impl ConnectionLifecycleManager {
                         addr,
                         candidate_chains.clone(),
                         chain_db,
-                        ledger_view,
                         ledger_tip_rx,
                         consensus_seed,
                         header_shadow,
@@ -5691,9 +5667,6 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
-            super::ledger_view::LedgerView::from_state(&ledger_state),
-        ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
@@ -5717,7 +5690,6 @@ impl ConnectionLifecycleManager {
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
             header_shadow,
@@ -5781,9 +5753,6 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
-            super::ledger_view::LedgerView::from_state(&ledger_state),
-        ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
@@ -5805,7 +5774,6 @@ impl ConnectionLifecycleManager {
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
             header_shadow,
@@ -8118,8 +8086,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
-    /// validation skips) at `slot` on `parent`, and its hash.
+    /// An HFC-wrapped Babbage header (wire era tag 5) at `slot` on `parent`, and its hash.
     pub(crate) fn header_at(
         block_no: u64,
         slot: u64,
@@ -8501,9 +8468,6 @@ pub(crate) mod tests {
         let ledger = ledger_state
             .try_read()
             .expect("nobody else has the ledger yet");
-        lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
-            super::super::ledger_view::LedgerView::from_state(&ledger),
-        ));
         lc.header_shadow.publish(&ledger);
         lc.peer_registry = peer_registry;
         lc.security_param = k;
@@ -8750,7 +8714,6 @@ pub(crate) mod tests {
         lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
             chain_db: node.chain_db.clone(),
         });
-        lc.ledger_view = node.ledger_view.clone();
         lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
         lc.consensus_seed = Arc::new(node.consensus.clone());
         lc.header_shadow = node.header_shadow.clone();
@@ -10388,8 +10351,7 @@ mod forecast_horizon_intake_tests {
         last
     }
 
-    /// Babbage headers skip the eager validation: the checkpoints still stop the
-    /// session at the header that contradicts one.
+    /// The checkpoints stop the session at the header that contradicts one.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pre_conway_header_that_contradicts_a_checkpoint_ends_the_session() {
         let mut lc = ConnectionLifecycleManager::new_for_test();
@@ -10406,17 +10368,15 @@ mod forecast_horizon_intake_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn intake_stops_at_three_k_over_f_while_the_ledger_is_stuck() {
         let mut lc = ConnectionLifecycleManager::new_for_test();
-        let (sw3, sw4) = {
-            let v = lc.ledger_view.load();
-            (v.stability_window_3kf, v.randomness_stabilisation_window)
-        };
-        assert_eq!((sw3, sw4), (129_600, 172_800), "mainnet parameters");
         // The headers are Babbage's. In Byron's slots, where the default ledger
         // starts, the range is 2k.
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         ledger.shelley_transition_epoch = 0;
+        let sw3 = ledger.stability_window_3kf;
+        let sw4 = ledger.randomness_stabilisation_window;
+        assert_eq!((sw3, sw4), (129_600, 172_800), "mainnet parameters");
         let metrics = Arc::new(NodeMetrics::new());
         let shadow = super::super::header_shadow::HeaderShadow::new(metrics.clone());
         lc.header_shadow = Arc::new(shadow.without_signatures());
@@ -10641,7 +10601,7 @@ mod byron_intake_tests {
 
     /// A Byron header, EBB or main, whose number is checkpointed with another hash
     /// ends the session where it arrives; with the real hashes checkpointed the
-    /// whole era flows. (The eager validation never sees a Byron header.)
+    /// whole era flows.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_byron_header_that_contradicts_a_checkpoint_ends_the_session() {
         use dugite_primitives::hash::Hash32;
@@ -10683,7 +10643,6 @@ mod byron_intake_tests {
     }
 
     /// A Byron header does not put back the candidate of a connection that was closed.
-    /// The eager validation, which looks first in later eras, never sees it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_byron_header_does_not_put_back_a_removed_candidate() {
         let mut lc = manager();
