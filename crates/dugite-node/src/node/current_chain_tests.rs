@@ -185,6 +185,47 @@ async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
     }
 }
 
+/// Our immutable tip passes the intersection before the peer's first message, as in a
+/// fast sync. The first rollback, to that point, does not end the session, and the
+/// first header has the client look for a new intersection at once: the peer is not
+/// left alone for two minutes. One that has none of the new points is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intersection_that_our_immutable_tip_has_passed_is_looked_for_again() {
+    for has_one in [false, true] {
+        let mut us = Us::new(100, 50, (100, hash(0, 100)));
+        let mut peer = us.follow();
+        peer.tip = 0;
+        peer.offer().await;
+        peer.found(ours(85), ours(85)).await;
+        peer.requested().await;
+        us.make_immutable(90).await;
+        peer.roll_back(ours(85)).await;
+        peer.requested().await;
+        assert!(peer.is_silent().await, "nothing is asked before a header");
+        assert!(us.goes_on().await);
+
+        peer.header(86, Some(*hash(0, 85).as_bytes())).await;
+        if !has_one {
+            peer.has_none().await;
+            assert_eq!(
+                us.ended().await,
+                Ok(ChainSyncClientResult::NoMoreIntersection)
+            );
+            continue;
+        }
+        assert_eq!(peer.offer().await.first(), Some(&ours(100)));
+        peer.found(ours(95), ours(95)).await;
+        peer.requested().await;
+        peer.roll_back(ours(95)).await;
+        peer.requested().await;
+        // The new session does not remember the lost intersection.
+        peer.headers(95, 97, hash(0, 95)).await;
+        assert_eq!(us.candidate().len(), 2);
+        assert!(us.goes_on().await);
+        assert!(has_candidate(&us.lc, peer_addr()).await);
+    }
+}
+
 /// A block is the tip of the ChainDB before the ledger has judged it. Our tip can so
 /// go from X to X+1 and back to X. If that copy of X+1 was corrupt it is removed, and
 /// a session that has started there in between must ask again: X+1 is not among the

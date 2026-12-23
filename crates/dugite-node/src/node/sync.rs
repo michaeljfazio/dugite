@@ -5122,6 +5122,7 @@ pub(crate) async fn chainsync_client_task(
                         // (deeper than k blocks), causing `ChainSyncClient` to call
                         // `terminateAfterDrain RolledBackPastIntersection`.
                         let is_initial = initial_rollback;
+                        let intersection_is_gone;
                         {
                             let immutable_tip = chain_db.read().await.get_immutable_tip_point();
                             let immutable_slot = immutable_tip
@@ -5146,24 +5147,28 @@ pub(crate) async fn chainsync_client_task(
                                     .with_outstanding(outstanding, limit));
                             }
 
+                            // The first rollback, to the agreed intersection: only
+                            // our own chain has moved past it. The next header has the
+                            // client look for a new one. Haskell compares the chains
+                            // there too, and not at a rollback (`rollForward`,
+                            // `Client.hs` L1476-1500, ouroboros-consensus 5.5.0.0).
+                            intersection_is_gone = rollback_slot < immutable_slot
+                                && is_initial
+                                && point == intersection;
+                            if intersection_is_gone {
+                                info!(
+                                    %peer_addr,
+                                    intersection = %prim_point,
+                                    immutable_slot,
+                                    "ChainSync: our immutable tip has passed the \
+                                     intersection; the peer's next header has us look for \
+                                     a new one"
+                                );
+                            }
+
                             // Our immutable tip has passed the point. We could never
                             // switch to what the peer sends next.
-                            if rollback_slot < immutable_slot {
-                                // The first rollback, to the agreed intersection: only
-                                // our own chain has moved. Haskell's client looks for a
-                                // new intersection (`NoLongerIntersects`); dugite does
-                                // when the peer is promoted again.
-                                if is_initial && point == intersection {
-                                    info!(
-                                        %peer_addr,
-                                        intersection = %prim_point,
-                                        immutable_slot,
-                                        "ChainSync: our immutable tip has passed the \
-                                         intersection; a new one is needed"
-                                    );
-                                    return Ok(ChainSyncClientResult::NoMoreIntersection
-                                        .with_outstanding(outstanding, limit));
-                                }
+                            if rollback_slot < immutable_slot && !intersection_is_gone {
                                 report_another_chain(
                                     peer_addr,
                                     &format!(
@@ -5184,7 +5189,7 @@ pub(crate) async fn chainsync_client_task(
                                     rollback_slot,
                                     immutable_slot,
                                     "Skipping rollback depth check for initial \
-                                     post-intersection rollback (in-volatile-window)",
+                                     post-intersection rollback",
                                 );
                             } else {
                                 let chain_tip_slot = chain_db
@@ -5262,6 +5267,9 @@ pub(crate) async fn chainsync_client_task(
                             if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
                                 peer_state.set_anchor(fragment_anchor_at(&point));
                                 our_chain.start_again();
+                            }
+                            if intersection_is_gone {
+                                our_chain.intersection_is_gone();
                             }
                         }
 

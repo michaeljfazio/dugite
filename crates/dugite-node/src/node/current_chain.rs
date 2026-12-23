@@ -55,6 +55,8 @@ pub(super) struct CurrentChainCheck {
     k: u64,
     /// Our tip when the two chains last met. The outer `None`: not asked yet.
     met_at: Option<Option<Hash32>>,
+    /// See [`Self::intersection_is_gone`].
+    gone: bool,
 }
 
 impl CurrentChainCheck {
@@ -75,13 +77,21 @@ impl CurrentChainCheck {
             gsm,
             k,
             met_at: None,
+            gone: false,
         }
     }
 
     /// The candidate starts at a new intersection.
     pub(super) fn start_again(&mut self) {
         self.met_at = None;
+        self.gone = false;
         self.stored.clear();
+    }
+
+    /// Our immutable tip has passed the intersection before the peer sent anything.
+    /// The two chains no longer meet, whatever our tip, until there is a new one.
+    pub(super) fn intersection_is_gone(&mut self) {
+        self.gone = true;
     }
 
     /// The candidate loses its headers after `point`.
@@ -156,6 +166,9 @@ impl CurrentChainCheck {
     /// Whether the peer's candidate meets our current chain in its last k blocks or
     /// in the block before them.
     pub(super) async fn intersects(&mut self) -> bool {
+        if self.gone {
+            return false;
+        }
         let db = self.chain_db.read().await;
         let tip = db.get_tip_info().map(|(slot, hash, _)| (slot.0, hash));
         let tip_hash = tip.map(|(_, hash)| hash);
