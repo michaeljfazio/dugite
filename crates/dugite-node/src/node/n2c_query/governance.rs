@@ -317,11 +317,12 @@ pub(crate) fn handle_filtered_vote_delegatees(
 ///
 /// Returns: `Map<DRep, Set<Credential Staking>>`
 ///
-/// Per Haskell `ouroboros-consensus-cardano` `Shelley/Ledger/Query.hs`, the
-/// request is a set of DReps to look up; the response returns, for each
-/// requested DRep, the set of stake credentials currently delegating to it.
-/// An empty request set means "return all DRep groups that have at least one
-/// delegator" (matches the all-DReps view derived from the ledger).
+/// `queryDRepDelegations` (cardano-ledger 8af7a3a915 `Api/State/Query.hs` L209-244) has two
+/// ways to answer:
+/// - credentials only: `vsDReps` restricted to them. A registered DRep without delegators has
+///   an empty set, a DRep that is not registered is left out.
+/// - an empty request, or one that names AlwaysAbstain or AlwaysNoConfidence: a fold over the
+///   accounts. A DRep nobody delegates to is left out, registered or not.
 ///
 /// This is the OPPOSITE orientation of `GetFilteredVoteDelegatees` (tag 28),
 /// which is keyed by stake credential.
@@ -345,26 +346,32 @@ pub(crate) fn handle_drep_delegations(
         // least one delegator in the ledger).
         return QueryResult::DRepDelegations(state.drep_delegations.clone());
     };
-    // Filter: return one group per requested DRep, with possibly-empty
-    // credential set if no delegators currently point at that DRep.  This
-    // mirrors the Haskell semantics for `Map.restrictKeys` over the
-    // DRep→delegators map.
-    let filtered: Vec<DRepDelegationGroup> = requested
-        .into_iter()
-        .map(|(drep_type, drep_hash)| {
-            let drep = DRepKey {
-                drep_type,
-                drep_hash,
-            };
-            let credentials = state
-                .drep_delegations
-                .iter()
-                .find(|g| g.drep == drep)
-                .map(|g| g.credentials.clone())
-                .unwrap_or_default();
-            DRepDelegationGroup { drep, credentials }
+    // `GetDRepDelegations <$> fromEraCBOR @era`, from Conway on (ouroboros-consensus 5.5.0.0
+    // `Shelley/Ledger/Query.hs` L888).
+    if let Err(e) = filter::refuse_repeats("GetDRepDelegations", &requested) {
+        return *e;
+    }
+    let wanted = requested.iter().map(|(t, h)| (*t, h.as_deref()));
+    let filtered = if requested.iter().all(|(_, hash)| hash.is_some()) {
+        // Credentials only: the registered DReps, each with its `drepDelegs`, empty or not.
+        filter::restrict_keys(&state.drep_entries, wanted, |d| {
+            (d.credential_type, Some(d.credential_hash.as_slice()))
         })
-        .collect();
+        .into_iter()
+        .map(|d| DRepDelegationGroup {
+            drep: DRepKey {
+                drep_type: d.credential_type,
+                drep_hash: Some(d.credential_hash),
+            },
+            credentials: d.delegators,
+        })
+        .collect()
+    } else {
+        // With AlwaysAbstain or AlwaysNoConfidence: what the accounts delegate to.
+        filter::restrict_keys(&state.drep_delegations, wanted, |g| {
+            (g.drep.drep_type, g.drep.drep_hash.as_deref())
+        })
+    };
     QueryResult::DRepDelegations(filtered)
 }
 
@@ -1117,9 +1124,24 @@ mod tests {
 
     /// Build a snapshot with three DRep groups: one KeyHash DRep with two
     /// delegators, one AlwaysAbstain group with one delegator, and one
-    /// AlwaysNoConfidence group with one (script) delegator.
+    /// AlwaysNoConfidence group with one (script) delegator. Key DRep 0xEE is registered and has
+    /// no delegators.
     fn make_drep_delegations_state() -> NodeStateSnapshot {
+        use crate::node::n2c_query::types::DRepSnapshot;
+        let registered = |hash: u8, delegators| DRepSnapshot {
+            credential_hash: vec![hash; 28],
+            credential_type: 0,
+            deposit: 500_000_000,
+            anchor_url: None,
+            anchor_hash: None,
+            expiry_epoch: 100,
+            delegators,
+        };
         NodeStateSnapshot {
+            drep_entries: vec![
+                registered(0xBB, vec![(0, vec![0xAA; 28]), (1, vec![0xAB; 28])]),
+                registered(0xEE, vec![]),
+            ],
             drep_delegations: vec![
                 DRepDelegationGroup {
                     drep: DRepKey {
@@ -1225,31 +1247,72 @@ mod tests {
         }
     }
 
-    /// Request for a DRep not present in the ledger returns a group with an
-    /// empty credential set (`Map.restrictKeys`-style semantics).
+    /// Which DReps without delegators are in the reply depends on the request: named with
+    /// credentials only, a registered one has an empty set; named beside AlwaysAbstain it is
+    /// left out. One that is not registered is left out of both.
     #[test]
-    fn test_drep_delegations_filtered_unknown_drep_empty_set() {
+    fn test_drep_delegations_of_dreps_without_delegators() {
         let state = make_drep_delegations_state();
-        let cbor = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.tag(minicbor::data::Tag::new(258)).ok();
-            enc.array(1).ok();
-            enc.array(2).ok();
-            enc.u8(0).ok();
-            enc.bytes(&[0xFF; 28]).ok();
-            buf
-        };
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_drep_delegations(&state, &mut dec);
-        match result {
-            QueryResult::DRepDelegations(groups) => {
-                assert_eq!(groups.len(), 1);
-                assert_eq!(groups[0].drep.drep_type, 0);
-                assert_eq!(groups[0].drep.drep_hash, Some(vec![0xFF; 28]));
-                assert!(groups[0].credentials.is_empty());
+        let key = |hash: u8| [&[0x82, 0x00, 0x58, 0x1c][..], &[hash; 28]].concat();
+        let ask = |dreps: &[Vec<u8>]| {
+            let cbor = [
+                &[0xd9, 0x01, 0x02, 0x80 | dreps.len() as u8][..],
+                &dreps.concat(),
+            ]
+            .concat();
+            match handle_drep_delegations(&state, &mut minicbor::Decoder::new(&cbor)) {
+                QueryResult::DRepDelegations(groups) => groups
+                    .into_iter()
+                    .map(|g| (g.drep.drep_type, g.drep.drep_hash, g.credentials.len()))
+                    .collect::<Vec<_>>(),
+                other => panic!("Expected DRepDelegations, got {other:?}"),
             }
-            _ => panic!("Expected DRepDelegations"),
+        };
+        let (known, idle, unknown) = (key(0xBB), key(0xEE), key(0xFF));
+        assert_eq!(
+            ask(&[known.clone(), idle.clone(), unknown.clone()]),
+            vec![(0, Some(vec![0xBB; 28]), 2), (0, Some(vec![0xEE; 28]), 0)]
+        );
+        assert_eq!(
+            ask(&[known, idle, unknown.clone(), vec![0x81, 0x02]]),
+            vec![(0, Some(vec![0xBB; 28]), 2), (2, None, 1)]
+        );
+        assert_eq!(ask(&[unknown]), vec![]);
+    }
+
+    /// A set that names a DRep twice does not decode: no reply, and not one with that DRep's
+    /// delegators copied for each time it is named. The same DReps named once are answered,
+    /// and a key and a script with the same hash are two DReps.
+    #[test]
+    fn test_drep_delegations_refuses_a_repeated_drep() {
+        let state = make_drep_delegations_state();
+        let key: &[u8] = &[&[0x82, 0x00, 0x58, 0x1c][..], &[0xBB; 28]].concat();
+        let script: &[u8] = &[&[0x82, 0x01, 0x58, 0x1c][..], &[0xBB; 28]].concat();
+        let abstain: &[u8] = &[0x81, 0x02];
+        for (dreps, refused) in [
+            (vec![key, script, abstain], false),
+            (vec![key, key], true),
+            (vec![key, abstain, script, key], true),
+            (vec![abstain, abstain], true),
+        ] {
+            let items = dreps.concat();
+            let definite = [&[0x80 | dreps.len() as u8][..], &items].concat();
+            let indefinite = [&[0x9f][..], &items, &[0xff]].concat();
+            for set in [&definite, &indefinite] {
+                for tag in [&[][..], &[0xd9, 0x01, 0x02]] {
+                    let cbor = [tag, set].concat();
+                    let result =
+                        handle_drep_delegations(&state, &mut minicbor::Decoder::new(&cbor));
+                    match result {
+                        QueryResult::DRepDelegations(groups) if !refused => {
+                            // Nobody delegates to the script.
+                            assert_eq!(groups.len(), 2);
+                        }
+                        QueryResult::Error(_) if refused => {}
+                        other => panic!("{cbor:02x?}: {other:?}"),
+                    }
+                }
+            }
         }
     }
 
@@ -1274,7 +1337,8 @@ mod tests {
         }
     }
 
-    /// Request mixing all four DRep variants: each yields its own group.
+    /// Request mixing all four DRep variants: each that has delegators
+    /// yields its own group.
     #[test]
     fn test_drep_delegations_request_all_variants() {
         let state = make_drep_delegations_state();
@@ -1303,16 +1367,14 @@ mod tests {
         let result = handle_drep_delegations(&state, &mut dec);
         match result {
             QueryResult::DRepDelegations(groups) => {
-                assert_eq!(groups.len(), 4);
-                // Order is preserved from the request.
+                assert_eq!(groups.len(), 3);
                 assert_eq!(groups[0].drep.drep_type, 0);
                 assert_eq!(groups[0].credentials.len(), 2);
-                assert_eq!(groups[1].drep.drep_type, 1);
-                assert!(groups[1].credentials.is_empty()); // unknown ScriptHash DRep
-                assert_eq!(groups[2].drep.drep_type, 2);
+                // No ScriptHash DRep: nobody delegates to it.
+                assert_eq!(groups[1].drep.drep_type, 2);
+                assert_eq!(groups[1].credentials.len(), 1);
+                assert_eq!(groups[2].drep.drep_type, 3);
                 assert_eq!(groups[2].credentials.len(), 1);
-                assert_eq!(groups[3].drep.drep_type, 3);
-                assert_eq!(groups[3].credentials.len(), 1);
             }
             _ => panic!("Expected DRepDelegations"),
         }
