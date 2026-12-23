@@ -470,13 +470,7 @@ pub(crate) fn native_scripts_provided(
     if babbage_onwards {
         add_refs(&mut provided, &tx.body.inputs, &tx.body.reference_inputs);
     }
-    let witness_raws = super::scripts::witness_native_original_bytes(tx);
-    for (i, ns) in tx.witness_set.native_scripts.iter().enumerate() {
-        let original = witness_raws
-            .as_ref()
-            .and_then(|v| v.get(i))
-            .map(Vec::as_slice);
-        let hash = super::scripts::native_script_hash(ns, original);
+    for (hash, ns) in super::scripts::witness_native_hashes(tx) {
         provided.entry(hash).or_insert_with(|| ns.clone());
     }
     for (hash, ns) in sub_tx_native_scripts_provided(tx, utxo_set) {
@@ -3156,6 +3150,16 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
+    // A native script witness without its original bytes is refused, never hashed
+    // over a re-encode, which may have the hash of another script. The decoders keep
+    // the bytes, so no transaction from the wire ends here. Haskell has no such case:
+    // its scripts are the bytes (`MemoBytes`).
+    // ------------------------------------------------------------------
+    if super::scripts::native_witness_bytes_missing(tx) {
+        errors.push(ValidationError::MissingRawCbor);
+    }
+
+    // ------------------------------------------------------------------
     // Rule 9b: Witness completeness
     //
     // Not gated on earlier failures — see Rule 3's note. An input that is not in the
@@ -3379,16 +3383,6 @@ pub(super) fn run_phase1_rules(
         // need here as in Haskell; `apply_sub_transactions` then refuses the
         // sub-transaction, because dugite does not run sub-transaction Plutus.
         if tx.era >= Era::Dijkstra && !body.sub_transactions.is_empty() {
-            // A sub-tx whose kept raw witness CBOR disagrees with its decoded
-            // native scripts is rejected outright, not hashed over a re-encode.
-            for sub in &body.sub_transactions {
-                if super::scripts::sub_tx_witness_native_original_bytes(sub).is_err() {
-                    errors.push(ValidationError::ScriptFailed(format!(
-                        "sub-transaction {}: raw witness set does not match its decoded native scripts",
-                        sub.tx_id.to_hex()
-                    )));
-                }
-            }
             let top_needed = script_hashes_needed(tx, utxo_set);
             let mut provided = available_script_hashes.clone();
             provided.extend(sub_txs_reference_script_hashes(tx, utxo_set));

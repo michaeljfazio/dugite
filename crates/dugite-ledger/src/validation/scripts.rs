@@ -222,32 +222,67 @@ pub fn evaluate_native_script_with_guards(
 // Script hash utilities
 // ---------------------------------------------------------------------------
 
-/// Compute the native-script hash: `blake2b_224(0x00 || original_bytes)`.
+/// Whether any wire bytes were kept on the transaction. Every decoder keeps the
+/// witness set's, so a transaction with none was built in memory.
+fn has_wire_bytes(tx: &Transaction) -> bool {
+    tx.raw_cbor.is_some() || tx.raw_body_cbor.is_some() || tx.raw_witness_cbor.is_some()
+}
+
+/// The original wire bytes of each native script in the transaction's witness set,
+/// in order.
 ///
-/// Haskell `hashScript` hashes over the script's ORIGINAL wire bytes (the Timelock
-/// `MemoBytes`), never a canonical re-encode — so a non-canonically-but-validly
-/// encoded native script (indefinite-length outer array, non-minimal integer field)
-/// hashes differently from `encode_native_script(decoded)`. When `original` is
-/// available (decoded transactions), hash over it; fall back to a re-encode only for
-/// locally-constructed scripts whose wire bytes we never had. See issue #862.
+/// * `Ok(None)`: no native scripts, or a transaction built in memory, which has no
+///   wire bytes at all. Its scripts are hashed over their encoding.
+/// * `Ok(Some(spans))`: one span per script.
+/// * `Err(())`: the transaction came with wire bytes, but those of its scripts are
+///   missing, cannot be cut out, or are not as many as the scripts. Haskell only
+///   hashes original bytes, so there is no hash for such a script: a re-encode may
+///   have the hash of another script. Phase-1 refuses the transaction (see
+///   [`native_witness_bytes_missing`]).
 ///
-/// Shared by [`compute_script_ref_hash`]'s `NativeScript` arm, Phase-1 Rule 13
-/// (`phase1.rs`), and [`check_extraneous_script_witnesses`]'s native-witness
-/// `received` set (issue #791).
-/// Original wire bytes of every witness native script, indexed, recovered from the
-/// transaction's raw witness-set CBOR. `None` when the raw CBOR is absent (locally
-/// constructed tx) — callers then fall back to a re-encode via [`native_script_hash`].
-/// Every site that hashes a witness native script for matching must use this so the
-/// hash is byte-identical across the whole tx (only non-canonically-encoded scripts
-/// actually differ from a re-encode). See issue #862.
-pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<u8>>> {
+/// Every site that hashes a witness native script must use this or
+/// [`witness_native_hashes`], so one script has one hash across the transaction.
+/// See issue #862.
+fn witness_native_original_bytes(tx: &Transaction) -> Result<Option<Vec<Vec<u8>>>, ()> {
     // Nothing to recover: skip walking the raw witness set.
-    if tx.witness_set.native_scripts.is_empty() {
-        return None;
+    if tx.witness_set.native_scripts.is_empty() || !has_wire_bytes(tx) {
+        return Ok(None);
     }
-    tx.raw_witness_cbor
-        .as_deref()
-        .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
+    let raw = tx.raw_witness_cbor.as_deref().ok_or(())?;
+    match dugite_serialization::witness_native_script_original_bytes(raw, tx.era) {
+        Some(spans) if spans.len() == tx.witness_set.native_scripts.len() => Ok(Some(spans)),
+        _ => Err(()),
+    }
+}
+
+/// The hash of each native script in the transaction's witness set over its
+/// ORIGINAL bytes, paired with the script, in order. Empty when those bytes are
+/// missing (`Err` of [`witness_native_original_bytes`]): such scripts provide nothing.
+pub(crate) fn witness_native_hashes(tx: &Transaction) -> Vec<(Hash28, &NativeScript)> {
+    let Ok(raws) = witness_native_original_bytes(tx) else {
+        return Vec::new();
+    };
+    tx.witness_set
+        .native_scripts
+        .iter()
+        .enumerate()
+        .map(|(i, ns)| {
+            let original = raws.as_ref().map(|v| v[i].as_slice());
+            (native_script_hash(ns, original), ns)
+        })
+        .collect()
+}
+
+/// Whether the transaction, or a Dijkstra sub-transaction of it, has a native script
+/// witness whose original bytes are missing although it came from the wire.
+pub(crate) fn native_witness_bytes_missing(tx: &Transaction) -> bool {
+    witness_native_original_bytes(tx).is_err()
+        || tx.body.sub_transactions.iter().any(|sub| {
+            sub_tx_witness_native_original_bytes(sub).is_err()
+                || (has_wire_bytes(tx)
+                    && sub.raw_witness_cbor.is_none()
+                    && !sub.witness_set.native_scripts.is_empty())
+        })
 }
 
 /// The original span of each native script in a Dijkstra sub-transaction's own
@@ -302,6 +337,15 @@ pub(crate) fn sub_tx_witness_native_hashes(
         .collect()
 }
 
+/// Compute the native-script hash: `blake2b_224(0x00 || original_bytes)`.
+///
+/// Haskell `hashScript` hashes over the script's ORIGINAL wire bytes (the Timelock
+/// `MemoBytes`), never a canonical re-encode — so a non-canonically-but-validly
+/// encoded native script (indefinite-length outer array, non-minimal integer field)
+/// hashes differently from `encode_native_script(decoded)`. When `original` is
+/// available (decoded transactions), hash over it; fall back to a re-encode only for
+/// locally-constructed scripts whose wire bytes we never had. For a witness script,
+/// [`witness_native_hashes`] decides which of the two it is. See issue #862.
 pub(crate) fn native_script_hash(ns: &NativeScript, original: Option<&[u8]>) -> Hash28 {
     let reencoded;
     let script_cbor: &[u8] = match original {
@@ -375,21 +419,9 @@ pub(crate) fn collect_available_script_hashes(
 ) -> HashSet<Hash28> {
     let mut hashes = HashSet::new();
 
-    // Native scripts: blake2b_224(0x00 || original_bytes). Hash over the ORIGINAL
-    // wire bytes of each witness native script (Haskell hashScript over MemoBytes),
-    // recovered from the witness set's raw CBOR; fall back to a re-encode only when
-    // the raw CBOR is absent (locally-constructed tx). See issue #862.
-    let witness_native_raws = tx
-        .raw_witness_cbor
-        .as_deref()
-        .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era));
-    for (i, script) in tx.witness_set.native_scripts.iter().enumerate() {
-        let original = witness_native_raws
-            .as_ref()
-            .and_then(|v| v.get(i))
-            .map(Vec::as_slice);
-        hashes.insert(native_script_hash(script, original));
-    }
+    // Native scripts: blake2b_224(0x00 || original_bytes), over the ORIGINAL wire
+    // bytes (Haskell hashScript over MemoBytes). See issue #862.
+    hashes.extend(witness_native_hashes(tx).into_iter().map(|(hash, _)| hash));
 
     // Plutus V1: blake2b_224(0x01 || script_bytes)
     for s in &tx.witness_set.plutus_v1_scripts {
@@ -1098,15 +1130,10 @@ pub(super) fn check_extraneous_script_witnesses(
     //    Native scripts hash over their ORIGINAL wire bytes (#862) so a
     //    non-canonically-encoded witness script matches the same hash the "needed"
     //    set derives from the on-chain address/policy.
-    let mut witness_hashes: HashSet<Hash28> = HashSet::new();
-    let witness_native_raws = witness_native_original_bytes(tx);
-    for (i, ns) in tx.witness_set.native_scripts.iter().enumerate() {
-        let original = witness_native_raws
-            .as_ref()
-            .and_then(|v| v.get(i))
-            .map(Vec::as_slice);
-        witness_hashes.insert(native_script_hash(ns, original));
-    }
+    let mut witness_hashes: HashSet<Hash28> = witness_native_hashes(tx)
+        .into_iter()
+        .map(|(hash, _)| hash)
+        .collect();
     for s in &tx.witness_set.plutus_v1_scripts {
         witness_hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
     }

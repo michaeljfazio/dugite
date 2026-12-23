@@ -1225,7 +1225,9 @@ pub enum ValidationError {
         actual: u64,
         output_index: usize,
     },
-    #[error("Plutus transaction missing raw CBOR for script evaluation")]
+    /// A native script witness without the bytes it came with, over which its hash is
+    /// taken.
+    #[error("the original bytes of a native script witness are missing")]
     MissingRawCbor,
     #[error("Plutus transaction missing slot configuration for script evaluation")]
     MissingSlotConfig,
