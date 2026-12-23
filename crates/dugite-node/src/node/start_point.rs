@@ -630,18 +630,17 @@ pub(crate) fn current_keep(
 /// snapshot is final enough to start from, every newer one may become it.
 ///
 /// `keep_newest` is therefore a minimum, not a cap: every snapshot at or
-/// above the start point is kept too. This is a deliberate trade for a fresh
-/// start point. A snapshot becomes the start point once it is k blocks deep,
-/// so keeping everything above the current one lets the start point trail the
-/// tip by about k blocks. (A hard cap is possible with a generational policy:
-/// keep the floor, the oldest snapshot above it, and the newest N, which is
-/// N + 2 files, at the price of a start point up to about 2k old. Naively
-/// keeping only the floor and the newest N is not such a policy: it deletes
-/// each snapshot before it gets k deep, so the start point never advances.)
-/// The file count at nominal density is about `slot-length / (2 f) + 1`
-/// (mainnet: about 11), and up to four older ones ([`Keep::older`]), each with its
-/// UTxO store snapshot. Restarts, epoch-boundary and shutdown snapshots, and a chain
-/// below nominal density all add to it; k + 1 is the only hard bound.
+/// above the start point is kept too. A snapshot becomes the start point once it is
+/// k blocks deep. Keeping only the newest N would delete one before that if N others
+/// were taken in the meantime, and the start point would never advance.
+///
+/// The periodic snapshots are 40k slots apart, and k blocks take about 20k slots at
+/// nominal density (f = 1/20). So there is at most one of them above the start point,
+/// which is between k blocks and k blocks and one interval (and its delay) old, as in
+/// cardano-node. Up to four older ones are kept ([`Keep::older`]), each with its
+/// UTxO store snapshot. Restarts, epoch boundaries off the interval, shutdown
+/// snapshots, and a chain below nominal density add to it; k + 1 is the only hard
+/// bound.
 ///
 /// Each ledger file goes before its store snapshot, so a crash part-way
 /// leaves at most a store snapshot without its ledger file, which is not a

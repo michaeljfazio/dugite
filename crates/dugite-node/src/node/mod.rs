@@ -102,7 +102,7 @@ use crate::node::forge_check::ForgeMode;
 use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_storage::background::SnapshotScheduler;
+use dugite_storage::background::{SnapshotScheduler, SNAPSHOT_SLOT_INTERVAL_IN_K};
 use dugite_storage::chain_db::ChainDBError;
 use dugite_storage::{
     ChainDB, ChainSelHandle, InvalidCause, SharedChainDb, StopCause, StorageFailure, WriteFailure,
@@ -4347,12 +4347,9 @@ impl Node {
             // which was already initialised from the Shelley genesis above.
             // For fresh nodes without genesis config, consensus defaults to
             // 2160 (mainnet/preview/preprod all use k=2160).
-            // Slot-based snapshot interval = k * 2 (#701, Haskell defInterval).
-            // For mainnet/preprod k=2160 → 4320 slots ≈ 72 min.
-            // For preview k=432 → 864 slots ≈ 14 min.
             bg_snapshot_scheduler: {
                 let mut sched = SnapshotScheduler::with_slot_interval(
-                    consensus_security_param.saturating_mul(2),
+                    consensus_security_param.saturating_mul(SNAPSHOT_SLOT_INTERVAL_IN_K),
                 );
                 // Issue #747: apply bulk-sync rate limit from config so epoch-
                 // boundary snapshots during genesis catch-up don't fire more
@@ -10347,17 +10344,13 @@ impl Node {
             );
 
             // Match the snapshot scheduler to the at-tip mode.  During
-            // catch-up only epoch-boundary snapshots fire — the
-            // block-interval trigger (every 2 000 blocks) is wasted I/O
-            // because the next epoch boundary is usually closer than the
-            // would-be interval point and snapshotting stalls the apply
-            // loop.  This mirrors cardano-node's behaviour where the
-            // 10-minute snapshot rate-limit effectively caps catch-up
-            // snapshots to one per epoch or two.
+            // catch-up only epoch-boundary snapshots fire, at most one in
+            // 30 minutes. This is dugite's own rule: cardano-node goes on
+            // with its slot interval, at most one in 10 minutes.
             if self.bg_snapshot_scheduler.set_catchup_mode(!at_tip) {
                 info!(
                     catchup_mode = !at_tip,
-                    "Snapshot scheduler mode switched (catch-up suppresses block-interval trigger)"
+                    "Snapshot scheduler mode switched (catch-up suppresses the slot interval)"
                 );
             }
 

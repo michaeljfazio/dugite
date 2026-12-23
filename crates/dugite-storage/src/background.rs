@@ -12,8 +12,8 @@
 //!    and the `GcSchedule` type in `Background.hs`.
 //!
 //! 2. **[`SnapshotScheduler`]** — Decides when to persist the LedgerSeq anchor
-//!    state to disk.  Triggers on epoch boundary, slot-delta thresholds, or
-//!    graceful shutdown — mirroring Haskell's `defaultSnapshotPolicy` in
+//!    state to disk.  Triggers on an epoch boundary, a multiple of a slot
+//!    interval, or graceful shutdown — mirroring Haskell's `defaultSnapshotPolicy` in
 //!    `LedgerDB/Snapshots.hs` (rate limit 10 min, and once the node has been
 //!    caught up a random delay of 5 min to 6 h).  The actual persistence is
 //!    carried out by a
@@ -58,19 +58,18 @@ use crate::chain_db::ChainDB;
 /// reading the block) time to finish before the entry disappears.
 pub const GC_DELAY: Duration = Duration::from_secs(60);
 
-/// Default slot interval between automatic ledger snapshots.
+/// Slots between two periodic ledger snapshots, in multiples of k: Haskell's `40 * k`
+/// (`resolveSnapshotInterval`, `LedgerDB/Snapshots.hs` L645-648, ouroboros-consensus
+/// 5.5.0.0). One day on mainnet and preprod (k = 2160), 4.8 hours on preview (k = 432).
 ///
-/// Matches Haskell's `defInterval = k * 2` from
-/// `ouroboros-consensus/.../LedgerDB/Snapshots.hs` (lines 589-650).  With
-/// mainnet/preprod `k = 2160` this is 4320 slots ≈ 72 minutes at 1 s slot
-/// length.  For preview (`k = 432`) the caller should override via
-/// [`SnapshotScheduler::with_slot_interval`] to 864 slots.
-///
-/// The slot-based trigger is era-stable — Haskell deliberately uses
-/// `k * 2` slots rather than a block count because block density varies
-/// across eras (Byron has high block density vs Conway).  Using a fixed
-/// block count would over-snapshot in Byron and under-snapshot in Conway.
-pub const DEFAULT_SNAPSHOT_SLOT_INTERVAL: u64 = 4_320;
+/// A start replays from the last snapshot that is k blocks deep, so up to this much
+/// more than k. Those blocks are only reapplied, not validated, as long as the node
+/// copies every block that is more than k deep to the ImmutableDB.
+pub const SNAPSHOT_SLOT_INTERVAL_IN_K: u64 = 40;
+
+/// The slot interval for k = 2160. Every other network sets its own with
+/// [`SnapshotScheduler::with_slot_interval`].
+pub const DEFAULT_SNAPSHOT_SLOT_INTERVAL: u64 = SNAPSHOT_SLOT_INTERVAL_IN_K * 2_160;
 
 /// Hard floor on the wall-clock gap between consecutive snapshots.
 ///
@@ -257,8 +256,9 @@ impl Default for GcScheduler {
 ///
 /// 1. **Epoch boundary** — the current epoch number is greater than the epoch
 ///    at the last snapshot.
-/// 2. **Slot interval** — the slot delta since the last snapshot exceeds
-///    `snapshot_slot_interval` (default `k * 2`).
+/// 2. **Slot interval** — the chain has reached a multiple of `snapshot_slot_interval`
+///    (40k slots) since the last snapshot. Not that many slots after the last one: a
+///    snapshot is due at the same slots on all nodes, as in Haskell.
 /// 3. **Graceful shutdown** — [`SnapshotScheduler::request_shutdown_snapshot`]
 ///    forces an immediate snapshot regardless of counters.
 ///
@@ -281,16 +281,16 @@ impl Default for GcScheduler {
 ///
 /// Mirrors `defaultSnapshotPolicy` in
 /// `ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/Storage/LedgerDB/Snapshots.hs`
-/// (lines 589-650):
+/// (L645-690 and L792-866, ouroboros-consensus 5.5.0.0):
 ///
-/// * `defInterval = k * 2` slots (the slot-based trigger).
-/// * `defRateLimit = 600 s` (10 min hard floor between any two snapshots).
+/// * `sfaInterval`, `40 * k` slots, at offset 0.
+/// * `sfaRateLimit`, 10 minutes at least between any two snapshots.
 /// * `sfaDelaySnapshotRange`, 5 minutes to 6 hours: the uniform random delay.
 ///
-/// The slot-based trigger is era-stable — Haskell uses `k * 2` slots rather
-/// than a block count because block density varies across eras.  Issue #701.
+/// Haskell has no trigger for the epoch boundary. On mainnet, preprod and preview
+/// every boundary since Shelley is a multiple of 40k slots, so the two are one there.
 pub struct SnapshotScheduler {
-    /// Slot interval between snapshot triggers (Haskell `defInterval = k * 2`).
+    /// A snapshot is due at each multiple of this slot number (Haskell `40 * k`).
     snapshot_slot_interval: u64,
     /// Hard floor on wall-clock duration between consecutive snapshots
     /// (Haskell `defRateLimit = 10 min`).
@@ -310,10 +310,7 @@ pub struct SnapshotScheduler {
     /// Longest random delay after a trigger.
     jitter_max: Duration,
     /// Slot number of the most recently completed snapshot.  `None` until the
-    /// first snapshot is taken — in which case the next call to
-    /// [`Self::maybe_snapshot_check`] computes the delta against an implicit
-    /// origin slot of `0`, causing the trigger to fire immediately at startup
-    /// (mirrors Haskell's "first snapshot fires as soon as possible").
+    /// first snapshot is taken.
     last_snapshot_slot: Option<SlotNo>,
     /// Wall-clock instant of the most recently completed snapshot.  Used to
     /// enforce the rate limit.
@@ -342,20 +339,19 @@ pub struct SnapshotScheduler {
 }
 
 impl SnapshotScheduler {
-    /// Create a new scheduler with the default mainnet/preprod slot interval
-    /// (4 320 slots = `k * 2` for `k = 2160`).  Preview callers (`k = 432`)
-    /// should use [`Self::with_slot_interval`] with `864`.
+    /// Create a new scheduler with the slot interval for k = 2160.
     pub fn new() -> Self {
         Self::with_slot_interval(DEFAULT_SNAPSHOT_SLOT_INTERVAL)
     }
 
     /// Create a new scheduler with a custom slot interval.
     ///
-    /// Pass `2 * k` for byte-exact alignment with the Haskell node.  All
-    /// other policy parameters (rate limit, jitter) use the Haskell defaults.
+    /// The node passes [`SNAPSHOT_SLOT_INTERVAL_IN_K`] times k.  All other policy
+    /// parameters (rate limit, delay) use the Haskell defaults.
     pub fn with_slot_interval(snapshot_slot_interval: u64) -> Self {
         Self {
-            snapshot_slot_interval,
+            // Haskell's is not zero by its type.
+            snapshot_slot_interval: snapshot_slot_interval.max(1),
             rate_limit: DEFAULT_SNAPSHOT_RATE_LIMIT,
             bulk_sync_rate_limit: DEFAULT_SNAPSHOT_BULK_SYNC_RATE_LIMIT,
             jitter_min: DEFAULT_SNAPSHOT_JITTER_MIN,
@@ -488,8 +484,8 @@ impl SnapshotScheduler {
     /// 1. `shutdown_requested` is set, or
     /// 2. the current epoch is greater than the last-snapshot epoch (and the
     ///    rate limit has elapsed), or
-    /// 3. the slot delta exceeds `snapshot_slot_interval` and the rate limit
-    ///    has elapsed.
+    /// 3. there is a multiple of `snapshot_slot_interval` after the slot of the last
+    ///    snapshot and up to the current one, and the rate limit has elapsed.
     ///
     /// Once the node has been caught up, 2 and 3 only set a deadline (uniform
     /// random in `[jitter_min, jitter_max]` from "now"), and calls return
@@ -558,9 +554,11 @@ impl SnapshotScheduler {
             return false;
         }
 
-        let slot_delta = current_slot
-            .0
-            .saturating_sub(self.last_snapshot_slot.map(|s| s.0).unwrap_or(0));
+        // `shouldTakeSnapshot`: `candidateSlot < n * interval <= nextSlot`.
+        let multiples_up_to = |slot: SlotNo| slot.0 / self.snapshot_slot_interval;
+        let at_a_multiple = self
+            .last_snapshot_slot
+            .is_some_and(|last| multiples_up_to(last) < multiples_up_to(current_slot));
         let decision = match self.last_snapshot_epoch {
             // The first snapshot of a run is not delayed.
             None => {
@@ -569,9 +567,7 @@ impl SnapshotScheduler {
             }
             Some(last) if current_epoch > last => LastDecision::EpochBoundary,
             // Suppressed in catch-up mode.
-            Some(_) if !self.catchup_mode && slot_delta >= self.snapshot_slot_interval => {
-                LastDecision::SlotInterval
-            }
+            Some(_) if !self.catchup_mode && at_a_multiple => LastDecision::SlotInterval,
             Some(_) => return false,
         };
         self.last_decision = decision;
@@ -853,8 +849,8 @@ mod tests {
         assert_eq!(sched.last_snapshot_slot(), Some(SlotNo(1)));
     }
 
-    /// The slot trigger fires when `current_slot - last_snapshot_slot >= interval`,
-    /// at once while the node has not been caught up.
+    /// The slot trigger fires at the first block at or after each multiple of the
+    /// interval, at once while the node has not been caught up.
     #[test]
     fn snapshot_scheduler_slot_trigger_fires_at_interval() {
         let mut sched = test_scheduler(100);
@@ -864,17 +860,42 @@ mod tests {
         assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(1), t0));
         sched.record_snapshot_taken_at(EpochNo(0), SlotNo(1), t0);
 
-        // Slot 50 — delta 49 < 100, no fire, no pending deadline.
-        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(50), t0));
+        // Before the multiple: no fire, no pending deadline.
+        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(99), t0));
         assert!(!sched.has_pending_deadline());
 
-        // Slot 101 — delta 100 == interval, fires.
-        assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t0));
-        sched.record_snapshot_taken_at(EpochNo(0), SlotNo(101), t0);
+        // The block is in the slot of the multiple.
+        assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(100), t0));
+        sched.record_snapshot_taken_at(EpochNo(0), SlotNo(100), t0);
         assert!(!sched.has_pending_deadline());
 
-        // Slot 150 — delta 49 < 100, no fire.
-        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(150), t0));
+        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(199), t0));
+        // No block has slot 200.
+        assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(230), t0));
+        sched.record_snapshot_taken_at(EpochNo(0), SlotNo(230), t0);
+        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(299), t0));
+    }
+
+    /// On nodes that were started at different times a snapshot is due at the same
+    /// slots: the interval does not count from the last snapshot.
+    #[test]
+    fn a_snapshot_is_due_at_the_same_slots_on_all_nodes() {
+        let taken = |first: u64| -> Vec<u64> {
+            let mut sched = test_scheduler(100);
+            let now = Instant::now();
+            let mut taken = Vec::new();
+            for slot in first..=350 {
+                if sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(slot), now) {
+                    sched.record_snapshot_taken_at(EpochNo(0), SlotNo(slot), now);
+                    taken.push(slot);
+                }
+            }
+            // Without the first one of the run.
+            taken.split_off(1)
+        };
+        for first in [1, 37, 99] {
+            assert_eq!(taken(first), [100, 200, 300], "started at slot {first}");
+        }
     }
 
     /// Epoch boundary fires regardless of slot delta.
@@ -1016,7 +1037,7 @@ mod tests {
     /// The scheduler with production timing after the first snapshot of a run, at
     /// slot 1 of epoch 0, taken at the returned time.
     fn after_the_first_snapshot(caught_up: bool) -> (SnapshotScheduler, Instant) {
-        let mut sched = SnapshotScheduler::with_slot_interval(4_320);
+        let mut sched = SnapshotScheduler::new();
         if caught_up {
             sched.note_caught_up();
         }
@@ -1034,7 +1055,7 @@ mod tests {
     fn a_caught_up_node_takes_a_snapshot_after_the_delay_drawn() {
         let delay = Duration::from_secs(3 * 60 * 60);
         // An epoch boundary, then the slot interval.
-        for (epoch, slot) in [(1, 100), (0, 4_321)] {
+        for (epoch, slot) in [(1, 100), (0, 86_400)] {
             let (mut sched, t0) = after_the_first_snapshot(true);
             let due = t0 + Duration::from_secs(20 * 60);
             let mut range = None;
@@ -1050,15 +1071,15 @@ mod tests {
             );
             let no_draw = |_: Duration, _: Duration| -> Duration { panic!("a second draw") };
             let just_before = due + delay - Duration::from_millis(1);
-            assert!(!sched.check_with(EpochNo(2), SlotNo(9_000), just_before, no_draw));
+            assert!(!sched.check_with(EpochNo(2), SlotNo(90_000), just_before, no_draw));
             // Behind again: the delay that runs is kept.
             sched.set_catchup_mode(true);
-            assert!(sched.check_with(EpochNo(2), SlotNo(9_001), due + delay, no_draw));
+            assert!(sched.check_with(EpochNo(2), SlotNo(90_001), due + delay, no_draw));
             // The worker was busy: nothing was recorded, and the next block asks again.
-            assert!(sched.check_with(EpochNo(2), SlotNo(9_002), due + delay, no_draw));
-            sched.record_snapshot_taken_at(EpochNo(2), SlotNo(9_002), due + delay);
+            assert!(sched.check_with(EpochNo(2), SlotNo(90_002), due + delay, no_draw));
+            sched.record_snapshot_taken_at(EpochNo(2), SlotNo(90_002), due + delay);
             assert!(!sched.has_pending_deadline());
-            assert!(!sched.check_with(EpochNo(2), SlotNo(9_003), due + delay, no_draw));
+            assert!(!sched.check_with(EpochNo(2), SlotNo(90_003), due + delay, no_draw));
         }
     }
 
@@ -1104,8 +1125,8 @@ mod tests {
     #[test]
     fn snapshot_scheduler_haskell_defaults_pinned() {
         assert_eq!(
-            DEFAULT_SNAPSHOT_SLOT_INTERVAL, 4_320,
-            "defInterval = k*2 with k=2160"
+            DEFAULT_SNAPSHOT_SLOT_INTERVAL, 86_400,
+            "resolveSnapshotInterval: 40 * k with k = 2160"
         );
         assert_eq!(
             DEFAULT_SNAPSHOT_RATE_LIMIT,
@@ -1127,8 +1148,8 @@ mod tests {
     /// Sanity: configured slot interval is exposed via the accessor.
     #[test]
     fn snapshot_scheduler_slot_interval_accessor() {
-        let sched = SnapshotScheduler::with_slot_interval(864);
-        assert_eq!(sched.snapshot_slot_interval(), 864);
+        let sched = SnapshotScheduler::with_slot_interval(17_280);
+        assert_eq!(sched.snapshot_slot_interval(), 17_280);
         let sched = SnapshotScheduler::new();
         assert_eq!(
             sched.snapshot_slot_interval(),
@@ -1169,7 +1190,7 @@ mod tests {
     /// during genesis bulk sync.  Fix 4 raises the floor to 30 min.
     #[test]
     fn bulk_sync_epoch_boundary_suppressed_within_rate_limit() {
-        let mut sched = SnapshotScheduler::with_slot_interval(864).with_test_timing(
+        let mut sched = SnapshotScheduler::with_slot_interval(17_280).with_test_timing(
             Duration::from_secs(0),
             Duration::from_secs(0),
             Duration::from_secs(0),
@@ -1199,7 +1220,7 @@ mod tests {
     /// MUST fire (otherwise we'd never snapshot during long bulk syncs).
     #[test]
     fn bulk_sync_epoch_boundary_fires_after_bulk_rate_limit() {
-        let mut sched = SnapshotScheduler::with_slot_interval(864).with_test_timing(
+        let mut sched = SnapshotScheduler::with_slot_interval(17_280).with_test_timing(
             Duration::from_secs(0),
             Duration::from_secs(0),
             Duration::from_secs(0),
@@ -1225,7 +1246,7 @@ mod tests {
     /// not the bulk_sync_rate_limit.
     #[test]
     fn at_tip_mode_uses_normal_rate_limit_not_bulk() {
-        let mut sched = SnapshotScheduler::with_slot_interval(864).with_test_timing(
+        let mut sched = SnapshotScheduler::with_slot_interval(17_280).with_test_timing(
             Duration::from_secs(0),
             Duration::from_secs(0),
             Duration::from_secs(0),
@@ -1242,7 +1263,7 @@ mod tests {
         // but beyond the 10-min normal rate limit.
         // NOTE: with_test_timing sets rate_limit=0, so we need to test the
         // default rate_limit path explicitly by NOT using with_test_timing.
-        let mut sched2 = SnapshotScheduler::with_slot_interval(864);
+        let mut sched2 = SnapshotScheduler::with_slot_interval(17_280);
         sched2.set_bulk_sync_rate_limit(Duration::from_secs(1800));
         sched2.set_catchup_mode(false);
 
@@ -1263,7 +1284,7 @@ mod tests {
     /// Shutdown requests must always fire regardless of bulk_sync_rate_limit.
     #[test]
     fn shutdown_fires_regardless_of_bulk_rate_limit() {
-        let mut sched = SnapshotScheduler::with_slot_interval(864).with_test_timing(
+        let mut sched = SnapshotScheduler::with_slot_interval(17_280).with_test_timing(
             Duration::from_secs(0),
             Duration::from_secs(0),
             Duration::from_secs(0),

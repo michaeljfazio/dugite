@@ -195,10 +195,8 @@ pub fn has_capacity(tx: &mpsc::Sender<SnapshotRequest>) -> bool {
 ///
 /// Callers branch on this to decide whether to mark their scheduler's
 /// counter as "snapshot taken". Skipping on `Skipped` / `Closed`
-/// preserves the scheduler's `blocks_since_snapshot` so the next
-/// block retriggers the check — otherwise the
-/// `DEFAULT_SNAPSHOT_INTERVAL` (2000 blocks ≈ 11 h on mainnet) would
-/// delay the next attempt.
+/// keeps the snapshot due, so the next block tries again. Otherwise the
+/// next attempt would come one slot interval later, a day on mainnet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotEnqueue {
     /// Successfully sent to the worker. The save will fire on the
