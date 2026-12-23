@@ -998,7 +998,7 @@ async fn fork_replay_does_not_report_the_sender_of_a_bad_body() {
         .record(block.hash(), &bad, server());
 
     h.node
-        .apply_fork_switch_plan(tip.1, SlotNo(tip.0), Vec::new(), vec![*block.hash()])
+        .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), vec![*block.hash()])
         .await;
 
     assert!(

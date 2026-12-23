@@ -256,7 +256,7 @@ async fn a_switch_that_ends_at_the_intersection(p2_fails_in_the_ledger: bool) {
     h.node.chain_sel_handle = None;
     let a_slot = dugite_primitives::time::SlotNo(a.0);
     h.node
-        .apply_fork_switch_plan(a.1, a_slot, vec![x.1], vec![p1.1, *p2.hash()])
+        .apply_fork_switch_plan(None, a.1, a_slot, vec![x.1], vec![p1.1, *p2.hash()])
         .await;
 
     assert_eq!(h.ledger_tip_point().await, point(a));

@@ -1663,7 +1663,9 @@ pub struct Node {
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
     /// Stored blocks every start would refuse, not yet removed from the store
     /// ([`Self::drop_refused_blocks`]).
-    refused_blocks: parking_lot::Mutex<Vec<dugite_primitives::hash::Hash32>>,
+    refused_blocks: parking_lot::Mutex<refused::Refused>,
+    /// The next pass over the stored blocks is the one a start asks for.
+    start_reselection: std::sync::atomic::AtomicBool,
     /// What [`Self::drop_refused_blocks`] has removed since this node started.
     refused_removed: parking_lot::Mutex<refused::Removed>,
     /// Test hook: skip the era-tag checks in the node (header and pre-storage)
@@ -1789,6 +1791,8 @@ pub struct Node {
     /// Requests for another chain-selection pass over the stored blocks
     /// (Haskell `triggerChainSelectionAsync`), served by the main loop.
     pub(crate) reselect: Arc<crate::gsm::ReselectSignal>,
+    /// Chain selections in a row that ended at `MAX_RESELECT_ROUNDS`.
+    unsettled_selections: u32,
 
     /// Limit on Patience (capacity, rate) handed to every ChainSync task;
     /// `None` in praos mode or with `EnableLoP=false`.
@@ -2177,6 +2181,10 @@ fn halt_if_not_the_next_block(halt: &watch::Sender<Option<String>>, error: &Chai
 }
 
 // ─── Node impl: new() ────────────────────────────────────────────────────────
+
+/// Selections tried in a row after a refused fork before the node goes on with
+/// its other work (see `Node::apply_fork_switch_plan`).
+const MAX_RESELECT_ROUNDS: usize = 16;
 
 impl Node {
     /// The node's transaction validator, the one N2C LocalTxSubmission, N2N TxSubmission2 and
@@ -4054,7 +4062,8 @@ impl Node {
             #[cfg(test)]
             panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
-            refused_blocks: parking_lot::Mutex::new(Vec::new()),
+            refused_blocks: parking_lot::Mutex::new(refused::Refused::default()),
+            start_reselection: std::sync::atomic::AtomicBool::new(false),
             refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
             #[cfg(test)]
             skip_era_checks_for_test: false,
@@ -4123,6 +4132,7 @@ impl Node {
             peer_registry,
             loe_out,
             reselect,
+            unsettled_selections: 0,
             lop_params,
             historicity_cutoff_secs,
             csj,
@@ -4272,7 +4282,13 @@ impl Node {
         // may already hold the ledger_state read guard, so only the seq is taken.
         let seq = self.ledger_seq.read().await;
         let can = *seq.anchor_point() == Point::Origin && !seq.is_incoherent();
-        cs.set_ledger_can_reach_origin(can);
+        let could = cs.set_ledger_can_reach_origin(can);
+        if can && !could {
+            // Chains that start at genesis, unreachable until now, are
+            // candidates: look at the stored ones (Haskell's anchor is always
+            // reachable, so it has no such moment).
+            self.reselect.request();
+        }
     }
 
     /// Re-anchor the `LedgerSeq` on `ls` when it cannot reconstruct `ls`, so a
@@ -4347,9 +4363,11 @@ impl Node {
     ///    ouroboros-consensus 5.4.0.1); the gap-bridge runs no header validation
     ///    and the opcert counters reseed would miss the blocks. So they are NOT
     ///    adopted: the selection is truncated to the ledger tip (when that tip is
-    ///    on the selected chain), the `chain_fragment` is rolled back with it, and
-    ///    the stored copies are removed durably, to be fetched and validated again
-    ///    by the normal path.
+    ///    on the selected chain) and the `chain_fragment` is rolled back with it. The
+    ///    blocks stay stored, as in Haskell: the replay may have stopped for a reason
+    ///    that is not theirs (a read error), and one we forged may be on no peer yet.
+    ///    The reselection asked for at the end validates them. Only a stored copy that
+    ///    does not decode is removed.
     pub(crate) async fn settle_chain_db_with_ledger(&self, shutdown_rx: &watch::Receiver<bool>) {
         let ledger_point = self.ledger_state.read().await.tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
@@ -4510,19 +4528,42 @@ impl Node {
                             chain_slot,
                             blocks = removed.len(),
                             "The ChainDB selected chain is ahead of the ledger after replay: \
-                             truncating it to the ledger tip and dropping the stored copies, \
-                             which are fetched and validated again"
+                             truncating it to the ledger tip. The blocks stay stored and are \
+                             validated before they are selected again"
                         );
-                        if let Err(e) = db.remove_volatile_blocks_durable(&removed) {
+                        // A read that fails says nothing about the block.
+                        let unreadable: Vec<_> = removed
+                            .iter()
+                            .filter(|hash| match db.get_block(hash) {
+                                Ok(Some(cbor)) => {
+                                    dugite_serialization::decode_block_with_byron_epoch_length(
+                                        &cbor,
+                                        self.byron_epoch_length,
+                                    )
+                                    .is_err()
+                                }
+                                Ok(None) | Err(_) => false,
+                            })
+                            .copied()
+                            .collect();
+                        for hash in &unreadable {
+                            warn!(
+                                slot = db.get_volatile_block_meta(hash).map(|(slot, _)| slot.0),
+                                hash = %hash.to_hex(),
+                                "Removing a stored block that does not decode; it is fetched again"
+                            );
+                        }
+                        db.keep_volatile_blocks_out_of_gc(&removed);
+                        if let Err(e) = db.remove_volatile_blocks_durable(&unreadable) {
                             // Refused: the stored copies stay in the WAL. Take them
                             // out of memory so they are not selected again; the
                             // ledger replay validates anything that comes back.
                             warn!(
                                 error = %e,
-                                "Could not durably drop the stored copies past the ledger tip; \
-                                 dropped from memory only"
+                                "Could not durably remove the stored blocks that do not decode; \
+                                 removed from memory only"
                             );
-                            for hash in &removed {
+                            for hash in &unreadable {
                                 db.remove_volatile_block(hash);
                             }
                         }
@@ -4544,6 +4585,14 @@ impl Node {
         self.publish_view_now().await;
         // Before anything after this can halt: see `drop_refused_blocks`.
         self.drop_refused_blocks().await;
+        // The selection may just have been cut below stored chains it was compared
+        // with, and nothing but a block on one of them would select it. Haskell's
+        // `initialChainSelection` goes on to its next candidate when one is refused
+        // (`ChainSel.hs`, `chainSelection`). Asked at every start: when the
+        // selection is already the best, the pass changes nothing.
+        self.start_reselection
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.reselect.request();
     }
 
     /// Convenience: re-publish the view by taking the read lock and
@@ -7925,6 +7974,15 @@ impl Node {
             forge_clock::SystemClockMovedBack,
         >,
     ) -> Option<forge_clock::SystemClockMovedBack> {
+        if wake.is_ok() {
+            self.release_early_blocks().await;
+            // A pending reselection first: a block forged on the selection it is
+            // about to replace would be forged on the losing chain. With nothing
+            // better stored, the pass costs one look at the fork tips.
+            if self.reselect.take() {
+                self.reprocess_stored_blocks().await;
+            }
+        }
         match wake {
             Ok(Some(slot)) => {
                 self.try_forge_block_at(slot).await;
@@ -8256,6 +8314,7 @@ impl Node {
         let halt = self.ledger_halt.clone();
         let gsm = self.gsm_snapshot_rx.clone();
         let fragment = self.chain_fragment.clone();
+        let reselect = self.reselect.clone();
         let needed = ledger_behind_ticks_needed(interval, timeout);
         // It ends once it has halted the node.
         let tasks = &self.linked_tasks;
@@ -8293,11 +8352,11 @@ impl Node {
                             // the selection only: the blocks stay stored as a fork, as in
                             // Haskell's ChainSel (`ChainSel.hs:1318-1321, 1365-1370`
                             // truncate and mark invalid; they never delete stored
-                            // blocks). The next block that extends them makes chain
-                            // selection prefer that fork again and the fork switch
-                            // re-applies it with the full ledger rules, so a block that
-                            // really is bad is then rejected, cached and its peer
-                            // punished by the normal path. Nothing is deleted, so a
+                            // blocks). The main loop is asked to look at the stored
+                            // blocks again: chain selection prefers that fork and the
+                            // fork switch re-applies it with the full ledger rules, so
+                            // a block that really is bad is then rejected, cached and
+                            // its peer punished by the normal path. Nothing is deleted, so a
                             // `!connects_to_tip` child of a cut block, or an
                             // `AlreadyKnown` redelivery, cannot strand the node.
                             //
@@ -8379,8 +8438,9 @@ impl Node {
                                         blocks,
                                         "The ledger sat behind the ChainDB tip without moving: cut \
                                          the selection back to the ledger tip (the stored blocks \
-                                         stay as a fork and are re-evaluated when a child arrives)"
+                                         stay as a fork and are re-evaluated now)"
                                     );
+                                    reselect.request();
                                     recovered_at = Some(ledger_point.clone());
                                     state = LedgerBehindTicks::default();
                                     continue;
@@ -8564,7 +8624,7 @@ impl Node {
                 .await;
         } else if stored_body_bound_to_header(block, cbor) {
             if verdict {
-                self.record_refused(hash);
+                self.record_refused(hash).await;
             }
             self.abandon_failed_fork(hash, reason, parent).await;
         } else {
@@ -8640,6 +8700,73 @@ impl Node {
         }
     }
 
+    /// Take a selection back to `parent` because its block `hash` is from a slot
+    /// that has not come (beyond the clock skew), and hold the block out of chain
+    /// selection until it has. Haskell's ChainSync client waits for the slot, or
+    /// drops the peer, before the block is ever added (`InFutureCheck`).
+    async fn hold_early_block(
+        &self,
+        hash: dugite_primitives::hash::Hash32,
+        slot: dugite_primitives::time::SlotNo,
+        parent: &Point,
+    ) {
+        // Kept in the store until then, or there would be nothing to select; a peer
+        // is not asked again for a block it has sent. Within bounds: see
+        // `InvalidBlockCache::hold_early`.
+        let keep = match (&self.chain_sel_handle, self.latest_slot_come().await) {
+            (Some(cs), latest) => {
+                let latest = latest.unwrap_or(dugite_primitives::time::SlotNo(0));
+                let mut cache = cs.invalid_cache.write().await;
+                cache.hold_early(hash, slot, latest)
+            }
+            (None, _) => false,
+        };
+        self.truncate_selected_chain_and(parent, keep).await;
+    }
+
+    /// The last slot whose blocks are not from the future: the clock the
+    /// future-block check reads, and the skew it allows.
+    async fn latest_slot_come(&self) -> Option<dugite_primitives::time::SlotNo> {
+        let now = self.wall_clock_slot_for_header_arrival().await?;
+        let skew = dugite_consensus::praos::CLOCK_SKEW_SLOTS;
+        Some(dugite_primitives::time::SlotNo(now.0.saturating_add(skew)))
+    }
+
+    /// Give chain selection the held blocks whose slot has come, and ask it to
+    /// look at the stored blocks again. Forgets held blocks no longer stored.
+    async fn release_early_blocks(&self) {
+        let Some(ref cs) = self.chain_sel_handle else {
+            return;
+        };
+        if cs.invalid_cache.read().await.early().is_empty() {
+            return;
+        }
+        let Some(latest) = self.latest_slot_come().await else {
+            return;
+        };
+        // Never the ChainDB under the cache lock.
+        let mut gone: Vec<_> = cs
+            .invalid_cache
+            .read()
+            .await
+            .early()
+            .keys()
+            .copied()
+            .collect();
+        {
+            let db = self.chain_db.read().await;
+            gone.retain(|hash| !db.has_block(hash));
+        }
+        let due = {
+            let mut cache = cs.invalid_cache.write().await;
+            cache.release_early(|hash, _| gone.contains(hash));
+            cache.release_early(|_, slot| slot <= latest)
+        };
+        if due {
+            self.reselect.request();
+        }
+    }
+
     /// Abandon a fork whose replay failed (a body-hash mismatch or a ledger
     /// apply error on a fork-replayed block).
     ///
@@ -8684,10 +8811,21 @@ impl Node {
     /// `intersection`, a valid common ancestor, without recording anything as
     /// invalid.
     async fn truncate_selected_chain(&self, intersection: &dugite_primitives::block::Point) {
+        self.truncate_selected_chain_and(intersection, false).await;
+    }
+
+    /// [`Self::truncate_selected_chain`]; with `keep_stored` the blocks it takes off
+    /// the selection stay stored until the ImmutableDB has passed their slot.
+    async fn truncate_selected_chain_and(&self, intersection: &Point, keep_stored: bool) {
         {
             let mut db = self.chain_db.write().await;
             match db.rollback_to_point(intersection) {
-                Ok(dropped) => self.announce_cut(&dropped, intersection),
+                Ok(dropped) => {
+                    if keep_stored {
+                        db.keep_volatile_blocks_out_of_gc(&dropped);
+                    }
+                    self.announce_cut(&dropped, intersection)
+                }
                 Err(e) => {
                     error!(error = %e, "Rollback of the selected chain to the intersection failed");
                 }
@@ -9050,9 +9188,16 @@ impl Node {
     /// `Storage/ChainDB/Impl/ChainSel.hs` L377-418), under the LoE published
     /// now.
     pub(crate) async fn reprocess_stored_blocks(&mut self) {
+        // A halted ledger follows no switch: the node is stopping.
+        if self.ledger_halted().is_some() {
+            return;
+        }
         let Some(handle) = self.chain_sel_handle.clone() else {
             return;
         };
+        let at_start = self
+            .start_reselection
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(dugite_storage::AddBlockResult::TriggeredFork {
             intersection_hash,
             intersection_slot,
@@ -9066,8 +9211,27 @@ impl Node {
                 "Reprocessing the stored blocks selected a better chain — switching"
             );
             let _ = self
-                .apply_fork_switch_plan(intersection_hash, intersection_slot, rollback, apply)
+                .apply_fork_switch_plan(None, intersection_hash, intersection_slot, rollback, apply)
                 .await;
+            // A start goes through every stored chain here, and may halt on a later one.
+            // Not while the node runs: the removal rewrites the whole log and halts if
+            // it cannot, and peers decide how often a block is refused. There a refused
+            // block is marked in memory, and its fork is collected at the first flush after
+            // 60 s. Killed before that, the next start may refuse the block again, and its
+            // settle step removes it. It can go back to the chain without the block: it
+            // began at a snapshot on the refused fork, or from genesis, so at or below the
+            // point where the two branch off, and the ledger reaches back to there. A
+            // second refused fork that branches off below that snapshot can still cost
+            // one halt, which removes its block first.
+            if at_start {
+                self.drop_refused_blocks().await;
+                // Not settled: the pass asked for later belongs to the start too.
+                let settled = self.unsettled_selections == 0;
+                self.start_reselection
+                    .store(!settled, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            self.unsettled_selections = 0;
         }
     }
 
@@ -9086,22 +9250,29 @@ impl Node {
     /// BEFORE it replaces the current chain, so a bad candidate leaves the
     /// current chain in place, or hands over its valid prefix when that is
     /// preferred (`ChainSel.hs`, `chainSelection`'s `go`, ouroboros-consensus
-    /// 5.4.0.1, l. 1140-1195). So selection is run again over what the
-    /// VolatileDB holds, with the chain selected before the switch competing
-    /// as the current chain, and its result replayed. Each round that goes
-    /// round again has put another block in the invalid set or removed a bad
-    /// copy, so the candidates shrink; the cap is a backstop (#1321).
+    /// 5.5.0.0, L1115-1188). So the selection goes on over the candidates it
+    /// had, with the chain selected before the switch competing as the current
+    /// chain, and its result is replayed. Each round that goes round again has
+    /// put another block in the invalid set or removed a bad copy, so the
+    /// candidates shrink; the cap is a backstop (#1321).
+    ///
+    /// `trigger` is the block whose arrival started the selection, `None` for a
+    /// reprocess: it decides which stored chains are candidates (#1834).
     async fn apply_fork_switch_plan(
         &mut self,
+        trigger: Option<dugite_primitives::hash::Hash32>,
         intersection_hash: dugite_primitives::hash::Hash32,
         intersection_slot: dugite_primitives::time::SlotNo,
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
     ) -> ForkSwitchOutcome {
-        const MAX_RESELECT_ROUNDS: usize = 16;
         // `rollback` is newest first: its head is the tip selected before the
         // switch.
-        let incumbent = rollback.first().copied();
+        let mut failed = dugite_storage::FailedSwitch {
+            trigger,
+            incumbent: rollback.first().copied(),
+            tried: vec![apply.clone()],
+        };
         let mut replay = None;
         let (mut outcome, mut abandoned) = self
             .apply_fork_switch_plan_once(
@@ -9113,15 +9284,19 @@ impl Node {
             )
             .await;
         let mut rounds = 0;
+        let mut settled = true;
         while abandoned {
             let Some(handle) = self.chain_sel_handle.clone() else {
                 break;
             };
             if rounds == MAX_RESELECT_ROUNDS {
+                settled = false;
+                let wait = self.ask_for_a_later_reselection();
                 warn!(
                     rounds,
-                    "Chain selection after a failed fork replay did not settle; \
-                     staying at the current tip until the next block"
+                    retry_in_secs = wait.as_secs(),
+                    "Chain selection after a failed fork replay did not settle: the node \
+                     stays at the current tip and looks at the stored blocks again later"
                 );
                 break;
             }
@@ -9131,7 +9306,7 @@ impl Node {
                 intersection_slot,
                 rollback,
                 apply,
-            }) = handle.reselect_after_failed_fork(incumbent).await
+            }) = handle.reselect_after_failed_fork(failed.clone()).await
             else {
                 break;
             };
@@ -9141,6 +9316,7 @@ impl Node {
                 round = rounds,
                 "Failed fork replay: re-selected a chain from the stored candidates"
             );
+            failed.tried.push(apply.clone());
             (outcome, abandoned) = self
                 .apply_fork_switch_plan_once(
                     intersection_hash,
@@ -9151,10 +9327,29 @@ impl Node {
                 )
                 .await;
         }
+        if settled {
+            self.unsettled_selections = 0;
+        }
         if let Some(replay) = replay {
             self.follow_fork_switch(replay).await;
         }
         outcome
+    }
+
+    /// Ask for a reselection after a wait, which doubles from 1 s to about a minute
+    /// while selections end at the cap: every round has refused a block, so they
+    /// come to an end, but a peer that keeps sending such forks must not keep the
+    /// node from its other work.
+    fn ask_for_a_later_reselection(&mut self) -> std::time::Duration {
+        let wait = std::time::Duration::from_secs(1 << self.unsettled_selections.min(6));
+        self.unsettled_selections = self.unsettled_selections.saturating_add(1);
+        let reselect = self.reselect.clone();
+        // Not a linked task: it only waits once and asks, and then ends.
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            reselect.request();
+        });
+        wait
     }
 
     /// One replay of a switch plan. The flag is true when the replay was
@@ -9410,10 +9605,10 @@ impl Node {
                                     break;
                                 }
                                 // FutureBlock during fork replay: transient — do NOT
-                                // blacklist.  The fork is simply abandoned for now; the
-                                // peer may reconnect and re-offer the fork once the slot
-                                // has passed.  All other errors are permanent crypto
-                                // failures and go through abandon_failed_fork normally.
+                                // blacklist.  The block is held out of chain selection
+                                // until its slot comes, and selection goes on without
+                                // it.  All other errors are permanent crypto failures and
+                                // go through abandon_failed_fork normally.
                                 if matches!(
                                     reason,
                                     dugite_consensus::ConsensusError::FutureBlock { .. }
@@ -9427,8 +9622,13 @@ impl Node {
                                     self.metrics
                                         .header_validation_failures_total
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    // Roll back chain + ledger without touching invalid_cache.
-                                    self.truncate_selected_chain(&rollback_point).await;
+                                    self.hold_early_block(
+                                        fork_block.header.header_hash,
+                                        fork_block.slot(),
+                                        &rollback_point,
+                                    )
+                                    .await;
+                                    abandoned = true;
                                     break;
                                 }
                                 warn!(
@@ -9443,7 +9643,7 @@ impl Node {
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 refused::say_if_the_node_is_too_old(&reason, &fork_block);
                                 if refused::by_the_header_rules(&reason) {
-                                    self.record_refused(fork_block.header.header_hash);
+                                    self.record_refused(fork_block.header.header_hash).await;
                                 }
                                 self.abandon_failed_fork(
                                     fork_block.header.header_hash,
@@ -10055,12 +10255,13 @@ impl Node {
                     // `StoredAsFork`, the divergence cascades, and the
                     // forecast-horizon disconnect terminates sync.
                     //
-                    // The block is durable in VolatileDB; chain selection
-                    // will re-evaluate `fork_tips` on the next
-                    // `process_add_block` call.  When the missing ancestors
-                    // arrive `switch_to_fork` will succeed and the
-                    // `TriggeredFork` arm below will roll the ledger
-                    // forward through them in one batch.
+                    // The block is durable in VolatileDB.  When a missing
+                    // ancestor arrives, that ancestor's own selection follows
+                    // its stored successors to this block, and the
+                    // `TriggeredFork` arm below rolls the ledger forward
+                    // through them in one batch.  Any other chain it is on is
+                    // looked at again when a block is added to it, or by
+                    // `reprocess_stored_blocks`.
                     trace!(
                         slot = block_slot.0,
                         block = block_number.0,
@@ -10091,6 +10292,7 @@ impl Node {
                 }) => {
                     match self
                         .apply_fork_switch_plan(
+                            Some(block_hash),
                             intersection_hash,
                             intersection_slot,
                             rollback,
@@ -10216,8 +10418,10 @@ impl Node {
             //
             // Fix: if the error is FutureBlock, roll back the chain to the
             // parent (so we are not stuck with an unapplied tip) but do NOT
-            // insert into invalid_cache.  The peer will reconnect and re-offer
-            // once the slot has passed.
+            // insert into invalid_cache.  The block stays stored and is held
+            // out of chain selection until its slot comes: the stored blocks are
+            // then looked at again (`release_early_blocks`).  A re-offered copy
+            // is AlreadyKnown and would not select it.
             if matches!(reason, dugite_consensus::ConsensusError::WrongEra(_)) {
                 warn!(
                     peer = %fetched.peer,
@@ -10255,12 +10459,12 @@ impl Node {
                 self.metrics
                     .header_validation_failures_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Roll back chain + ledger but do NOT insert into invalid_cache.
                 let parent_point = {
                     let ls = self.ledger_state.read().await;
                     ls.tip.point.clone()
                 };
-                self.truncate_selected_chain(&parent_point).await;
+                self.hold_early_block(block_hash, block_slot, &parent_point)
+                    .await;
                 return;
             }
 
@@ -10876,6 +11080,10 @@ impl Node {
                 // For a block at or below a switch's intersection it is on the
                 // new selected chain too: the plan is moot.
                 self.reject_phase2_fatal_block(&block, &e, &parent).await;
+                // Haskell has no deferral: it refuses the block before it is
+                // selected. Here the selection has gone back below blocks it
+                // was compared with, so every stored chain is looked at again.
+                self.reselect.request();
                 return if fork_rollback.is_some() {
                     Phase2FlushOutcome::RejectedOnNewChain
                 } else {
@@ -13976,6 +14184,7 @@ impl Node {
                         "Forge: chain selection switched forks; replaying the switch",
                     );
                     self.apply_fork_switch_plan(
+                        Some(*block.hash()),
                         intersection_hash,
                         intersection_slot,
                         rollback,
@@ -14802,6 +15011,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod chain_sel_candidates_tests;
 #[cfg(test)]
 mod checkpoint_tests;
 #[cfg(test)]

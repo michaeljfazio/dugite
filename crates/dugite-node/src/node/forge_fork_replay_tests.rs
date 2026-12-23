@@ -46,7 +46,7 @@ async fn store_fork_block(h: &mut Harness, cbor: &[u8], parent: (u64, Hash32)) -
 /// fork-switch handler, as the forge does after its pass switched forks.
 async fn replay_switch(h: &mut Harness, parent: (u64, Hash32), hash: Hash32) {
     h.node
-        .apply_fork_switch_plan(parent.1, SlotNo(parent.0), Vec::new(), vec![hash])
+        .apply_fork_switch_plan(None, parent.1, SlotNo(parent.0), Vec::new(), vec![hash])
         .await;
 }
 

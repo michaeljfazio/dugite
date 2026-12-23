@@ -23,9 +23,14 @@
 //! - **Candidate contains the LoE tip**: it may be adopted up to `k` blocks
 //!   past the tip (`takeOldest k candSuffix`).
 //! - **Candidate diverges from the LoE fragment before its tip**: it is
-//!   trimmed to the divergence point (`candPrefix`) — i.e. nothing NEW from
-//!   that candidate may be adopted; the block stays in the VolatileDB and
-//!   re-enters selection when the LoE moves (`ChainSelReprocessLoEBlocks`).
+//!   trimmed to the divergence point (`candPrefix`), which may still be longer
+//!   than the selection. The rest stays in the VolatileDB and re-enters
+//!   selection when the LoE moves (`ChainSelReprocessLoEBlocks`).
+//!
+//! The published fragment is anchored at the immutable tip its publisher saw.
+//! Chain selection reads it relative to the CURRENT immutable tip (Haskell
+//! `sanitizeLoEFrag`, L795-806): the part after that tip, or, when the fragment
+//! does not contain it, the empty fragment there.
 //!
 //! The walk consults the candidate's ancestry through VolatileDB `prev_hash`
 //! links. A parent that has left the VolatileDB is, on any adoptable chain,
@@ -35,20 +40,20 @@
 //! `switch_chain` (unreachable intersection).
 
 use crate::volatile_db::VolatileDB;
-use dugite_consensus::loe::LoeState;
+use dugite_consensus::loe::{LoePoint, LoeState};
 use dugite_primitives::hash::Hash32;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Pre-indexed view of a published [`LoeState`] for O(1) membership checks.
-///
-/// Rebuilt only when another `Arc<LoeState>` is published (the governor
-/// republishes at most ~1/s).
+/// Pre-indexed view of a published [`LoeState`] for O(1) membership checks,
+/// relative to one immutable tip.
 #[derive(Debug)]
 pub struct LoeView {
     /// The published value this view was built from. Held, so that a later
     /// value cannot be allocated at the same address and pass for it.
     source: Arc<LoeState>,
+    /// The immutable tip it was built for (`None` = Origin).
+    immutable_tip: Option<Hash32>,
     /// Disabled → selection is unconstrained.
     pub disabled: bool,
     /// All fragment member hashes INCLUDING the anchor hash (when concrete).
@@ -61,21 +66,28 @@ pub struct LoeView {
 }
 
 impl LoeView {
-    /// Build the view of a published state.
-    pub fn build(source: Arc<LoeState>) -> Self {
+    /// Build the view of `source` for a chain whose immutable tip is
+    /// `immutable_tip` (`sanitizeLoEFrag`, `Impl/ChainSel.hs` L795-806).
+    pub fn build(source: Arc<LoeState>, immutable_tip: Option<Hash32>) -> Self {
         let (disabled, members, tip_hash, k) = match &*source {
             LoeState::Disabled => (true, HashSet::new(), None, u64::MAX),
             LoeState::Fragment { anchor, entries, k } => {
-                let mut members: HashSet<[u8; 32]> = entries.iter().map(|p| p.hash).collect();
-                if let Some(a) = anchor {
-                    members.insert(a.hash);
-                }
-                let tip_hash = entries.last().map(|p| p.hash).or(anchor.map(|a| a.hash));
-                (false, members, tip_hash, *k)
+                let tip = immutable_tip.map(|h| *h.as_bytes());
+                // `AF.splitAfterPoint loeFrag (AF.anchorPoint curChain)`.
+                let after: Option<&[LoePoint]> = if anchor.map(|a| a.hash) == tip {
+                    Some(entries)
+                } else {
+                    tip.and_then(|t| entries.iter().position(|p| p.hash == t))
+                        .map(|at| &entries[at + 1..])
+                };
+                let after = after.unwrap_or(&[]);
+                let members = after.iter().map(|p| p.hash).chain(tip).collect();
+                (false, members, after.last().map(|p| p.hash).or(tip), *k)
             }
         };
         LoeView {
             source,
+            immutable_tip,
             disabled,
             members,
             tip_hash,
@@ -83,9 +95,9 @@ impl LoeView {
         }
     }
 
-    /// Whether this is the view of `source`.
-    pub fn is_view_of(&self, source: &Arc<LoeState>) -> bool {
-        Arc::ptr_eq(&self.source, source)
+    /// Whether this is the view of `source` for `immutable_tip`.
+    pub fn is_view_of(&self, source: &Arc<LoeState>, immutable_tip: Option<Hash32>) -> bool {
+        Arc::ptr_eq(&self.source, source) && self.immutable_tip == immutable_tip
     }
 
     fn is_member(&self, hash: &Hash32) -> bool {
@@ -102,14 +114,14 @@ impl LoeView {
 pub enum LoeVerdict {
     /// LoE disabled, or the candidate respects it — adoptable as-is.
     Allowed,
-    /// The candidate contains the LoE tip but extends more than `k` blocks
-    /// past it: adoptable only up to the ancestor `k` blocks past the tip
-    /// (`candPrefix ++ takeOldest k candSuffix`).
+    /// Adoptable only up to this ancestor. The candidate contains the LoE tip
+    /// and goes more than `k` blocks past it: the ancestor `k` blocks past the
+    /// tip (`candPrefix ++ takeOldest k candSuffix`). Or it leaves the LoE
+    /// fragment before its tip: the block where it does (`candPrefix`).
     TrimmedTo(Hash32),
-    /// The candidate diverges from the LoE fragment before its tip
-    /// (`candPrefix` case — nothing new adoptable), or its ancestry cannot
-    /// be resolved. The block(s) stay in the VolatileDB; selection
-    /// re-evaluates when the LoE advances.
+    /// Nothing of the candidate is adoptable: it leaves the LoE fragment at the
+    /// immutable tip, or its ancestry cannot be resolved. The block(s) stay in
+    /// the VolatileDB; selection re-evaluates when the LoE advances.
     Deferred,
 }
 
@@ -118,11 +130,10 @@ pub enum LoeVerdict {
 /// Walks the candidate's ancestry until it reaches the LoE fragment:
 /// - first hit IS the LoE tip and the walk depth `d ≤ k` → `Allowed`
 ///   (`candPrefix ++ takeOldest k candSuffix` covers the whole candidate);
-/// - first hit is the tip with `d > k` → `Deferred` (the tip itself is more
-///   than k past the LoE; the adoptable prefix is not this tip);
+/// - first hit is the tip with `d > k` → `TrimmedTo` the ancestor `k` past it;
 /// - first hit is a NON-tip member (candidate diverges from the fragment
-///   before its tip — Haskell's non-null `loeSuffix`) → `Deferred`
-///   (`trimmedCand = candPrefix`: nothing new adoptable from here);
+///   before its tip — Haskell's non-null `loeSuffix`) → `TrimmedTo` that member
+///   (`trimmedCand = candPrefix`), or `Deferred` when it is the immutable tip;
 /// - the walk exits the VolatileDB (reached the immutable tip = anchor
 ///   conceptually) — treated as an anchor hit.
 pub fn loe_verdict_for_candidate(
@@ -193,7 +204,11 @@ pub fn loe_verdict_for_candidate(
         if view.is_member(&parent) {
             // Hit the fragment BELOW its tip: the candidate diverges from
             // the LoE fragment (non-null loeSuffix) → candPrefix only.
-            return LoeVerdict::Deferred;
+            return if volatile.has_block(&parent) {
+                LoeVerdict::TrimmedTo(parent)
+            } else {
+                LoeVerdict::Deferred
+            };
         }
         if !volatile.has_block(&parent) {
             // Left the VolatileDB without meeting a non-empty fragment:
