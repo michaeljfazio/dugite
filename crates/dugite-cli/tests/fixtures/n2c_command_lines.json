@@ -1,0 +1,198 @@
+{
+ "cardano_cli": "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6 git rev 206291115de9cc2c6661827e60748468062f421b",
+ "acquire": [
+  {
+   "args": [
+    "era-history"
+   ],
+   "era_connection": "8108",
+   "query_connection": "8108"
+  },
+  {
+   "args": [
+    "era-history",
+    "--volatile-tip"
+   ],
+   "era_connection": "8108",
+   "query_connection": "8108"
+  },
+  {
+   "args": [
+    "era-history",
+    "--immutable-tip"
+   ],
+   "era_connection": "8108",
+   "query_connection": "810a"
+  }
+ ],
+ "utxo_sets": [
+  {
+   "era": 1,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "8203820082008201820681581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 1,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008201820f81825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 2,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "8203820082008202820681581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 2,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008202820f81825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 3,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "8203820082008203820681581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 3,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008203820f81825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 4,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "8203820082008204820681581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 4,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008204820f81825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 5,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "8203820082008205820681581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 5,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008205820f81825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 6,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "82038200820082068206d9010281581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 6,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008206820fd9010281825820010101010101010101010101010101010101010101010101010101010101010101"
+  },
+  {
+   "era": 7,
+   "args": [
+    "utxo",
+    "--address",
+    "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9"
+   ],
+   "query": "82038200820082078206d9010281581d6033333333333333333333333333333333333333333333333333333333"
+  },
+  {
+   "era": 7,
+   "args": [
+    "utxo",
+    "--tx-in",
+    "0101010101010101010101010101010101010101010101010101010101010101#1"
+   ],
+   "query": "8203820082008207820fd9010281825820010101010101010101010101010101010101010101010101010101010101010101"
+  }
+ ],
+ "tip": [
+  {
+   "replies": "origin",
+   "args": [
+    "--output-yaml"
+   ],
+   "stdout": "epoch: 0\nera: Conway\nslotInEpoch: 0\nslotsToEpochEnd: 400\nsyncProgress: '0.00'\n",
+   "stdout_with_out_file": ""
+  },
+  {
+   "replies": "past_horizon",
+   "args": [
+    "--output-yaml"
+   ],
+   "stdout": "block: 321\nhash: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\nslot: 5000\n",
+   "stdout_with_out_file": ""
+  },
+  {
+   "replies": "past_horizon",
+   "args": [],
+   "stdout": "{\n    \"block\": 321,\n    \"hash\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\n    \"slot\": 5000\n}",
+   "stdout_with_out_file": ""
+  }
+ ],
+ "protocol_parameters_out_file": [
+  {
+   "replies": "conway",
+   "args": [],
+   "stdout_with_out_file": "",
+   "out_file_is_stdout": true,
+   "stderr": ""
+  },
+  {
+   "replies": "conway",
+   "args": [
+    "--output-yaml"
+   ],
+   "stdout_with_out_file": "",
+   "out_file_is_stdout": true,
+   "stderr": ""
+  }
+ ]
+}

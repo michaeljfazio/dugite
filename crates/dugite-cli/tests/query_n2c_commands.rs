@@ -998,11 +998,12 @@ fn utxo_output_is_that_of_the_era_of_the_node() {
 }
 
 /// `fixtures/n2c_chained_replies.json`: commands that ask again with the first reply. A pool in the
-/// stake distribution of the pools has the DRep of its reward account.
+/// stake distribution of the pools has the DRep of its reward account. The account is that of the
+/// pool's current parameters: a pool that is retired or has only future parameters has `null`.
 #[test]
 fn queries_with_a_second_question_print_what_cardano_cli_prints() {
     let chained = include_str!("fixtures/n2c_chained_replies.json");
-    assert_eq!(prints_what_cardano_cli_prints(chained), (13, 3));
+    assert_eq!(prints_what_cardano_cli_prints(chained), (16, 3));
 }
 
 /// `fixtures/n2c_yaml_replies.json`: the commands that write YAML, for replies of the other fixtures.
@@ -1012,21 +1013,35 @@ fn queries_print_the_yaml_of_cardano_cli() {
     assert_eq!(prints_what_cardano_cli_prints(yaml), (27, 0));
 }
 
-/// cardano-cli 11.7.0.0 sends `[10]` instead of `[8]` for `--immutable-tip`. protocol-parameters and
-/// tx-mempool have no such option there.
+/// `fixtures/n2c_command_lines.json`: what cardano-cli 11.7.0.0 sent or printed for a command line.
+fn recorded_command_lines(section: &str) -> Vec<serde_json::Value> {
+    let recorded = include_str!("fixtures/n2c_command_lines.json");
+    let recorded: serde_json::Value = serde_json::from_str(recorded).unwrap();
+    let lines = recorded[section].as_array().unwrap().clone();
+    assert!(!lines.is_empty(), "{section}");
+    lines
+}
+
+fn args_of(case: &serde_json::Value) -> Vec<&str> {
+    let args = case["args"].as_array().unwrap().iter();
+    args.map(|arg| arg.as_str().unwrap()).collect()
+}
+
+/// cardano-cli acquires on one connection to learn the era and on a second one for the query. The
+/// option decides the second. protocol-parameters and tx-mempool have no such option there.
 #[test]
 fn a_query_asks_for_the_tip_of_the_command_line() {
-    for (option, acquire) in [
-        (None, "acquire"),
-        (Some("--volatile-tip"), "acquire"),
-        (Some("--immutable-tip"), "acquire immutable tip"),
-    ] {
-        let mut args = vec!["era-history"];
-        args.extend(option);
+    for case in recorded_command_lines("acquire") {
+        let args = args_of(&case);
         let script = Script(vec![(query_bytes("history"), tip_fixture("history"))]);
         let (output, asked) = run(&args, script);
         assert!(output.status.success(), "{args:?}: {asked:?}");
-        assert_eq!(asked[0], acquire, "{args:?}: {asked:?}");
+        let wanted = match case["query_connection"].as_str().unwrap() {
+            "8108" => "acquire",
+            "810a" => "acquire immutable tip",
+            other => panic!("{other}"),
+        };
+        assert_eq!(asked[0], wanted, "{args:?}: {asked:?}");
     }
     let both = ["--volatile-tip", "--immutable-tip"];
     refused_before_the_socket("era-history", &both, "cannot be used with");
@@ -1037,32 +1052,49 @@ fn a_query_asks_for_the_tip_of_the_command_line() {
     }
 }
 
-/// A `Set` has the tag 258 from Conway on; before, the ledger's decoder refuses it. The bytes are
-/// those of cardano-cli 11.7.0.0 for a node in each era.
+/// A `Set` has the tag 258 from Conway on. A node in an earlier era refuses it: the query is read
+/// with `LC.fromEraCBOR @era` (ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L843, L852),
+/// that is at the lowest protocol version of the era, 7 for Babbage. Below 9, `decodeSet`
+/// (cardano-ledger 95b369053fd3 `Binary/Decoding/Decoder.hs` L942-951) is
+/// `Set.fromList <$> decodeCollection decodeListLenOrIndef valueDecoder`, which has no `allowTag`.
 #[test]
 fn utxo_queries_tag_a_set_from_conway_on() {
-    let address = "addr_test1vqenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvenxvc9myyf9";
-    let address_bytes = format!("81581d60{}", "33".repeat(28));
-    let id = "01".repeat(32);
-    let tx_in = format!("{id}#1");
-    for era in 1..=7u8 {
-        let tag = if era < 6 { "" } else { "d90102" };
-        for (args, query) in [
-            (
-                ["utxo", "--address", address],
-                format!("8206{tag}{address_bytes}"),
-            ),
-            (
-                ["utxo", "--tx-in", &tx_in],
-                format!("820f{tag}81825820{id}01"),
-            ),
-        ] {
-            // No reply: the mock node records the query and hangs up.
-            let script = Script(vec![(query_bytes("era"), vec![0x82, 0x04, era])]);
-            let (_, asked) = run(&args, script);
-            let wanted = format!("UNEXPECTED 82038200820082{era:02x}{query}");
-            assert!(asked.contains(&wanted), "{args:?}, era {era}: {asked:?}");
-        }
+    for case in recorded_command_lines("utxo_sets") {
+        let args = args_of(&case);
+        let era = u8::try_from(case["era"].as_u64().unwrap()).unwrap();
+        // No reply: the mock node records the query and hangs up.
+        let script = Script(vec![(query_bytes("era"), vec![0x82, 0x04, era])]);
+        let (_, asked) = run(&args, script);
+        let wanted = format!("UNEXPECTED {}", case["query"].as_str().unwrap());
+        assert!(asked.contains(&wanted), "{args:?}, era {era}: {asked:?}");
+    }
+}
+
+/// With `--out-file` cardano-cli prints nothing, and the file holds what it prints without.
+#[test]
+fn protocol_parameters_out_file_is_silent() {
+    for case in recorded_command_lines("protocol_parameters_out_file") {
+        assert_eq!(case["out_file_is_stdout"], true);
+        let replies = case["replies"].as_str().unwrap();
+        let reply = fixture("n2c_pparams_replies", "", replies);
+        let script = Script(vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (hex::decode("82038200820082068103").unwrap(), reply),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["protocol-parameters"];
+        args.extend(args_of(&case));
+        let (printed, _) = run(&args, script.clone());
+        assert!(printed.status.success() && !printed.stdout.is_empty());
+        args.extend(["--out-file", "parameters"]);
+        let (output, _) = run_in(dir.path(), &args, script);
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(
+            stdout(&output),
+            case["stdout_with_out_file"].as_str().unwrap()
+        );
+        let file = std::fs::read(dir.path().join("parameters")).unwrap();
+        assert_eq!(file, printed.stdout, "{args:?}");
     }
 }
 
@@ -1252,6 +1284,8 @@ fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
     let cases: serde_json::Value = serde_json::from_str(cases).unwrap();
     let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
     let (mut printed, mut refused) = (0, 0);
+    // The newer files name the cardano-cli beside the cases.
+    let cases = cases.get("cases").unwrap_or(&cases);
     for case in cases.as_array().unwrap() {
         let args: Vec<&str> = case["args"]
             .as_array()
