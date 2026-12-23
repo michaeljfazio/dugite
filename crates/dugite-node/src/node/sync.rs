@@ -5685,43 +5685,6 @@ pub(crate) async fn chainsync_client_task(
                             debug!(%peer_addr, "GSM PeerActive event dropped: {e}");
                         }
 
-                        // Header-level envelope check, against the head of the
-                        // peer's OWN chain (Haskell: the ChainSync client's
-                        // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
-                        // and `UnexpectedPrevHash`): a header that inflates or repeats
-                        // its block number, whose slot is not a later one, or that
-                        // does not extend the last one,
-                        // the intersection or the last rollback point, is a
-                        // protocol violation, and is refused before it can be
-                        // fetched, stored or counted by chain selection.
-                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
-                                 parent cannot be read; disconnecting"
-                            ));
-                        };
-                        if let Err(e) = peer_headers.roll_forward(&facts) {
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header at slot {slot} that does \
-                                 not follow its chain: {e}; disconnecting"
-                            ));
-                        }
-
-                        // Checkpoints, right after the block-number check as in
-                        // Haskell's `validateEnvelope`, for every era: the eager
-                        // validation below covers neither Byron nor the eras
-                        // before Conway. A mismatch ends the session as Haskell's
-                        // `HeaderError` does (`Client.hs` `checkValid`, `disconnect`).
-                        if let Err(e) = consensus_seed.validate_if_checkpoint(
-                            header_block_no,
-                            &dugite_primitives::hash::Hash32::from_bytes(hash),
-                        ) {
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header that contradicts a \
-                                 checkpoint at slot {slot}: {e}; disconnecting"
-                            ));
-                        }
-
                         // The header waits until its slot has begun and our chain reaches
                         // far enough to judge it (`checkTime`). The peer does not answer for
                         // that time, so the Limit on Patience is paused (`pauseBucket`); the
@@ -5924,6 +5887,47 @@ pub(crate) async fn chainsync_client_task(
                                 ));
                             }
                         };
+
+                        // After the wait, as `checkValid` comes after `checkTime` (`Client.hs`
+                        // L1505-1518). The wait reads the header's slot and nothing else of
+                        // it, so nothing has been made of its number or its parent yet.
+                        //
+                        // Header-level envelope check, against the head of the
+                        // peer's OWN chain (Haskell: the ChainSync client's
+                        // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
+                        // and `UnexpectedPrevHash`): a header that inflates or repeats
+                        // its block number, whose slot is not a later one, or that
+                        // does not extend the last one,
+                        // the intersection or the last rollback point, is a
+                        // protocol violation, and is refused before it can be
+                        // fetched, stored or counted by chain selection.
+                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
+                                 parent cannot be read; disconnecting"
+                            ));
+                        };
+                        if let Err(e) = peer_headers.roll_forward(&facts) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} that does \
+                                 not follow its chain: {e}; disconnecting"
+                            ));
+                        }
+
+                        // Checkpoints, right after the block-number check as in
+                        // Haskell's `validateEnvelope`, for every era: the eager
+                        // validation below covers neither Byron nor the eras
+                        // before Conway. A mismatch ends the session as Haskell's
+                        // `HeaderError` does (`Client.hs` `checkValid`, `disconnect`).
+                        if let Err(e) = consensus_seed.validate_if_checkpoint(
+                            header_block_no,
+                            &dugite_primitives::hash::Hash32::from_bytes(hash),
+                        ) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header that contradicts a \
+                                 checkpoint at slot {slot}: {e}; disconnecting"
+                            ));
+                        }
 
                         // The era tag is not part of the header's hash, so nothing else here
                         // would notice a wrong one (`HardForkEnvelopeErrWrongEra`,

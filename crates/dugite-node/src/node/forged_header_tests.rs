@@ -828,3 +828,45 @@ async fn the_jumpers_jump_while_the_header_of_the_dynamo_waits() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     server.abort();
 }
+
+/// `checkTime` comes before `checkValid` (`Client.hs` L1505-1518): a header with a wrong
+/// number past the forecast range waits as a right one does, and is refused for its
+/// number once our own chain reaches far enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_with_a_wrong_number_is_refused_after_the_wait() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let (cbor, near) = won(&h, CONWAY, tip.0 + 6, (2, tip.1), WIRE_CONWAY).await;
+    // Past the range from our tip, and within the one from the block before it.
+    let slot = tip.0 + WINDOW + 5;
+    let far = signed_block(&h, CONWAY, slot, 4, Hash32::from_bytes(near.1), |_| {}).await;
+    let far = served(&h, &far);
+
+    let mut lc = manager(&h, tip.0).await;
+    let addr: SocketAddr = "127.0.0.1:39831".parse().unwrap();
+    let registry = lc.peer_registry.clone();
+    let (server, task, _cancel) = start(&mut lc, addr, tip, vec![near.clone(), far]);
+    let at = crate::genesis_peer_state::WithOrigin::At;
+    eventually("the second header arrives", || {
+        registry
+            .get(&addr)
+            .is_some_and(|p| p.latest_slot() == Some(at(slot)))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "it waits");
+
+    h.deliver(&cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(near.0), Hash32::from_bytes(near.1)),
+        "control: our chain moved"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task).await;
+    let outcome = outcome.expect("the session ends").expect("no panic");
+    assert!(
+        matches!(&outcome, ClientProtocolOutcome::Failed(why) if why.contains("does not follow its chain")),
+        "{outcome:?}"
+    );
+    server.abort();
+}
