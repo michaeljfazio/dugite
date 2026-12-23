@@ -70,6 +70,12 @@ impl InboundConnections {
         InboundSlot(self.clone())
     }
 
+    /// How many count now.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        *self.0.borrow()
+    }
+
     /// Returns when the next connection may be accepted (`runConnectionRateLimits`,
     /// L113-150).
     pub async fn before_accept(&self, limit: &AcceptedConnectionsLimit) {

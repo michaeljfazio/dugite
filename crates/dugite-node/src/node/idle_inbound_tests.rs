@@ -143,6 +143,41 @@ fn a_silent_duplex_peer_frees_its_slot() {
     });
 }
 
+/// The slot of a connection that ends before it is registered, or whose mux ends
+/// after it, is free again. A slot that is lost is never accepted into again.
+#[tokio::test]
+async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
+    let inbound = crate::accept_limit::InboundConnections::default();
+
+    let (remote, peer, mut conn) = connection(true).await;
+    conn.count_as_inbound(inbound.slot());
+    drop(remote);
+    let ended = conn.mux_ended();
+    tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
+        .await
+        .expect("the mux ends with the connection");
+    assert_eq!(inbound.count(), 1, "not registered yet");
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    lc.register_inbound_connection(peer, conn, 1.0, &mut pm)
+        .await
+        .expect_err("a closed connection is not registered");
+    assert_eq!(inbound.count(), 0, "refused");
+
+    let (remote, peer, mut conn) = connection(true).await;
+    conn.count_as_inbound(inbound.slot());
+    let ended = conn.mux_ended();
+    let mut net = registered((), peer, conn).await;
+    assert_eq!(inbound.count(), 1, "registered");
+    drop(remote);
+    tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
+        .await
+        .expect("the mux ends with the connection");
+    net.lc.cleanup_dead_connections(&mut net.pm).await;
+    assert!(!net.lc.has_connection(&peer));
+    assert_eq!(inbound.count(), 0, "dead");
+}
+
 /// The timer starts again when the peer's last mini-protocol ends.
 #[test]
 fn a_peer_that_ends_its_protocols_is_closed() {
