@@ -409,7 +409,17 @@ impl HeaderShadow {
             return false;
         };
         let from = own.clock.votes_count_from(tip.slot);
-        let counted = db.read().await.count_blocks_back_from(&tip.hash, from);
+        // Off the async threads: the immutable part is read from disk. What is before a
+        // block never changes, so nothing here depends on when this runs.
+        let db = Arc::clone(db).read_owned().await;
+        let count = move || db.count_blocks_back_from(&tip.hash, from);
+        let counted = match tokio::task::spawn_blocking(count).await {
+            Ok(counted) => counted,
+            Err(e) => {
+                error!("Header check: counting the blocks after the voting deadline failed: {e}");
+                return false;
+            }
+        };
         let blocks = match counted {
             // The first block of a chain has number 0. A number that may be too low
             // is as good when it is enough.
