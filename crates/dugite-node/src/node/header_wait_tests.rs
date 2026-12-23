@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dugite_ledger::state::header_state::HeaderTip;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
@@ -15,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use super::connection_lifecycle::PendingHeader;
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{HeaderShadow, PeerShadow};
-use super::header_shadow_tests::{at, chain, header_of, send, session, sibling, tagged};
+use super::header_shadow::{HeaderShadow, PeerShadow, WireHeader};
+use super::header_shadow_tests::{at, chain, header_of, send, send_wire, session, sibling, tagged};
 use super::header_wait::{wait_for_header, Gate, Tips, OWN_CHAIN_STALL};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
@@ -237,6 +238,183 @@ async fn a_tie_is_decided_as_in_chain_selection() {
             );
         }
     }
+}
+
+/// How the wait of `addr`'s session at `slot` ends, with the headers of both tips at
+/// hand: the peer's last one, `wrapped`, is still to be fetched.
+async fn gate_with_tips(
+    h: &Harness,
+    mut peer: PeerShadow,
+    last: (u64, Hash32),
+    wrapped: &[u8],
+    slot: u64,
+) -> Option<Gate> {
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let tips = Tips {
+        chain_db: h.node.chain_db.clone(),
+        candidates: Arc::default(),
+    };
+    let header = PendingHeader {
+        slot: last.0,
+        hash: *last.1.as_bytes(),
+        header_cbor: wrapped.to_vec(),
+        body_size: None,
+        prev_hash: None,
+    };
+    tips.candidates
+        .write()
+        .await
+        .entry(addr)
+        .or_default()
+        .pending_headers = vec![header];
+    let cancel = CancellationToken::new();
+    let mut waiting = Box::pin(wait_for_header(
+        &mut peer,
+        addr,
+        SlotNo(slot),
+        Utc::now(),
+        Utc::now,
+        Some(&tips),
+        &cancel,
+        pending(),
+    ));
+    over(&mut waiting).await
+}
+
+/// Two blocks of one pool in one slot have one VRF output: the higher issue number of
+/// the operational certificate is the better one, and an equal one is not
+/// (`issueNoArmed`, `Praos/Common.hs` `comparePraos`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_in_one_slot_goes_by_the_issue_number() {
+    let (mut h, tip, _) = node().await;
+    let ((slot, hash), ours) = won_block(&h, CONWAY, tip.0 + 1, 2, tip.1).await;
+    h.deliver(&ours).await;
+    assert_eq!(h.ledger_tip_point().await, at((slot, hash)), "control");
+    let ours = conway_wire_header(&ours);
+    let higher = signed_block(&h, CONWAY, slot, 2, tip.1, |hd| {
+        hd.operational_cert.sequence_number += 1;
+    })
+    .await;
+    for (theirs, expected) in [
+        (conway_wire_header(&higher), None),
+        (sibling(&ours, 1), Some(Gate::TooSparse)),
+    ] {
+        let header = header_of(&theirs);
+        assert_ne!(header.header_hash, hash, "control: another block");
+        assert_eq!(
+            header.vrf_result.output,
+            header_of(&ours).vrf_result.output,
+            "control: the VRF does not decide"
+        );
+        let mut peer = session(&h, &at(tip));
+        send(&mut peer, &theirs).await;
+        let last = (slot, header.header_hash);
+        let end = tip.0 + 1 + WINDOW;
+        let number = header.operational_cert.sequence_number;
+        assert_eq!(
+            gate_with_tips(&h, peer, last, &theirs, end).await,
+            expected,
+            "issue number {number}"
+        );
+    }
+}
+
+/// Byron: of two blocks with one number the boundary block is the better one
+/// (`PBftTiebreakerView`), and two main blocks are equally good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tie_of_byron_tips_goes_to_the_boundary_block() {
+    let mut h = super::block_no_tests::preprod_harness().await;
+    h.node.publish_view_now().await;
+    let raw = super::block_no_tests::preprod_byron_era();
+    for cbor in &raw[..3] {
+        h.deliver(cbor).await;
+    }
+    let [parent, ours] = [1, 2].map(|i: usize| h.decode(&raw[i]).expect("decodes").header);
+    let own = at((ours.slot.0, ours.header_hash));
+    assert_eq!(h.ledger_tip_point().await, own, "control: applied");
+
+    let ebb = super::era_tag_tests::byron_ebb(&parent.header_hash, 1, ours.block_number.0);
+    let main = &raw[2];
+    for (is_main, block, expected) in [(0, &ebb, None), (1, main, Some(Gate::TooSparse))] {
+        // ChainSync: `[0, [[is_main, size], #6.24(header)]]`.
+        let mut d = minicbor::Decoder::new(block);
+        d.array().unwrap();
+        d.u8().unwrap();
+        d.array().unwrap();
+        let start = d.position();
+        d.skip().unwrap();
+        let mut wire = minicbor::Encoder::new(Vec::new());
+        wire.array(2).unwrap().u8(0).unwrap();
+        wire.array(2).unwrap();
+        wire.array(2).unwrap().u8(is_main).unwrap().u32(0).unwrap();
+        wire.tag(minicbor::data::Tag::new(24)).unwrap();
+        wire.bytes(&block[start..d.position()]).unwrap();
+        let wire = wire.into_writer();
+
+        // Another block than ours, near enough to be followed.
+        let last = (parent.slot.0 + 1, Hash32::from_bytes([7; 32]));
+        let mut peer = session(&h, &at((parent.slot.0, parent.header_hash)));
+        let arrived = WireHeader {
+            tip: HeaderTip {
+                slot: SlotNo(last.0),
+                hash: last.1,
+                block_no: ours.block_number,
+            },
+            prev_hash: Some(parent.header_hash),
+            wrapped: &wire,
+        };
+        send_wire(&mut peer, &arrived).await;
+        // Byron's range is 2k slots from the last block both chains have.
+        let end = parent.slot.0 + 1 + 2 * 2160;
+        assert_eq!(
+            gate_with_tips(&h, peer, last, &wire, end).await,
+            expected,
+            "main block: {is_main}"
+        );
+    }
+}
+
+/// Our chain is the one the ledger has applied. The selected one can be ahead of it:
+/// a peer between the two is ahead of the ledger that its header waits for, so it is
+/// not cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_ahead_of_the_ledger_but_not_of_the_selected_chain_waits() {
+    let (h, tip, _) = node().await;
+    let blocks = chain(&h, tip, 2, 3).await;
+    let handle = h.node.chain_sel_handle.clone().expect("chain selection");
+    let mut selected = at(tip);
+    for (cbor, _) in &blocks {
+        let block = h.decode(cbor).expect("decodes");
+        handle
+            .submit_block_with_view(
+                *block.hash(),
+                block.slot(),
+                block.block_number(),
+                *block.prev_hash(),
+                cbor.clone(),
+                dugite_consensus::SelectView::of_block(&block),
+            )
+            .await
+            .expect("an answer");
+        selected = at((block.slot().0, *block.hash()));
+    }
+    assert_eq!(h.chain_db_tip_point().await, selected, "control: selected");
+    assert_eq!(h.ledger_tip_point().await, at(tip), "control: not applied");
+
+    let mut peer = session(&h, &at(tip));
+    for (_, header) in &blocks[..2] {
+        send(&mut peer, header).await;
+    }
+    let last = header_of(&blocks[1].1);
+    let gate = gate_with_tips(
+        &h,
+        peer,
+        (last.slot.0, last.header_hash),
+        &blocks[1].1,
+        tip.0 + 1 + WINDOW,
+    )
+    .await;
+    assert_eq!(gate, None);
 }
 
 fn onset(h: &Harness, slot: u64) -> DateTime<Utc> {

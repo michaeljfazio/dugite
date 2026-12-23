@@ -718,7 +718,7 @@ pub(super) fn retag(cbor: &[u8], new_tag: u8) -> Vec<u8> {
 /// Hand-built Byron epoch boundary block `[0, [header, body, extra]]` that
 /// extends `prev_hash`. An EBB has no signature, no VRF and no KES: nothing but
 /// its wrapper says it is not an ordinary block.
-fn byron_ebb(prev_hash: &Hash32, epoch: u64, block_no: u64) -> Vec<u8> {
+pub(super) fn byron_ebb(prev_hash: &Hash32, epoch: u64, block_no: u64) -> Vec<u8> {
     let mut e = minicbor::Encoder::new(Vec::new());
     e.array(2).unwrap().u8(0).unwrap(); // [0, ebb]
     e.array(3).unwrap();
