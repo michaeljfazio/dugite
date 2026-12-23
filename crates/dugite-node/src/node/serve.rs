@@ -316,6 +316,17 @@ impl LedgerUtxoProvider {
     /// deltas that do not belong together.
     /// `None` at once, too, when the query is abandoned while it waits.
     ///
+    /// Equal tips are not enough. Two more states are waited out and then refused the
+    /// same way ([`Incoherent`]), and a later query is answered once they have passed:
+    ///
+    /// - The `LedgerSeq` has taken a delta that does not chain onto its tip
+    ///   (`LedgerSeq::is_incoherent`): its tip is the ledger's again, but blocks are
+    ///   missing between its deltas, and the undo plan of an older point would undo
+    ///   only some of the blocks after it. The next re-anchor ends this.
+    /// - The UTxO store is not known to hold the set at the ledger's tip
+    ///   (`UtxoSet::store_is_paired`): a restore for a deep rollback failed part-way,
+    ///   and the node is stopping. No plan leads from such a store to any block.
+    ///
     /// Call inside `block_in_place`: it blocks and it sleeps.
     fn with_coherent<T>(
         &self,
@@ -323,18 +334,22 @@ impl LedgerUtxoProvider {
     ) -> Option<T> {
         let started = std::time::Instant::now();
         let mut said = false;
+        let mut why;
         loop {
             {
                 let ledger = self.ledger.blocking_read();
                 let seq = self.ledger_seq.blocking_read();
-                if same_block(&ledger.tip.point, &seq.tip_point()) {
-                    if said {
-                        tracing::info!(
-                            waited_ms = started.elapsed().as_millis() as u64,
-                            "UTxO query: the ledger and its volatile deltas agree again"
-                        );
+                match Incoherent::of(&ledger, &seq) {
+                    None => {
+                        if said {
+                            tracing::info!(
+                                waited_ms = started.elapsed().as_millis() as u64,
+                                "UTxO query: the ledger and its volatile deltas agree again"
+                            );
+                        }
+                        return Some(f(&ledger, &seq));
                     }
-                    return Some(f(&ledger, &seq));
+                    Some(now) => why = now,
                 }
             }
             // A blocking thread cannot be stopped from outside, and the node's stop
@@ -350,8 +365,9 @@ impl LedgerUtxoProvider {
             if !said && waited >= std::time::Duration::from_secs(1) {
                 said = true;
                 tracing::warn!(
-                    "UTxO query: waiting, the ledger is being moved to another block \
-                     and its volatile deltas do not end there yet"
+                    why = why.as_str(),
+                    "UTxO query: waiting, the ledger and its volatile deltas are not \
+                     one block's state yet"
                 );
             }
             std::thread::sleep(if waited < std::time::Duration::from_millis(100) {
@@ -362,10 +378,51 @@ impl LedgerUtxoProvider {
         }
         tracing::warn!(
             waited_s = COHERENCE_WAIT.as_secs(),
-            "UTxO query: the ledger and its volatile deltas stayed at different blocks; \
-             refusing to answer from a state that is not one block's"
+            why = why.as_str(),
+            "UTxO query: the ledger and its volatile deltas did not become one block's \
+             state; refusing to answer from a state that is not one block's"
         );
         None
+    }
+}
+
+/// Why the ledger, its UTxO store and the `LedgerSeq` are not one block's state now, so
+/// that no UTxO query may be answered from them. See `LedgerUtxoProvider::with_coherent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Incoherent {
+    /// The ledger is at one block and the deltas end at another.
+    Tips,
+    /// The deltas end at the ledger's block, but do not chain: blocks are missing
+    /// between them.
+    Deltas,
+    /// The UTxO store is not known to hold the set at the ledger's tip.
+    Store,
+}
+
+impl Incoherent {
+    /// `None`: an undo plan taken from `seq` now leads from `ledger`'s UTxO set to the
+    /// set of the plan's point.
+    pub(super) fn of(
+        ledger: &LedgerState,
+        seq: &dugite_ledger::ledger_seq::LedgerSeq,
+    ) -> Option<Self> {
+        if !ledger.utxo.utxo_set.store_is_paired() {
+            Some(Self::Store)
+        } else if !same_block(&ledger.tip.point, &seq.tip_point()) {
+            Some(Self::Tips)
+        } else if seq.is_incoherent() {
+            Some(Self::Deltas)
+        } else {
+            None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tips => "the ledger is at another block than its deltas end at",
+            Self::Deltas => "the deltas do not chain: the window waits for its re-anchor",
+            Self::Store => "the UTxO store is not known to be at the ledger's tip",
+        }
     }
 }
 
@@ -2740,6 +2797,160 @@ mod tests {
         // the ledger is still at block 2. Refused as well.
         provider.ledger_seq.write().await.rollback(1);
         assert_eq!(answers(&provider), [None, None, None]);
+    }
+
+    /// A delta that does not chain onto the `LedgerSeq`'s tip is appended all the same
+    /// (`LedgerSeq::push` only flags it), and then the deltas end at the ledger's block
+    /// again while a block is missing between them. Here the ledger went from block 1
+    /// to block 2 without a delta, and block 3's delta was pushed. A query for the point
+    /// acquired at block 1 would undo block 3 alone and answer with block 2's set:
+    /// `[200]`, where block 1's is `[100]`.
+    ///
+    /// No query is answered while the window is in that state. After the re-anchor a
+    /// query for the tip is answered, and block 1 is refused as a point that has left
+    /// the window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_is_not_answered_from_deltas_that_do_not_chain() {
+        use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+        use dugite_primitives::block::Point;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+
+        let (old, mid, new) = (txin(1), txin(2), txin(3));
+        let point = |slot: u64| Point::Specific(SlotNo(slot), Hash32::from_bytes([slot as u8; 32]));
+        let delta = |slot: u64, inserts, deletes| {
+            let mut d = LedgerDelta::new(
+                SlotNo(slot),
+                Hash32::from_bytes([slot as u8; 32]),
+                BlockNo(slot / 10),
+            );
+            d.utxo_diff = dugite_ledger::UtxoDiff { inserts, deletes };
+            d
+        };
+        // Block 1 created `old`. Block 2 spent it and created `mid`: no delta. Block 3
+        // created `new`, and its delta names block 2 as its parent.
+        let mut seq = LedgerSeq::with_defaults(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        seq.push(delta(10, vec![(old.clone(), txout(100))], vec![]));
+        let mut block_3 = delta(30, vec![(new.clone(), txout(300))], vec![]);
+        block_3.parent_point = Some(point(20));
+        seq.push(block_3);
+        assert!(
+            seq.is_incoherent(),
+            "the test's window must be the flagged one"
+        );
+        assert_eq!(seq.tip_point(), point(30));
+
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.utxo.utxo_set.insert(mid.clone(), txout(200));
+        ledger.utxo.utxo_set.insert(new.clone(), txout(300));
+        ledger.tip.point = point(30);
+        let provider = LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
+        };
+
+        let at = |slot: u64| UtxoViewPoint::Specific {
+            slot,
+            hash: [slot as u8; 32],
+        };
+        let all: Vec<(Vec<u8>, u32)> = [&old, &mid, &new]
+            .iter()
+            .map(|i| (i.transaction_id.as_ref().to_vec(), i.index))
+            .collect();
+        let address = vec![0x61u8; 29];
+        // Each query's answer as the coins it found, or `None`.
+        let answers = |at: &UtxoViewPoint| {
+            let coins = |found: Option<Vec<UtxoSnapshot>>| {
+                found.map(|f| {
+                    let mut coins: Vec<u64> = f.iter().map(|u| u.lovelace).collect();
+                    coins.sort();
+                    coins
+                })
+            };
+            [
+                coins(provider.utxos_by_tx_inputs(&all, at)),
+                coins(provider.utxos_at_addresses_bytes(
+                    std::slice::from_ref(&address),
+                    at,
+                    usize::MAX,
+                )),
+                coins(provider.utxos_all(at)),
+            ]
+        };
+
+        // The tips are equal and the deltas do not chain: refused by all three, for the
+        // older point (torn, each would answer `[200]`) and for the tip alike.
+        assert_eq!(answers(&at(10)), [None, None, None]);
+        assert_eq!(answers(&at(30)), [None, None, None]);
+
+        // The re-anchor, as `Node::reanchor_ledger_seq` does it.
+        {
+            let ledger = provider.ledger.read().await;
+            provider
+                .ledger_seq
+                .write()
+                .await
+                .reset_anchor(ledger.clone_without_utxos());
+        }
+        let tip = Some(vec![200u64, 300]);
+        assert_eq!(answers(&at(30)), [tip.clone(), tip.clone(), tip]);
+        // Block 1 is no point of the window any more: refused, not answered as the tip.
+        assert_eq!(answers(&at(10)), [None, None, None]);
+    }
+
+    /// A UTxO store that is not known to hold the set at the ledger's tip (a restore for
+    /// a deep rollback that failed part-way, `Node::handle_rollback_inner`) answers no
+    /// query, though the ledger and the deltas are at the same block. Once it is paired
+    /// the same query is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_is_not_answered_from_a_store_that_is_not_at_the_ledgers_tip() {
+        use dugite_ledger::ledger_seq::LedgerSeq;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store =
+            dugite_ledger::utxo_store::UtxoStore::open(dir.path()).expect("the store opens");
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.utxo.utxo_set.attach_store(store);
+        ledger.utxo.utxo_set.insert(txin(1), txout(100));
+        ledger.utxo.utxo_set.set_store_paired(false);
+        let seq = LedgerSeq::with_defaults(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        let provider = LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
+        };
+        let one = [(txin(1).transaction_id.as_ref().to_vec(), 0u32)];
+        let coins = |found: Option<Vec<UtxoSnapshot>>| {
+            found.map(|f| f.iter().map(|u| u.lovelace).collect::<Vec<u64>>())
+        };
+
+        assert_eq!(coins(provider.utxos_all(&UtxoViewPoint::Origin)), None);
+        assert_eq!(
+            coins(provider.utxos_by_tx_inputs(&one, &UtxoViewPoint::Origin)),
+            None
+        );
+
+        provider
+            .ledger
+            .write()
+            .await
+            .utxo
+            .utxo_set
+            .set_store_paired(true);
+        assert_eq!(
+            coins(provider.utxos_all(&UtxoViewPoint::Origin)),
+            Some(vec![100])
+        );
+        assert_eq!(
+            coins(provider.utxos_by_tx_inputs(&one, &UtxoViewPoint::Origin)),
+            Some(vec![100])
+        );
     }
 
     /// An empty undo plan must be the identity — the overwhelmingly common
