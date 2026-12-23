@@ -917,6 +917,25 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     assert_eq!(counted(&m), [("accepted", 1)]);
 }
 
+/// The header a rollback is judged by is the oldest one it takes away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_names_the_oldest_header_it_takes_away() {
+    let (h, tip, _) = node().await;
+    let mut peer = session(&h, &at(tip));
+    let headers = chain(&h, tip, 2, 3).await;
+    let tips: Vec<_> = headers
+        .iter()
+        .map(|(_, wrapped)| HeaderTip::from(&header_of(wrapped)))
+        .collect();
+    for (_, wrapped) in &headers {
+        send(&mut peer, wrapped).await;
+    }
+    let point = |t: &HeaderTip| Point::Specific(t.slot, t.hash);
+    assert_eq!(peer.oldest_rewound(&at(tip)), Some(tips[0]));
+    assert_eq!(peer.oldest_rewound(&point(&tips[0])), Some(tips[1]));
+    assert_eq!(peer.oldest_rewound(&point(&tips[2])), None, "nothing");
+}
+
 /// The same when the replay goes over several epochs. The first and the last ledger
 /// state give the views of their own epochs and the next ones; those between come
 /// from the ledger on its way.

@@ -11,6 +11,8 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
+use dugite_storage::ChainDB;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::connection_lifecycle::PendingHeader;
@@ -790,7 +792,7 @@ async fn extend(h: &mut Harness, tip: (u64, Hash32), number: u64, target: u64) -
 
 /// A header at `slot`, in the epoch after that of our `tip`, is due in the era `due`,
 /// for a node that never stopped and for one that starts again at `tip` and has its
-/// store. Without the store the header waits.
+/// store. Without the store, or with a part of it, the header waits.
 async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Era) {
     let ready = self::due(due);
     assert_eq!(
@@ -817,6 +819,21 @@ async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Er
         gate(restarted(new()), slot).await,
         None,
         "nothing to count in"
+    );
+
+    // One that has our tip only, as after an import, cannot tell how many came before.
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = ChainDB::open(dir.path()).unwrap();
+    let cbor = h.node.chain_db.read().await.get_block(&tip.1).unwrap();
+    let cbor = cbor.expect("our tip is stored");
+    let block = h.decode(&cbor).unwrap();
+    let (at_slot, number, prev) = (block.slot(), block.block_number(), *block.prev_hash());
+    db.add_block(tip.1, at_slot, number, prev, cbor).unwrap();
+    let cut = new().with_chain_db(Arc::new(RwLock::new(db)));
+    assert_eq!(
+        gate(restarted(cut), slot).await,
+        None,
+        "a part of the count"
     );
 }
 
