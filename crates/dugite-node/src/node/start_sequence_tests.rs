@@ -23,7 +23,8 @@ use tokio::sync::{mpsc, watch};
 use super::body_binding_tests::{forge_with, missing_input_spend};
 use super::empty_topology_tests::{counted_clock, empty_topology};
 use super::era_tag_tests::{build_node, pool_credentials, Harness};
-use super::startup_replay_tests::{extend, lsm_storage};
+use super::start_point::{prune_snapshots, tests_killed_prune};
+use super::startup_replay_tests::{copy_crash_image, extend, lsm_storage};
 
 const PV: u64 = 10;
 const K: u64 = 3;
@@ -111,23 +112,26 @@ struct Scene {
 /// killed leaves them, with `stored` blocks of the fork. A snapshot at block 3, which is k below 6;
 /// with `older`, another one at block 2.
 fn scene(storage: &dugite_storage::StorageConfig, stored: usize, older: bool) -> Scene {
-    scene_with(storage, stored, older, 0)
+    scene_with(storage, stored, if older { &[2] } else { &[] }, 0)
 }
 
-/// [`scene`] with `more` chains off block 1 or 2 whose block 3 is refused and whose tips
-/// are blocks 5 and 6.
+/// [`scene`] with a snapshot at each block of `older` (1 or 2), and with `more` chains
+/// off block 1 or 2 whose block 3 is refused and whose tips are blocks 5 and 6.
 fn scene_with(
     storage: &dugite_storage::StorageConfig,
     stored: usize,
-    older: bool,
+    older: &'static [u64],
     more: u64,
 ) -> Scene {
     let storage = storage.clone();
     process(move || async move {
         let mut h = harness(&storage).await;
         let one = h.bootstrap(Era::Conway, PV).await;
+        if older.contains(&1) {
+            h.node.save_ledger_snapshot().await;
+        }
         let two = extend(&mut h, one.0 + 1, 2, one.1).await;
-        if older {
+        if older.contains(&2) {
             h.node.save_ledger_snapshot().await;
         }
         let snapshot = extend(&mut h, two.0 + 1, 3, two.1).await;
@@ -217,6 +221,49 @@ fn scene_with(
             base,
         }
     })
+}
+
+impl Scene {
+    /// The same on a copy of the directory.
+    fn copy(&self) -> Scene {
+        Scene {
+            dir: copy_of(self.dir.path()),
+            snapshot: self.snapshot,
+            cut: self.cut,
+            refused: self.refused,
+            all_refused: self.all_refused.clone(),
+            clock_at: self.clock_at,
+            fork: self.fork.clone(),
+            base: self.base.clone(),
+        }
+    }
+}
+
+fn copy_of(dir: &Path) -> tempfile::TempDir {
+    let copy = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(dir, copy.path());
+    copy
+}
+
+/// Append `blocks` to the ImmutableDB, as a copy leaves it whose blocks are still in the
+/// volatile log. Returns its tip.
+fn append_to_the_immutable_db(dir: &Path, blocks: &[Vec<u8>]) -> Point {
+    let mut immutable = dugite_storage::ImmutableDB::open_for_writing(
+        &dir.join("db/immutable"),
+        immutable_chunk_size(DEFAULT_SECURITY_PARAM_K),
+    )
+    .expect("open");
+    let mut tip = Point::Origin;
+    for cbor in blocks {
+        let block = dugite_serialization::decode_block(cbor).expect("decodes");
+        let (slot, hash) = (block.slot(), *block.hash());
+        immutable
+            .append_block(slot.0, block.block_number().0, &hash, cbor, false)
+            .expect("append");
+        tip = Point::Specific(slot, hash);
+    }
+    immutable.flush().expect("flush");
+    tip
 }
 
 /// How a start ended, and where it began.
@@ -421,7 +468,7 @@ fn stored_blocks_past_the_clock_halt_no_start() {
 #[test]
 fn several_refused_chains_cost_a_bounded_number_of_starts() {
     let storage = lsm_storage();
-    let scene = scene_with(&storage, 3, false, 3);
+    let scene = scene_with(&storage, 3, &[], 3);
     let chains = scene.all_refused.len();
     assert_eq!(chains, 4, "control");
     let mut left = chains;
@@ -532,24 +579,7 @@ fn pruning_leaves_what_a_switch_at_the_start_needs(storage: dugite_storage::Stor
         let (dir, config) = (scene.dir.path().to_path_buf(), storage.clone());
         let base = scene.base[..immutable_tip].to_vec();
         let (tip, expected) = process(move || async move {
-            // Straight into the ImmutableDB, as a copy leaves it whose blocks are still
-            // in the volatile log.
-            let mut immutable = dugite_storage::ImmutableDB::open_for_writing(
-                &dir.join("db/immutable"),
-                immutable_chunk_size(DEFAULT_SECURITY_PARAM_K),
-            )
-            .expect("open");
-            let mut expected = Point::Origin;
-            for cbor in &base {
-                let block = dugite_serialization::decode_block(cbor).expect("decodes");
-                let (slot, hash) = (block.slot(), *block.hash());
-                immutable
-                    .append_block(slot.0, block.block_number().0, &hash, cbor, false)
-                    .expect("append");
-                expected = Point::Specific(slot, hash);
-            }
-            immutable.flush().expect("flush");
-            drop(immutable);
+            let expected = append_to_the_immutable_db(&dir, &base);
             let mut h = open(&dir, config).await;
             h.node.snapshot_policy.max_snapshots = 1;
             h.node.save_ledger_snapshot().await;
@@ -573,4 +603,181 @@ fn pruning_leaves_what_a_switch_at_the_start_needs_lsm() {
 #[test]
 fn pruning_leaves_what_a_switch_at_the_start_needs_in_memory() {
     pruning_leaves_what_a_switch_at_the_start_needs(in_memory());
+}
+
+/// The slots of the ledger snapshots, or of the UTxO store snapshots, oldest first.
+fn snapshot_slots(dir: &Path, of_the_store: bool) -> Vec<u64> {
+    let folder = dir.join(if of_the_store {
+        "db/utxo-store/snapshots"
+    } else {
+        "db"
+    });
+    let mut slots: Vec<u64> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if of_the_store {
+                dugite_ledger::state::parse_utxo_store_snapshot_name(&name)
+            } else {
+                let (_, slot) = name.strip_suffix(".bin")?.split_once("-slot")?;
+                slot.parse().ok()
+            }
+        })
+        .collect();
+    slots.sort_unstable();
+    slots
+}
+
+/// A node is killed while it prunes: before each single removal, of a ledger snapshot, of
+/// its sidecar, and of each file of a UTxO store snapshot. The next start begins at the
+/// snapshot it would have begun at without the kill, does not halt, and has every block.
+/// All that the pruner keeps can still be started from, and the next pruning removes what
+/// this one has left.
+fn a_kill_while_pruning_costs_no_start(storage: dugite_storage::StorageConfig) {
+    const LAST: u64 = 9;
+    let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;
+    let config = storage.clone();
+    let (image, blocks, keep) = process(move || async move {
+        let mut h = harness(&config).await;
+        h.node.volatile_retain_override = Some(K);
+        h.node.snapshot_policy.max_snapshots = 100;
+        let mut blocks = vec![h.bootstrap(Era::Conway, PV).await];
+        for block_no in 2..=LAST {
+            let tip = *blocks.last().unwrap();
+            blocks.push(extend(&mut h, tip.0 + 1, block_no, tip.1).await);
+            h.node.run_background_maintenance().await;
+            // Two that nobody needs, the one a start begins at, and two newer ones.
+            if [2, 4, 6, 7, 9].contains(&block_no) {
+                h.node.save_ledger_snapshot().await;
+            }
+        }
+        let keep = h.node.snapshots_to_keep().await.expect("a start point");
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist");
+        db.sync_volatile_wal().expect("sync");
+        drop(db);
+        let dir = std::mem::replace(&mut h.dir, tempfile::tempdir().unwrap());
+        (dir, blocks, keep)
+    });
+    let at = |block_no: u64| blocks[block_no as usize - 1];
+    let slots = |of: &[u64]| -> Vec<u64> { of.iter().map(|n| at(*n).0).collect() };
+    assert!(at(LAST).0 < super::era_tag_tests::EPOCH_LENGTH, "one epoch");
+    assert_eq!(keep.floor, at(LAST - K).0, "control");
+    assert_eq!(keep.older, slots(&[6, 7]), "control");
+    assert_eq!(snapshot_slots(image.path(), false), slots(&[2, 4, 6, 7, 9]));
+
+    let mut kills = 0;
+    loop {
+        let dir = copy_of(image.path());
+        tests_killed_prune::arm(kills, true);
+        prune_snapshots(&dir.path().join("db"), Some(&keep), 1);
+        let killed = tests_killed_prune::disarm();
+        let when = format!("{kills} removals, killed: {killed}");
+
+        let (path, config) = (dir.path().to_path_buf(), storage.clone());
+        let (hashes, kept) = (blocks.clone(), keep.clone());
+        let (from, startable, halted, ledger, chain, missing) = process(move || async move {
+            let mut h = open(&path, config).await;
+            let from = h.ledger_tip_point().await;
+            let startable = h.node.snapshots_to_keep().await;
+            let (_stop, rx) = watch::channel(false);
+            if !h.node.replay_ledger_from_storage(rx.clone()).await {
+                h.node.reanchor_ledger_seq("startup replay complete").await;
+            }
+            h.node.settle_chain_db_with_ledger(&rx).await;
+            let missing: Vec<At> = {
+                let db = h.node.chain_db.read().await;
+                let stored = |at: &At| matches!(db.get_block(&at.1), Ok(Some(_)));
+                hashes.into_iter().filter(|at| !stored(at)).collect()
+            };
+            // What the next snapshot does after it is written.
+            prune_snapshots(&path.join("db"), Some(&kept), 1);
+            let halted = h.node.ledger_halted();
+            let ledger = h.ledger_tip_point().await;
+            (
+                from,
+                startable,
+                halted,
+                ledger,
+                h.chain_db_tip_point().await,
+                missing,
+            )
+        });
+        assert_eq!(halted, None, "{when}");
+        assert_eq!(from, point(at(LAST - K)), "{when}: no longer replay");
+        assert_eq!(startable.as_ref(), Some(&keep), "{when}");
+        assert_eq!(ledger, point(at(LAST)), "{when}");
+        assert_eq!(chain, point(at(LAST)), "{when}");
+        assert!(missing.is_empty(), "{when}: blocks lost: {missing:?}");
+        let left = slots(&[6, 7, 9]);
+        assert_eq!(snapshot_slots(dir.path(), false), left, "{when}");
+        if lsm {
+            assert_eq!(snapshot_slots(dir.path(), true), left, "{when}");
+        }
+        if !killed {
+            break;
+        }
+        kills += 1;
+    }
+    // A file and a sidecar of each of the two, and with a store two folders with files.
+    let least = if lsm { 8 } else { 4 };
+    assert!(kills >= least, "control: only {kills} removals");
+}
+
+#[test]
+fn a_kill_while_pruning_costs_no_start_lsm() {
+    a_kill_while_pruning_costs_no_start(lsm_storage());
+}
+#[test]
+fn a_kill_while_pruning_costs_no_start_in_memory() {
+    a_kill_while_pruning_costs_no_start(in_memory());
+}
+
+/// The same when the next start has to switch to a fork below its start point: the replay
+/// refuses a stored block, and the snapshot at the branch point is there after every kill.
+fn a_kill_while_pruning_leaves_what_a_switch_needs(storage: dugite_storage::StorageConfig) {
+    let scene = scene_with(&storage, 3, &[1, 2], 0);
+    let (dir, config, base) = (
+        scene.dir.path().to_path_buf(),
+        storage.clone(),
+        scene.base.clone(),
+    );
+    let (tip, expected, keep) = process(move || async move {
+        let expected = append_to_the_immutable_db(&dir, &base);
+        let h = open(&dir, config).await;
+        let tip = h.node.chain_db.read().await.get_immutable_tip_point();
+        (tip, expected, h.node.snapshots_to_keep().await)
+    });
+    assert_eq!(tip, Some(expected), "control");
+    assert_eq!(snapshot_slots(scene.dir.path(), false).len(), 3, "control");
+    let mut kills = 0;
+    loop {
+        let scene = scene.copy();
+        // A folder counts as one removal here: these starts run for seconds.
+        tests_killed_prune::arm(kills, false);
+        prune_snapshots(&scene.dir.path().join("db"), keep.as_ref(), 1);
+        if !tests_killed_prune::disarm() {
+            break;
+        }
+        let first = start(&scene, &storage, Until::Runs);
+        assert_eq!(first.from, point(scene.snapshot), "{kills}: {first:?}");
+        assert_eq!(first.halted, None, "{kills} removals");
+        let next = start(&scene, &storage, Until::Runs);
+        assert_eq!(next.halted, None, "{kills} removals");
+        assert_eq!(next.ledger, point(scene.fork[2].0), "{kills}: {next:?}");
+        kills += 1;
+    }
+    let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;
+    assert_eq!(kills, if lsm { 3 } else { 2 }, "control");
+}
+
+#[test]
+fn a_kill_while_pruning_leaves_what_a_switch_needs_lsm() {
+    a_kill_while_pruning_leaves_what_a_switch_needs(lsm_storage());
+}
+#[test]
+fn a_kill_while_pruning_leaves_what_a_switch_needs_in_memory() {
+    a_kill_while_pruning_leaves_what_a_switch_needs(in_memory());
 }
