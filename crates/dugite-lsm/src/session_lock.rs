@@ -103,7 +103,16 @@ impl SessionLock {
     }
 }
 
-// Lock is released when the File is dropped (flock is released on close).
+impl Drop for SessionLock {
+    /// Unlock before the file is closed. The `flock` belongs to the open file,
+    /// not to our descriptor: a child process that another thread has just
+    /// forked holds a copy of the descriptor until its `exec` closes it, and
+    /// closing ours alone would leave the database locked until then.
+    fn drop(&mut self) {
+        // Should this fail, the close that follows releases the lock.
+        let _ = FileExt::unlock(&self._file);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -131,6 +140,17 @@ mod tests {
             let _lock = SessionLock::acquire(dir.path()).unwrap();
         }
         // After drop, a new lock should succeed
+        let _lock2 = SessionLock::acquire(dir.path()).unwrap();
+    }
+
+    /// A second descriptor of the same open file is what a forked child has.
+    #[test]
+    fn released_on_drop_though_a_child_has_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = SessionLock::acquire(dir.path()).unwrap();
+        let _in_the_child = lock._file.try_clone().unwrap();
+        assert!(SessionLock::acquire(dir.path()).is_err(), "control: held");
+        drop(lock);
         let _lock2 = SessionLock::acquire(dir.path()).unwrap();
     }
 
