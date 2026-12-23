@@ -1825,6 +1825,16 @@ fn verify_witness_signatures<W: HasWitnessFields + Sync>(
     tx_hash_bytes: &[u8],
 ) -> Vec<ValidationError> {
     use rayon::prelude::*;
+    // A thread that has the large-decode permit (a validation reserves it for a whole
+    // judgement) checks the signatures itself: the pool's workers may all be phase-2 items
+    // that wait for that permit, and this thread would wait for them. Same errors in the same
+    // order either way. It costs little: a tx of 16 KiB has room for about 160 signatures.
+    if dugite_uplc::big_decode::held_by_this_thread() {
+        return witnesses
+            .iter()
+            .filter_map(|w| verify_single_witness(w, tx_hash_bytes))
+            .collect();
+    }
     witnesses
         .par_iter()
         .filter_map(|w| verify_single_witness(w, tx_hash_bytes))
@@ -8611,5 +8621,73 @@ mod tests {
                 .any(|e| matches!(e, ValidationError::DRepNotRegistered { .. })),
             "RegDRep must not produce DRepNotRegistered, got {errors:?}"
         );
+    }
+
+    /// A thread that has the large-decode permit checks the witnesses' signatures itself; any
+    /// other thread hands them to the pool. A validation holds the permit for a whole
+    /// judgement, and the pool's workers may all be waiting for that permit: the validating
+    /// thread must not wait for them. Same result either way.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn signatures_are_checked_on_the_calling_thread_while_it_has_the_large_decode_permit() {
+        use super::{verify_witness_signatures, HasWitnessFields};
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        /// A witness that notes which thread asked for its key. Its key has no valid size, so
+        /// every one of them is an error.
+        struct Seen<'a>(&'a Mutex<Vec<ThreadId>>);
+        impl HasWitnessFields for Seen<'_> {
+            fn vkey(&self) -> &[u8] {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                &[]
+            }
+            fn signature(&self) -> &[u8] {
+                &[]
+            }
+        }
+        let check = || {
+            let threads = Mutex::new(Vec::new());
+            let witnesses: Vec<Seen<'_>> = (0..64).map(|_| Seen(&threads)).collect();
+            let errors = verify_witness_signatures(&witnesses, &[0u8; 32]);
+            drop(witnesses);
+            (errors.len(), threads.into_inner().unwrap())
+        };
+        // On a thread of its own: not a worker of the pool, and no other test's permit.
+        std::thread::spawn(move || {
+            let me = std::thread::current().id();
+
+            let (errors, threads) = check();
+            assert_eq!(errors, 64);
+            assert_eq!(threads.len(), 64);
+            assert!(
+                threads.iter().all(|t| *t != me),
+                "without the permit the pool checks them"
+            );
+
+            // Other tests of this process take the permit for a moment each.
+            let reserved = loop {
+                if let Some(reserved) = dugite_uplc::big_decode::try_reserve() {
+                    break reserved;
+                }
+                dugite_uplc::big_decode::wait_until_free();
+            };
+            let (errors, threads) = check();
+            assert_eq!(errors, 64, "the same result");
+            assert_eq!(threads.len(), 64);
+            assert!(
+                threads.iter().all(|t| *t == me),
+                "with the permit this thread checks them itself"
+            );
+            drop(reserved);
+
+            let (_, threads) = check();
+            assert!(
+                threads.iter().all(|t| *t != me),
+                "and the pool again after it"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }
