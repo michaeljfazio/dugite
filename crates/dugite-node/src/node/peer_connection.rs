@@ -826,7 +826,7 @@ impl PeerConnection {
         let our_data = N2NVersionData::new(network_magic, initiator_only, peer_sharing);
         let handshake_result = run_n2n_handshake_client(&mut handshake_ch, &our_data)
             .await
-            .map_err(|e| PeerConnectionError::Handshake(addr, e.to_string()))?;
+            .map_err(|e| PeerConnectionError::Handshake(addr, e))?;
 
         let version = handshake_result.version;
         info!(%addr, version, "N2N handshake complete");
@@ -1003,7 +1003,7 @@ impl PeerConnection {
                 if e.refused_the_peer() {
                     reply_written(&replied, &server_cancel).await;
                 }
-                return Err(PeerConnectionError::Handshake(addr, e.to_string()));
+                return Err(PeerConnectionError::Handshake(addr, e));
             }
         };
 
@@ -1748,7 +1748,7 @@ pub enum PeerConnectionError {
     /// TCP connect or bearer creation failed.
     Connect(SocketAddr, String),
     /// N2N handshake failed.
-    Handshake(SocketAddr, String),
+    Handshake(SocketAddr, dugite_network::error::HandshakeError),
     /// The peer asked for our versions and has the answer: no mini-protocol
     /// runs on this connection.
     Queried(SocketAddr, AnsweredQuery),
@@ -2314,7 +2314,10 @@ mod tests {
         assert!(err.to_string().contains("timeout"));
         assert!(err.to_string().contains("127.0.0.1:3001"));
 
-        let err = PeerConnectionError::Handshake(addr, "version mismatch".into());
+        let err = PeerConnectionError::Handshake(
+            addr,
+            dugite_network::error::HandshakeError::DecodeError("version mismatch".into()),
+        );
         assert!(err.to_string().contains("handshake"));
         assert!(err.to_string().contains("version mismatch"));
 

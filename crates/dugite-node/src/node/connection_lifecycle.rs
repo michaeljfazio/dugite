@@ -1345,6 +1345,9 @@ pub struct FetchedBlock {
 pub enum ConnectError {
     /// TCP connect or N2N handshake failed for a genuine network reason.
     Io(String),
+    /// The handshake ended in a refusal, the peer's or ours: a failure too, and
+    /// the peer is not dialled again for `TimeWaitTimeout`.
+    Refused(String),
     /// A governor/lifecycle policy refused the connect attempt before any
     /// network I/O was attempted (e.g. the sync-time trusted-only clamp).
     /// Benign: the peer stays Cold with no backoff and is retried on the
@@ -1355,7 +1358,7 @@ pub enum ConnectError {
 impl std::fmt::Display for ConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(msg) | Self::PolicyRefused(msg) => write!(f, "{msg}"),
+            Self::Io(msg) | Self::Refused(msg) | Self::PolicyRefused(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -1371,15 +1374,15 @@ pub type ConnectResult = Result<(SocketAddr, PeerConnection, f64), (SocketAddr, 
 /// while a dial to it is under way, so a result always comes, after a panic too.
 async fn report_dial(
     addr: SocketAddr,
-    dial: impl Future<Output = Result<(PeerConnection, f64), String>>,
+    dial: impl Future<Output = Result<(PeerConnection, f64), ConnectError>>,
     tx: mpsc::Sender<ConnectResult>,
 ) {
     let dialled = catch_panic(addr, "dial", dial)
         .await
-        .unwrap_or_else(|| Err("an error of this node".into()));
+        .unwrap_or_else(|| Err(ConnectError::Io("an error of this node".into())));
     let result = match dialled {
         Ok((conn, rtt_ms)) => Ok((addr, conn, rtt_ms)),
-        Err(e) => Err((addr, ConnectError::Io(e))),
+        Err(e) => Err((addr, e)),
     };
     // Ignore send errors — the main loop may have shut down.
     let _ = tx.send(result).await;
@@ -2204,7 +2207,12 @@ impl ConnectionLifecycleManager {
                 local_listen_addr,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match &e {
+                PeerConnectionError::Handshake(_, h) if h.is_refusal() => {
+                    ConnectError::Refused(e.to_string())
+                }
+                _ => ConnectError::Io(e.to_string()),
+            })?;
             let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
             metrics.record_handshake_rtt(rtt_ms);
             Ok((conn, rtt_ms))
@@ -2455,10 +2463,6 @@ impl ConnectionLifecycleManager {
     /// The next dial to the same remote waits until its connection is closed
     /// and `hold` has passed; see [`Self::closing_to`].
     fn spawn_shutdown(&mut self, conns: Vec<PeerConnection>, hold: Duration) {
-        self.closing.retain(|_, closing| {
-            closing.retain(|done| !done.is_cancelled());
-            !closing.is_empty()
-        });
         for mut conn in conns {
             // A connection that had already failed is not held.
             let hold = if conn.is_alive() {
@@ -2466,11 +2470,7 @@ impl ConnectionLifecycleManager {
             } else {
                 Duration::ZERO
             };
-            let done = CancellationToken::new();
-            self.closing
-                .entry(conn.addr)
-                .or_default()
-                .push(done.clone());
+            let done = self.hold_dials_to(conn.addr);
             tokio::spawn(async move {
                 // Dropped on a panic too.
                 let _done = done.drop_guard();
@@ -2481,8 +2481,36 @@ impl ConnectionLifecycleManager {
         }
     }
 
+    /// Dials to `addr` wait until the token is cancelled.
+    fn hold_dials_to(&mut self, addr: SocketAddr) -> CancellationToken {
+        self.closing.retain(|_, closing| {
+            closing.retain(|done| !done.is_cancelled());
+            !closing.is_empty()
+        });
+        let done = CancellationToken::new();
+        self.closing.entry(addr).or_default().push(done.clone());
+        done
+    }
+
+    /// Our dial to `addr` failed. If the handshake ended in a refusal, the peer
+    /// is not dialled again for `time_wait`: `HandshakeFailure` leaves the
+    /// connection in `TerminatingState` (ouroboros-network 2.1.1.0
+    /// `ConnectionHandler.hs` L186-199, `ConnectionManager/Core.hs` L1086-1101).
+    /// Any other error does not.
+    pub(crate) fn dial_failed(&mut self, addr: SocketAddr, error: &ConnectError) {
+        if matches!(error, ConnectError::Refused(_)) && !self.has_connection(&addr) {
+            let done = self.hold_dials_to(addr).drop_guard();
+            let hold = self.time_wait;
+            tokio::spawn(async move {
+                let _done = done;
+                tokio::time::sleep(hold).await;
+            });
+        }
+    }
+
     /// The connections to `addr` a dial has to wait for: they still hold the
-    /// address pair, or we demoted the peer less than `time_wait` ago.
+    /// address pair, or we demoted the peer, or one of us refused the other's
+    /// handshake, less than `time_wait` ago.
     ///
     /// cardano-node (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs`):
     /// `releaseOutboundConnection` leaves a connection in `TerminatingState`
@@ -11179,6 +11207,66 @@ mod redial_tests {
         assert!(lc.has_connection(&addr));
     }
 
+    /// A peer that refused our handshake is not dialled again for the time wait.
+    #[tokio::test]
+    async fn a_peer_that_refused_us_is_redialled_after_the_time_wait() {
+        let (mut lc, remote) = unconnected();
+        lc.set_time_wait(Duration::from_secs(3));
+        let start = std::time::Instant::now();
+        let error = failed_dial(&lc, &remote, MAGIC + 1).await;
+        assert!(matches!(error, ConnectError::Refused(_)), "{error}");
+        lc.dial_failed(remote.local_addr().unwrap(), &error);
+        redial(&lc, &remote).await;
+        assert!(start.elapsed() >= Duration::from_secs(3));
+    }
+
+    /// A peer that does not answer our handshake is not held back that way.
+    #[tokio::test]
+    async fn a_peer_whose_handshake_timed_out_is_redialled_without_the_time_wait() {
+        let (mut lc, remote) = unconnected();
+        let addr = remote.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        lc.spawn_connect(addr, false, tx);
+        let _silent = remote.accept().await.unwrap();
+        let Err((_, error)) = rx.recv().await.unwrap() else {
+            panic!("connected without an answer");
+        };
+        assert!(matches!(error, ConnectError::Io(_)), "{error}");
+        assert!(error.to_string().contains("handshake timeout"), "{error}");
+        lc.dial_failed(addr, &error);
+        // `redial` waits 15 s, the time wait is 60 s.
+        redial(&lc, &remote).await;
+    }
+
+    /// Dial `remote`, which is on the network `magic`.
+    async fn failed_dial(
+        lc: &ConnectionLifecycleManager,
+        remote: &tokio::net::TcpListener,
+        magic: u64,
+    ) -> ConnectError {
+        let (tx, mut rx) = mpsc::channel(1);
+        lc.spawn_connect(remote.local_addr().unwrap(), false, tx);
+        let answer = async {
+            let (stream, peer) = remote.accept().await.unwrap();
+            PeerConnection::accept(stream, peer, magic, false, false).await
+        };
+        let (result, answer) = tokio::join!(rx.recv(), answer);
+        assert!(answer.is_err(), "the remote accepted us");
+        match result.unwrap() {
+            Err((_, error)) => error,
+            Ok(_) => panic!("connected to another network"),
+        }
+    }
+
+    /// Our node, and a remote it has not dialled yet.
+    fn unconnected() -> (ConnectionLifecycleManager, tokio::net::TcpListener) {
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ours = bind_n2n_listener(loopback).unwrap().local_addr().unwrap();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.set_local_listen_addr(ours);
+        (lc, bind_n2n_listener(loopback).unwrap())
+    }
+
     /// Dial `remote` in the background and accept it there.
     async fn redial(lc: &ConnectionLifecycleManager, remote: &tokio::net::TcpListener) {
         let (tx, mut rx) = mpsc::channel(1);
@@ -11186,7 +11274,7 @@ mod redial_tests {
         let dialled = async {
             match rx.recv().await.unwrap() {
                 Ok((_, conn, _)) => conn,
-                Err((_, ConnectError::Io(e) | ConnectError::PolicyRefused(e))) => {
+                Err((_, e)) => {
                     panic!("the redial failed: {e}")
                 }
             }
