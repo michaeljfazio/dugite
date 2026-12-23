@@ -209,10 +209,10 @@ fn validate_warns_of_what_only_a_block_producer_refuses() {
     assert!(ok && out.contains(warning), "{out}");
 }
 
-/// `validate` passes all of these with a warning; cardano-node and dugite-node refuse
-/// them at startup.
+/// cardano-node and dugite-node refuse these limits at startup, so `validate` fails on
+/// them, with the node's own words and without a warning that says the same again.
 #[test]
-fn validate_warns_of_limits_cardano_node_refuses() {
+fn validate_refuses_the_limits_the_node_refuses() {
     let limits = |flat: bool, limits: &str| {
         let limits = format!(r#""AcceptedConnectionsLimit":{limits}"#);
         let (_dir, path) = file(&if flat {
@@ -222,27 +222,48 @@ fn validate_warns_of_limits_cardano_node_refuses() {
                 r#"{{"Version":2,"Configuration":{{"Protocol":{{{GENESES}}},"Network":{{{limits}}}}}}}"#
             )
         });
+        // What the node checks without its genesis files, which are not there: `validate`
+        // makes the same two checks and only warns of the missing files.
+        let node = NodeConfig::load(&path).and_then(|c| c.validate_values());
         let (ok, out) = run(&["validate"], &path);
-        assert!(ok, "{out}");
-        out
+        assert_eq!(
+            ok,
+            node.is_ok(),
+            "validate and the node agree: the node: {node:?}\nvalidate: {out}"
+        );
+        (ok, out)
     };
-    let refused = "cardano-node refuses";
-    let out = limits(true, r#"{"hardLimit":600}"#);
+    let refused = "dugite-node refuses the file";
+    let warned = "cardano-node refuses a";
+    let (ok, out) = limits(true, r#"{"hardLimit":600}"#);
+    assert!(!ok && out.contains(refused), "{out}");
     assert!(out.contains("does not give softLimit, delay"), "{out}");
-    let out = limits(false, r#"{"HardLimit":99}"#);
-    assert!(
-        out.contains("soft limit (384) is above its hard limit (99)"),
-        "{out}"
-    );
-    let out = limits(false, r#"{"SoftLimit":513}"#);
-    assert!(
-        out.contains("soft limit (513) is above its hard limit (512)"),
-        "{out}"
-    );
+    assert!(!out.contains(warned), "said once: {out}");
+    for (given, soft, hard) in [
+        (r#"{"HardLimit":99}"#, 384, 99),
+        (r#"{"SoftLimit":513}"#, 513, 512),
+    ] {
+        let (ok, out) = limits(false, given);
+        assert!(!ok && out.contains(refused), "{out}");
+        assert!(
+            out.contains(&format!(
+                "SoftLimit ({soft}) must be no greater than HardLimit ({hard})"
+            )),
+            "{out}"
+        );
+        assert!(!out.contains(warned), "said once: {out}");
+    }
     // Equal is not above, and the flat reader does not compare them.
-    assert!(!limits(false, r#"{"HardLimit":384}"#).contains(refused));
-    let out = limits(true, r#"{"hardLimit":99,"softLimit":384,"delay":5}"#);
-    assert!(!out.contains(refused), "{out}");
+    let (ok, out) = limits(false, r#"{"HardLimit":384}"#);
+    assert!(
+        ok && !out.contains(refused) && !out.contains(warned),
+        "{out}"
+    );
+    let (ok, out) = limits(true, r#"{"hardLimit":99,"softLimit":384,"delay":5}"#);
+    assert!(
+        ok && !out.contains(refused) && !out.contains(warned),
+        "{out}"
+    );
 }
 
 /// The node reads a Dijkstra genesis only with the experimental flag on.
