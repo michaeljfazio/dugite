@@ -176,6 +176,16 @@ for net in mainnet preview preprod; do
     done
 done
 
+# Preview's Conway genesis with one number that a `Word64` ratio takes or refuses.
+seed_conway() {
+    local name="$1" edit="$2"
+    declared genesis_parse || return 0
+    perl -0pe "$edit" config/preview/conway-genesis.json > "$SEEDS/genesis_parse/$name"
+}
+seed_conway conway-committee-threshold-above-one.json 's/"threshold": \{.*?\}/"threshold": 1.5/s'
+seed_conway conway-committee-threshold-decimal.json 's/"threshold": \{.*?\}/"threshold": 0.5/s'
+seed_conway conway-min-fee-ref-script-fractional.json 's/("minFeeRefScriptCostPerByte": 15)/$1.5/'
+
 # ---------------------------------------------------------------------------
 # CLI key material (#975).
 #
