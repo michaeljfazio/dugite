@@ -444,8 +444,8 @@ impl Reader<'_> {
         on_disk: Option<&[u8]>,
     ) -> Option<SecondaryEntry> {
         // A database older than the slot-derived chunk numbers keeps its own.
-        let facts = facts.filter(|f| f.slot / self.chunk_size == chunk || on_disk.is_none());
-        if let Some(facts) = facts {
+        let fits = |f: &HeaderFacts| f.slot / self.chunk_size == chunk || on_disk.is_none();
+        if let Some(facts) = facts.filter(fits) {
             let (header_offset, header_size) = extract_header_bounds(cbor);
             return Some(SecondaryEntry {
                 block_offset,
@@ -462,8 +462,16 @@ impl Reader<'_> {
         let half = |at: usize| u16::from_be_bytes(e[at..at + 2].try_into().expect("2 bytes"));
         Some(SecondaryEntry {
             block_offset,
-            header_hash: e[16..48].try_into().expect("32 bytes"),
-            slot: word(48),
+            // The hash does not depend on the chunk's number, nor does the slot from
+            // Shelley on; a Byron header has it relative to its epoch.
+            header_hash: match facts {
+                Some(f) => *f.hash.as_bytes(),
+                None => e[16..48].try_into().expect("32 bytes"),
+            },
+            slot: match facts {
+                Some(f) if cbor.get(1).is_some_and(|&era| era > 1) => f.slot,
+                _ => word(48),
+            },
             checksum: u32::from_be_bytes(e[12..16].try_into().expect("4 bytes")),
             header_offset: half(8),
             header_size: half(10),
@@ -599,6 +607,36 @@ pub fn validate(
     body_check: BodyCheck,
 ) -> Result<Validation, ImmutableDBError> {
     check(dir, chunk_size, genesis_parents, body_check, false)
+}
+
+/// Whether the index of the last chunk that holds data is the one its blocks give, and
+/// these follow each other. Writes nothing.
+///
+/// cardano-node validates that chunk at every start, after a clean stop too
+/// (`validateMostRecentChunk`): the index entries are built again from the blocks and
+/// compared as a whole. A CRC32 that matches says nothing about the hash and the slot
+/// beside it, and a block is looked up by these.
+pub(crate) fn last_chunk_is_intact(
+    dir: &Path,
+    chunk_size: u64,
+    body_check: BodyCheck,
+) -> Result<bool, ImmutableDBError> {
+    let numbers = chunk_numbers(dir)?;
+    let reader = Reader {
+        dir,
+        numbers: &numbers,
+        chunk_size,
+        body_check,
+        #[cfg(test)]
+        fail_read: FAIL_READ.with(|f| f.borrow().clone()),
+    };
+    for &chunk in numbers.iter().rev() {
+        let found = reader.read_chunk(chunk)?;
+        if found.bytes > 0 {
+            return Ok(found.damage.is_none() && !found.index_differs);
+        }
+    }
+    Ok(true)
 }
 
 /// What [`validate_excerpt`] found.
@@ -1935,13 +1973,86 @@ mod tests {
         }
     }
 
+    /// The last bytes of the last index entry are lost: slot and hash are zeros, while
+    /// the CRC32 still fits the block. The entry is built again from the block, after a
+    /// clean stop too, and the block is found by its hash. If the CRC32 is lost as well,
+    /// nothing proves the last block, and it is cut.
+    #[test]
+    fn a_lost_end_of_the_last_index_entry_is_built_again() {
+        for clean in [true, false] {
+            for (lost, kept) in [(1, LEN), (8, LEN), (9, LEN), (40, LEN), (44, LEN - 1)] {
+                let what = format!("clean={clean}, {lost} bytes");
+                let (dir, chain) = stored(clean);
+                let path = chunk_file(dir.path(), 4, "secondary");
+                let whole = std::fs::read(&path).unwrap();
+                let mut index = whole.clone();
+                let from = index.len() - lost;
+                index[from..].fill(0);
+                assert_ne!(index, whole, "control: {what}");
+                std::fs::write(&path, index).unwrap();
+
+                let mut db = open(dir.path()).unwrap();
+                assert_holds(&db, &chain, kept);
+                assert_eq!(db.tip_slot(), chain[kept - 1].slot, "{what}");
+                append(&mut db, &chain[kept..]);
+                db.flush().unwrap();
+                drop(db);
+                assert_eq!(std::fs::read(&path).unwrap(), whole, "{what}");
+                assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+            }
+        }
+    }
+
+    /// Also in a database whose chunk numbers are not those of the slots, as dugite
+    /// wrote it once: here chunk 4 has the number 5.
+    #[test]
+    fn a_lost_end_of_an_index_entry_is_built_again_under_an_old_chunk_number() {
+        for clean in [true, false] {
+            for lost in [0, 8, 40] {
+                let (dir, chain) = stored(clean);
+                for extension in ["chunk", "secondary", "primary"] {
+                    let from = chunk_file(dir.path(), 4, extension);
+                    if from.exists() {
+                        std::fs::rename(&from, chunk_file(dir.path(), 5, extension)).unwrap();
+                    }
+                }
+                let path = chunk_file(dir.path(), 5, "secondary");
+                let whole = std::fs::read(&path).unwrap();
+                let mut index = whole.clone();
+                let from = index.len() - lost;
+                index[from..].fill(0);
+                std::fs::write(&path, index).unwrap();
+                let found = validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
+                assert_eq!(found.is_intact(), lost == 0, "{lost} bytes");
+                assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+                assert_eq!(std::fs::read(&path).unwrap(), whole, "{lost} bytes");
+            }
+        }
+    }
+
+    /// A clean start reads the last chunk once and changes no file.
+    #[test]
+    fn a_clean_start_changes_no_file() {
+        let (dir, chain) = stored(true);
+        let before = files(dir.path());
+        assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+        assert_eq!(files(dir.path()), before);
+    }
+
     /// A block that is gone from the middle of a chunk is found also when the index
     /// is gone, or fits the bytes that are left: each block names the one before.
     /// Without the index, nothing names the block before the gap, and it goes too.
     #[test]
     fn a_missing_block_is_not_hidden_by_the_index() {
-        for (gone, index_fits) in [(7, false), (7, true), (4, false), (13, true)] {
-            let (dir, chain) = stored(false);
+        // In the last chunk after a clean stop too.
+        for (gone, index_fits, clean) in [
+            (7, false, false),
+            (7, true, false),
+            (4, false, false),
+            (13, true, false),
+            (13, true, true),
+        ] {
+            let (dir, chain) = stored(clean);
             let chunk = chain[gone].slot / CHUNK;
             let path = chunk_file(dir.path(), chunk, "chunk");
             let blocks: Vec<&Stored> = chain

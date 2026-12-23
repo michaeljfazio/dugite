@@ -31,7 +31,8 @@ use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
-    change, read_file, remove_if_there, shelley_body_check, validate, BodyCheck,
+    change, last_chunk_is_intact, read_file, remove_if_there, shelley_body_check, validate,
+    BodyCheck,
 };
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
@@ -2158,7 +2159,8 @@ impl ImmutableDB {
     ///
     /// Without the clean marker every stored block is checked first, as
     /// cardano-node does (`Node.hs` L516-522), and the chain is cut at the first
-    /// damaged one. With it, only the blocks of the last chunk are; of the others the
+    /// damaged one. With it, only the blocks of the last chunk are, and their index
+    /// entries are compared with them; of the others the
     /// indexes are looked over and that each chunk follows the one before. What that
     /// finds is then settled by the full check.
     ///
@@ -2219,6 +2221,15 @@ impl ImmutableDB {
             }
             opened => opened?,
         };
+        // After `scan`, which cuts off what one append leaves that did not finish.
+        if clean && !last_chunk_is_intact(dir, chunk_size, body_check)? {
+            warn!(
+                "ImmutableDB: the index of the last chunk is not the one its blocks give, or \
+                 they do not follow each other"
+            );
+            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+            db = Self::scan(dir, config, Some(chunk_size))?;
+        }
 
         db.chunk_size = Some(chunk_size);
 
