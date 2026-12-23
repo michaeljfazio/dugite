@@ -29,10 +29,15 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
+socket2 = { workspace = true }
+# TLS below the deadline of `src/incoming.rs`.
+tokio-rustls = { workspace = true }
 
 # Workspace types we expose / accept across the LedgerContext trait surface.
 dugite-primitives = { workspace = true }
 dugite-mempool = { workspace = true }
+# What an accept loop does after a failure.
+dugite-network = { workspace = true }
 # Used by SyncService to decode the raw block CBOR into the parsed
 # `AnyChainBlock.chain.cardano` envelope. The native_bytes path stays
 # decoder-free.
@@ -59,6 +64,10 @@ tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+libc = { workspace = true }
+base64 = { workspace = true }
+ring = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 # Reflection client for the server smoke test — pairs with the server-side
 # tonic-reflection registration to confirm the descriptor set is wire-
 # discoverable.

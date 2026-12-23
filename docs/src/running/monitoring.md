@@ -124,7 +124,8 @@ request, or else of the oldest one. A connection younger than 10 milliseconds
 is spared while there is an older one. None is refused. So clients that hold
 connections open do not shut out a scrape or a health probe. A host that keeps
 opening new ones can still delay or break them. Clients behind one NAT or proxy
-count as one address.
+count as one address, and so do all addresses of one IPv6 /64: another host in
+Prometheus's /64 that keeps opening connections can end a scrape.
 
 > The examples below use 12796. Substitute your network's port from the table above.
 

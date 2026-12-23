@@ -40,6 +40,11 @@ const MIN_ACCEPT_LIMIT: u32 = 16;
 /// A socket, and a lookup for LocalChainSync.
 const PER_N2C_CONNECTION: u64 = 1 + PER_LOOKUP;
 
+/// A socket, and a lookup for a request for blocks. One connection can have several
+/// requests, but all together do no more lookups at a time than there are worker
+/// threads, for a lookup does not yield.
+const PER_GRPC_CONNECTION: u64 = 1 + PER_LOOKUP;
+
 /// For the LSM UTxO store. Today it opens a run's file for each read and needs
 /// only a few. This anticipates the change that keeps the files open: then it can
 /// have about (2 + live read views) x 40 + 8, and as nothing takes a read view, 84
@@ -53,8 +58,7 @@ const UTXO_STORE: u64 = 128;
 /// and writes, name lookups, connections being opened or closed, and what a
 /// `/metrics` response opens: files in `/proc` on Linux; on macOS the pipes to `ps`
 /// (twice) and `sysctl`, one after the other, for as many responses at a time as
-/// there are worker threads. An estimate, chosen above what these add up to. gRPC
-/// connections, which have no limit, are not in it.
+/// there are worker threads. An estimate, chosen above what these add up to.
 const OTHER: u64 = 128;
 
 /// The most file descriptors the configured limits let the node need.
@@ -64,10 +68,11 @@ pub(crate) struct Need {
     outbound: u64,
     n2c: u64,
     metrics: u64,
+    grpc: u64,
 }
 
 impl Need {
-    pub(crate) fn of(config: &NodeConfig, topology: &Topology, metrics: bool) -> Self {
+    pub(crate) fn of(config: &NodeConfig, topology: &Topology, metrics: bool, grpc: u32) -> Self {
         let inbound = match config.diffusion_mode {
             DiffusionMode::InitiatorAndResponder => {
                 let limit = config.accepted_connections_limit.unwrap_or_default();
@@ -100,6 +105,7 @@ impl Need {
             outbound: outbound.saturating_mul(PER_N2N_CONNECTION),
             n2c: (config.max_n2c_connections.max(1) as u64).saturating_mul(PER_N2C_CONNECTION),
             metrics,
+            grpc: u64::from(grpc).saturating_mul(PER_GRPC_CONNECTION),
         }
     }
 
@@ -109,6 +115,7 @@ impl Need {
             self.outbound,
             self.n2c,
             self.metrics,
+            self.grpc,
             HANDED_OVER,
             UTXO_STORE,
             OTHER,
@@ -149,12 +156,13 @@ impl fmt::Display for Need {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} inbound, {} outbound, {} local clients, {} metrics, {UTXO_STORE} UTxO \
-             store, {} other",
+            "{} inbound, {} outbound, {} local clients, {} metrics, {} gRPC, \
+             {UTXO_STORE} UTxO store, {} other",
             self.inbound,
             self.outbound,
             self.n2c,
             self.metrics,
+            self.grpc,
             HANDED_OVER + OTHER
         )
     }
@@ -233,9 +241,10 @@ fn raise(need: u64) -> std::io::Result<Limit> {
 }
 
 /// Raise the limit if the configuration can need more. If that is not enough,
-/// lower the accept limit in `config` and warn. The node starts in any case.
-pub(crate) fn check(config: &mut NodeConfig, topology: &Topology, metrics: bool) {
-    let need = Need::of(config, topology, metrics);
+/// lower the accept limit in `config` and warn. The node starts in any case. `grpc`
+/// is the limit on gRPC connections, 0 without the server.
+pub(crate) fn check(config: &mut NodeConfig, topology: &Topology, metrics: bool, grpc: u32) {
+    let need = Need::of(config, topology, metrics, grpc);
     let total = need.total();
     let limit = match raise(total) {
         Ok(limit) => limit,
@@ -287,8 +296,8 @@ pub(crate) fn check(config: &mut NodeConfig, topology: &Topology, metrics: bool)
             "The limit on open files is lower than what the configured connection limits can \
              need ({need}). Without a free file descriptor the node cannot read its own files. \
              Raise the hard limit on open files to at least {total} (`LimitNOFILE=` in a \
-             systemd unit, `ulimit -Hn` in a shell) or lower the peer targets or \
-             `MaxN2cConnections`"
+             systemd unit, `ulimit -Hn` in a shell) or lower the peer targets, \
+             `MaxN2cConnections` or `Rpc.MaxConnections`"
         );
     }
 }
@@ -313,13 +322,14 @@ mod tests {
     fn the_need_follows_the_configured_limits() {
         let lookups = 2 * PER_LOOKUP;
         let none = topology(NO_PEERS);
-        let default = Need::of(&config("{}"), &none, true);
+        let default = Need::of(&config("{}"), &none, true, 0);
         let expected = Need {
             inbound: 512 * (2 + lookups),
             // 30 established peers and 40 big ledger peers while syncing.
             outbound: 70 * (1 + lookups),
             n2c: 16 * (1 + PER_LOOKUP),
             metrics: 16,
+            grpc: 0,
         };
         assert_eq!(default, expected);
         if PER_LOOKUP == 1 {
@@ -333,11 +343,13 @@ mod tests {
                 "TargetNumberOfEstablishedBigLedgerPeers": 45,
                 "MaxN2cConnections": 3}"#,
         );
-        let need = Need::of(&set, &none, false);
+        let need = Need::of(&set, &none, false, 0);
         assert_eq!(need.inbound, 100 * (2 + lookups));
         assert_eq!(need.outbound, (60 + 45) * (1 + lookups));
         assert_eq!(need.n2c, 3 * (1 + PER_LOOKUP));
         assert_eq!(need.metrics, 0);
+        let grpc = Need::of(&set, &none, false, 64);
+        assert_eq!(grpc.total(), need.total() + 64 * (1 + PER_LOOKUP));
 
         // More local roots than the target for established peers.
         let roots = topology(
@@ -346,14 +358,14 @@ mod tests {
                 {"accessPoints": [], "advertise": false, "hotValency": 9}],
                 "publicRoots": []}"#,
         );
-        let need = Need::of(&set, &roots, false);
+        let need = Need::of(&set, &roots, false, 0);
         assert_eq!(need.outbound, (100 + 45) * (1 + lookups));
 
         let outbound_only = config(r#"{"DiffusionMode": "InitiatorOnly"}"#);
-        assert_eq!(Need::of(&outbound_only, &none, true).inbound, 0);
+        assert_eq!(Need::of(&outbound_only, &none, true, 0).inbound, 0);
 
         let huge = config(r#"{"MaxN2cConnections": 18446744073709551615}"#);
-        assert_eq!(Need::of(&huge, &none, true).total(), u64::MAX);
+        assert_eq!(Need::of(&huge, &none, true, 0).total(), u64::MAX);
     }
 
     fn limits(limit: AcceptedConnectionsLimit) -> (u32, u32, f64) {
@@ -375,8 +387,9 @@ mod tests {
             outbound: 1000,
             n2c: 200,
             metrics: 30,
+            grpc: 40,
         };
-        let rest = 1000 + 200 + 30 + 64 + 128 + 128;
+        let rest = 1000 + 200 + 30 + 40 + 64 + 128 + 128;
         assert_eq!(need.total(), rest + 400 * per_connection);
         let at = |files| limits(need.accept_limit(configured, files));
 
@@ -411,7 +424,7 @@ mod tests {
         }
         child_test::set_limit(200, hard);
         let mut config = config("{}");
-        check(&mut config, &topology(NO_PEERS), true);
+        check(&mut config, &topology(NO_PEERS), true, 0);
         assert_eq!(child_test::limit(), (hard, hard));
         assert_eq!(config.accepted_connections_limit.map(limits), expected);
     }
@@ -458,7 +471,7 @@ mod tests {
             ));
         }
         let few = r#"{"AcceptedConnectionsLimit": {"hardLimit": 40}}"#;
-        let need = Need::of(&config(few), &topology(NO_PEERS), true);
+        let need = Need::of(&config(few), &topology(NO_PEERS), true, 0);
         let hard = child_test::limit().1;
         assert!(
             hard > need.total(),
@@ -472,7 +485,7 @@ mod tests {
                 .collect()
         };
         assert!(open(need.total() - OTHER).is_err());
-        check(&mut config(few), &topology(NO_PEERS), true);
+        check(&mut config(few), &topology(NO_PEERS), true, 0);
         let held = open(need.total() - OTHER).expect("a descriptor for each");
         assert!(std::fs::File::open("/dev/null").is_ok());
         drop(held);

@@ -448,17 +448,18 @@ default limits:
 | Outbound peers (targets for established peers) | 70 | 3 | 210 |
 | Local clients (`MaxN2cConnections`) | 16 | 2 | 32 |
 | Metrics | 16 | 1 | 16 |
+| gRPC (`Rpc.MaxConnections`), if the server is on | 64 | 2 | 128 |
 | UTxO store (an estimate) | | | 128 |
 | Everything else (an estimate) | | | 192 |
 
 An inbound peer counts 4 because the limit holds for the established connections
 and again for those still in their handshake.
 
-The gRPC server has no limit on connections and is not counted.
+`needed` is 2626 with these limits, and 2754 with the gRPC server.
 
 If the node still runs out of descriptors, it logs `Cannot accept connections,
-trying again every second`, at most once a minute for each of `server=N2N`, `N2C`
-and `metrics`. Connections it has keep running, and new ones are accepted once a
+trying again every second`, at most once a minute for each of `server=N2N`, `N2C`,
+`metrics` and `gRPC`. Connections it has keep running, and new ones are accepted once a
 descriptor is free. cardano-node ends when it cannot accept a connection.
 
 ### Disk space

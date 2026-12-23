@@ -239,7 +239,7 @@ that a cardano-node config drops in without a parse error.
 | `MetricsPort` | integer | 12796 | Prometheus metrics port. `0` disables the server. Dugite's default is deliberately offset from cardano-node's 12798 so both can run on one host |
 | `MetricsHost` | string | `127.0.0.1` | dugite only. Address the metrics server listens on. `0.0.0.0` lets other hosts connect. See [Who can reach it](./monitoring.md#who-can-reach-it). Read at startup |
 | `TurnOnLogMetrics` | boolean | `true` | Master switch for the metrics endpoint, matching cardano-node. `false` disables the server regardless of `MetricsPort` |
-| `Rpc` | object | none | UTxO RPC (gRPC) server block: `Enabled`, `ListenAddr`, `Port`, `MaxConcurrentStreams`, `StreamBufferSize`, `ReflectionEnabled`, `WebEnabled`, `AlphaEnabled`, `Tls: {CertPath, KeyPath}`. See [UTxO RPC](./utxo-rpc.md) |
+| `Rpc` | object | none | UTxO RPC (gRPC) server block: `Enabled`, `ListenAddr`, `Port`, `MaxConcurrentStreams`, `MaxConnections`, `MaxConnectionsPerAddress`, `StreamBufferSize`, `ReflectionEnabled`, `WebEnabled`, `AlphaEnabled`, `Tls: {CertPath, KeyPath}`. See [UTxO RPC](./utxo-rpc.md) |
 | `Storage` | object | none | Storage overrides layered on top of `--storage-profile` (index type, UTxO backend, LSM memtable/cache/bloom sizing) |
 
 Effective metrics port, highest precedence first: `--no-metrics` → `0`;

@@ -194,6 +194,26 @@ fn a_probe_is_answered_while_slow_readers_hold_every_place_of_its_address() {
 }
 
 #[test]
+fn the_addresses_of_one_ipv6_64_share_their_places() {
+    let mut count = 0;
+    // The first six connections come from one /64, the others from another.
+    let server = serve_as(move |_| {
+        count += 1;
+        IpAddr::from([0x2001, 0xdb8, 0, count / 7, 0, 0, 0, count])
+    });
+    let connect = || TcpStream::connect(address(server.port)).unwrap();
+    let mut held: Vec<TcpStream> = (0..5).map(|_| connect()).collect();
+    wait_for("five connections", || {
+        server.connections.0.lock().len() == 5
+    });
+    held.push(connect());
+    assert!(is_closed(&mut held[0], WAIT), "a sixth from one /64");
+    held.push(connect());
+    wait_for("another /64", || server.connections.0.lock().len() == 6);
+    assert!(!is_closed(&mut held[1], Duration::from_millis(1)));
+}
+
+#[test]
 fn a_probe_is_answered_while_slow_readers_hold_every_place() {
     let server = serve_as_if_from_several_addresses();
     assert_probe_is_answered_among_slow_readers(&server, MAX_CONNECTIONS);
