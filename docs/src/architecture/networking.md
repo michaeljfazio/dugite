@@ -375,7 +375,7 @@ The governor adjusts behaviour based on sync state:
 
 The governor periodically rotates a subset of peers to discover better alternatives:
 - **Normal (caught-up) cadence**: every 3300s (55 minutes), matching cardano-node's `ChurnIntervalNormalSecs`
-- **Bulk-sync cadence**: every 900s (15 minutes) while behind tip, matching `ChurnIntervalSyncSecs` — more aggressive so peers with poor block-fetch performance are shed faster
+- **Bulk-sync cadence**: every 900s (15 minutes) while the tip is 1000 slots or more behind the wall clock, while bootstrap peers are required, or below `CaughtUp` in Genesis mode, matching `ChurnIntervalSyncSecs` — more aggressive so peers with poor block-fetch performance are shed faster
 - Both cadences are reloadable at runtime via `SIGHUP`
 - Local root peers are exempt from churn
 - Churn ensures the node explores the peer landscape rather than settling on suboptimal connections
