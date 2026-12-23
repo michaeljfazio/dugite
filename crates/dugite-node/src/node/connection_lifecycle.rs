@@ -2133,6 +2133,7 @@ impl ConnectionLifecycleManager {
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
             self.peersharing_request_txs.insert(cid, ps_tx);
+            peer_manager.inner.peer_shares(&addr);
         }
 
         self.watch_connection(&conn);
@@ -2307,6 +2308,7 @@ impl ConnectionLifecycleManager {
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
             self.peersharing_request_txs.insert(cid, ps_tx);
+            peer_manager.inner.peer_shares(&addr);
         }
 
         self.watch_connection(&conn);
@@ -3244,7 +3246,8 @@ impl ConnectionLifecycleManager {
     /// Returns the sender half of the request channel so the caller can stash
     /// it in `peersharing_request_txs`.  Returns `None` when the channel is
     /// not available on this connection (inbound `initiator_only` or already
-    /// taken).
+    /// taken), and when the peer is not to be asked: peer sharing was not
+    /// agreed on, or it runs no responders.
     ///
     /// This mirrors Haskell's `bracketPeerSharingClient` /
     /// `peerSharingClient` in
@@ -3257,6 +3260,10 @@ impl ConnectionLifecycleManager {
         conn: &mut super::peer_connection::PeerConnection,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Option<mpsc::Sender<PeerShareRequest>> {
+        // A peer that only dials out runs no responders.
+        if !(conn.peer_sharing && conn.negotiated_duplex) {
+            return None;
+        }
         let channel = conn.take_peersharing_client_channel()?;
 
         let (req_tx, mut requests) = mpsc::channel::<PeerShareRequest>(4);
@@ -5282,6 +5289,7 @@ impl ConnectionLifecycleManager {
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
             self.peersharing_request_txs.insert(cid, ps_tx);
+            peer_manager.inner.peer_shares(&addr);
         }
 
         self.watch_connection(&conn);

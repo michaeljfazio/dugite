@@ -11,6 +11,11 @@
 //! (`policyPeerShareRetryTime`) and 3600 s after one that failed
 //! (`policyPeerShareFailureRetryTime`), L165-169. The governor is asked for its
 //! decision at a time of the test's choice.
+//!
+//! Who is asked, and who is answered, is decided by the value both sides agreed
+//! on in the handshake (`acceptableVersion`, cardano-diffusion 1.4.1.0
+//! `NodeToNode/Version.hs`: enabled only if it is on both sides). No test sets
+//! it by hand.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -22,6 +27,7 @@ use dugite_network::MuxChannel;
 
 use super::connection_lifecycle::ConnectionLifecycleManager;
 use super::idle_inbound_tests::{connection, pass, recv};
+use super::networking::ConnectionDirection;
 use super::peer_connection::PeerConnection;
 
 /// `MsgShareRequest` for the 8 peers we always ask for.
@@ -60,7 +66,6 @@ async fn net(count: usize) -> Net {
         lc.register_inbound_connection(addr, ours, 1.0, &mut pm)
             .await
             .unwrap();
-        pm.inner.get_peer_mut(&addr).unwrap().peer_sharing = true;
         let requests = conn.peersharing_server_channel.take().unwrap();
         remotes.push(Remote {
             addr,
@@ -332,11 +337,159 @@ async fn a_peer_that_failed_is_asked_again_after_3600_seconds() {
             if forgotten {
                 known.inner.remove_peer(&addr);
                 known.inner.add_peer(addr, PeerSource::PeerSharing);
-                known.inner.get_peer_mut(&addr).unwrap().peer_sharing = true;
             }
             assert!(known.inner.promote_to_warm(&addr));
+            // Agreed on again, for the new connection.
+            known.inner.get_peer_mut(&addr).unwrap().peer_sharing = true;
             drop(known);
             net.waits(0, 300, before, Instant::now()).await;
         }
+    }
+}
+
+/// We dial a peer (`outbound`) or are dialled by it, and each side has peer
+/// sharing on or not.
+async fn net_with(outbound: bool, ours: bool, theirs: bool, initiator_only: bool) -> Net {
+    let magic = 42;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (dials, accepts) = if outbound {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let (dialled, (peer, accepted)) = tokio::join!(
+        PeerConnection::connect(addr, magic, initiator_only, dials, None, None),
+        async {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let conn = PeerConnection::accept(stream, peer, magic, false, accepts).await;
+            (peer, conn.unwrap())
+        }
+    );
+    let dialled = dialled.unwrap();
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let shared = lc.peer_manager_for_servers();
+    let mut pm = shared.write().await;
+    let (addr, mut conn) = if outbound {
+        pm.inner.add_peer(addr, PeerSource::Dns);
+        lc.register_warm_connection(addr, dialled, 1.0, &mut pm)
+            .unwrap();
+        (addr, accepted)
+    } else {
+        lc.register_inbound_connection(peer, accepted, 1.0, &mut pm)
+            .await
+            .unwrap();
+        (peer, dialled)
+    };
+    drop(pm);
+    let requests = conn.peersharing_server_channel.take().unwrap();
+    let remotes = vec![Remote {
+        addr,
+        conn,
+        requests,
+    }];
+    Net { lc, remotes }
+}
+
+/// A peer is asked if peer sharing is on at both ends, whichever of them opened
+/// the connection. If not, the governor does not pick it, and a request for it
+/// would not be sent.
+#[tokio::test]
+async fn a_peer_is_asked_if_both_sides_share() {
+    for outbound in [true, false] {
+        for (ours, theirs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("outbound {outbound}, ours {ours}, theirs {theirs}");
+            let mut net = net_with(outbound, ours, theirs, false).await;
+            let agreed = ours && theirs;
+            let later = Instant::now() + Duration::from_secs(300);
+            assert_eq!(net.is_due(0, later).await, agreed, "{case}");
+            net.ask(0).await;
+            if agreed {
+                net.request_arrives(0).await;
+            } else {
+                assert!(net.not_asked(0).await, "{case}");
+            }
+        }
+    }
+}
+
+/// A peer that only dials out runs no responders: it is not asked, although
+/// both sides share.
+#[tokio::test]
+async fn a_peer_that_runs_no_responders_is_not_asked() {
+    let mut net = net_with(false, true, true, true).await;
+    let later = Instant::now() + Duration::from_secs(300);
+    assert!(!net.is_due(0, later).await);
+    net.ask(0).await;
+    assert!(net.not_asked(0).await);
+}
+
+/// The agreement is one connection's. A peer that comes back with peer sharing
+/// off is not asked any more.
+#[tokio::test]
+async fn a_peer_that_stopped_sharing_is_not_asked() {
+    let mut net = net_with(false, true, true, false).await;
+    let later = Instant::now() + Duration::from_secs(300);
+    assert!(net.is_due(0, later).await);
+    let addr = net.remotes[0].addr;
+    let shared = net.lc.peer_manager_for_servers();
+    let mut pm = shared.write().await;
+    net.lc.demote_to_cold(addr, &mut pm).await.unwrap();
+    pm.peer_disconnected(&addr);
+    pm.peer_connected(&addr, ConnectionDirection::Inbound);
+    drop(pm);
+    let later = Instant::now() + Duration::from_secs(300);
+    assert!(!net.is_due(0, later).await);
+}
+
+/// What a peer may make us dial: public addresses that we do not know, and not
+/// more than we asked for. cardano-node drops the ones it knows
+/// (`jobPeerShare`); it dials private addresses, which we do not.
+#[tokio::test]
+async fn an_answer_adds_only_public_addresses_that_are_new() {
+    let mut net = net(1).await;
+    let known: SocketAddr = "1.2.3.200:3001".parse().unwrap();
+    let own: SocketAddr = "1.2.3.201:3001".parse().unwrap();
+    let shared_pm = net.lc.peer_manager_for_servers();
+    {
+        let mut pm = shared_pm.write().await;
+        pm.set_local_addr(own);
+        pm.add_ledger_peer(known);
+    }
+    let refused: Vec<SocketAddr> = [
+        "127.0.0.1:3001",
+        "10.0.0.1:3001",
+        "169.254.169.254:80",
+        "[::1]:3001",
+        "[::ffff:192.168.0.1]:3001",
+        "1.2.3.4:0",
+    ]
+    .iter()
+    .map(|a| a.parse().unwrap())
+    .chain([own])
+    .collect();
+
+    net.ask(0).await;
+    net.request_arrives(0).await;
+    let mut peers = refused.clone();
+    peers.push(known);
+    net.answers(0, encode_message(&PeerSharingMessage::MsgSharePeers(peers)))
+        .await;
+    net.requests_are_over().await;
+    for addr in refused {
+        assert!(!net.knows(addr).await, "{addr}");
+    }
+    let source = |addr| {
+        let pm = net.lc.peer_manager_for_servers();
+        async move { pm.read().await.inner.get_peer(&addr).map(|p| p.source) }
+    };
+    assert_eq!(source(known).await, Some(PeerSource::Ledger));
+
+    net.ask(0).await;
+    net.request_arrives(0).await;
+    net.answers(0, answer(8)).await;
+    net.requests_are_over().await;
+    for n in 1..=8 {
+        assert!(net.knows(shared(n)).await, "{n}");
     }
 }
