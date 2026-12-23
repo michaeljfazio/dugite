@@ -17,12 +17,16 @@
 # Every `issue` must be OPEN (`scripts/node-diversity/check-expected-issues.sh`, run by the CI gate job).
 # Do not edit an entry to make a number match: fix the ledger, then delete the entry.
 
+# 00280 is the same case as the three entries after it: the corpus expects cardano-node 11.0.x's answer.
+# There Allegra's `shelleyToAllegraUtxoPredFailure` turned `OutputBootAddrAttrsTooBig` (UTXO tag 10) into
+# `OutputTooBigUTxO` (tag 11); cardano-ledger c0f8975c0c fixed that, and 11.2.4 sends tag 10, as dugite does.
+# The class is the title of the issue, word for word: check-expected-issues.sh compares the two.
 [[entry]]
 id = "00280"
 expected = "OutputTooBigUTxO"
 observed = "unmapped:OutputBootAddrAttrsTooBig"
-class = "ledger-rules: oversized Byron address attributes are reported as OutputBootAddrAttrsTooBig (tag 10), cardano-node sends OutputTooBigUTxO (tag 11)"
-issue = 1153
+class = "ndc ledger-rules: 00125/00126/00327 expect the 11.0.x WithdrawalsNotInRewardsCERTS; cardano-node 11.2.x reports LEDGER 8/9 (corpus behind the release bar)"
+issue = 1607
 
 [[entry]]
 id = "00125"
