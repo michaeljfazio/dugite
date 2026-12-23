@@ -154,8 +154,9 @@ builds a **different transaction**:
   `--tx-out-inline-datum-file`, which still takes `{"int":42}` as the number.
 - `--tx-out-inline-datum-value`, `--tx-out-inline-datum-file` and `--tx-out-reference-script-file`
   belong to the `--tx-out` before them. Without `INDEX:` they went to the first output, wherever
-  they stood. Command lines with `INDEX:`, or with one output and the option after it, mean the
-  same as before.
+  they stood. For the two `-file` options, command lines with `INDEX:`, or with one output and
+  the option after it, mean the same as before. `--tx-out-inline-datum-value` changes in every
+  case, also with `INDEX:`.
 
 Funds are at risk: an output at a PlutusV1 or V2 script address that has no datum, or not the one
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
@@ -178,6 +179,12 @@ front) can no longer be spent with `--tx-in-datum-file`; inline datums are not
 affected. Put the old CBOR into a file, check it with `dugite-cli transaction
 hash-script-data --script-data-cbor-file`, and spend the output with
 `cardano-cli transaction build --tx-in-datum-cbor-file`.
+
+**Do not use a hash that `dugite-cli transaction hash-script-data` printed before this release.** It
+is not the hash of the datum: with a datum in the detailed schema, `--script-data-file` printed
+`11b84c131ccb5b447f33e1f6e37fa56a9f1211aa6a479e9a51d2ea12d99ac10b` whatever the datum was. An output at
+a Plutus script address with such a hash as its datum hash **cannot be spent**, with the old datum
+bytes neither, because no datum has that hash.
 
 ### v2.4.3
 
