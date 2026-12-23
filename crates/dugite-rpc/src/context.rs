@@ -326,9 +326,8 @@ pub trait LedgerContext: Send + Sync + 'static {
     /// client learns through `GetCurrentEra` and tags its `GenTx` with).
     ///
     /// utxorpc's `SubmitTx` / `EvalTx` / `ReadTx` carry untagged transaction bytes,
-    /// so the services decode and submit them as this era's transactions. It is not
-    /// the tip BLOCK's era: across a hard fork the ledger is in the new era before
-    /// any block of it exists.
+    /// so the services decode and submit them as this era's transactions. After a hard
+    /// fork it stays the old era until the first block of the new one is applied.
     async fn current_era(&self) -> Result<Era, RpcError>;
 
     async fn era_history(&self) -> Result<EraHistoryView, RpcError>;

@@ -147,6 +147,42 @@ pub(crate) fn revalidate_pool_after_rollback(
     )
 }
 
+/// The slot the mempool judges txs at, for a ledger whose tip is `tip`: the one after the tip's.
+///
+/// Not the tip's own slot, and not the wall clock's. `tickLedgerState` (ouroboros-consensus
+/// 5.5.0.0 `Mempool/Impl/Common.hs` L338-357): "Optimistically assume that the transactions will
+/// be included in a block in the next available slot", `Origin -> minimumPossibleSlotNo`,
+/// `NotOrigin s -> succ s`. A block at slot 0 therefore gives 1, and the origin 0.
+///
+/// Every judgement of a submitted or pooled tx uses it: admission, the sweep after a block, the
+/// re-decode after a hard fork and the pass after a rollback. If one of them used another slot,
+/// a tx would be admitted and swept at once, or refused and yet kept. The safe-zone horizon is
+/// NOT anchored here but at the tip: [`with_horizon`].
+pub(crate) fn mempool_slot(tip: &dugite_primitives::block::Point) -> SlotNo {
+    match tip.slot() {
+        Some(slot) if !tip.denotes_origin() => SlotNo(slot.0.saturating_add(1)),
+        _ => SlotNo(0),
+    }
+}
+
+/// `config` with the safe-zone horizon of a ledger whose tip is `tip`: a script tx with a
+/// validity bound at or past it is refused (`TimeTranslationPastHorizon`).
+///
+/// It takes the tip, not a slot, so that [`mempool_slot`] cannot be passed for it:
+/// `safe_zone_horizon_slot` itself goes to the next slot, and one more would move the horizon
+/// by a whole epoch when the safe zone ends exactly at a boundary.
+pub(crate) fn with_horizon(
+    mut config: dugite_ledger::plutus::SlotConfig,
+    history: &dugite_consensus::EraHistory,
+    tip: &dugite_primitives::block::Point,
+) -> dugite_ledger::plutus::SlotConfig {
+    let tip_slot = tip.slot().unwrap_or(SlotNo(0));
+    if let Some(horizon) = history.safe_zone_horizon_slot(tip_slot) {
+        config.safe_zone_horizon_slot = Some(horizon);
+    }
+    config
+}
+
 /// What the blocks applied since the last mempool sync did to the pool: the transactions they
 /// confirmed and the inputs these spent.
 #[derive(Default)]
@@ -194,11 +230,12 @@ impl ConfirmedTxs {
 /// that the new tip invalidates leaves the pool, in FIFO order. `confirmed` derives the inputs
 /// the block spent itself, so no caller can hand the sweep a wider set. Returns the hashes the
 /// sweep refused; their in-pool descendants leave with them but are NOT listed (unlike
-/// [`revalidate_pool_after_rollback`], which lists every hash that left).
+/// [`revalidate_pool_after_rollback`], which lists every hash that left). `slot` is the
+/// mempool's, [`mempool_slot`].
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
-    tip_slot: u64,
+    slot: u64,
     confirmed: &ConfirmedTxs,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     ctx: &ValidationContext,
@@ -221,7 +258,7 @@ pub(crate) fn sweep_pool_after_block(
             return false;
         }
         if let Some(ttl) = tx.body.ttl {
-            if tip_slot >= ttl.0 {
+            if slot >= ttl.0 {
                 return false;
             }
         }
@@ -233,7 +270,7 @@ pub(crate) fn sweep_pool_after_block(
             tx,
             &utxo_view,
             &ls.epochs.protocol_params,
-            tip_slot,
+            slot,
             slot_config,
             ctx,
             rerun_phase2,

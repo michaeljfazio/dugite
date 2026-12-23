@@ -696,6 +696,14 @@ pub(crate) fn rematch_mempool_to_ledger_era(
     evicted
 }
 
+/// The slot of a LocalTxMonitor snapshot (`MsgAcquired`): the one the mempool judges at,
+/// `snapshotSlotNo` (ouroboros-consensus 5.5.0.0 `MiniProtocol/LocalTxMonitor/Server.hs`).
+/// Waits for the ledger while a block is being applied, as every other local query does.
+pub(crate) fn monitor_slot(ledger: &RwLock<LedgerState>) -> u64 {
+    let ledger = tokio::task::block_in_place(|| ledger.blocking_read());
+    super::forge_snapshot::mempool_slot(&ledger.tip.point).0
+}
+
 /// Add a tx `validate_tx` accepted to the mempool, as the object the validator judged.
 ///
 /// `validate_tx` decodes the tx in the era `matchTx` applies it in (the ledger's, when the
@@ -1246,7 +1254,7 @@ impl LedgerTxValidator {
         #[cfg(test)]
         trace::note("ledger_acquired");
         let tx_size = tx_bytes.len() as u64;
-        let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
+        let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
 
         // The UTxO view: the on-chain set, then the outputs of the pooled txs, so a tx can
         // spend an unconfirmed one. Read through, never copied: a copy per submission made
@@ -1303,12 +1311,7 @@ impl LedgerTxValidator {
         // inverting it; no new deadlock risk is introduced here.
         let per_tx_slot_config = tokio::task::block_in_place(|| {
             let eh = self.era_history.blocking_read();
-            let horizon = eh.safe_zone_horizon_slot(dugite_primitives::time::SlotNo(current_slot));
-            let mut sc = self.slot_config;
-            if let Some(h) = horizon {
-                sc.safe_zone_horizon_slot = Some(h);
-            }
-            sc
+            super::forge_snapshot::with_horizon(self.slot_config, &eh, &ledger.tip.point)
         });
 
         #[cfg(test)]
@@ -1400,7 +1403,7 @@ impl LedgerTxValidator {
             &tx,
             &utxo_view,
             &ledger.epochs.protocol_params,
-            current_slot,
+            mempool_slot.0,
             tx_size,
             Some(&per_tx_slot_config),
             context,
