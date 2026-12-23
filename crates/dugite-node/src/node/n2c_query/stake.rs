@@ -1,12 +1,15 @@
 //! Stake and delegation query handlers (tags 10, 16, 17, 18, 19, 20, 21, 22).
 
+use std::collections::{BTreeSet, HashMap};
+
 use tracing::debug;
 
 use super::filter::{
     filter_arg, read_credential, read_pool_id, restrict_keys, OnEmptySet, SetArgShape,
 };
 use crate::node::n2c_query::types::{
-    LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, QueryResult, RewardParamsSnapshot,
+    LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, PoolStakeSnapshotEntry, QueryResult,
+    RewardParamsSnapshot, StakeSnapshotsResult,
 };
 
 /// Handle GetFilteredDelegationsAndRewardAccounts (tag 10).
@@ -288,10 +291,17 @@ pub(crate) fn handle_spo_stake_distr(
 /// Argument: `Maybe (Set (KeyHash StakePool))` — `array(0)` for `Nothing`,
 /// `array(1) <set>` for `Just`.
 ///
-/// `queryStakeSnapshots nes mPoolIds` picks the pool set as
-/// `Nothing -> <every pool with stake across mark/set/go>; Just ids -> ids`,
-/// so an empty `Just` yields an empty map (cardano-ledger
-/// `Cardano/Ledger/Api/State/Query.hs`).
+/// `queryStakeSnapshots nes mPoolIds` (cardano-ledger rev 8af7a3a915a2,
+/// `Cardano/Ledger/Api/State/Query.hs` L655-712) branches on the major version of
+/// `curPParams`:
+///
+/// * below 11, `Just ids` answers EVERY id asked for (`Map.fromSet mkStakeSnapshot
+///   poolIds`), with zeros for a pool that is in no snapshot; `Nothing` answers the pools
+///   that have a delegator in mark, set or go, zero stake included;
+/// * from 11 on, both answer only pools with stake in at least one snapshot
+///   (`guard (fold [markPoolStake, setPoolStake, goPoolStake] > Just mempty)`).
+///
+/// An empty `Just` yields an empty map in both.
 ///
 /// Before the fix for issue #406 the argument was ignored entirely and the
 /// response always contained every pool. This both violated the wire protocol
@@ -314,25 +324,47 @@ pub(crate) fn handle_stake_snapshots(
         Err(e) => return *e,
     };
     let snapshots = &state.stake_snapshots;
-    match filter_pools {
-        None => QueryResult::StakeSnapshots(snapshots.clone()),
+    let only_with_stake =
+        state.protocol_params.protocol_version_major >= STAKE_SNAPSHOTS_ONLY_WITH_STAKE_PV;
+    let mut pools = match filter_pools {
+        // `StakeSnapshotsResult::pools` holds the pools with a delegator in any snapshot.
+        None => snapshots.pools.clone(),
         Some(ids) => {
-            let filtered_pools =
-                restrict_keys(&snapshots.pools, ids.iter().map(|id| id.as_slice()), |p| {
-                    p.pool_id.as_slice()
-                });
-            // Totals are global — matching Haskell's `StakeSnapshots` record, where
-            // `ssMarkTotal` / `ssSetTotal` / `ssGoTotal` are the total active stake
-            // across the whole epoch snapshot regardless of any pool filter.
-            QueryResult::StakeSnapshots(crate::node::n2c_query::types::StakeSnapshotsResult {
-                pools: filtered_pools,
-                total_mark_stake: snapshots.total_mark_stake,
-                total_set_stake: snapshots.total_set_stake,
-                total_go_stake: snapshots.total_go_stake,
-            })
+            let known: HashMap<&[u8], &PoolStakeSnapshotEntry> = snapshots
+                .pools
+                .iter()
+                .map(|p| (p.pool_id.as_slice(), p))
+                .collect();
+            ids.into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|pool_id| match known.get(pool_id.as_slice()) {
+                    Some(entry) => (*entry).clone(),
+                    None => PoolStakeSnapshotEntry {
+                        pool_id,
+                        mark_stake: 0,
+                        set_stake: 0,
+                        go_stake: 0,
+                    },
+                })
+                .collect()
         }
+    };
+    if only_with_stake {
+        pools.retain(|p| p.mark_stake > 0 || p.set_stake > 0 || p.go_stake > 0);
     }
+    // The totals are the snapshots' own `ssTotalActiveStake`, whatever was asked for.
+    QueryResult::StakeSnapshots(StakeSnapshotsResult {
+        pools,
+        total_mark_stake: snapshots.total_mark_stake,
+        total_set_stake: snapshots.total_set_stake,
+        total_go_stake: snapshots.total_go_stake,
+    })
 }
+
+/// The major protocol version from which `GetStakeSnapshots` answers only pools with stake
+/// (`version < natVersion @11` in `queryStakeSnapshots`).
+const STAKE_SNAPSHOTS_ONLY_WITH_STAKE_PV: u64 = 11;
 
 /// Handle GetPoolDistr (tag 21) -- returns pool stake distribution.
 ///
@@ -1859,19 +1891,95 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_stake_snapshots_filter_unknown_pool_returns_empty_list() {
-        let state = make_stake_snapshots_state();
-        let cbor = make_pool_filter_cbor(&[0xFFu8; 28]);
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_stake_snapshots(&state, &mut dec);
-        match result {
+    /// Three pools: one with stake, one whose delegators hold none, and (asked for only) one
+    /// that is in no snapshot.
+    fn stake_snapshots_at(pv: u64, cbor: &[u8]) -> Vec<(Vec<u8>, u64, u64, u64)> {
+        let mut state = make_stake_snapshots_state();
+        state.protocol_params.protocol_version_major = pv;
+        state.stake_snapshots.pools[0].mark_stake = 0;
+        state.stake_snapshots.pools[0].set_stake = 0;
+        state.stake_snapshots.pools[0].go_stake = 0;
+        let mut dec = minicbor::Decoder::new(cbor);
+        match handle_stake_snapshots(&state, &mut dec) {
             QueryResult::StakeSnapshots(ss) => {
-                assert!(ss.pools.is_empty());
-                // Totals remain global
-                assert_eq!(ss.total_mark_stake, 10_100);
+                // The totals do not depend on the filter or the version.
+                assert_eq!(
+                    (ss.total_mark_stake, ss.total_set_stake, ss.total_go_stake),
+                    (10_100, 20_200, 30_300)
+                );
+                ss.pools
+                    .into_iter()
+                    .map(|p| (p.pool_id, p.mark_stake, p.set_stake, p.go_stake))
+                    .collect()
             }
-            _ => panic!("Expected StakeSnapshots"),
+            other => panic!("Expected StakeSnapshots, got {other:?}"),
+        }
+    }
+
+    /// `queryStakeSnapshots` (cardano-ledger rev 8af7a3a915a2,
+    /// `Cardano/Ledger/Api/State/Query.hs` L655-712):
+    ///
+    /// ```haskell
+    /// ssStakeSnapshots =
+    ///   if version < natVersion @11
+    ///     then Map.fromSet mkStakeSnapshot poolIds
+    ///     else Map.mapMaybe id $ Map.fromSet mkStakeSnapshotMaybe poolIds
+    /// ```
+    ///
+    /// `mkStakeSnapshot` is total (`maybe mempty ..`), `mkStakeSnapshotMaybe` guards on
+    /// `fold [markPoolStake, setPoolStake, goPoolStake] > Just mempty`.
+    #[test]
+    fn stake_snapshots_answer_a_requested_pool_without_stake_only_below_pv11() {
+        let asked = make_just_pools_filter_cbor(&[&[1u8; 28], &[2u8; 28], &[0xFFu8; 28]]);
+        let with_stake = (vec![2u8; 28], 1_000, 2_000, 3_000);
+        for pv in [9, 10] {
+            assert_eq!(
+                stake_snapshots_at(pv, &asked),
+                vec![
+                    (vec![1u8; 28], 0, 0, 0),
+                    with_stake.clone(),
+                    (vec![0xFFu8; 28], 0, 0, 0),
+                ],
+                "pv {pv}"
+            );
+        }
+        for pv in [11, 12] {
+            assert_eq!(
+                stake_snapshots_at(pv, &asked),
+                vec![with_stake.clone()],
+                "pv {pv}"
+            );
+        }
+    }
+
+    /// `Nothing`: `(> 0) . spssNumDelegators` below 11, `(> mempty) . spssStake` from 11 on.
+    #[test]
+    fn stake_snapshots_of_all_pools_leave_out_pools_without_stake_from_pv11() {
+        let all = make_nothing_filter_cbor();
+        let with_stake = (vec![2u8; 28], 1_000, 2_000, 3_000);
+        assert_eq!(
+            stake_snapshots_at(10, &all),
+            vec![(vec![1u8; 28], 0, 0, 0), with_stake.clone()]
+        );
+        assert_eq!(stake_snapshots_at(11, &all), vec![with_stake]);
+    }
+
+    /// Stake in any one of the three snapshots is enough from protocol version 11 on.
+    #[test]
+    fn stake_snapshots_keep_a_pool_with_stake_in_one_snapshot_at_pv11() {
+        for which in 0..3 {
+            let mut state = make_stake_snapshots_state();
+            state.protocol_params.protocol_version_major = 11;
+            let entry = &mut state.stake_snapshots.pools[0];
+            entry.mark_stake = u64::from(which == 0);
+            entry.set_stake = u64::from(which == 1);
+            entry.go_stake = u64::from(which == 2);
+            let cbor = make_just_pools_filter_cbor(&[&[1u8; 28]]);
+            let mut dec = minicbor::Decoder::new(&cbor);
+            match handle_stake_snapshots(&state, &mut dec) {
+                QueryResult::StakeSnapshots(ss) => assert_eq!(ss.pools.len(), 1, "{which}"),
+                other => panic!("Expected StakeSnapshots, got {other:?}"),
+            }
         }
     }
 
