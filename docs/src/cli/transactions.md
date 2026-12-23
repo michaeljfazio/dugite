@@ -15,15 +15,16 @@ dugite-cli transaction build \
 
 `transaction build-raw` accepts the identical flag set and produces
 identical output — it exists only so scripts that call `cardano-cli
-transaction build-raw` work unchanged.
+transaction build-raw` work unchanged. It also writes a body without a
+`--tx-out`, as cardano-cli does.
 
 ### Arguments
 
 | Argument | Description |
 |----------|-------------|
 | `--tx-in` | Transaction input in `tx_hash#index` format. Can be specified multiple times |
-| `--tx-out` | Transaction output in `address+lovelace` format. Can be specified multiple times |
-| `--change-address` | Address to receive change (required for auto-balance mode) |
+| `--tx-out` | Transaction output in `address+lovelace` format, with a payment or Byron address. Can be specified multiple times |
+| `--change-address` | Payment or Byron address to receive change (required for auto-balance mode) |
 | `--fee` | Fee in lovelace. If omitted and `--socket-path` is set, the fee is computed automatically (auto-balance mode, see below); if omitted without `--socket-path`, defaults to 200000 |
 | `--ttl` | Time-to-live slot number (optional) |
 | `--certificate-file` | Path to a certificate file to include (can be repeated) |
@@ -38,41 +39,40 @@ transaction build-raw` work unchanged.
 
 | Argument | Description |
 |----------|-------------|
-| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) for an input. The Nth one goes to the Nth `--tx-in`, see below |
-| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the `--tx-in-script-file` with the same number |
-| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the `--tx-in-script-file` with the same number |
-| `--tx-in-execution-units` | Execution units budget for the `--tx-in-script-file` with the same number, format `mem,steps` |
+| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) that locks the `--tx-in` before it. The input needs the next three options too |
+| `--tx-in-datum-file` | Datum of the `--tx-in` before it, a JSON file in the detailed schema: `{"int": 42}` |
+| `--tx-in-redeemer-file` | Redeemer of the `--tx-in` before it, a JSON file in the same schema |
+| `--tx-in-execution-units` | Execution units budget of the `--tx-in` before it, format `mem,steps` |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
 | `--read-only-tx-in-reference` | Reference input visible to Plutus scripts but not consumed (CIP-31), format `tx_hash#index` (can be repeated) |
 | `--tx-out-inline-datum-value` | Inline datum (CIP-32) of the `--tx-out` before it, as JSON without a schema: `42` is a number, `{"int": 42}` is a map |
 | `--tx-out-inline-datum-file` | File with the inline datum of the `--tx-out` before it, in the detailed JSON schema: `{"int": 42}` |
-| `--tx-out-reference-script-file` | Reference script (CIP-33) of the `--tx-out` before it |
+| `--tx-out-reference-script-file` | Reference script (CIP-33), native or Plutus, of the `--tx-out` before it |
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
 
-**The `--tx-in-*` options are counted, not placed.** The first `--tx-in-script-file` goes to the
-first `--tx-in`, wherever it stands, and so on. Give the inputs that a script locks before all
-others. In cardano-cli the options belong to the `--tx-in` before them, so the same command line can
-mean another input there.
-
-The three `--tx-out-*` options belong to the `--tx-out` before them, as in
-cardano-cli:
+The four options of a script belong to the `--tx-in` before them, and the three `--tx-out-*` options
+to the `--tx-out` before them, as in cardano-cli:
 
 ```bash
 dugite-cli transaction build-raw \
   --tx-in <tx_hash>#0 \
+  --tx-in <tx_hash>#1 --tx-in-script-file script.plutus --tx-in-datum-file datum.json \
+    --tx-in-redeemer-file redeemer.json --tx-in-execution-units 1000000,500000000 \
+  --tx-in-collateral <tx_hash>#2 \
+  --protocol-params-file params.json \
   --tx-out "$PAYMENT+2000000" \
   --tx-out "$SCRIPT+3000000" --tx-out-inline-datum-value 42 \
   --fee 200000 --out-file tx.raw
 ```
 
-An option before the first `--tx-out` and a second datum or script for the same
-output are refused. This is a difference from cardano-cli, which gives them to
-the `--tx-out` that comes next. `INDEX:VALUE` names the output instead, counted
-from 0: `--tx-out-inline-datum-value 1:42`.
+An option before the first `--tx-in` or `--tx-out`, and a second one of the same kind for the same
+input or output, are refused. This is a difference from cardano-cli, which gives them to the one
+that comes next. `INDEX:VALUE` names the input or output instead, counted from 0 in the order of the
+command line: `--tx-out-inline-datum-value 1:42`, `--tx-in-script-file 1:script.plutus`.
 
 Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
 output that was locked with the hash of the same value in other bytes, for example with lists that
@@ -304,11 +304,24 @@ dugite-cli transaction assemble \
 
 ## Policy ID
 
-Compute the policy ID (Blake2b-224 hash) of a native script:
+Compute the policy ID (Blake2b-224 hash) of a native script or a Plutus script:
 
 ```bash
 dugite-cli transaction policyid --script-file policy.script
 ```
+
+## Script Files
+
+Every option that takes a script file reads the same files as cardano-cli:
+
+- a native script as JSON, or a text envelope of type `SimpleScript`;
+- a text envelope of type `PlutusScriptV1`, `PlutusScriptV2` or `PlutusScriptV3`. The program may be
+  wrapped in one or in two CBOR byte strings; both files give the same script and the same hash.
+
+`hash script`, `transaction policyid` and `--tx-in-script-file` refuse a Plutus script that does not
+decode. As in cardano-cli, `--tx-out-reference-script-file` and `--stake-script-file` do not look
+inside: a reference script or a script credential made from a broken file can lock funds for good, so
+check the file with `hash script` first. `--tx-in-script-file` takes only Plutus scripts.
 
 ## Hash Script Data
 

@@ -360,8 +360,18 @@ pub(crate) fn parse_hash28(text: &str, prefix: Option<&str>, option: &str) -> Re
             bytes
         }
     };
-    if bytes.len() != 28 {
-        bail!("{option} must be 28 bytes, got {}", bytes.len());
+    exact_length(bytes, 28, option)
+}
+
+/// A hash of 32 bytes in hex: of an anchor, or a transaction id.
+pub(crate) fn parse_hash32(text: &str, option: &str) -> Result<Vec<u8>> {
+    let bytes = hex::decode(text).with_context(|| format!("{option} takes a hash in hex"))?;
+    exact_length(bytes, 32, option)
+}
+
+fn exact_length(bytes: Vec<u8>, length: usize, option: &str) -> Result<Vec<u8>> {
+    if bytes.len() != length {
+        bail!("{option} must be {length} bytes, got {}", bytes.len());
     }
     Ok(bytes)
 }

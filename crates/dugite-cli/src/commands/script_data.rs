@@ -169,7 +169,7 @@ fn leaf(out: &mut Vec<u8>, data: PlutusData) {
 }
 
 /// The integer that a JSON number is; `1.0` and `1e2` are integers.
-fn integer(literal: &str) -> Result<BigInt> {
+pub(super) fn integer(literal: &str) -> Result<BigInt> {
     let number = tx_metadata::split_decimal(literal);
     if number.digits.is_empty() {
         return Ok(BigInt::default());

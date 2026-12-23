@@ -52,14 +52,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the CLI's size display, only when raw_cbor is None",
     ),
     (
-        "dugite-cli/src/commands/transaction.rs",
-        1,
-        "the CLI builds the script it is given; nothing decoded",
-    ),
-    (
-        "dugite-cli/src/commands/hash.rs",
-        1,
-        "the CLI hashes a script it parsed from JSON; nothing decoded",
+        "dugite-cli/src/commands/script_file.rs",
+        2,
+        "the import, and the leaves of a script that the CLI parsed from JSON; a script from a \
+         text envelope keeps its bytes",
     ),
 ];
 
