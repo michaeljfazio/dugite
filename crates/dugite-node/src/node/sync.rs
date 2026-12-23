@@ -795,8 +795,9 @@ impl Node {
         drop(seq);
         drop(ls);
         // #1057: the anchor just moved, so the "can this ledger roll back to Origin"
-        // answer may have flipped in either direction. Published HERE — one of only
-        // two places the anchor changes — rather than recomputed on every tip change.
+        // answer may have flipped in either direction. Published where the anchor is
+        // reset, not when `LedgerSeq::push` moves it forward: see the note in
+        // `publish_ledger_view`.
         self.publish_ledger_can_reach_origin().await;
     }
 
