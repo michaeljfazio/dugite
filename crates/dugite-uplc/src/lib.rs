@@ -42,6 +42,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
 
+pub mod big_decode;
 pub mod builtin;
 pub mod cost_apply;
 pub mod cost_models;

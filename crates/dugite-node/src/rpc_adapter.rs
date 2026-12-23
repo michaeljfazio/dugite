@@ -525,32 +525,57 @@ impl LedgerContext for NodeRpcAdapter {
         let mut redeemers: Vec<dugite_rpc::RedeemerReport> = Vec::new();
         if let Ok(tx) = decoded.as_ref() {
             if dugite_ledger::plutus::has_plutus_scripts(tx) {
-                let ledger = self.ledger_state.read().await;
-                let max_units = (
-                    ledger.epochs.protocol_params.max_tx_ex_units.steps,
-                    ledger.epochs.protocol_params.max_tx_ex_units.mem,
-                );
-                // Build a composite view: the live UTxO set plus the
-                // (deduplicated) mempool virtual UTxOs so reference
-                // inputs introduced in pending txs resolve. We use the
-                // existing mempool view if available; otherwise the
-                // live set.
-                let utxo_view = &ledger.utxo.utxo_set;
-                let protocol_major = ledger.epochs.protocol_params.protocol_version_major as u32;
-                // The LEDGER's cost models, exactly as admission hands them to the
-                // evaluator (`validation/mod.rs`: `params.cost_models.to_cbor()`): `None` here
-                // made the evaluator charge default models, so the reported ExUnits could
-                // differ from what admission charges.
-                let cost_models_cbor = eval_cost_models_cbor(&ledger.epochs.protocol_params);
-                let report_outcome = dugite_ledger::evaluate_plutus_scripts_with_reports(
-                    tx,
-                    utxo_view,
-                    cost_models_cbor.as_deref(),
-                    max_units,
-                    &self.slot_config,
-                    protocol_major,
-                );
-                drop(ledger);
+                // The scripts are decoded and run under the ledger's read guard, and a script
+                // that decodes to very much waits for the large-decode permit when another
+                // thread has it (`dugite_uplc::big_decode`). As the validator does
+                // (`LedgerTxValidator::validate_in_era`), this never waits for the permit with
+                // the guard held: it reserves the permit without waiting once it has the guard,
+                // and if another thread has it, gives the guard back, waits outside it and
+                // starts again on the ledger as it then is. The reservation ends before the
+                // next await.
+                let report_outcome = loop {
+                    let ledger = self.ledger_state.read().await;
+                    let evaluated = dugite_uplc::big_decode::try_reserve().map(|_large_decodes| {
+                        let max_units = (
+                            ledger.epochs.protocol_params.max_tx_ex_units.steps,
+                            ledger.epochs.protocol_params.max_tx_ex_units.mem,
+                        );
+                        // Build a composite view: the live UTxO set plus the
+                        // (deduplicated) mempool virtual UTxOs so reference
+                        // inputs introduced in pending txs resolve. We use the
+                        // existing mempool view if available; otherwise the
+                        // live set.
+                        let utxo_view = &ledger.utxo.utxo_set;
+                        let protocol_major =
+                            ledger.epochs.protocol_params.protocol_version_major as u32;
+                        // The LEDGER's cost models, exactly as admission hands them to the
+                        // evaluator (`validation/mod.rs`: `params.cost_models.to_cbor()`): `None` here
+                        // made the evaluator charge default models, so the reported ExUnits could
+                        // differ from what admission charges.
+                        let cost_models_cbor =
+                            eval_cost_models_cbor(&ledger.epochs.protocol_params);
+                        let report_outcome = dugite_ledger::evaluate_plutus_scripts_with_reports(
+                            tx,
+                            utxo_view,
+                            cost_models_cbor.as_deref(),
+                            max_units,
+                            &self.slot_config,
+                            protocol_major,
+                        );
+                        report_outcome
+                    });
+                    drop(ledger);
+                    match evaluated {
+                        Some(report_outcome) => break report_outcome,
+                        // Not `block_in_place`: this also runs on a current-thread runtime.
+                        None => {
+                            let _ = tokio::task::spawn_blocking(
+                                dugite_uplc::big_decode::wait_until_free,
+                            )
+                            .await;
+                        }
+                    }
+                };
                 if let Ok(reports) = report_outcome {
                     for r in reports {
                         redeemers.push(dugite_rpc::RedeemerReport {

@@ -11991,6 +11991,16 @@ impl Node {
                 pool: &self.mempool,
             };
             let ctx = ls.mempool_validation_context();
+            // The judgements below hold the ledger's read guard and can wait for the
+            // large-decode permit; unlike a validation (`serve.rs`) this pass does not reserve
+            // the permit and start again. It would gain nothing here: the pass runs on the run
+            // loop, which is also what applies the next block, so the loop waits as long with
+            // the guard given back as with it held. The wait is short of one judgement of one
+            // transaction: while the sync window is open no submitter is judging, block
+            // application and the deferred phase-2 run are this loop's own work, and what is
+            // left to hold the permit is one RPC validation or evaluation at a time. It arises
+            // only in a pass that decodes scripts at all (a changed phase-2 basis, or the
+            // re-decode after a hard fork) with such a script in the pool.
             // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
             // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
             // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
@@ -11999,9 +12009,14 @@ impl Node {
             // outputs that it has at its place in the pool; the sweep below judges every tx,
             // these included, in the pool's order (`KeptSoFarView`), so what is left after this
             // sync is what the in-order pass leaves.
-            if let Ok(ledger_era) =
-                u16::try_from(self.era_history.read().await.current_era().to_era_index())
-            {
+            //
+            // The era is read in a statement of its own, so the era history's read guard is
+            // gone before a tx is judged: the judgement can wait for the large-decode permit
+            // (`dugite_uplc::big_decode`), and a validation that holds the permit reads the era
+            // history itself. With a writer of the history waiting between the two, a guard
+            // kept over the judgement would close a circle.
+            let ledger_era = self.era_history.read().await.current_era().to_era_index();
+            if let Ok(ledger_era) = u16::try_from(ledger_era) {
                 serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era, |tx| {
                     let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
                     dugite_ledger::validation::validate_transaction_with_context(

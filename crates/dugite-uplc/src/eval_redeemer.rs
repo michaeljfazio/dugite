@@ -53,7 +53,10 @@ use std::rc::Rc;
 #[derive(Debug, Clone)]
 pub struct RedeemerEvalOutcome {
     pub consumed: ExBudget,
-    pub result_term: Term,
+    /// Whether the script returned the unit constant. The value itself is not returned: a V1
+    /// or V2 script may return any constant of its own, a large one too, and that must not
+    /// outlive the evaluation (see [`crate::big_decode`]).
+    pub returned_unit: bool,
     pub logs: Vec<String>,
 }
 
@@ -213,6 +216,9 @@ pub(crate) fn eval_resolved_redeemer(
     major_pv: u32,
     tx_info_cache: &mut TxInfoCache,
 ) -> Result<RedeemerEvalOutcome, PhaseTwoError> {
+    // Declared first, so it ends last: after the decoded program, the machine that ran it and
+    // the value it returned.
+    let _one_large_decode_at_a_time = crate::big_decode::Scope::enter();
     // 1. Decode script bytes → typed Term.
     //
     // #860.1: reject a script whose ledger language is not yet available at the
@@ -467,7 +473,7 @@ pub(crate) fn eval_resolved_redeemer(
 
     Ok(RedeemerEvalOutcome {
         consumed,
-        result_term,
+        returned_unit: matches!(&result_term, Term::Const(Constant::Unit)),
         logs: trace_log,
     })
 }
@@ -583,7 +589,8 @@ pub fn eval_program_gated(
     let applied = require_applied_costs(cost_models, language, major_pv)?;
     crate::flat::term::validate_ledger_language_available(language, major_pv)
         .map_err(ProgramEvalError::Decode)?;
-    prepare_decoded_program(program, language, major_pv, applied)?.run(initial_budget)
+    let large_decode = crate::big_decode::Scope::enter();
+    prepare_decoded_program(program, language, major_pv, applied, large_decode)?.run(initial_budget)
 }
 
 /// The on-chain cost model for `(language, major_pv)`, or
@@ -629,6 +636,9 @@ pub struct PreparedScript {
     language: ScriptLanguage,
     major_pv: u32,
     applied: crate::cost_apply::AppliedCosts,
+    /// Ends when the script has run or is dropped unrun (see [`crate::big_decode`]). Opened
+    /// before the decode.
+    large_decode: crate::big_decode::Scope,
 }
 
 /// Everything [`eval_script_bytes_gated`] does before the CEK run, in the same
@@ -642,6 +652,7 @@ pub fn prepare_script_bytes_gated(
     let applied = require_applied_costs(cost_models, language, major_pv)?;
     crate::flat::term::validate_ledger_language_available(language, major_pv)
         .map_err(ProgramEvalError::Decode)?;
+    let large_decode = crate::big_decode::Scope::enter();
     let program = match decode_script_bytes(script_bytes, major_pv) {
         Ok(p) => p,
         Err(PhaseTwoError::ScriptEvaluationFailed(e)) => return Err(ProgramEvalError::Decode(e)),
@@ -651,13 +662,15 @@ pub fn prepare_script_bytes_gated(
             )))
         }
     };
-    prepare_decoded_program(program, language, major_pv, applied)
+    prepare_decoded_program(program, language, major_pv, applied, large_decode)
 }
 
 impl PreparedScript {
     /// Run the CEK machine under the prepared cost model: the single
     /// [`run_cek`] call every gated entry point ends in.
     pub fn run(self, initial_budget: ExBudget) -> Result<ProgramEvalOutcome, ProgramEvalError> {
+        // Ends after the machine below has dropped the program's term.
+        let _one_large_decode_at_a_time = self.large_decode;
         let mut logs = Vec::new();
         let (result, consumed) = run_cek(
             self.program.term,
@@ -684,6 +697,7 @@ fn prepare_decoded_program(
     language: ScriptLanguage,
     major_pv: u32,
     applied: crate::cost_apply::AppliedCosts,
+    large_decode: crate::big_decode::Scope,
 ) -> Result<PreparedScript, ProgramEvalError> {
     crate::flat::term::validate_program_availability(
         &program.term,
@@ -698,6 +712,7 @@ fn prepare_decoded_program(
         language,
         major_pv,
         applied,
+        large_decode,
     })
 }
 
@@ -970,6 +985,7 @@ fn decode_script_bytes_uncached(
     bytes: &[u8],
     major_pv: u32,
 ) -> Result<(Program, crate::retained::DecodeWeight), PhaseTwoError> {
+    crate::big_decode::begin_decode();
     let program = Program::from_cbor_for_pv(bytes, Some(major_pv))
         .map_err(PhaseTwoError::ScriptEvaluationFailed)?;
     let weight = crate::retained::program_retained_bytes(&program);
@@ -1017,6 +1033,8 @@ pub fn validate_script_well_formed(
     language: ScriptLanguage,
     major_pv: u32,
 ) -> Result<(), UplcError> {
+    // Declared first, so it ends after the decoded program.
+    let _one_large_decode_at_a_time = crate::big_decode::Scope::enter();
     let program = decode_script_bytes(bytes, major_pv).map_err(|e| match e {
         PhaseTwoError::ScriptEvaluationFailed(inner) => inner,
         other => UplcError::FlatDecode(other.to_string()),
@@ -1398,6 +1416,176 @@ mod tests {
         );
     }
 
+    /// A script that is one constant, a list of `elements` booleans: `elements + 1` constant
+    /// value nodes from about two bits each.
+    fn list_of_bools_script(elements: usize) -> Vec<u8> {
+        Program {
+            version: Program::version_triple(1, 0, 0),
+            term: Term::Const(Constant::ProtoList {
+                elem_type: crate::term::TypeTag::Bool,
+                elements: vec![Constant::Bool(true); elements].into(),
+            }),
+        }
+        .to_cbor()
+        .expect("encode")
+    }
+
+    /// A decode takes the permit when it builds its `BIG_DECODE_NODES`th constant node and not
+    /// one node earlier, keeps it to the end of the thread's outermost scope, and decodes to
+    /// the same program with or without it.
+    #[test]
+    fn a_decode_takes_the_permit_at_the_threshold_and_gives_it_back_with_its_scope() {
+        use crate::big_decode::{holds, Scope, BIG_DECODE_NODES};
+        let at = usize::try_from(BIG_DECODE_NODES).unwrap();
+        // One node for the list itself.
+        let below = list_of_bools_script(at - 2);
+        let reaching = list_of_bools_script(at - 1);
+
+        // Outside a scope nothing is taken: nothing would give it back.
+        let (unscoped, _) = decode_script_bytes_uncached(&reaching, 10).expect("decodes");
+        assert!(!holds());
+
+        let outer = Scope::enter();
+        decode_script_bytes_uncached(&below, 10).expect("decodes");
+        assert!(!holds(), "{} nodes", at - 1);
+        let (scoped, _) = decode_script_bytes_uncached(&reaching, 10).expect("decodes");
+        assert!(holds(), "{at} nodes");
+        assert_eq!(scoped, unscoped, "the permit changes no decode");
+        {
+            // A second large decode on the thread that has the permit does not wait for it.
+            let _inner = Scope::enter();
+            decode_script_bytes_uncached(&reaching, 10).expect("decodes");
+        }
+        assert!(holds(), "an inner scope does not give it back");
+        drop(outer);
+        assert!(!holds());
+    }
+
+    /// A thread that reserves the permit ahead gets it only while no other thread has it, never
+    /// waits for it, and can wait for it to be free without taking it.
+    #[test]
+    fn a_reservation_never_waits_and_fails_while_another_thread_has_the_permit() {
+        use crate::big_decode::{holds, try_reserve, wait_until_free, BIG_DECODE_NODES};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
+
+        // Other tests of this process take it for a moment each.
+        let reserved = loop {
+            if let Some(reserved) = try_reserve() {
+                break reserved;
+            }
+            wait_until_free();
+        };
+        assert!(holds());
+        // With the permit reserved a large decode goes through, and an inner scope's end does
+        // not give the permit back.
+        validate_script_well_formed(&large, ScriptLanguage::PlutusV2, 10).expect("well formed");
+        assert!(holds());
+
+        let (tried, result) = mpsc::channel();
+        let (freed, seen_free) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            tried.send(try_reserve().is_some()).unwrap();
+            wait_until_free();
+            freed.send(()).unwrap();
+            let again = try_reserve();
+            again.is_some()
+        });
+        let got = result
+            .recv_timeout(Duration::from_secs(60))
+            .expect("no wait");
+        assert!(!got, "another thread has it");
+        assert!(
+            seen_free.recv_timeout(Duration::from_millis(500)).is_err(),
+            "still taken"
+        );
+        // A decode on another thread that reaches the threshold waits for the reservation, and
+        // no reservation is given while it waits.
+        let (decoded, done) = mpsc::channel();
+        let bytes = large.clone();
+        let worker = std::thread::spawn(move || {
+            let _scope = crate::big_decode::Scope::enter();
+            decode_script_bytes_uncached(&bytes, 10).expect("decodes");
+            decoded.send(()).unwrap();
+        });
+        assert!(
+            done.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the worker's large decode waits for the reservation"
+        );
+        drop(reserved);
+        assert!(!holds());
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("the worker goes on when the reservation ends");
+        worker.join().unwrap();
+        seen_free
+            .recv_timeout(Duration::from_secs(60))
+            .expect("free again");
+        assert!(
+            other.join().unwrap(),
+            "and can be reserved by the one that waited"
+        );
+    }
+
+    /// The entry points that own a decoded program give the permit back when they are done
+    /// with it: the phase-1 check on return, a prepared script when it has run or is dropped.
+    #[test]
+    fn the_owners_of_a_decoded_program_give_the_permit_back() {
+        use crate::big_decode::{holds, BIG_DECODE_NODES};
+        let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
+        validate_script_well_formed(&large, ScriptLanguage::PlutusV2, 10).expect("well formed");
+        assert!(!holds(), "after the phase-1 check");
+    }
+
+    /// While one thread has a large decoded program, a second thread's large decode waits at
+    /// the threshold, and goes on when the first is done. An ordinary script on a third thread
+    /// does not wait.
+    #[test]
+    fn a_second_large_decode_waits_for_the_first_and_an_ordinary_one_does_not() {
+        use crate::big_decode::{Scope, BIG_DECODE_NODES};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
+
+        let first = Scope::enter();
+        let (program, _) = decode_script_bytes_uncached(&large, 10).expect("decodes");
+        assert!(crate::big_decode::holds());
+
+        let (small_done, small) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _scope = Scope::enter();
+            decode_script_bytes_uncached(&list_of_bools_script(100), 10).expect("decodes");
+            small_done.send(()).unwrap();
+        });
+        small
+            .recv_timeout(Duration::from_secs(60))
+            .expect("an ordinary script does not wait for the permit");
+
+        let (second_done, second) = mpsc::channel();
+        let bytes = large.clone();
+        let waiting = std::thread::spawn(move || {
+            let _scope = Scope::enter();
+            let (decoded, _) = decode_script_bytes_uncached(&bytes, 10).expect("decodes");
+            second_done
+                .send(decoded.to_cbor().expect("encode"))
+                .unwrap();
+        });
+        assert!(
+            second.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the second large decode waits while the first program is alive"
+        );
+        drop(program);
+        drop(first);
+        let decoded = second
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the second decode goes on once the first is done");
+        assert_eq!(
+            decoded, large,
+            "and decodes what it would have decoded alone"
+        );
+        waiting.join().unwrap();
+    }
+
     /// A balanced `app` tree of `leaves` `error` leaves (program 1.0.0): four
     /// bits of script per node, nothing but terms. `leaves` doubles as a
     /// distinguisher.
@@ -1677,7 +1865,7 @@ mod tests {
             &mut TxInfoCache::new(),
         )
         .expect("V3 unit script runs");
-        assert!(matches!(outcome.result_term, Term::Const(Constant::Unit)));
+        assert!(outcome.returned_unit);
         assert!(outcome.consumed.cpu > 0);
         // No trace calls in this script — logs must be empty.
         assert!(outcome.logs.is_empty(), "no trace calls → empty logs");
@@ -2202,7 +2390,7 @@ mod tests {
             &mut TxInfoCache::new(),
         )
         .expect("V4 reference-script unit script runs");
-        assert!(matches!(outcome.result_term, Term::Const(Constant::Unit)));
+        assert!(outcome.returned_unit);
         assert!(outcome.consumed.cpu > 0);
     }
 

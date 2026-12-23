@@ -728,3 +728,148 @@ async fn the_insert_decodes_in_the_era_of_the_judgement_across_a_fork() {
     assert_eq!(id, id_of(&bytes));
     assert!(f.mempool.contains(&id));
 }
+
+/// A validation never waits for the large-decode permit under the ledger's read guard: when
+/// another thread has the permit, it gives the guard back, so that a block can be applied,
+/// waits outside it, and judges once the permit is free. The wait is not part of the tx's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_decode_permit() {
+    let p = params();
+    let f = Arc::new(fixture(ledger_with_funds(8, 0, 0, &p)));
+    f.mempool
+        .set_timeout_config(Some(MempoolTimeoutConfig::default()));
+    f.mempool.set_clock(Arc::new(LoggingClock));
+
+    // Another thread has the permit, as a phase-2 worker with a large program has.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken, is_taken) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        // Other tests of this process reserve it for a moment each.
+        let _permit = loop {
+            if let Some(permit) = dugite_uplc::big_decode::try_reserve() {
+                break permit;
+            }
+            dugite_uplc::big_decode::wait_until_free();
+        };
+        taken.send(()).unwrap();
+        let _ = released.recv();
+    });
+    is_taken
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the permit is taken");
+
+    let events: super::serve::trace::Sink = Arc::default();
+    let job = {
+        // A tx with a script: only such a tx takes part.
+        let script_tx = tx_bytes(
+            0,
+            Shape {
+                fee: 3_000_000,
+                ex_units: Some(dugite_primitives::transaction::ExUnits {
+                    mem: 1_000_000,
+                    steps: 1_000_000_000,
+                }),
+                reference_inputs: 0,
+                datum_len: 0,
+            },
+            &p,
+        );
+        let (f, t, sink) = (f.clone(), script_tx, events.clone());
+        tokio::spawn(async move {
+            super::serve::trace::begin(sink);
+            let judged = f.validator.judge_for_admission(CONWAY, &t);
+            super::serve::trace::end();
+            judged
+        })
+    };
+    // A hang guard only.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !events.lock().unwrap().contains(&"large_decode_awaited") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the validation finds the permit taken");
+    // The guard is given back: a writer gets the ledger while the validation waits.
+    let writer = tokio::time::timeout(Duration::from_secs(60), f.validator.ledger.write()).await;
+    drop(writer.expect("the ledger is free for a block"));
+    assert!(
+        !events.lock().unwrap().contains(&"validation_returned"),
+        "no verdict while the permit is taken"
+    );
+
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let judged = tokio::time::timeout(Duration::from_secs(60), job)
+        .await
+        .expect("the validation finishes once the permit is free")
+        .unwrap();
+    assert!(
+        judged.verdict.is_ok(),
+        "a valid tx: {:?}",
+        judged.verdict.err()
+    );
+    assert_eq!(
+        judged.timing.expect("timed").elapsed,
+        Duration::ZERO,
+        "the wait is before the timed span"
+    );
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events[..3],
+        [
+            "era_history_read",
+            "ledger_acquired",
+            "large_decode_awaited"
+        ],
+        "{events:?}"
+    );
+    let count = |event| events.iter().filter(|e| **e == event).count();
+    assert_eq!(count("ledger_rules_run"), 1, "judged once: {events:?}");
+    // The clock here never moves, so the order is the assertion, as in the test above: the
+    // first read of the clock comes after the wait.
+    let at = |event| events.iter().position(|e| *e == event);
+    assert!(
+        at("large_decode_awaited") < at("clock_read"),
+        "the wait is before the timed span: {events:?}"
+    );
+}
+
+/// A tx that cannot make the validation decode a Plutus script takes no part in the permit: it
+/// is judged while another thread has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_without_scripts_is_judged_while_another_thread_has_the_large_decode_permit() {
+    let p = params();
+    let f = Arc::new(fixture(ledger_with_funds(8, 0, 0, &p)));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (taken, is_taken) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        // Other tests of this process reserve it for a moment each.
+        let _permit = loop {
+            if let Some(permit) = dugite_uplc::big_decode::try_reserve() {
+                break permit;
+            }
+            dugite_uplc::big_decode::wait_until_free();
+        };
+        taken.send(()).unwrap();
+        let _ = released.recv();
+    });
+    is_taken
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the permit is taken");
+    let job = {
+        let (f, t) = (f.clone(), tx(0));
+        tokio::spawn(async move { f.validator.judge_for_admission(CONWAY, &t) })
+    };
+    let judged = tokio::time::timeout(Duration::from_secs(60), job)
+        .await
+        .expect("no wait for the permit")
+        .unwrap();
+    assert!(
+        judged.verdict.is_ok(),
+        "a valid tx: {:?}",
+        judged.verdict.err()
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+}
