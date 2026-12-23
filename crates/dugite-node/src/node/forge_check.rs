@@ -128,6 +128,8 @@ pub(crate) struct ForgeContext {
 
 /// The pool leads the slot: what its block is made on.
 pub(crate) struct Elected {
+    /// The ledger's tip that the check was made on.
+    pub(crate) tip: Point,
     pub(crate) slot: SlotNo,
     pub(crate) mode: ForgeMode,
     pub(crate) block_number: BlockNo,
@@ -730,6 +732,7 @@ impl LeadershipChecks {
         }
 
         Some(Elected {
+            tip: facts.tip,
             slot: next_slot,
             mode: forge_mode,
             block_number,

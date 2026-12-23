@@ -110,7 +110,7 @@ fn hide(path: &Path) -> PathBuf {
 }
 
 /// The first slot from `from` on that the harness pool leads.
-async fn leader_slot(h: &Harness, from: u64) -> u64 {
+pub(super) async fn leader_slot(h: &Harness, from: u64) -> u64 {
     let (creds, _) = pool_credentials();
     let ls = h.node.ledger_state.read().await;
     (from..from + 100)
