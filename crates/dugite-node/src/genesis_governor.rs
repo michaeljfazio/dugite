@@ -110,12 +110,14 @@ fn suffix_at_imm_tip(
 /// (`selection`, immutable tip exclusive, oldest first) up to the anchor when
 /// the anchor is on it, else the anchor's stored ancestry (`stored_parent`
 /// gives a VolatileDB block's entry and parent hash) down to the first block
-/// on the selection, or down to the end of the VolatileDB, which on any chain
-/// that can be adopted is the immutable tip (the rule `loe_trim` walks by).
-/// A fragment anchored at the immutable tip, at Origin, or at a block the
-/// VolatileDB does not hold is returned as it is, for
-/// [`shared_candidate_prefix`] to split at the immutable tip (Haskell: a
-/// candidate with no intersection is empty at the immutable tip).
+/// on the selection, or down to the immutable tip.
+///
+/// A fragment is returned as it is, for [`shared_candidate_prefix`] to split at
+/// the immutable tip, when it is anchored there, at Origin, or at a block the
+/// VolatileDB does not hold, and when the stored ancestry ends anywhere but at
+/// the immutable tip: that chain left ours below it, some of its blocks are only
+/// not collected yet. Haskell: a candidate that does not contain the immutable
+/// tip is empty there (`splitAfterImmutableTip`, L303-308).
 pub fn candidate_from_immutable_tip(
     imm_tip: Option<(u64, [u8; 32])>,
     selection: &[FragEntry],
@@ -149,9 +151,12 @@ pub fn candidate_from_immutable_tip(
                 off_selection.push(entry);
                 cur = parent;
             }
-            // The anchor itself is not stored: nothing to put back.
-            None if off_selection.is_empty() => return frag.clone(),
-            None => break None,
+            // With an empty ImmutableDB nothing has been collected: a chain that
+            // starts in the VolatileDB starts at genesis.
+            None if imm_tip.is_none() && !off_selection.is_empty() => break None,
+            // The anchor itself is not stored, or its chain left ours below the
+            // immutable tip, which the loop would have met.
+            None => return frag.clone(),
         }
     };
     let mut entries: imbl::Vector<FragEntry> = match meets {
@@ -474,12 +479,57 @@ mod tests {
         assert_eq!(hashes(&c), vec![1, 0xa2, 0xa3, 0xc2]);
     }
 
+    /// The peer's chain left ours below the immutable tip, and the VolatileDB still
+    /// has some of its blocks. Haskell's candidate is then empty at the immutable
+    /// tip, however many headers the peer sent: none of them counts for it, and it
+    /// holds the shared prefix back until it is gone.
     #[test]
-    fn a_stored_ancestry_that_leaves_the_volatile_db_meets_the_immutable_tip() {
+    fn a_fork_from_below_the_immutable_tip_is_an_empty_candidate() {
         let imm = Some((10, h(0xff)));
+        let honest = frag(
+            FragAnchor::Point(10, h(0xff)),
+            &[(11, 1), (12, 2), (13, 3), (14, 4)],
+        );
+        let fewer: &[(u64, u8)] = &[(22, 0xc3)];
+        let more: &[(u64, u8)] = &[
+            (17, 0xc1),
+            (18, 0xc2),
+            (19, 0xc3),
+            (20, 0xc4),
+            (21, 0xc5),
+            (22, 0xc6),
+        ];
+        for headers in [fewer, more] {
+            let f = frag(FragAnchor::Point(16, h(0xb1)), headers);
+            let peers: Vec<_> = [(addr(1), &honest), (addr(2), &f)]
+                .into_iter()
+                .map(|(a, f)| {
+                    let c = candidate_from_immutable_tip(imm, &selection(), stored, f);
+                    (a, c)
+                })
+                .collect();
+            let sp = shared_candidate_prefix(imm, &peers);
+            assert!(sp.prefix.is_empty(), "the LoE stays at the immutable tip");
+            assert_eq!(
+                sp.suffixes[0].1.len(),
+                4,
+                "the honest peer keeps its headers"
+            );
+            assert_eq!(
+                sp.suffixes[1].1.len(),
+                0,
+                "no header of the fork counts ({} sent)",
+                headers.len()
+            );
+        }
+    }
+
+    /// With an empty ImmutableDB the end of the stored ancestry is genesis.
+    #[test]
+    fn with_the_immutable_tip_at_origin_a_stored_fork_starts_at_genesis() {
         let f = frag(FragAnchor::Point(16, h(0xb1)), &[(22, 0xc3)]);
-        let c = candidate_from_immutable_tip(imm, &selection(), stored, &f);
-        assert_eq!(c.anchor, FragAnchor::Point(10, h(0xff)));
+        let c = candidate_from_immutable_tip(None, &selection(), stored, &f);
+        assert_eq!(c.anchor, FragAnchor::Origin);
         assert_eq!(hashes(&c), vec![0xb1, 0xc3]);
     }
 
