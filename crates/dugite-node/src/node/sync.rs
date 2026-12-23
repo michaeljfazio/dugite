@@ -289,7 +289,7 @@ impl Node {
     /// block-apply path publishes after every block, in both its at-tip and
     /// catch-up branches: no lock, so nothing the apply path holds can delay it.
     /// The watch carries Origin as slot 0.
-    fn ledger_tip_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
+    pub(super) fn ledger_tip_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
         match *self.ledger_tip_slot_tx.borrow() {
             0 => None,
             slot => Some(dugite_primitives::time::SlotNo(slot)),
