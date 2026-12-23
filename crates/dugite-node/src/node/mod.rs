@@ -585,6 +585,8 @@ async fn accept_n2n(
     listener: &tokio::net::TcpListener,
 ) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
     let (stream, peer) = listener.accept().await?;
+    // A socket that listens on `::` reports an IPv4 peer as `::ffff:a.b.c.d`.
+    let peer = dugite_network::address::canonical(peer);
     if let Err(error) = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)) {
         // The peer has already closed it, and the handshake will say so.
         debug!(%peer, %error, "could not set SO_LINGER on an accepted socket");

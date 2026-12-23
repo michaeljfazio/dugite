@@ -13,9 +13,8 @@
 //! - No hostname variant (only used for DNS relays, not peer sharing).
 //!
 //! ## Address filtering
-//! The server filters out non-routable addresses before sharing:
-//! RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), loopback,
-//! IPv6 ULA (fc00::/7), link-local (fe80::/10), IPv6 loopback (::1).
+//! The server shares no address that is not public, and the client takes none
+//! ([`is_routable`]).
 
 pub mod client;
 pub mod server;
@@ -212,105 +211,10 @@ fn decode_address(dec: &mut Decoder<'_>) -> Result<SocketAddr, String> {
     }
 }
 
-/// Check if an IP address is routable (suitable for peer sharing).
-///
-/// Returns `false` for:
-/// - RFC1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-/// - CGNAT: 100.64.0.0/10
-/// - Loopback: 127.0.0.0/8
-/// - Link-local: 169.254.0.0/16 (includes AWS/GCP/Azure metadata 169.254.169.254)
-/// - Documentation ranges: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (RFC 5737)
-/// - Multicast: 224.0.0.0/4
-/// - Reserved: 240.0.0.0/4, 255.255.255.255
-/// - 0.0.0.0 (unspecified)
-/// - IPv6 ULA: fc00::/7
-/// - IPv6 link-local: fe80::/10
-/// - IPv6 loopback: ::1
-/// - IPv6 unspecified: ::
-/// - IPv6 multicast: ff00::/8
-///
-/// B14: Mirrors cardano-node's `isRelayAddress` which excludes loopback, private,
-/// link-local, and multicast for both IPv4 and IPv6.  The link-local exclusion is
-/// critical because AWS/GCP/Azure metadata endpoints sit at 169.254.169.254.
+/// Whether a peer at this address may be shared, or taken from an answer: not one of
+/// [`crate::address::is_non_public_ip`]. cardano-node has no such filter.
 pub fn is_routable(addr: &IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            // 10.0.0.0/8 (RFC1918)
-            if octets[0] == 10 {
-                return false;
-            }
-            // 172.16.0.0/12 (RFC1918)
-            if octets[0] == 172 && (octets[1] & 0xF0) == 16 {
-                return false;
-            }
-            // 192.168.0.0/16 (RFC1918)
-            if octets[0] == 192 && octets[1] == 168 {
-                return false;
-            }
-            // 100.64.0.0/10 (CGNAT, RFC6598)
-            if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
-                return false;
-            }
-            // 127.0.0.0/8 (loopback)
-            if octets[0] == 127 {
-                return false;
-            }
-            // 169.254.0.0/16 (link-local; includes cloud metadata 169.254.169.254)
-            if octets[0] == 169 && octets[1] == 254 {
-                return false;
-            }
-            // 192.0.2.0/24 (TEST-NET-1, RFC5737)
-            if octets[0] == 192 && octets[1] == 0 && octets[2] == 2 {
-                return false;
-            }
-            // 198.51.100.0/24 (TEST-NET-2, RFC5737)
-            if octets[0] == 198 && octets[1] == 51 && octets[2] == 100 {
-                return false;
-            }
-            // 203.0.113.0/24 (TEST-NET-3, RFC5737)
-            if octets[0] == 203 && octets[1] == 0 && octets[2] == 113 {
-                return false;
-            }
-            // 224.0.0.0/4 (multicast)
-            if octets[0] >= 224 && octets[0] <= 239 {
-                return false;
-            }
-            // 240.0.0.0/4 (reserved) and 255.255.255.255 (broadcast)
-            if octets[0] >= 240 {
-                return false;
-            }
-            // 0.0.0.0 (unspecified)
-            if ip.is_unspecified() {
-                return false;
-            }
-            true
-        }
-        IpAddr::V6(ip) => {
-            // ::1 (loopback)
-            if ip.is_loopback() {
-                return false;
-            }
-            // :: (unspecified)
-            if ip.is_unspecified() {
-                return false;
-            }
-            let segments = ip.segments();
-            // fc00::/7 (ULA)
-            if (segments[0] & 0xFE00) == 0xFC00 {
-                return false;
-            }
-            // fe80::/10 (link-local)
-            if (segments[0] & 0xFFC0) == 0xFE80 {
-                return false;
-            }
-            // ff00::/8 (multicast)
-            if (segments[0] & 0xFF00) == 0xFF00 {
-                return false;
-            }
-            true
-        }
-    }
+    !crate::address::is_non_public_ip(*addr)
 }
 
 #[cfg(test)]
@@ -474,9 +378,10 @@ mod tests {
 
     #[test]
     fn routable_public_ipv6() {
-        assert!(is_routable(&IpAddr::V6(Ipv6Addr::new(
-            0x2001, 0x0db8, 0, 0, 0, 0, 0, 1
-        ))));
+        assert!(is_routable(&"2606:4700::1111".parse().unwrap()));
+        // Documentation, and a private IPv4 address inside.
+        assert!(!is_routable(&"2001:db8::1".parse().unwrap()));
+        assert!(!is_routable(&"::ffff:10.0.0.1".parse().unwrap()));
     }
 
     // ─── B14 new ranges ───

@@ -129,7 +129,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let addr = SocketAddr::new(
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)),
             3001,
         );
         let expected = vec![addr];
@@ -194,7 +194,7 @@ mod tests {
         let addrs = vec![
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 3001),
             SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111)),
                 3002,
             ),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 3003),

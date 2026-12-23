@@ -22,105 +22,11 @@
 //! ```
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use super::connection_lifecycle::REPROMOTE_ERROR_DELAY;
 
-/// Returns true for IPs that should NEVER be accepted from P2P peer-sharing
-/// or ledger-published relay records: loopback, unspecified (0.0.0.0/::),
-/// link-local, private RFC1918 ranges, multicast, reserved IPv4, IPv6
-/// unique-local (fc00::/7), discard-only and documentation ranges.
-///
-/// Such addresses on a public diffusion topology indicate either a
-/// misconfigured operator or an adversarial attempt to redirect peers to
-/// internal/intranet hosts. Static topology entries can still reference
-/// them (e.g. a co-located BP+relay over 127.0.0.1) but they must never
-/// be propagated as candidate peers.
-///
-/// Two kinds of address stay out on purpose. Teredo (`2001::/32`) and ISATAP
-/// (`…:5efe:a.b.c.d`) carry an IPv4 address too, but we would not connect to it: the
-/// first goes to a relay, the second to an ordinary IPv6 host. And 198.18.0.0/15
-/// (benchmarking, RFC 2544) is accepted.
-pub fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_public_ipv4(v4),
-        IpAddr::V6(v6) => is_non_public_ipv6(v6),
-    }
-}
-
-fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // 192.0.0.0/24 — IETF protocol assignments (RFC 6890)
-        || ip.octets()[..3] == [192, 0, 0]
-        // 100.64.0.0/10 — Carrier-grade NAT (RFC 6598)
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
-        // 0.0.0.0/8 — "this network"
-        || ip.octets()[0] == 0
-        // 240.0.0.0/4 — reserved (RFC 1112), and broadcast
-        || ip.octets()[0] >= 240
-}
-
-/// The IPv4 address an IPv6 address carries, for the forms that route to it:
-/// IPv4-mapped `::ffff:a.b.c.d`, IPv4-translated (SIIT, RFC 2765)
-/// `::ffff:0:a.b.c.d`, IPv4-compatible `::a.b.c.d` (deprecated; `::` and `::1`
-/// are not), NAT64 `64:ff9b::/96` (RFC 6052, the low 32 bits) and 6to4
-/// `2002::/16` (RFC 3056, segments 1 and 2). Without this,
-/// `::ffff:127.0.0.1` or `2002:a9fe:a9fe::` passes the IPv6 checks while
-/// reaching a loopback or link-local IPv4 host.
-fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let s = ip.segments();
-    let v4 = |hi: u16, lo: u16| Ipv4Addr::from(((hi as u32) << 16) | lo as u32);
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return Some(mapped);
-    }
-    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
-        return Some(v4(s[6], s[7]));
-    }
-    if s[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback() {
-        return Some(v4(s[6], s[7]));
-    }
-    if s[0] == 0x2002 {
-        return Some(v4(s[1], s[2]));
-    }
-    nat64_ipv4(ip)
-}
-
-/// The IPv4 host that a NAT64 address `64:ff9b::/96` stands for.
-fn nat64_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let [prefix @ .., a, b, c, d] = ip.octets();
-    (prefix == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]).then(|| Ipv4Addr::new(a, b, c, d))
-}
-
-fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = embedded_ipv4(ip) {
-        return is_non_public_ipv4(v4);
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // fe80::/10 — link-local
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
-        // fec0::/10 — site-local (deprecated by RFC 3879)
-        || (ip.segments()[0] & 0xffc0) == 0xfec0
-        // 100::/64 — discard-only (RFC 6666)
-        || ip.segments()[..4] == [0x100, 0, 0, 0]
-        // fc00::/7 — unique-local
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
-        // 2001:db8::/32 — documentation
-        || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
-        // 3fff::/20 — documentation (RFC 9637)
-        || (ip.segments()[0] == 0x3fff && ip.segments()[1] < 0x1000)
-        // 64:ff9b:1::/48 — NAT64 local-use (RFC 8215): never routed
-        // publicly, and where the IPv4 address sits depends on the site's
-        // prefix length, so the whole prefix is refused
-        || ip.segments()[..3] == [0x64, 0xff9b, 1]
-}
-
+use dugite_network::address::{canonical, is_non_public_ip, nat64_ipv4};
 use dugite_network::connection::state::{
     ConnectionManagerCounters, ConnectionState, DataFlow, Provenance,
 };
@@ -666,6 +572,7 @@ impl NodePeerManager {
     /// L382-389), and a peer already known from the ledger or peer sharing
     /// becomes a root.
     pub fn add_config_peer(&mut self, addr: SocketAddr) {
+        let addr = canonical(addr);
         if self.is_self_addr(addr) {
             return;
         }
@@ -804,7 +711,7 @@ impl NodePeerManager {
         for group in groups {
             for ap in &group.access_points {
                 let addrs = match ap.address.parse::<IpAddr>() {
-                    Ok(ip) => vec![SocketAddr::new(ip, ap.port)],
+                    Ok(ip) => vec![canonical(SocketAddr::new(ip, ap.port))],
                     Err(_) => before
                         .iter()
                         .find(|r| r.host == ap.address && r.port == ap.port)
@@ -872,6 +779,7 @@ impl NodePeerManager {
     /// link-local, etc.) — accepting them would let a misconfigured or
     /// adversarial pool registration redirect us to internal hosts.
     pub fn add_ledger_peer(&mut self, addr: SocketAddr) {
+        let addr = canonical(addr);
         if self.is_self_addr(addr) {
             return;
         }
@@ -896,6 +804,7 @@ impl NodePeerManager {
     /// loopback peers (co-located BP+relay) are added via
     /// [`add_local_root_group`] and are not subject to this filter.
     pub fn add_shared_peer(&mut self, addr: SocketAddr) {
+        let addr = canonical(addr);
         if self.is_self_addr(addr) {
             return;
         }
@@ -964,7 +873,7 @@ impl NodePeerManager {
         // ledger peers, known big ledger peers). Local and public roots are
         // known with a source other than peer sharing.
         let mut added = Vec::new();
-        for addr in addrs {
+        for addr in addrs.into_iter().map(canonical) {
             let already_root = self.big_ledger_peers.contains(&addr)
                 || self.bootstrap_peer_addrs.contains(&addr)
                 || self
@@ -3458,43 +3367,6 @@ mod tests {
         assert!(!is_non_public_ip("2606:4700:4700::1111".parse().unwrap())); // public
     }
 
-    /// The first and the last address of each range, and their public neighbours.
-    #[test]
-    fn reserved_ranges_are_not_public_up_to_their_ends() {
-        for ip in [
-            "192.0.0.0",
-            "192.0.0.255",
-            "240.0.0.0",
-            "255.255.255.254",
-            "fec0::",
-            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-            "100::",
-            "100::ffff:ffff:ffff:ffff",
-            "3fff::",
-            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
-            // In an address that carries an IPv4 one.
-            "::ffff:240.0.0.1",
-            "64:ff9b::192.0.0.1",
-        ] {
-            assert!(is_non_public_ip(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in [
-            "191.255.255.255",
-            "192.0.1.0",
-            "223.255.255.255",
-            "100:0:0:1::",
-            "101::",
-            "3ffe:ffff::1",
-            "3fff:1000::",
-            // Accepted on purpose.
-            "198.18.0.1",
-            "2001::a00:1",
-            "2606:4700::5efe:a00:1",
-        ] {
-            assert!(!is_non_public_ip(ip.parse().unwrap()), "{ip}");
-        }
-    }
-
     /// Peer sharing gives no private IPv4 host in the form of an IPv6 address either.
     #[test]
     fn a_shared_peer_with_a_private_ipv4_address_inside_is_refused() {
@@ -3512,6 +3384,35 @@ mod tests {
         }
         pm.add_shared_peer("[64:ff9b::8.8.8.8]:3001".parse().unwrap());
         assert_eq!(pm.inner.count_by_state(PeerState::Cold), 1);
+    }
+
+    /// `::ffff:1.1.1.1` and `1.1.1.1` are one peer, whichever comes first and from
+    /// wherever. A NAT64 address stays a peer of its own.
+    #[test]
+    fn an_ipv4_mapped_address_is_the_ipv4_peer() {
+        let v4: SocketAddr = "1.1.1.1:3001".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:1.1.1.1]:3001".parse().unwrap();
+        let big = |pm: &mut NodePeerManager, addr| {
+            pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&[addr]));
+        };
+        let ways: [fn(&mut NodePeerManager, SocketAddr); 3] = [
+            NodePeerManager::add_config_peer,
+            NodePeerManager::add_ledger_peer,
+            NodePeerManager::add_shared_peer,
+        ];
+        for add in ways {
+            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            add(&mut pm, mapped);
+            assert!(pm.inner.get_peer(&v4).is_some());
+            add(&mut pm, v4);
+            assert_eq!(pm.inner.count_by_state(PeerState::Cold), 1);
+        }
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        pm.add_config_peer(v4);
+        big(&mut pm, mapped);
+        assert!(pm.big_ledger_peers().is_empty(), "it is a configured peer");
+        pm.add_shared_peer("[64:ff9b::1.1.1.1]:3001".parse().unwrap());
+        assert_eq!(pm.inner.count_by_state(PeerState::Cold), 2);
     }
 
     #[test]
@@ -4462,6 +4363,8 @@ mod tests {
             for &(class, addr, off, on) in table {
                 let addr: SocketAddr = addr.parse().unwrap();
                 let want = if allow { on } else { off };
+                // An IPv4-mapped address is kept as the IPv4 one.
+                let known_as = canonical(addr);
                 let fresh = || {
                     let mut pm = NodePeerManager::new(PeerManagerConfig::default());
                     pm.set_local_addr(own);
@@ -4473,7 +4376,7 @@ mod tests {
 
                 let mut pm = fresh();
                 pm.add_ledger_peer(addr);
-                let known = pm.inner.get_peer(&addr);
+                let known = pm.inner.get_peer(&known_as);
                 assert_eq!(
                     known.is_some(),
                     want,
@@ -4488,21 +4391,21 @@ mod tests {
                 let added =
                     pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&[addr]));
                 assert_eq!(
-                    added == vec![addr],
+                    added == vec![known_as],
                     want,
                     "big ledger peer answer, {class} {addr}, allow={allow}: {added:?}"
                 );
                 assert_eq!(
-                    pm.big_ledger_peers().contains(&addr),
+                    pm.big_ledger_peers().contains(&known_as),
                     want,
                     "big ledger peer set, {class} {addr}, allow={allow}"
                 );
                 assert_eq!(
-                    pm.inner.get_peer(&addr).is_some(),
+                    pm.inner.get_peer(&known_as).is_some(),
                     want,
                     "known peers after the answer, {class} {addr}, allow={allow}"
                 );
-                assert!(added.is_empty() || added == vec![addr], "{added:?}");
+                assert!(added.is_empty() || added == vec![known_as], "{added:?}");
             }
         }
     }
@@ -4535,6 +4438,8 @@ mod tests {
                 let bind: SocketAddr = bind.parse().unwrap();
                 let addr: SocketAddr = addr.parse().unwrap();
                 let want = if allow { on } else { off };
+                // An IPv4-mapped address is kept as the IPv4 one.
+                let known_as = canonical(addr);
                 let fresh = || {
                     let mut pm = NodePeerManager::new(PeerManagerConfig::default());
                     pm.set_local_addr(bind);
@@ -4544,7 +4449,7 @@ mod tests {
                 let mut pm = fresh();
                 pm.add_ledger_peer(addr);
                 assert_eq!(
-                    pm.inner.get_peer(&addr).is_some(),
+                    pm.inner.get_peer(&known_as).is_some(),
                     want,
                     "add_ledger_peer, bind {bind}, {addr}, allow={allow}"
                 );
@@ -4552,12 +4457,12 @@ mod tests {
                 let added =
                     pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&[addr]));
                 assert_eq!(
-                    pm.big_ledger_peers().contains(&addr),
+                    pm.big_ledger_peers().contains(&known_as),
                     want,
                     "big ledger peer, bind {bind}, {addr}, allow={allow}: {added:?}"
                 );
                 assert_eq!(
-                    pm.inner.get_peer(&addr).is_some(),
+                    pm.inner.get_peer(&known_as).is_some(),
                     want,
                     "bind {bind}, {addr}"
                 );
