@@ -60,3 +60,121 @@ fn a_margin_haskell_refuses_is_refused_when_the_genesis_is_parsed() {
         assert!(err.contains("margin"), "{value} must name the field: {err}");
     }
 }
+
+/// `StakePoolParams <$> ((obj .: "poolId") <|> (obj .: "publicKey")) ... <*> ((obj .:
+/// "accountAddress") <|> (obj .: "rewardAccount"))` (cardano-ledger 8af7a3a915,
+/// `State/StakePool.hs` L595, L601): the first name that parses wins and the other is not
+/// read; a first name that does not parse leaves the choice to the second.
+#[test]
+fn a_pool_with_both_names_of_a_field_is_read_as_haskell_reads_it() {
+    const ACCOUNT_99: &str = r#"{ "credential": { "keyHash": "00000000000000000000000000000000000000000000000000000099" }, "network": "Testnet" }"#;
+    const ACCOUNT_77: &str = r#"{ "credential": { "keyHash": "00000000000000000000000000000000000000000000000000000077" }, "network": "Testnet" }"#;
+    let parse = |ids: &str, accounts: &str| -> Result<ShelleyGenesisPool, String> {
+        serde_json::from_str(&format!(
+            r#"{{ "cost": 340000000, "margin": 0, "metadata": null, "owners": [], "pledge": 1,
+                "vrf": "{VRF}", "relays": [] {ids} {accounts} }}"#
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let pool_id = format!(r#", "poolId": "{POOL}""#);
+    let account = format!(r#", "accountAddress": {ACCOUNT_99}"#);
+    let account_of = |p: &ShelleyGenesisPool| p.account_address.to_bytes()[28];
+
+    // Accepted by Haskell: the other name is malformed and never decides.
+    let accepted = [
+        (
+            "a malformed publicKey beside a poolId",
+            format!(r#"{pool_id}, "publicKey": "ab""#),
+            account.clone(),
+            0x99,
+        ),
+        (
+            "a malformed poolId beside a publicKey",
+            format!(r#", "poolId": 7, "publicKey": "{POOL}""#),
+            account.clone(),
+            0x99,
+        ),
+        (
+            "a null poolId beside a publicKey",
+            format!(r#", "poolId": null, "publicKey": "{POOL}""#),
+            account.clone(),
+            0x99,
+        ),
+        (
+            "the old names alone",
+            format!(r#", "publicKey": "{POOL}""#),
+            format!(r#", "rewardAccount": {ACCOUNT_77}"#),
+            0x77,
+        ),
+        (
+            "both account names: accountAddress wins",
+            pool_id.clone(),
+            format!(r#", "accountAddress": {ACCOUNT_99}, "rewardAccount": {ACCOUNT_77}"#),
+            0x99,
+        ),
+        (
+            "a malformed rewardAccount beside an accountAddress",
+            pool_id.clone(),
+            format!(r#", "accountAddress": {ACCOUNT_99}, "rewardAccount": 5"#),
+            0x99,
+        ),
+        (
+            "a malformed accountAddress beside a rewardAccount",
+            pool_id.clone(),
+            format!(
+                r#", "accountAddress": {{ "network": "Testnet" }}, "rewardAccount": {ACCOUNT_77}"#
+            ),
+            0x77,
+        ),
+    ];
+    for (name, ids, accounts, want) in accepted {
+        let pool = parse(&ids, &accounts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(account_of(&pool), want, "{name}");
+    }
+
+    // Refused by Haskell: neither name parses.
+    let refused = [
+        (
+            "neither id",
+            String::new(),
+            account.clone(),
+            "missing field `poolId`",
+        ),
+        (
+            "both ids malformed",
+            r#", "poolId": "ab", "publicKey": "cd""#.to_string(),
+            account.clone(),
+            "`publicKey`",
+        ),
+        (
+            "a malformed poolId alone",
+            r#", "poolId": "ab""#.to_string(),
+            account.clone(),
+            "`poolId`",
+        ),
+        (
+            "a malformed publicKey alone",
+            r#", "publicKey": "ab""#.to_string(),
+            account.clone(),
+            "`publicKey`",
+        ),
+        (
+            "neither account",
+            pool_id.clone(),
+            String::new(),
+            "missing field `accountAddress`",
+        ),
+        (
+            "both accounts malformed",
+            pool_id.clone(),
+            r#", "accountAddress": 1, "rewardAccount": 2"#.to_string(),
+            "`rewardAccount`",
+        ),
+    ];
+    for (name, ids, accounts, reason) in refused {
+        match parse(&ids, &accounts) {
+            Ok(_) => panic!("{name}: accepted"),
+            Err(e) => assert!(e.contains(reason), "{name}: {e}"),
+        }
+    }
+}
