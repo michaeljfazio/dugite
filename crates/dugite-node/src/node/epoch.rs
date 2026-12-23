@@ -298,18 +298,13 @@ pub fn initial_era_history(
 
 /// Snapshot policy matching Haskell cardano-node's `SnapshotPolicy`.
 ///
-/// Controls when ledger snapshots are taken based on time and block counts.
-/// Two modes:
-/// - **Normal operation:** snapshot every `k * 2` seconds (~72 minutes for k=2160)
-/// - **Bulk sync (replay):** snapshot every `bulk_min_blocks` blocks AND `bulk_min_interval` elapsed
+/// What is left of it is the retention count and counters nothing asks. The limit on
+/// snapshots during a bulk sync is not here: it is `SnapshotMinIntervalBulkSync`, read by
+/// the storage background task.
 pub struct SnapshotPolicy {
     /// Time between snapshots during normal operation (k * 2 seconds)
     #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub normal_interval: std::time::Duration,
-    /// Minimum blocks processed before snapshot during bulk sync
-    pub bulk_min_blocks: u64,
-    /// Minimum time between snapshots during bulk sync
-    pub bulk_min_interval: std::time::Duration,
     /// Newest snapshots always kept (`--snapshot-max-retained`). A minimum:
     /// the pruner also keeps the snapshot a restart would start from and every
     /// snapshot newer than it; see `start_point::prune_snapshots`.
@@ -326,8 +321,6 @@ impl SnapshotPolicy {
     pub fn new(security_param_k: u64) -> Self {
         SnapshotPolicy {
             normal_interval: std::time::Duration::from_secs(security_param_k * 2),
-            bulk_min_blocks: 50_000,
-            bulk_min_interval: std::time::Duration::from_secs(360), // 6 minutes
             max_snapshots: 2,
             last_snapshot_time: std::time::Instant::now(),
             blocks_since_snapshot: 0,
@@ -335,16 +328,9 @@ impl SnapshotPolicy {
     }
 
     /// Create with custom parameters (from CLI flags).
-    pub fn with_params(
-        security_param_k: u64,
-        max_snapshots: usize,
-        bulk_min_blocks: u64,
-        bulk_min_secs: u64,
-    ) -> Self {
+    pub fn with_params(security_param_k: u64, max_snapshots: usize) -> Self {
         SnapshotPolicy {
             normal_interval: std::time::Duration::from_secs(security_param_k * 2),
-            bulk_min_blocks,
-            bulk_min_interval: std::time::Duration::from_secs(bulk_min_secs),
             max_snapshots,
             last_snapshot_time: std::time::Instant::now(),
             blocks_since_snapshot: 0,
@@ -361,17 +347,6 @@ impl SnapshotPolicy {
     #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub fn should_snapshot_normal(&self) -> bool {
         self.last_snapshot_time.elapsed() >= self.normal_interval
-    }
-
-    /// Check if a snapshot should be taken during bulk sync (replay).
-    ///
-    /// Issue #695 removed the production callers of this method
-    /// (chunk-file + LSM replay no longer save mid-loop). Retained
-    /// for unit-test coverage of the policy's threshold semantics.
-    #[allow(dead_code)]
-    pub fn should_snapshot_bulk(&self) -> bool {
-        self.blocks_since_snapshot >= self.bulk_min_blocks
-            && self.last_snapshot_time.elapsed() >= self.bulk_min_interval
     }
 
     /// Mark that a snapshot was taken.
@@ -1436,21 +1411,15 @@ mod tests {
     fn test_snapshot_policy_defaults() {
         let policy = SnapshotPolicy::new(2160);
         assert_eq!(policy.normal_interval, std::time::Duration::from_secs(4320));
-        assert_eq!(policy.bulk_min_blocks, 50_000);
         assert_eq!(policy.max_snapshots, 2);
         assert_eq!(policy.blocks_since_snapshot, 0);
     }
 
     #[test]
     fn test_snapshot_policy_custom_params() {
-        let policy = SnapshotPolicy::with_params(432, 5, 10_000, 120);
+        let policy = SnapshotPolicy::with_params(432, 5);
         assert_eq!(policy.normal_interval, std::time::Duration::from_secs(864));
-        assert_eq!(policy.bulk_min_blocks, 10_000);
         assert_eq!(policy.max_snapshots, 5);
-        assert_eq!(
-            policy.bulk_min_interval,
-            std::time::Duration::from_secs(120)
-        );
     }
 
     #[test]
@@ -1461,16 +1430,6 @@ mod tests {
         assert_eq!(policy.blocks_since_snapshot, 100);
         policy.record_blocks(50);
         assert_eq!(policy.blocks_since_snapshot, 150);
-    }
-
-    #[test]
-    fn test_snapshot_policy_bulk_not_ready_below_threshold() {
-        let mut policy = SnapshotPolicy::new(432);
-        policy.record_blocks(49_999);
-        // Even though enough time may have passed, not enough blocks
-        assert!(
-            !policy.should_snapshot_bulk() || policy.blocks_since_snapshot < policy.bulk_min_blocks
-        );
     }
 
     #[test]

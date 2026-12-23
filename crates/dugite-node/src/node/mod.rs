@@ -1328,10 +1328,6 @@ pub struct NodeArgs {
     pub mempool_max_bytes: Option<u32>,
     /// Maximum snapshots to retain on disk
     pub snapshot_max_retained: usize,
-    /// Minimum blocks between bulk-sync snapshots
-    pub snapshot_bulk_min_blocks: u64,
-    /// Minimum seconds between bulk-sync snapshots
-    pub snapshot_bulk_min_secs: u64,
     /// Storage configuration (block index type, UTxO backend, LSM tuning)
     pub storage_config: dugite_storage::StorageConfig,
     /// Consensus mode: "praos" (default) or "genesis" (enables genesis bootstrap)
@@ -4222,8 +4218,6 @@ impl Node {
                     .map(|g| g.security_param)
                     .unwrap_or(2160),
                 args.snapshot_max_retained,
-                args.snapshot_bulk_min_blocks,
-                args.snapshot_bulk_min_secs,
             ),
             shelley_genesis,
             era_history,
