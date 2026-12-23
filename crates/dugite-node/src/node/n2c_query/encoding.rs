@@ -5,10 +5,11 @@
 //! / QueryAnytime / QueryHardFork) lives here so that the dispatch layer in
 //! `mod.rs` stays thin.
 
+use crate::ledger_peers::RelayAccessPoint;
 use crate::node::n2c_query::types::{
-    DRepDelegationGroup, DRepKey, GovActionId, ProposalSnapshot, ProtocolParamsSnapshot,
-    QueryResult, RelaySnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot, SnapshotStakeData,
-    UtxoSnapshot,
+    DRepDelegationGroup, DRepKey, GovActionId, LedgerPeerSnapshotPools, ProposalSnapshot,
+    ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot,
+    SnapshotStakeData, UtxoSnapshot,
 };
 use dugite_primitives::transaction::GovAction;
 
@@ -576,21 +577,11 @@ pub(crate) fn encode_query_result_value(
             // Plain integer
             enc.u32(*v).ok();
         }
-        QueryResult::LedgerPeerSnapshot(peers) => {
-            encode_ledger_peer_snapshot(enc, peers);
-        }
-        QueryResult::LedgerPeerSnapshotV23 {
-            big,
-            anchor,
+        QueryResult::LedgerPeerSnapshot {
+            point,
             network_magic,
-            peers,
-        } => {
-            if *big {
-                encode_ledger_peer_snapshot_v23_big(enc, anchor, *network_magic, peers);
-            } else {
-                encode_ledger_peer_snapshot_v23_all(enc, anchor, *network_magic, peers);
-            }
-        }
+            pools,
+        } => encode_ledger_peer_snapshot(enc, point, *network_magic, pools),
         QueryResult::StakePoolDefaultVote(vote) => {
             // Bare word8: 0=DefaultNo, 1=DefaultAbstain, 2=DefaultNoConfidence
             enc.u8(*vote).ok();
@@ -2759,72 +2750,48 @@ fn encode_ratify_state(
 
 // ─── Relay encoding ───────────────────────────────────────────────────────────
 
-/// Encode a `LedgerRelayAccessPoint` for `LedgerPeerSnapshot`.
+/// `ToCBOR LedgerRelayAccessPoint` (ouroboros-network 2.1.1.0
+/// `PeerSelection/RelayAccessPoint.hs` L245-267):
 ///
-/// Haskell wire format:
-///   DNS domain:   `array(3) [0, port_integer, domain_bytestring]`
-///   IPv4 address: `array(3) [1, port_integer, array(4)[o1, o2, o3, o4]]`
-///   IPv6 address: `array(3) [2, port_integer, array(4)[w1, w2, w3, w4]]`
-fn encode_ledger_relay(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySnapshot) {
+/// - a domain with a port: `[0, port, domain]`
+/// - an IPv4 address: `[1, port, [_ 4 octets]]` (`IP.fromIPv4`)
+/// - an IPv6 address: `[2, port, [_ 8 groups of 16 bits]]` (`IP.fromIPv6`)
+/// - a domain for an SRV lookup: `[3, domain]`
+///
+/// The addresses are Haskell lists of `Int`, and `ToCBOR [a]` has no definite form.
+fn encode_ledger_relay(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelayAccessPoint) {
     match relay {
-        RelaySnapshot::SingleHostAddr { port, ipv4, ipv6 } => {
-            let p = port.unwrap_or(3001) as i64;
-            if let Some(ip4) = ipv4 {
-                // IPv4: [1, port, [o1, o2, o3, o4]]
-                enc.array(3).ok();
-                enc.u32(1).ok();
-                enc.i64(p).ok();
-                enc.array(4).ok();
-                for octet in ip4 {
-                    enc.i64(*octet as i64).ok();
-                }
-            } else if let Some(ip6) = ipv6 {
-                // IPv6: [2, port, [w1, w2, w3, w4]] as 4 x 32-bit words
-                enc.array(3).ok();
-                enc.u32(2).ok();
-                enc.i64(p).ok();
-                enc.array(4).ok();
-                for chunk in ip6.chunks(4) {
-                    let w = u32::from_be_bytes([
-                        chunk.first().copied().unwrap_or(0),
-                        chunk.get(1).copied().unwrap_or(0),
-                        chunk.get(2).copied().unwrap_or(0),
-                        chunk.get(3).copied().unwrap_or(0),
-                    ]);
-                    enc.i64(w as i64).ok();
-                }
-            } else {
-                // No IP — encode as IPv4 0.0.0.0
-                enc.array(3).ok();
-                enc.u32(1).ok();
-                enc.i64(p).ok();
-                enc.array(4).ok();
-                for _ in 0..4 {
-                    enc.i64(0).ok();
-                }
+        RelayAccessPoint::Domain { name, port } => {
+            enc.array(3).ok();
+            enc.u8(0).ok();
+            enc.u16(*port).ok();
+            enc.bytes(name.as_bytes()).ok();
+        }
+        RelayAccessPoint::Address(addr) => {
+            let (tag, parts): (u8, Vec<u16>) = match addr.ip() {
+                std::net::IpAddr::V4(ip) => (1, ip.octets().map(u16::from).to_vec()),
+                std::net::IpAddr::V6(ip) => (2, ip.segments().to_vec()),
+            };
+            enc.array(3).ok();
+            enc.u8(tag).ok();
+            enc.u16(addr.port()).ok();
+            enc.begin_array().ok();
+            for part in parts {
+                enc.u16(part).ok();
             }
+            enc.end().ok();
         }
-        RelaySnapshot::SingleHostName { port, dns_name } => {
-            // DNS: [0, port, domain_bytes]
-            enc.array(3).ok();
-            enc.u32(0).ok();
-            enc.i64(port.unwrap_or(3001) as i64).ok();
-            enc.bytes(dns_name.as_bytes()).ok();
-        }
-        RelaySnapshot::MultiHostName { dns_name } => {
-            // DNS: [0, port=3001, domain_bytes]
-            enc.array(3).ok();
-            enc.u32(0).ok();
-            enc.i64(3001).ok();
-            enc.bytes(dns_name.as_bytes()).ok();
+        RelayAccessPoint::SrvDomain { name } => {
+            enc.array(2).ok();
+            enc.u8(3).ok();
+            enc.bytes(name.as_bytes()).ok();
         }
     }
 }
 
 /// Encode a relay in the standard PoolParams relay encoding.
 ///
-/// This is distinct from `encode_ledger_relay` which is used for
-/// `LedgerPeerSnapshot` and uses a different byte layout for IP addresses.
+/// `LedgerPeerSnapshot` has its own, `encode_ledger_relay`.
 fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySnapshot) {
     match relay {
         RelaySnapshot::SingleHostAddr { port, ipv4, ipv6 } => {
@@ -4465,69 +4432,78 @@ fn encode_genesis_config(
 
 // ─── Ledger peer snapshot encoding ───────────────────────────────────────────
 
+/// `encodeLedgerPeerSnapshot` (ouroboros-network 2.1.1.0 `LedgerPeers/Type.hs` L252-269):
+/// `[2, [point, magic, [_ [accumulated share, share, relays]]]]` for the big ledger peers,
+/// `[3, [point, magic, [_ [share, relays]]]]` for all (`encodeBigStakePools` L331,
+/// `encodeAllStakePools` L358). These are the only two forms of cardano-node 11.2.4.
 fn encode_ledger_peer_snapshot(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    peers: &[crate::node::n2c_query::types::LedgerPeerEntry],
+    point: &dugite_primitives::block::Point,
+    network_magic: u32,
+    pools: &LedgerPeerSnapshotPools,
 ) {
-    // LedgerPeerSnapshotV2 (version 1): array(2) [1, array(2)[WithOrigin, pools_indef]]
-    // Haskell: (WithOrigin SlotNo, [(AccPoolStake, (PoolStake, NonEmpty relay))])
-    // Stakes are Rational: array(2)[numerator, denominator]
-    // Only include "big ledger peers" — top pools controlling 90% of stake.
-
-    // Sort by stake descending and filter to big peers (top 90%)
-    let mut sorted: Vec<_> = peers.iter().filter(|p| p.stake > 0).collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.stake));
-    let total_stake: u64 = sorted.iter().map(|p| p.stake).sum();
-    let cutoff = total_stake * 9 / 10; // 90% threshold
-    let mut acc_raw: u64 = 0;
-    let mut big_peers = Vec::new();
-    for peer in &sorted {
-        big_peers.push(*peer);
-        acc_raw += peer.stake;
-        if acc_raw >= cutoff {
-            break;
-        }
-    }
-
     enc.array(2).ok();
-    enc.u32(1).ok(); // version 1
-    enc.array(2).ok();
-    // WithOrigin: Origin = [0]  (we don't track the snapshot slot)
-    enc.array(1).ok();
-    enc.u32(0).ok();
-    // pools: indefinite-length array
+    enc.u8(match pools {
+        LedgerPeerSnapshotPools::Big(_) => 2,
+        LedgerPeerSnapshotPools::All(_) => 3,
+    })
+    .ok();
+    enc.array(3).ok();
+    encode_point_raw_block_hash(enc, point);
+    enc.u32(network_magic).ok();
     enc.begin_array().ok();
-    let mut acc_num: u64 = 0;
-    for peer in &big_peers {
-        acc_num += peer.stake;
-        enc.array(2).ok();
-        // AccPoolStake as Rational (accumulated stake / total)
-        enc.array(2).ok();
-        enc.u64(acc_num).ok();
-        enc.u64(total_stake.max(1)).ok();
-        // (PoolStake, relays)
-        enc.array(2).ok();
-        // PoolStake as Rational (relative stake)
-        enc.array(2).ok();
-        enc.u64(peer.stake).ok();
-        enc.u64(total_stake.max(1)).ok();
-        // relays: indefinite-length array (NonEmpty)
-        enc.begin_array().ok();
-        for relay in &peer.relays {
-            encode_ledger_relay(enc, relay);
+    match pools {
+        LedgerPeerSnapshotPools::Big(pools) => {
+            for pool in pools {
+                enc.array(3).ok();
+                encode_untagged_rational(enc, &pool.accumulated);
+                encode_untagged_rational(enc, &pool.relative);
+                encode_ledger_relays(enc, &pool.relays);
+            }
         }
-        enc.end().ok();
+        LedgerPeerSnapshotPools::All(pools) => {
+            for (share, relays) in pools {
+                enc.array(2).ok();
+                encode_untagged_rational(enc, share);
+                encode_ledger_relays(enc, relays);
+            }
+        }
     }
-    enc.end().ok(); // end pool list
+    enc.end().ok();
 }
 
-// ─── V23 LedgerPeerSnapshot encoders (issue #456) ────────────────────────────
+/// `ToCBOR (NonEmpty a)`, an indefinite list.
+fn encode_ledger_relays(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relays: &[RelayAccessPoint]) {
+    enc.begin_array().ok();
+    for relay in relays {
+        encode_ledger_relay(enc, relay);
+    }
+    enc.end().ok();
+}
 
-/// Encode a `Point RawBlockHash` for the V23 ledger-peer snapshot.
-///
-/// Haskell wire layout (ouroboros-network `Ouroboros.Network.Block`):
-///   * `Origin`           → `array(1)[0]`
-///   * `Block slot hash`  → `array(3)[1, slot, bstr(32)]`
+/// `ToCBOR (Ratio Integer)` of cardano-binary: `[numerator, denominator]` in lowest terms,
+/// without tag 30. For shares of a stake, which are never negative.
+fn encode_untagged_rational(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    r: &num_rational::BigRational,
+) {
+    enc.array(2).ok();
+    for n in [r.numer(), r.denom()] {
+        match u64::try_from(n) {
+            Ok(n) => {
+                enc.u64(n).ok();
+            }
+            Err(_) => {
+                enc.tag(minicbor::data::Tag::new(2)).ok();
+                enc.bytes(&n.to_bytes_be().1).ok();
+            }
+        }
+    }
+}
+
+/// `encodeLedgerPeerSnapshotPoint` (`LedgerPeers/Type.hs` L309-316):
+///   * `GenesisPoint`     → `array(1)[0]`
+///   * `BlockPoint s h`   → `array(3)[1, slot, bstr(32)]`
 fn encode_point_raw_block_hash(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     point: &dugite_primitives::block::Point,
@@ -4545,98 +4521,6 @@ fn encode_point_raw_block_hash(
             enc.bytes(hash.as_ref()).ok();
         }
     }
-}
-
-/// The big ledger peers among `peers`, by the rule that the governor uses, and the
-/// total stake (denominator for the rational shares).
-pub(super) fn select_big_peers(
-    peers: &[crate::node::n2c_query::types::LedgerPeerEntry],
-) -> (Vec<&crate::node::n2c_query::types::LedgerPeerEntry>, u64) {
-    let mut sorted: Vec<_> = peers.iter().filter(|p| p.stake > 0).collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.stake));
-    let total: u64 = sorted.iter().map(|p| p.stake).sum();
-    sorted.truncate(crate::ledger_peers::big_ledger_pool_count(
-        sorted.iter().map(|p| p.stake),
-    ));
-    (sorted, total)
-}
-
-/// V23 BigLedgerPeers (outer discriminator `uint(2)`).
-///
-/// `array(2)[ uint(2), array(3)[Point, NetworkMagic, pools_indef] ]`
-/// where each pool is `array(3)[AccPoolStake_rat, PoolStake_rat, relays_indef]`.
-pub(crate) fn encode_ledger_peer_snapshot_v23_big(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    anchor: &dugite_primitives::block::Point,
-    network_magic: u32,
-    peers: &[crate::node::n2c_query::types::LedgerPeerEntry],
-) {
-    let (big_peers, total_stake) = select_big_peers(peers);
-    let denom = total_stake.max(1);
-
-    enc.array(2).ok();
-    enc.u32(2).ok(); // V23 Big discriminator
-    enc.array(3).ok();
-    encode_point_raw_block_hash(enc, anchor);
-    enc.u32(network_magic).ok();
-    enc.begin_array().ok();
-    let mut acc_num: u64 = 0;
-    for peer in &big_peers {
-        acc_num += peer.stake;
-        enc.array(3).ok();
-        // AccPoolStake (running cumulative share)
-        enc.array(2).ok();
-        enc.u64(acc_num).ok();
-        enc.u64(denom).ok();
-        // PoolStake (individual share)
-        enc.array(2).ok();
-        enc.u64(peer.stake).ok();
-        enc.u64(denom).ok();
-        // Relays (NonEmpty, indefinite list)
-        enc.begin_array().ok();
-        for relay in &peer.relays {
-            encode_ledger_relay(enc, relay);
-        }
-        enc.end().ok();
-    }
-    enc.end().ok();
-}
-
-/// V23 AllLedgerPeers (outer discriminator `uint(3)`).
-///
-/// `array(2)[ uint(3), array(3)[Point, NetworkMagic, pools_indef] ]`
-/// where each pool is `array(2)[PoolStake_rat, relays_indef]`.  Note no
-/// `AccPoolStake` field (the All variant lists every pool, not just the
-/// 90%-stake-weighted prefix).
-pub(crate) fn encode_ledger_peer_snapshot_v23_all(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    anchor: &dugite_primitives::block::Point,
-    network_magic: u32,
-    peers: &[crate::node::n2c_query::types::LedgerPeerEntry],
-) {
-    let mut sorted: Vec<_> = peers.iter().filter(|p| p.stake > 0).collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.stake));
-    let total_stake: u64 = sorted.iter().map(|p| p.stake).sum();
-    let denom = total_stake.max(1);
-
-    enc.array(2).ok();
-    enc.u32(3).ok(); // V23 All discriminator
-    enc.array(3).ok();
-    encode_point_raw_block_hash(enc, anchor);
-    enc.u32(network_magic).ok();
-    enc.begin_array().ok();
-    for peer in &sorted {
-        enc.array(2).ok();
-        enc.array(2).ok();
-        enc.u64(peer.stake).ok();
-        enc.u64(denom).ok();
-        enc.begin_array().ok();
-        for relay in &peer.relays {
-            encode_ledger_relay(enc, relay);
-        }
-        enc.end().ok();
-    }
-    enc.end().ok();
 }
 
 // ─── Hash-size regression tests ───────────────────────────────────────────────
@@ -8073,96 +7957,78 @@ mod tests {
         );
     }
 
-    // ── V23 LedgerPeerSnapshot golden tests (issue #456) ─────────────────────
+    // ── LedgerPeerSnapshot ───────────────────────────────────────────────────
 
-    /// V23 BigLedgerPeers outer discriminator must be `uint(2)` and the
-    /// payload must be `array(3)[Point, NetworkMagic, indef pools]`.
+    /// The replies of ouroboros-consensus 5.5.0.0's own golden files
+    /// (`ouroboros-consensus-cardano/golden/cardano/QueryVersion3/
+    /// CardanoNodeToClientVersion19/Result_Conway_Get{Big,All}LedgerPeerSnapshot` and
+    /// `..BigLedgerPeerSnapshotAtOrigin`), with the values of `Examples.hs` L148-187.
     #[test]
-    fn test_ledger_peer_snapshot_v23_big_golden() {
-        use crate::node::n2c_query::types::{LedgerPeerEntry, RelaySnapshot};
-        use dugite_primitives::block::Point;
-        let peers = vec![LedgerPeerEntry {
-            pool_id: vec![1u8; 28],
-            stake: 1_000_000,
-            relays: vec![RelaySnapshot::SingleHostName {
-                port: Some(3001),
-                dns_name: "r.example".to_string(),
-            }],
-        }];
-        let result = QueryResult::LedgerPeerSnapshotV23 {
-            big: true,
-            anchor: Point::Origin,
-            network_magic: 2,
-            peers,
-        };
-        let encoded = encode_query_result(&result);
-        let payload = strip_wrappers(&encoded);
-
-        let mut dec = Decoder::new(&payload);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 2, "Big variant discriminator must be 2");
-        assert_eq!(dec.array().unwrap(), Some(3));
-        // Point: Origin → array(1)[0]
-        assert_eq!(dec.array().unwrap(), Some(1));
-        assert_eq!(dec.u32().unwrap(), 0);
-        // NetworkMagic
-        assert_eq!(dec.u32().unwrap(), 2);
-        // Pools (indefinite array)
-        assert_eq!(dec.array().unwrap(), None, "pools must be indef-length");
+    fn ledger_peer_snapshots_are_the_golden_files_of_consensus() {
+        use crate::ledger_peers::{BigPool, RelayAccessPoint};
+        use crate::node::n2c_query::types::LedgerPeerSnapshotPools::{All, Big};
+        use dugite_primitives::{block::Point, hash::Hash32, time::SlotNo};
+        let share = num_rational::BigRational::new(9.into(), 10.into());
+        let relays = vec![RelayAccessPoint::Address("1.1.1.1:1234".parse().unwrap())];
+        let point = Point::Specific(
+            SlotNo(42),
+            Hash32::from_bytes(*b"<BLOCK HASH, padded to 32 bytes>"),
+        );
+        let big = Big(vec![BigPool {
+            accumulated: share.clone(),
+            relative: share.clone(),
+            relays: relays.clone(),
+        }]);
+        for (point, pools, golden) in [
+            (
+                point.clone(),
+                big,
+                "818202838301182a58203c424c4f434b20484153482c2070616464656420746f2033322062797465\
+                 733e182a9f8382090a82090a9f83011904d29f01010101ffffff",
+            ),
+            (
+                point,
+                All(vec![(share, relays)]),
+                "818203838301182a58203c424c4f434b20484153482c2070616464656420746f2033322062797465\
+                 733e182a9f8282090a9f83011904d29f01010101ffffff",
+            ),
+            (Point::Origin, Big(vec![]), "818202838100182a9fff"),
+        ] {
+            let reply = encode_query_result(&QueryResult::LedgerPeerSnapshot {
+                point,
+                network_magic: 42,
+                pools,
+            });
+            assert_eq!(hex::encode(reply), format!("8204{golden}"));
+        }
     }
 
-    /// V23 AllLedgerPeers outer discriminator must be `uint(3)`, each pool entry
-    /// must be `array(2)[PoolStake_rat, relays]` (no AccPoolStake), and the
-    /// Block-point case must encode as `array(3)[1, slot, bstr(32)]`.
+    /// The relay forms that the golden files do not have. NOT a cardano-node capture: from
+    /// `RelayAccessPoint.hs` L245-267, with `IP.fromIPv6` giving eight 16-bit groups.
     #[test]
-    fn test_ledger_peer_snapshot_v23_all_golden_with_block_point() {
-        use crate::node::n2c_query::types::{LedgerPeerEntry, RelaySnapshot};
-        use dugite_primitives::block::Point;
-        use dugite_primitives::hash::Hash;
-        use dugite_primitives::time::SlotNo;
-        let anchor = Point::Specific(SlotNo(12345), Hash::<32>([7u8; 32]));
-        let peers = vec![LedgerPeerEntry {
-            pool_id: vec![1u8; 28],
-            stake: 1_000_000,
-            relays: vec![RelaySnapshot::SingleHostName {
-                port: Some(3001),
-                dns_name: "r.example".to_string(),
-            }],
-        }];
-        let result = QueryResult::LedgerPeerSnapshotV23 {
-            big: false,
-            anchor,
-            network_magic: 764824073,
-            peers,
-        };
-        let encoded = encode_query_result(&result);
-        let payload = strip_wrappers(&encoded);
-
-        let mut dec = Decoder::new(&payload);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 3, "All variant discriminator must be 3");
-        assert_eq!(dec.array().unwrap(), Some(3));
-        // Point: Block → array(3)[1, slot, hash]
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 1);
-        assert_eq!(dec.u64().unwrap(), 12345);
-        let hash = dec.bytes().unwrap();
-        assert_eq!(hash.len(), 32);
-        assert_eq!(hash, &[7u8; 32]);
-        // NetworkMagic
-        assert_eq!(dec.u32().unwrap(), 764824073);
-        // Pools indef
-        assert_eq!(dec.array().unwrap(), None);
-        // First pool: array(2)[PoolStake_rat, relays_indef] — no AccPoolStake
-        assert_eq!(
-            dec.array().unwrap(),
-            Some(2),
-            "All variant pool entry must be array(2), not array(3)"
-        );
-        assert_eq!(dec.array().unwrap(), Some(2)); // rational
-        let _num = dec.u64().unwrap();
-        let _den = dec.u64().unwrap();
-        assert_eq!(dec.array().unwrap(), None, "relays must be indef-length");
+    fn ledger_relays_encode_as_ledger_relay_access_points() {
+        use crate::ledger_peers::RelayAccessPoint;
+        for (relay, expected) in [
+            (
+                RelayAccessPoint::Domain {
+                    name: "r.x".into(),
+                    port: 3001,
+                },
+                "8300190bb943722e78",
+            ),
+            (
+                RelayAccessPoint::Address("[2001:db8::1]:3001".parse().unwrap()),
+                "8302190bb99f192001190db8000000000001ff",
+            ),
+            (
+                RelayAccessPoint::SrvDomain { name: "r.x".into() },
+                "820343722e78",
+            ),
+        ] {
+            let mut buf = Vec::new();
+            super::encode_ledger_relay(&mut minicbor::Encoder::new(&mut buf), &relay);
+            assert_eq!(hex::encode(buf), expected, "{relay:?}");
+        }
     }
 
     // ─── Issue #434: Conway PParams positional order ────────────────────────

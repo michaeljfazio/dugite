@@ -1,5 +1,7 @@
+use crate::ledger_peers::{BigPool, LedgerPool, RelayAccessPoint};
 use dugite_primitives::block::Tip;
 use dugite_primitives::time::{BlockNo, EpochNo};
+use num_rational::BigRational;
 
 /// Results from local state queries
 #[derive(Debug, Clone)]
@@ -292,24 +294,13 @@ pub enum QueryResult {
     },
     /// GetMaxMajorProtocolVersion (tag 38): plain integer
     MaxMajorProtocolVersion(u32),
-    /// GetLedgerPeerSnapshot (tag 34): ledger peer snapshot
-    /// Versioned snapshot: array(2) [version, peers]
-    LedgerPeerSnapshot(Vec<LedgerPeerEntry>),
-    /// GetLedgerPeerSnapshot (tag 34, V23+): new constructors keyed on the
-    /// outer discriminator `uint(2)` (Big) or `uint(3)` (All).  Each variant
-    /// prepends a `Point RawBlockHash` and `NetworkMagic uint32` before the
-    /// indefinite pool list.  See issue #456 and `Ouroboros.Network.
-    /// PeerSelection.LedgerPeers.Type` for the source-verified wire format.
-    LedgerPeerSnapshotV23 {
-        /// `true` → BigPeers (tag 2, includes AccPoolStake); `false` → AllPeers
-        /// (tag 3, omits AccPoolStake).
-        big: bool,
-        /// Snapshot anchor — currently the ledger tip at query time.
-        anchor: dugite_primitives::block::Point,
-        /// NetworkMagic — plumbed from `NodeStateSnapshot::network_magic`.
+    /// GetLedgerPeerSnapshot (tag 34): `LedgerBigPeerSnapshotV23` or
+    /// `LedgerAllPeerSnapshotV23`, by the kind of `pools`.
+    LedgerPeerSnapshot {
+        /// The tip of the ledger state that the pools are from.
+        point: dugite_primitives::block::Point,
         network_magic: u32,
-        /// Peer entries (sorted/filtered by the handler).
-        peers: Vec<LedgerPeerEntry>,
+        pools: LedgerPeerSnapshotPools,
     },
     /// QueryStakePoolDefaultVote (tag 35): single pool default vote
     /// Haskell returns a bare word8: 0=DefaultNo, 1=DefaultAbstain, 2=DefaultNoConfidence
@@ -1393,16 +1384,13 @@ pub struct ProposalSnapshot {
     pub spo_votes: Vec<(Vec<u8>, u8)>,
 }
 
-/// Ledger peer entry for GetLedgerPeerSnapshot (tag 34)
+/// The pools of a [`QueryResult::LedgerPeerSnapshot`], in order of stake, largest first.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // fields used in encoding (dynamic dispatch)
-pub struct LedgerPeerEntry {
-    /// Pool ID (28 bytes)
-    pub pool_id: Vec<u8>,
-    /// Pool stake in lovelace
-    pub stake: u64,
-    /// Relay addresses from pool registration
-    pub relays: Vec<RelaySnapshot>,
+pub enum LedgerPeerSnapshotPools {
+    /// `BigLedgerPeers`: the shares are of the stake of all pools with a relay.
+    Big(Vec<BigPool>),
+    /// `AllLedgerPeers`: each pool's share of the active stake, and its relays.
+    All(Vec<(BigRational, Vec<RelayAccessPoint>)>),
 }
 
 /// GovActionId for query results
@@ -1591,6 +1579,9 @@ pub struct NodeStateSnapshot {
     /// `pdTotalActiveStake` — the `set` snapshot's own `ssTotalActiveStake`,
     /// and the denominator of every `individualPoolStake` above.
     pub pool_distr_total_active_stake: u64,
+    /// The pools of the same distribution that have a usable relay, as the governor's
+    /// ledger peers are (`crate::ledger_peers::ledger_pools`). For `GetLedgerPeerSnapshot`.
+    pub ledger_pools: Vec<LedgerPool>,
     /// `psPoolDistr`: the SPO voting stake frozen in the DRep pulser, proposal
     /// deposits included, as `(pool id, lovelace)`. Answers `GetSPOStakeDistr`
     /// (tag 30). Empty without a pulser, like Haskell's `DRComplete def def`.
@@ -1784,6 +1775,7 @@ impl Default for NodeStateSnapshot {
             stake_pools: Vec::new(),
             pool_distr: Vec::new(),
             pool_distr_total_active_stake: 0,
+            ledger_pools: Vec::new(),
             spo_voting_stake: Vec::new(),
             drep_entries: Vec::new(),
             pulser_drep_state: Vec::new(),
