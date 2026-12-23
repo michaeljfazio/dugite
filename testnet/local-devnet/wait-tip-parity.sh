@@ -32,6 +32,7 @@ set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 set +e

@@ -25,9 +25,8 @@ RPC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$(cd "$RPC_DIR/.." && pwd)/lib/common.sh"
 set +e
 
-# lib/common.sh re-enables `set -e` on the way out (documented trap: it has
-# killed three round scripts at their first nonzero command). Everything below
-# deliberately runs commands that are EXPECTED to fail.
+# Errexit stays off: everything below deliberately runs commands that are
+# EXPECTED to fail.
 
 RPC_BP_ADDR="127.0.0.1:${LD_DUGITE_BP_RPC_PORT}"
 RPC_RELAY_ADDR="127.0.0.1:${LD_DUGITE_RELAY_RPC_PORT}"

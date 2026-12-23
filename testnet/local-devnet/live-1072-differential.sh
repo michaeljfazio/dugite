@@ -16,6 +16,7 @@
 # worktree path (since deleted), so the script ran nowhere else.
 cd "$(dirname "$0")" || exit 1
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 
@@ -23,7 +24,7 @@ require_oracle
 # has; RESTART_DUGITE_BP points at a copy when running from anywhere else.
 # Checked up front: finding it missing only after stopping dugite-bp and
 # waiting out the window would waste the run.
-RESTART_DUGITE_BP="${RESTART_DUGITE_BP:-../../.claude/skills/devnet-validate/scripts/restart-dugite-bp.sh}"
+RESTART_DUGITE_BP="${RESTART_DUGITE_BP:-./tools/restart-dugite-bp.sh}"
 [ -x "$RESTART_DUGITE_BP" ] || { echo "INCONCLUSIVE: restart helper not found at $RESTART_DUGITE_BP"; exit 1; }
 set +e
 unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Shared helpers for local-devnet scripts.
 # Source: . "$(dirname "$0")/lib/common.sh"
-set -euo pipefail
+# No `set -e` here: it would turn errexit back on in a round that switched it
+# off before sourcing this file, and a failing step would then end the round
+# without a word. A script that wants errexit sets it itself.
+set -uo pipefail
 
 # ---- Paths ----
 # BASH_SOURCE may be unset under zsh or when interactively sourced; fall back

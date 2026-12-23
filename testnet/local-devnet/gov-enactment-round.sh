@@ -143,6 +143,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
     ./run.sh   >/dev/null 2>&1 || { echo "RUN FAILED";   exit 2; }
 fi
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 set +e

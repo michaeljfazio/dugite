@@ -116,6 +116,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
 fi
 
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 . ./lib/expect-log-errors.sh
@@ -237,7 +238,7 @@ restart_dugite_bp_with_creds() {
     stop_dugite_bp
     cp "$kes_skey" "$LD_KEYS/pool1/kes.skey"
     cp "$opcert"   "$LD_KEYS/pool1/opcert.cert"
-    ../../.claude/skills/devnet-validate/scripts/restart-dugite-bp.sh >/dev/null 2>&1
+    "${RESTART_DUGITE_BP:-./tools/restart-dugite-bp.sh}" >/dev/null 2>&1
 }
 
 # restart_cardano_bp <kes_skey> <opcert> — cardano-node is launched WITHOUT a

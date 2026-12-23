@@ -149,6 +149,7 @@
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 # The shared expected-error/allowlist oracle (#1041), same as kes-round and
@@ -156,8 +157,7 @@ require_oracle
 # order-is-load-bearing reason: anything it pulls in may `set -e`.
 . ./lib/expect-log-errors.sh
 
-# ORDER IS LOAD-BEARING: lib/common.sh line 4 is `set -euo pipefail`, so relaxing
-# errexit before sourcing it does nothing. A round that ABORTS instead of FAILING
+# A sourced file may set errexit, so it is relaxed after sourcing. A round that ABORTS instead of FAILING
 # skips its own assertions and reports less than nothing — see #1044.
 set +e
 set +u
