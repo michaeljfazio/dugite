@@ -6,7 +6,9 @@
 #
 # Rules for this list:
 # - Every entry names one advisory ID, a one-line reason, and an OPEN issue
-#   that owns its removal. Nothing is ignored without an open issue.
+#   that owns its removal. Nothing is ignored without an open issue. The owner
+#   is a `# Owner: <issue URL>` comment directly above the ID, and
+#   scripts/ci/advisory-owners.sh checks it.
 # - Only IDs that cargo-audit actually reports are listed. There are no
 #   blanket ignores by warning kind.
 # - Remove an entry in the same PR that clears the advisory.
