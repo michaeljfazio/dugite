@@ -236,6 +236,13 @@ impl Credential {
         }
     }
 
+    /// Whether it is a script, and the hash.
+    pub(super) fn parts(&self) -> Result<(bool, [u8; 28])> {
+        let mut hash = [0; 28];
+        hex::decode_to_slice(&self.hash, &mut hash)?;
+        Ok((!self.is_key, hash))
+    }
+
     /// As the key of an object: `keyHash-<hash>` or `scriptHash-<hash>`.
     pub(super) fn text(&self) -> String {
         format!("{}-{}", self.kind(), self.hash)
@@ -256,6 +263,18 @@ pub(super) fn credential(d: &mut Decoder<'_>) -> Result<Credential> {
     };
     let hash = hash::<28>(d)?;
     Ok(Credential { is_key, hash })
+}
+
+/// A `DRep`, as a text.
+pub(super) fn drep(d: &mut Decoder<'_>) -> Result<String> {
+    let len = d.array()?;
+    Ok(match (d.u8()?, len) {
+        (0, Some(2)) => format!("drep-keyHash-{}", hash::<28>(d)?),
+        (1, Some(2)) => format!("drep-scriptHash-{}", hash::<28>(d)?),
+        (2, Some(1)) => "drep-alwaysAbstain".to_string(),
+        (3, Some(1)) => "drep-alwaysNoConfidence".to_string(),
+        other => bail!("not a DRep: {other:?}"),
+    })
 }
 
 /// A stake address: whether it is mainnet's, and its credential.

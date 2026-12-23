@@ -672,7 +672,7 @@ impl N2CClient {
         is_script: bool,
         credential_hash: &[u8; 28],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(10, is_script, credential_hash)?;
+        let inner = encode_stake_credential_query(10, &[(is_script, *credential_hash)])?;
         self.block_query(&inner).await
     }
 
@@ -682,17 +682,17 @@ impl N2CClient {
         is_script: bool,
         credential_hash: &[u8; 28],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(22, is_script, credential_hash)?;
+        let inner = encode_stake_credential_query(22, &[(is_script, *credential_hash)])?;
         self.block_query(&inner).await
     }
 
-    /// Query the DRep one stake credential delegates to (`GetFilteredVoteDelegatees`, tag 28).
+    /// Query the DReps some stake credentials delegate to (`GetFilteredVoteDelegatees`, tag 28).
+    /// A credential is `(whether it is a script, hash)`.
     pub async fn query_filtered_vote_delegatees(
         &mut self,
-        is_script: bool,
-        credential_hash: &[u8; 28],
+        credentials: &[(bool, [u8; 28])],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(28, is_script, credential_hash)?;
+        let inner = encode_stake_credential_query(28, credentials)?;
         self.block_query(&inner).await
     }
 
@@ -1314,21 +1314,27 @@ pub(crate) fn encode_get_stake_snapshots_query(
     Ok(inner)
 }
 
-/// `[tag, Set (Credential Staking)]` for one credential, `[0, key hash]` or `[1, script hash]`.
+/// `[tag, Set (Credential Staking)]`, each credential `[0, key hash]` or `[1, script hash]`. In the
+/// order of the ledger's `Credential`, scripts are first.
 fn encode_stake_credential_query(
     tag: u32,
-    is_script: bool,
-    hash: &[u8; 28],
+    credentials: &[(bool, [u8; 28])],
 ) -> Result<Vec<u8>, NetworkError> {
+    let credentials: std::collections::BTreeSet<_> = credentials
+        .iter()
+        .map(|(is_script, hash)| (!is_script, hash))
+        .collect();
     let mut inner = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut inner);
     enc.array(2).map_err(cbor_err)?;
     enc.u32(tag).map_err(cbor_err)?;
     enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-    enc.array(1).map_err(cbor_err)?;
-    enc.array(2).map_err(cbor_err)?;
-    enc.u8(u8::from(is_script)).map_err(cbor_err)?;
-    enc.bytes(hash).map_err(cbor_err)?;
+    enc.array(credentials.len() as u64).map_err(cbor_err)?;
+    for (is_key, hash) in credentials {
+        enc.array(2).map_err(cbor_err)?;
+        enc.u8(u8::from(!is_key)).map_err(cbor_err)?;
+        enc.bytes(hash).map_err(cbor_err)?;
+    }
     Ok(inner)
 }
 

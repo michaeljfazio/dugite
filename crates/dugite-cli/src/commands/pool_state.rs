@@ -2,13 +2,15 @@
 //! written as cardano-cli 11.7.0.0 writes it. The fixtures in
 //! `tests/fixtures/n2c_gov_replies.json` hold what it printed.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::{anyhow, bail, Result};
 use minicbor::Decoder;
 
 use super::ledger_json::{
-    account, fields, hash, list, map, nullable, number, object, or_null, set, string, unit_interval,
+    account, fields, hash, list, map, nullable, number, object, or_null, set, string,
+    unit_interval, Credential,
 };
 use super::tx_metadata::Json;
 
@@ -16,11 +18,12 @@ use super::tx_metadata::Json;
 /// cardano-cli, only the pools that have parameters are written, and the parameters of a pool
 /// without a deposit are `null`.
 pub(super) fn pool_state(d: &mut Decoder<'_>) -> Result<Json> {
-    fields(d, 4, "pool state")?;
-    let current = map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?;
-    let mut future = map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?;
-    let retiring = map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?;
-    let deposits = map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?;
+    let PoolState {
+        current,
+        mut future,
+        retiring,
+        deposits,
+    } = read(d)?;
     let pools = current.into_iter().map(|(pool, current)| {
         let deposit = deposits.get(&pool);
         let with_deposit = |params: Option<Params>| match (params, deposit) {
@@ -37,12 +40,35 @@ pub(super) fn pool_state(d: &mut Decoder<'_>) -> Result<Json> {
     Ok(Json::Object(pools.collect()))
 }
 
+/// The credential of each pool's reward account, by the parameters in force.
+pub(super) fn reward_accounts(d: &mut Decoder<'_>) -> Result<BTreeMap<String, Credential>> {
+    let pools = read(d)?.current.into_iter();
+    Ok(pools.map(|(pool, params)| (pool, params.account)).collect())
+}
+
+struct PoolState {
+    current: BTreeMap<String, Params>,
+    future: BTreeMap<String, Params>,
+    retiring: BTreeMap<String, u64>,
+    deposits: BTreeMap<String, u64>,
+}
+
+fn read(d: &mut Decoder<'_>) -> Result<PoolState> {
+    fields(d, 4, "pool state")?;
+    Ok(PoolState {
+        current: map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?,
+        future: map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?,
+        retiring: map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?,
+        deposits: map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?,
+    })
+}
+
 struct Params {
     vrf: String,
     pledge: u64,
     cost: u64,
     margin: Json,
-    account: Json,
+    account: Credential,
     owners: Vec<String>,
     relays: Vec<Json>,
     metadata: Json,
@@ -56,7 +82,7 @@ impl Params {
             ("spsPledge", number(self.pledge)),
             ("spsCost", number(self.cost)),
             ("spsMargin", self.margin),
-            ("spsAccountId", self.account),
+            ("spsAccountId", self.account.json()),
             (
                 "spsOwners",
                 Json::Array(self.owners.into_iter().map(Json::String).collect()),
@@ -94,7 +120,7 @@ fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
         pledge,
         cost,
         margin,
-        account: account.json(),
+        account,
         owners,
         relays,
         metadata: or_null(metadata),
