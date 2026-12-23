@@ -203,10 +203,11 @@ async fn a_ledger_still_stuck_after_the_cut_halts_the_node() {
     assert!(reason.contains("Restart the node"), "{reason}");
 }
 
-/// A ledger tip that is not on the ChainDB's chain is reproduced by the startup
-/// replay, so a restart would loop: the remedy there is a re-import.
+/// A start takes only a ledger snapshot that is on the ChainDB's chain, so a restart
+/// also clears a ledger tip that is not: it comes first, and the re-import only if the
+/// halt comes back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_ledger_off_the_chain_is_told_to_reimport_not_restart() {
+async fn a_ledger_off_the_chain_is_told_to_restart_and_then_to_reimport() {
     let (h, tip) = watched_harness().await;
     put_chain_db_ahead(&h, tip).await;
     h.node.ledger_state.write().await.tip.point =
@@ -215,8 +216,10 @@ async fn a_ledger_off_the_chain_is_told_to_reimport_not_restart() {
 
     assert!(halted_within(&h, HANG_GUARD).await);
     let reason = h.node.ledger_halted().unwrap();
-    assert!(reason.contains("mithril-import"), "{reason}");
-    assert!(!reason.contains("Restart the node"), "{reason}");
+    assert!(reason.contains("is not on the ChainDB's chain"), "{reason}");
+    let restart = reason.find("Restart the node").expect("a restart first");
+    let reimport = reason.find("mithril-import").expect("then a re-import");
+    assert!(restart < reimport, "{reason}");
 }
 
 /// A ledger that keeps moving, however slowly, is never halted: every changed tip

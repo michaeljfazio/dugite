@@ -4153,17 +4153,12 @@ impl LedgerState {
             return Some(0);
         }
 
-        // #806 DEFECT A: `save_ledger_snapshot` clears `utxo.diff_seq` (to
-        // reclaim memory — diffs are `#[serde(skip)]`, not persisted) but
-        // does NOT clear `seq` (the `LedgerSeq`). If a rollback target lands
-        // further back than the diffs retained since the last snapshot,
-        // `diff_seq.len() < n` and reverse-applying only `diff_seq.len()`
-        // UTxO diffs while restoring non-UTxO state `n` blocks back would
-        // silently desync the UTxO set from the rest of ledger state. Must
-        // be checked BEFORE any mutation below (`diff_seq.rollback` /
-        // `seq.rollback` have not run yet at this point), so returning
-        // `None` here is a clean bail-out: the caller's existing snapshot
-        // reload fallback recovers safely.
+        // `diff_seq` and `seq` are two structures with one entry per block each. Both
+        // hold the last k blocks, and saving a snapshot leaves both as they are, so
+        // `n` blocks are normally in both. If `diff_seq` were ever the shorter one,
+        // undoing only its entries while the rest of the state goes back `n` blocks
+        // would silently part the UTxO set from the rest. So this is checked before
+        // anything changes: on `None` the caller reloads a snapshot (#806).
         if n > self.utxo.diff_seq.len() {
             tracing::warn!(
                 n,
