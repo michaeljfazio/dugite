@@ -1146,10 +1146,6 @@ impl NodePeerManager {
     /// first: one teardown can be reported by both the protocol task and the
     /// dead-connection GC, and Haskell backs off per connection *attempt* (#908).
     pub fn peer_failed(&mut self, addr: &SocketAddr) {
-        let should_forget = self.inner.get_peer(addr).is_some_and(|p| {
-            p.failure_count >= MAX_COLD_PEER_FAILURES
-                && !matches!(p.source, PeerSource::Topology | PeerSource::Dns)
-        });
         if !self.count_failure(addr) {
             // Same teardown, second reporter — the backoff and forget
             // accounting have already been applied for this attempt.
@@ -1160,27 +1156,37 @@ impl NodePeerManager {
         }
 
         self.conn_states.remove(addr);
-
-        // `KnownPeers.reportFailures` (ouroboros-network 2.1.1.0
-        // `State/KnownPeers.hs` L452-505): the peer is forgotten when its
-        // count BEFORE this failure had already reached
-        // `policyMaxConnectionRetries` (5) — on the sixth failure in a row —
-        // unless it is a local or public root.
-        if should_forget {
-            // Non-root peer exceeded max retries — remove from known set entirely.
-            // It will only re-appear if re-discovered via ledger or peer sharing.
-            self.inner.remove_peer(addr);
-            // #879: keep the BLP/bootstrap address sets in sync with the peer
-            // table. Leaving a forgotten peer in `big_ledger_peers` bloats the
-            // set with stale entries that mis-feed `is_big_ledger_peer` and the
-            // demote-exclusion set.
-            self.big_ledger_peers.remove(addr);
-            self.bootstrap_peer_addrs.remove(addr);
-            self.last_failure_at.remove(addr);
-            self.clear_fail_count_at.remove(addr);
+        if self.failed_too_often(addr) {
+            self.forget_failed(addr);
         } else {
             self.inner.demote_to_cold(addr);
         }
+    }
+
+    /// Whether the failures counted so far are too many for the peer to stay
+    /// known. `KnownPeers.reportFailures` (ouroboros-network 2.1.1.0
+    /// `State/KnownPeers.hs` L452-505): the peer is forgotten when its count
+    /// BEFORE the last failure had already reached `policyMaxConnectionRetries`
+    /// (5) — on the sixth failure in a row — unless it is a local or public root.
+    pub fn failed_too_often(&self, addr: &SocketAddr) -> bool {
+        self.inner.get_peer(addr).is_some_and(|p| {
+            p.failure_count > MAX_COLD_PEER_FAILURES
+                && !matches!(p.source, PeerSource::Topology | PeerSource::Dns)
+        })
+    }
+
+    /// Remove a peer that [`Self::failed_too_often`] from the known set. It will
+    /// only re-appear if re-discovered via ledger or peer sharing.
+    pub fn forget_failed(&mut self, addr: &SocketAddr) {
+        self.inner.remove_peer(addr);
+        // #879: keep the BLP/bootstrap address sets in sync with the peer
+        // table. Leaving a forgotten peer in `big_ledger_peers` bloats the
+        // set with stale entries that mis-feed `is_big_ledger_peer` and the
+        // demote-exclusion set.
+        self.big_ledger_peers.remove(addr);
+        self.bootstrap_peer_addrs.remove(addr);
+        self.last_failure_at.remove(addr);
+        self.clear_fail_count_at.remove(addr);
     }
 
     /// Count a failure of a peer: its fail count, the backoff that follows from
@@ -1211,14 +1217,21 @@ impl NodePeerManager {
         true
     }
 
-    /// Mark a connection as duplex (both initiator and responder active).
-    ///
-    /// Called during simultaneous open detection — an inbound connection arrives
-    /// while we already have an outbound connection to the same peer. The
-    /// connection transitions to `DuplexConn` matching Haskell's `DuplexState`.
-    pub fn mark_peer_duplex(&mut self, addr: &SocketAddr) {
-        if self.conn_states.contains_key(addr) {
-            self.conn_states.insert(*addr, ConnectionState::DuplexConn);
+    /// A peer has got or lost one of two connections. `ours`: one that we opened
+    /// is there, `theirs`: one that the peer opened. Both together count as
+    /// Haskell's `DuplexState`. Whether the one that is left is idle or active is
+    /// not kept: nothing that reads the state tells them apart.
+    pub fn connections_changed(&mut self, addr: &SocketAddr, ours: bool, theirs: bool) {
+        if let Some(state) = self.conn_states.get_mut(addr) {
+            *state = match (ours, theirs) {
+                (true, true) => ConnectionState::DuplexConn,
+                (true, false) => ConnectionState::OutboundIdle(DataFlow::Duplex),
+                (false, _) => ConnectionState::InboundIdle(DataFlow::Duplex),
+            };
+        }
+        // As a peer that we dialled first.
+        if ours {
+            self.fresh_inbound.remove(addr);
         }
     }
 

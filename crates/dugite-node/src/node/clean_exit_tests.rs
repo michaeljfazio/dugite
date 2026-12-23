@@ -1076,6 +1076,139 @@ async fn a_peer_whose_hot_connection_of_two_fails_waits_on_the_other() {
     }
 }
 
+/// The peer's hot connection dies again and again, and each time it has another one.
+/// cardano-node forgets a peer that is not a root at the sixth failure in a row
+/// (`KnownPeers.reportFailures`); we close its connections with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_with_two_connections_is_forgotten_after_too_many_failures() {
+    for (source, failures, forgotten) in [
+        (PeerSource::Ledger, 4, false),
+        (PeerSource::Ledger, 5, true),
+        (PeerSource::Topology, 5, false),
+    ] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        let _other = us.pair_with(addr).await;
+        let peer = us.pm.inner.get_peer_mut(&addr).unwrap();
+        peer.source = source;
+        peer.failure_count = failures;
+        us.pm.add_big_ledger_peer(addr);
+
+        remote.conn.shutdown().await;
+        let start = Instant::now();
+        while us.lc.connection_count() == 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            us.sweep().await;
+        }
+        let known = us.pm.inner.get_peer(&addr).is_some();
+        assert_eq!(known, !forgotten, "{source:?} after {failures} failures");
+        assert_eq!(us.lc.connection_count(), usize::from(!forgotten));
+        assert_eq!(us.pm.big_ledger_peers().contains(&addr), !forgotten);
+        if !forgotten {
+            assert_eq!(us.failures_of(addr), failures + 1);
+            assert_eq!(us.state(addr), PeerState::Warm);
+        }
+    }
+}
+
+/// How many peers count as outbound and as inbound.
+fn directions(us: &Us) -> (usize, usize) {
+    (us.pm.outbound_peer_count(), us.pm.inbound_peer_count())
+}
+
+/// The direction of a peer is that of its connections, whichever came first and
+/// whichever is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_direction_of_a_peer_is_that_of_its_connections() {
+    for first in [Opened::ByUs, Opened::ByThem] {
+        for lost in [Opened::ByUs, Opened::ByThem] {
+            let mut us = Us::new();
+            let (addr, mut one) = us.warm_peer(first).await;
+            let mut two = match first {
+                Opened::ByUs => {
+                    assert_eq!(directions(&us), (1, 0));
+                    us.pair_with(addr).await
+                }
+                Opened::ByThem => {
+                    assert_eq!(directions(&us), (0, 1));
+                    let ((_, ours), (_, theirs)) = Us::connect().await;
+                    us.lc
+                        .register_warm_connection(addr, ours, 1.0, &mut us.pm)
+                        .unwrap();
+                    theirs
+                }
+            };
+            let case = format!("{first:?} first, {lost:?} lost");
+            assert_eq!(directions(&us), (1, 1), "{case}");
+            assert_eq!(us.pm.fresh_inbound_count(), 0, "we dialled it: {case}");
+
+            let (dies, lives) = if first == lost {
+                (&mut one, &two)
+            } else {
+                (&mut two, &one)
+            };
+            dies.shutdown().await;
+            let start = Instant::now();
+            while us.lc.connection_count() == 2 {
+                assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                us.sweep().await;
+            }
+            assert!(lives.is_alive());
+            let left = match lost {
+                Opened::ByUs => (0, 1),
+                Opened::ByThem => (1, 0),
+            };
+            assert_eq!(directions(&us), left, "{case}");
+        }
+    }
+}
+
+/// The same when we close the idle one of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_idle_connection_we_close_is_outbound() {
+    let mut us = Us::new();
+    let (addr, _one) = us.warm_peer(Opened::ByUs).await;
+    let _two = us.pair_with(addr).await;
+    assert_eq!(directions(&us), (1, 1));
+    us.lc.set_idle_timeout(Duration::ZERO);
+    us.sweep().await;
+    assert_eq!(us.lc.connection_count(), 1, "ours is in use");
+    assert_eq!(directions(&us), (1, 0));
+}
+
+/// While only trusted peers may be promoted, the others are refused by a rule of
+/// our own. That is no failure of the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promotion_that_our_policy_refuses_is_no_failure() {
+    let mut us = Us::new();
+    let (addr, conn) = us.warm_peer(Opened::ByUs).await;
+    us.lc.store_sync_trusted_clamp(Some(Default::default()));
+    us.lc
+        .handle_governor_action(GovernorAction::PromoteToHot(addr), &mut us.pm)
+        .await;
+    assert!(us.lc.has_connection(&addr), "the connection is kept");
+    assert!(conn.is_alive());
+    assert_eq!(us.state(addr), PeerState::Warm);
+    assert_eq!(us.failures_of(addr), 0);
+
+    us.lc.store_sync_trusted_clamp(None);
+    us.lc
+        .handle_governor_action(GovernorAction::PromoteToHot(addr), &mut us.pm)
+        .await;
+    assert_eq!(us.state(addr), PeerState::Hot);
+
+    // Nor is it one of a cold peer.
+    let cold: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    us.pm.inner.add_peer(cold, PeerSource::Ledger);
+    us.lc.store_sync_trusted_clamp(Some(Default::default()));
+    us.lc
+        .handle_governor_action(GovernorAction::PromoteToWarm(cold), &mut us.pm)
+        .await;
+    assert_eq!(us.failures_of(cold), 0);
+}
+
 /// The candidate of a connection that was closed is gone, and its client does not
 /// put it back: nobody would remove it again. Neither with the next header nor
 /// with the answer to its first message.
