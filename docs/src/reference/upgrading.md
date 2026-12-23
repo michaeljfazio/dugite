@@ -37,8 +37,9 @@ the stale store is wiped, and the new store is filled from the snapshot without
 a replay. A directory left holding only `UTXO_SCHEMA_VERSION.tmp` (a crash
 while the marker was being written, before anything else) opens as a new store.
 
-The replay takes hours on mainnet and saves no snapshot before its end. Do not let
-a supervisor end it: the next start begins it again. `/live` stays 200 while the
+The replay takes hours on mainnet (an expectation; not measured). It saves a ledger
+snapshot every 30 minutes, and an interrupted replay goes on from the last one. Do
+not let a supervisor end it over and over. `/live` stays 200 while the
 replay applies blocks. In versions up to v2.8.0 it turns 503 after
 `--liveness-threshold-secs` (600), so set the Helm value `livenessThresholdSecs: 0`
 if you start a replay with one of those.
@@ -123,9 +124,39 @@ preview's chain`). For any other network there is nothing to compare: the node s
 refuses the first block of every peer, with `the chain starts in the era that the Test<Era>HardForkAtEpoch settings
 of the node configuration give, and its first block is of another`.
 
+**Before you upgrade a block producer: check the VRF key file's permissions.** The node
+does not start if users other than the owner and the group have any permission on it
+(for example mode `0644`). Run `chmod 600 vrf.skey`; in your own Kubernetes manifests
+mount it with `defaultMode: 0400`. A group permission only logs a warning.
+
+**Secret key files written by an earlier `dugite-cli` may be readable by every user of
+the machine** (it did not set a file mode). Run `chmod 600` on your signing keys, and
+consider new keys if the machine is shared. This release writes them with mode `0600`.
+
+**The KES key is erased when its operational certificate expires**, as in
+cardano-node. If the clock was wrong and you set it back, send SIGHUP or restart. The
+node also keeps only the current period's key in memory, and it no longer starts with
+a KES key that the certificate does not name.
+
+**A database of another network is refused** before it is opened (the magic in
+`protocolMagicId` differs from the configuration's). Nothing is changed.
+
+**Update dashboards and alerts.** `dugite_rollback_count_total` is gone. Use
+`dugite_ledger_reorg_total` for chain switches of the ledger;
+`dugite_chainsync_rollback_messages_total` counts the rollback messages of peers,
+which are routine.
+
+**`dugite-cli` queries are stricter.** `query pool-params`, `stake-snapshot` and
+`pool-state` need `--all-stake-pools` or `--stake-pool-id`. The parameter,
+constitution, stake and UTxO queries print what cardano-cli 11.7 prints, and a reply
+that cannot be read is an error, not a set of default values. `transaction build-raw`
+needs `--fee`; `calculate-min-required-utxo` prints `Coin N`;
+`--calculate-plutus-script-cost` is refused. The `governance action create-*` commands
+take a stake address for `--return-addr`, and no payment address.
+
 **The first start checks every stored block, once.** Versions up to v2.8.0 left the
-first blocks after a Mithril import out of the stored chain, one on preprod and more
-than a hundred on mainnet, without an error. So the first start reads the whole database
+first blocks after a Mithril import out of the stored chain on mainnet, more than a
+hundred of them, without an error (preprod and preview lose none). So the first start reads the whole database
 before the replay. That took 5.4 s on preprod (9.3 GiB, fast SSD). For mainnet it is
 estimated, not measured: 3 to 10 minutes on an SSD, about half an hour on a hard disk.
 `/live` stays 200 meanwhile, and `/ready` and `/health` are 503 until the database is
@@ -544,11 +575,9 @@ before the fork. See the [Mini-Protocol Reference](./mini-protocols.md).
 
 ## Downgrading
 
-Downgrading across a `SNAPSHOT_VERSION` bump does not work: the older binary
-rejects the newer snapshot and there is no forward-compatible reader. It will
-quarantine the snapshot and replay from the ImmutableDB, which is safe but slow.
-Binaries older than the UTxO store marker do not read it, so they rely on that
-snapshot rejection: with no usable snapshot they start from genesis and wipe
-`utxo-store/` before replaying.
-Block storage itself is format-stable and is never the reason to wipe a
-database.
+**Keep a copy of the database if you may want to go back.** After the upgrade to the
+first release after v2.8.0, v2.8.0 is not expected to open the database: the new
+release's own replay notice says that an older release cannot open it afterwards.
+This has not been tried. In general, a binary that meets a snapshot of a newer
+`SNAPSHOT_VERSION` rejects it, and there is no forward-compatible reader. Restore the
+copy, or start the older version on an empty database with `mithril-import`.
