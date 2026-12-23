@@ -814,6 +814,10 @@ impl Governor {
                 let _ = st.reanchor_to_immutable_tip(s, &h);
             }
         }
+        // Read with the fragment. Read further down, after an await, they could tell of
+        // headers that the fragment here does not have.
+        let mut seen: std::collections::HashMap<SocketAddr, (bool, Option<WithOrigin>)> =
+            std::collections::HashMap::new();
         let frags: Vec<(SocketAddr, CandidateFragment)> = {
             let selection: Vec<FragEntry> = db
                 .volatile_selected_points()
@@ -843,7 +847,8 @@ impl Governor {
             peers
                 .iter()
                 .map(|(a, st)| {
-                    let frag = st.fragment_snapshot();
+                    let (frag, idling, latest_slot) = st.for_the_governor();
+                    seen.insert(*a, (idling, latest_slot));
                     (
                         *a,
                         crate::genesis_governor::candidate_from_immutable_tip(
@@ -903,12 +908,12 @@ impl Governor {
             .suffixes
             .iter()
             .map(|(addr, suffix)| {
-                let st = peers.iter().find(|(a, _)| a == addr).map(|(_, st)| st);
+                let (idling, latest_slot) = seen.get(addr).copied().unwrap_or((false, None));
                 crate::genesis_governor::GddPeer {
                     addr: *addr,
                     suffix: suffix.clone(),
-                    idling: st.is_some_and(|s| s.is_idling()),
-                    latest_slot: st.and_then(|s| s.latest_slot()),
+                    idling,
+                    latest_slot,
                 }
             })
             .collect();
@@ -1841,6 +1846,74 @@ mod tests {
         assert_eq!(run.await.unwrap(), Some(false), "nobody is disconnected");
         assert_eq!(flush.await.unwrap(), 2);
         assert_eq!(registry.all().len(), 2);
+    }
+
+    /// A peer is judged by one state of it. One whose headers arrive while the governor
+    /// waits for the era history has them all in the next run. Before, the last one's
+    /// slot was set against the fragment from before, which then looked complete and
+    /// less dense than the other peer's.
+    #[tokio::test]
+    async fn headers_that_arrive_during_a_run_are_not_half_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = dugite_storage::ChainDB::open(tmp.path()).unwrap();
+        let (mut gsm, registry) = make_gsm(true, &tmp.path().join("marker"));
+        assert_eq!(gsm.evaluate(3, 0, 9_999), Some(GenesisSyncState::Syncing));
+        let follow = |peer: u8, blocks: std::ops::RangeInclusive<u8>| {
+            let state = registry.register(taddr(peer), FragAnchor::Origin);
+            for n in blocks {
+                state.on_roll_forward(FragEntry {
+                    slot: u64::from(n % 100),
+                    hash: h(n),
+                    block_no: u64::from(n % 100),
+                });
+            }
+            state
+        };
+        let _other = follow(1, 1..=3);
+        let peer = follow(2, 101..=101);
+
+        let params = dugite_consensus::EraParams {
+            epoch_size: 1_000,
+            slot_length_ms: 1_000,
+            safe_zone: 200,
+            genesis_window: 50,
+        };
+        let history = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let era_history = Arc::new(tokio::sync::RwLock::new(history));
+        let (action_tx, _actions) = mpsc::channel(4);
+        let loe = Arc::new(arc_swap::ArcSwap::from_pointee(
+            dugite_consensus::loe::LoeState::Disabled,
+        ));
+        let mut governor = Governor {
+            k: 3,
+            registry: registry.clone(),
+            chain_db: Arc::new(tokio::sync::RwLock::new(db)),
+            era_history: era_history.clone(),
+            loe_out: loe.clone(),
+            reselect: Arc::new(ReselectSignal::default()),
+            action_tx,
+            last_loe_head: None,
+        };
+
+        let held = era_history.write().await;
+        let run = tokio::spawn(async move {
+            let first = governor.run(&mut gsm).await.ok();
+            (first, governor.run(&mut gsm).await.ok())
+        });
+        while loe.load().is_disabled() {
+            tokio::task::yield_now().await;
+        }
+        for n in 102..=105u8 {
+            peer.on_roll_forward(FragEntry {
+                slot: u64::from(n % 100),
+                hash: h(n),
+                block_no: u64::from(n % 100),
+            });
+        }
+        peer.on_header_arrival(500);
+        drop(held);
+        assert_eq!(run.await.unwrap(), (Some(false), Some(false)));
+        assert_eq!(registry.all().len(), 2, "nobody is disconnected");
     }
 
     #[tokio::test(start_paused = true)]

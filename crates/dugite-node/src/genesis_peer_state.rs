@@ -221,13 +221,21 @@ impl PeerChainState {
     }
 
     /// Start the fragment at an intersection, or at a rollback point before it. Its
-    /// slot is the latest one then (`ChainSync/Client.hs` L1152), whatever headers came
-    /// before. It is set first: the governor reads the fragment first, and must not see
-    /// the slot of a header that is gone next to an empty fragment.
+    /// slot is the latest one then (`ChainSync/Client.hs` L1156), whatever headers came
+    /// before: the governor must not see the slot of a header that is gone next to an
+    /// empty fragment ([`Self::for_the_governor`]).
     pub fn set_anchor(&self, anchor: FragAnchor) {
-        let fragment = CandidateFragment::new(anchor);
-        *self.latest_slot.lock().expect("latest_slot lock") = Some(fragment.head_slot());
-        *self.fragment.lock().expect("peer fragment lock") = fragment;
+        self.replace_fragment(CandidateFragment::new(anchor));
+    }
+
+    /// The fragment, whether the peer is idle, and its latest slot, as one state
+    /// (`ChainSyncState`). The flag is read first: every header that came before a
+    /// `MsgAwaitReply` is in the fragment then.
+    pub fn for_the_governor(&self) -> (CandidateFragment, bool, Option<WithOrigin>) {
+        let idling = self.is_idling();
+        let latest_slot = self.latest_slot.lock().expect("latest_slot lock");
+        let fragment = self.fragment_snapshot();
+        (fragment, idling, *latest_slot)
     }
 
     /// A header has arrived (`idlingStop`, `setLatestSlot`, `ChainSync/Client.hs` L1455,
@@ -310,7 +318,8 @@ impl PeerChainState {
     /// (Haskell `updateChainSyncState`: a jumper that accepts a jump takes
     /// the dynamo's fragment so the GDD sees it).
     pub fn replace_fragment(&self, fragment: CandidateFragment) {
-        *self.latest_slot.lock().expect("latest_slot lock") = Some(fragment.head_slot());
+        let mut latest_slot = self.latest_slot.lock().expect("latest_slot lock");
+        *latest_slot = Some(fragment.head_slot());
         *self.fragment.lock().expect("peer fragment lock") = fragment;
     }
 
