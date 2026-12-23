@@ -110,6 +110,8 @@ pub use era_alonzo::plutus_data_element_spans;
 /// inspection, era-specific replay) can call the Byron path directly without
 /// constructing a full envelope.
 pub use era_byron::{decode_byron_ebb_block, decode_byron_main_block};
+/// Decode a Byron header off the wire.
+pub use era_byron::{decode_byron_header, ByronHeaderFields};
 
 // ---------------------------------------------------------------------------
 // Public API — every block-level decode routes through the in-house decoder
