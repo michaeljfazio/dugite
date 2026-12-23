@@ -725,6 +725,7 @@ fn tier0_pool_registration_certificate() {
         &reward_vkey,
         "--pool-owner-verification-key-file",
         &owner_vkey,
+        "--mainnet",
         "--out-file",
         &cert_file,
     ]);

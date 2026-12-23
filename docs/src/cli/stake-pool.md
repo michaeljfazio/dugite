@@ -102,6 +102,7 @@ dugite-cli stake-pool registration-certificate \
   --single-host-pool-relay "relay.example.com:3001" \
   --metadata-url "https://example.com/pool-metadata.json" \
   --metadata-hash "a1b2c3d4..." \
+  --testnet-magic 2 \
   --out-file pool-reg.cert
 ```
 
@@ -119,7 +120,7 @@ dugite-cli stake-pool registration-certificate \
 | `--multi-host-pool-relay` | No | Relay DNS SRV record (e.g., `_cardano._tcp.example.com`) |
 | `--metadata-url` | With `--metadata-hash` | URL to pool metadata JSON, at most 128 bytes |
 | `--metadata-hash` | With `--metadata-url` | Blake2b-256 hash of the metadata file (64 hex digits) |
-| `--testnet` | No | Use testnet network ID for the reward account |
+| `--mainnet` or `--testnet-magic` | Yes, or `CARDANO_NODE_NETWORK_ID` | Network of the reward account |
 | `--out-file` | Yes | Output path for the certificate |
 
 ## metadata-hash
@@ -204,6 +205,7 @@ dugite-cli stake-pool registration-certificate \
   --single-host-pool-relay "relay.example.com:3001" \
   --metadata-url "https://example.com/pool.json" \
   --metadata-hash "a1b2c3..." \
+  --testnet-magic 2 \
   --out-file pool-reg.cert
 
 # 4. Submit registration in a transaction

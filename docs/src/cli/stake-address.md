@@ -24,13 +24,13 @@ Build a stake (reward) address from a stake verification key:
 ```bash
 dugite-cli stake-address build \
   --stake-verification-key-file stake.vkey \
-  --network testnet
+  --testnet-magic 2
 ```
 
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
 | `--stake-verification-key-file` | Yes | | Path to the stake verification key |
-| `--network` | No | `mainnet` | Network: `mainnet` or `testnet` |
+| `--mainnet` or `--testnet-magic` | Yes, or `CARDANO_NODE_NETWORK_ID` | | Network of the address |
 | `--out-file` | No | | Output file (prints to stdout if omitted) |
 
 ## registration-certificate
