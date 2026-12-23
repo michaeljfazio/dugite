@@ -14,6 +14,8 @@
 #      as a state.
 #   6. cardano-node metric (`_int` and bare names) and log-event fallback map
 #      to the same verdicts; the LAST log event wins.
+#   7. The relay reader and the poll loop, with `curl` replaced: the verdict is
+#      the last poll's reading and names its source; the deadline ends the loop.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -115,6 +117,55 @@ case "$msg" in
     *cardano-bp*PreSyncing*) echo "ok:   failure message names the relay: $msg" ;;
     *) echo "FAIL: failure message does not name the relay: $msg"; FAIL=1 ;;
 esac
+
+echo "== relay reader and poll loop =="
+LD_DUGITE_RELAY_METRICS_PORT=1
+CARDANO_BP_PROM_PORT=2
+LD_LOGS="$(mktemp -d)"
+trap 'rm -f "$LD_LOGS/cardano-bp.log" "$LD_LOGS/reads"; rmdir "$LD_LOGS"' EXIT
+printf '%s\n' '{"data":{"kind":"GsmEventEnterCaughtUp"}}' > "$LD_LOGS/cardano-bp.log"
+# The dugite relay answers CaughtUp once and then times out; cardano-bp serves
+# no GSM metric, so its log is read.
+curl() {
+    case "$*" in
+        *:1/metrics*)
+            echo x >> "$LD_LOGS/reads"
+            [ "$(grep -c x "$LD_LOGS/reads")" = 1 ] || return 28
+            dugite_metrics 1 2 ;;
+        *) return 7 ;;
+    esac
+}
+: > "$LD_LOGS/reads"
+if out="$(gsm_wait "$(($(date -u '+%s') + 30))" 1 dugite-relay cardano-bp)"; then got=pass; else got=fail; fi
+expect_word "7a. both CaughtUp in one poll ($out)" "$got" pass
+expect_word "7b. reads of the dugite relay" "$(grep -c x "$LD_LOGS/reads")" 1
+case "$out" in
+    *"dugite-relay GSM state CaughtUp (read from the metric)"*"cardano-bp GSM state CaughtUp (read from the log)"*)
+        echo "ok:   7c. each verdict names its source" ;;
+    *) echo "FAIL: 7c. sources missing: $out"; FAIL=1 ;;
+esac
+
+curl() { case "$*" in *:1/metrics*) dugite_metrics 1 1 ;; *) return 7 ;; esac; }
+start="$(date -u '+%s')"
+if out="$(gsm_wait "$((start + 3))" 1 dugite-relay cardano-bp)"; then got=pass; else got=fail; fi
+expect_word "7d. a relay stays in Syncing" "$got" fail
+took=$(($(date -u '+%s') - start))
+if [ "$took" -ge 3 ] && [ "$took" -le 20 ]; then
+    echo "ok:   7e. the deadline ended the loop after ${took}s"
+else
+    echo "FAIL: 7e. the loop took ${took}s for a 3s deadline"; FAIL=1
+fi
+
+curl() { return 7; }
+: > "$LD_LOGS/cardano-bp.log"
+if out="$(gsm_wait 0 1 dugite-relay cardano-bp)"; then got=pass; else got=fail; fi
+expect_word "7f. nothing readable, deadline already past" "$got" fail
+case "$out" in
+    *"dugite-relay GSM state could not be read"*"cardano-bp GSM state could not be read"*)
+        echo "ok:   7g. both are reported as unread" ;;
+    *) echo "FAIL: 7g. $out"; FAIL=1 ;;
+esac
+unset -f curl
 
 if [ "$FAIL" = 0 ]; then
     echo "ALL PASS"

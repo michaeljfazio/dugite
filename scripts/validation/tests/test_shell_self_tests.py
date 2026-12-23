@@ -13,3 +13,22 @@ def test_rewards_round_checks() -> None:
     result = subprocess.run(["bash", str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("ok:") == 25
+
+
+def run_self_test(name: str) -> str:
+    script = REPO / "testnet/local-devnet/lib" / name
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_genesis_gsm_check() -> None:
+    assert run_self_test("test-gsm-check.sh").count("ALL PASS") == 1
+
+
+def test_genesis_oracle_pin() -> None:
+    assert run_self_test("test-oracle-pin.sh").count("ALL PASS") == 1
+
+
+def test_tip_parity_rule() -> None:
+    assert run_self_test("test-tip-parity.sh").count("ALL PASS") == 1
