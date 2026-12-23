@@ -132,6 +132,10 @@ const END_OF_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(
 /// Subscribe protocol channels before calling `run()`. Once running, the mux
 /// spawns ingress and egress tasks and blocks until the bearer is closed or
 /// an error occurs.
+/// How long [`Mux::close_token`] gives the queued messages to reach the bearer
+/// before the connection ends without them (the peer may not be reading).
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct Mux<B: Bearer> {
     /// The underlying transport (TCP or Unix socket).
     bearer: Option<B>,
@@ -151,6 +155,7 @@ pub struct Mux<B: Bearer> {
     handle_senders: HashMap<(u16, Direction), (SwappableSender, usize, Arc<AtomicUsize>)>,
     /// See [`Mux::first_write`].
     first_write: CancellationToken,
+    close: CancellationToken,
 }
 
 impl<B: Bearer> Mux<B> {
@@ -169,6 +174,7 @@ impl<B: Bearer> Mux<B> {
             ingress_routes: HashMap::new(),
             handle_senders: HashMap::new(),
             first_write: CancellationToken::new(),
+            close: CancellationToken::new(),
         }
     }
 
@@ -179,6 +185,13 @@ impl<B: Bearer> Mux<B> {
     /// for this so that its handshake reply, the first thing it writes, is sent.
     pub fn first_write(&self) -> CancellationToken {
         self.first_write.clone()
+    }
+
+    /// Cancelling this ends [`Self::run`]: what the channels have already
+    /// queued is written first (for at most [`CLOSE_GRACE`]), and the bearer
+    /// is then dropped.
+    pub fn close_token(&self) -> CancellationToken {
+        self.close.clone()
     }
 
     /// Take the re-subscription handle for use by the lifecycle manager.
@@ -339,7 +352,9 @@ impl<B: Bearer> Mux<B> {
         });
 
         // Egress task: sends SDU frames via the write channel
-        let egress_task = egress::EgressTask::new(egress_rx, sdu_size, batch_size);
+        let close = self.close.clone();
+        let egress_task =
+            egress::EgressTask::new(egress_rx, sdu_size, batch_size).with_close(close.clone());
         let egress_handle = tokio::spawn(async move {
             egress_task
                 .run(move |data: &[u8]| {
@@ -430,7 +445,17 @@ impl<B: Bearer> Mux<B> {
             // abort the rest.
             _ = &mut reader_handle => (Ok(()), true),
             _ = &mut writer_handle => (Ok(()), false),
+            // A peer that stops reading must not hold a closed connection open.
+            () = async {
+                close.cancelled().await;
+                tokio::time::sleep(CLOSE_GRACE).await;
+            } => (Ok(()), false),
         };
+        // Asked to close: the egress task has handed everything it had to the
+        // writer, which ends once it has written it.
+        if close.is_cancelled() && !writer_handle.is_finished() {
+            let _ = tokio::time::timeout(CLOSE_GRACE, &mut writer_handle).await;
+        }
         // A peer may close its sending side right after its proposal and still
         // read our answer.
         if end_of_stream && !self.is_initiator {
@@ -492,6 +517,25 @@ mod tests {
         // Verify the channel properties
         assert_eq!(ch.protocol_id(), 2);
         assert_eq!(ch.direction(), Direction::InitiatorDir);
+    }
+
+    /// A closed mux ends within [`CLOSE_GRACE`] even when the peer has stopped
+    /// reading and the queued bytes can never be written.
+    #[tokio::test]
+    async fn closing_does_not_wait_for_a_peer_that_stopped_reading() {
+        let (ours, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut mux = Mux::new(crate::bearer::unix::UnixBearer::new(ours), true);
+        let channel = mux.subscribe(7, Direction::InitiatorDir, 65536);
+        let close = mux.close_token();
+        let run = tokio::spawn(mux.run());
+        // Far more than a socket buffer holds.
+        channel.send(vec![0; 4 * 1024 * 1024]).await.unwrap();
+        close.cancel();
+        tokio::time::timeout(CLOSE_GRACE * 5, run)
+            .await
+            .expect("the mux ended")
+            .expect("the mux task")
+            .expect("a close is not an error");
     }
 
     #[tokio::test]

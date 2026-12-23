@@ -6762,7 +6762,10 @@ pub(crate) mod tests {
             "chainsync task must report failure to peer manager when bearer closes"
         );
         // Drain the spawned task; it should already be finishing.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
     }
 
     /// When the task is cancelled (graceful shutdown), failure must NOT be
@@ -6779,7 +6782,10 @@ pub(crate) mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel(); // pre-cancel before the task runs
         let handle = tokio::spawn(task(channel, cancel));
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
         // No failure should be reported.
         match peer_failure_rx.try_recv() {
             Err(mpsc::error::TryRecvError::Empty) => { /* expected */ }
@@ -7719,7 +7725,10 @@ pub(crate) mod tests {
             .map(|f| f.map(|(a, _)| a) == Some(addr))
             .unwrap_or(false);
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
         dropped
     }
 
@@ -8025,7 +8034,10 @@ pub(crate) mod tests {
         /// Cancel the client and wait for it to end.
         pub(crate) async fn end(self) {
             self.cancel.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.handle).await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), self.handle)
+                .await
+                .expect("the task ended when asked")
+                .expect("the task did not panic");
         }
     }
 
@@ -9489,7 +9501,10 @@ mod forecast_horizon_intake_tests {
             }
         }
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
         server.abort();
         last
     }
@@ -9685,7 +9700,10 @@ mod byron_intake_tests {
             }
         }
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ended when asked")
+            .expect("the task did not panic");
         server.abort();
         slots
     }

@@ -57,8 +57,9 @@ pub struct N2CClient {
     pub tx_monitor_channel: MuxChannel,
     /// LocalChainSync channel (protocol 5).
     pub chain_sync_channel: MuxChannel,
-    /// Mux task handle -- kept alive to sustain the connection.
-    _mux_handle: tokio::task::JoinHandle<Result<(), crate::error::MuxError>>,
+    /// Ends the connection task when the client is dropped, after what the
+    /// channels have queued (`MsgRelease`, `MsgDone`) has been written.
+    _close_on_drop: tokio_util::sync::DropGuard,
     /// The node's current era index, as `GetCurrentEra` last reported it.
     /// Every `QueryIfCurrent` is built in this era (see [`Self::block_query`]).
     block_query_era: Option<u8>,
@@ -102,8 +103,9 @@ impl N2CClient {
         let tx_monitor_channel = mux.subscribe(9, Direction::InitiatorDir, 65536);
         let chain_sync_channel = mux.subscribe(5, Direction::InitiatorDir, 4_194_304);
 
-        // Start the mux
-        let mux_handle = tokio::spawn(async move { mux.run().await });
+        // Start the mux. Dropping the guard ends it, on a handshake failure too.
+        let close_on_drop = mux.close_token().drop_guard();
+        tokio::spawn(async move { mux.run().await });
 
         // Run N2C handshake with the provided network magic
         let our_data = crate::handshake::n2c::N2CVersionData::new(network_magic);
@@ -118,7 +120,7 @@ impl N2CClient {
             tx_submission_channel,
             tx_monitor_channel,
             chain_sync_channel,
-            _mux_handle: mux_handle,
+            _close_on_drop: close_on_drop,
             block_query_era: None,
             acquired: false,
         })
@@ -2552,6 +2554,68 @@ fn decode_txin(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A node that accepts one connection, answers the handshake for `magic` and
+    /// returns every LocalStateQuery message it got before the connection ended.
+    async fn serve_until_closed(listener: tokio::net::UnixListener, magic: u64) -> Vec<Vec<u8>> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut mux = crate::mux::Mux::new(UnixBearer::new(stream), false);
+        let mut hs = mux.subscribe(0, crate::mux::Direction::ResponderDir, 65536);
+        let mut sq = mux.subscribe(7, crate::mux::Direction::ResponderDir, 65536);
+        let mux_task = tokio::spawn(mux.run());
+        let version = crate::handshake::n2c::N2CVersionData::new(magic);
+        let mut got = Vec::new();
+        if crate::handshake::run_n2c_handshake_server(&mut hs, &version)
+            .await
+            .is_ok()
+        {
+            while let Ok(msg) = sq.recv().await {
+                got.push(msg);
+            }
+        } else {
+            // The refusal is queued: wait for the client to end the connection.
+            while sq.recv().await.is_ok() {}
+        }
+        mux_task.abort();
+        got
+    }
+
+    async fn ended(server: tokio::task::JoinHandle<Vec<Vec<u8>>>) -> Vec<Vec<u8>> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the server saw the connection end")
+            .expect("the server task")
+    }
+
+    /// Dropping the client ends the connection, and what it sent just before is
+    /// still delivered.
+    #[tokio::test]
+    async fn dropping_the_client_ends_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("node.socket");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(serve_until_closed(listener, 2));
+        let mut client = N2CClient::connect(&socket, 2).await.unwrap();
+        client.release().await.unwrap();
+        client.done().await.unwrap();
+        drop(client);
+        // `[5]` is MsgRelease, `[7]` MsgDone.
+        assert_eq!(
+            ended(server).await,
+            vec![vec![0x81, 0x05], vec![0x81, 0x07]]
+        );
+    }
+
+    /// A refused handshake leaves no connection behind.
+    #[tokio::test]
+    async fn a_refused_handshake_ends_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("node.socket");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(serve_until_closed(listener, 2));
+        assert!(N2CClient::connect(&socket, 1).await.is_err());
+        assert!(ended(server).await.is_empty());
+    }
+
     use super::*;
 
     /// #1070: `dugite-cli query ledger-state` sent Shelley tag 4
