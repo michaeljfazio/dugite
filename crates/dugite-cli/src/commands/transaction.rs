@@ -4,6 +4,7 @@ use super::envelope::NodeNetwork;
 use super::min_fee::{Measured, Parameters};
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
+use super::tx_file::{read_signature, write_envelope, TxFile};
 use super::tx_outs::{Datum, TxOut, TxOuts};
 use super::{key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
@@ -48,7 +49,7 @@ struct BuildArgs {
     /// When omitted and `--socket-path` is set the fee is computed
     /// automatically from protocol parameters (auto-balance mode).
     /// Without `--socket-path` it is required.
-    #[arg(long, value_parser = whole_number)]
+    #[arg(long, value_parser = digits)]
     fee: Option<u64>,
     /// Time-to-live (slot number)
     #[arg(long, visible_alias = "invalid-hereafter", value_parser = whole_number)]
@@ -115,7 +116,7 @@ struct BuildArgs {
     /// taken from the node instead.
     #[arg(long, value_name = "FILEPATH")]
     protocol_params_file: Option<PathBuf>,
-    /// Output file for the transaction body
+    /// Output file for the transaction, which has no signatures yet
     #[arg(long)]
     out_file: PathBuf,
     // ── Node connection args (used for auto-balance) ──────────────────────────
@@ -146,8 +147,8 @@ enum TxSubcommand {
     BuildRaw(BuildArgs),
     /// Sign a transaction
     Sign {
-        /// Transaction file to sign
-        #[arg(long)]
+        /// Transaction file to sign. The signatures that it has stay in it
+        #[arg(long, visible_alias = "tx-file")]
         tx_body_file: PathBuf,
         /// Signing key files
         #[arg(long, num_args = 1..)]
@@ -171,7 +172,7 @@ enum TxSubcommand {
     #[command(name = "txid")]
     Txid {
         /// Transaction file
-        #[arg(long)]
+        #[arg(long, visible_alias = "tx-body-file")]
         tx_file: PathBuf,
     },
     /// Calculate the minimum fee for a transaction
@@ -435,6 +436,14 @@ fn output_value(output: &ParsedTxOutput) -> Result<Value> {
     Ok(value)
 }
 
+/// The number of `--fee`: only digits, as in cardano-cli.
+fn digits(s: &str) -> Result<u64, String> {
+    if !s.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("'{s}' is not a number of digits only"));
+    }
+    whole_number(s)
+}
+
 /// A number as cardano-cli reads it: digits, without a sign.
 fn whole_number(s: &str) -> Result<u64, String> {
     let digits = s.trim();
@@ -468,7 +477,7 @@ fn whole_number(s: &str) -> Result<u64, String> {
 
 /// Write `tag(258)` and a `variableListLenEncoding` list of pre-encoded
 /// elements: a definite array up to 23 elements, `9f .. ff` above.
-fn write_tagged_set(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
+pub(super) fn write_tagged_set(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
     buf.extend_from_slice(&[0xd9, 0x01, 0x02]);
     write_var_len_list(buf, elems);
 }
@@ -545,7 +554,7 @@ fn write_tx_in_set(buf: &mut Vec<u8>, inputs: &[(Hash32, u32)]) {
 /// key), then by the signature's hash. Two witnesses by one key on one body
 /// are the same witness (Ed25519 signing is deterministic), so the second is
 /// a duplicate and the `Set` drops it.
-fn write_vkey_witness_set(buf: &mut Vec<u8>, witnesses: &[(Vec<u8>, Vec<u8>)]) {
+pub(super) fn write_vkey_witness_set(buf: &mut Vec<u8>, witnesses: &[(Vec<u8>, Vec<u8>)]) {
     let mut keyed: Vec<(Hash28, &[u8], Vec<u8>)> = witnesses
         .iter()
         .map(|(vk, sig)| {
@@ -566,32 +575,6 @@ fn write_vkey_witness_set(buf: &mut Vec<u8>, witnesses: &[(Vec<u8>, Vec<u8>)]) {
     keyed.dedup_by(|a, b| a.2 == b.2);
     let elems: Vec<Vec<u8>> = keyed.into_iter().map(|(_, _, b)| b).collect();
     write_tagged_set(buf, &elems);
-}
-
-/// The signed transaction's witness set: vkey witnesses (key 0) followed by
-/// the Plutus entries `build-raw` stored, already in ledger key order.
-///
-/// cardano-ledger rev 95b369053fd3,
-/// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L535-549 writes the
-/// keys in the order 0, 2, 1, 3, 6, 7, 8, 4, 5, and leaves out an empty field
-/// (`Omit null`): an empty key 0 does not decode in Conway.
-fn build_witness_set_cbor(
-    vkey_witnesses: &[(Vec<u8>, Vec<u8>)],
-    plutus_entries: &[(u32, Vec<u8>)],
-) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let keys = u64::from(!vkey_witnesses.is_empty()) + plutus_entries.len() as u64;
-    minicbor::Encoder::new(&mut buf)
-        .map(keys)
-        .expect("infallible");
-    if !vkey_witnesses.is_empty() {
-        buf.extend(dugite_serialization::encode_uint(0));
-        write_vkey_witness_set(&mut buf, vkey_witnesses);
-    }
-    for (_, entry) in plutus_entries {
-        buf.extend_from_slice(entry);
-    }
-    buf
 }
 
 /// An output as it is in the transaction body.
@@ -902,9 +885,13 @@ fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
     let mut entries = Vec::new();
     for (policy, mut assets) in policy_map {
         assets.retain(|_, quantity| *quantity != 0);
-        if !assets.is_empty() {
-            entries.push((policy, assets.into_iter().collect()));
+        if assets.is_empty() {
+            bail!(
+                "--mint: every quantity of the policy {} is or adds up to 0",
+                hex::encode(policy)
+            );
         }
+        entries.push((policy, assets.into_iter().collect()));
     }
     Ok(entries)
 }
@@ -1783,29 +1770,8 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     let tx_body_cbor = body(&outputs, fee)?;
 
-    // Write as text envelope (cardano-cli compatible format)
-    let mut envelope = serde_json::json!({
-        "type": "TxBodyConway",
-        "description": "Transaction Body",
-        "cborHex": hex::encode(&tx_body_cbor)
-    });
-
-    // Include auxiliary data if present (for sign/assemble to embed in tx)
-    if let Some(ref aux) = auxiliary_data {
-        envelope["auxiliaryDataCborHex"] = serde_json::Value::String(hex::encode(aux));
-    }
-
-    // Include Plutus witness set CBOR when script witnesses are present.
-    // This non-standard field lets `transaction sign` and `transaction assemble`
-    // embed the Plutus witnesses alongside the vkey witnesses in the signed tx,
-    // without requiring the user to re-supply the script files at sign time.
-    if !script_witnesses.is_empty() {
-        let plutus_ws_cbor = build_plutus_witness_set_cbor(&script_witnesses);
-        envelope["plutusWitnessesCborHex"] =
-            serde_json::Value::String(hex::encode(&plutus_ws_cbor));
-    }
-
-    std::fs::write(&out_file, serde_json::to_string_pretty(&envelope)?)?;
+    let witnesses = build_plutus_witness_set_cbor(&script_witnesses);
+    TxFile::new(tx_body_cbor, &witnesses, auxiliary_data)?.write(&out_file)?;
     println!("Transaction body written to: {}", out_file.display());
 
     Ok(())
@@ -1829,86 +1795,15 @@ impl TransactionCmd {
                 signing_key_file,
                 out_file,
             } => {
-                // Read the tx body envelope
-                let content = std::fs::read_to_string(&tx_body_file)?;
-                let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let tx_body_hex = envelope["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in tx body file"))?;
-                let tx_body_cbor = hex::decode(tx_body_hex)?;
-
-                // Hash the transaction body
-                let tx_hash = dugite_crypto::signing::hash_transaction(&tx_body_cbor);
-
-                // Sign with each key
-                let mut witnesses = Vec::new();
+                let mut tx = TxFile::read(&tx_body_file)?;
+                let tx_hash = dugite_crypto::signing::hash_transaction(&tx.body);
                 for path in &signing_key_file {
                     let (_, sk) = key_file::read_signing_key(path, key_file::SIGNING_TYPES)?;
                     let vk = sk.verification_key();
                     let signature = sk.sign(tx_hash.as_bytes());
-
-                    witnesses.push((vk.to_bytes().to_vec(), signature));
+                    tx.signatures.push((vk.to_bytes().to_vec(), signature));
                 }
-
-                // Build the witness set map.
-                //
-                // The witness set is a CBOR map with these optional keys:
-                //   0 → vkey witnesses    (left out when there is none)
-                //   3 → PlutusV1 scripts  \
-                //   4 → datums             > from plutusWitnessesCborHex in the
-                //   5 → redeemers          > tx body envelope (if any)
-                //   6 → PlutusV2 scripts  /
-                //   7 → PlutusV3 scripts  /
-                //
-                // When the tx body envelope contains a `plutusWitnessesCborHex`
-                // field we decode the embedded map and merge its keys into the
-                // witness set produced here.
-                let plutus_ws_hex = envelope
-                    .get("plutusWitnessesCborHex")
-                    .and_then(|v| v.as_str());
-
-                // Collect Plutus witness-set keys from the pre-built map (if any)
-                // so we can count how many witness-set keys we need in total.
-                let plutus_entries = collect_plutus_witness_entries(plutus_ws_hex)?;
-
-                // Witness set map: key 0 = vkey witnesses + any Plutus keys
-                let witness_buf = build_witness_set_cbor(&witnesses, &plutus_entries);
-
-                // Build complete signed tx: [body, witness_set, true, null]
-                let mut final_buf = Vec::new();
-                let mut fenc = minicbor::Encoder::new(&mut final_buf);
-                fenc.array(4)?;
-                // Embed raw body CBOR
-                final_buf.extend_from_slice(&tx_body_cbor);
-                // Embed witness set
-                final_buf.extend_from_slice(&witness_buf);
-                // is_valid = true
-                let mut tail = Vec::new();
-                let mut tenc = minicbor::Encoder::new(&mut tail);
-                tenc.bool(true)?;
-                final_buf.extend_from_slice(&tail);
-
-                // auxiliary_data: include if present in tx body envelope, otherwise null
-                if let Some(aux_hex) = envelope
-                    .get("auxiliaryDataCborHex")
-                    .and_then(|v| v.as_str())
-                {
-                    let aux_cbor = hex::decode(aux_hex)?;
-                    final_buf.extend_from_slice(&aux_cbor);
-                } else {
-                    let mut null_buf = Vec::new();
-                    let mut nenc = minicbor::Encoder::new(&mut null_buf);
-                    nenc.null()?;
-                    final_buf.extend_from_slice(&null_buf);
-                }
-
-                let signed_envelope = serde_json::json!({
-                    "type": "Tx ConwayEra",
-                    "description": "Signed Transaction",
-                    "cborHex": hex::encode(&final_buf)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&signed_envelope)?)?;
+                tx.write(&out_file)?;
                 println!("Signed transaction written to: {}", out_file.display());
                 println!("Transaction hash: {tx_hash}");
                 Ok(())
@@ -1952,27 +1847,8 @@ impl TransactionCmd {
                 Ok(())
             }
             TxSubcommand::Txid { tx_file } => {
-                let content = std::fs::read_to_string(&tx_file)?;
-                let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = envelope["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in tx file"))?;
-                let cbor_bytes = hex::decode(cbor_hex)?;
-
-                // If it's a signed tx [body, witnesses, valid, aux], we need just the body
-                // For a tx body file, the whole thing is the body
-                let tx_type = envelope["type"].as_str().unwrap_or("");
-                let body_cbor = if tx_type.contains("Tx ") || tx_type.contains("Signed") {
-                    // Signed tx - extract body from the array
-                    // For simplicity, hash the whole body portion
-                    // The body is the first element of the CBOR array
-                    extract_tx_body(&cbor_bytes)?
-                } else {
-                    cbor_bytes
-                };
-
-                let hash = dugite_crypto::signing::hash_transaction(&body_cbor);
-                println!("{hash}");
+                let body = TxFile::read(&tx_file)?.body;
+                println!("{}", dugite_crypto::signing::hash_transaction(&body));
                 Ok(())
             }
             TxSubcommand::CalculateMinFee {
@@ -2230,14 +2106,8 @@ impl TransactionCmd {
                 signing_key_file,
                 out_file,
             } => {
-                let content = std::fs::read_to_string(&tx_body_file)?;
-                let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = envelope["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex"))?;
-                let body_cbor = hex::decode(cbor_hex)?;
-
-                let hash = dugite_crypto::signing::hash_transaction(&body_cbor);
+                let tx = TxFile::read(&tx_body_file)?;
+                let hash = dugite_crypto::signing::hash_transaction(&tx.body);
                 let hash_bytes = hash.to_vec();
 
                 let (_, sk) =
@@ -2252,12 +2122,12 @@ impl TransactionCmd {
                 enc.bytes(&vk.to_bytes())?;
                 enc.bytes(&signature)?;
 
-                let witness_env = serde_json::json!({
-                    "type": "TxWitness ConwayEra",
-                    "description": "",
-                    "cborHex": hex::encode(&witness_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&witness_env)?)?;
+                write_envelope(
+                    &out_file,
+                    "TxWitness ConwayEra",
+                    "Key Witness ShelleyEra",
+                    &witness_cbor,
+                )?;
                 println!("Witness written to: {}", out_file.display());
                 Ok(())
             }
@@ -2266,70 +2136,20 @@ impl TransactionCmd {
                 witness_file,
                 out_file,
             } => {
-                let body_content = std::fs::read_to_string(&tx_body_file)?;
-                let body_env: serde_json::Value = serde_json::from_str(&body_content)?;
-                let body_cbor_hex = body_env["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in tx body"))?;
-                let body_cbor = hex::decode(body_cbor_hex)?;
-
-                // Collect all witnesses
-                let mut vkey_witnesses: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                for wf in &witness_file {
-                    let w_content = std::fs::read_to_string(wf)?;
-                    let w_env: serde_json::Value = serde_json::from_str(&w_content)?;
-                    let w_cbor_hex = w_env["cborHex"]
+                let mut tx = TxFile::read(&tx_body_file)?;
+                for path in &witness_file {
+                    let content = std::fs::read_to_string(path)?;
+                    let envelope: serde_json::Value = serde_json::from_str(&content)?;
+                    let cbor = envelope["cborHex"]
                         .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in witness"))?;
-                    let w_cbor = hex::decode(w_cbor_hex)?;
-
-                    let mut decoder = minicbor::Decoder::new(&w_cbor);
-                    let _ = decoder.array()?;
-                    let vkey = decoder.bytes()?.to_vec();
-                    let sig = decoder.bytes()?.to_vec();
-                    vkey_witnesses.push((vkey, sig));
+                        .context("Missing cborHex in witness")?;
+                    let signature = read_signature(&hex::decode(cbor)?)
+                        .with_context(|| format!("no key witness in {}", path.display()))?;
+                    tx.signatures.push(signature);
                 }
+                tx.write(&out_file)?;
 
-                // Collect Plutus witness entries stored in the body envelope
-                let plutus_ws_hex = body_env
-                    .get("plutusWitnessesCborHex")
-                    .and_then(|v| v.as_str());
-                let plutus_entries = collect_plutus_witness_entries(plutus_ws_hex)?;
-
-                // Build signed tx: [body, witness_set, true, null]
-                let mut tx_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut tx_cbor);
-                enc.array(4)?;
-                // Write body as raw CBOR
-                tx_cbor.extend_from_slice(&body_cbor);
-                // Witness set: {0: set of [vkey, sig], <plutus keys...>}
-                let ws_buf = build_witness_set_cbor(&vkey_witnesses, &plutus_entries);
-                tx_cbor.extend_from_slice(&ws_buf);
-                // is_valid: true
-                let mut valid_buf = Vec::new();
-                minicbor::Encoder::new(&mut valid_buf).bool(true)?;
-                tx_cbor.extend_from_slice(&valid_buf);
-                // auxiliary_data: include if present in tx body envelope, otherwise null
-                if let Some(aux_hex) = body_env
-                    .get("auxiliaryDataCborHex")
-                    .and_then(|v| v.as_str())
-                {
-                    let aux_cbor = hex::decode(aux_hex)?;
-                    tx_cbor.extend_from_slice(&aux_cbor);
-                } else {
-                    let mut null_buf = Vec::new();
-                    minicbor::Encoder::new(&mut null_buf).null()?;
-                    tx_cbor.extend_from_slice(&null_buf);
-                }
-
-                let tx_env = serde_json::json!({
-                    "type": "Tx ConwayEra",
-                    "description": "",
-                    "cborHex": hex::encode(&tx_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&tx_env)?)?;
-
-                let hash = dugite_crypto::signing::hash_transaction(&body_cbor);
+                let hash = dugite_crypto::signing::hash_transaction(&tx.body);
                 println!("Signed transaction assembled.");
                 println!("Transaction ID: {hash}");
                 println!("Output: {}", out_file.display());
@@ -2355,49 +2175,6 @@ impl TransactionCmd {
             }
         }
     }
-}
-
-/// Decode a Plutus witness-set map from a hex-encoded CBOR string and return
-/// the individual map entries as `(key, raw_cbor_key_and_value)` pairs.
-///
-/// This is used by `transaction sign` and `transaction assemble` to merge
-/// Plutus witness-set keys (3–7) from the `plutusWitnessesCborHex` field in
-/// the tx body envelope into the final signed transaction's witness set.
-///
-/// Returning raw CBOR bytes for each entry (key + value as a contiguous slice)
-/// lets us inject them verbatim into the new map without re-encoding, which
-/// preserves the byte-exact encoding needed for the script data hash to match.
-fn collect_plutus_witness_entries(plutus_ws_hex: Option<&str>) -> Result<Vec<(u32, Vec<u8>)>> {
-    let hex = match plutus_ws_hex {
-        None => return Ok(Vec::new()),
-        Some("") => return Ok(Vec::new()),
-        Some(h) => h,
-    };
-
-    let cbor = hex::decode(hex)
-        .map_err(|e| anyhow::anyhow!("Invalid hex in plutusWitnessesCborHex: {e}"))?;
-
-    let mut dec = minicbor::Decoder::new(&cbor);
-    let map_len = dec
-        .map()
-        .map_err(|e| anyhow::anyhow!("Plutus witness set is not a CBOR map: {e}"))?
-        .unwrap_or(0) as usize;
-
-    let mut entries = Vec::with_capacity(map_len);
-    for _ in 0..map_len {
-        // Record the byte range that covers the key+value pair so we can
-        // inject both as a single raw slice into the merged witness set.
-        let entry_start = dec.position();
-        let key = dec
-            .u32()
-            .map_err(|e| anyhow::anyhow!("Plutus witness map key is not a uint: {e}"))?;
-        dec.skip()
-            .map_err(|e| anyhow::anyhow!("Cannot skip Plutus witness map value: {e}"))?;
-        let entry_end = dec.position();
-        entries.push((key, cbor[entry_start..entry_end].to_vec()));
-    }
-
-    Ok(entries)
 }
 
 /// Extract the transaction body CBOR from a signed transaction
@@ -3035,13 +2812,10 @@ mod tests {
         // values straight out of the witness-set CBOR the CLI emits, then append
         // the language views, and confirm the hash matches.
         let ws_cbor = build_plutus_witness_set_cbor(&witnesses);
-        let entries = collect_plutus_witness_entries(Some(&hex::encode(&ws_cbor)))
-            .expect("witness set must parse");
+        let entries = super::super::min_fee::entries(&ws_cbor).expect("witness set must parse");
         let mut redeemers_from_ws = None;
         let mut datums_from_ws = None;
-        for (key, entry) in &entries {
-            // `entry` is the raw key+value CBOR; strip the 1-byte uint key.
-            let value = &entry[1..];
+        for (key, value) in &entries {
             match key {
                 4 => datums_from_ws = Some(value.to_vec()),
                 5 => redeemers_from_ws = Some(value.to_vec()),
@@ -3114,18 +2888,6 @@ mod tests {
             map_len >= 3,
             "Witness set must have at least 3 keys (datums, redeemers, v2 scripts)"
         );
-    }
-
-    #[test]
-    fn test_collect_plutus_witness_entries_none() {
-        let entries = collect_plutus_witness_entries(None).unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn test_collect_plutus_witness_entries_empty_string() {
-        let entries = collect_plutus_witness_entries(Some("")).unwrap();
-        assert!(entries.is_empty());
     }
 
     #[test]

@@ -2,15 +2,15 @@
 //! did with the same files: `fixtures/key_types/cardano-cli-11.7.json`.
 //!
 //! In the arguments `KEY` is the file under test, `OUT` the output file, `CTR` an issue counter of
-//! the cold key, `TX` a transaction body; a key type stands for the file with a key of that type.
+//! the cold key, `TX` a transaction that nobody has signed; a key type stands for the file with a key of that type.
 
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-/// The body that cardano-cli signed.
-const TX_BODY: &str =
-    "a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201";
+/// The transaction that cardano-cli signed.
+const TX: &str =
+    "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a0f5f6";
 
 /// Keys that cardano-cli can sign with, or derive the public key of, and dugite-cli cannot; and
 /// Byron keys, of which cardano-cli makes a Byron address.
@@ -34,12 +34,8 @@ fn unsupported(command: &str, kind: &str) -> bool {
 
 /// The output is a different one for a reason that has nothing to do with the key.
 fn output_differs(command: &str) -> bool {
-    [
-        "pool registration", // the owners are a tagged set in cardano-cli's
-        "transaction sign",  // the witnesses are a tagged set in cardano-cli's
-    ]
-    .iter()
-    .any(|prefix| command.starts_with(prefix))
+    // The owners are a tagged set in cardano-cli's.
+    command.starts_with("pool registration")
 }
 
 fn envelope(kind: &str, cbor_hex: &str) -> String {
@@ -100,7 +96,7 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
         ),
     )
     .unwrap();
-    std::fs::write(dir.path().join("TX"), envelope("TxUnsignedConway", TX_BODY)).unwrap();
+    std::fs::write(dir.path().join("TX"), envelope("Tx ConwayEra", TX)).unwrap();
 
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let threads: Vec<_> = commands

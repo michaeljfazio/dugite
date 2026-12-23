@@ -69,7 +69,7 @@ fn build_raw(era: &[&str], args: &[String], out: &Path) -> String {
     a.extend(["--tx-out", TX_OUT, "--fee", "200000"]);
     a.extend(["--out-file", out.to_str().unwrap()]);
     dugite(&a);
-    cbor_hex(out)
+    tx_part(&cbor_hex(out), 0)
 }
 
 fn cbor_hex(file: &Path) -> String {

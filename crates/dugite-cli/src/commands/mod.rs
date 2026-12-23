@@ -32,6 +32,7 @@ pub mod stake_pool;
 pub mod sub_transaction;
 pub mod text_view;
 pub mod transaction;
+mod tx_file;
 mod tx_ins;
 pub mod tx_metadata;
 mod tx_outs;
