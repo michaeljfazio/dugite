@@ -157,7 +157,7 @@ As in cardano-node, every `SIGHUP` re-reads the three credential files from the 
 
 To demote a producer, move, rename or delete one of the files, send `SIGHUP`, and wait for `block forging is disabled` in the log. From that line on the node runs no leadership check and forges no block, one in progress included. To promote a standby, put the files in place and send `SIGHUP`. A rotated KES key and certificate are picked up the same way.
 
-`dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot.
+`dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot. The blocks that its own header or ledger rules refused also count in `dugite_forged_blocks_refused_total`, apart from the headers of peers.
 
 An optional fourth flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
 
@@ -241,7 +241,58 @@ dugite-cli query kes-period-info \
 
 Run it against a node that is in sync: the answer is relative to the node's tip.
 
-Plan the rotation about two weeks before the expiry period. Missing it is not a soft failure: once the current KES period reaches `startPeriod + 62`, the node can no longer sign headers and the pool silently stops producing blocks.
+Plan the rotation about two weeks before the expiry period. Missing it is not a soft failure: once the current KES period reaches `startPeriod + 62`, the node can no longer sign headers and the pool stops producing blocks.
+
+### What the node tells you
+
+A node with forging keys exports the KES periods while it runs, also while it is syncing:
+
+| Metric | Meaning |
+|---|---|
+| `dugite_kes_current_period` | The KES period of the current slot |
+| `dugite_kes_remaining_periods` | Periods until the key expires, the current one included. 0 means that no block is forged |
+| `dugite_opcert_start_kes_period` | The period the operational certificate starts in |
+| `dugite_opcert_expiry_kes_period` | The first period in which the key signs nothing |
+
+With `--compat-metrics` the same four are exported under cardano-node's names (`cardano_node_metrics_remainingKESPeriods_int` and so on). A relay exports none of them and is never warned.
+
+The log says the same:
+
+- From 7 periods left on, one `WARN` line when each period begins: `The KES key expires in N KES periods`.
+- One `WARN` line when the last period begins: `The KES key is in its LAST period`.
+- An `ERROR` line (`TraceNodeCannotForge`) every ten minutes while the key has expired, or while the operational certificate is not valid yet (its `--kes-period` is later than the current period). No block is forged in either state.
+
+An example alert rule for Prometheus, a week and a half before the end and again when forging has stopped:
+
+```yaml
+- alert: DugiteKesKeyExpiresSoon
+  expr: dugite_kes_remaining_periods <= 7
+  for: 10m
+  labels:
+    severity: warning
+  annotations:
+    summary: "The KES key of {{ $labels.instance }} expires in {{ $value }} KES periods"
+
+- alert: DugiteKesKeyCannotSign
+  expr: dugite_kes_remaining_periods == 0
+  for: 2m
+  labels:
+    severity: critical
+  annotations:
+    summary: "{{ $labels.instance }} forges no blocks: its KES key has expired or its certificate is not valid yet"
+```
+
+The repository's `config/monitoring/prometheus-alerts.yml` has both.
+
+### A pool that cannot lead
+
+A producer whose pool can lead no slot says so once at `INFO`, with the reason, and again when the reason changes:
+
+- the pool is not registered on this chain (it never was, or it has retired);
+- the pool is registered and has no stake in the epoch's distribution (a delegation counts from the second epoch boundary after it);
+- the ledger has no stake distribution for the epoch yet.
+
+`dugite_leader_checks_total` stands still in that time. When the pool has stake again, one more line says that it can lead.
 
 ### Rotation procedure
 

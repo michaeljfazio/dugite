@@ -615,6 +615,11 @@ pub struct NodeMetrics {
     /// because the ledger was not on the tip of the selected chain.
     pub forge_slots_missed_total: AtomicU64,
     pub forge_failures: AtomicU64,
+    /// Blocks of our own that our own header or ledger rules refused
+    /// (`TraceForgedInvalidBlock`): a defect of this node, or of its keys.
+    pub forged_blocks_refused: AtomicU64,
+    /// The KES periods of the forging key. Empty on a node that forges nothing.
+    pub kes: KesGauges,
     pub blocks_announced: AtomicU64,
     /// Forged blocks that lost a race to incoming blocks and were NOT adopted
     /// as the selected-chain tip. These blocks are stored as fork blocks in
@@ -1013,6 +1018,8 @@ impl NodeMetrics {
             forge_check_delay: LastAndMax::default(),
             forge_slots_missed_total: AtomicU64::new(0),
             forge_failures: AtomicU64::new(0),
+            forged_blocks_refused: AtomicU64::new(0),
+            kes: KesGauges::default(),
             blocks_announced: AtomicU64::new(0),
             forge_race_lost: AtomicU64::new(0),
             forge_deferred: AtomicU64::new(0),
@@ -2068,6 +2075,11 @@ impl NodeMetrics {
                 &self.forge_failures,
             ),
             (
+                "dugite_forged_blocks_refused_total",
+                "Blocks of our own that our own header or ledger rules refused; must stay 0",
+                &self.forged_blocks_refused,
+            ),
+            (
                 "dugite_blocks_announced_total",
                 "Blocks successfully announced to peers",
                 &self.blocks_announced,
@@ -2917,6 +2929,37 @@ impl NodeMetrics {
              to MAX_BLOCKS_PER_FETCH blocks on a single round-trip)",
         ));
 
+        // The KES periods of the forging key. A node without one exports none of them.
+        let kes = self.kes.get();
+        if let Some(kes) = &kes {
+            for (name, help, value) in [
+                (
+                    "dugite_kes_current_period",
+                    "The KES period of the current slot",
+                    kes.current,
+                ),
+                (
+                    "dugite_kes_remaining_periods",
+                    "KES periods until the forging key expires; 0 when it has, or is not valid yet",
+                    kes.remaining,
+                ),
+                (
+                    "dugite_opcert_start_kes_period",
+                    "The KES period the operational certificate starts in",
+                    kes.start,
+                ),
+                (
+                    "dugite_opcert_expiry_kes_period",
+                    "The first KES period in which the forging key can sign no more",
+                    kes.expiry,
+                ),
+            ] {
+                out.push_str(&format!(
+                    "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+                ));
+            }
+        }
+
         // Current peer RTT gauges (from KeepAlive EWMA, not cumulative histogram).
         let rtt_avg = f64::from_bits(self.peer_rtt_avg_ms.load(Ordering::Relaxed));
         let rtt_min = f64::from_bits(self.peer_rtt_min_ms.load(Ordering::Relaxed));
@@ -3033,6 +3076,22 @@ impl NodeMetrics {
                 "cardano_node_metrics_Forge_forge_adopted_int {}\n",
                 self.blocks_forged.load(Ordering::Relaxed)
             ));
+
+            // The forge state info of cardano-node (ouroboros-consensus 5.5.0.0,
+            // `Tracing/KESInfo.hs` L202-211, four `IntM`), on a block producer only. For a
+            // key that cannot sign, cardano-node gives 0 for the current period and for the
+            // periods left (`Tracing/Consensus.hs` L1646-1662).
+            if let Some(kes) = &kes {
+                let current = if kes.usable() { kes.current } else { 0 };
+                for (name, value) in [
+                    ("operationalCertificateStartKESPeriod", kes.start),
+                    ("operationalCertificateExpiryKESPeriod", kes.expiry),
+                    ("currentKESPeriod", current),
+                    ("remainingKESPeriods", kes.remaining),
+                ] {
+                    out.push_str(&format!("cardano_node_metrics_{name}_int {value}\n"));
+                }
+            }
 
             // density_real — chain density as a fraction in [0, 1].
             //
@@ -3378,6 +3437,68 @@ async fn handle_metrics_connection(
         return;
     }
     let _ = tokio::time::timeout(RESPONSE_TIME, stream.write_all(response.as_bytes())).await;
+}
+
+/// The KES periods of a block producer's key, as cardano-node's forge state info gives
+/// them (ouroboros-consensus 5.5.0.0, `Tracing/KESInfo.hs` L202-211).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KesPeriods {
+    /// The KES period of the slot they were taken in.
+    pub current: u64,
+    /// The period the operational certificate starts in.
+    pub start: u64,
+    /// `start` plus the evolutions a key has: from this period on the key signs nothing.
+    pub expiry: u64,
+    /// `expiry - current`, and 0 where the key cannot sign: from `expiry` on, and before
+    /// `start` (cardano-node gives 0 for both, `Tracing/Consensus.hs` L1646-1662).
+    pub remaining: u64,
+}
+
+impl KesPeriods {
+    /// `None` for a network without KES periods (`slotsPerKESPeriod` 0).
+    pub fn at(
+        slot: u64,
+        slots_per_kes_period: u64,
+        start: u64,
+        max_evolutions: u64,
+    ) -> Option<Self> {
+        let current = slot.checked_div(slots_per_kes_period)?;
+        let expiry = start.saturating_add(max_evolutions);
+        let remaining = if current < start {
+            0
+        } else {
+            expiry.saturating_sub(current)
+        };
+        Some(Self {
+            current,
+            start,
+            expiry,
+            remaining,
+        })
+    }
+
+    /// The key signs in the current period (`InKESRange`, `Protocol/Ledger/HotKey.hs`
+    /// L108-118: `start <= current < expiry`).
+    pub fn usable(&self) -> bool {
+        self.start <= self.current && self.current < self.expiry
+    }
+}
+
+/// [`KesPeriods`] for the metrics endpoint. Empty until a leadership check sets it, and on
+/// a node that has no forging key.
+#[derive(Debug, Default)]
+pub struct KesGauges {
+    periods: std::sync::Mutex<Option<KesPeriods>>,
+}
+
+impl KesGauges {
+    pub fn set(&self, periods: Option<KesPeriods>) {
+        *self.periods.lock().unwrap_or_else(|e| e.into_inner()) = periods;
+    }
+
+    pub fn get(&self) -> Option<KesPeriods> {
+        *self.periods.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Build an HTTP response string for a given raw request line.
@@ -3830,6 +3951,76 @@ mod tests {
             output.contains("dugite_slot_number 100000"),
             "native dugite_slot_number must still be present"
         );
+    }
+
+    /// A relay has no forging key: it exports no KES period under either name. A producer
+    /// exports the four, and under `--compat-metrics` cardano-node's names for them too.
+    #[test]
+    fn test_kes_periods_are_exported_for_a_producer_only() {
+        let docs = include_str!("../../../docs/src/running/monitoring.md");
+        let metrics = NodeMetrics::new();
+        metrics.set_compat_metrics(true);
+        let relay = metrics.to_prometheus();
+        assert!(
+            !relay.contains("dugite_kes_"),
+            "a relay shows no KES period"
+        );
+        assert!(
+            !relay.contains("_kes_period"),
+            "a relay shows no KES period"
+        );
+        assert!(!relay.contains("KESPeriod"), "a relay shows no KES period");
+        assert!(relay.contains("# TYPE dugite_forged_blocks_refused_total counter"));
+        assert!(relay.contains("dugite_forged_blocks_refused_total 0\n"));
+        assert!(docs.contains("`dugite_forged_blocks_refused_total`"));
+
+        // Period 450 of a certificate that starts in 400, with 62 evolutions.
+        let kes = KesPeriods::at(450 * 129_600 + 7, 129_600, 400, 62).expect("periods");
+        metrics.kes.set(Some(kes));
+        let producer = metrics.to_prometheus();
+        for (name, value) in [
+            ("dugite_kes_current_period", 450),
+            ("dugite_kes_remaining_periods", 12),
+            ("dugite_opcert_start_kes_period", 400),
+            ("dugite_opcert_expiry_kes_period", 462),
+        ] {
+            assert!(
+                producer.contains(&format!("# TYPE {name} gauge\n{name} {value}\n")),
+                "{name} is not exported as a gauge of {value}"
+            );
+            assert!(
+                docs.contains(&format!("`{name}`")),
+                "{name} is not documented"
+            );
+        }
+        for line in [
+            "cardano_node_metrics_operationalCertificateStartKESPeriod_int 400\n",
+            "cardano_node_metrics_operationalCertificateExpiryKESPeriod_int 462\n",
+            "cardano_node_metrics_currentKESPeriod_int 450\n",
+            "cardano_node_metrics_remainingKESPeriods_int 12\n",
+        ] {
+            assert!(producer.contains(line), "missing: {line}");
+        }
+
+        // An expired key: cardano-node gives 0 for the current period and the periods left.
+        metrics
+            .kes
+            .set(KesPeriods::at(462 * 129_600, 129_600, 400, 62));
+        let expired = metrics.to_prometheus();
+        assert!(expired.contains("dugite_kes_current_period 462\n"));
+        assert!(expired.contains("dugite_kes_remaining_periods 0\n"));
+        assert!(expired.contains("cardano_node_metrics_currentKESPeriod_int 0\n"));
+        assert!(expired.contains("cardano_node_metrics_remainingKESPeriods_int 0\n"));
+        assert!(expired
+            .contains("cardano_node_metrics_operationalCertificateExpiryKESPeriod_int 462\n"));
+
+        // Without the flag only dugite's own names, and without a key none again.
+        metrics.set_compat_metrics(false);
+        let native = metrics.to_prometheus();
+        assert!(native.contains("dugite_kes_current_period 462\n"));
+        assert!(!native.contains("KESPeriod"));
+        metrics.kes.set(None);
+        assert!(!metrics.to_prometheus().contains("_kes_"));
     }
 
     #[test]

@@ -293,6 +293,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |
 | `dugite_forge_slots_missed_total` | Slots that went by without a leadership check while this node was forging, because it was busy (an epoch boundary, for example) or suspended, or because its ledger was not on the tip of the selected chain. Slots in which no check was due, because forging was off or the chain too far behind, are not counted. cardano-node's `slotsMissed` counts one more for each such gap |
 | `dugite_forge_failures_total` | Blocks that could not be made, or were made and then refused by this node's own checks or not stored. The ERROR log line gives the reason. A producer whose operational certificate has a wrong counter makes one in each slot it leads (`TraceForgedInvalidBlock`) |
+| `dugite_forged_blocks_refused_total` | Blocks this node made and its own header or ledger rules then refused (`TraceForgedInvalidBlock`): a wrong operational certificate counter, for example. They also count in `dugite_forge_failures_total`. Headers and blocks of peers do not count here. Must stay 0 |
 | `dugite_blocks_announced_total` | Blocks successfully announced to peers |
 | `dugite_forge_race_lost_total` | Forged blocks that lost the race to another pool |
 | `dugite_forge_deferred_total` | Forged blocks that were stored but not adopted at once, because the Limit on Eagerness (Genesis mode, while syncing) did not reach them. They lost to no other block |
@@ -415,6 +416,10 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 |--------|-------------|
 | `dugite_uptime_seconds` | Seconds since node startup |
 | `dugite_is_block_producer` | 1 while the node forges, 0 for a relay, a standby, or a producer demoted by SIGHUP |
+| `dugite_kes_current_period` | The KES period of the current slot. This and the three below are shown by a node that has forging keys, from its first leadership check on, also while it is syncing. A relay shows none of them |
+| `dugite_kes_remaining_periods` | KES periods until the forging key expires, the current one included. 0: the key has expired, or the operational certificate is not valid yet, and no block is forged |
+| `dugite_opcert_start_kes_period` | The KES period the operational certificate starts in (`--kes-period` when it was issued) |
+| `dugite_opcert_expiry_kes_period` | The start period plus `maxKESEvolutions`: from this period on the key signs nothing. With `--compat-metrics` the four are also exported under cardano-node's names: `cardano_node_metrics_currentKESPeriod_int`, `cardano_node_metrics_remainingKESPeriods_int`, `cardano_node_metrics_operationalCertificateStartKESPeriod_int` and `cardano_node_metrics_operationalCertificateExpiryKESPeriod_int`. As in cardano-node, the first two of these are 0 for a key that cannot sign |
 | `dugite_disk_available_bytes` / `dugite_disk_used_bytes` / `dugite_disk_total_bytes` | Database volume disk usage |
 | `dugite_mem_resident_bytes` | Resident set size (RSS) in bytes |
 | `dugite_mem_peak_bytes` | Peak RSS in bytes |

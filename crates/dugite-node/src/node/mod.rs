@@ -29,6 +29,7 @@ mod fetched_hashes;
 pub(crate) mod forge_check;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
+pub(crate) mod forge_watch;
 pub(crate) mod forging_control;
 pub(crate) mod startup_probe;
 #[cfg(unix)]
@@ -13991,6 +13992,7 @@ impl Node {
             BlockOutcome::NotConnecting => return self.withdraw_forged_block(block).await,
         };
         self.count_forge_failure();
+        self.count_forged_block_refused();
         error!(
             target: "forge",
             slot = slot.0,
@@ -14009,6 +14011,14 @@ impl Node {
     fn count_forge_failure(&self) {
         self.metrics
             .forge_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A block of our own that our own rules refuse (`TraceForgedInvalidBlock`). The headers
+    /// and blocks of peers have counters of their own.
+    fn count_forged_block_refused(&self) {
+        self.metrics
+            .forged_blocks_refused
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -14123,6 +14133,7 @@ impl Node {
             // can be the honest block re-tagged. (Outside a switch our own
             // block is marked for a wrong era: `remove_own_refused_block`.)
             self.count_forge_failure();
+            self.count_forged_block_refused();
             error!(
                 target: "forge",
                 slot = slot.0,
@@ -14204,6 +14215,7 @@ impl Node {
         let forging = self.forging.clone();
         let Some(session) = forging.begin().await else {
             self.leadership.times.not_due();
+            self.leadership.no_forging_key(&self.metrics);
             return; // forging disabled, or relay-only mode
         };
         let creds = session.credentials();
