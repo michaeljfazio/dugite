@@ -12,6 +12,8 @@ pub mod loe_trim;
 mod praos_fixtures;
 pub mod progress;
 #[cfg(test)]
+mod read_only_tests;
+#[cfg(test)]
 mod test_log;
 #[cfg(test)]
 mod tip_era_tests;

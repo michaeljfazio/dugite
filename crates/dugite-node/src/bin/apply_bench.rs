@@ -558,7 +558,7 @@ fn main() {
         "[apply_bench] Opening ImmutableDB: {}",
         args.immutable_dir.display()
     );
-    let immutable = match ImmutableDB::open(&args.immutable_dir) {
+    let immutable = match ImmutableDB::open_read_only(&args.immutable_dir) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("[apply_bench] ERROR opening ImmutableDB: {e}");

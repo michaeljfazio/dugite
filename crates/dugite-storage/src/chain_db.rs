@@ -255,7 +255,7 @@ pub struct ChainDB {
     /// Exclusive advisory lock on the database directory (issue #929).
     /// Held for the lifetime of this ChainDB; released on drop / process
     /// death. Prevents a second dugite process from interleaving writes.
-    _dir_lock: crate::db_lock::DbDirLock,
+    _dir_lock: Option<crate::db_lock::DbDirLock>,
 }
 
 /// The write lock for a task whose panic does not end the process at once.
@@ -295,7 +295,7 @@ impl Drop for ChangingChainDb<'_> {
 }
 
 impl ChainDB {
-    /// Open or create a ChainDB at the given path using default (in-memory) config.
+    /// Open or create a ChainDB at the given path using the default config.
     ///
     /// Opens ImmutableDB from `<path>/immutable/` for both reading existing
     /// chunk files and writing new ones. VolatileDB starts empty (re-synced
@@ -330,11 +330,13 @@ impl ChainDB {
     /// path enters write mode, which removes the `clean` marker and records the
     /// chunk size; a tool that guessed `k` (there is no genesis file in hand)
     /// would stamp the wrong slots-per-chunk into a database whose correctly
-    /// configured node is then refused at startup. The ImmutableDB is opened
-    /// with [`ImmutableDB::open`], which never writes (#1081).
-    pub fn open_read_only(db_path: &Path, config: &ImmutableConfig) -> Result<Self, ChainDBError> {
-        let dir_lock = crate::db_lock::DbDirLock::acquire(db_path)?;
-        let immutable = ImmutableDB::open_with_config(&db_path.join("immutable"), config)?;
+    /// configured node is then refused at startup (#1081). The ImmutableDB is
+    /// opened with [`ImmutableDB::open_read_only`], which repairs nothing either;
+    /// [`Self::immutable_findings`] says what is damaged. A lock file is used if
+    /// there is one, and not written.
+    pub fn open_read_only(db_path: &Path) -> Result<Self, ChainDBError> {
+        let dir_lock = crate::db_lock::DbDirLock::acquire_existing(db_path)?;
+        let immutable = ImmutableDB::open_read_only(&db_path.join("immutable"))?;
         let immutable_tip = if immutable.total_blocks() > 0 {
             Some((
                 SlotNo(immutable.tip_slot()),
@@ -357,6 +359,11 @@ impl ChainDB {
             half_changed: false,
             _dir_lock: dir_lock,
         })
+    }
+
+    /// See [`ImmutableDB::findings`].
+    pub fn immutable_findings(&self) -> &[String] {
+        self.immutable.findings()
     }
 
     /// Open or create a ChainDB with an explicit ImmutableDB chunk size.
@@ -518,7 +525,7 @@ impl ChainDB {
             loe_view: None,
             open_prune,
             half_changed: false,
-            _dir_lock: dir_lock,
+            _dir_lock: Some(dir_lock),
         })
     }
 

@@ -141,8 +141,10 @@ second one fails fast and names the PID holding the lock.
 
 Two caveats:
 
-- `dugite-node db info` also opens the ChainDB read-write, so it takes the same
-  lock and will fail against a live node. This is by design.
+- `dugite-node db info` takes the same lock and will fail against a live node.
+  This is by design. It changes no file. What a node would repair in the
+  ImmutableDB at its next start is printed as `Damaged:`; damage below the last
+  chunk ends the command with an error.
 - `mithril-import` takes the lock too, and is refused while a node runs on the
   directory. Stop the node first.
 

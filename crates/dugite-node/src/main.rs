@@ -134,7 +134,7 @@ struct DbInfoArgs {
     #[arg(long, default_value = "db")]
     database_path: PathBuf,
 
-    /// Storage profile: ultra-memory, high-memory (default), low-memory, or minimal
+    /// Accepted and checked, but without effect: the database is only looked at
     #[arg(long, default_value = "high-memory")]
     storage_profile: String,
 }
@@ -2508,25 +2508,15 @@ async fn run_db_info(args: DbInfoArgs) -> Result<()> {
         anyhow::bail!("Database path does not exist: {}", db_path.display());
     }
 
-    let storage_profile: dugite_storage::StorageProfile = args
+    let _: dugite_storage::StorageProfile = args
         .storage_profile
         .parse()
         .map_err(|e: String| anyhow::anyhow!(e))?;
-    let storage_config = dugite_storage::config::resolve_storage_config(
-        storage_profile,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )
-    .map_err(|e| anyhow::anyhow!(e))?;
 
     // Genuinely read-only: `open_with_config` enters WRITE mode, and this
     // command has no genesis file, so it would record a guessed slots-per-chunk
     // into the database and lock the real node out (#1081).
-    let chain_db = dugite_storage::ChainDB::open_read_only(db_path, &storage_config.immutable)?;
+    let chain_db = dugite_storage::ChainDB::open_read_only(db_path)?;
 
     // Immutable DB info
     let immutable_dir = db_path.join("immutable");
@@ -2579,6 +2569,10 @@ async fn run_db_info(args: DbInfoArgs) -> Result<()> {
     println!("ImmutableDB:");
     println!("  Chunk files:        {chunk_count}");
     println!("  Total size:         {}", format_size(immutable_size));
+    // A node repairs these at its start; nothing has been changed here.
+    for finding in chain_db.immutable_findings() {
+        println!("  Damaged:            {finding}");
+    }
     println!();
     println!("VolatileDB:");
     println!("  Block count:        {volatile_count}");

@@ -52,20 +52,7 @@ impl DbDirLock {
             .write(true)
             .open(&lock_path)?;
 
-        if file.try_lock_exclusive().is_err() {
-            // Best-effort: the holder wrote its pid into the file.
-            let mut contents = String::new();
-            let _ = file.read_to_string(&mut contents);
-            let holder_pid = contents.trim().to_string();
-            return Err(ChainDBError::DatabaseLocked {
-                lock_path: lock_path.display().to_string(),
-                holder: if holder_pid.is_empty() {
-                    "unknown pid".to_string()
-                } else {
-                    format!("pid {holder_pid}")
-                },
-            });
-        }
+        lock_or_name_the_holder(&mut file, &lock_path)?;
 
         // Record our pid for the conflict message of a later contender.
         // Advisory-informational only — failures here must not fail the open.
@@ -82,10 +69,45 @@ impl DbDirLock {
         })
     }
 
+    /// Take the lock for a tool that only reads, if there is a lock file: `None`
+    /// without one, since then no node has the database open. The file is neither
+    /// created nor written, so meanwhile it still names the last node's pid.
+    pub fn acquire_existing(db_path: &Path) -> Result<Option<Self>, ChainDBError> {
+        let lock_path = db_path.join("lock");
+        let mut file = match std::fs::File::open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        lock_or_name_the_holder(&mut file, &lock_path)?;
+        Ok(Some(DbDirLock {
+            _file: file,
+            path: lock_path,
+        }))
+    }
+
     /// Path of the lock file.
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn lock_or_name_the_holder(file: &mut std::fs::File, lock_path: &Path) -> Result<(), ChainDBError> {
+    if file.try_lock_exclusive().is_ok() {
+        return Ok(());
+    }
+    // Best-effort: the holder wrote its pid into the file.
+    let mut contents = String::new();
+    let _ = file.read_to_string(&mut contents);
+    let holder_pid = contents.trim();
+    Err(ChainDBError::DatabaseLocked {
+        lock_path: lock_path.display().to_string(),
+        holder: if holder_pid.is_empty() {
+            "unknown pid".to_string()
+        } else {
+            format!("pid {holder_pid}")
+        },
+    })
 }
 
 impl Drop for DbDirLock {

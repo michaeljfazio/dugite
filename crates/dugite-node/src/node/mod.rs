@@ -4248,11 +4248,15 @@ impl Node {
         // site cannot forget it.
         //
         // NOTE the genesis-anchor gate is NOT published here. It depends on the
-        // LedgerSeq ANCHOR, not on the ledger tip, and the anchor changes in exactly
-        // two places — `reanchor_ledger_seq` and `advance_anchor`. Publishing where
-        // the value actually changes is both cheaper and harder to get wrong than
-        // recomputing it on every tip change (and this fn is sync, so it could not
-        // take the seq lock anyway). See `publish_ledger_can_reach_origin`.
+        // LedgerSeq ANCHOR, not on the ledger tip, and is published where the anchor is
+        // reset (and this fn is sync, so it could not take the seq lock anyway). See
+        // `publish_ledger_can_reach_origin`.
+        //
+        // It is not published when `LedgerSeq::push` moves the anchor forward, which
+        // it does once the window holds k blocks. The gate then stays open although
+        // the ledger can no longer go back to Origin. `VolatileDB::switch_chain`
+        // refuses such a switch by itself: it goes back at most k blocks, and to
+        // genesis only while the ImmutableDB is empty.
     }
 
     /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
