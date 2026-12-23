@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::envelope::NodeNetwork;
+use super::envelope::{NodeNetwork, MAINNET_MAGIC};
 use super::{
     address_text, committee_state, credential, haskell_json, kes_period_info, key_file, leadership,
     stake_address_info,
@@ -1332,8 +1332,70 @@ async fn connect_and_acquire(
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("Failed to acquire state: {e}"))?;
+    check_network(&mut client, network).await?;
 
     Ok(client)
+}
+
+/// cardano-cli compares the network id and the magic of the node's Shelley genesis with the given
+/// network before each query. The handshake has compared the magic already, so only mainnet's
+/// magic leaves a question: `--testnet-magic 764824073` isn't mainnet, and `--mainnet` isn't a
+/// testnet that uses that magic. In Byron the node can't answer, and cardano-cli doesn't check.
+async fn check_network(
+    client: &mut dugite_network::N2CClient,
+    network: &NodeNetwork,
+) -> Result<()> {
+    if network.magic()? != MAINNET_MAGIC {
+        return Ok(());
+    }
+    let era = client
+        .query_era()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to query the era: {e}"))?;
+    if era == 0 {
+        return Ok(());
+    }
+    let genesis = client
+        .query_genesis_config()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to query genesis config: {e}"))?;
+    let node = genesis_testnet_magic(&mut enter_msg_result(&genesis)?)?;
+    let given = network.testnet_magic()?;
+    if given == node {
+        return Ok(());
+    }
+    let name = |magic: Option<u64>| match magic {
+        None => "mainnet".to_string(),
+        Some(magic) => format!("a testnet with network magic {magic}"),
+    };
+    let option = match node {
+        None => "--mainnet".to_string(),
+        Some(magic) => format!("--testnet-magic {magic}"),
+    };
+    anyhow::bail!(
+        "The network id given to the command does not match the network of the node: the command \
+         was given {}, but the node is on {}.\n\
+         Specify {option} (or set the CARDANO_NODE_NETWORK_ID environment variable accordingly), \
+         or connect to a node on the expected network.",
+        name(given),
+        name(node)
+    )
+}
+
+/// `CompactGenesis`, `array(15)`: `[1]` networkMagic, `[2]` networkId (0 testnet, 1 mainnet).
+/// The magic of a testnet, `None` for mainnet. `d` stands at the array.
+fn genesis_testnet_magic(d: &mut minicbor::Decoder<'_>) -> Result<Option<u64>> {
+    match d.array()? {
+        Some(15) => {}
+        other => anyhow::bail!("GetGenesisConfig: expected array(15), got {other:?}"),
+    }
+    d.skip()?;
+    let magic = d.u64()?;
+    match d.u64()? {
+        0 => Ok(Some(magic)),
+        1 => Ok(None),
+        other => anyhow::bail!("GetGenesisConfig: unknown network id {other}"),
+    }
 }
 
 /// Release state and disconnect

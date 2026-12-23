@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 
 /// The network magic of mainnet.
-const MAINNET_MAGIC: u64 = 764_824_073;
+pub const MAINNET_MAGIC: u64 = 764_824_073;
 
 /// The network of a command that talks to a node: cardano-cli's
 /// `(--mainnet | --testnet-magic NATURAL)`.
