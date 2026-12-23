@@ -103,10 +103,14 @@ impl PositiveInterval {
     /// produces the same value as `PositiveInterval::new(6, 5)` — matching
     /// Haskell's `BoundedRatio` invariants.
     ///
-    /// Returns `None` if `denominator == 0` or the value is non-positive
-    /// (i.e. `numerator == 0`).
+    /// Returns `None` if `denominator == 0` or the value is below Haskell's
+    /// inclusive lower bound, `1 % 10^19` (cardano-ledger `BaseTypes.hs`,
+    /// `Bounded (BoundedRatio PositiveInterval Word64)`). There is no upper bound
+    /// that a `u64` numerator could pass.
     pub fn new(numerator: u64, denominator: u64) -> Option<Self> {
-        if denominator == 0 || numerator == 0 {
+        const TEN_TO_19: u128 = 10_u128.pow(19);
+        // Below 2^64 * 10^19 < 2^128.
+        if denominator == 0 || u128::from(numerator) * TEN_TO_19 < u128::from(denominator) {
             return None;
         }
         let g = gcd_u64(numerator, denominator);
@@ -394,6 +398,24 @@ mod tests {
         ] {
             let err = parse(v).expect_err(v);
             assert!(err.contains(why), "{v}: {err}");
+        }
+    }
+
+    /// The constructor has the same lower bound as the JSON (`BaseTypes.hs` L504-510).
+    #[test]
+    fn a_positive_interval_starts_at_ten_to_minus_19() {
+        const TEN_TO_19: u64 = 10_000_000_000_000_000_000;
+        let new = |n, d| PositiveInterval::new(n, d).map(|i| (i.numerator(), i.denominator()));
+        for ((n, d), reduced) in [
+            ((1, TEN_TO_19), (1, TEN_TO_19)),
+            ((2, u64::MAX), (2, u64::MAX)),
+            ((u64::MAX, 1), (u64::MAX, 1)),
+            ((12, 10), (6, 5)),
+        ] {
+            assert_eq!(new(n, d), Some(reduced), "{n}/{d}");
+        }
+        for (n, d) in [(1, TEN_TO_19 + 1), (1, u64::MAX), (0, 1), (1, 0), (0, 0)] {
+            assert_eq!(new(n, d), None, "{n}/{d}");
         }
     }
 
