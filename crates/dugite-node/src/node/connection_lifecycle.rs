@@ -2222,8 +2222,8 @@ impl ConnectionLifecycleManager {
     /// # Errors
     ///
     /// Returns `LifecycleError::NotConnected` if no connection exists, or
-    /// `LifecycleError::Connection` if protocol channels are unavailable
-    /// (e.g., hot protocols already running).
+    /// `LifecycleError::Connection` if protocol channels are unavailable: also
+    /// if they were given to a run that the peer manager knows nothing of.
     pub async fn promote_to_hot(
         &mut self,
         addr: SocketAddr,
@@ -2259,14 +2259,33 @@ impl ConnectionLifecycleManager {
             .or_else(|| self.find_any_cid(addr))
             .ok_or(LifecycleError::NotConnected(addr))?;
 
-        // The governor waits for `finish_deactivation`; nothing else may start
-        // the protocols while they are still stopping.
-        let stopping = self
-            .clean_ends
-            .get(&addr)
-            .is_some_and(|end| end.stop.is_cancelled());
-        if stopping && self.connections[&cid].has_hot_protocols() {
-            debug!(%cid, "not promoted: the hot protocols are still stopping");
+        // One run of the hot protocols per peer: its candidate chain, its state
+        // in the registry and its CSJ role are kept by address. The governor
+        // promotes warm peers only and waits for `finish_deactivation`, but a
+        // dial of ours can complete when the peer is hot, or stopping, on the
+        // connection it opened itself meanwhile.
+        let running = self
+            .connections
+            .iter()
+            .find(|(c, conn)| c.remote == addr && conn.has_hot_protocols());
+        if let Some((on, conn)) = running {
+            // A warm peer has none, unless they are stopping or the sweep has
+            // still to remove their connection. Nothing would ever end these.
+            let warm = peer_manager
+                .inner
+                .get_peer(&addr)
+                .is_some_and(|peer| peer.state == dugite_network::peer::manager::PeerState::Warm);
+            let stopping = self
+                .clean_ends
+                .get(&addr)
+                .is_some_and(|end| end.stop.is_cancelled());
+            if warm && !stopping && conn.is_alive() {
+                warn!(%on, ended = conn.hot_protocols_ended(), "a warm peer holds hot protocols that nobody asked to stop");
+                return Err(LifecycleError::Connection(
+                    PeerConnectionError::ChannelUnavailable("chainsync"),
+                ));
+            }
+            debug!(%cid, %on, "not promoted: the peer's hot protocols run already");
             return Ok(());
         }
 
@@ -2440,22 +2459,9 @@ impl ConnectionLifecycleManager {
             }
             GovernorAction::PromoteToHot(addr) => {
                 if let Err(e) = self.promote_to_hot(addr, peer_manager).await {
+                    // The connection may be in a bad state.
                     warn!(%addr, error = %e, "failed to promote warm -> hot");
-                    // Demote back to cold on hot promotion failure — the connection
-                    // may be in a bad state.
-                    peer_manager.mark_terminating(&addr);
-                    let cids: Vec<ConnectionId> = self
-                        .connections
-                        .keys()
-                        .filter(|c| c.remote == addr)
-                        .copied()
-                        .collect();
-                    for cid in cids {
-                        if let Some(mut conn) = self.take_connection(&cid) {
-                            conn.shutdown().await;
-                        }
-                    }
-                    peer_manager.peer_failed(&addr);
+                    self.fail_peer(addr, peer_manager).await;
                 }
             }
             GovernorAction::DemoteToWarm(addr) => {

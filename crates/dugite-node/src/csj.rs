@@ -189,6 +189,13 @@ impl CsjRegistry {
     /// dynamo's current jump info; peers connecting while CaughtUp are
     /// `Disengaged DisengagedDone` immediately. Disabled ⇒ `RunNormally`
     /// forever (`noJumping`).
+    ///
+    /// The peer's previous client may not have ended yet: its registration
+    /// ends here, so that its role goes to another peer and is not lost.
+    ///
+    /// The other calls go by address only. That is enough because
+    /// `ConnectionLifecycleManager::promote_to_hot` runs one ChainSync client
+    /// per address: an older one was cancelled, and makes no further call.
     pub fn register(
         &self,
         addr: SocketAddr,
@@ -200,6 +207,7 @@ impl CsjRegistry {
             return notify;
         }
         let mut inner = self.inner.lock().expect("csj lock");
+        Self::remove_peer(&mut inner, &addr);
         let role = if gsm_caught_up {
             CsjRole::Disengaged { restarting: false }
         } else if !Self::has_dynamo(&inner) {
@@ -220,7 +228,6 @@ impl CsjRegistry {
         } else {
             None
         };
-        inner.order.retain(|a| a != &addr);
         inner.order.push_back(addr);
         inner.peers.insert(
             addr,
@@ -236,18 +243,32 @@ impl CsjRegistry {
 
     /// `unregisterClient`: a departing dynamo triggers `backfillDynamo`, a
     /// departing objector `electNewObjector`.
-    pub fn unregister(&self, addr: &SocketAddr) {
+    ///
+    /// `notify` is what [`Self::register`] returned to this client. The peer's
+    /// next client may have registered already, and keeps its place.
+    pub fn unregister(&self, addr: &SocketAddr, notify: &Arc<tokio::sync::Notify>) {
         if !self.enabled {
             return;
         }
         let mut inner = self.inner.lock().expect("csj lock");
+        if inner
+            .peers
+            .get(addr)
+            .is_some_and(|peer| Arc::ptr_eq(&peer.notify, notify))
+        {
+            Self::remove_peer(&mut inner, addr);
+        }
+    }
+
+    /// Remove a peer and give its role to another.
+    fn remove_peer(inner: &mut Inner, addr: &SocketAddr) {
         let Some(peer) = inner.peers.remove(addr) else {
             return;
         };
         inner.order.retain(|a| a != addr);
         match peer.role {
-            CsjRole::Dynamo { .. } => Self::backfill_dynamo(&mut inner),
-            CsjRole::Objector { .. } => Self::elect_new_objector(&mut inner),
+            CsjRole::Dynamo { .. } => Self::backfill_dynamo(inner),
+            CsjRole::Objector { .. } => Self::elect_new_objector(inner),
             _ => {}
         }
     }
@@ -1108,11 +1129,87 @@ mod tests {
     #[test]
     fn unregister_dynamo_backfills_unregister_objector_reelects() {
         let reg = CsjRegistry::new(true, 100);
-        reg.register(addr(1), false, WithOrigin::Origin);
+        let first = reg.register(addr(1), false, WithOrigin::Origin);
         reg.register(addr(2), false, WithOrigin::Origin);
-        reg.unregister(&addr(1));
+        reg.unregister(&addr(1), &first);
         assert_eq!(reg.role_of(&addr(2)), Some("dynamo"));
         assert_eq!(reg.role_of(&addr(1)), None);
+    }
+
+    /// The next client of a peer registers before the old one has ended.
+    #[test]
+    fn the_only_peer_stays_the_dynamo_when_its_old_client_ends_late() {
+        let reg = CsjRegistry::new(true, 100);
+        let old = reg.register(addr(1), false, WithOrigin::Origin);
+        let new = reg.register(addr(1), false, WithOrigin::Origin);
+        assert_eq!(reg.role_counts(), (1, 0, 0, 0));
+        reg.unregister(&addr(1), &old);
+        assert_eq!(reg.role_counts(), (1, 0, 0, 0));
+        assert!(matches!(
+            reg.next_instruction(&addr(1)),
+            CsjInstruction::RunNormally
+        ));
+        reg.unregister(&addr(1), &new);
+        assert_eq!(reg.role_counts(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_dynamo_whose_next_client_registers_first_hands_its_role_on() {
+        let reg = CsjRegistry::new(true, 100);
+        let old = reg.register(addr(1), false, WithOrigin::Origin);
+        reg.register(addr(2), false, WithOrigin::Origin);
+        reg.update_jump_info(&addr(2), frag(FragAnchor::Origin, &[(10, 1)]));
+        let new = reg.register(addr(1), false, WithOrigin::Origin);
+        // The first jump is the one of the new dynamo.
+        let CsjInstruction::Jump(jump) = reg.next_instruction(&addr(1)) else {
+            panic!("no jump for the next client");
+        };
+        assert_eq!(jump.tip_point(), Some((10, h(1))));
+        for _ in 0..2 {
+            assert_eq!(reg.role_of(&addr(2)), Some("dynamo"));
+            assert_eq!(reg.role_of(&addr(1)), Some("jumper-happy"));
+            assert_eq!(reg.role_counts(), (1, 0, 1, 0));
+            reg.unregister(&addr(1), &old);
+        }
+        reg.unregister(&addr(1), &new);
+        assert_eq!(reg.role_counts(), (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn a_jumper_that_ends_late_leaves_the_next_client_registered() {
+        let reg = CsjRegistry::new(true, 100);
+        reg.register(addr(1), false, WithOrigin::Origin);
+        let old = reg.register(addr(2), false, WithOrigin::Origin);
+        reg.register(addr(2), false, WithOrigin::Origin);
+        for _ in 0..2 {
+            assert_eq!(reg.role_of(&addr(1)), Some("dynamo"));
+            assert_eq!(reg.role_of(&addr(2)), Some("jumper-happy"));
+            assert_eq!(reg.role_counts(), (1, 0, 1, 0));
+            reg.unregister(&addr(2), &old);
+        }
+    }
+
+    #[test]
+    fn an_objector_whose_next_client_registers_first_hands_its_seat_on() {
+        let reg = CsjRegistry::new(true, 100);
+        reg.register(addr(1), false, WithOrigin::Origin);
+        let old = reg.register(addr(2), false, WithOrigin::Origin);
+        reg.register(addr(3), false, WithOrigin::Origin);
+        // Both reject a jump of one block, so both disagree with the dynamo there.
+        for n in [2, 3] {
+            let offered = ji(FragAnchor::Origin, &[(10, 1)]);
+            assert!(!reg.process_jump_result(&addr(n), offered, false));
+        }
+        assert_eq!(reg.role_of(&addr(2)), Some("objector"));
+        assert_eq!(reg.role_counts(), (1, 1, 1, 0));
+        reg.register(addr(2), false, WithOrigin::Origin);
+        for _ in 0..2 {
+            assert_eq!(reg.role_of(&addr(1)), Some("dynamo"));
+            assert_eq!(reg.role_of(&addr(2)), Some("jumper-happy"));
+            assert_eq!(reg.role_of(&addr(3)), Some("objector"));
+            assert_eq!(reg.role_counts(), (1, 1, 1, 0));
+            reg.unregister(&addr(2), &old);
+        }
     }
 
     #[test]

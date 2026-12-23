@@ -1041,6 +1041,103 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
     }
 }
 
+/// The connection that a peer opened itself, when our dial to it completes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Theirs {
+    Hot,
+    /// Its hot protocols are stopping.
+    Stopping,
+    /// It has died, and we have not swept it yet.
+    Dead,
+}
+
+/// `Node::run` promotes after every dial. A peer that is hot on its own
+/// connection gets no second ChainSync client, and when that connection is swept
+/// it can be promoted at once on ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_that_completes_late_starts_no_second_client() {
+    for theirs in [Theirs::Hot, Theirs::Stopping, Theirs::Dead] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByThem).await;
+        assert_eq!(remote.stream_from_our_tip(0).await, 1);
+        let first = us.registry.get(&addr).expect("test setup");
+        match theirs {
+            Theirs::Hot => {}
+            Theirs::Stopping => us.demote(addr).await,
+            Theirs::Dead => {
+                remote.conn.shutdown().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        let ((_, ours), (_, mut other)) = Us::connect().await;
+        us.lc
+            .register_warm_connection(addr, ours, 1.0, &mut us.pm)
+            .unwrap();
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        assert_eq!(us.lc.connection_count(), 2);
+
+        let mut chainsync = other.chainsync_server_channel.take().unwrap();
+        let second = tokio::time::timeout(Duration::from_millis(500), chainsync.recv()).await;
+        assert!(second.is_err(), "a second client: {theirs:?}");
+        if theirs == Theirs::Hot {
+            let now = us.registry.get(&addr).expect("the first client runs");
+            assert!(Arc::ptr_eq(&first, &now));
+        }
+        let state = if theirs == Theirs::Stopping {
+            PeerState::Warm
+        } else {
+            PeerState::Hot
+        };
+        assert_eq!(us.state(addr), state);
+        assert_eq!(us.failures_of(addr), 0);
+
+        if theirs != Theirs::Dead {
+            remote.conn.shutdown().await;
+        }
+        let start = Instant::now();
+        while us.lc.connection_count() == 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // What the clients report is lost.
+            while us.failures.try_recv().is_ok() {}
+            us.lc.cleanup_dead_connections(&mut us.pm).await;
+        }
+        assert_eq!(us.state(addr), PeerState::Warm);
+        assert!(us.promotes_after(addr, Duration::ZERO), "{theirs:?}");
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        let find = decode_message(&recv(&mut chainsync).await).unwrap();
+        assert!(matches!(find, ChainSyncMessage::MsgFindIntersect(_)));
+    }
+}
+
+/// A peer that the peer manager calls warm holds hot protocols that nobody
+/// asked to stop. It could never be hot again: the governor's promotion closes
+/// its connection, with a failure, and it is dialled again. If the connection is
+/// dead, the sweep does that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_peer_with_forgotten_hot_protocols_is_closed() {
+    for dead in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        assert_eq!(remote.stream_from_our_tip(0).await, 1);
+        assert!(us.pm.inner.demote_to_warm(&addr), "test setup");
+        if dead {
+            remote.conn.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        us.lc
+            .handle_governor_action(GovernorAction::PromoteToHot(addr), &mut us.pm)
+            .await;
+        assert_eq!(us.lc.has_connection(&addr), dead, "dead: {dead}");
+        assert_eq!(us.failures_of(addr), u32::from(!dead));
+        if !dead {
+            assert!(!has_candidate(&us.lc, addr).await);
+            assert_eq!(us.state(addr), PeerState::Cold);
+        }
+    }
+}
+
 /// What a peer was when it connected again with the addresses of a connection
 /// that we had not swept yet.
 #[derive(Debug, Clone, Copy, PartialEq)]

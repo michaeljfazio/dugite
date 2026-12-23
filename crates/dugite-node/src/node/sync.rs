@@ -5171,18 +5171,18 @@ pub(crate) async fn chainsync_client_task(
     // `unregisterClient` (→ `backfillDynamo`/`electNewObjector`). The Arc is
     // installed below once `csj.register` has actually run.
     struct CsjGuard {
-        csj: Option<Arc<crate::csj::CsjRegistry>>,
+        registered: Option<(Arc<crate::csj::CsjRegistry>, Arc<tokio::sync::Notify>)>,
         addr: SocketAddr,
     }
     impl Drop for CsjGuard {
         fn drop(&mut self) {
-            if let Some(csj) = &self.csj {
-                csj.unregister(&self.addr);
+            if let Some((csj, notify)) = &self.registered {
+                csj.unregister(&self.addr, notify);
             }
         }
     }
     let mut _csj_guard = CsjGuard {
-        csj: None,
+        registered: None,
         addr: peer_addr,
     };
     // ═══════════════════════════════════════════════════════════════════════
@@ -5562,7 +5562,7 @@ pub(crate) async fn chainsync_client_task(
             gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::CaughtUp;
         let csj_notify = csj.register(peer_addr, gsm_caught_up, anchor_slot);
         // Arm the unregister guard now that the peer is in the CSJ registry.
-        _csj_guard.csj = Some(csj.clone());
+        _csj_guard.registered = Some((csj.clone(), csj_notify.clone()));
 
         // Jumper loop. Returns Stream/StreamReintersect when the peer became
         // a streaming role (dynamo/objector → fall through to the pipeline),
