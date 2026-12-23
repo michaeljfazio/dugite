@@ -191,15 +191,35 @@ pub(super) async fn crash_n_ahead(
     n: usize,
     variant: Variant,
 ) -> Crash {
-    crash_n_ahead_with(storage, n, variant, OutputDatum::None).await
+    crash_n_ahead_as(storage, n, variant, OutputDatum::None, Kill::default()).await
 }
 
-/// As [`crash_n_ahead`], with `datum` in the output of the last block.
-pub(super) async fn crash_n_ahead_with(
+/// How much of the blocks after the snapshot a killed node leaves in the store.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kill {
+    /// The store wrote its log.
+    pub log: bool,
+    /// The store wrote its buffer to a run after this block.
+    pub flushed_after: Option<usize>,
+}
+
+impl Default for Kill {
+    fn default() -> Self {
+        Kill {
+            log: true,
+            flushed_after: None,
+        }
+    }
+}
+
+/// As [`crash_n_ahead`], with `datum` in the output of the last block, for a kill
+/// as `kill` says.
+pub(super) async fn crash_n_ahead_as(
     storage: dugite_storage::StorageConfig,
     n: usize,
     variant: Variant,
     datum: OutputDatum,
+    kill: Kill,
 ) -> Crash {
     crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
@@ -225,6 +245,7 @@ pub(super) async fn crash_n_ahead_with(
     };
     {
         let mut ls = h.node.ledger_state.write().await;
+        ls.utxo.utxo_set.set_wal_enabled(kill.log);
         ls.utxo
             .utxo_set
             .insert(input.clone(), out(&sk, 100_000_000));
@@ -249,6 +270,11 @@ pub(super) async fn crash_n_ahead_with(
         tip = deliver_tx(&mut h, tip, block_no, tx).await;
         hashes.push(tip.1);
         after_block(&mut h, i, variant).await;
+        if kill.flushed_after == Some(i) {
+            let mut ls = h.node.ledger_state.write().await;
+            let store = ls.utxo.utxo_set.store_mut().expect("lsm store");
+            store.flush().expect("flush");
+        }
     }
     let live_utxo = sorted_utxo(&h.node).await;
     assert!(
@@ -373,6 +399,47 @@ async fn crash_three_spends_ahead_recovers() {
     assert_recovered(&c, &o);
 }
 
+/// The same, with nothing of the store on disk but its runs: all that a store
+/// without a log leaves. The third block is lost, the first two are in a run
+/// that the snapshot does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_three_spends_ahead_recovers_without_a_log() {
+    let kill = Kill {
+        log: false,
+        flushed_after: Some(2),
+    };
+    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
+    let left = left_in_the_store(&c);
+    assert_ne!(left, c.live_utxo, "control: the third block is lost");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// The same with nothing written since the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_three_spends_ahead_recovers_without_a_log_or_a_flush() {
+    let kill = Kill {
+        log: false,
+        flushed_after: None,
+    };
+    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
+    let left = left_in_the_store(&c);
+    assert_ne!(left, c.live_utxo, "control: the three blocks are lost");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// What the kill left in the store itself, read from a copy without a restore.
+fn left_in_the_store(c: &Crash) -> Vec<(TransactionInput, TransactionOutput)> {
+    let copy = tempfile::tempdir().expect("tempdir");
+    copy_image(&c.image.path().join("db").join("utxo-store"), copy.path());
+    let mut set = dugite_ledger::UtxoSet::new();
+    set.attach_store(dugite_ledger::UtxoStore::open(copy.path()).expect("open"));
+    let mut left = set.iter();
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    left
+}
+
 /// The same with the in-memory backend, whose UTxO set is in the snapshot.
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_three_spends_ahead_recovers_in_memory() {
@@ -387,7 +454,21 @@ async fn crash_three_spends_ahead_recovers_in_memory() {
 /// replay), then a normal start: the restore must be repeatable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_crash_right_after_the_restore_recovers() {
-    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    a_second_crash_recovers(Kill::default()).await;
+}
+
+/// The same without a log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_crash_right_after_the_restore_recovers_without_a_log() {
+    let kill = Kill {
+        log: false,
+        flushed_after: Some(2),
+    };
+    a_second_crash_recovers(kill).await;
+}
+
+async fn a_second_crash_recovers(kill: Kill) {
+    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
     {
         let node = build_node(c.image.path(), c.storage.clone());
         let second = tempfile::tempdir().expect("tempdir");

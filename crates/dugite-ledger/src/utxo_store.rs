@@ -1126,7 +1126,7 @@ mod tests {
 
     /// An output can be far larger here than in its transaction: an empty list in
     /// a datum takes 1 byte there and 13 here. So 5 KB on the wire pass 64 KiB in
-    /// the store, and such an output survives a kill, from the log and from a run.
+    /// the store, and such an output comes back whole from a snapshot.
     #[test]
     fn an_output_of_5_kb_can_take_more_than_64_kib_and_is_kept_whole() {
         use dugite_primitives::transaction::PlutusData;
@@ -1154,18 +1154,128 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let input = make_input(1, 0);
-        for flushed in [false, true] {
-            // The same value in both rounds: once from the log, once from a run.
-            let mut store = UtxoStore::open(dir.path()).unwrap();
-            store.insert(input.clone(), output(smallest).1);
-            if flushed {
-                store.flush().unwrap();
+        let mut store = UtxoStore::open(dir.path()).unwrap();
+        store.insert(input.clone(), output(smallest).1);
+        store.save_snapshot("s").unwrap();
+        drop(store);
+        let mut store = UtxoStore::open(dir.path()).unwrap();
+        store.restore_from_snapshot("s").unwrap();
+        assert_eq!(store.lookup(&input), Some(output(smallest).1));
+    }
+
+    /// An output that takes exactly `bytes` in the store.
+    fn output_of(bytes: usize) -> TransactionOutput {
+        let with = |payload: usize| {
+            let mut output = make_output(1);
+            output.address = Address::Byron(dugite_primitives::address::ByronAddress {
+                payload: vec![7; payload],
+            });
+            output
+        };
+        let output = with(bytes - encode_value(&with(0)).len());
+        assert_eq!(encode_value(&output).len(), bytes, "control");
+        output
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), &to).unwrap();
             }
-            drop(store);
-            let store = UtxoStore::open(dir.path()).unwrap();
-            let kept = store.lookup(&input);
-            assert_eq!(kept, Some(output(smallest).1), "flushed {flushed}");
         }
+    }
+
+    /// A process is killed after its store took a snapshot at the ledger's tip
+    /// and went on. The next start, in the steps a node takes, holds exactly the
+    /// snapshot: values around 64 KiB are whole, and nothing written later is
+    /// left. `log`: the store wrote its log. `flushed`: some of the later writes
+    /// are in a run.
+    fn a_start_after_a_kill_is_at_the_snapshot(log: bool, flushed: bool) {
+        use crate::state::LedgerState;
+        use dugite_primitives::block::Point;
+        let ledger = || {
+            let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            let mut ledger = LedgerState::new(params);
+            let slot = dugite_primitives::time::SlotNo(10);
+            ledger.tip.point = Point::Specific(slot, Hash32::from_bytes([9; 32]));
+            ledger
+        };
+        let entries = |ledger: &LedgerState| {
+            let mut entries = ledger.utxo.utxo_set.iter();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let open = |path: &Path| UtxoStore::open_with_config(path, 16, 16, 10).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+
+        let mut killed = ledger();
+        let mut store = open(&path("live"));
+        store.set_wal_enabled(log);
+        killed.attach_utxo_store(store).unwrap();
+        let sizes = [200, 65_534, 65_535, 65_536, 65_537, 200_000];
+        for (i, bytes) in sizes.into_iter().enumerate() {
+            let set = &mut killed.utxo.utxo_set;
+            set.insert(make_input(i as u8, 0), output_of(bytes));
+        }
+        killed.save_utxo_snapshot().unwrap();
+        let at_the_snapshot = entries(&killed);
+        assert_eq!(at_the_snapshot.len(), sizes.len(), "control");
+
+        let set = &mut killed.utxo.utxo_set;
+        set.remove(&make_input(3, 0));
+        set.insert(make_input(2, 0), make_output(5));
+        set.insert(make_input(100, 0), output_of(70_000));
+        if flushed {
+            set.store_mut().unwrap().flush().unwrap();
+        }
+        set.remove(&make_input(4, 0));
+        set.insert(make_input(101, 0), output_of(70_000));
+        // The files as they are now, without what a drop would still do.
+        copy_dir(&path("live"), &path("left"));
+        copy_dir(&path("live"), &path("image"));
+
+        let mut left = ledger();
+        left.attach_utxo_store(open(&path("left"))).unwrap();
+        let nothing_left = !log && !flushed;
+        assert_eq!(
+            entries(&left) == at_the_snapshot,
+            nothing_left,
+            "control: later writes are in the way of the start"
+        );
+
+        let mut started = ledger();
+        let mut store = open(&path("image"));
+        assert!(started
+            .restore_utxo_store_before_attach(&mut store)
+            .unwrap());
+        started.attach_utxo_store(store).unwrap();
+        assert!(entries(&started) == at_the_snapshot);
+    }
+
+    #[test]
+    fn a_kill_with_later_writes_in_the_log() {
+        a_start_after_a_kill_is_at_the_snapshot(true, false);
+    }
+
+    #[test]
+    fn a_kill_with_later_writes_in_a_run_and_in_the_log() {
+        a_start_after_a_kill_is_at_the_snapshot(true, true);
+    }
+
+    #[test]
+    fn a_kill_without_a_log_with_later_writes_in_a_run() {
+        a_start_after_a_kill_is_at_the_snapshot(false, true);
+    }
+
+    #[test]
+    fn a_kill_without_a_log_before_a_later_flush() {
+        a_start_after_a_kill_is_at_the_snapshot(false, false);
     }
 
     fn make_output_with_addr(lovelace: u64, addr: &Address) -> TransactionOutput {
