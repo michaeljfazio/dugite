@@ -356,9 +356,9 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
             // And the ledger's reason is the same typed error, not a full pool.
             match f.validator.validate_tx_for_admission(CONWAY, &waiting_tx) {
                 Err(dugite_network::AdmissionBlock::Rejected(
-                    dugite_network::TxValidationError::BadInputsUTxO { inputs },
-                )) => assert_eq!(inputs.len(), 1),
-                other => panic!("N2N: expected BadInputsUTxO, got {other:?}"),
+                    dugite_network::TxValidationError::ConwayMempoolFailure { text },
+                )) => assert_eq!(text, dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
+                other => panic!("N2N: expected all inputs spent, got {other:?}"),
             }
         } else {
             let (_, _, reply) = tokio::time::timeout(Duration::from_secs(30), egress.recv())
@@ -366,15 +366,10 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
                 .expect("a reply once there is room")
                 .expect("open");
             assert_eq!(reply_tag(&reply), TAG_REJECT_TX, "N2C: MsgRejectTx");
-            // The exact rejection: `[2, ApplyTxErr]` carrying the ledger's one failure, the
-            // funding input the block spent as `BadInputsUTxO`.
-            let spent = txin(4, 0x10);
-            let expected_error = dugite_network::TxValidationError::BadInputsUTxO {
-                inputs: vec![format!(
-                    "{}#{}",
-                    hex::encode(spent.transaction_id.as_bytes()),
-                    spent.index
-                )],
+            // The exact rejection: `[2, ApplyTxErr]` carrying the MEMPOOL rule's one failure, as
+            // the block spent the tx's only input.
+            let expected_error = dugite_network::TxValidationError::ConwayMempoolFailure {
+                text: dugite_tx_admission::ALL_INPUTS_SPENT_TEXT.to_string(),
             };
             let mut expected = Vec::new();
             let mut enc = minicbor::Encoder::new(&mut expected);
@@ -388,7 +383,7 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
             assert_eq!(
                 hex::encode(&reply),
                 hex::encode(&expected),
-                "N2C: the ledger's BadInputsUTxO for the spent funding input, byte for byte"
+                "N2C: all inputs spent, byte for byte"
             );
         }
         assert!(!f.mempool.contains(&id), "never admitted");

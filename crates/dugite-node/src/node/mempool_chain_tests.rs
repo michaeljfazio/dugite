@@ -151,7 +151,8 @@ fn conway() -> u16 {
 }
 
 /// The verdict on `bytes` over a COPY of the pool's outputs, the view admission had before it
-/// read through the pool: the same validation and the same conversion of its errors.
+/// read through the pool: the same checks and the same conversion of their errors. (No tx here
+/// votes, so a refusal of the MEMPOOL rule's own is the whole answer.)
 async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> String {
     let (_, tx) = crate::node::serve::match_tx(conway(), conway(), bytes).expect("decodes");
     let pool = validator.mempool.as_ref().expect("a pool");
@@ -161,6 +162,18 @@ async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> Str
         &ledger.utxo.utxo_set,
         pool.virtual_utxo_snapshot(),
     );
+    let context = ledger
+        .mempool_validation_context()
+        .with_network(validator.network);
+    if let Some(refusal) = dugite_tx_admission::mempool_only_refusal(
+        &tx,
+        &context,
+        params.protocol_version_major,
+        &view,
+    ) {
+        let refused: Result<(), dugite_network::TxValidationError> = Err(refusal.into());
+        return format!("{refused:?}");
+    }
     let verdict = dugite_ledger::validation::validate_transaction_with_context(
         &tx,
         &view,
@@ -168,9 +181,7 @@ async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> Str
         0,
         bytes.len() as u64,
         Some(&validator.slot_config),
-        ledger
-            .mempool_validation_context()
-            .with_network(validator.network),
+        context,
     )
     .map_err(|errors| {
         dugite_tx_admission::rejection_from_validation_errors(
@@ -294,6 +305,57 @@ async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
         "after the pool lost them",
     )
     .await;
+}
+
+/// An input that a pooled tx makes is in the UTxO the MEMPOOL rule asks: next to an input that
+/// does not exist the tx is refused for that one, and all its inputs are spent only once the
+/// pooled tx has left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_of_a_pooled_tx_counts_as_an_unspent_input() {
+    use dugite_network::TxValidationError as E;
+    let sk = key();
+    let (validator, mempool, funding, coin) = setup(&sk);
+    let parent = spend(&sk, funding, coin);
+    let parent = admit_n2c_tx(&validator, &mempool, conway(), &parent, Default::default())
+        .expect("the parent");
+    let of = |index| TransactionInput {
+        transaction_id: parent,
+        index,
+    };
+    let child = spend(&sk, of(0), coin - FEE);
+    let half = signed(&sk, |body| {
+        body.inputs = vec![of(0), of(7)];
+        body.outputs = vec![out(&sk, coin - 2 * FEE)];
+    });
+    validator
+        .validate_tx(conway(), &child)
+        .expect("the pooled output is there to spend");
+    let refused = validator
+        .validate_tx(conway(), &half)
+        .expect_err("one input does not exist");
+    let failures = match refused {
+        E::Multiple(failures) => failures,
+        one => vec![one],
+    };
+    let names_the_missing_one =
+        |e: &E| matches!(e, E::BadInputsUTxO { inputs } if inputs[..] == [of(7).to_string()]);
+    assert!(failures.iter().any(names_the_missing_one), "{failures:?}");
+    assert!(
+        !failures
+            .iter()
+            .any(|e| matches!(e, E::ConwayMempoolFailure { .. })),
+        "{failures:?}"
+    );
+
+    mempool.remove_tx_with_reason(&parent, dugite_mempool::MempoolRemoveReason::Evicted);
+    for bytes in [&child, &half] {
+        match validator.validate_tx(conway(), bytes) {
+            Err(E::ConwayMempoolFailure { text }) => {
+                assert_eq!(text, dugite_tx_admission::ALL_INPUTS_SPENT_TEXT)
+            }
+            other => panic!("expected all inputs spent, got {other:?}"),
+        }
+    }
 }
 
 /// A pooled tx that failed Phase-2 makes one output, its collateral return, at the index after

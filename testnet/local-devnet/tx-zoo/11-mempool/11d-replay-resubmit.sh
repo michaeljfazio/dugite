@@ -4,10 +4,12 @@
 #
 # Submit a tx, wait for it to be confirmed on all 3 observers, then resubmit
 # the IDENTICAL signed file to both the dugite relay socket AND the Haskell
-# cardano-bp socket. Both must reject it — its inputs are already spent — and
-# we record the exact wire text each side returned so a reason DIVERGENCE
-# (not just "both said no") is visible, matching #979's "the wire text is the
-# oracle, not just accept/reject" lesson (see 16-cert-negatives).
+# cardano-bp socket. Both must reject it because its inputs are already spent,
+# and with the SAME reason: the same cardano-cli decodes both replies, so its
+# message for one node must equal its message for the other. cardano-node says
+# `ConwayMempoolFailure "All inputs are spent. Transaction has probably already
+# been included"` and nothing else (#2150: dugite said BadInputsUTxO, and this
+# case passed because it only looked for a reason of that kind).
 set -euo pipefail
 ZOO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ZOO_DIR/lib/tx-zoo-common.sh"
@@ -59,34 +61,41 @@ if ! zoo_wait_all_observers "$TXID" 120; then
 fi
 
 # ── Resubmit the identical signed bytes to both a dugite socket and the
-#    Haskell cardano-bp socket. Both must reject. ──────────────────────────
-# RED-PROOF: change `rc -eq 0` handling below to treat acceptance as PASS (or
-# drop the reason-keyword check) to hide a node that double-spends its own
-# already-confirmed tx.
+#    Haskell cardano-bp socket. Both must reject, for the same reason. ─────
+# RED-PROOF: run it against a dugite that answers BadInputsUTxO: both sides
+# reject, and the case must FAIL with "reasons-differ".
 DETAIL=""
 BAD=0
+MISSING=""
+RELAY_REASON=""
+BP_REASON=""
 for label_sock in "relay:$ZOO_SOCKET" "cardano-bp:$LD_CARDANO_BP_SOCK"; do
     label=${label_sock%%:*}
     sock=${label_sock#*:}
     if [ ! -S "$sock" ]; then
         DETAIL="$DETAIL $label=socket-missing"
+        MISSING="$MISSING $label"
         continue
     fi
     OUT=$(cardano-cli conway transaction submit \
             --testnet-magic "$LD_MAGIC" --socket-path "$sock" \
             --tx-file "$SIGNED" 2>&1) && RC=0 || RC=1
-    SHORT=$(printf '%s' "$OUT" | head -c 160 | tr '\n' ' ')
+    # One line, without the socket path, the only part that may differ.
+    REASON=$(printf '%s' "${OUT//"$sock"/SOCKET}" | tr -s '[:space:]' ' ')
+    SHORT=${REASON:0:300}
     if [ "$RC" -eq 0 ]; then
         zoo_fail "$label: resubmit of already-included tx $TXID was ACCEPTED"
         DETAIL="$DETAIL $label=ACCEPTED(bad)"
         BAD=1
         continue
     fi
-    # Haskell >=10.6 words this "All inputs are spent"; earlier releases and
-    # dugite's own wire form use the BadInputsUTxO constructor name. Accept
-    # either — the point is that BOTH sides reject the replay, for an
-    # inputs-already-spent reason specifically.
-    if printf '%s' "$OUT" | grep -qiE 'BadInputsUTxO|All inputs are spent|already spent|input.*not.*found'; then
+    case "$label" in
+        relay) RELAY_REASON="$REASON" ;;
+        cardano-bp) BP_REASON="$REASON" ;;
+    esac
+    # Which of the two wordings is right is cardano-node's to say (compared
+    # below); either way it must be about spent inputs, not a lost connection.
+    if printf '%s' "$OUT" | grep -qE 'BadInputsUTxO|All inputs are spent'; then
         zoo_ok "$label: rejected replay ($SHORT)"
         DETAIL="$DETAIL $label=rejected[$SHORT]"
     else
@@ -96,7 +105,18 @@ for label_sock in "relay:$ZOO_SOCKET" "cardano-bp:$LD_CARDANO_BP_SOCK"; do
     fi
 done
 
-if [ "$BAD" -eq 0 ]; then
+if [ -n "$RELAY_REASON" ] && [ -n "$BP_REASON" ] && [ "$RELAY_REASON" != "$BP_REASON" ]; then
+    zoo_fail "the two nodes reject for different reasons"
+    zoo_fail "  relay:      $RELAY_REASON"
+    zoo_fail "  cardano-bp: $BP_REASON"
+    DETAIL="reasons-differ$DETAIL"
+    BAD=1
+fi
+
+if [ "$BAD" -eq 0 ] && [ -n "$MISSING" ]; then
+    # Nothing was compared, so this is no PASS.
+    zoo_record_env_skip "$NAME" "socket-missing:$MISSING" "$TXID"
+elif [ "$BAD" -eq 0 ]; then
     zoo_record "$NAME" PASS "$TXID" "${DETAIL# }"
 else
     zoo_record "$NAME" FAIL "$TXID" "${DETAIL# }"
