@@ -102,7 +102,7 @@ pub(super) enum Unknown {
 /// Where a peer's chain leaves ours.
 pub(super) struct Meeting {
     /// The last block they share, `None` for Origin.
-    at: Option<BlockPoint>,
+    pub(super) at: Option<BlockPoint>,
     /// How many headers of the candidate are on our chain.
     pub(super) shared: usize,
     /// How many blocks of ours come after it.
@@ -165,7 +165,9 @@ pub(super) fn meeting(
     }))
 }
 
-fn judge(
+/// Whether we would switch to `candidate` from the chain we have now. A chain that is
+/// wholly on ours is not better.
+pub(super) fn judge(
     candidate: &CandidateFragment,
     pending: &[PendingHeader],
     db: &ChainDB,
