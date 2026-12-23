@@ -45,7 +45,7 @@ echo "Current slot: $CURRENT_SLOT, TTL: $TTL"
 echo ""
 
 # Collect UTxOs into an array (skip header lines)
-mapfile -t UTXO_LINES < <("$CLI" query utxo \
+mapfile -t UTXO_LINES < <("$CLI" query utxo --output-text \
     --address "$ADDR" \
     --socket-path "$SOCKET" \
     --testnet-magic $MAGIC 2>/dev/null \

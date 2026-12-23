@@ -40,6 +40,7 @@ mod tx_file;
 mod tx_ins;
 pub mod tx_metadata;
 mod tx_outs;
+mod utxo_output;
 pub(crate) mod utxo_reply;
 mod vote_files;
 

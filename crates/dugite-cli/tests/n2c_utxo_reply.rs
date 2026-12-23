@@ -140,18 +140,6 @@ fn run_cli_in_era(reply: Vec<u8>, era: u8, args: &[&str]) -> String {
 
 const TX_C: &str = "8ec1382498ff6e73cbbc9da5386b40aa9158a5f3cf30550723b73041235ea451";
 
-/// The tokens of the third output of `output_forms`, as cardano-cli 11.7.0.0 prints them: 24
-/// assets under one policy, then one asset under each of 23 policies.
-fn output_forms_tokens() -> String {
-    let one_policy = (0..24u32).map(|i| (100 + i, 0x10u8, format!("asset{i:02}")));
-    let one_asset = (0x11..=0x27u8).map(|p| (1, p, "asset00".to_string()));
-    one_policy
-        .chain(one_asset)
-        .map(|(n, p, name)| format!("{n} {}.{}", hex::encode([p; 28]), hex::encode(name)))
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
 #[test]
 fn query_utxo_prints_every_output_form_the_node_sends() {
     let a = format!("{}#0", "a1".repeat(32));
@@ -159,26 +147,20 @@ fn query_utxo_prints_every_output_form_the_node_sends() {
     let c = format!("{TX_C}#0");
     let stdout = run_cli(
         fixture("output_forms"),
-        &["utxo", "--tx-in", &a, "--tx-in", &b, "--tx-in", &c],
+        &[
+            "utxo",
+            "--output-text",
+            "--tx-in",
+            &a,
+            "--tx-in",
+            &b,
+            "--tx-in",
+            &c,
+        ],
     );
-    let rows: Vec<&str> = stdout.lines().skip(2).collect();
-    assert_eq!(
-        rows,
-        vec![
-            format!("{TX_C:<64} {:<4} 40000000 lovelace + TxOutDatumNone", 0),
-            format!(
-                "{:<64} {:<4} 2000000 lovelace + TxOutDatumNone",
-                "a1".repeat(32),
-                0
-            ),
-            format!(
-                "{:<64} {:<4} 3000000 lovelace + {} + TxOutDatumHash",
-                "a2".repeat(32),
-                1,
-                output_forms_tokens()
-            ),
-        ]
-    );
+    // `query utxo --whole-utxo --output-text` of cardano-cli 11.7.0.0 for this reply
+    let expected = include_str!("fixtures/n2c_utxo_replies/output_forms.txt");
+    assert_eq!(stdout, expected);
 }
 
 #[test]
@@ -186,7 +168,7 @@ fn query_utxo_prints_an_indefinite_utxo_map() {
     let ins: Vec<String> = (1..=26u8)
         .map(|i| format!("{}#{i}", hex::encode([i; 32])))
         .collect();
-    let mut args = vec!["utxo"];
+    let mut args = vec!["utxo", "--output-text"];
     for i in &ins {
         args.push("--tx-in");
         args.push(i);
@@ -231,7 +213,10 @@ fn query_utxo_prints_the_tokens_of_an_output() {
         "33".repeat(28)
     );
     let tx_in = format!("{}#2", "02".repeat(32));
-    let stdout = run_cli(hex::decode(reply).unwrap(), &["utxo", "--tx-in", &tx_in]);
+    let stdout = run_cli(
+        hex::decode(reply).unwrap(),
+        &["utxo", "--output-text", "--tx-in", &tx_in],
+    );
     let row = stdout.lines().nth(2).unwrap();
     assert!(
         row.contains(&format!("5000000 lovelace + 9 {policy} + 7 {policy}.aa + ")),
@@ -267,7 +252,10 @@ fn query_against_a_dijkstra_node_reads_a_plutus_v4_reference_script() {
     );
     assert_eq!(stdout.trim(), "Reference inputs scripts size is 4 bytes.");
     let stdout = run_cli_in_era(v4_reference_script_reply(), 7, &["utxo", "--tx-in", &a]);
-    assert_eq!(stdout.lines().skip(2).count(), 1, "{stdout}");
+    let utxo: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let script = &utxo[&a]["referenceScript"]["script"];
+    assert_eq!(script["type"], "PlutusScriptV4", "{stdout}");
+    assert_eq!(script["cborHex"], "deadbeef", "{stdout}");
 }
 
 /// `dugite-cli query ratify-state` against the node's own `GetRatifyState` reply. The
