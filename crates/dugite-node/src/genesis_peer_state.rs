@@ -83,7 +83,8 @@ impl FragAnchor {
 
 /// An anchored candidate fragment (Haskell `AnchoredFragment`).
 ///
-/// `entries` are strictly slot-ascending and hash-linked from `anchor`.
+/// `entries` are hash-linked from `anchor`, each in a later slot than the one before
+/// it, except that a Byron main block may share the slot of the EBB before it.
 /// Uses `imbl::Vector` so snapshots taken by the governor are O(1).
 #[derive(Debug, Clone)]
 pub struct CandidateFragment {
@@ -236,7 +237,11 @@ impl PeerChainState {
             if last.hash == entry.hash {
                 return;
             }
-            if entry.slot <= last.slot {
+            // Not `<=`: a Byron main block has the slot of the EBB before it. An entry
+            // does not say whether it is an EBB, and need not: the ChainSync client,
+            // which knows, has refused every other header in the slot of its parent
+            // (`PeerHeaderChain::roll_forward`).
+            if entry.slot < last.slot {
                 // Stale / out-of-order header (the wire task delivers
                 // in-order per peer; this only happens after an unprocessed
                 // rollback). Drop — the rollback handler resyncs the
@@ -479,12 +484,52 @@ mod tests {
         // advances even for headers the fragment logic drops.
         let st = PeerChainState::new(FragAnchor::Point(100, h(0xaa)));
         st.on_roll_forward(e(105, 1));
-        // Stale duplicate (same slot, different hash) is not appended…
-        st.on_roll_forward(e(105, 9));
+        // A stale header (an earlier slot) is not appended…
+        st.on_roll_forward(e(104, 9));
         let frag = st.fragment_snapshot();
         assert_eq!(frag.len(), 1);
         // …but csLatestSlot still reflects the peer's latest claim.
-        assert_eq!(st.latest_slot(), Some(WithOrigin::At(105)));
+        assert_eq!(st.latest_slot(), Some(WithOrigin::At(104)));
+    }
+
+    /// Only the Byron main block after an EBB has the slot of the header before it.
+    #[test]
+    fn a_main_block_in_the_slot_of_its_ebb_is_kept() {
+        let at = |slot, b, block_no| FragEntry {
+            slot,
+            hash: h(b),
+            block_no,
+        };
+        let (last_main, ebb) = (at(119, 1, 11), at(120, 2, 11));
+        for (before, header, taken) in [
+            // The main block, whether or not the block before the EBB is known.
+            (vec![last_main, ebb], at(120, 3, 12), true),
+            (vec![ebb], at(120, 3, 12), true),
+            (vec![last_main, ebb], at(121, 3, 12), true),
+            // After an epoch without a main block: an EBB on an EBB.
+            (vec![at(100, 1, 11), at(120, 2, 12)], at(120, 3, 13), true),
+            // Earlier than the EBB.
+            (vec![last_main, ebb], at(119, 3, 12), false),
+        ] {
+            let case = format!("{header:?} after {before:?}");
+            let st = PeerChainState::new(FragAnchor::Point(100, h(0xaa)));
+            for e in &before {
+                st.on_roll_forward(*e);
+            }
+            assert_eq!(st.fragment_snapshot().len(), before.len(), "{case}");
+            st.on_roll_forward(header);
+            let len = before.len() + usize::from(taken);
+            assert_eq!(st.fragment_snapshot().len(), len, "{case}");
+        }
+        // Back to the EBB, and to another main block in its slot.
+        let st = PeerChainState::new(FragAnchor::Point(100, h(0xaa)));
+        for e in [last_main, ebb, at(120, 3, 12)] {
+            st.on_roll_forward(e);
+        }
+        assert!(st.on_roll_backward(120, &h(2)));
+        st.on_roll_forward(at(120, 4, 12));
+        assert_eq!(st.fragment_snapshot().head(), FragAnchor::Point(120, h(4)));
+        assert_eq!(st.fragment_snapshot().len(), 3);
     }
 
     #[test]

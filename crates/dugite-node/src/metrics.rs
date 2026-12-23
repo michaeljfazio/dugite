@@ -1,4 +1,5 @@
 use crate::accept::{AcceptFailures, LogLimit};
+use crate::node::sync::ChainSyncClientResult;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -472,6 +473,8 @@ pub struct NodeMetrics {
     /// **not** a count of ledger-level reorgs; see `ledger_reorg_total` for
     /// that (#1098).
     pub chainsync_rollback_messages: AtomicU64,
+    /// ChainSync sessions that ended without a failure, by `ChainSyncClientResult`.
+    chainsync_sessions_ended: [AtomicU64; ChainSyncClientResult::ALL.len()],
     /// Actual ledger-level chain-switch (reorg) events: every call to
     /// `Node::handle_ledger_rollback`, which is reached ONLY from a
     /// VolatileDB `TriggeredFork` chain switch or from `abandon_failed_fork`
@@ -920,6 +923,7 @@ impl NodeMetrics {
             mempool_tx_max: AtomicU64::new(0),
             mempool_bytes: AtomicU64::new(0),
             chainsync_rollback_messages: AtomicU64::new(0),
+            chainsync_sessions_ended: Default::default(),
             ledger_reorg_total: AtomicU64::new(0),
             blocks_forged: AtomicU64::new(0),
             delegation_count: AtomicU64::new(0),
@@ -1442,6 +1446,15 @@ impl NodeMetrics {
             .as_millis() as u64;
         let elapsed_secs = now_ms.saturating_sub(last_block_ms) / 1000;
         elapsed_secs <= threshold
+    }
+
+    /// A ChainSync session with an upstream peer ended with `result`.
+    pub(crate) fn record_chainsync_session_ended(&self, result: ChainSyncClientResult) {
+        self.chainsync_sessions_ended[result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn chainsync_sessions_ended(&self, result: ChainSyncClientResult) -> u64 {
+        self.chainsync_sessions_ended[result as usize].load(Ordering::Relaxed)
     }
 
     /// Render metrics in cardano-node's EKG (System.Remote.Monitoring) JSON
@@ -2598,6 +2611,18 @@ impl NodeMetrics {
             ));
             out.push_str(&format!(
                 "dugite_config_reload_total{{result=\"rejected\"}} {rejected}\n"
+            ));
+        }
+
+        out.push_str(
+            "# HELP dugite_chainsync_sessions_ended_total ChainSync sessions with an upstream \
+             peer that ended without a failure, by reason\n",
+        );
+        out.push_str("# TYPE dugite_chainsync_sessions_ended_total counter\n");
+        for (result, reason) in ChainSyncClientResult::ALL {
+            let count = self.chainsync_sessions_ended(result);
+            out.push_str(&format!(
+                "dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n"
             ));
         }
 

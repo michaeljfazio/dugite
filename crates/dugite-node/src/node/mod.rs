@@ -32,6 +32,7 @@ pub(crate) mod ledger_view;
 pub(crate) mod linked_task;
 pub(crate) mod n2c_query;
 pub(crate) mod networking;
+mod no_shared_chain;
 #[allow(dead_code)]
 pub(crate) mod peer_connection;
 mod plausible_candidate;
@@ -6563,7 +6564,6 @@ impl Node {
                 .as_ref()
                 .map(|cs| cs.ledger_can_reach_origin_flag())
                 .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
-            self.ledger_state.clone(),
             self.ledger_view.clone(),
             self.ledger_tip_slot_tx.clone(),
             // Issue #654 P1.b — read-only seed Praos engine for the
@@ -7158,69 +7158,21 @@ impl Node {
 
                 // ── Governor evaluation (periodic, every 2s) ────────────
                 _ = governor_ticker.tick() => {
-                    // ── Divergence-witness check (#699) ───────────────────
-                    //
-                    // If `DIVERGENCE_PEER_THRESHOLD` distinct peers have all
-                    // offered a `MsgRollBackward` to a slot older than our
-                    // ImmutableDB tip within `DIVERGENCE_WINDOW`, then by
-                    // Ouroboros k-block finality our local chain has
-                    // diverged from the canonical network chain.  Without
-                    // an automated recovery (rollback_via_snapshot_replay)
-                    // we surface a clear operator error and shut down so
-                    // the operator can wipe + re-sync.
-                    {
-                        const DIVERGENCE_PEER_THRESHOLD: usize = 3;
-                        const DIVERGENCE_WINDOW: std::time::Duration =
-                            std::time::Duration::from_secs(300);
-                        let mut pm = peer_manager.write().await;
-                        let now = std::time::Instant::now();
-                        // GC stale witnesses first so the count reflects
-                        // recent events only.
-                        pm.gc_divergence_witnesses(now, DIVERGENCE_WINDOW);
-                        // GC matured entries out of the fresh-inbound map so
-                        // the per-tick `fresh_inbound_set` scan below stays
-                        // bounded by currently-immature peers rather than
-                        // every inbound peer accepted this run (#1003).
-                        // Mirrors upstream InboundGovernor's own wake arm
-                        // that eagerly pops matured entries out of
-                        // `freshDuplexPeers` into `matureDuplexPeers`.
-                        pm.gc_fresh_inbound(now);
-                        let witnesses = pm.divergence_witness_count(now, DIVERGENCE_WINDOW);
-                        if witnesses >= DIVERGENCE_PEER_THRESHOLD {
-                            // Snapshot the witness details for the error
-                            // message before dropping the lock.
-                            let witness_details: Vec<(SocketAddr, u64, u64)> = pm
-                                .divergence_witnesses()
-                                .map(|(addr, (_, r, i))| (*addr, *r, *i))
-                                .collect();
-                            drop(pm);
-                            tracing::error!(
-                                witness_count = witnesses,
-                                threshold = DIVERGENCE_PEER_THRESHOLD,
-                                window_secs = DIVERGENCE_WINDOW.as_secs(),
-                                witnesses = ?witness_details,
-                                "CHAIN DIVERGED FROM NETWORK — \
-                                 multiple peers have offered MsgRollBackward \
-                                 to a slot older than our ImmutableDB tip. \
-                                 By Ouroboros k-block finality, our local \
-                                 chain is no longer on the canonical fork. \
-                                 Operator action required: wipe the database \
-                                 directory and re-sync from genesis OR import \
-                                 a fresh Mithril snapshot. \
-                                 Shutting down to prevent further divergence (#699)."
-                            );
-                            // Returning Err propagates to `Node::run`'s
-                            // caller, which exits the process with non-zero
-                            // status.  Background tokio tasks are torn down
-                            // by their drop handlers / parent cancellation.
-                            return Err(anyhow::anyhow!(
-                                "Chain diverged from network — \
-                                 {witnesses} peers witnessed rollback below \
-                                 ImmutableDB tip in last \
-                                 {window_secs}s. Operator action required.",
-                                window_secs = DIVERGENCE_WINDOW.as_secs()
-                            ));
-                        }
+                    // GC matured entries out of the fresh-inbound map so the per-tick
+                    // `fresh_inbound_set` scan below stays bounded by
+                    // currently-immature peers rather than every inbound peer
+                    // accepted this run (#1003). Mirrors upstream InboundGovernor's
+                    // own wake arm that eagerly pops matured entries out of
+                    // `freshDuplexPeers` into `matureDuplexPeers`.
+                    peer_manager
+                        .write()
+                        .await
+                        .gc_fresh_inbound(std::time::Instant::now());
+
+                    if let Some(lifecycle) = self.connection_lifecycle.as_mut() {
+                        lifecycle
+                            .notice_if_no_peer_shares_our_chain(std::time::Instant::now())
+                            .await;
                     }
 
                     // ── Apply any pending RuntimeConfig update ───────────
@@ -14933,6 +14885,8 @@ mod header_envelope_tests;
 mod header_shadow_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
+#[cfg(test)]
+mod intersection_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
 #[cfg(test)]

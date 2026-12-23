@@ -282,23 +282,17 @@ an error and counts it in `dugite_rpc_server_failed_total`.
 **Log (WARN, at startup after replay):**
 
 ```
-Ledger tip is BELOW the ImmutableDB tip after replay — the immutable chain
-contains blocks the ledger could not apply ... Sync will advance the ledger from
-ChainDB via the gap-bridge where possible; if this gap persists, inspect the
-seam and consider re-import via `dugite-node mithril-import` (#927).
+Ledger tip is BELOW the ImmutableDB tip after replay — catching the ledger up
+over the final blocks
 ```
 
-The immutable chain holds blocks the ledger could not apply — typically after
-crash damage or a replay apply failure. The node handles this rather than
-wedging: it offers its known points **newest-first by slot** (immutable tip
-ahead of the stale ledger tip), and it exempts the peer's initial protocol-
-mandated rollback to the exactly-agreed intersection from the divergent-peer
-guard. Before this behaviour existed, the guard disconnected every peer for
-rolling back to a point the node had itself offered, and sync stopped forever.
+The immutable chain holds blocks the ledger has not applied — typically after
+crash damage or a replay apply failure. Before it connects to any peer, the node
+applies them from its own ImmutableDB. If the ledger still does not reach the
+immutable tip, the node stops with an error.
 
-**What to do:** watch the gap. If `ledger_slot` climbs toward
-`immutable_tip_slot` over the next few minutes, it is self-healing — leave it.
-If it stays flat, re-import.
+**What to do:** nothing if the node goes on. If it stops, re-import via
+`dugite-node mithril-import`.
 
 ### Ledger snapshot rejected on startup
 

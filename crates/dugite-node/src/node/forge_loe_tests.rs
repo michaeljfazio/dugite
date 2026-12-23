@@ -1320,11 +1320,9 @@ async fn a_forged_block_that_fails_full_validation_is_refused_by_the_switch_repl
 /// up-to-date peer and one peer whose chain ends at our immutable tip, with
 /// more than k blocks of ours above it: the immutable tip is not in our k
 /// window. Haskell's ChainSync client offers only that window (Client.hs
-/// L1056-1064, ouroboros-consensus 5.5.0.0), so this peer answers
-/// `MsgIntersectNotFound` and the client terminates (L1077-1079): it is never
-/// a candidate. With the LoE on, dugite's client (which also offers the
-/// immutable tip, #552) ends it the same way, and the LoE is the up-to-date
-/// peer's chain. It advances as that peer's chain does: our forged block and a
+/// L1056-1064, ouroboros-consensus 5.5.0.0), as dugite's does, so this peer
+/// answers `MsgIntersectNotFound` and the client terminates (L1077-1079): it is
+/// never a candidate, and the LoE is the up-to-date peer's chain. It advances as that peer's chain does: our forged block and a
 /// fetched block are adopted.
 ///
 /// Before: the client followed the lagging peer; its candidate was empty at
@@ -1425,11 +1423,11 @@ async fn syncing_a_peer_behind_our_k_window_is_not_a_gsm_loe_candidate() {
     )
     .await;
     assert!(
-        offered.contains(&dugite_network::codec::Point::Specific(
+        !offered.contains(&dugite_network::codec::Point::Specific(
             imm_slot.0,
             *imm_hash.as_bytes()
         )),
-        "test setup: dugite offers the immutable tip, so the peer intersects there: {offered:?}"
+        "the immutable tip is not one of our last k blocks: {offered:?}"
     );
 
     assert_eq!(
