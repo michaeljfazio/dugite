@@ -6,7 +6,7 @@ use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::Transaction;
 use std::path::Path;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Block producer credentials loaded from disk
 pub struct BlockProducerCredentials {
@@ -43,6 +43,46 @@ impl std::fmt::Display for CredentialFileMissing {
 }
 
 impl std::error::Error for CredentialFileMissing {}
+
+/// Refuse a VRF signing key file that users other than its owner and group have any
+/// permission on, and warn about one that its group has any on.
+///
+/// cardano-node makes this check once, at startup, before it reads the genesis files or
+/// the keys, and whether or not the KES key and the certificate are given
+/// (`checkVRFFilePermissions`, cardano-node 11.2.4 `Cardano/Node/Run.hs` L208 and
+/// L882-901). It makes none for the KES key, and none when a SIGHUP re-reads the files
+/// (`updateBlockForging`). Like `getFileStatus`, this follows a symbolic link.
+///
+/// Elsewhere than on Unix cardano-node looks for generic access rights among the file
+/// attributes, where Windows never reports them, so there is nothing to refuse.
+pub fn check_vrf_key_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("Failed to read VRF skey: {}", path.display()))?
+            .permissions()
+            .mode();
+        let file = path.display();
+        if mode & 0o007 != 0 {
+            anyhow::bail!(
+                "VRF private key file at: {file} has \"other\" file permissions (mode {:04o}). \
+                 Please remove all \"other\" file permissions: chmod 600 {file}",
+                mode & 0o7777
+            );
+        }
+        if mode & 0o070 != 0 {
+            warn!(
+                "VRF private key file at: {file} has \"group\" file permissions (mode {:04o}). \
+                 Please remove all \"group\" file permissions: chmod 600 {file}",
+                mode & 0o7777
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
 /// `readFileTextEnvelope`: [`CredentialFileMissing`] unless `path` is an existing
 /// file (a directory, or a path that cannot be examined, is not one), then the

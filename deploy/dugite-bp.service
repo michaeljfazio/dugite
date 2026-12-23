@@ -13,8 +13,10 @@
 #   DUGITE_PIPELINE_DEPTH=300
 #   RUST_LOG=info
 #
-# Key files should be owned root:dugite with mode 0640 so that only the
-# dugite service account (and root) can read them.
+# Key files should be owned by dugite with mode 0600, so that only the dugite
+# service account (and root) can read them. The node does not start if users other
+# than the owner and the group have any permission on the VRF key, and warns if the
+# group has one.
 #
 # For passive relay / observer deployments use dugite-node.service instead.
 

@@ -123,6 +123,22 @@ dugite-node run \
 
 When all three arguments are provided, the node enters block production mode. Without them, it operates as a relay-only node.
 
+### Key File Permissions
+
+As cardano-node does, the node looks at the permissions of the VRF key file when it starts:
+
+| VRF key file | Result |
+|---|---|
+| Users other than the owner and the group have any permission (for example mode `0644`) | The node does not start |
+| The group has any permission (for example mode `0640`) | A warning; the node starts |
+| Only the owner has permissions (for example mode `0600` or `0400`) | The node starts |
+
+Set the mode with `chmod 600 vrf.skey`. `dugite-cli` and `cardano-cli` create the file with mode `0600`. Older versions of `dugite-cli` used your umask, which usually gave `0644`: change the mode of such a file before you start the node.
+
+A Kubernetes secret is mounted with mode `0644` unless `defaultMode` says otherwise. The Helm chart sets `0400`; with its `fsGroup` the file then shows as `0440`, which gives the warning. In your own manifest set `defaultMode: 0400`. A key file mounted into a Docker container has the mode it has on the host.
+
+Only the start makes this check. A `SIGHUP` that re-reads the credential files does not. The KES key file is not checked, but protect it in the same way.
+
 ### Standby Producers: Switching Forging with SIGHUP
 
 `StartAsNonProducingNode: true` in the config starts the node without forging even when all three are given. This is cardano-node's setting for a standby producer. The credentials are still loaded and checked at startup, so a broken key file is still refused.
