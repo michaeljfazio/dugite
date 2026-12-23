@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::bearer::Bearer;
@@ -127,15 +128,15 @@ impl MuxHandle {
 /// (network-mux 1.2.0.0 `Bearer/Socket.hs` L448-455).
 const END_OF_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long [`Mux::close_token`] gives the queued messages to reach the bearer
+/// before the connection ends without them (the peer may not be reading).
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Ouroboros multiplexer. Owns the bearer and coordinates ingress/egress tasks.
 ///
 /// Subscribe protocol channels before calling `run()`. Once running, the mux
 /// spawns ingress and egress tasks and blocks until the bearer is closed or
 /// an error occurs.
-/// How long [`Mux::close_token`] gives the queued messages to reach the bearer
-/// before the connection ends without them (the peer may not be reading).
-const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
-
 pub struct Mux<B: Bearer> {
     /// The underlying transport (TCP or Unix socket).
     bearer: Option<B>,
@@ -425,6 +426,8 @@ impl<B: Bearer> Mux<B> {
         // error, or bearer close) tears the connection down; the guard aborts
         // the survivors — including the reader blocked on `read_exact` — so no
         // task and no socket FD is leaked.
+        // One deadline for both waits below: a close costs `CLOSE_GRACE` in all.
+        let mut close_by = None;
         let (result, end_of_stream) = tokio::select! {
             result = &mut egress_handle => {
                 match result {
@@ -448,17 +451,19 @@ impl<B: Bearer> Mux<B> {
             // A peer that stops reading must not hold a closed connection open.
             () = async {
                 close.cancelled().await;
-                tokio::time::sleep(CLOSE_GRACE).await;
+                let by = *close_by.get_or_insert_with(|| Instant::now() + CLOSE_GRACE);
+                tokio::time::sleep_until(by).await;
             } => (Ok(()), false),
         };
         // Asked to close: the egress task has handed everything it had to the
         // writer, which ends once it has written it.
         if close.is_cancelled() && !writer_handle.is_finished() {
-            let _ = tokio::time::timeout(CLOSE_GRACE, &mut writer_handle).await;
+            let by = close_by.unwrap_or_else(|| Instant::now() + CLOSE_GRACE);
+            let _ = tokio::time::timeout_at(by, &mut writer_handle).await;
         }
         // A peer may close its sending side right after its proposal and still
         // read our answer.
-        if end_of_stream && !self.is_initiator {
+        if end_of_stream && !self.is_initiator && !close.is_cancelled() {
             let _ = tokio::time::timeout(END_OF_STREAM_GRACE, async {
                 tokio::select! {
                     () = written.cancelled() => {}
@@ -531,7 +536,7 @@ mod tests {
         // Far more than a socket buffer holds.
         channel.send(vec![0; 4 * 1024 * 1024]).await.unwrap();
         close.cancel();
-        tokio::time::timeout(CLOSE_GRACE * 5, run)
+        tokio::time::timeout(CLOSE_GRACE * 3 / 2, run)
             .await
             .expect("the mux ended")
             .expect("the mux task")
