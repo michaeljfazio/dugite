@@ -181,8 +181,9 @@ pub(crate) fn revalidate_pool_after_rollback(
     if let Some(net) = ledger.node_network {
         ctx = ctx.with_network(net);
     }
+    let (capacity_params, capacity_era) = mempool_params(ledger, ledger_era);
     pool.revalidate_atomically(
-        Some((&ledger.epochs.protocol_params, ledger_era)),
+        Some((&capacity_params, capacity_era)),
         move |tx: &Transaction| match pooled_tx_verdict(
             tx,
             &utxo_view,
@@ -221,6 +222,29 @@ pub(crate) fn mempool_slot(tip: &dugite_primitives::block::Point) -> SlotNo {
         Some(slot) if !tip.denotes_origin() => SlotNo(slot.0.saturating_add(1)),
         _ => SlotNo(0),
     }
+}
+
+/// The protocol parameters and the era that the mempool's capacity and a tx's measure are
+/// computed from: those of `ledger` ticked to [`mempool_slot`]. `era` is the era history's.
+///
+/// The state that a sync stores is ticked first (`tickLedgerState`), and its capacity is
+/// `computeMempoolCapacity` of that ticked state (ouroboros-consensus 5.5.0.0
+/// `Mempool/Impl/Common.hs` L338-357, L512). So with the tip in the last slot of an epoch, the
+/// capacity already follows the parameters that the boundary adopts. The era moves only if the
+/// tick itself crosses a hard fork.
+pub(crate) fn mempool_params(
+    ledger: &LedgerState,
+    era: dugite_primitives::era::Era,
+) -> (
+    dugite_primitives::protocol_params::ProtocolParameters,
+    dugite_primitives::era::Era,
+) {
+    let slot = mempool_slot(&ledger.tip.point).0;
+    let due = ledger.era_at_slot_after_tick(slot);
+    (
+        ledger.protocol_params_after_tick(slot),
+        if due > ledger.era { due } else { era },
+    )
 }
 
 /// `config` with the safe-zone horizon of a ledger whose tip is `tip`: a script tx with a

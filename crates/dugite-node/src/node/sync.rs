@@ -578,17 +578,17 @@ impl Node {
     /// syncs with). Called at startup and after every block applied and every rollback. The
     /// era history and the ledger are read one after the other, never nested.
     ///
-    /// Haskell computes it on the ledger state TICKED to the next slot; dugite reads the
-    /// ledger at its tip, so a parameter change that takes effect at an epoch boundary is seen
-    /// at the first block of the new epoch, not from the last slot of the old one.
+    /// As in Haskell the parameters are those of the ledger ticked to the next slot
+    /// ([`super::forge_snapshot::mempool_params`]): a change that takes effect at an epoch
+    /// boundary is seen from the last slot of the old epoch on.
     pub(crate) async fn refresh_mempool_capacity(&self) {
         // One snapshot: the era is read under the ledger guard (the lock order is ledger, then
         // era history), so the parameters and the era the capacity is computed from belong
         // together.
         let ls = self.ledger_state.read().await;
         let era = self.era_history.read().await.current_era();
-        self.mempool
-            .update_capacity_from_params(&ls.epochs.protocol_params, era);
+        let (params, era) = super::forge_snapshot::mempool_params(&ls, era);
+        self.mempool.update_capacity_from_params(&params, era);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger
