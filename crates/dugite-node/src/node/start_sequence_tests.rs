@@ -630,11 +630,26 @@ fn snapshot_slots(dir: &Path, of_the_store: bool) -> Vec<u64> {
     slots
 }
 
+/// The sidecars whose ledger snapshot is gone.
+fn sidecars_left_over(dir: &Path) -> Vec<String> {
+    let db = dir.join("db");
+    std::fs::read_dir(&db)
+        .expect("read")
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            name.strip_suffix(".meta.json")
+                .is_some_and(|file| !db.join(file).exists())
+        })
+        .collect()
+}
+
 /// A node is killed while it prunes: before each single removal, of a ledger snapshot, of
 /// its sidecar, and of each file of a UTxO store snapshot. The next start begins at the
 /// snapshot it would have begun at without the kill, does not halt, and has every block.
 /// All that the pruner keeps can still be started from, and the next pruning removes what
-/// this one has left.
+/// this one has left. Everything it keeps here is at or above the start point; the next
+/// test has a snapshot below it.
 fn a_kill_while_pruning_costs_no_start(storage: dugite_storage::StorageConfig) {
     const LAST: u64 = 9;
     let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;
@@ -669,12 +684,14 @@ fn a_kill_while_pruning_costs_no_start(storage: dugite_storage::StorageConfig) {
     assert_eq!(snapshot_slots(image.path(), false), slots(&[2, 4, 6, 7, 9]));
 
     let mut kills = 0;
+    let mut left_a_sidecar = 0;
     loop {
         let dir = copy_of(image.path());
         tests_killed_prune::arm(kills, true);
         prune_snapshots(&dir.path().join("db"), Some(&keep), 1);
         let killed = tests_killed_prune::disarm();
         let when = format!("{kills} removals, killed: {killed}");
+        left_a_sidecar += sidecars_left_over(dir.path()).len();
 
         let (path, config) = (dir.path().to_path_buf(), storage.clone());
         let (hashes, kept) = (blocks.clone(), keep.clone());
@@ -716,14 +733,24 @@ fn a_kill_while_pruning_costs_no_start(storage: dugite_storage::StorageConfig) {
         if lsm {
             assert_eq!(snapshot_slots(dir.path(), true), left, "{when}");
         }
+        assert_eq!(sidecars_left_over(dir.path()), [""; 0], "{when}");
         if !killed {
             break;
         }
         kills += 1;
     }
-    // A file and a sidecar of each of the two, and with a store two folders with files.
-    let least = if lsm { 8 } else { 4 };
-    assert!(kills >= least, "control: only {kills} removals");
+    // A file and a sidecar of each of the two, and with a store two folders with files:
+    // the label, the metadata and at least one run.
+    let mut removals = 4;
+    for slot in slots(&[2, 4]).into_iter().filter(|_| lsm) {
+        let name = dugite_ledger::state::utxo_store_snapshot_name(slot);
+        let folder = image.path().join("db/utxo-store/snapshots").join(name);
+        let files = std::fs::read_dir(folder).expect("read").count();
+        assert!(files > 2, "control: a run in the store snapshot");
+        removals += files + 1;
+    }
+    assert_eq!(kills, removals, "control: a kill before each removal");
+    assert_eq!(left_a_sidecar, 2, "control: a kill after each ledger file");
 }
 
 #[test]
@@ -764,9 +791,12 @@ fn a_kill_while_pruning_leaves_what_a_switch_needs(storage: dugite_storage::Stor
         let first = start(&scene, &storage, Until::Runs);
         assert_eq!(first.from, point(scene.snapshot), "{kills}: {first:?}");
         assert_eq!(first.halted, None, "{kills} removals");
+        assert_eq!(first.ledger, point(scene.fork[2].0), "{kills}: {first:?}");
         let next = start(&scene, &storage, Until::Runs);
         assert_eq!(next.halted, None, "{kills} removals");
         assert_eq!(next.ledger, point(scene.fork[2].0), "{kills}: {next:?}");
+        prune_snapshots(&scene.dir.path().join("db"), keep.as_ref(), 1);
+        assert_eq!(sidecars_left_over(scene.dir.path()), [""; 0], "{kills}");
         kills += 1;
     }
     let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;

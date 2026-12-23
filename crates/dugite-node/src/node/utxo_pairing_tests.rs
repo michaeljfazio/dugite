@@ -1012,6 +1012,38 @@ async fn an_older_latest_file_without_a_twin_is_a_snapshot_of_its_own() {
     assert!(db.join(super::start_point::LATEST_SNAPSHOT).exists());
 }
 
+/// The only snapshot, beside the sidecar of another file: the start uses it. From genesis
+/// it would wipe the store, with the pair in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_only_snapshot_is_used_whatever_sidecar_is_beside_it() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let mut foreign = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    foreign.state_checksum = "a5".repeat(32);
+    foreign.tip_hash = Some("00".repeat(32));
+    foreign.write_atomic(&file.path).expect("write");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// Its name may be that of a snapshot that is gone and has left its sidecar: the file
+/// gets its own, and the start uses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_latest_file_without_a_twin_does_not_get_a_foreign_sidecar() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let mut foreign = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    keep_only_as_latest(&db, &file.path);
+    foreign.state_checksum = "a5".repeat(32);
+    foreign.write_atomic(&file.path).expect("write");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    let sidecar = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    assert!(sidecar.describes(&file.path).expect("read"));
+}
+
 /// And one that keeps its UTxOs in the store and has no pair is set aside as
 /// one, under both names.
 #[tokio::test(flavor = "multi_thread")]

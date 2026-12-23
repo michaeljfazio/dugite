@@ -53,7 +53,8 @@ pub fn detect_source_backend(
     state: &LedgerState,
     source_db: &Path,
 ) -> Option<SnapshotBackend> {
-    if let Some(meta) = dugite_ledger::SnapshotMeta::load(snapshot_bin) {
+    let own = dugite_ledger::SnapshotMeta::read_own(snapshot_bin);
+    if let Some(meta) = own.ok().flatten() {
         if let Some(b) = SnapshotBackend::from_tag(&meta.backend) {
             return Some(b);
         }
@@ -307,6 +308,17 @@ mod tests {
         let s2 = convert_snapshot(&lsm, &mem2, SnapshotBackend::DugiteMem).unwrap();
         assert_eq!(s2.source_backend, SnapshotBackend::DugiteLsm);
         assert_eq!(s2.utxo_count, n as u64);
+
+        // The same beside the sidecar of another file, which says `dugite-mem`: the
+        // empty inline set is not taken for the snapshot's UTxOs.
+        dugite_ledger::SnapshotMeta::load(&src.join("ledger-snapshot.bin"))
+            .unwrap()
+            .write_atomic(&lsm.join("ledger-snapshot.bin"))
+            .unwrap();
+        let s3 = convert_snapshot(&lsm, &tmp.path().join("mem3"), SnapshotBackend::DugiteMem);
+        let s3 = s3.unwrap();
+        assert_eq!(s3.source_backend, SnapshotBackend::DugiteLsm);
+        assert_eq!(s3.utxo_count, n as u64);
 
         // 4. The round-tripped set must be identical to the original.
         let back = LedgerState::load_snapshot(&mem2.join("ledger-snapshot.bin")).unwrap();
