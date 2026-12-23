@@ -126,9 +126,10 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
     (output, queries)
 }
 
-/// `MsgQuery [3, [0, [0, [6, [19, tag258 [id]]]]]]`'s tail: the set holds exactly `id`.
+/// `MsgQuery [3, [0, [0, [6, [19, [tag258 [id]]]]]]]`'s tail: the set holds exactly `id`. It is in
+/// a list of one, the `Just` of GetPoolState, as cardano-cli 11.7.0.0 sends it.
 fn asks_only_for(query: &[u8], id: &[u8]) -> bool {
-    let mut want = vec![0x82, 0x13, 0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
+    let mut want = vec![0x82, 0x13, 0x81, 0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
     want.extend_from_slice(id);
     query.ends_with(&want)
 }
