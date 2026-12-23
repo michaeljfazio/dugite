@@ -11650,7 +11650,11 @@ impl Node {
             // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
             // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
             // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
-            // (consensus sends it through `applyTx`), not the cheap reapply below.
+            // (consensus sends it through `applyTx`), not the cheap reapply below. It is judged
+            // here against the pool as it stands (`LivePoolView`), which shows it at least the
+            // outputs that it has at its place in the pool; the sweep below judges every tx,
+            // these included, in the pool's order (`KeptSoFarView`), so what is left after this
+            // sync is what the in-order pass leaves.
             if let Ok(ledger_era) =
                 u16::try_from(self.era_history.read().await.current_era().to_era_index())
             {

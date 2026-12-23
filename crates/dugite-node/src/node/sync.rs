@@ -543,7 +543,8 @@ impl Node {
         let generation_before = self.mempool.phase2_generation();
         let rolled_back = self.handle_rollback_inner(rollback_point, judge_pool).await;
         let generation_after = self.mempool.phase2_generation();
-        // At most the one pass advance (the fast path and a switch run no pass: none).
+        // At most the one pass advance (a switch, and a rollback with an empty pool, run no
+        // pass: none).
         debug_assert!(
             generation_after.wrapping_sub(generation_before) <= 1,
             "only the rollback's own revalidation pass advances the generation during a rollback"
@@ -577,8 +578,8 @@ impl Node {
             // The pass above already advanced the generation for this switch. Advancing again
             // would spend a second of a submitter's `MAX_STALE_BASIS_RETRIES` on one event: a
             // slow-path switch would then cost three advances (pass, forget, the next block's
-            // re-run) against three attempts, and an honest tx would be refused. The fast path
-            // and a switch ran no pass, so they advance here.
+            // re-run) against three attempts, and an honest tx would be refused. A switch,
+            // and a rollback that found the pool empty, ran no pass, so they advance here.
             super::forget_phase2_basis(
                 &mut recorded,
                 &self.mempool,
@@ -1315,6 +1316,17 @@ impl Node {
                 // mempool/forge tip thought we were, the live tip is now correct
                 // and downstream callers (mempool TTL sweep, BlockFetch decision)
                 // will pick up the new tip on their next iteration.
+                //
+                // The pool is judged against the ledger the rollback left, as on the slow
+                // path. Outside a fork switch the blocks taken back were refused after they
+                // were applied; a tx admitted meanwhile may spend their outputs, and would be
+                // announced to peers until the next block's sweep. The guards go first: the
+                // pass waits for the submitters, which read the ledger.
+                drop(seq);
+                drop(ls);
+                if judge_pool {
+                    self.judge_pool_after_rollback().await;
+                }
                 return true;
             }
             // Else: fall through to the snapshot-reload slow path.  This
@@ -1506,8 +1518,8 @@ impl Node {
         // L529-692, committing under the state lock at L651-681): the pool goes straight from
         // its old set to the revalidated one. Only the insert is excluded, so a submission
         // validated before the pass and inserted after it is not judged against this ledger
-        // (the per-block sweep catches it), and the LedgerSeq fast path above returns without
-        // revalidating at all. Draining it first and re-adding afterwards left
+        // (the per-block sweep catches it). The LedgerSeq fast path above runs the same pass.
+        // Draining it first and re-adding afterwards left
         // it empty and open to submissions in between; those filled it to capacity and the
         // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
         // on every slow-path rollback.
@@ -1518,9 +1530,37 @@ impl Node {
         // opened for the rollback as a whole (this function can be re-entered for a nested
         // rollback, and a window is not re-entrant): only here, where nothing below re-enters.
         // Lock order: the window, then the ledger read.
+        if judge_pool {
+            self.judge_pool_after_rollback().await;
+        }
+
+        // 4. The tip feed follows the ledger. ChainSync followers follow the store,
+        //    which the caller has changed already: a cut announced itself, and after
+        //    a switch each follower finds its place when the first block is announced
+        //    (the LedgerSeq fast path above tells them nothing either). To roll them
+        //    back here would move followers of the current chain for a fork that may
+        //    yet be refused.
+        self.announce_tip_reset(rollback_point);
+
+        true
+    }
+
+    /// The pass over the pool after a rollback outside a fork switch, on either path: every
+    /// pooled tx is judged against the rolled-back ledger, in the pool's order
+    /// (`forge_snapshot::revalidate_pool_after_rollback`). Haskell's mempool syncs with every
+    /// ledger state that becomes the tip (`forkSyncStateOnTipPointChange`, ouroboros-consensus
+    /// 5.5.0.0 `Mempool/Init.hs` L54-64; `implSyncWithLedger`, `Mempool/Update.hs` L530-692).
+    ///
+    /// It opens one sync window (`Mempool::begin_sync`) BEFORE the ledger read it judges
+    /// against, and before it looks whether the pool is empty: a submitter that is judging a tx
+    /// on the ledger from before the rollback inserts it first, and the pass judges it. The
+    /// caller holds no ledger guard and no window (a window is not re-entrant; a nested
+    /// rollback returns before its outer one gets here). Lock order: the window, then the
+    /// ledger read.
+    async fn judge_pool_after_rollback(&self) {
         let window = self.mempool.begin_sync().await;
-        let pending_count = if judge_pool { self.mempool.len() } else { 0 };
-        // An empty pool needs no pass, and a switch wants none: the window closes here.
+        let pending_count = self.mempool.len();
+        // An empty pool needs no pass: the window closes here.
         let window = (pending_count > 0).then_some(window);
         if pending_count > 0 {
             let window = window.expect("opened for a non-empty pool");
@@ -1606,16 +1646,6 @@ impl Node {
             // `handle_ledger_rollback_boxed` forgets it AFTER this returns, this slow path
             // included, so the next applied block's sweep re-runs Phase-2 once.
         }
-
-        // 4. The tip feed follows the ledger. ChainSync followers follow the store,
-        //    which the caller has changed already: a cut announced itself, and after
-        //    a switch each follower finds its place when the first block is announced
-        //    (the LedgerSeq fast path above tells them nothing either). To roll them
-        //    back here would move followers of the current chain for a fork that may
-        //    yet be refused.
-        self.announce_tip_reset(rollback_point);
-
-        true
     }
 
     // NOTE: chain_sync_loop and its helper methods
