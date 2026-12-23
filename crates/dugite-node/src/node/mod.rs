@@ -7423,11 +7423,10 @@ impl Node {
                         )
                         .await;
                         // Root peers: request up to the target (RootPeers.belowTarget).
-                        // As there, no gate for the time that only trusted peers are
-                        // allowed. cardano-node answers with the bootstrap peers then
-                        // (cardano-diffusion `PeerSelectionActions.hs` L71-79). dugite is
-                        // never in that state here: its ledger is only judged too old in
-                        // Genesis mode, which has no bootstrap peers.
+                        // While bootstrap peers are required, cardano-node answers with
+                        // those (cardano-diffusion `PeerSelectionActions.hs` L71-79). Here
+                        // they are peers already, see `TopologyRoots::publish`, and the
+                        // ledger is not asked.
                         let target = root_peer_target(
                             sync_targets_applied,
                             &self.config,
@@ -7440,6 +7439,7 @@ impl Node {
                             &self.ledger_seq,
                             std::time::Instant::now(),
                             target,
+                            bootstrap_peers_only.required(),
                             public_roots,
                         )
                         .await;
@@ -7937,8 +7937,6 @@ impl Node {
     /// - the ledger is too old while the GSM is below CaughtUp
     ///   (`gsmStateToLedgerJudgement`).
     ///
-    /// The trusted-only clamp is not an input. dugite runs its GSM in
-    /// Genesis mode only; in Praos mode `gsm_state` is CaughtUp throughout.
     pub(crate) fn big_ledger_peer_requests_enabled(
         &self,
         genesis_enabled: bool,
@@ -7952,8 +7950,7 @@ impl Node {
         } else {
             self.topology.use_bootstrap_peers()
         };
-        let ledger_too_old = gsm_state != crate::gsm::GenesisSyncState::CaughtUp;
-        !requires_bootstrap_peers(use_bootstrap_peers, ledger_too_old)
+        !requires_bootstrap_peers(use_bootstrap_peers, gsm_state.ledger_too_old())
     }
 
     // ─── Peer Metrics ────────────────────────────────────────────────────────
@@ -15356,6 +15353,7 @@ pub(crate) async fn big_ledger_peer_step(
 /// The target is 0 while a Genesis node syncs (cardano-diffusion 1.4.1.0
 /// `Diffusion/Configuration.hs` `defaultSyncTargets`), so it asks for no ordinary
 /// ledger peer to compete with its big ones.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn public_root_peer_step(
     tasks: &linked_task::LinkedTasks,
     pm: &Arc<RwLock<NodePeerManager>>,
@@ -15363,8 +15361,12 @@ pub(crate) async fn public_root_peer_step(
     ledger_seq: &Arc<RwLock<dugite_ledger::ledger_seq::LedgerSeq>>,
     now: std::time::Instant,
     target: usize,
+    bootstrap_peers_only: bool,
     public_roots: Vec<(String, u16)>,
 ) -> Option<tokio::sync::oneshot::Receiver<Vec<SocketAddr>>> {
+    if bootstrap_peers_only {
+        return None;
+    }
     let kind = crate::ledger_peers::LedgerPeersKind::All;
     let mut w = pm.write().await;
     let n = w.public_root_request_due(now, target)?;

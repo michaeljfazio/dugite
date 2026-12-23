@@ -218,6 +218,7 @@ impl Machinery {
             &h.node.ledger_seq,
             now,
             root_target,
+            false,
             super::public_root_access_points(&h.node.topology),
         )
         .await
@@ -1163,6 +1164,49 @@ fn with_no_source_a_request_adds_the_public_roots() {
     });
 }
 
+/// While bootstrap peers are required the public roots are those (cardano-diffusion
+/// 1.4.1.0 `PeerSelectionActions.hs` L71-79): no request goes to the ledger or to the
+/// topology's public roots, whatever the target. The first round after that asks.
+#[test]
+fn no_public_root_is_asked_for_while_bootstrap_peers_are_required() {
+    with_hang_guard("roots_bootstrap_required", || async {
+        let (h, _) = relay(USE_LEDGER_AFTER - 1000, USE_LEDGER_AFTER - 1000).await;
+        let new_root: SocketAddr = "198.18.3.8:3001".parse().unwrap();
+        let resolver = Arc::new(ScriptedResolver {
+            lookups: Default::default(),
+            panic_on: None,
+            ips: vec![new_root.ip()],
+        });
+        let m = Machinery::with_worker(
+            crate::ledger_peers::UseLedgerPeers::After(USE_LEDGER_AFTER),
+            None,
+            resolver.clone(),
+        );
+        let now = Instant::now();
+        let ask = |required: bool| {
+            super::public_root_peer_step(
+                &h.node.linked_tasks,
+                &h.node.peer_manager,
+                &m.worker,
+                &h.node.ledger_seq,
+                now,
+                1000,
+                required,
+                vec![("relays.example".to_string(), 3001)],
+            )
+        };
+        assert!(ask(true).await.is_none());
+        assert_eq!(
+            resolver.lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let request = ask(false).await.expect("a request is due at once");
+        request.await.expect("the request task");
+        let pm = h.node.peer_manager.read().await;
+        assert!(pm.inner.get_peer(&new_root).is_some());
+    });
+}
+
 /// Answers nothing for `silent.example`, and `ip` for any other name.
 struct SilentForOne {
     asked: Arc<tokio::sync::Notify>,
@@ -1308,7 +1352,8 @@ fn a_panic_in_the_ledger_peers_worker_halts_the_node() {
                 .await
             } else {
                 let target = node.config.target_number_of_root_peers;
-                super::public_root_peer_step(tasks, pm, &m.worker, seq, now, target, roots).await
+                super::public_root_peer_step(tasks, pm, &m.worker, seq, now, target, false, roots)
+                    .await
             };
             let mut halt = node.ledger_halt.subscribe();
             request
