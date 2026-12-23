@@ -1,3 +1,4 @@
+use super::envelope::AddressNetwork;
 use super::{address_text, key_file};
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -43,16 +44,8 @@ enum AddressSubcommand {
         /// Stake verification key as an inline bech32 or hex STRING
         #[arg(long, conflicts_with = "stake_verification_key_file")]
         stake_verification_key: Option<String>,
-        /// Use the mainnet network (cardano-cli compatible)
-        #[arg(long, conflicts_with_all = ["testnet_magic", "network"])]
-        mainnet: bool,
-        /// Use a testnet with the given network magic (cardano-cli compatible)
-        #[arg(long, conflicts_with = "network")]
-        testnet_magic: Option<u32>,
-        /// Network (mainnet or testnet) — dugite extension; cardano-cli uses
-        /// --mainnet / --testnet-magic instead
-        #[arg(long)]
-        network: Option<String>,
+        #[command(flatten)]
+        network: AddressNetwork,
         /// Output file (prints to stdout if not provided)
         #[arg(long)]
         out_file: Option<PathBuf>,
@@ -127,22 +120,10 @@ impl AddressCmd {
                 payment_verification_key,
                 stake_verification_key_file,
                 stake_verification_key,
-                mainnet,
-                testnet_magic,
                 network,
                 out_file,
             } => {
-                // cardano-cli takes `--mainnet | --testnet-magic NATURAL` and
-                // honours CARDANO_NODE_NETWORK_ID; `--network` is a dugite
-                // extension kept for compatibility. A typo in any explicit
-                // source is a hard error — the old silent Testnet fallback
-                // turned "mainnnet" into a valid-looking testnet address
-                // (#934). See resolve_network for the precedence rules (#935).
-                let network_id = crate::commands::envelope::resolve_network(
-                    mainnet,
-                    testnet_magic,
-                    network.as_deref(),
-                )?;
+                let network_id = network.id()?;
 
                 let payment_hash = match (&payment_verification_key_file, &payment_verification_key)
                 {
@@ -307,10 +288,8 @@ mod tests {
                 payment_verification_key_file: Some(vkey),
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 stake_verification_key_file: None,
-                network: Some("mainnet".to_string()),
+                network: AddressNetwork::named("mainnet"),
                 out_file: Some(out.clone()),
             },
         }
@@ -341,11 +320,9 @@ mod tests {
             command: AddressSubcommand::Build {
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 payment_verification_key_file: Some(payment),
                 stake_verification_key_file: Some(stake),
-                network: Some("testnet".to_string()),
+                network: AddressNetwork::named("testnet"),
                 out_file: Some(out.clone()),
             },
         }
@@ -384,10 +361,8 @@ mod tests {
                 payment_verification_key_file: Some(vkey),
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 stake_verification_key_file: None,
-                network: Some("mainnnet".to_string()),
+                network: AddressNetwork::named("mainnnet"),
                 out_file: None,
             },
         }
@@ -414,10 +389,8 @@ mod tests {
                 payment_verification_key_file: Some(vkey),
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 stake_verification_key_file: None,
-                network: Some("testnet-magic".to_string()),
+                network: AddressNetwork::named("testnet-magic"),
                 out_file: Some(out.clone()),
             },
         }
@@ -434,11 +407,9 @@ mod tests {
             command: AddressSubcommand::Build {
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 payment_verification_key_file: Some(dir.path().join("missing.vkey")),
                 stake_verification_key_file: None,
-                network: Some("mainnet".to_string()),
+                network: AddressNetwork::named("mainnet"),
                 out_file: None,
             },
         }
@@ -456,10 +427,8 @@ mod tests {
                 payment_verification_key_file: Some(vkey),
                 payment_verification_key: None,
                 stake_verification_key: None,
-                mainnet: false,
-                testnet_magic: None,
                 stake_verification_key_file: None,
-                network: Some("testnet".to_string()),
+                network: AddressNetwork::named("testnet"),
                 out_file: Some(out.clone()),
             },
         }

@@ -1,3 +1,4 @@
+use super::envelope::NodeNetwork;
 use super::key_file;
 use super::op_cert_counter::IssueCounter;
 use super::pool_args;
@@ -5,6 +6,7 @@ use super::tx_metadata::{parse_json, Json};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
+use dugite_primitives::network::NetworkId;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
@@ -15,6 +17,7 @@ pub struct StakePoolCmd {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum StakePoolSubcommand {
     /// Generate pool keys (cold, VRF, KES)
     KeyGen {
@@ -112,8 +115,10 @@ enum StakePoolSubcommand {
         /// Pool metadata URL
         #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
         metadata_url: Option<String>,
-        /// Use testnet network ID for reward account (default: mainnet)
-        #[arg(long)]
+        #[command(flatten)]
+        network: NodeNetwork,
+        /// A testnet, without its magic: dugite's own option, not in cardano-cli
+        #[arg(long, conflicts_with_all = ["mainnet", "testnet_magic"])]
         testnet: bool,
         /// Pool metadata hash (hex)
         #[arg(long, value_parser = pool_args::metadata_hash, requires = "metadata_url")]
@@ -317,11 +322,17 @@ impl StakePoolCmd {
                 pool_relay_ipv4,
                 single_host_pool_relay,
                 multi_host_pool_relay,
+                network,
                 testnet,
                 metadata_url,
                 metadata_hash,
                 out_file,
             } => {
+                // An error before anything is read, let alone written.
+                let network_id = match testnet {
+                    true => NetworkId::Testnet,
+                    false => network.id()?,
+                };
                 // Read pool operator (cold) vkey
                 let cold_vk = key_file::POOL
                     .read_hash(&cold_verification_key_file)?
@@ -370,8 +381,7 @@ impl StakePoolCmd {
                 enc.u64(margin.numerator)?;
                 enc.u64(margin.denominator)?;
                 // reward account: e0 = testnet, e1 = mainnet
-                let network_byte = if testnet { 0xe0u8 } else { 0xe1u8 };
-                let mut reward_account = vec![network_byte];
+                let mut reward_account = vec![0xe0 | network_id.to_u8()];
                 reward_account.extend_from_slice(&reward_vk);
                 enc.bytes(&reward_account)?;
                 // pool owners
