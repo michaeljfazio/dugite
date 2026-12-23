@@ -746,7 +746,7 @@ pub(crate) enum PeerFailureKind {
     Ended(ChainSyncClientResult),
 }
 
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 
 use dugite_network::peer::governor::GovernorAction;
@@ -1505,27 +1505,6 @@ const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
 /// `ConnectionManager/Core.hs` L274).
 const DEFAULT_TIME_WAIT: Duration = Duration::from_secs(60);
 
-/// A PeerSharing request slot, given back when the request that holds it is over,
-/// however it ends: the slots are shared by every peer. A request carries it
-/// through the queue, so one that no client takes gives it back too.
-struct InFlightSlot(Arc<std::sync::atomic::AtomicU32>);
-
-impl InFlightSlot {
-    fn claim(in_flight: &Arc<std::sync::atomic::AtomicU32>) -> Self {
-        in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(Arc::clone(in_flight))
-    }
-}
-
-impl Drop for InFlightSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// How many peers to ask for, and the slot of the request.
-type ShareRequest = (u8, InFlightSlot);
-
 /// Manages per-peer connections and temperature transitions.
 ///
 /// Matches Haskell `PeerStateActions`: temperature-based protocol activation
@@ -1792,24 +1771,28 @@ pub struct ConnectionLifecycleManager {
     /// Per-peer PeerSharing client request channels.
     ///
     /// Inserted when the PeerSharing client task starts (at warm promotion).
-    /// The task loops waiting for a `u8` request amount; the governor sends
-    /// amounts here via `GovernorAction::PeerShareRequest`.  Entries are
+    /// The task loops waiting for a request; the governor's
+    /// `GovernorAction::PeerShareRequest` sends them here.  Entries are
     /// removed when the task exits (connection teardown or cancel).
     ///
     /// Matches Haskell's `PeerSharingRegistry` /
     /// `PeerSharingController.requestQueue` pattern from
     /// `ouroboros-network/lib/Ouroboros/Network/PeerSharing.hs`.
-    peersharing_request_txs: HashMap<ConnectionId, mpsc::Sender<ShareRequest>>,
+    peersharing_request_txs: HashMap<ConnectionId, mpsc::Sender<PeerShareRequest>>,
 
-    /// Global count of PeerSharing requests currently in-flight across ALL peers.
-    ///
-    /// Capped at `PEERSHARING_MAX_IN_FLIGHT` (= 2, matching Haskell's
-    /// `policyMaxInProgressPeerShareReqs = 2` in
-    /// `ouroboros-network/lib/Ouroboros/Network/Diffusion/Policies.hs`).
-    /// The PeerSharing client task atomically increments this before sending
-    /// a request and decrements it on completion; the governor checks before
-    /// dispatching new requests so at most 2 peers are being asked simultaneously.
-    peersharing_in_flight: Arc<std::sync::atomic::AtomicU32>,
+    /// A permit for each PeerSharing request that may be in progress, over all
+    /// peers (`PEERSHARING_MAX_IN_FLIGHT`).  The task of a request holds one
+    /// until the request is over, as `inProgressPeerShareReqs` counts
+    /// `jobPeerShare` in ouroboros-network 2.1.1.0 `Governor/KnownPeers.hs`.
+    peersharing_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// What the governor asks a peer's PeerSharing client for.
+struct PeerShareRequest {
+    amount: u8,
+    /// The routable peers of the answer. Dropped unused if the request fails;
+    /// closed once it is over (`PEERSHARING_REQUEST_TIMEOUT`).
+    answer: oneshot::Sender<Vec<SocketAddr>>,
 }
 
 /// Errors from lifecycle management operations.
@@ -1960,7 +1943,9 @@ impl ConnectionLifecycleManager {
             time_wait: DEFAULT_TIME_WAIT,
             tx_validator,
             peersharing_request_txs: HashMap::new(),
-            peersharing_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            peersharing_slots: Arc::new(tokio::sync::Semaphore::new(
+                Self::PEERSHARING_MAX_IN_FLIGHT,
+            )),
         }
     }
 
@@ -3232,7 +3217,12 @@ impl ConnectionLifecycleManager {
     ///
     /// Matches Haskell `policyMaxInProgressPeerShareReqs = 2` from
     /// `ouroboros-network/lib/Ouroboros/Network/Diffusion/Policies.hs`.
-    const PEERSHARING_MAX_IN_FLIGHT: u32 = 2;
+    const PEERSHARING_MAX_IN_FLIGHT: usize = 2;
+
+    /// How long a PeerSharing request may be in progress: Haskell's
+    /// `policyPeerShareOverallTimeout` (ouroboros-network 2.1.1.0
+    /// `Diffusion/Policies.hs` L168).
+    const PEERSHARING_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Minimum peers requested per share round.
     ///
@@ -3245,11 +3235,11 @@ impl ConnectionLifecycleManager {
     /// Start the PeerSharing client task for a newly-warmed peer.
     ///
     /// Takes the `peersharing_client_channel` from `conn` (if present) and
-    /// spawns a long-lived task that loops waiting for request amounts on the
+    /// spawns a long-lived task that loops waiting for requests on the
     /// returned `mpsc::Sender`.  The governor calls
     /// [`dispatch_peersharing_request`] to enqueue work; the task executes the
-    /// `MsgShareRequest → MsgSharePeers` exchange and adds routable results to
-    /// the peer manager.
+    /// `MsgShareRequest → MsgSharePeers` exchange and hands the answer to the
+    /// task of the request.
     ///
     /// Returns the sender half of the request channel so the caller can stash
     /// it in `peersharing_request_txs`.  Returns `None` when the channel is
@@ -3266,11 +3256,10 @@ impl ConnectionLifecycleManager {
         addr: SocketAddr,
         conn: &mut super::peer_connection::PeerConnection,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Option<mpsc::Sender<ShareRequest>> {
+    ) -> Option<mpsc::Sender<PeerShareRequest>> {
         let channel = conn.take_peersharing_client_channel()?;
 
-        let (req_tx, mut requests) = mpsc::channel::<ShareRequest>(4);
-        let peer_manager = self.peer_manager_for_servers.clone();
+        let (req_tx, mut requests) = mpsc::channel::<PeerShareRequest>(4);
 
         let run: ProtocolTaskFn = Box::new(move |mut channel, cancel| {
             Box::pin(async move {
@@ -3278,17 +3267,22 @@ impl ConnectionLifecycleManager {
                 debug!(%addr, "peersharing client task started");
 
                 loop {
-                    // Wait for a request amount from the governor, or exit when
+                    // Wait for a request from the governor, or exit when
                     // the channel is closed (connection teardown) or cancelled.
                     let next = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
                         next = requests.recv() => next,
                     };
-                    let Some((amount, _slot)) = next else {
+                    let Some(PeerShareRequest { amount, answer }) = next else {
                         debug!(%addr, "peersharing client task exited");
                         return ClientProtocolOutcome::Ended;
                     };
+
+                    if answer.is_closed() {
+                        // Its time was up before the peer answered the last one.
+                        continue;
+                    }
 
                     debug!(%addr, amount, "peersharing: sending MsgShareRequest");
                     let reply = tokio::select! {
@@ -3309,22 +3303,8 @@ impl ConnectionLifecycleManager {
                             )
                         }
                         Ok(Err(e)) => return ClientProtocolOutcome::Failed(e.to_string()),
-                        Ok(Ok(peers)) if peers.is_empty() => {
-                            debug!(%addr, "PeerSharing: peer returned no addresses");
-                        }
-                        Ok(Ok(peers)) => {
-                            let discovered = peers.len();
-                            let mut pm = peer_manager.write().await;
-                            for peer_addr in peers {
-                                pm.add_shared_peer(peer_addr);
-                            }
-                            drop(pm);
-                            info!(
-                                %addr,
-                                discovered,
-                                "PeerSharing: added peers to cold set"
-                            );
-                        }
+                        // An answer after the request's own time limit is not used.
+                        Ok(Ok(peers)) => drop(answer.send(peers)),
                     }
                 }
             })
@@ -3344,19 +3324,19 @@ impl ConnectionLifecycleManager {
     ///
     /// Request amount: `PEERSHARING_DEFAULT_AMOUNT = 8`, matching Haskell's
     /// `max 8 (objective `div` numPeerShareReqs)` lower bound.
+    ///
+    /// The request is a task of its own, which holds the slot. It ends with the
+    /// answer, with a failure (the client drops the request, wherever it was)
+    /// or after `PEERSHARING_REQUEST_TIMEOUT`, and the slot is free again.
     fn dispatch_peersharing_request(&mut self, addr: SocketAddr) {
-        let in_flight = self
-            .peersharing_in_flight
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if in_flight >= Self::PEERSHARING_MAX_IN_FLIGHT {
+        let Ok(slot) = Arc::clone(&self.peersharing_slots).try_acquire_owned() else {
             debug!(
                 %addr,
-                in_flight,
                 max = Self::PEERSHARING_MAX_IN_FLIGHT,
                 "PeerSharing: skipping request — global concurrency cap reached"
             );
             return;
-        }
+        };
 
         // Each connection to the peer has its own client.
         let Some((_, tx)) = self
@@ -3368,25 +3348,44 @@ impl ConnectionLifecycleManager {
             return;
         };
 
-        // A request that cannot be queued gives its slot back at once.
-        let request = (
-            Self::PEERSHARING_DEFAULT_AMOUNT,
-            InFlightSlot::claim(&self.peersharing_in_flight),
-        );
-        match tx.try_send(request) {
-            Ok(()) => {
-                debug!(
-                    %addr,
-                    amount = Self::PEERSHARING_DEFAULT_AMOUNT,
-                    "PeerSharing: dispatched request to client task"
-                );
-            }
-            Err(_) => {
-                // Channel full (another request already in-flight for this peer)
-                // or closed (task exited).
-                debug!(%addr, "PeerSharing: failed to dispatch request (task busy or closed)");
-            }
+        let amount = Self::PEERSHARING_DEFAULT_AMOUNT;
+        let (answer, answered) = oneshot::channel();
+        if tx.try_send(PeerShareRequest { amount, answer }).is_err() {
+            // Channel full (the peer has not answered earlier requests) or
+            // closed (task exited).
+            debug!(%addr, "PeerSharing: failed to dispatch request (task busy or closed)");
+            return;
         }
+        debug!(%addr, amount, "PeerSharing: dispatched request to client task");
+
+        let peer_manager = self.peer_manager_for_servers.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            match tokio::time::timeout(Self::PEERSHARING_REQUEST_TIMEOUT, answered).await {
+                Ok(Ok(peers)) if !peers.is_empty() => {
+                    let discovered = peers.len();
+                    let mut pm = peer_manager.write().await;
+                    for peer_addr in peers {
+                        pm.add_shared_peer(peer_addr);
+                    }
+                    drop(pm);
+                    info!(
+                        %addr,
+                        discovered,
+                        "PeerSharing: added peers to cold set"
+                    );
+                }
+                Ok(Ok(_)) => {
+                    debug!(%addr, "PeerSharing: peer returned no addresses");
+                }
+                Ok(Err(_)) => {
+                    debug!(%addr, "PeerSharing: the client ended without an answer");
+                }
+                Err(_) => {
+                    debug!(%addr, "PeerSharing: no answer within the time limit");
+                }
+            }
+        });
     }
 
     /// Create the ChainSync protocol task closure for a specific peer.
@@ -5466,6 +5465,11 @@ impl TxValidator for NoOpTxValidator {
 
 #[cfg(test)]
 impl ConnectionLifecycleManager {
+    /// The peer manager that the protocol tasks write to.
+    pub(super) fn peer_manager_for_servers(&self) -> Arc<RwLock<NodePeerManager>> {
+        self.peer_manager_for_servers.clone()
+    }
+
     /// Create a minimal `ConnectionLifecycleManager` for use in unit tests.
     ///
     /// All channels and shared state are stubbed out with fresh, disconnected
@@ -7141,7 +7145,7 @@ pub(crate) mod tests {
             Self(ConnectionLifecycleManager::new_for_test())
         }
 
-        fn insert(&mut self, addr: SocketAddr, tx: mpsc::Sender<ShareRequest>) {
+        fn insert(&mut self, addr: SocketAddr, tx: mpsc::Sender<PeerShareRequest>) {
             let cid = ConnectionId {
                 local: peer(1),
                 remote: addr,
@@ -7153,10 +7157,9 @@ pub(crate) mod tests {
             self.0.dispatch_peersharing_request(addr);
         }
 
-        fn inflight(&self) -> u32 {
-            self.0
-                .peersharing_in_flight
-                .load(std::sync::atomic::Ordering::Relaxed)
+        fn inflight(&self) -> usize {
+            ConnectionLifecycleManager::PEERSHARING_MAX_IN_FLIGHT
+                - self.0.peersharing_slots.available_permits()
         }
     }
 
@@ -7261,7 +7264,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dispatch_sends_request_and_increments_inflight() {
         let addr = peer(3001);
-        let (tx, mut rx) = mpsc::channel::<ShareRequest>(4);
+        let (tx, mut rx) = mpsc::channel::<PeerShareRequest>(4);
         let mut state = PsDispatchState::new();
         state.insert(addr, tx);
 
@@ -7272,9 +7275,9 @@ pub(crate) mod tests {
             1,
             "in-flight counter must be 1 after one dispatch"
         );
-        let (received, _slot) = rx.recv().await.expect("channel must have one item");
+        let received = rx.recv().await.expect("channel must have one item");
         assert_eq!(
-            received,
+            received.amount,
             ConnectionLifecycleManager::PEERSHARING_DEFAULT_AMOUNT,
             "dispatched amount must equal PEERSHARING_DEFAULT_AMOUNT"
         );
@@ -7291,9 +7294,9 @@ pub(crate) mod tests {
         let addr_b = peer(3002);
         let addr_c = peer(3003);
 
-        let (tx_a, _rx_a) = mpsc::channel::<ShareRequest>(4);
-        let (tx_b, _rx_b) = mpsc::channel::<ShareRequest>(4);
-        let (tx_c, _rx_c) = mpsc::channel::<ShareRequest>(4);
+        let (tx_a, _rx_a) = mpsc::channel::<PeerShareRequest>(4);
+        let (tx_b, _rx_b) = mpsc::channel::<PeerShareRequest>(4);
+        let (tx_c, _rx_c) = mpsc::channel::<PeerShareRequest>(4);
 
         let mut state = PsDispatchState::new();
         state.insert(addr_a, tx_a);
@@ -7328,7 +7331,7 @@ pub(crate) mod tests {
     async fn dispatch_duplicate_guard_releases_inflight_on_full_channel() {
         let addr = peer(3001);
         // Channel with capacity 1 — fills after one dispatch.
-        let (tx, _rx) = mpsc::channel::<ShareRequest>(1);
+        let (tx, _rx) = mpsc::channel::<PeerShareRequest>(1);
         let mut state = PsDispatchState::new();
         state.insert(addr, tx);
 
@@ -7366,7 +7369,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_panic_gives_back_every_peersharing_slot() {
         let mut state = PsDispatchState::new();
-        let (tx, mut requests) = mpsc::channel::<ShareRequest>(4);
+        let (tx, mut requests) = mpsc::channel::<PeerShareRequest>(4);
         state.insert(peer(3001), tx);
         state.dispatch(peer(3001));
         state.dispatch(peer(3001));
@@ -7376,22 +7379,29 @@ pub(crate) mod tests {
             panic!("a test");
         });
         assert!(client.await.unwrap_err().is_panic());
-        assert_eq!(state.inflight(), 0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.inflight() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both slots are free");
     }
 
     /// A request that is sent while its client ends is taken by nobody. The queue
     /// is closed and drained, and the request arrives after that: a sender that
     /// had its place already is not refused.
     #[tokio::test]
-    async fn a_request_sent_while_the_client_ends_gives_its_slot_back() {
-        let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (tx, mut requests) = mpsc::channel::<ShareRequest>(4);
+    async fn a_request_sent_while_the_client_ends_is_over() {
+        let (answer, answered) = oneshot::channel();
+        let (tx, mut requests) = mpsc::channel::<PeerShareRequest>(4);
         let place = tx.try_reserve().unwrap();
         requests.close();
         assert!(requests.try_recv().is_err(), "nothing to drain yet");
-        place.send((8, InFlightSlot::claim(&in_flight)));
+        place.send(PeerShareRequest { amount: 8, answer });
         drop((requests, tx));
-        assert_eq!(in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let over = tokio::time::timeout(Duration::from_secs(5), answered).await;
+        assert!(over.expect("the request is over").is_err());
     }
 
     /// The run loop dials an address again only after the result of the last dial.

@@ -15489,6 +15489,8 @@ mod opcert_startup_tests;
 #[cfg(test)]
 mod open_chunk_serve_tests;
 #[cfg(test)]
+mod peersharing_client_tests;
+#[cfg(test)]
 mod peersharing_server_tests;
 #[cfg(test)]
 mod pool_metadata_hash_tests;

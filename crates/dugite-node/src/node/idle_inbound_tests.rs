@@ -210,7 +210,7 @@ enum End {
 
 /// Let `time` pass on the test clock and every task do what is due. The clock
 /// is ours, the sockets are real.
-async fn pass(time: Duration) {
+pub(super) async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
     tokio::time::resume();
@@ -272,7 +272,9 @@ impl<Remote> Accepted<Remote> {
 }
 
 /// Both ends of a new connection, and the address of the one that opened it.
-async fn connection(initiator_only: bool) -> (PeerConnection, SocketAddr, PeerConnection) {
+pub(super) async fn connection(
+    initiator_only: bool,
+) -> (PeerConnection, SocketAddr, PeerConnection) {
     let magic = u64::from(MAGIC);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
