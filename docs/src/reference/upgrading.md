@@ -253,6 +253,12 @@ Funds are at risk: an output at a PlutusV1 or V2 script address that has no datu
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
 transaction view --tx-body-file` before you sign.
 
+**`dugite-cli` no longer assumes mainnet.** Commands that talk to a node, `address build`,
+`stake-address build`, `stake-pool registration-certificate` and `genesis initial-txin` need the
+network: give `--mainnet` or `--testnet-magic`, or set `CARDANO_NODE_NETWORK_ID` to `mainnet` or to the
+magic. Without it they stop with an error. `transaction build` with `--fee` and without scripts
+needs no network.
+
 **`dugite-cli transaction calculate-min-fee` prints JSON**, `{"fee": 168449}`, as in cardano-cli. For
 the old form, `168449 Lovelace`, give `--output-text`.
 
