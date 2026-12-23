@@ -296,6 +296,144 @@ async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
     .await;
 }
 
+/// A pooled tx that failed Phase-2 makes one output, its collateral return, at the index after
+/// its regular outputs (`mkCollateralTxIn`). A child may use that one and none of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_of_a_failed_pooled_tx_may_use_only_its_collateral_return() {
+    let sk = key();
+    let (validator, mempool, funding, coin) = setup(&sk);
+    let second = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5b; 32]),
+        index: 0,
+    };
+    let own = 10_000_000;
+    validator
+        .ledger
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(second.clone(), out(&sk, own));
+    let returned = coin - FEE;
+    let mut failed = Transaction::empty_with_hash(Hash32::from_bytes([0xF1; 32]));
+    failed.era = Era::Conway;
+    failed.is_valid = false;
+    failed.body.inputs = vec![second.clone()];
+    failed.body.outputs = vec![out(&sk, own - FEE)];
+    failed.body.collateral = vec![funding];
+    failed.body.collateral_return = Some(out(&sk, returned));
+    let id = failed.hash;
+    mempool.add_tx(id, failed, 300).expect("pooled");
+
+    for (index, coin, exists) in [(0, own - FEE, false), (1, returned, true)] {
+        let made = TransactionInput {
+            transaction_id: id,
+            index,
+        };
+        let reads = signed(&sk, |body| {
+            body.inputs = vec![second.clone()];
+            body.reference_inputs = vec![made.clone()];
+            body.outputs = vec![out(&sk, own - FEE)];
+        });
+        let pledges = signed(&sk, |body| {
+            body.inputs = vec![second.clone()];
+            body.collateral = vec![made.clone()];
+            body.outputs = vec![out(&sk, own - FEE)];
+        });
+        for (how, bytes) in [
+            ("spends", spend(&sk, made.clone(), coin)),
+            ("reads", reads),
+            ("pledges", pledges),
+        ] {
+            let verdict = format!("{:?}", validator.validate_tx(conway(), &bytes));
+            assert_eq!(
+                verdict,
+                verdict_over_a_copy(&validator, &bytes).await,
+                "{how} output {index}"
+            );
+            assert_eq!(
+                verdict == "Ok(())",
+                exists,
+                "{how} output {index}: {verdict}"
+            );
+        }
+    }
+}
+
+/// An output read through the pool is the one its tx carried, byte for byte, with its inline
+/// datum and its reference script: a child spends a script-locked output with the script that
+/// a pooled output holds, and cannot once that output is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pooled_output_keeps_its_datum_its_script_and_its_bytes() {
+    use dugite_ledger::utxo::UtxoLookup;
+    use dugite_primitives::transaction::{NativeScript, PlutusData, ScriptRef};
+
+    let sk = key();
+    let (validator, mempool, funding, coin) = setup(&sk);
+    // `RequireAllOf []`, which always holds: `[1, []]`.
+    let hash = dugite_primitives::hash::blake2b_224_tagged(0, &[0x82, 0x01, 0x80]);
+    let half = (coin - FEE) / 2;
+    let mut holds_the_script = out(&sk, half);
+    holds_the_script.script_ref = Some(ScriptRef::native(NativeScript::ScriptAll(vec![])));
+    // A list of indefinite length, which a fresh encoding would not give back.
+    let datum = vec![0x9f, 0x01, 0xff];
+    holds_the_script.datum = OutputDatum::InlineDatum {
+        data: PlutusData::List(vec![PlutusData::Integer(1.into())]),
+        raw_cbor: Some(datum.clone()),
+    };
+    let mut locked = out(&sk, half);
+    locked.address = Address::Enterprise(EnterpriseAddress {
+        network: NetworkId::Testnet,
+        payment: Credential::Script(hash),
+    });
+    let parent = signed(&sk, |body| {
+        body.inputs = vec![funding];
+        body.outputs = vec![holds_the_script, locked];
+    });
+    let id =
+        admit_n2c_tx(&validator, &mempool, conway(), &parent, Default::default()).expect("parent");
+    let of = |index| TransactionInput {
+        transaction_id: id,
+        index,
+    };
+
+    let (_, sent) = crate::node::serve::match_tx(conway(), conway(), &parent).expect("decodes");
+    let read = {
+        let ledger = validator.ledger.read().await;
+        let view = crate::node::forge_snapshot::LivePoolView {
+            on_chain: &ledger.utxo.utxo_set,
+            pool: &mempool,
+        };
+        view.lookup(&of(0)).expect("pooled")
+    };
+    assert_eq!(read, sent.body.outputs[0]);
+    assert!(read.raw_cbor.is_some(), "the output's own bytes");
+    assert!(read.script_ref.is_some());
+    let OutputDatum::InlineDatum { raw_cbor, .. } = &read.datum else {
+        panic!("an inline datum: {:?}", read.datum);
+    };
+    assert_eq!(raw_cbor.as_ref(), Some(&datum));
+
+    let spends_locked = |reference_inputs: Vec<TransactionInput>| {
+        signed(&sk, |body| {
+            body.inputs = vec![of(1)];
+            body.reference_inputs = reference_inputs;
+            body.outputs = vec![out(&sk, half - FEE)];
+        })
+    };
+    let with_the_script = spends_locked(vec![of(0)]);
+    validator
+        .validate_tx(conway(), &with_the_script)
+        .expect("the script is in a pooled output");
+    assert_eq!(
+        verdict_over_a_copy(&validator, &with_the_script).await,
+        "Ok(())"
+    );
+    validator
+        .validate_tx(conway(), &spends_locked(vec![]))
+        .expect_err("nothing holds the script");
+}
+
 /// With the pool one tx short of its limit, judging a tx copies the one pooled output it
 /// spends, and none for a tx that spends from the chain. Admission used to copy them all.
 /// The times are printed, not judged: they depend on the machine's load.
