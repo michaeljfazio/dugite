@@ -42,8 +42,8 @@ pub(crate) fn pooled_tx_verdict(
         utxo_view,
     ) {
         Some(MempoolRefusal::AllInputsSpent) => return Err(PooledTxRefusal::AllInputsSpent),
-        Some(MempoolRefusal::UnelectedCommitteeVoters(_)) => {
-            return Err(PooledTxRefusal::UnelectedCommitteeVoter)
+        Some(MempoolRefusal::UnelectedCommitteeVoters(text)) => {
+            return Err(PooledTxRefusal::UnelectedCommitteeVoters(text))
         }
         None => {}
     }
@@ -199,7 +199,7 @@ pub(crate) fn revalidate_pool_after_rollback(
             Err(refusal) => {
                 tracing::info!(
                     tx_hash = %tx.hash.to_hex(),
-                    ?refusal,
+                    %refusal,
                     "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
                 );
                 false
@@ -345,7 +345,7 @@ fn removed_txs(
             |hash| match (refusals.next_if(|(tx, _)| tx == hash), refused) {
                 (Some((_, refusal)), _) => {
                     refused = Some(hash);
-                    format!("{hash}: {refusal:?}")
+                    format!("{hash}: {refusal}")
                 }
                 (None, Some(parent)) => format!("{hash}: depends on {parent}"),
                 (None, None) => hash.to_string(),
@@ -356,13 +356,27 @@ fn removed_txs(
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // the reasons are read through `Debug`, for the log
 pub(crate) enum PooledTxRefusal {
     AllInputsSpent,
-    UnelectedCommitteeVoter,
+    /// With the text that names them.
+    UnelectedCommitteeVoters(String),
     Invalid(Vec<ValidationError>),
     /// The era rules did not apply it after the earlier txs of the block (forging only).
     NotApplied(dugite_ledger::state::LedgerError),
+}
+
+impl std::fmt::Display for PooledTxRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllInputsSpent => f.write_str(dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
+            Self::UnelectedCommitteeVoters(text) => f.write_str(text),
+            Self::Invalid(errors) => {
+                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                f.write_str(&errors.join("; "))
+            }
+            Self::NotApplied(error) => error.fmt(f),
+        }
+    }
 }
 
 /// `&(impl UtxoLookup + ?Sized)` as a `&dyn UtxoLookup`.
@@ -1622,14 +1636,17 @@ pub(super) mod tests {
                 .unwrap_or_else(|| panic!("{hash} is not named in {txs}"));
             rest.to_string()
         };
-        assert!(reason_of(lost).starts_with("AllInputsSpent"), "{txs}");
+        assert!(
+            reason_of(lost).starts_with(dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
+            "{txs}"
+        );
         for dependent in [child, grandchild] {
             assert!(
                 reason_of(dependent).starts_with(&format!("depends on {lost}")),
                 "{txs}"
             );
         }
-        assert!(reason_of(expired).starts_with("Invalid(["), "{txs}");
+        assert!(reason_of(expired).contains("TTL expired"), "{txs}");
     }
 
     /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
@@ -1907,7 +1924,7 @@ pub(super) mod tests {
                 );
             } else {
                 assert!(
-                    matches!(verdict, Err(PooledTxRefusal::UnelectedCommitteeVoter)),
+                    matches!(verdict, Err(PooledTxRefusal::UnelectedCommitteeVoters(_))),
                     "{verdict:?}"
                 );
             }
