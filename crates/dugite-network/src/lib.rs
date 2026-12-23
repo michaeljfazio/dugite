@@ -1958,6 +1958,16 @@ pub trait UtxoQueryProvider: Send + Sync {
         Some(vec![])
     }
 
+    /// This provider for one query, which gives up waiting once `abandoned` is set: the
+    /// client has left, or the node stops. `None`, the default, if the provider never
+    /// waits; the query then uses the provider itself.
+    fn for_query(
+        &self,
+        _abandoned: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<std::sync::Arc<dyn UtxoQueryProvider>> {
+        None
+    }
+
     /// Return the entire UTxO set (GetUTxOWhole) as of `at`.
     /// Default returns empty — override if the store supports it.
     fn utxos_all(&self, _at: &UtxoViewPoint) -> Option<Vec<UtxoSnapshot>> {

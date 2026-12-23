@@ -109,7 +109,17 @@ impl QueryHandler {
     }
 
     /// This handler for one query, which may stop early once `abandoned` is set.
+    ///
+    /// The UTxO provider is told as well: it may wait for the ledger, and must not go on
+    /// waiting for a query nobody wants.
     pub(crate) fn abandoned_by(mut self, abandoned: Arc<AtomicBool>) -> Self {
+        if let Some(of_the_query) = self
+            .utxo_provider
+            .as_ref()
+            .and_then(|provider| provider.for_query(&abandoned))
+        {
+            self.utxo_provider = Some(of_the_query);
+        }
         self.abandoned = abandoned;
         self
     }
