@@ -18962,15 +18962,11 @@ fn rollback_reconstructs_pool_retirement_epoch_overwrite() {
     );
 }
 
-/// #806 DEFECT A: `save_ledger_snapshot` (dugite-node) clears `utxo.diff_seq`
-/// to reclaim memory (diffs are `#[serde(skip)]`, not persisted) but does
-/// NOT clear the `LedgerSeq`. If a rollback target then lands further back
-/// than the diffs retained since that clear, `diff_seq.len() < n` — reverse
-/// applying only `diff_seq.len()` UTxO diffs while restoring non-UTxO state
-/// `n` blocks back would silently desync the UTxO set from the rest of
-/// ledger state. `rollback_via_seq` must detect this BEFORE mutating
-/// anything and return `None` so the caller falls back to snapshot reload,
-/// rather than performing a partial, corrupting rollback.
+/// #806: a `DiffSeq` that is shorter than the rollback. Undoing only the diffs it has
+/// while the rest of the state goes back `n` blocks would silently part the UTxO set
+/// from the rest, so `rollback_via_seq` must see it before it changes anything and
+/// return `None`: the caller then reloads a snapshot. Saving a snapshot does not
+/// shorten the `DiffSeq`; the test does it by hand.
 #[test]
 fn rollback_via_seq_detects_diff_seq_desync_and_bails_out() {
     let params = ProtocolParameters::mainnet_defaults();
@@ -19028,14 +19024,9 @@ fn rollback_via_seq_detects_diff_seq_desync_and_bails_out() {
     seq.push(d1);
 
     assert_eq!(seq.len(), 2, "both block deltas are in the volatile window");
-    assert_eq!(
-        state.utxo.diff_seq.len(),
-        2,
-        "diff_seq mirrors the seq before any snapshot clear"
-    );
+    assert_eq!(state.utxo.diff_seq.len(), 2, "diff_seq mirrors the seq");
 
-    // Simulate `save_ledger_snapshot`'s `ls.utxo.diff_seq.clear()` — the
-    // LedgerSeq is untouched, reproducing the desync.
+    // Nothing in the node shortens the DiffSeq alone: do it by hand.
     state.utxo.diff_seq.clear();
 
     let utxo_len_before = state.utxo.utxo_set.len();
