@@ -344,6 +344,14 @@ pub enum ProtocolError {
         /// Human-readable description of the decode error.
         reason: String,
     },
+    /// A local state query this node understood and does not answer: a result over a
+    /// limit, an acquired point that is no longer available, a ledger it cannot encode.
+    /// LocalStateQuery has no message for that, so the connection is closed; this is
+    /// what the node's log says about it. Not a decode failure: the query was well formed.
+    QueryRefused {
+        /// The query and why it is not answered, with what the user can do about it.
+        reason: String,
+    },
     /// Protocol state machine is in an unexpected state for the operation.
     StateViolation {
         /// Name of the mini-protocol.
@@ -447,6 +455,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::CborDecode { protocol, reason } => {
                 write!(f, "{protocol}: CBOR decode error: {reason}")
+            }
+            Self::QueryRefused { reason } => {
+                write!(f, "LocalStateQuery: query refused: {reason}")
             }
             Self::StateViolation {
                 protocol,
@@ -575,6 +586,24 @@ mod tests {
             !text.contains("CBOR decode error"),
             "a rejection is not a codec failure"
         );
+    }
+
+    /// A refused query names itself as one: before, it was reported as
+    /// "LocalStateQuery: CBOR decode error: query dispatch: …", for a query that decoded.
+    #[test]
+    fn a_refused_query_does_not_read_as_a_decode_error() {
+        let text = ProtocolError::QueryRefused {
+            reason: "GetUTxOByAddress: result too large (more than 500000 entries); \
+                     narrow the set of addresses"
+                .to_string(),
+        }
+        .to_string();
+        assert_eq!(
+            text,
+            "LocalStateQuery: query refused: GetUTxOByAddress: result too large \
+             (more than 500000 entries); narrow the set of addresses"
+        );
+        assert!(!text.contains("CBOR decode error"), "{text}");
     }
 
     // ─── BearerError classification from io::Error ───────────────────────────

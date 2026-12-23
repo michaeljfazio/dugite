@@ -320,9 +320,7 @@ pub fn handle_non_myopic_rewards_unless(
 
     for (key, myopic_stake) in stake_amounts {
         if abandoned() {
-            return QueryResult::Error(
-                "GetNonMyopicMemberRewards: stopped, the client has left".into(),
-            );
+            return QueryResult::refused("GetNonMyopicMemberRewards: stopped, the client has left");
         }
         let mut pool_rewards: Vec<(Vec<u8>, u64)> = Vec::new();
 
@@ -388,7 +386,7 @@ pub(crate) fn handle_current_pparams(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetCurrentPParams");
     match ShelleyBasedEra::from_hfc_index(state.era) {
         Some(era) => QueryResult::ProtocolParams(Box::new(state.protocol_params.clone()), era),
-        None => QueryResult::Error(format!(
+        None => QueryResult::refused(format!(
             "GetCurrentPParams: no Shelley-based era {}",
             state.era
         )),
@@ -481,7 +479,7 @@ fn snapshot_constants_unsupported(state: &NodeStateSnapshot, query: &str) -> Opt
             "Query: {query} refused: the Leios committee and pool BLS keys are not tracked \
              at this protocol version"
         );
-        return Some(QueryResult::Error(format!(
+        return Some(QueryResult::refused(format!(
             "{query} is not supported at protocol version {pv}: the snapshots' Leios \
              committee and pool BLS keys (Dijkstra) are not tracked"
         )));
@@ -657,13 +655,12 @@ pub(crate) fn handle_debug_chain_dep_state(state: &NodeStateSnapshot) -> QueryRe
 /// 16-field answer built from guesses would be worse than either option.
 pub(crate) fn handle_reward_provenance(_state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetRewardProvenance (tag 14) — unsupported, returning an error");
-    QueryResult::Error(
+    QueryResult::refused(
         "GetRewardProvenance (tag 14) is not supported by dugite. Its Haskell result \
          is a 16-field RewardProvenance record; dugite does not retain the \
          deltaR1/deltaR2/eta/expBlocks terms or the per-pool desirabilities needed \
          to answer it faithfully, and a wrong-arity reply would be undecodable. \
-         Use GetRewardInfoPools (tag 18) for per-pool reward data."
-            .to_string(),
+         Use GetRewardInfoPools (tag 18) for per-pool reward data.",
     )
 }
 

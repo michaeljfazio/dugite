@@ -256,7 +256,7 @@ impl QueryHandler {
                 let (slot, hash) = self.tip_point();
                 QueryResult::ChainPoint { slot, hash }
             }
-            (1, 4) => QueryResult::Error("Query: DebugLedgerConfig is not supported".into()),
+            (1, 4) => QueryResult::refused("Query: DebugLedgerConfig is not supported"),
             _ => QueryResult::Error(format!("Query: invalid size and tag {:?}", (len, tag))),
         }
     }
@@ -382,8 +382,8 @@ impl QueryHandler {
             // A well-formed Byron query (the bare word8 `0`, `GetUpdateInterfaceState`)
             // against a Byron ledger: decodable, but the node has no encoder for
             // Byron's `UPI.State` result, so it is refused, not answered.
-            return QueryResult::Error(
-                "QueryIfCurrent: Byron GetUpdateInterfaceState is not supported".into(),
+            return QueryResult::refused(
+                "QueryIfCurrent: Byron GetUpdateInterfaceState is not supported",
             );
         }
         // The era's own query: `array(n) [tag, args...]`, a definite array whose
@@ -490,7 +490,13 @@ impl QueryHandler {
             }
         };
         match self.handle_shelley_query(u32::from(inner_tag), decoder) {
-            QueryResult::Error(reason) => QueryResult::Error(format!("GetCBOR: {reason}")),
+            // A refusal stays one: the marker has to lead the text.
+            QueryResult::Error(reason) => {
+                match dugite_network::protocol::local_state_query::server::refusal_reason(&reason) {
+                    Some(refused) => QueryResult::refused(format!("GetCBOR: {refused}")),
+                    None => QueryResult::Error(format!("GetCBOR: {reason}")),
+                }
+            }
             // Wrapped as CBOR-in-CBOR (tag 24) by the encoder.
             inner => QueryResult::WrappedCbor(Box::new(inner)),
         }
