@@ -32,3 +32,7 @@ def test_genesis_oracle_pin() -> None:
 
 def test_tip_parity_rule() -> None:
     assert run_self_test("test-tip-parity.sh").count("ALL PASS") == 1
+
+
+def test_fork_depth_verdict() -> None:
+    assert run_self_test("test-fork-depth.sh").count("ALL PASS") == 1
