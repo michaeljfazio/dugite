@@ -277,6 +277,13 @@ every new block in memory and in `volatile/volatile-wal.bin`, which grow. No blo
 lack the Byron epoch boundary blocks. cardano-node cannot use such a database, and the
 check cuts it at the first missing block, so almost the whole chain goes.
 
+**`--snapshot-bulk-min-blocks` and `--snapshot-bulk-min-secs` are refused.** Neither
+ever had an effect, so a node started with one of them now stops with a message instead
+of going on without it. Take them out of your service file before you upgrade. What
+limits ledger snapshots during a bulk sync is `SnapshotMinIntervalBulkSync` under
+`LowLevelGenesisOptions` in the node configuration (seconds, default 1800). The Helm
+chart, the compose files and the scripts of this repository never passed them.
+
 **`--skip-eagerly-validated-header-crypto` will be removed.** The option never had
 an effect: the only code that read it was never called. A node started with it
 still starts and logs one warning. Take it out of your service file; a later

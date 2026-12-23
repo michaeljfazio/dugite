@@ -308,13 +308,14 @@ struct RunArgs {
     #[arg(long, default_value = "2")]
     snapshot_max_retained: usize,
 
-    /// Minimum blocks between bulk-sync snapshots
-    #[arg(long, default_value = "50000")]
-    snapshot_bulk_min_blocks: u64,
+    /// Removed. It never had an effect; it is still parsed so that a start with it is
+    /// refused with a message that names what to use (see `removed_snapshot_options`).
+    #[arg(long, hide = true, value_name = "BLOCKS")]
+    snapshot_bulk_min_blocks: Option<String>,
 
-    /// Minimum seconds between bulk-sync snapshots
-    #[arg(long, default_value = "360")]
-    snapshot_bulk_min_secs: u64,
+    /// Removed, as `--snapshot-bulk-min-blocks`.
+    #[arg(long, hide = true, value_name = "SECONDS")]
+    snapshot_bulk_min_secs: Option<String>,
 
     /// Storage profile: ultra-memory (32GB), high-memory (16GB, default), low-memory (8GB), or minimal (4GB)
     #[arg(long, default_value = "high-memory")]
@@ -2685,7 +2686,34 @@ async fn run_mithril_import(args: MithrilImportArgs) -> Result<()> {
     .await
 }
 
+/// What to tell an operator who starts the node with `--snapshot-bulk-min-blocks` or
+/// `--snapshot-bulk-min-secs`, or `None` if neither was given.
+///
+/// Both were accepted and did nothing: the policy they fed was never asked. An operator who
+/// set them for more frequent snapshots during a sync got none and was not told, so the
+/// start is refused instead of going on without them. cardano-node has no such options.
+fn removed_snapshot_options(blocks: bool, secs: bool) -> Option<String> {
+    let given = match (blocks, secs) {
+        (false, false) => return None,
+        (true, false) => "--snapshot-bulk-min-blocks was",
+        (false, true) => "--snapshot-bulk-min-secs was",
+        (true, true) => "--snapshot-bulk-min-blocks and --snapshot-bulk-min-secs were",
+    };
+    Some(format!(
+        "{given} removed: the option never had an effect. Take it out of the command line. \
+         During a bulk sync a ledger snapshot is taken at an epoch boundary, at most one every \
+         `SnapshotMinIntervalBulkSync` seconds (default 1800); set that key under \
+         `LowLevelGenesisOptions` in the node configuration file to change it"
+    ))
+}
+
 async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Result<()> {
+    if let Some(refusal) = removed_snapshot_options(
+        args.snapshot_bulk_min_blocks.is_some(),
+        args.snapshot_bulk_min_secs.is_some(),
+    ) {
+        anyhow::bail!(refusal);
+    }
     // First of all, as cardano-node's `installSigTermHandler` is in `runNode`: process 1
     // of a container gets no signal that it does not listen for.
     #[cfg(unix)]
@@ -2969,8 +2997,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         mempool_max_tx: args.mempool_max_tx,
         mempool_max_bytes: args.mempool_max_bytes,
         snapshot_max_retained: args.snapshot_max_retained,
-        snapshot_bulk_min_blocks: args.snapshot_bulk_min_blocks,
-        snapshot_bulk_min_secs: args.snapshot_bulk_min_secs,
         storage_config,
         consensus_mode,
         log_handle,
@@ -3018,6 +3044,32 @@ mod no_effect_option_tests {
             assert!(parse(option).is_ok(), "{option}");
         }
         assert!(parse("--no-such-option").is_err());
+    }
+
+    /// The two snapshot options that never did anything still parse, with any value, so
+    /// that the node can refuse them in its own words; and the refusal names each option
+    /// that was given and the configuration key to use.
+    #[test]
+    fn the_removed_snapshot_options_are_refused_by_name() {
+        for value in ["50000", "soon"] {
+            for option in ["--snapshot-bulk-min-blocks", "--snapshot-bulk-min-secs"] {
+                let parsed = super::Cli::try_parse_from(["dugite-node", "run", option, value]);
+                assert!(parsed.is_ok(), "{option} {value}");
+            }
+        }
+        assert_eq!(super::removed_snapshot_options(false, false), None);
+        let only_blocks = super::removed_snapshot_options(true, false).unwrap();
+        assert!(only_blocks.contains("--snapshot-bulk-min-blocks was removed"));
+        assert!(!only_blocks.contains("--snapshot-bulk-min-secs"));
+        let only_secs = super::removed_snapshot_options(false, true).unwrap();
+        assert!(only_secs.contains("--snapshot-bulk-min-secs was removed"));
+        assert!(!only_secs.contains("--snapshot-bulk-min-blocks"));
+        let both = super::removed_snapshot_options(true, true).unwrap();
+        assert!(both.contains("--snapshot-bulk-min-blocks and --snapshot-bulk-min-secs were"));
+        for refusal in [only_blocks, only_secs, both] {
+            assert!(refusal.contains("SnapshotMinIntervalBulkSync"), "{refusal}");
+            assert!(refusal.contains("LowLevelGenesisOptions"), "{refusal}");
+        }
     }
 }
 

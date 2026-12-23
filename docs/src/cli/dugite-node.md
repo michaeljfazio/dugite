@@ -58,8 +58,6 @@ dugite-node run [OPTIONS]
 | `--mempool-max-tx` | `16384` | Maximum number of transactions in the mempool |
 | `--mempool-max-bytes` | unset | Mempool capacity override in bytes (cardano-node's `MempoolCapacityBytesOverride`): the least whole number of blocks' worth, at least one, holding this many bytes, in every dimension. Unset: two blocks' worth (bytes, execution units and reference scripts), recomputed from the live protocol parameters |
 | `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain), every snapshot newer than it, two at the ImmutableDB tip for a chain switch at the start, and two a chunk (10k slots) below that tip for a start that finds damage in the last chunk. This is a minimum, not a cap: the count follows k (about 15 ledger snapshots on mainnet at nominal density; restarts, epoch-boundary and shutdown snapshots and low density add to it), not this flag |
-| `--snapshot-bulk-min-blocks` | `50000` | Minimum blocks between bulk-sync snapshots |
-| `--snapshot-bulk-min-secs` | `360` | Minimum seconds between bulk-sync snapshots |
 | `--storage-profile` | `high-memory` | Storage profile: `ultra-memory` (32GB), `high-memory` (16GB), `low-memory` (8GB), or `minimal` (4GB) |
 | `--immutable-index-type` | | Override block index type: `in-memory` or `mmap` |
 | `--utxo-backend` | | Override UTxO backend: `in-memory` or `lsm` |

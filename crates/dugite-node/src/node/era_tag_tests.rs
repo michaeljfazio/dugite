@@ -356,8 +356,6 @@ pub(super) fn try_build_node_as_configured(
         mempool_max_tx: 100,
         mempool_max_bytes: None,
         snapshot_max_retained: 2,
-        snapshot_bulk_min_blocks: 50_000,
-        snapshot_bulk_min_secs: 360,
         storage_config: storage,
         consensus_mode: "praos".into(),
         log_handle: None,
