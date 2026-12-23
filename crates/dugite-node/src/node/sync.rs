@@ -5680,12 +5680,12 @@ pub(crate) async fn chainsync_client_task(
                                     &metrics,
                                 )
                                 .await?;
-                                let Some(point) = found else {
+                                let Some(found) = found else {
                                     return Ok(ChainSyncClientResult::NoMoreIntersection
                                         .with_outstanding(0, None));
                                 };
-                                // From here on the session is one from `point`.
-                                intersection = point;
+                                // From here on the session is one from this point.
+                                intersection = found.point;
                                 let (tip_slot, tip_hash) = slot_and_hash(&intersection);
                                 {
                                     let mut chains = candidate_chains.write().await;
@@ -5703,10 +5703,16 @@ pub(crate) async fn chainsync_client_task(
                                 }
                                 peer_state.set_anchor(fragment_anchor_at(&intersection));
                                 our_chain.start_again();
+                                if let Some(ref csj) = csj {
+                                    csj.update_jump_info(
+                                        &peer_addr,
+                                        peer_state.fragment_snapshot(),
+                                    );
+                                }
                                 seed_peer_headers(
                                     &mut peer_headers,
                                     &chain_db,
-                                    &intersection,
+                                    &found.ours,
                                     byron_epoch_length,
                                 )
                                 .await;
@@ -6156,19 +6162,6 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
-                        // CSJ (dynamo/objector): rollback guards (Haskell
-                        // onRollBackward — disengage a dynamo that rewinds
-                        // behind its last jump, or an objector behind its
-                        // bad point).
-                        if let Some(ref csj) = csj {
-                            let rb = if matches!(point, CodecPoint::Origin) {
-                                crate::genesis_peer_state::WithOrigin::Origin
-                            } else {
-                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
-                            };
-                            csj.on_roll_backward(&peer_addr, rb);
-                        }
-
                         // Historicity: judge the OLDEST header this rollback
                         // rewinds (depth-0 rollbacks are never historical —
                         // Haskell judges the HeaderStateWithTime of the
@@ -6200,8 +6193,26 @@ pub(crate) async fn chainsync_client_task(
                             let (rb_slot, rb_hash) = slot_and_hash(&point);
                             if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
                                 peer_state.set_anchor(fragment_anchor_at(&point));
+                                our_chain.start_again();
                             }
                         }
+
+                        // CSJ (dynamo/objector): the jumps that start from now on
+                        // go no further than this point (updateJumpInfoSTM), and
+                        // the rollback guards (Haskell
+                        // onRollBackward — disengage a dynamo that rewinds
+                        // behind its last jump, or an objector behind its
+                        // bad point).
+                        if let Some(ref csj) = csj {
+                            csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+                            let rb = if matches!(point, CodecPoint::Origin) {
+                                crate::genesis_peer_state::WithOrigin::Origin
+                            } else {
+                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
+                            };
+                            csj.on_roll_backward(&peer_addr, rb);
+                        }
+
                         info!(
                             %peer_addr,
                             rollback_point = %prim_point,

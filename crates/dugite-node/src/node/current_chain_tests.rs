@@ -4,13 +4,15 @@
 //! header and while a header waits for our chain.
 
 use super::connection_lifecycle::tests::{
-    candidate_of, has_candidate, in_genesis_state, ledger_moved_to, stop_chainsync,
+    candidate_of, has_candidate, in_genesis_state, ledger_moved_to, set_active_slots_and_csj,
+    stop_chainsync,
 };
 use super::connection_lifecycle::PeerFailureKind;
 use super::current_chain::CurrentChainCheck;
 use super::intersection_tests::{hash, ours, peer_addr, Peer, Us, K};
 use super::sync::ChainSyncClientResult;
-use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry};
+use crate::csj::{CsjInstruction, CsjRegistry};
+use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry, WithOrigin};
 use crate::gsm::{GenesisSyncState, GsmSnapshot};
 use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
@@ -145,6 +147,109 @@ async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
         assert!(us.goes_on().await);
         assert!(has_candidate(&us.lc, peer_addr()).await);
     }
+}
+
+/// The point to which a peer that connects now is asked to jump.
+fn next_jump(csj: &CsjRegistry) -> Option<(u64, [u8; 32])> {
+    let new = "192.0.2.99:3001".parse().unwrap();
+    let its_client = csj.register(new, false, WithOrigin::Origin);
+    let instruction = csj.next_instruction(&new);
+    csj.unregister(&new, &its_client);
+    match instruction {
+        CsjInstruction::Jump(jump) => jump.tip_point(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The dynamo keeps its place across a new intersection and a rollback, and the
+/// jumps that it starts go no further than its chain does (`updateJumpInfoSTM`,
+/// `Client.hs` L1154, L1618). Before, they went to its last header, which is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dynamo_offers_no_jump_to_a_header_that_is_gone() {
+    let mut us = Us::at(100);
+    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let csj = CsjRegistry::new(true, 1_000);
+    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    let mut peer = us.follow_from(90).await;
+    let b91 = peer.headers(90, 91, hash(0, 90)).await;
+    let last = peer.headers(91, 93, b91).await;
+    assert_eq!(next_jump(&csj), Some((93, *last.as_bytes())));
+    let back = (91, *b91.as_bytes());
+    peer.roll_back(Wire::Specific(back.0, back.1)).await;
+    peer.requested().await;
+    assert_eq!(next_jump(&csj), Some(back));
+
+    us.grow(100, 91 + K).await;
+    peer.header(92, Some(back.1)).await;
+    let point = peer.offer().await[2].clone();
+    let Wire::Specific(slot, at) = point else {
+        panic!("{point:?}")
+    };
+    peer.found(point.clone(), point.clone()).await;
+    peer.requested().await;
+    assert_eq!(csj.role_of(&peer_addr()), Some("dynamo"));
+    assert_eq!(next_jump(&csj), Some((slot, at)));
+    peer.roll_back(point).await;
+    peer.requested().await;
+    let last = peer.headers(slot, slot + 2, Hash32::from_bytes(at)).await;
+    assert_eq!(csj.role_of(&peer_addr()), Some("dynamo"));
+    assert_eq!(next_jump(&csj), Some((slot + 2, *last.as_bytes())));
+}
+
+/// An objector keeps its place across a new intersection too, until its server rolls
+/// back before the point that it disputes (`onRollBackward`, `Jumping.hs` L527-541).
+/// It is followed further either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_objector_is_followed_from_a_new_intersection() {
+    let mut us = Us::at(100);
+    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let csj = CsjRegistry::new(true, 1_000);
+    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    // The dynamo has block 150 right after our block 90.
+    let dynamo = "192.0.2.18:3001".parse().unwrap();
+    csj.register(dynamo, false, WithOrigin::At(90));
+    let mut its_chain = CandidateFragment::new(FragAnchor::Point(90, *hash(0, 90).as_bytes()));
+    its_chain.entries.push_back(FragEntry {
+        slot: 150,
+        hash: [0x33; 32],
+        block_no: 91,
+    });
+    csj.update_jump_info(&dynamo, its_chain);
+
+    let mut peer = us.follow();
+    peer.tip = 0;
+    peer.offer().await;
+    peer.found(ours(90), ours(90)).await;
+    assert_eq!(peer.offer().await, [Wire::Specific(150, [0x33; 32])]);
+    peer.send(ChainSyncMessage::MsgIntersectNotFound {
+        tip_slot: 1,
+        tip_hash: [0x77; 32],
+        tip_block_number: 1,
+    })
+    .await;
+    assert_eq!(peer.offer().await, [ours(90)], "the last point they share");
+    peer.found(ours(90), ours(90)).await;
+    assert_eq!(peer.offer().await[0], ours(100), "it streams from here on");
+    peer.found(ours(90), ours(90)).await;
+    peer.requested().await;
+    assert_eq!(csj.role_of(&peer_addr()), Some("objector"));
+
+    let last = peer.headers(90, 92, hash(0, 90)).await;
+    us.grow(100, 91 + K).await;
+    peer.header(93, Some(*last.as_bytes())).await;
+    let point = peer.offer().await[2].clone();
+    let Wire::Specific(slot, at) = point else {
+        panic!("{point:?}")
+    };
+    peer.found(point.clone(), point.clone()).await;
+    peer.requested().await;
+    assert_eq!(csj.role_of(&peer_addr()), Some("objector"));
+    peer.roll_back(point).await;
+    peer.requested().await;
+    assert_eq!(csj.role_of(&peer_addr()), Some("disengaged"));
+    peer.headers(slot, slot + 2, Hash32::from_bytes(at)).await;
+    assert!(us.goes_on().await);
+    assert_eq!(csj.role_of(&dynamo), Some("dynamo"));
 }
 
 /// We leave the block where the session began for a sibling. The chains still meet a
@@ -355,6 +460,29 @@ async fn the_header_list_of_a_peer_does_not_grow_with_the_chain() {
         }
         assert!(us.goes_on().await, "{state:?}");
     }
+}
+
+/// The peer rolls back to a header of its own that is older than our last k blocks.
+/// We could not switch to what follows, so its next header has the client ask again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_before_our_last_k_blocks_is_noticed() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(100).await;
+    let mut chain = vec![hash(0, 100)];
+    for n in 101..=200 {
+        let parent = *chain.last().unwrap();
+        chain.push(peer.headers(n - 1, n, parent).await);
+        us.store(n, *chain.last().unwrap(), parent).await;
+    }
+    peer.headers(200, 201, *chain.last().unwrap()).await;
+    let back = *chain[55].as_bytes();
+    assert!(us.candidate().position(155, &back).is_none(), "test setup");
+    peer.roll_back(Wire::Specific(155, back)).await;
+    peer.requested().await;
+    peer.header_in_slot(156, 210, Some(back)).await;
+    peer.has_none().await;
+    let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+    assert_eq!(us.ended().await, end);
 }
 
 /// Our chain left the peer's some blocks ago. The list keeps the last k blocks of
