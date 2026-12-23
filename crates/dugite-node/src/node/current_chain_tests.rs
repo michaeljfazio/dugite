@@ -4,8 +4,9 @@
 //! header and while a header waits for our chain.
 
 use super::connection_lifecycle::tests::{
-    candidate_of, candidates_of, has_candidate, in_genesis_state, ledger_moved_to, pending_blocks,
-    set_active_slots_and_csj, set_historicity_cutoff, stop_chainsync,
+    candidate_of, candidates_of, has_candidate, header_shadow_of, in_genesis_state,
+    ledger_moved_to, pending_blocks, set_active_slots_and_csj, set_historicity_cutoff,
+    show_our_chain, stop_chainsync,
 };
 use super::connection_lifecycle::PendingHeader;
 use super::current_chain::CurrentChainCheck;
@@ -17,6 +18,7 @@ use crate::genesis_peer_state::{
     CandidateFragment, FragAnchor, FragEntry, PeerChainState, WithOrigin,
 };
 use crate::gsm::{GenesisSyncState, GsmSnapshot};
+use dugite_ledger::state::header_state::HeaderTip;
 use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
 use dugite_primitives::block::Point;
@@ -32,14 +34,17 @@ impl Us {
         Self::new(len, 0, (len, hash(0, len)))
     }
 
-    /// Store block `n`, in slot `n`. It is adopted if it extends our tip.
+    /// Store block `n`, in slot `n`. It is adopted if it extends our tip. The sessions
+    /// know the header states of our chain, and have not heard of a new ledger tip.
     async fn store(&mut self, n: u64, block: Hash32, parent: Hash32) {
         let mut db = self.db.write().await;
         db.add_block(block, SlotNo(n), BlockNo(n), parent, b"block".to_vec())
             .unwrap();
+        drop(db);
+        show_our_chain(&self.lc);
     }
 
-    /// Our own chain goes on up to block `len`. The ledger is not yet there.
+    /// Our own chain goes on up to block `len`.
     async fn grow(&mut self, from: u64, len: u64) {
         for n in from + 1..=len {
             self.store(n, hash(0, n), hash(0, n - 1)).await;
@@ -66,6 +71,7 @@ impl Us {
         let mut db = self.db.write().await;
         db.switch_to_fork(&on(len), true).expect("a switch");
         drop(db);
+        show_our_chain(&self.lc);
         assert_eq!(self.tip().await, on(len));
     }
 
@@ -402,14 +408,16 @@ async fn a_switch_to_a_sibling_of_the_intersection_keeps_the_session() {
 async fn a_switch_while_a_header_waits_is_noticed() {
     let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
     let mut peer = us.follow_from(90).await;
-    let last = peer.headers(90, 91, hash(0, 90)).await;
-    peer.header_in_slot(92, 5_000, Some(*last.as_bytes())).await;
+    // Its chain stays the better one.
+    let last = peer.headers(90, 140, hash(0, 90)).await;
+    peer.header_in_slot(141, 5_000, Some(*last.as_bytes()))
+        .await;
 
     // Still within our last k blocks: it goes on waiting.
     us.grow(100, 90 + K).await;
     ledger_moved_to(&us.lc, 90 + K);
     assert!(us.goes_on().await);
-    assert_eq!(us.candidate().len(), 1);
+    assert_eq!(us.candidate().len(), 50, "the last header waits");
 
     us.grow(90 + K, 91 + K).await;
     ledger_moved_to(&us.lc, 91 + K);
@@ -420,24 +428,31 @@ async fn a_switch_while_a_header_waits_is_noticed() {
     );
 }
 
-/// Our ledger comes within range of a header that waits, by the very change that
-/// takes our chain away from the peer's, and the store is busy: the wait ends before
-/// the client has compared the chains. It still compares them.
+/// Our ledger comes to the block where a session began, and with that the wait of its
+/// first header ends. By then the store is so far ahead that our chain has left the
+/// peer's, and it is busy: the wait ends before the client has compared the chains. It
+/// still compares them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_that_ends_the_wait_is_noticed() {
-    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
+    let mut us = Us::new(100, 0, (80, hash(0, 80)));
     let mut peer = us.follow_from(90).await;
-    peer.header_in_slot(91, 5_000, Some(*hash(0, 90).as_bytes()))
-        .await;
+    peer.header(91, Some(*hash(0, 90).as_bytes())).await;
     assert!(us.goes_on().await);
+    assert_eq!(us.candidate().len(), 0, "the header waits");
 
+    let up_to_90 = (50..=90).map(|n| HeaderTip {
+        slot: SlotNo(n),
+        hash: hash(0, n),
+        block_no: BlockNo(n),
+    });
+    let up_to_90: Vec<_> = up_to_90.collect();
     let mut db = us.db.write().await;
     for n in 101..=91 + K {
         let parent = hash(0, n - 1);
         db.add_block(hash(0, n), SlotNo(n), BlockNo(n), parent, b"block".to_vec())
             .unwrap();
     }
-    ledger_moved_to(&us.lc, 4_950);
+    header_shadow_of(&us.lc).show_chain(&up_to_90);
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(db);
     peer.has_none().await;
@@ -495,7 +510,8 @@ async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
         // One and a half seconds of silence.
         in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, Some((3, 2)));
         let mut peer = us.follow_from(90).await;
-        peer.header_in_slot(91, 5_000, Some(*hash(0, 90).as_bytes()))
+        let last = peer.headers(90, 140, hash(0, 90)).await;
+        peer.header_in_slot(141, 5_000, Some(*last.as_bytes()))
             .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(us.goes_on().await, "patience must not run in the wait");
@@ -657,13 +673,15 @@ async fn a_peer_whose_header_waits_is_not_idle() {
     let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
     let mut peer = us.follow_from(100).await;
     let state = us.registry.get(&peer_addr()).unwrap();
+    // One block ahead of us: a peer that is not better is not waited for.
+    let last = peer.headers(100, 101, hash(0, 100)).await;
     peer.send(ChainSyncMessage::MsgAwaitReply).await;
     assert!(us.goes_on().await);
     assert!(state.is_idling());
-    peer.header_in_slot(101, 5_000, Some(*hash(0, 100).as_bytes()))
+    peer.header_in_slot(102, 5_000, Some(*last.as_bytes()))
         .await;
     assert!(us.goes_on().await);
-    assert_eq!(us.candidate().len(), 0, "the header waits");
+    assert_eq!(us.candidate().len(), 1, "the last header waits");
     assert!(!state.is_idling());
     assert_eq!(state.latest_slot(), Some(WithOrigin::At(5_000)));
 }
