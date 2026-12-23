@@ -83,6 +83,7 @@ fn body_for_era(_era: Era) -> TransactionBody {
         treasury_value: None,
         donation: None,
         sub_transactions: vec![],
+        starting_account_balance_intervals: Vec::new(),
         account_balance_intervals: vec![],
         direct_deposits: ::std::collections::BTreeMap::new(),
         guards: Vec::new(),

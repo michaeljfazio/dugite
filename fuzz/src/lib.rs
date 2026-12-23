@@ -1934,6 +1934,7 @@ impl Gen<'_> {
             // `decodePositiveCoin`: a zero donation is a decode failure.
             donation: (has_conway_gov && self.chance(128)).then(|| self.positive_lovelace()),
             sub_transactions: if dijkstra { sub_txs } else { Vec::new() },
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: if dijkstra {
                 balance_intervals
             } else {

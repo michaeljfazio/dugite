@@ -938,6 +938,7 @@ impl Transaction {
                 treasury_value: None,
                 donation: None,
                 sub_transactions: vec![],
+                starting_account_balance_intervals: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: vec![],
@@ -1022,6 +1023,17 @@ pub struct TransactionBody {
     /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxBody.hs` (key 26).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
+    /// Dijkstra (PV12+) only, and only on a top-level transaction: the same predicates, held
+    /// against the reward-account balances as they were BEFORE the transaction and its
+    /// sub-transactions (TxBody key 27, `starting_account_balance_intervals`).
+    ///
+    /// cardano-ledger `8af7a3a915`: `dtbrStartingAccountBalanceIntervals ::
+    /// AccountBalanceIntervals era` (`Dijkstra/TxBody.hs` L197), decoded at key 27 for `STopTx`
+    /// only and refused when empty (L462-470), written after key 26 (L520). ENTITIES checks it
+    /// with `validateStartingAccountBalanceIntervals network originalAccounts`
+    /// (`Rules/Entities.hs` L288, L502-517).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub starting_account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
     /// Dijkstra (PV12+) only: direct ADA deposits into reward accounts
     /// (TxBody key 25 — `direct_deposits`).
     ///
@@ -1099,6 +1111,7 @@ impl Default for TransactionBody {
             treasury_value: None,
             donation: None,
             sub_transactions: Vec::new(),
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: Vec::new(),
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),

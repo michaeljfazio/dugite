@@ -573,6 +573,11 @@ pub(crate) fn decode_conway_tx_body(
         Vec<u8>,
         dugite_primitives::transaction::AccountBalanceInterval,
     )> = Vec::new();
+    // Dijkstra TxBody key 27 — starting_account_balance_intervals: the same map as key 26.
+    let mut starting_account_balance_intervals: Vec<(
+        Vec<u8>,
+        dugite_primitives::transaction::AccountBalanceInterval,
+    )> = Vec::new();
     // Dijkstra TxBody key 25 — direct_deposits (issue #475 Phase 3.4).
     // Map { reward_account_bytes => coin }. Wire shape mirrors withdrawals
     // (key 5) exactly: a CBOR map keyed by 29-byte reward_account bstr.
@@ -788,6 +793,18 @@ pub(crate) fn decode_conway_tx_body(
                     "AccountBalanceIntervals",
                 )?;
             }
+            27 if era == Era::Dijkstra => {
+                // Dijkstra starting_account_balance_intervals, on a top-level body only
+                // (`Dijkstra/TxBody.hs` L462-470: `27 | STopTx <- sTxLevel`): the same
+                // `AccountBalanceIntervals` as key 26, refused when empty
+                // (`emptyNamedFailure "StartingAccountBalanceIntervals" "non-empty"`).
+                // Conway rejects key 27 (falls through to the default).
+                starting_account_balance_intervals = decode_account_balance_intervals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    starting_account_balance_intervals.is_empty(),
+                    "StartingAccountBalanceIntervals",
+                )?;
+            }
             _ => {
                 // Unknown/invalid tx-body key — HARD REJECT, per upstream
                 // SparseKeyed bodyFields catch-all (Conway: invalidField ->
@@ -836,6 +853,7 @@ pub(crate) fn decode_conway_tx_body(
         donation,
         sub_transactions,          // Dijkstra+ only; empty for Conway-shaped bodies
         account_balance_intervals, // Dijkstra+ only; empty for Conway-shaped bodies
+        starting_account_balance_intervals, // Dijkstra+ only; empty for Conway-shaped bodies
         direct_deposits,           // Dijkstra+ only; empty for Conway-shaped bodies
         guards,                    // Dijkstra+ guards; for Conway-shaped bodies this
                                    // contains the key-hash-only subset (every entry

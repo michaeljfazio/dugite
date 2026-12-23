@@ -100,6 +100,7 @@ fn build_tx(data: &[u8], seed: u8) -> Transaction {
             treasury_value: None,
             donation: None,
             sub_transactions: vec![],
+            starting_account_balance_intervals: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: std::collections::BTreeMap::new(),
             guards: vec![],
