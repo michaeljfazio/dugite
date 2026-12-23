@@ -8,7 +8,8 @@ pub enum QueryResult {
     EpochNo(u64),
     /// GetLedgerTip result (Shelley BlockQuery tag 0).
     ///
-    /// Wire shape (MsgResult): `[4, [[slot, hash]]]`
+    /// Wire shape (MsgResult): `[4, [[slot, hash]]]`, `[4, [[]]]` at the origin (an empty
+    /// `hash` here)
     ///
     /// The outer `array(1)` is the HFC EitherMismatch success wrapper (this is
     /// a BlockQuery > QueryIfCurrent), and the inner `[slot, hash]` is a bare

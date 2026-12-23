@@ -76,9 +76,13 @@ impl ChainSyncPeer {
     }
 
     async fn ask(&mut self, message: ChainSyncMessage) -> ChainSyncMessage {
+        chainsync::decode_message(&self.ask_raw(message).await).unwrap()
+    }
+
+    async fn ask_raw(&mut self, message: ChainSyncMessage) -> Bytes {
         let bytes = Bytes::from(chainsync::encode_message(&message));
         self.peer.to_us.send(bytes).await.unwrap();
-        chainsync::decode_message(&self.peer.recv().await).unwrap()
+        self.peer.recv().await
     }
 
     /// Intersects at `at`, and returns the tip the server names. The first answer
@@ -224,6 +228,61 @@ async fn a_peer_syncs_byron_from_us() {
                 "{case}: {} blocks for {from}..={to}",
                 blocks.len()
             );
+        }
+    }
+}
+
+/// The tip in every message that carries one: `[[], 0]` without a block, as cardano-node
+/// writes it, and `[[0, hash], 0]` with the boundary block at slot 0, whose number is 0 too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_without_a_block_has_its_tip_at_the_origin() {
+    let ebb = super::block_no_tests::preprod_byron_era().remove(0);
+    let block = dugite_serialization::decode_block_with_byron_epoch_length(&ebb, BYRON_EPOCH_SLOTS)
+        .unwrap();
+    assert_eq!((block.slot().0, block.block_number().0), (0, 0));
+    let dir = tempfile::tempdir().unwrap();
+    let db = ChainDB::open_with_genesis_parents(
+        dir.path(),
+        &ImmutableConfig::default(),
+        K,
+        BYRON_EPOCH_SLOTS,
+        &[*block.prev_hash()],
+        super::stored_body_bound_to_header,
+    )
+    .unwrap();
+    let db = Arc::new(SharedChainDb::new(db));
+    let mut block_0 = vec![0x82, 0x82, 0x00, 0x58, 0x20];
+    block_0.extend(block.hash().as_bytes());
+    block_0.push(0x00);
+    for tip in [vec![0x82, 0x80, 0x00], block_0] {
+        let with_block = tip.len() > 3;
+        if with_block {
+            assert!(db
+                .write()
+                .await
+                .add_block(
+                    *block.hash(),
+                    block.slot(),
+                    block.block_number(),
+                    *block.prev_hash(),
+                    ebb.clone(),
+                )
+                .unwrap());
+        }
+        let mut peer = ChainSyncPeer::new(&db);
+        let elsewhere = ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(9, [9; 32])]);
+        let origin = ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]);
+        for (message, head) in [
+            (elsewhere, &[0x82, 0x06][..]),
+            (origin, &[0x83, 0x05, 0x80][..]),
+            (ChainSyncMessage::MsgRequestNext, &[0x83, 0x03, 0x80][..]),
+        ] {
+            assert_eq!(peer.ask_raw(message).await[..], [head, &tip].concat());
+        }
+        if with_block {
+            let forward = peer.ask_raw(ChainSyncMessage::MsgRequestNext).await;
+            assert_eq!(forward[..2], [0x83, 0x02]);
+            assert!(forward.ends_with(&tip));
         }
     }
 }

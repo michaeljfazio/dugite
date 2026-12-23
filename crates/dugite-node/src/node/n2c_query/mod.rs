@@ -243,19 +243,21 @@ impl QueryHandler {
             (1, 3) => {
                 // Returns Point: [] for Origin, [slot, hash] for Specific
                 debug!("Query: GetChainPoint");
-                match &self.state.tip.point {
-                    Point::Origin => QueryResult::ChainPoint {
-                        slot: 0,
-                        hash: vec![],
-                    },
-                    Point::Specific(s, h) => QueryResult::ChainPoint {
-                        slot: s.0,
-                        hash: h.to_vec(),
-                    },
-                }
+                let (slot, hash) = self.tip_point();
+                QueryResult::ChainPoint { slot, hash }
             }
             (1, 4) => QueryResult::Error("Query: DebugLedgerConfig is not supported".into()),
             _ => QueryResult::Error(format!("Query: invalid size and tag {:?}", (len, tag))),
+        }
+    }
+
+    /// The tip's slot and hash; the hash is empty at the origin.
+    fn tip_point(&self) -> (u64, Vec<u8>) {
+        match &self.state.tip.point {
+            Point::Specific(slot, hash) if !self.state.tip.point.denotes_origin() => {
+                (slot.0, hash.to_vec())
+            }
+            _ => (0, Vec::new()),
         }
     }
 
@@ -561,17 +563,14 @@ impl QueryHandler {
                 // Tag 0: GetLedgerTip
                 //
                 // Wire shape (matches cardano-node 10.6.2, issue #407):
-                //   MsgResult: [4, [[slot, hash]]]
+                //   MsgResult: [4, [[slot, hash]]], [4, [[]]] at the origin
                 // i.e. HFC success wrapper (array(1)) + bare Point [slot, hash].
                 //
                 // GetLedgerTip returns a Point, NOT a Tip: there is no
                 // `block_no` in the response. Callers that need the block
                 // number must issue GetChainBlockNo (top-level outer tag 2).
                 debug!("Query: GetLedgerTip");
-                let (slot, hash) = match &self.state.tip.point {
-                    Point::Origin => (0, vec![0u8; 32]),
-                    Point::Specific(s, h) => (s.0, h.to_vec()),
-                };
+                let (slot, hash) = self.tip_point();
                 QueryResult::LedgerTip { slot, hash }
             }
             1 => {
@@ -1047,6 +1046,39 @@ mod tests {
         match query(&handler, 1) {
             QueryResult::EpochNo(e) => assert_eq!(e, 500),
             other => panic!("Expected EpochNo, got {other:?}"),
+        }
+    }
+
+    /// `GetLedgerTip` and `GetChainPoint` answer a `Point`: `[]` at the origin in both of our
+    /// spellings of it, `[0, hash]` for a block at slot 0.
+    #[test]
+    fn the_tip_point_is_the_origin_only_without_a_block() {
+        let mut block_0 = vec![0x82, 0x00, 0x58, 0x20];
+        block_0.extend([1; 32]);
+        for (point, wire) in [
+            (Point::Origin, vec![0x80]),
+            (Point::Specific(SlotNo(0), Hash32::ZERO), vec![0x80]),
+            (
+                Point::Specific(SlotNo(0), Hash32::from_bytes([1; 32])),
+                block_0,
+            ),
+        ] {
+            let mut handler = QueryHandler::new(11);
+            handler.update_state(NodeStateSnapshot {
+                tip: Tip {
+                    point: point.clone(),
+                    block_number: BlockNo(0),
+                },
+                ..Default::default()
+            });
+            let ledger_tip = encoding::encode_query_result(&query(&handler, 0));
+            assert_eq!(ledger_tip[..3], [0x82, 0x04, 0x81], "{point:?}");
+            assert_eq!(ledger_tip[3..], wire, "{point:?}");
+            // `MsgQuery [3, [3]]`
+            let chain_point = handler.handle_query_cbor(&[0x82, 0x03, 0x81, 0x03]);
+            let chain_point = encoding::encode_query_result(&chain_point);
+            assert_eq!(chain_point[..2], [0x82, 0x04], "{point:?}");
+            assert_eq!(chain_point[2..], wire, "{point:?}");
         }
     }
 
