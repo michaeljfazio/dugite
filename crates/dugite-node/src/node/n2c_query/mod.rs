@@ -68,6 +68,9 @@ pub struct QueryHandler {
     running: Arc<tokio::sync::Semaphore>,
     /// Set when nobody waits for the answer of this handler's query any more.
     abandoned: Arc<AtomicBool>,
+    /// Where a reply that grows with the ledger is written to as it is made. See
+    /// [`Self::in_pieces`].
+    pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
 /// The default of `NodeConfig::max_n2c_connections`.
@@ -87,6 +90,7 @@ impl QueryHandler {
             chain_db: None,
             running: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_RUNNING_QUERIES)),
             abandoned: Arc::new(AtomicBool::new(false)),
+            pieces: None,
         }
     }
 
@@ -121,6 +125,14 @@ impl QueryHandler {
             self.utxo_provider = Some(of_the_query);
         }
         self.abandoned = abandoned;
+        self
+    }
+
+    /// This handler for one query whose reply may go to `pieces` as it is written
+    /// (`dugite_network::QueryHandler::run_query_in_pieces`); `GetUTxOWhole` does that. The
+    /// query must run on a blocking thread, because it waits there for the client.
+    pub(crate) fn in_pieces(mut self, pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>) -> Self {
+        self.pieces = pieces;
         self
     }
 
@@ -175,6 +187,7 @@ impl QueryHandler {
             chain_db: self.chain_db.clone(),
             running: Arc::clone(&self.running),
             abandoned: Arc::clone(&self.abandoned),
+            pieces: self.pieces.clone(),
         }
     }
 
@@ -498,7 +511,9 @@ impl QueryHandler {
                 return QueryResult::Error(format!("GetCBOR: inner query tag is not a word8: {e}"))
             }
         };
-        match self.handle_shelley_query(u32::from(inner_tag), decoder) {
+        // The result goes into a byte string with its length in front, so it is made whole.
+        let whole = self.detached().in_pieces(None);
+        match whole.handle_shelley_query(u32::from(inner_tag), decoder) {
             // A refusal stays one: the marker has to lead the text.
             QueryResult::Error(reason) => {
                 match dugite_network::protocol::local_state_query::server::refusal_reason(&reason) {
@@ -574,9 +589,12 @@ impl QueryHandler {
             }),
             3 => protocol::handle_current_pparams(&self.state),
             6 => utxo::handle_utxo_by_address(&self.state, &self.utxo_provider, decoder),
-            7 => utxo::handle_utxo_whole_unless(&self.state, &self.utxo_provider, &|| {
-                self.abandoned.load(Ordering::Relaxed)
-            }),
+            7 => utxo::handle_utxo_whole_unless(
+                &self.state,
+                &self.utxo_provider,
+                self.pieces.as_ref(),
+                &|| self.abandoned.load(Ordering::Relaxed),
+            ),
             8 => protocol::handle_debug_epoch_state(&self.state),
             9 => self.handle_get_cbor(decoder),
             10 => stake::handle_filtered_delegations(&self.state, decoder),

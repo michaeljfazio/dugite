@@ -9,6 +9,7 @@
 //! The handler returns pre-encoded CBOR response bytes.
 
 use minicbor::{Decoder, Encoder};
+use tokio::sync::mpsc;
 
 use crate::codec;
 use crate::error::ProtocolError;
@@ -48,6 +49,17 @@ pub const FAILED_QUERY: &str = "failed: ";
 pub fn failed_query(reason: impl std::fmt::Display) -> String {
     format!("{FAILED_QUERY}{reason}")
 }
+
+/// The size a reply goes to the multiplexer in, and the size at which a handler gives away
+/// a piece of a reply it writes in pieces.
+///
+/// The multiplexer holds a bounded number of messages and bytes per protocol
+/// (`EGRESS_CHANNEL_CAPACITY`, `MAX_EGRESS_BYTES_PER_CHANNEL`) but takes one message of any
+/// size. So a reply in pieces waits for a client that does not read, and a whole one
+/// does not. network-mux is alike: a send waits while its protocol has 256 KiB unsent
+/// (`egressSoftBufferLimit`, network-mux 1.2.0.0 `Mux/Egress.hs`), and the rest of the
+/// message is encoded as it is sent (`muxChannel`, `Mux.hs`).
+pub const REPLY_PIECE: usize = 64 * 1024;
 
 /// The protocol error for a handler's `Err`: a refused query, a fault of this node, or a
 /// query that did not decode.
@@ -131,6 +143,24 @@ pub trait QueryHandler: Send + Sync {
         query_cbor: &[u8],
     ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send {
         async move { self.handle_query(acquired, query_cbor) }
+    }
+
+    /// [`run_query`](QueryHandler::run_query) for a reply that may be too large to hold:
+    /// the handler may send the reply's first bytes through `pieces`, in order, and
+    /// returns the rest. The bytes together are what `run_query` would return.
+    ///
+    /// `pieces` takes the next piece when the client has read enough of those before, and
+    /// is closed when the connection ends. After an `Err` the reply stays unfinished and the
+    /// connection ends, as it does for any failed query.
+    ///
+    /// The default sends no piece.
+    fn run_query_in_pieces(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+        _pieces: mpsc::Sender<Vec<u8>>,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send {
+        self.run_query(acquired, query_cbor)
     }
 
     /// Handle a Shelley BlockQuery by tag number.
@@ -323,19 +353,27 @@ impl LocalStateQueryServer {
                         });
                     }
 
-                    let result_cbor = handler
-                        .run_query(acquired_handle, query_cbor)
-                        .await
-                        .map_err(query_failure)?;
-
                     // MsgResult = [4, result]: `0x82`, the tag (one byte, below 24), then
-                    // the handler's bytes. The two bytes go in front of the handler's own
-                    // buffer, which is moved up in place, not copied into a second one: a
-                    // reply (the whole UTxO set) can be hundreds of MiB.
-                    let mut buf = result_cbor;
-                    buf.splice(0..0, [0x82, TAG_RESULT as u8]);
-
-                    channel.send(buf).await.map_err(ProtocolError::from)?;
+                    // the handler's bytes.
+                    let mut head = Some([0x82, TAG_RESULT as u8]);
+                    let (pieces_tx, mut pieces) = mpsc::channel(1);
+                    let answer =
+                        handler.run_query_in_pieces(acquired_handle, query_cbor, pieces_tx);
+                    tokio::pin!(answer);
+                    let rest = loop {
+                        tokio::select! {
+                            biased;
+                            Some(piece) = pieces.recv() => {
+                                send_reply(channel, &mut head, piece).await?;
+                            }
+                            rest = &mut answer => break rest.map_err(query_failure)?,
+                        }
+                    };
+                    // A piece sent just before the handler was done.
+                    while let Ok(piece) = pieces.try_recv() {
+                        send_reply(channel, &mut head, piece).await?;
+                    }
+                    send_reply(channel, &mut head, rest).await?;
                 }
 
                 _ => {
@@ -348,6 +386,29 @@ impl LocalStateQueryServer {
             }
         }
     }
+}
+
+/// Send the next `bytes` of a reply, after `head` if that is still to go.
+///
+/// Many bytes go in pieces of [`REPLY_PIECE`]. So the server waits here until the client
+/// has read most of them, and a client that asks on without reading does not make it
+/// answer the next query.
+async fn send_reply(
+    channel: &MuxChannel,
+    head: &mut Option<[u8; 2]>,
+    mut bytes: Vec<u8>,
+) -> Result<(), ProtocolError> {
+    if let Some(head) = head.take() {
+        bytes.splice(0..0, head);
+    }
+    if bytes.len() > 2 * REPLY_PIECE {
+        for piece in bytes.chunks(REPLY_PIECE) {
+            channel.send(piece.to_vec()).await?;
+        }
+    } else if !bytes.is_empty() {
+        channel.send(bytes).await?;
+    }
+    Ok(())
 }
 
 /// [`QueryHandler::run_acquire`], with its refusal as the protocol's error.
@@ -391,7 +452,6 @@ fn decode_acquire_target(tag: u64, dec: &mut Decoder<'_>) -> Result<AcquireTarge
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use tokio::sync::mpsc;
 
     /// Simple mock query handler for testing.
     struct MockQueryHandler;
@@ -875,6 +935,76 @@ mod tests {
             );
             assert!(egress_rx.try_recv().is_err(), "nothing was sent");
         }
+    }
+
+    /// Answers every query with 1 MiB, and counts them.
+    struct LargeReplies(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    const LARGE: usize = 1024 * 1024;
+
+    impl QueryHandler for LargeReplies {
+        type Acquired = ();
+
+        fn acquire(&self, _target: &AcquireTarget) -> Result<(), AcquireFailure> {
+            Ok(())
+        }
+        fn handle_query(&self, _acquired: &(), _query_cbor: &[u8]) -> Result<Vec<u8>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((0..LARGE).map(|i| i as u8).collect())
+        }
+        fn handle_block_query(&self, _: &(), _: u64, _: &[u8]) -> Result<Vec<u8>, String> {
+            Err("not asked".into())
+        }
+        fn handle_query_anytime(&self, _: &(), _: &[u8]) -> Result<Vec<u8>, String> {
+            Err("not asked".into())
+        }
+        fn handle_query_hard_fork(&self, _: &(), _: &[u8]) -> Result<Vec<u8>, String> {
+            Err("not asked".into())
+        }
+    }
+
+    /// A client that asks five times and reads nothing has one reply made for it, not
+    /// five. Once it reads, it gets all five, each unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_query_waits_until_the_last_reply_is_read() {
+        let (egress_tx, mut egress_rx) = mpsc::channel(4);
+        let (ingress_tx, ingress_rx) = mpsc::channel(64);
+        let mut channel = MuxChannel::new(
+            7,
+            crate::mux::Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            1_000_000,
+            Default::default(),
+        );
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = LargeReplies(made.clone());
+        let server =
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
+        ingress_tx
+            .send(Bytes::from(encode_acquire_volatile()))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            let query = Bytes::from(encode_block_query(5));
+            ingress_tx.send(query).await.unwrap();
+        }
+        ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
+        // The clock is paused: it moves on when no task can run any further.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut sent = Vec::new();
+        while let Some((_, _, bytes)) = egress_rx.recv().await {
+            sent.extend_from_slice(&bytes);
+        }
+        server.await.unwrap().unwrap();
+        let mut expected = vec![0x81, TAG_ACQUIRED as u8];
+        for _ in 0..5 {
+            expected.extend([0x82, TAG_RESULT as u8]);
+            expected.extend((0..LARGE).map(|i| i as u8));
+        }
+        assert!(sent == expected, "{} bytes sent", sent.len());
     }
 
     /// Verify that MsgDone in StIdle (before acquire) causes a clean exit.
