@@ -119,6 +119,7 @@ async fn deliver_block(h: &mut Harness, block: Block) {
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,
+        on_its_way: Default::default(),
         block,
     };
     h.tx.send(fetched).await.expect("channel open");

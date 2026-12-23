@@ -51,6 +51,13 @@ does not, we could never switch to the peer's chain: the client collects the rep
 and asks for a new intersection on the same connection. The check is also made while a header
 waits for our chain to come within the forecast range.
 
+The client keeps the headers of the peer's chain also when their blocks are stored, as
+cardano-node does. If such a block is missing from our store later, a warning is logged and the
+block is fetched again.
+
+While block ingestion is paused for lack of disk space, no blocks are fetched. Those that were on
+their way when the pause began are dropped, and fetched again when it ends.
+
 ### 2. Block Fetch — single active fetcher, GSV-preferred
 
 Header collection is per-peer and concurrent, but block **body** downloading deliberately is not:

@@ -4,14 +4,18 @@
 //! header and while a header waits for our chain.
 
 use super::connection_lifecycle::tests::{
-    candidate_of, has_candidate, in_genesis_state, ledger_moved_to, set_active_slots_and_csj,
-    set_historicity_cutoff, stop_chainsync,
+    candidate_of, candidates_of, has_candidate, in_genesis_state, ledger_moved_to, pending_blocks,
+    set_active_slots_and_csj, set_historicity_cutoff, stop_chainsync,
 };
+use super::connection_lifecycle::PendingHeader;
 use super::current_chain::CurrentChainCheck;
+use super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
 use super::intersection_tests::{hash, ours, peer_addr, Peer, Us, K};
 use super::sync::ChainSyncClientResult;
 use crate::csj::{CsjInstruction, CsjRegistry};
-use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry, WithOrigin};
+use crate::genesis_peer_state::{
+    CandidateFragment, FragAnchor, FragEntry, PeerChainState, WithOrigin,
+};
 use crate::gsm::{GenesisSyncState, GsmSnapshot};
 use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
@@ -53,6 +57,14 @@ impl Us {
         db.switch_to_fork(&on(len), true).expect("a switch");
         drop(db);
         assert_eq!(self.tip().await, on(len));
+    }
+
+    /// Block `n` is no longer in our store.
+    async fn lose(&mut self, block: Hash32) {
+        let mut db = self.db.write().await;
+        assert!(db.has_block(&block));
+        db.remove_volatile_block(&block);
+        assert!(!db.has_block(&block));
     }
 
     async fn tip(&self) -> Hash32 {
@@ -423,6 +435,14 @@ async fn a_switch_that_ends_the_wait_is_noticed() {
     assert_eq!(us.ended().await, end);
 }
 
+fn check_on(
+    us: &Us,
+    peer: Arc<PeerChainState>,
+    gsm: tokio::sync::watch::Receiver<GsmSnapshot>,
+) -> CurrentChainCheck {
+    CurrentChainCheck::new(peer_addr(), Default::default(), us.db.clone(), peer, gsm, K)
+}
+
 /// A candidate that starts at a block we do not store any more does not meet our
 /// chain: that block is older than our volatile ones.
 #[tokio::test]
@@ -437,7 +457,7 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
             .registry
             .register(peer_addr(), FragAnchor::Point(90, *at.as_bytes()));
         let gsm = tokio::sync::watch::channel(snapshot).1;
-        let mut check = CurrentChainCheck::new(us.db.clone(), peer, gsm, K);
+        let mut check = check_on(&us, peer, gsm);
         assert_eq!(check.intersects().await, meets);
     }
     // At one tip of ours it is asked once, but again for a new intersection.
@@ -445,7 +465,7 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
         .registry
         .register(peer_addr(), FragAnchor::Point(90, *hash(0, 90).as_bytes()));
     let gsm = tokio::sync::watch::channel(snapshot).1;
-    let mut check = CurrentChainCheck::new(us.db.clone(), peer.clone(), gsm, K);
+    let mut check = check_on(&us, peer.clone(), gsm);
     assert!(check.intersects().await);
     peer.set_anchor(FragAnchor::Point(90, *hash(9, 90).as_bytes()));
     assert!(check.intersects().await);
@@ -842,4 +862,202 @@ async fn the_longest_list_has_a_header_in_every_slot_up_to_the_forecast_range() 
     assert!(us.goes_on().await);
     assert!(peer.is_silent().await);
     assert_eq!(us.candidate().len() as u64, K + RANGE);
+}
+
+/// Long enough for the client to look for missing blocks. The clock is paused.
+async fn it_looks() {
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+}
+
+/// The peer announces a fork of ours that leaves it after block `fork`: two blocks, of
+/// which we have stored the first, so that BlockFetch is not going to ask for it.
+async fn with_one_block_of_a_fork(us: &mut Us, peer: &mut Peer, fork: u64) -> [Hash32; 2] {
+    let first = peer.headers(fork, fork + 1, hash(0, fork)).await;
+    us.store(fork + 1, first, hash(0, fork)).await;
+    peer.roll_back(ours(fork)).await;
+    peer.requested().await;
+    let again = peer.headers(fork, fork + 1, hash(0, fork)).await;
+    assert_eq!(again, first);
+    let second = peer.headers(fork + 1, fork + 2, first).await;
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending, [*second.as_bytes()]);
+    [first, second]
+}
+
+/// A block of the peer's chain that we had is gone. BlockFetch is to ask for it again,
+/// before its child, as often as it is lost. The peer is told nothing of it.
+#[tokio::test(start_paused = true)]
+async fn a_lost_block_that_the_peer_announced_is_to_be_fetched_again() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(99).await;
+    let [first, second] = with_one_block_of_a_fork(&mut us, &mut peer, 99).await;
+    for _ in 0..3 {
+        it_looks().await;
+        let pending = pending_blocks(&us.lc, peer_addr()).await;
+        assert_eq!(pending, [*second.as_bytes()], "nothing is missing");
+        us.lose(first).await;
+        it_looks().await;
+        let pending = pending_blocks(&us.lc, peer_addr()).await;
+        assert_eq!(pending, [*first.as_bytes(), *second.as_bytes()]);
+
+        // It is fetched, and the client notices that with the peer's next headers.
+        us.store(100, first, hash(0, 99)).await;
+        peer.roll_back(ours(99)).await;
+        peer.requested().await;
+        peer.headers(99, 101, hash(0, 99)).await;
+    }
+    assert!(peer.is_silent().await);
+    assert!(us.goes_on().await);
+}
+
+/// The block was fetched after its header had come, as most are, and is lost then.
+#[tokio::test(start_paused = true)]
+async fn a_lost_block_that_was_fetched_in_this_session_is_to_be_fetched_again() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(99).await;
+    let first = peer.headers(99, 100, hash(0, 99)).await;
+    us.store(100, first, hash(0, 99)).await;
+    // The client looks through its queue once in so many headers.
+    let all = u64::from(super::sync::PENDING_PRUNE_INTERVAL);
+    peer.headers(100, 99 + all, first).await;
+    it_looks().await;
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending.len() as u64, all - 1);
+    assert!(!pending.contains(first.as_bytes()));
+
+    us.lose(first).await;
+    it_looks().await;
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending.len() as u64, all);
+    assert_eq!(pending[0], *first.as_bytes());
+}
+
+/// A header that the peer has taken back does not come back when its block is lost.
+#[tokio::test(start_paused = true)]
+async fn a_lost_block_that_the_peer_has_left_is_left_alone() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(99).await;
+    let [first, _] = with_one_block_of_a_fork(&mut us, &mut peer, 99).await;
+    peer.roll_back(ours(99)).await;
+    peer.requested().await;
+    us.lose(first).await;
+    it_looks().await;
+    assert!(pending_blocks(&us.lc, peer_addr()).await.is_empty());
+}
+
+/// Our store drops the blocks of a fork that is too old to switch to. They are not
+/// fetched again, not even after a new intersection before their slot.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_block_of_an_old_fork_is_left_alone() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(99).await;
+    let mut first = Hash32::ZERO;
+    for stored in [false, true] {
+        let parent = Some(*hash(0, 99).as_bytes());
+        first = Hash32::from_bytes(peer.header_in_slot(100, 130, parent).await);
+        peer.requested().await;
+        if !stored {
+            let mut db = us.db.write().await;
+            let block = b"block".to_vec();
+            db.add_block(first, SlotNo(130), BlockNo(100), hash(0, 99), block)
+                .unwrap();
+            drop(db);
+            peer.roll_back(ours(99)).await;
+            peer.requested().await;
+        }
+    }
+    let parent = Some(*first.as_bytes());
+    let second = peer.header_in_slot(101, 131, parent).await;
+    peer.requested().await;
+
+    us.grow(100, 101 + K).await;
+    us.lose(first).await;
+    it_looks().await;
+    assert_eq!(pending_blocks(&us.lc, peer_addr()).await, [second]);
+
+    peer.header_in_slot(102, 132, Some(second)).await;
+    peer.offer().await;
+    peer.found(ours(101), ours(101)).await;
+    peer.requested().await;
+    it_looks().await;
+    assert!(pending_blocks(&us.lc, peer_addr()).await.is_empty());
+}
+
+/// The block that is gone is one the peer never announced: we left the chain on which
+/// the session began, and lost a block of it.
+#[tokio::test(start_paused = true)]
+async fn a_lost_block_from_before_the_session_has_the_client_ask_again() {
+    let mut us = Us::at(100);
+    let mut peer = us.follow_from(100).await;
+    let last = peer.headers(100, 101, hash(0, 100)).await;
+    us.switch(98, 110).await;
+    let last = peer.headers(101, 102, last).await;
+    it_looks().await;
+    assert!(peer.is_silent().await, "nothing is missing yet");
+
+    us.lose(hash(0, 99)).await;
+    it_looks().await;
+    peer.header(103, Some(*last.as_bytes())).await;
+    peer.has_none().await;
+    let end = Ok(ChainSyncClientResult::NoMoreIntersection);
+    assert_eq!(us.ended().await, end);
+}
+
+/// A header waits for our chain, which cannot grow without the block that is gone.
+#[tokio::test(start_paused = true)]
+async fn a_lost_block_is_noticed_while_a_header_waits() {
+    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
+    let mut peer = us.follow_from(99).await;
+    let [first, second] = with_one_block_of_a_fork(&mut us, &mut peer, 99).await;
+    peer.header_in_slot(102, 5_000, Some(*second.as_bytes()))
+        .await;
+    it_looks().await;
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending, [*second.as_bytes()], "nothing is missing");
+    us.lose(first).await;
+    it_looks().await;
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending, [*first.as_bytes(), *second.as_bytes()]);
+    assert!(peer.is_silent().await, "it goes on waiting");
+}
+
+/// A peer that is gone has nothing to be fetched from: nothing is logged either.
+#[tokio::test]
+async fn a_lost_block_is_logged_only_when_it_is_to_be_fetched_again() {
+    let _alone = one_log_test_at_a_time().await;
+    let us = Us::at(100);
+    let anchor = FragAnchor::Point(99, *hash(0, 99).as_bytes());
+    let peer = us.registry.register(peer_addr(), anchor);
+    let lost = hash(9, 100);
+    peer.on_roll_forward(FragEntry {
+        slot: 100,
+        hash: *lost.as_bytes(),
+        block_no: 100,
+    });
+    let gsm = tokio::sync::watch::channel(GsmSnapshot {
+        state: GenesisSyncState::CaughtUp,
+        loe_slot: None,
+    });
+    let candidates = candidates_of(&us.lc);
+    let db = us.db.clone();
+    let mut check = CurrentChainCheck::new(peer_addr(), candidates.clone(), db, peer, gsm.1, K);
+    check.keep(PendingHeader {
+        slot: 100,
+        hash: *lost.as_bytes(),
+        header_cbor: Vec::new(),
+        body_size: None,
+        prev_hash: Some(*hash(0, 99).as_bytes()),
+        block_no: None,
+        is_ebb: false,
+    });
+    let (logs, _guard) = capture_logs();
+    for known in [false, true] {
+        if known {
+            candidates.write().await.entry(peer_addr()).or_default();
+        }
+        check.look_for_lost_blocks().await;
+        assert_eq!(logs.lines_with("WARN").len(), usize::from(known));
+    }
+    let pending = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(pending, [*lost.as_bytes()]);
 }
