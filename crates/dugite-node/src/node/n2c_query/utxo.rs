@@ -184,9 +184,13 @@ pub const MAX_UTXO_QUERY_ENTRIES: usize = 500_000;
 /// and written straight into the reply (`encoding::UtxoMapWriter`), so the reply's bytes
 /// are the only thing whose size grows with the set. The provider reads the acquired
 /// point without holding the ledger lock (`UtxoQueryProvider::utxos_all_in_order`).
-pub(crate) fn handle_utxo_whole(
+///
+/// `abandoned` is asked before each entry: once it says that nobody waits for the answer
+/// (the client has left, or the node stops), the walk ends there.
+pub(crate) fn handle_utxo_whole_unless(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
+    abandoned: &dyn Fn() -> bool,
 ) -> QueryResult {
     debug!("Query: GetUTxOWhole");
     let query = "GetUTxOWhole";
@@ -199,8 +203,12 @@ pub(crate) fn handle_utxo_whole(
         // As `utxo_reply`: an output its era's `TxOut` cannot hold refuses the reply.
         let mut refused: Option<String> = None;
         // The walk ends at the first such output: nothing after it is read.
-        let walked =
-            provider.utxos_all_in_order(&at, &mut |utxo| match field_outside_era(era, &utxo) {
+        let walked = provider.utxos_all_in_order(&at, &mut |utxo| {
+            if abandoned() {
+                refused = Some(format!("{query}: stopped, nobody waits for the answer"));
+                return false;
+            }
+            match field_outside_era(era, &utxo) {
                 Some(field) => {
                     refused = Some(format!(
                         "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
@@ -213,7 +221,8 @@ pub(crate) fn handle_utxo_whole(
                     reply.entry(&utxo);
                     true
                 }
-            });
+            }
+        });
         if walked.is_none() {
             return unpinnable(query, &at);
         }
@@ -269,6 +278,14 @@ pub(crate) fn handle_utxo_by_txin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The handler for a client that waits for the whole answer.
+    fn handle_utxo_whole(
+        state: &NodeStateSnapshot,
+        utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
+    ) -> QueryResult {
+        handle_utxo_whole_unless(state, utxo_provider, &|| false)
+    }
 
     /// A provider that actually honours the acquired point.
     ///

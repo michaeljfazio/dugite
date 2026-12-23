@@ -202,9 +202,13 @@ fn read_non_myopic_key(
 ///
 /// The result is a map from pool_id to expected lovelace reward for each
 /// requested stake amount, suitable for the cardano-wallet delegation advisor.
-pub fn handle_non_myopic_rewards(
+///
+/// The cost is requested keys times pools, in cardano-node too. `abandoned` is asked before
+/// each key: once it says that nobody waits for the answer, the rest is not computed.
+pub fn handle_non_myopic_rewards_unless(
     state: &NodeStateSnapshot,
     decoder: &mut minicbor::Decoder<'_>,
+    abandoned: &dyn Fn() -> bool,
 ) -> QueryResult {
     debug!("Query: GetNonMyopicMemberRewards");
 
@@ -315,6 +319,11 @@ pub fn handle_non_myopic_rewards(
     let mut result = Vec::new();
 
     for (key, myopic_stake) in stake_amounts {
+        if abandoned() {
+            return QueryResult::Error(
+                "GetNonMyopicMemberRewards: stopped, the client has left".into(),
+            );
+        }
         let mut pool_rewards: Vec<(Vec<u8>, u64)> = Vec::new();
 
         for pool in &state.stake_pools {
@@ -1185,6 +1194,53 @@ mod tests {
         assert_eq!(*reward, 9_952, "member reward should be 9_952 lovelace");
     }
 
+    /// The handler for a client that waits for the whole answer.
+    fn handle_non_myopic_rewards(
+        state: &NodeStateSnapshot,
+        decoder: &mut minicbor::Decoder<'_>,
+    ) -> QueryResult {
+        handle_non_myopic_rewards_unless(state, decoder, &|| false)
+    }
+
+    /// Once nobody waits for the answer, no further key is computed.
+    #[test]
+    fn test_non_myopic_rewards_stops_when_abandoned() {
+        let state = make_nm_state();
+        let request = coin_request(&[1, 2, 3, 4, 5]);
+        let asked = std::cell::Cell::new(0);
+        let result = handle_non_myopic_rewards_unless(
+            &state,
+            &mut minicbor::Decoder::new(&request),
+            &|| {
+                asked.set(asked.get() + 1);
+                asked.get() == 3
+            },
+        );
+        assert!(matches!(result, QueryResult::Error(_)), "{result:?}");
+        assert_eq!(asked.get(), 3);
+    }
+
+    /// The handler made for one query passes its own flag down to the loop.
+    #[test]
+    fn test_non_myopic_rewards_sees_the_flag_of_its_handler() {
+        use crate::node::n2c_query::QueryHandler;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let state = Arc::new(make_nm_state());
+        // BlockQuery [0, QueryIfCurrent [0, [era, [2, keys]]]]
+        let query = [
+            &[0x82, 0x00, 0x82, 0x00, 0x82, state.era as u8, 0x82, 0x02][..],
+            &coin_request(&[1_000_000]),
+        ]
+        .concat();
+        for abandoned in [false, true] {
+            let handler =
+                QueryHandler::new(11).abandoned_by(Arc::new(AtomicBool::new(abandoned)));
+            let answer = dugite_network::QueryHandler::handle_query(&handler, &state, &query);
+            assert_eq!(answer.is_err(), abandoned, "{answer:?}");
+        }
+    }
+
     /// `Map.fromSet` over an empty set is an empty map: there is no default amount.
     #[test]
     fn test_non_myopic_rewards_empty_request_is_an_empty_answer() {
@@ -1476,7 +1532,7 @@ mod tests {
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!(dec.u8().unwrap(), 2, "GetNonMyopicMemberRewards");
         let state = NodeStateSnapshot::default();
-        match crate::node::n2c_query::protocol::handle_non_myopic_rewards(&state, &mut dec) {
+        match handle_non_myopic_rewards(&state, &mut dec) {
             QueryResult::NonMyopicMemberRewards(entries) => {
                 let keys: Vec<_> = entries.iter().map(|e| e.key.clone()).collect();
                 assert_eq!(

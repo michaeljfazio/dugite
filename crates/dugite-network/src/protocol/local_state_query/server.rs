@@ -58,6 +58,19 @@ pub trait QueryHandler: Send + Sync {
     fn handle_query(&self, acquired: &Self::Acquired, query_cbor: &[u8])
         -> Result<Vec<u8>, String>;
 
+    /// [`handle_query`](QueryHandler::handle_query), as the server awaits it.
+    ///
+    /// The default runs the query where it is awaited. A handler whose queries can take
+    /// long overrides it to run them away from the runtime's worker threads. The server
+    /// drops the future when the connection ends, answered or not.
+    fn run_query(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, String>> + Send {
+        async move { self.handle_query(acquired, query_cbor) }
+    }
+
     /// Handle a Shelley BlockQuery by tag number.
     ///
     /// - `tag`: Shelley BlockQuery tag (0-38)
@@ -248,13 +261,13 @@ impl LocalStateQueryServer {
                         });
                     }
 
-                    let result_cbor =
-                        handler
-                            .handle_query(acquired_handle, query_cbor)
-                            .map_err(|e| ProtocolError::CborDecode {
-                                protocol: "LocalStateQuery",
-                                reason: format!("query dispatch: {e}"),
-                            })?;
+                    let result_cbor = handler
+                        .run_query(acquired_handle, query_cbor)
+                        .await
+                        .map_err(|e| ProtocolError::CborDecode {
+                            protocol: "LocalStateQuery",
+                            reason: format!("query dispatch: {e}"),
+                        })?;
 
                     // MsgResult = [4, result]: `0x82`, the tag (one byte, below 24), then
                     // the handler's bytes. The two bytes go in front of the handler's own
