@@ -587,8 +587,12 @@ impl GovernanceCmd {
                     let mut cert_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut cert_cbor);
 
-                    let has_anchor = anchor_url.is_some() && anchor_data_hash.is_some();
-                    enc.array(if has_anchor { 4 } else { 3 })?;
+                    let anchor = optional_anchor(
+                        ("--anchor-url", "--anchor-data-hash"),
+                        &anchor_url,
+                        &anchor_data_hash,
+                    )?;
+                    enc.array(if anchor.is_some() { 4 } else { 3 })?;
                     enc.u32(16)?; // RegDRep tag
                                   // Credential: [0, key_hash] for verification key
                     enc.array(2)?;
@@ -596,8 +600,7 @@ impl GovernanceCmd {
                     enc.bytes(&key_hash)?;
                     enc.u64(key_reg_deposit_amt)?;
 
-                    if let (Some(url), Some(hash_hex)) = (&anchor_url, &anchor_data_hash) {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    if let Some((url, hash_bytes)) = anchor {
                         enc.array(2)?;
                         enc.str(url)?;
                         enc.bytes(&hash_bytes)?;
@@ -662,15 +665,18 @@ impl GovernanceCmd {
                     let mut cert_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut cert_cbor);
 
-                    let has_anchor = anchor_url.is_some() && anchor_data_hash.is_some();
-                    enc.array(if has_anchor { 3 } else { 2 })?;
+                    let anchor = optional_anchor(
+                        ("--anchor-url", "--anchor-data-hash"),
+                        &anchor_url,
+                        &anchor_data_hash,
+                    )?;
+                    enc.array(if anchor.is_some() { 3 } else { 2 })?;
                     enc.u32(18)?;
                     enc.array(2)?;
                     enc.u32(0)?;
                     enc.bytes(&key_hash)?;
 
-                    if let (Some(url), Some(hash_hex)) = (&anchor_url, &anchor_data_hash) {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    if let Some((url, hash_bytes)) = anchor {
                         enc.array(2)?;
                         enc.str(url)?;
                         enc.bytes(&hash_bytes)?;
@@ -755,10 +761,10 @@ impl GovernanceCmd {
                         _ => anyhow::bail!("Invalid vote: '{vote}'. Must be yes, no, or abstain"),
                     };
 
-                    let action_tx_hash = hex::decode(&governance_action_tx_id)?;
-                    if action_tx_hash.len() != 32 {
-                        anyhow::bail!("Invalid governance action tx id length");
-                    }
+                    let action_tx_hash = key_file::parse_hash32(
+                        &governance_action_tx_id,
+                        "--governance-action-tx-id",
+                    )?;
 
                     // Determine voter type and credential
                     // Conway `voter` CDDL (oracle-verified against a real
@@ -812,8 +818,12 @@ impl GovernanceCmd {
                     // Voting procedure: [vote, anchor]
                     enc.array(2)?;
                     enc.u32(vote_value)?;
-                    if let (Some(url), Some(hash_hex)) = (&anchor_url, &anchor_data_hash) {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    let anchor = optional_anchor(
+                        ("--anchor-url", "--anchor-data-hash"),
+                        &anchor_url,
+                        &anchor_data_hash,
+                    )?;
+                    if let Some((url, hash_bytes)) = anchor {
                         enc.array(2)?;
                         enc.str(url)?;
                         enc.bytes(&hash_bytes)?;
@@ -946,7 +956,8 @@ impl GovernanceCmd {
                     return_addr,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Build governance action CBOR
@@ -983,7 +994,8 @@ impl GovernanceCmd {
                     prev_governance_action_index,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     let mut action_cbor = Vec::new();
@@ -1026,9 +1038,11 @@ impl GovernanceCmd {
                     prev_governance_action_index,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
-                    let const_hash = hex::decode(&constitution_hash)?;
+                    let const_hash =
+                        key_file::parse_hash32(&constitution_hash, "--constitution-hash")?;
 
                     let mut action_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut action_cbor);
@@ -1051,7 +1065,11 @@ impl GovernanceCmd {
                     enc.bytes(&const_hash)?;
                     // Guardrail script hash (nullable)
                     if let Some(ref script_hash_hex) = constitution_script_hash {
-                        let script_hash = hex::decode(script_hash_hex)?;
+                        let script_hash = key_file::parse_hash28(
+                            script_hash_hex,
+                            None,
+                            "--constitution-script-hash",
+                        )?;
                         enc.bytes(&script_hash)?;
                     } else {
                         enc.null()?;
@@ -1082,7 +1100,8 @@ impl GovernanceCmd {
                     prev_governance_action_index,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     let mut action_cbor = Vec::new();
@@ -1147,7 +1166,8 @@ impl GovernanceCmd {
                     prev_governance_action_index,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Read protocol parameter update JSON
@@ -1174,7 +1194,11 @@ impl GovernanceCmd {
                     enc.writer_mut().extend_from_slice(&pp_cbor);
                     // Policy hash
                     if let Some(ref script_hash_hex) = constitution_script_hash {
-                        let script_hash = hex::decode(script_hash_hex)?;
+                        let script_hash = key_file::parse_hash28(
+                            script_hash_hex,
+                            None,
+                            "--constitution-script-hash",
+                        )?;
                         enc.bytes(&script_hash)?;
                     } else {
                         enc.null()?;
@@ -1209,7 +1233,8 @@ impl GovernanceCmd {
                     prev_governance_action_index,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Parse threshold as rational "num/den"
@@ -1314,7 +1339,8 @@ impl GovernanceCmd {
                     transfer,
                     out_file,
                 } => {
-                    let anchor_hash = hex::decode(&anchor_data_hash)?;
+                    let anchor_hash =
+                        key_file::parse_hash32(&anchor_data_hash, "--anchor-data-hash")?;
                     let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Load the funds-receiving stake verification key and build reward address
@@ -1647,10 +1673,12 @@ impl GovernanceCmd {
                     enc.array(2)?;
                     enc.u32(cred.cred_type as u32)?;
                     enc.bytes(&cred.hash)?;
-                    if let (Some(url), Some(hash_hex)) =
-                        (&resignation_metadata_url, &resignation_metadata_hash)
-                    {
-                        let hash_bytes = hex::decode(hash_hex.trim())?;
+                    let anchor = optional_anchor(
+                        ("--resignation-metadata-url", "--resignation-metadata-hash"),
+                        &resignation_metadata_url,
+                        &resignation_metadata_hash,
+                    )?;
+                    if let Some((url, hash_bytes)) = anchor {
                         enc.array(2)?;
                         enc.str(url)?;
                         enc.bytes(&hash_bytes)?;
@@ -1857,18 +1885,34 @@ fn encode_prev_action_id(
     tx_id: &Option<String>,
     index: &Option<u32>,
 ) -> Result<()> {
-    if let (Some(tx_id_hex), Some(idx)) = (tx_id, index) {
-        let tx_hash = hex::decode(tx_id_hex)?;
-        if tx_hash.len() != 32 {
-            anyhow::bail!("Invalid prev governance action tx id length");
+    match (tx_id, index) {
+        (Some(tx_id), Some(index)) => {
+            let tx_hash = key_file::parse_hash32(tx_id, "--prev-governance-action-tx-id")?;
+            enc.array(2)?;
+            enc.bytes(&tx_hash)?;
+            enc.u32(*index)?;
         }
-        enc.array(2)?;
-        enc.bytes(&tx_hash)?;
-        enc.u32(*idx)?;
-    } else {
-        enc.null()?;
+        (None, None) => {
+            enc.null()?;
+        }
+        _ => anyhow::bail!(
+            "--prev-governance-action-tx-id and --prev-governance-action-index go together"
+        ),
     }
     Ok(())
+}
+
+/// An anchor that may be left out. `options` are the names of its two options.
+fn optional_anchor<'a>(
+    options: (&str, &str),
+    url: &'a Option<String>,
+    hash: &Option<String>,
+) -> Result<Option<(&'a str, Vec<u8>)>> {
+    match (url, hash) {
+        (Some(url), Some(hash)) => Ok(Some((url, key_file::parse_hash32(hash, options.1)?))),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("{} and {} go together", options.0, options.1),
+    }
 }
 
 /// Encode protocol parameter update JSON as CBOR map
@@ -1987,7 +2031,8 @@ mod tests {
         let mut enc = minicbor::Encoder::new(&mut buf);
         let result = encode_prev_action_id(&mut enc, &tx_id, &index);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("length"));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("must be 32 bytes, got 2"), "{error}");
     }
 
     #[test]
@@ -2128,12 +2173,15 @@ mod tests {
 
     #[test]
     fn test_encode_prev_action_id_partial_args() {
-        // Only tx_id provided (no index) — should encode as null
+        // One of the two is refused, as cardano-cli does ("Missing: ..."), and not left out.
         let tx_id = Some("aa".repeat(32));
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_prev_action_id(&mut enc, &tx_id, &None).unwrap();
-        assert_eq!(buf, vec![0xf6]); // CBOR null
+        for (tx_id, index) in [(&tx_id, None), (&None, Some(0))] {
+            let mut buf = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut buf);
+            let error = encode_prev_action_id(&mut enc, tx_id, &index).unwrap_err();
+            assert!(error.to_string().contains("go together"));
+            assert!(buf.is_empty());
+        }
     }
 
     // ── Golden vectors captured from real cardano-cli 11.0.0.0 (#1008) ──────

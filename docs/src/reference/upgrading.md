@@ -198,6 +198,10 @@ addresses, and each must have its full length, a valid bech32 checksum and the p
 Before, `--tx-out` also took a stake address, a pool id or a cut-off address and built an output that
 nobody can spend. Byron addresses (base58) are now accepted where cardano-cli accepts them.
 
+**The `governance` commands refuse hashes of a wrong length**, and half of a pair: an anchor needs its
+URL and its hash, a previous governance action its transaction id and its index. With one of the two
+missing, the other was left out of the certificate, vote or proposal without a message.
+
 **dugite-cli writes datums in the same bytes as cardano-cli.** An output that was
 locked with the hash of the old bytes (lists and fields with their length in
 front) can no longer be spent with `--tx-in-datum-file`; inline datums are not
