@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::connection_lifecycle::{CandidateChainState, PendingHeader};
+use crate::leaky_bucket::Patience;
 use dugite_ledger::BlockValidationMode;
 use dugite_network::codec::Point as CodecPoint;
 use dugite_network::protocol::chainsync::{
@@ -4304,7 +4305,42 @@ pub(crate) async fn drain_pipeline_and_terminate(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     mut outstanding: usize,
-    awaiting_since: Option<tokio::time::Instant>,
+    mut awaiting_since: Option<tokio::time::Instant>,
+) -> Result<usize, anyhow::Error> {
+    let discarded = drain_pipeline(
+        channel,
+        peer_addr,
+        &mut outstanding,
+        &mut awaiting_since,
+        None,
+    )
+    .await?;
+    // Depth is now Z — `MsgDone` is legal (and, in Haskell, only now
+    // constructible). Sending it leaves the server's responder idle so the mux
+    // can host a fresh ChainSync instance after the next Warm→Hot promotion.
+    channel
+        .send(cs_encode(&ChainSyncMessage::MsgDone))
+        .await
+        .map_err(|e| anyhow::anyhow!("ChainSync drain MsgDone send failed: {e}"))?;
+    Ok(discarded)
+}
+
+/// Collect and discard the replies to all `outstanding` requests (`drainThePipe`),
+/// within the time limits above. Returns the number of frames.
+///
+/// Dropped between two replies, it leaves `outstanding` and `awaiting_since` as
+/// they are then: a client that is asked to stop goes on from there.
+///
+/// `in_session`: the client goes on afterwards. Then its patience runs all the while
+/// (`drainThePipe` neither pauses nor fills the bucket), and `MsgAwaitReply` counts as
+/// at any other time: Haskell hands `onMsgAwaitReply` over with each request
+/// (`Client.hs` L1400-1411, L1418-1423).
+async fn drain_pipeline(
+    channel: &mut MuxChannel,
+    peer_addr: SocketAddr,
+    outstanding: &mut usize,
+    awaiting_since: &mut Option<tokio::time::Instant>,
+    mut in_session: Option<(&mut Patience<'_>, &(dyn Fn() -> Result<()> + Sync))>,
 ) -> Result<usize, anyhow::Error> {
     use dugite_network::protocol::chainsync::server::{
         CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
@@ -4317,15 +4353,18 @@ pub(crate) async fn drain_pipeline_and_terminate(
             )
     };
     let mut discarded = 0usize;
-    let mut awaiting = awaiting_since.is_some();
     let short = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
     // The client does not hold the server to these limits while it streams, so
     // the longer one may have passed already.
     let mut deadline = awaiting_since.map_or(short, |since| must_reply_by(since).max(short));
 
-    while outstanding > 0 {
-        let data = tokio::time::timeout_at(deadline, channel.recv())
-            .await
+    while *outstanding > 0 {
+        let reply = tokio::time::timeout_at(deadline, channel.recv());
+        let reply = match in_session.as_mut() {
+            Some((patience, _)) => patience.hold(reply).await?,
+            None => reply.await,
+        };
+        let data = reply
             .map_err(|_| {
                 anyhow::anyhow!(
                     "ChainSync drain from {peer_addr} timed out with {outstanding} \
@@ -4338,15 +4377,22 @@ pub(crate) async fn drain_pipeline_and_terminate(
         discarded += 1;
         match msg {
             ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. } => {
-                outstanding -= 1;
-                awaiting = false;
+                *outstanding -= 1;
+                *awaiting_since = None;
                 deadline = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
             }
             // Server has no block yet; it still owes us the reply for this
             // request, so the depth is unchanged. It may say so once.
-            ChainSyncMessage::MsgAwaitReply if !awaiting => {
-                awaiting = true;
-                deadline = must_reply_by(tokio::time::Instant::now());
+            ChainSyncMessage::MsgAwaitReply if awaiting_since.is_none() => {
+                let now = tokio::time::Instant::now();
+                *awaiting_since = Some(now);
+                deadline = must_reply_by(now);
+                if let Some((patience, on_await_reply)) = in_session.as_mut() {
+                    on_await_reply()?;
+                    // No reply here has it run again, but the client's next step does,
+                    // after the new intersection (`nextStep`, L1269-1279).
+                    patience.bucket.pause(now.into_std());
+                }
             }
             other => {
                 return Err(anyhow::anyhow!(
@@ -4357,13 +4403,6 @@ pub(crate) async fn drain_pipeline_and_terminate(
         }
     }
 
-    // Depth is now Z — `MsgDone` is legal (and, in Haskell, only now
-    // constructible). Sending it leaves the server's responder idle so the mux
-    // can host a fresh ChainSync instance after the next Warm→Hot promotion.
-    channel
-        .send(cs_encode(&ChainSyncMessage::MsgDone))
-        .await
-        .map_err(|e| anyhow::anyhow!("ChainSync drain MsgDone send failed: {e}"))?;
     Ok(discarded)
 }
 
@@ -5045,6 +5084,12 @@ pub(crate) async fn chainsync_client_task(
             }
         }
     }
+    let mut our_chain = super::current_chain::CurrentChainCheck::new(
+        chain_db.clone(),
+        peer_state.clone(),
+        gsm_snapshot_rx.clone(),
+        security_param,
+    );
     let mut _csj_guard = CsjGuard {
         registered: None,
         addr: peer_addr,
@@ -5187,6 +5232,11 @@ pub(crate) async fn chainsync_client_task(
         }
     }
 
+    // Until the first header, a jump goes to the intersection (`Client.hs` L1154).
+    if let Some(ref csj) = csj {
+        csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+    }
+
     let (intersection_slot, _) = slot_and_hash(&intersection);
     if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerRegistered {
         addr: peer_addr,
@@ -5290,7 +5340,6 @@ pub(crate) async fn chainsync_client_task(
     // Limit on Patience bucket (Haskell lopBucketConfig): active only while
     // the GSM is Syncing; PreSyncing / CaughtUp / praos run the dummy.
     let mut lop_bucket = crate::leaky_bucket::LopBucket::dummy(std::time::Instant::now());
-    let mut lop_was_active = false;
 
     // Historicity check (Haskell HistoricityCheck.judgeMessageHistoricity):
     // reject MsgRollBackward / MsgAwaitReply about headers older than the
@@ -5322,18 +5371,40 @@ pub(crate) async fn chainsync_client_task(
             Ok(())
         };
 
+    // Haskell's `onMsgAwaitReply`; the caller pauses the bucket (`lbPause`), since a
+    // peer at its tip uses no patience.
+    let on_await_reply = || -> Result<()> {
+        // Historicity: a peer that says our candidate's tip is the tip of its chain
+        // while that is older than the cutoff is stalling us on a stale chain
+        // (`HistoricalMsgAwaitReply`).
+        if historicity_cutoff_secs.is_some()
+            && gsm_snapshot_rx.borrow().state != crate::gsm::GenesisSyncState::CaughtUp
+        {
+            let head = peer_state.fragment_snapshot().head();
+            if let crate::genesis_peer_state::FragAnchor::Point(judged, _) = head {
+                judge_historicity(judged, &ledger_view.load(), "MsgAwaitReply")?;
+            }
+        }
+        // `idlingStart`. The GSM event below is a hint to wake up only.
+        peer_state.on_await_reply();
+        // Any peer that says it has no more headers leaves CSJ (`jgOnAwaitReply`:
+        // disengage, and backfill or elect a successor).
+        if let Some(ref csj) = csj {
+            csj.on_await_reply(&peer_addr);
+        }
+        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerIdling { addr: peer_addr })
+        {
+            debug!(%peer_addr, "GSM PeerIdling event dropped: {e}");
+        }
+        Ok(())
+    };
+
     // Main loop: receive responses and update candidate_chains.
     loop {
         // LoP reconfiguration on GSM state change (cschOnGsmStateChanged →
         // updateLopBucketConfig — refills to capacity).
-        if let Some((capacity, rate)) = lop_params {
-            let syncing = gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::Syncing;
-            if syncing != lop_was_active {
-                lop_was_active = syncing;
-                lop_bucket.reconfigure(std::time::Instant::now(), syncing, capacity, rate);
-                debug!(%peer_addr, active = syncing, "LoP bucket reconfigured");
-            }
-        }
+        let gsm_state = gsm_snapshot_rx.borrow().state;
+        lop_bucket.follow_gsm(std::time::Instant::now(), gsm_state, lop_params);
         // Haskell parity (Client.hs `pauseBucket` around `checkTime`,
         // lines 1880-1889): the bucket must not leak while WE are the
         // bottleneck — "we should not leak tokens as our peer is not
@@ -5367,10 +5438,7 @@ pub(crate) async fn chainsync_client_task(
                         + std::time::Duration::from_secs(3600)),
                 )
             ), if lop_deadline.is_some() => {
-                return Err(anyhow::anyhow!(
-                    "ChainSync: {peer_addr} exhausted the Limit on Patience \
-                     (EmptyBucket) — disconnecting"
-                ));
+                return Err(crate::leaky_bucket::empty_bucket(&peer_addr));
             }
 
             // Periodic wakeup ONLY exists to break the deadlock when
@@ -5532,6 +5600,24 @@ pub(crate) async fn chainsync_client_task(
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
 
+                        // Jumps come before the checks too, and go no further than the
+                        // headers that passed them (`rollForward`, `Client.hs`
+                        // L1502). While this header waits for our ledger, the ledger
+                        // waits for the other peers' chains to reach that point.
+                        if let Some(ref csj) = csj {
+                            csj.on_roll_forward(&peer_addr, (slot, hash));
+                        }
+
+                        // Before the checks, one of which waits for our ledger: a
+                        // peer whose next header is far ahead has no more blocks up
+                        // to there, and must not hold our chain by it (Genesis).
+                        peer_state.on_header_arrival(slot);
+                        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerActive {
+                            addr: peer_addr,
+                        }) {
+                            debug!(%peer_addr, "GSM PeerActive event dropped: {e}");
+                        }
+
                         // Header-level envelope check, against the head of the
                         // peer's OWN chain (Haskell: the ChainSync client's
                         // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
@@ -5594,7 +5680,8 @@ pub(crate) async fn chainsync_client_task(
                             // loop-top reconcile re-pauses afterwards if the
                             // wire-level throttle is engaged.
                             lop_bucket.pause(std::time::Instant::now());
-                            let park_result = forecast_park_with_window(
+                            let our_changes = ledger_tip_rx.clone();
+                            let park = forecast_park_with_window(
                                 &peer_addr,
                                 slot,
                                 &ledger_view,
@@ -5609,10 +5696,115 @@ pub(crate) async fn chainsync_client_task(
                                 // Byron headers are bounded by 2k slots (Haskell's Byron
                                 // forecast); every other era by 3k/f.
                                 is_byron_wrapped_header(&header).then_some(security_param),
-                            )
-                            .await;
+                            );
+                            // The wait can be dropped where it stands: it reads
+                            // nothing from the channel, and the bucket is resumed
+                            // right below however it ends.
+                            let parked = tokio::select! {
+                                biased;
+                                () = our_chain.no_longer_intersects(our_changes) => None,
+                                result = park => Some(result),
+                            };
                             lop_bucket.resume(std::time::Instant::now());
-                            park_result?;
+                            // The last change of our chain can have ended the wait too.
+                            let parked = match parked {
+                                Some(result) if our_chain.intersects().await => Some(result),
+                                _ => None,
+                            };
+                            if parked.is_none() && !cancel.is_cancelled() {
+                                // `NoLongerIntersects` (`Client.hs` L1500-1515): the
+                                // header is dropped, the replies on their way are
+                                // collected, and the peer is asked again.
+                                info!(
+                                    %peer_addr,
+                                    slot,
+                                    outstanding,
+                                    "ChainSync: the peer's chain left ours before our last \
+                                     k blocks; looking for a new intersection",
+                                );
+                                // The candidate stands still until then, and holds
+                                // the Limit on Eagerness: the peer's patience runs.
+                                let mut patience = Patience {
+                                    bucket: &mut lop_bucket,
+                                    gsm: gsm_snapshot_rx.clone(),
+                                    params: lop_params,
+                                    peer_addr,
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return Ok(ChainSyncClientResult::AskedToTerminate
+                                            .with_outstanding(outstanding, awaiting_since));
+                                    }
+                                    drained = drain_pipeline(
+                                        channel,
+                                        peer_addr,
+                                        &mut outstanding,
+                                        &mut awaiting_since,
+                                        Some((&mut patience, &on_await_reply)),
+                                    ) => drained?,
+                                };
+                                let found = patience
+                                    .hold(find_intersection(
+                                        channel,
+                                        peer_addr,
+                                        &chain_db,
+                                        security_param,
+                                        0,
+                                        &metrics,
+                                    ))
+                                    .await??;
+                                let Some(found) = found else {
+                                    return Ok(ChainSyncClientResult::NoMoreIntersection
+                                        .with_outstanding(0, None));
+                                };
+                                // From here on the session is one from this point.
+                                intersection = found.point;
+                                let (tip_slot, tip_hash) = slot_and_hash(&intersection);
+                                {
+                                    let mut chains = candidate_chains.write().await;
+                                    let Some(entry) = chains.get_mut(&peer_addr) else {
+                                        return Err(anyhow::anyhow!(
+                                            "ChainSync: the connection to {peer_addr} was closed"
+                                        ));
+                                    };
+                                    *entry = CandidateChainState {
+                                        intersected: true,
+                                        tip_slot,
+                                        tip_hash,
+                                        ..Default::default()
+                                    };
+                                }
+                                peer_state.set_anchor(fragment_anchor_at(&intersection));
+                                our_chain.start_again();
+                                if let Some(ref csj) = csj {
+                                    csj.update_jump_info(
+                                        &peer_addr,
+                                        peer_state.fragment_snapshot(),
+                                    );
+                                }
+                                seed_peer_headers(
+                                    &mut peer_headers,
+                                    &chain_db,
+                                    &found.ours,
+                                    byron_epoch_length,
+                                )
+                                .await;
+                                shadow.anchor(&from_codec_point(&intersection));
+                                initial_rollback = true;
+                                throttled = false;
+                                channel
+                                    .send(cs_encode(&ChainSyncMessage::MsgRequestNext))
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("ChainSync request send failed: {e}")
+                                    })?;
+                                outstanding = 1;
+                                continue;
+                            }
+                            if let Some(result) = parked {
+                                result?;
+                            }
                             // The park also ends when we are asked to stop. The
                             // header may then still be out of range.
                             if cancel.is_cancelled() {
@@ -5789,14 +5981,10 @@ pub(crate) async fn chainsync_client_task(
                             block_no: header_block_no,
                         });
 
-                        // CSJ (dynamo): keep this peer's jump-info snapshot
-                        // current, then drive jumps when the cadence boundary
-                        // is crossed (Haskell updateJumpInfo + onRollForward,
-                        // BEFORE validation). No-op for non-dynamo roles and
-                        // when CSJ is disabled.
+                        // CSJ: the next jump can go up to this header
+                        // (`updateJumpInfoSTM`, `Client.hs` L1521).
                         if let Some(ref csj) = csj {
                             csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
-                            csj.on_roll_forward(&peer_addr, (slot, hash));
                         }
 
                         // LoP: any message resumes the leak; a header that
@@ -5815,7 +6003,7 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
-                        // Emit GSM events: BlockReceived, PeerTipUpdated, PeerActive.
+                        // Emit GSM events: BlockReceived, PeerTipUpdated.
                         // All use try_send — if the channel is full, the event is
                         // dropped silently (the periodic SyncStatus ensures convergence).
                         if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::BlockReceived {
@@ -5829,11 +6017,6 @@ pub(crate) async fn chainsync_client_task(
                             tip_slot,
                         }) {
                             debug!(%peer_addr, "GSM PeerTipUpdated event dropped: {e}");
-                        }
-                        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerActive {
-                            addr: peer_addr,
-                        }) {
-                            debug!(%peer_addr, "GSM PeerActive event dropped: {e}");
                         }
 
                         // Log progress periodically.
@@ -6044,19 +6227,6 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
-                        // CSJ (dynamo/objector): rollback guards (Haskell
-                        // onRollBackward — disengage a dynamo that rewinds
-                        // behind its last jump, or an objector behind its
-                        // bad point).
-                        if let Some(ref csj) = csj {
-                            let rb = if matches!(point, CodecPoint::Origin) {
-                                crate::genesis_peer_state::WithOrigin::Origin
-                            } else {
-                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
-                            };
-                            csj.on_roll_backward(&peer_addr, rb);
-                        }
-
                         // Historicity: judge the OLDEST header this rollback
                         // rewinds (depth-0 rollbacks are never historical —
                         // Haskell judges the HeaderStateWithTime of the
@@ -6088,8 +6258,26 @@ pub(crate) async fn chainsync_client_task(
                             let (rb_slot, rb_hash) = slot_and_hash(&point);
                             if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
                                 peer_state.set_anchor(fragment_anchor_at(&point));
+                                our_chain.start_again();
                             }
                         }
+
+                        // CSJ (dynamo/objector): the jumps that start from now on
+                        // go no further than this point (updateJumpInfoSTM), and
+                        // the rollback guards (Haskell
+                        // onRollBackward — disengage a dynamo that rewinds
+                        // behind its last jump, or an objector behind its
+                        // bad point).
+                        if let Some(ref csj) = csj {
+                            csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+                            let rb = if matches!(point, CodecPoint::Origin) {
+                                crate::genesis_peer_state::WithOrigin::Origin
+                            } else {
+                                crate::genesis_peer_state::WithOrigin::At(rollback_slot)
+                            };
+                            csj.on_roll_backward(&peer_addr, rb);
+                        }
+
                         info!(
                             %peer_addr,
                             rollback_point = %prim_point,
@@ -6207,52 +6395,9 @@ pub(crate) async fn chainsync_client_task(
                         // Do NOT decrement outstanding — MsgAwaitReply doesn't
                         // consume a request. The server will eventually respond
                         // with MsgRollForward or MsgRollBackward.
-                        //
-                        // Historicity: a peer claiming OUR candidate tip is
-                        // its chain tip (MsgAwaitReply) while that tip is
-                        // older than the cutoff is stalling us on a stale
-                        // chain (Haskell judges the candidate tip's
-                        // HeaderStateWithTime on HistoricalMsgAwaitReply).
-                        if historicity_cutoff_secs.is_some()
-                            && gsm_snapshot_rx.borrow().state
-                                != crate::gsm::GenesisSyncState::CaughtUp
-                        {
-                            let frag = peer_state.fragment_snapshot();
-                            let judged = match frag.head() {
-                                crate::genesis_peer_state::FragAnchor::Point(slot, _) => {
-                                    Some(slot)
-                                }
-                                crate::genesis_peer_state::FragAnchor::Origin => None,
-                            };
-                            if let Some(judged) = judged {
-                                let view = ledger_view.load();
-                                judge_historicity(judged, &view, "MsgAwaitReply")?;
-                            }
-                        }
-
-                        // Genesis state: idlingStart (lossless; the GSM event
-                        // below is a wakeup hint only). The LoP bucket is
-                        // PAUSED while awaiting — an at-tip peer consumes no
-                        // patience (Haskell onMsgAwaitReply: idlingStart >>
-                        // lbPause).
                         awaiting_since.get_or_insert_with(tokio::time::Instant::now);
-                        peer_state.on_await_reply();
+                        on_await_reply()?;
                         lop_bucket.pause(std::time::Instant::now());
-
-                        // CSJ: any peer claiming it has no more headers leaves
-                        // CSJ (Haskell onAwaitReply: disengage + backfill /
-                        // elect successor).
-                        if let Some(ref csj) = csj {
-                            csj.on_await_reply(&peer_addr);
-                        }
-
-                        // Emit PeerIdling to the GSM actor so the GDD knows
-                        // this peer has stopped sending blocks.
-                        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerIdling {
-                            addr: peer_addr,
-                        }) {
-                            debug!(%peer_addr, "GSM PeerIdling event dropped: {e}");
-                        }
                         if !at_tip {
                             at_tip = true;
                             // Rate-limit "at tip" logging to at most once per

@@ -19,6 +19,7 @@
 // its own audit rather than a drive-by fix here.
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
+mod current_chain;
 pub(crate) mod epoch;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
@@ -14813,6 +14814,8 @@ mod client_error_tests;
 mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
 mod config_envelope_startup_tests;
+#[cfg(test)]
+mod current_chain_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;
 #[cfg(test)]

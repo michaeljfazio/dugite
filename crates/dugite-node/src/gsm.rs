@@ -764,13 +764,17 @@ impl Governor {
         if !gsm.enabled || !gsm.config.loe_and_gdd_enabled {
             return Ok(false);
         }
-        let imm_tip: Option<(u64, [u8; 32])> = {
-            let db = self.chain_db.read().await;
-            match db.get_immutable_tip_point() {
-                None | Some(dugite_primitives::block::Point::Origin) => None,
-                Some(dugite_primitives::block::Point::Specific(slot, hash)) => {
-                    Some((slot.0, *hash.as_bytes()))
-                }
+        // Held until the candidates are read, as Haskell reads them and the current
+        // chain in one transaction (`getGDDStateView`, `Genesis/Governor.hs` L136-148). A flush in between
+        // would take blocks after this immutable tip out of our selection, from which
+        // `candidate_from_immutable_tip` completes the candidates: an honest peer's
+        // would lack them, and it could lose the density comparison.
+        let chain_db = self.chain_db.clone();
+        let db = chain_db.read().await;
+        let imm_tip: Option<(u64, [u8; 32])> = match db.get_immutable_tip_point() {
+            None | Some(dugite_primitives::block::Point::Origin) => None,
+            Some(dugite_primitives::block::Point::Specific(slot, hash)) => {
+                Some((slot.0, *hash.as_bytes()))
             }
         };
         match loe_without_peers(gsm.state(), imm_tip, self.k) {
@@ -778,7 +782,7 @@ impl Governor {
                 self.loe_out.store(std::sync::Arc::new(loe));
                 Ok(false)
             }
-            None => self.evaluate_gdd(gsm, imm_tip).await,
+            None => self.evaluate_gdd(gsm, imm_tip, db).await,
         }
     }
 
@@ -795,6 +799,7 @@ impl Governor {
         &mut self,
         gsm: &mut GenesisStateMachine,
         imm_tip: Option<(u64, [u8; 32])>,
+        db: tokio::sync::RwLockReadGuard<'_, dugite_storage::ChainDB>,
     ) -> Result<bool, ActionsClosed> {
         use crate::genesis_peer_state::{CandidateFragment, FragEntry, WithOrigin};
         use dugite_consensus::loe::{LoePoint, LoeState};
@@ -809,8 +814,11 @@ impl Governor {
                 let _ = st.reanchor_to_immutable_tip(s, &h);
             }
         }
+        // Read with the fragment. Read further down, after an await, they could tell of
+        // headers that the fragment here does not have.
+        let mut seen: std::collections::HashMap<SocketAddr, (bool, Option<WithOrigin>)> =
+            std::collections::HashMap::new();
         let frags: Vec<(SocketAddr, CandidateFragment)> = {
-            let db = self.chain_db.read().await;
             let selection: Vec<FragEntry> = db
                 .volatile_selected_points()
                 .into_iter()
@@ -839,7 +847,8 @@ impl Governor {
             peers
                 .iter()
                 .map(|(a, st)| {
-                    let frag = st.fragment_snapshot();
+                    let (frag, idling, latest_slot) = st.for_the_governor();
+                    seen.insert(*a, (idling, latest_slot));
                     (
                         *a,
                         crate::genesis_governor::candidate_from_immutable_tip(
@@ -852,6 +861,7 @@ impl Governor {
                 })
                 .collect()
         };
+        drop(db);
 
         let sp = crate::genesis_governor::shared_candidate_prefix(imm_tip, &frags);
         let new_loe = LoeState::Fragment {
@@ -898,12 +908,12 @@ impl Governor {
             .suffixes
             .iter()
             .map(|(addr, suffix)| {
-                let st = peers.iter().find(|(a, _)| a == addr).map(|(_, st)| st);
+                let (idling, latest_slot) = seen.get(addr).copied().unwrap_or((false, None));
                 crate::genesis_governor::GddPeer {
                     addr: *addr,
                     suffix: suffix.clone(),
-                    idling: st.is_some_and(|s| s.is_idling()),
-                    latest_slot: st.and_then(|s| s.latest_slot()),
+                    idling,
+                    latest_slot,
                 }
             })
             .collect();
@@ -1761,6 +1771,149 @@ mod tests {
         })
         .await
         .expect("reached Syncing");
+    }
+
+    /// The immutable tip and the candidates are read from one state of the ChainDB. One
+    /// honest peer's candidate starts on our selection, after the immutable tip, and
+    /// has a block less than the other's. A flush that is due just then waits.
+    #[tokio::test]
+    async fn a_flush_does_not_come_between_the_immutable_tip_and_the_candidates() {
+        use dugite_primitives::hash::Hash32;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = dugite_storage::ChainDB::open(tmp.path()).unwrap();
+        for n in 1..=20u8 {
+            let slot = u64::from(n);
+            let hash = |n| Hash32::from_bytes(h(n));
+            db.add_block(
+                hash(n),
+                SlotNo(slot),
+                BlockNo(slot),
+                hash(n - 1),
+                b"block".to_vec(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable_batch_retain(18, 100).unwrap(), 2);
+        let chain_db = Arc::new(tokio::sync::RwLock::new(db));
+
+        let (mut gsm, registry) = make_gsm(true, &tmp.path().join("marker"));
+        assert_eq!(gsm.evaluate(3, 0, 9_999), Some(GenesisSyncState::Syncing));
+        for (peer, anchor, head) in [(1, 5, 19), (2, 2, 20)] {
+            let at = FragAnchor::Point(u64::from(anchor), h(anchor));
+            let state = registry.register(taddr(peer), at);
+            for n in anchor + 1..=head {
+                state.on_roll_forward(FragEntry {
+                    slot: u64::from(n),
+                    hash: h(n),
+                    block_no: u64::from(n),
+                });
+            }
+            state.on_await_reply();
+        }
+        let params = dugite_consensus::EraParams {
+            epoch_size: 1_000,
+            slot_length_ms: 1_000,
+            safe_zone: 200,
+            genesis_window: 50,
+        };
+        let history = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let (action_tx, _actions) = mpsc::channel(4);
+        let mut governor = Governor {
+            k: 3,
+            registry: registry.clone(),
+            chain_db: chain_db.clone(),
+            era_history: Arc::new(tokio::sync::RwLock::new(history)),
+            loe_out: Arc::new(arc_swap::ArcSwap::from_pointee(
+                dugite_consensus::loe::LoeState::Disabled,
+            )),
+            reselect: Arc::new(ReselectSignal::default()),
+            action_tx,
+            last_loe_head: None,
+        };
+
+        // The lock is fair: the governor reads first, then comes the flush.
+        let held = chain_db.write().await;
+        let run = tokio::spawn(async move { governor.run(&mut gsm).await.ok() });
+        tokio::task::yield_now().await;
+        let db = chain_db.clone();
+        let flush = tokio::spawn(async move {
+            let mut db = db.write().await;
+            db.flush_to_immutable_batch_retain(16, 100).unwrap()
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+        assert_eq!(run.await.unwrap(), Some(false), "nobody is disconnected");
+        assert_eq!(flush.await.unwrap(), 2);
+        assert_eq!(registry.all().len(), 2);
+    }
+
+    /// A peer is judged by one state of it. One whose headers arrive while the governor
+    /// waits for the era history has them all in the next run. Before, the last one's
+    /// slot was set against the fragment from before, which then looked complete and
+    /// less dense than the other peer's.
+    #[tokio::test]
+    async fn headers_that_arrive_during_a_run_are_not_half_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = dugite_storage::ChainDB::open(tmp.path()).unwrap();
+        let (mut gsm, registry) = make_gsm(true, &tmp.path().join("marker"));
+        assert_eq!(gsm.evaluate(3, 0, 9_999), Some(GenesisSyncState::Syncing));
+        let follow = |peer: u8, blocks: std::ops::RangeInclusive<u8>| {
+            let state = registry.register(taddr(peer), FragAnchor::Origin);
+            for n in blocks {
+                state.on_roll_forward(FragEntry {
+                    slot: u64::from(n % 100),
+                    hash: h(n),
+                    block_no: u64::from(n % 100),
+                });
+            }
+            state
+        };
+        let _other = follow(1, 1..=3);
+        let peer = follow(2, 101..=101);
+
+        let params = dugite_consensus::EraParams {
+            epoch_size: 1_000,
+            slot_length_ms: 1_000,
+            safe_zone: 200,
+            genesis_window: 50,
+        };
+        let history = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let era_history = Arc::new(tokio::sync::RwLock::new(history));
+        let (action_tx, _actions) = mpsc::channel(4);
+        let loe = Arc::new(arc_swap::ArcSwap::from_pointee(
+            dugite_consensus::loe::LoeState::Disabled,
+        ));
+        let mut governor = Governor {
+            k: 3,
+            registry: registry.clone(),
+            chain_db: Arc::new(tokio::sync::RwLock::new(db)),
+            era_history: era_history.clone(),
+            loe_out: loe.clone(),
+            reselect: Arc::new(ReselectSignal::default()),
+            action_tx,
+            last_loe_head: None,
+        };
+
+        let held = era_history.write().await;
+        let run = tokio::spawn(async move {
+            let first = governor.run(&mut gsm).await.ok();
+            (first, governor.run(&mut gsm).await.ok())
+        });
+        while loe.load().is_disabled() {
+            tokio::task::yield_now().await;
+        }
+        for n in 102..=105u8 {
+            peer.on_roll_forward(FragEntry {
+                slot: u64::from(n % 100),
+                hash: h(n),
+                block_no: u64::from(n % 100),
+            });
+        }
+        peer.on_header_arrival(500);
+        drop(held);
+        assert_eq!(run.await.unwrap(), (Some(false), Some(false)));
+        assert_eq!(registry.all().len(), 2, "nobody is disconnected");
     }
 
     #[tokio::test(start_paused = true)]

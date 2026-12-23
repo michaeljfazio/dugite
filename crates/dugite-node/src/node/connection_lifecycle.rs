@@ -8133,19 +8133,36 @@ pub(crate) mod tests {
         lc.fetched_blocks_tx = tx;
     }
 
+    /// Tell the ChainSync clients that the ledger has a new tip.
+    pub(crate) fn ledger_moved_to(lc: &ConnectionLifecycleManager, slot: u64) {
+        lc.ledger_tip_slot_tx.send_replace(slot);
+    }
+
     /// Put the clients in genesis mode, in `state`, with a Limit on Patience of
     /// `(capacity, rate)`.
     pub(crate) fn in_genesis_state(
         lc: &mut ConnectionLifecycleManager,
         state: crate::gsm::GenesisSyncState,
         patience: Option<(u64, u64)>,
-    ) {
+    ) -> tokio::sync::watch::Sender<crate::gsm::GsmSnapshot> {
         let snapshot = crate::gsm::GsmSnapshot {
             state,
             loe_slot: None,
         };
-        lc.gsm_snapshot_rx = tokio::sync::watch::channel(snapshot).1;
+        let (states, now) = tokio::sync::watch::channel(snapshot);
+        lc.gsm_snapshot_rx = now;
         lc.lop_params = patience;
+        states
+    }
+
+    /// Refuse messages about headers older than this, except in `CaughtUp`.
+    pub(crate) fn set_historicity_cutoff(lc: &mut ConnectionLifecycleManager, secs: u64) {
+        lc.historicity_cutoff_secs = Some(secs);
+    }
+
+    /// Ask the ChainSync client of `addr` to stop.
+    pub(crate) fn stop_chainsync(lc: &ConnectionLifecycleManager, addr: SocketAddr) {
+        lc.clean_ends[&addr].stop.cancel();
     }
 
     /// Run the ChainSync client for `addr` on `channel`.

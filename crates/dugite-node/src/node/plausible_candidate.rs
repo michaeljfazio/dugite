@@ -91,7 +91,7 @@ struct Chains {
 
 /// Why a chain cannot be judged yet. It is not fetched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unknown {
+pub(super) enum Unknown {
     /// This ancestor of the candidate is not stored: the peer's blocks would
     /// connect to nothing.
     Parent(Hash32),
@@ -99,15 +99,24 @@ enum Unknown {
     Header,
 }
 
-fn judge(
+/// Where a peer's chain leaves ours.
+pub(super) struct Meeting {
+    /// The last block they share, `None` for Origin.
+    at: Option<BlockPoint>,
+    /// How many headers of the candidate are on our chain.
+    pub(super) shared: usize,
+    /// How many blocks of ours come after it.
+    pub(super) depth: usize,
+}
+
+/// The intersection of `candidate` with the last `k` blocks of our chain, or with
+/// the block before them (Haskell `AF.intersect` with the current chain, which is no
+/// longer than that). `None` when they part before.
+pub(super) fn meeting(
     candidate: &CandidateFragment,
-    pending: &[PendingHeader],
     db: &ChainDB,
     k: u64,
-) -> Result<bool, Unknown> {
-    let Some(head) = candidate.entries.last() else {
-        return Ok(false);
-    };
+) -> Result<Option<Meeting>, Unknown> {
     let on_our_chain = |hash: &[u8; 32]| db.is_on_chain(&Hash32::from_bytes(*hash));
     let immutable = db.get_immutable_tip_point().and_then(|p| match p {
         Point::Specific(slot, hash) => Some((slot.0, *hash.as_bytes())),
@@ -140,15 +149,36 @@ fn judge(
         (None, FragAnchor::Point(slot, hash)) => match fork_point((slot, hash), oldest, &ours, db)?
         {
             Some(point) => point,
-            None => return Ok(false),
+            None => return Ok(None),
         },
     };
-    if shared == candidate.entries.len() {
-        return Ok(false); // all of it is ours
-    }
     let is_intersection = |p: &BlockPoint| intersection.is_some_and(|(_, hash)| hash == p.1);
-    if intersection != oldest && !ours.iter().any(is_intersection) {
+    let depth = match ours.iter().rposition(is_intersection) {
+        Some(i) => ours.len() - 1 - i,
+        None if intersection == oldest => ours.len(),
+        None => return Ok(None),
+    };
+    Ok(Some(Meeting {
+        at: intersection,
+        shared,
+        depth,
+    }))
+}
+
+fn judge(
+    candidate: &CandidateFragment,
+    pending: &[PendingHeader],
+    db: &ChainDB,
+    k: u64,
+) -> Result<bool, Unknown> {
+    let Some(head) = candidate.entries.last() else {
         return Ok(false);
+    };
+    let Some(meeting) = meeting(candidate, db, k)? else {
+        return Ok(false);
+    };
+    if meeting.shared == candidate.entries.len() {
+        return Ok(false); // all of it is ours
     }
 
     let Some((_, our_tip, our_number)) = db.get_tip_info() else {
@@ -156,7 +186,10 @@ fn judge(
     };
     // A chain that goes on from our tip is better, also where the block number
     // does not say so (a Byron boundary block has the number of its parent).
-    if intersection.is_some_and(|(_, hash)| hash == *our_tip.as_bytes()) {
+    if meeting
+        .at
+        .is_some_and(|(_, hash)| hash == *our_tip.as_bytes())
+    {
         return Ok(true);
     }
     Ok(match head.block_no.cmp(&our_number.0) {

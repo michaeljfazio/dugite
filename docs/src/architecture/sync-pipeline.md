@@ -44,6 +44,13 @@ The ChainSync protocol involves:
 3. **MsgRollForward** — Receive a new header
 4. **MsgRollBackward** — Handle a chain reorganization
 
+When our own chain has changed since the last header, the client checks that the peer's chain
+still meets our last k blocks (Haskell `intersectsWithCurrentChain`). If it does, the headers
+before those blocks are dropped, so the list kept for a peer does not grow with the chain. If it
+does not, we could never switch to the peer's chain: the client collects the replies on their way
+and asks for a new intersection on the same connection. The check is also made while a header
+waits for our chain to come within the forecast range.
+
 ### 2. Block Fetch — single active fetcher, GSV-preferred
 
 Header collection is per-peer and concurrent, but block **body** downloading deliberately is not:
