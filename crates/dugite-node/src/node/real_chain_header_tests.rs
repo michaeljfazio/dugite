@@ -34,7 +34,8 @@ use super::header_check::{
     extra_entropy, prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait,
 };
 
-pub(super) const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
+/// Preprod's, and mainnet's too.
+pub(super) const BYRON_EPOCH_SLOTS: u64 = 21_600;
 /// Headers after each epoch boundary that are verified in full, and of the others
 /// one in `DUGITE_PREPROD_SAMPLE`.
 const FULL_AFTER_BOUNDARY: u64 = 300;
@@ -61,19 +62,14 @@ pub(super) fn blocks_of(immutable: PathBuf) -> std::sync::mpsc::Receiver<Block> 
     std::thread::spawn(move || {
         // An error here is the receiver having gone; a short chain is noticed by
         // the counts the test asserts.
-        let _ = crate::mithril::replay_from_chunk_files(
-            &immutable,
-            0,
-            PREPROD_BYRON_EPOCH_SLOTS,
-            |cbor| {
-                let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                    cbor,
-                    PREPROD_BYRON_EPOCH_SLOTS,
-                )
-                .unwrap_or_else(|e| panic!("a block of the chain does not decode: {e}"));
-                tx.send(block).map_err(|_| anyhow::anyhow!("done"))
-            },
-        );
+        let _ = crate::mithril::replay_from_chunk_files(&immutable, 0, BYRON_EPOCH_SLOTS, |cbor| {
+            let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                cbor,
+                BYRON_EPOCH_SLOTS,
+            )
+            .unwrap_or_else(|e| panic!("a block of the chain does not decode: {e}"));
+            tx.send(block).map_err(|_| anyhow::anyhow!("done"))
+        });
     });
     rx
 }
@@ -114,9 +110,16 @@ struct Pending {
 }
 
 /// The consensus engine and a ledger at genesis, from the shipped preprod files.
-pub(super) fn preprod_node(dir: &Path) -> super::Node {
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/preprod");
-    for f in std::fs::read_dir(shipped).expect("the shipped preprod files") {
+fn preprod_node(dir: &Path) -> super::Node {
+    node_of("preprod", dir)
+}
+
+/// The consensus engine and a ledger at genesis, from the shipped files of `network`.
+pub(super) fn node_of(network: &str, dir: &Path) -> super::Node {
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../config")
+        .join(network);
+    for f in std::fs::read_dir(shipped).expect("the shipped files of the network") {
         let f = f.expect("a directory entry").path();
         if f.is_file() {
             std::fs::copy(&f, dir.join(f.file_name().expect("a name"))).expect("copy a file");
