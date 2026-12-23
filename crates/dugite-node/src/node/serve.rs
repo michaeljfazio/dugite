@@ -1008,11 +1008,13 @@ impl dugite_ledger::utxo::UtxoLookup for PrefetchedUtxoView<'_> {
     }
 }
 
-/// Where the timed span of one validation began (see
-/// [`TxValidator::judge_for_admission`]): unset when the validation ended before the timed span.
+/// The timed span of one validation (see [`TxValidator::judge_for_admission`]). `start` is unset
+/// when the validation ended before the span, `end` when it ended inside it, without the rules'
+/// verdict.
 #[derive(Default)]
 struct ValidationStart {
     start: Option<std::time::Duration>,
+    end: Option<std::time::Duration>,
     tx_id: Option<[u8; 32]>,
 }
 
@@ -1055,15 +1057,21 @@ impl TxValidator for LedgerTxValidator {
     /// `Mempool/Update.hs` L238-266): `before <- getMonotonicTime` is read once everything that
     /// precedes `pureTryAddTx` is done (the waits for the queue, the pool's state and the
     /// ledger, the validation context, the era history, the phase-1 measure and the reads of the
-    /// tx's UTxO values), `after` once the verdict is in. A tx that does not decode never reaches
+    /// tx's UTxO values), `after` as soon as the rules have answered: releasing the ledger and
+    /// dropping the validation's own values is not `pureTryAddTx`'s work. A tx that does not decode never reaches
     /// `doAddTx` (the codec rejects it first), and one refused before the timed span (phase-1
     /// measure, the capacity for it) is not timed either.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
         let mut started = ValidationStart::default();
         let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
+        #[cfg(test)]
+        trace::note("validation_returned");
         let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
             (Some(start), Some(tx_id), Some(mempool)) => Some(dugite_network::JudgementTiming {
-                elapsed: mempool.now().saturating_sub(start),
+                elapsed: started
+                    .end
+                    .unwrap_or_else(|| mempool.now())
+                    .saturating_sub(start),
                 tx_id,
             }),
             _ => None,
@@ -1421,8 +1429,13 @@ impl LedgerTxValidator {
             tx_size,
             Some(&per_tx_slot_config),
             context,
-        )
-        .map_err(|errors| {
+        );
+        #[cfg(test)]
+        trace::note("ledger_rules_run");
+        if started.start.is_some() {
+            started.end = self.mempool.as_ref().map(|mempool| mempool.now());
+        }
+        let verdict = verdict.map_err(|errors| {
             for err in &errors {
                 self.metrics.record_validation_error(&format!("{:?}", err));
             }
