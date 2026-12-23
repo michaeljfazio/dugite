@@ -5695,9 +5695,9 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
-        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-            NodeMetrics::new(),
-        )));
+        // The headers of these tests are not signed.
+        let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
+        let header_shadow = Arc::new(header_shadow.without_signatures());
         header_shadow.publish(&ledger_state);
 
         // chain_db was moved into block_provider; open a separate one for the
@@ -5785,9 +5785,9 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
-        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-            NodeMetrics::new(),
-        )));
+        // The headers of these tests are not signed.
+        let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
+        let header_shadow = Arc::new(header_shadow.without_signatures());
         header_shadow.publish(&ledger_state);
 
         let tmp2 = tempfile::tempdir().expect("tempdir2");
@@ -8498,16 +8498,98 @@ pub(crate) mod tests {
             chain_db: chain_db.clone(),
         });
         lc.chain_db = chain_db;
+        let ledger = ledger_state
+            .try_read()
+            .expect("nobody else has the ledger yet");
         lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
-            super::super::ledger_view::LedgerView::from_state(
-                &ledger_state
-                    .try_read()
-                    .expect("nobody else has the ledger yet"),
-            ),
+            super::super::ledger_view::LedgerView::from_state(&ledger),
         ));
+        lc.header_shadow.publish(&ledger);
         lc.peer_registry = peer_registry;
         lc.security_param = k;
+        // A ledger of a test that has applied nothing knows its tip only. The one of a
+        // node knows the states of its last k blocks.
+        if !lc.header_shadow.has_history() {
+            if let Some((slot, hash)) = ledger.tip.point.slot().zip(ledger.tip.point.hash()) {
+                let blocks = applied_up_to(&lc, Some(slot.0));
+                if blocks.last().is_some_and(|tip| tip.hash == *hash) {
+                    lc.header_shadow.show_chain(&blocks);
+                }
+            }
+        }
         (lc, failure_rx)
+    }
+
+    /// The last k + 1 blocks of our own chain, the oldest first. With `up_to` they end at
+    /// that slot, and where our own chain ends before it, a peer's goes on.
+    fn applied_up_to(
+        lc: &ConnectionLifecycleManager,
+        up_to: Option<u64>,
+    ) -> Vec<dugite_ledger::state::header_state::HeaderTip> {
+        use dugite_ledger::state::header_state::HeaderTip;
+        use dugite_primitives::hash::Hash32;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        let tip = |slot, hash, block_no| HeaderTip {
+            slot: SlotNo(slot),
+            hash: Hash32::from_bytes(hash),
+            block_no: BlockNo(block_no),
+        };
+        let db = lc.chain_db.try_read().expect("nobody writes the store");
+        let immutable = db.get_immutable_tip();
+        let mut blocks: Vec<_> = immutable
+            .point
+            .slot()
+            .zip(immutable.point.hash())
+            .map(|(slot, hash)| tip(slot.0, *hash.as_bytes(), immutable.block_number.0))
+            .into_iter()
+            .collect();
+        for (slot, hash) in db.volatile_selected_points() {
+            let meta = db.get_volatile_block_meta(&Hash32::from_bytes(hash));
+            blocks.push(tip(slot, hash, meta.expect("it is stored").1 .0));
+        }
+        blocks.retain(|b| up_to.is_none_or(|slot| b.slot.0 <= slot));
+        let last = blocks.last().map(|b| (b.slot.0, *b.hash.as_bytes()));
+        for (_, peer) in lc.peer_registry.all() {
+            let theirs = peer.fragment_snapshot();
+            let from = match last {
+                Some((slot, hash))
+                    if theirs.anchor
+                        == crate::genesis_peer_state::FragAnchor::Point(slot, hash) =>
+                {
+                    0
+                }
+                Some((slot, hash)) => match theirs.position(slot, &hash) {
+                    Some(i) => i + 1,
+                    None => continue,
+                },
+                None => continue,
+            };
+            let more: Vec<_> = theirs
+                .entries
+                .iter()
+                .skip(from)
+                .take_while(|e| up_to.is_some_and(|slot| e.slot <= slot))
+                .map(|e| tip(e.slot, e.hash, e.block_no))
+                .collect();
+            if !more.is_empty() {
+                blocks.extend(more);
+                break;
+            }
+        }
+        let k = usize::try_from(lc.security_param).unwrap();
+        blocks.split_off(blocks.len().saturating_sub(k + 1))
+    }
+
+    pub(crate) fn header_shadow_of(
+        lc: &ConnectionLifecycleManager,
+    ) -> &super::super::header_shadow::HeaderShadow {
+        &lc.header_shadow
+    }
+
+    /// The ledger has applied our own chain. The sessions hear of the header states only,
+    /// not of a new ledger tip.
+    pub(crate) fn show_our_chain(lc: &ConnectionLifecycleManager) {
+        lc.header_shadow.show_chain(&applied_up_to(lc, None));
     }
 
     /// Give the blocks that the BlockFetch workers download to the test.
@@ -8587,8 +8669,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Tell the ChainSync clients that the ledger has a new tip.
+    /// The ledger has a new tip: our own chain up to `slot`, or that and a peer's.
     pub(crate) fn ledger_moved_to(lc: &ConnectionLifecycleManager, slot: u64) {
+        lc.header_shadow.show_chain(&applied_up_to(lc, Some(slot)));
         lc.ledger_tip_slot_tx.send_replace(slot);
     }
 
@@ -10322,19 +10405,6 @@ mod forecast_horizon_intake_tests {
     /// below `4k/f` (172 800), and a reconnect after a fault does not move it.
     #[tokio::test(flavor = "multi_thread")]
     async fn intake_stops_at_three_k_over_f_while_the_ledger_is_stuck() {
-        assert_eq!(intake_with_a_stuck_ledger(true).await, 0);
-    }
-
-    /// The same when the header states of the peer's chain are not known: the bound
-    /// is then the one from our own tip.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn intake_stops_at_three_k_over_f_without_a_header_state() {
-        let without = intake_with_a_stuck_ledger(false).await;
-        assert!(without > 6_000, "only {without} headers had no state");
-    }
-
-    /// Returns how many of the headers came when the state before them was not known.
-    async fn intake_with_a_stuck_ledger(states_known: bool) -> u64 {
         let mut lc = ConnectionLifecycleManager::new_for_test();
         let (sw3, sw4) = {
             let v = lc.ledger_view.load();
@@ -10347,19 +10417,9 @@ mod forecast_horizon_intake_tests {
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         ledger.shelley_transition_epoch = 0;
-        lc.ledger_view
-            .store(Arc::new(super::super::ledger_view::LedgerView::from_state(
-                &ledger,
-            )));
-        if !states_known {
-            // The full check refuses the first header for its size, which ends no
-            // session yet, and does not follow the peer past it.
-            ledger.epochs.protocol_params.max_block_header_size = 1;
-        }
         let metrics = Arc::new(NodeMetrics::new());
-        lc.header_shadow = Arc::new(super::super::header_shadow::HeaderShadow::new(
-            metrics.clone(),
-        ));
+        let shadow = super::super::header_shadow::HeaderShadow::new(metrics.clone());
+        lc.header_shadow = Arc::new(shadow.without_signatures());
         lc.header_shadow.publish(&ledger);
         let addr: SocketAddr = "127.0.0.1:39601".parse().unwrap();
 
@@ -10379,9 +10439,8 @@ mod forecast_horizon_intake_tests {
         lc.candidate_chains.write().await.remove(&addr);
         let second = highest_accepted_slot(&mut lc, addr).await;
         assert!(second < sw3, "reconnect moved the horizon: {second}");
-        metrics
-            .header_check_unmeasured_no_state_total
-            .load(std::sync::atomic::Ordering::Relaxed)
+        let without_state = &metrics.header_check_unmeasured_no_state_total;
+        assert_eq!(without_state.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 

@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::connection_lifecycle::{settled_hashes, BlockKey, CandidateChainState, PendingHeader};
+use super::header_refusal::Reason;
 use crate::leaky_bucket::Patience;
 use dugite_ledger::BlockValidationMode;
 use dugite_network::codec::Point as CodecPoint;
@@ -3008,61 +3009,6 @@ fn is_context_dependent_failure(e: &dugite_ledger::state::LedgerError) -> bool {
     )
 }
 
-/// Hard upper bound on how long a chainsync receive task will park waiting
-/// for the ledger tip to advance enough to forecast a received header
-/// (#654 / #652 C4). When this elapses the peer is disconnected with
-/// `ForecastSuspensionTimeout`. 60s is a balance between giving the apply
-/// path time to catch up under realistic bulk-sync load and not hanging
-/// the receive loop indefinitely if our node is wedged. Used **at/near tip**,
-/// where a frozen ledger for 60s is genuinely suspicious.
-pub(crate) const FORECAST_PARK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Bulk-catch-up upper bound on the forecast park (see
-/// [`forecast_park_or_disconnect`]). When the node is far **behind the network
-/// tip** (more than a stability window), the ledger legitimately lags the
-/// header tip and transient apply stalls of a couple of minutes are expected
-/// (fetch is the bottleneck, especially on high-latency links). Disconnecting
-/// the chainsync peer in that window is actively harmful: the peer is innocent
-/// (our ledger is the laggard, mirroring cardano-node which parks at the
-/// horizon and never drops the upstream), and dropping it removes the very
-/// blockfetch candidate that would close the gap — empirically collapsing the
-/// whole peer set on a transient stall. We therefore use a much larger bound
-/// while behind, comfortably above observed self-recovering stalls (~3 min),
-/// so only a *genuine* multi-minute wedge trips it. Crucially this bound is
-/// still **finite**: the network-tip signal selects the timeout MAGNITUDE, it
-/// never suppresses the watchdog — a real wedge is always surfaced, so a stale
-/// or peer-inflated network tip can only lengthen detection, never produce an
-/// infinite silent park.
-pub(crate) const FORECAST_PARK_TIMEOUT_BULK: std::time::Duration =
-    std::time::Duration::from_secs(300);
-
-/// Select the forecast-park no-progress timeout.
-///
-/// `network_tip_slot` is the highest tip any peer has reported
-/// (`metrics.max_advertised_peer_tip_untrusted()`, a monotonic max). When it leads our
-/// `local_tip_slot` by more than a (per-era) `stability_window`, the local
-/// ledger is legitimately behind the network — bulk catch-up — and a header
-/// beyond the forecast horizon is normal apply lag, so we wait patiently
-/// ([`FORECAST_PARK_TIMEOUT_BULK`]) rather than churning the peer. Otherwise we
-/// are at/near tip, where a frozen ledger is suspicious, so the tight
-/// [`FORECAST_PARK_TIMEOUT`] applies.
-///
-/// Crucially the result is ALWAYS finite: this signal selects the timeout
-/// MAGNITUDE only — it can never suppress the watchdog. A stale or
-/// peer-inflated `network_tip_slot` can therefore only lengthen detection
-/// (max 5 min), never produce an infinite silent park while apply is wedged.
-pub(crate) fn forecast_park_timeout(
-    network_tip_slot: u64,
-    local_tip_slot: u64,
-    stability_window: u64,
-) -> std::time::Duration {
-    if network_tip_slot.saturating_sub(local_tip_slot) > stability_window {
-        FORECAST_PARK_TIMEOUT_BULK
-    } else {
-        FORECAST_PARK_TIMEOUT
-    }
-}
-
 /// Issue #654 P1.b — eager per-peer header validation hook.
 ///
 /// Called from the MsgRollForward integration site after slot extraction,
@@ -3340,231 +3286,6 @@ pub(crate) fn seed_peer_counter_from_global(
     }
 }
 
-/// [`forecast_park_with_window`] by the name the tests know it by.
-#[cfg(test)]
-pub(crate) async fn forecast_park_or_disconnect(
-    peer_addr: &SocketAddr,
-    header_slot: u64,
-    ledger_view: &Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
-    tip_rx: &mut watch::Receiver<u64>,
-    cancel: &CancellationToken,
-    gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
-    network_tip_slot: u64,
-) -> anyhow::Result<()> {
-    forecast_park_with_window(
-        peer_addr,
-        header_slot,
-        ledger_view,
-        tip_rx,
-        cancel,
-        gsm_snapshot_rx,
-        network_tip_slot,
-    )
-    .await
-}
-
-/// Run the forecast check for an incoming header's slot against the
-/// lock-free `LedgerView`. If the slot is within `[at, max_for)`
-/// (`max_for` is `HeaderClock::forecast_end`), return `Ok(())` immediately.
-/// Otherwise, park on `tip_rx.changed()` until either:
-///
-/// - the ledger tip advances enough that the slot is now in range
-///   (return `Ok(())`);
-/// - the chainsync task is cancelled (return `Ok(())` so the cancel
-///   propagates through the normal exit path);
-/// - the hard timeout [`FORECAST_PARK_TIMEOUT`] elapses
-///   (return `Err` so the caller disconnects with a labelled reason).
-///
-/// The range is 3k/f from Shelley on and 2k in Byron, as Haskell's forecast uses;
-/// `randomness_stabilisation_window` (4k/f) is a nonce-freeze bound and plays no
-/// part here.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn forecast_park_with_window(
-    peer_addr: &SocketAddr,
-    header_slot: u64,
-    ledger_view: &Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
-    tip_rx: &mut watch::Receiver<u64>,
-    cancel: &CancellationToken,
-    // GSM snapshot — in genesis Syncing/PreSyncing (bulk sync) the node
-    // legitimately streams headers far ahead of the LoE-gated ledger; the
-    // forecast park must NOT disconnect (that churns peers and pins the LoE
-    // at the immutable tip, deadlocking the sync). Park and wait instead.
-    gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
-    // Highest tip slot reported by any peer (global monotonic max,
-    // `metrics.max_advertised_peer_tip_untrusted()`). In **Praos** mode
-    // `gsm_snapshot_rx` never marks a Genesis sync — yet a Praos
-    // from-genesis resync IS bulk sync and legitimately lags the header tip by
-    // far more than a stability window. We compare this against our local tip
-    // to detect "behind the network" and pick the longer, patient timeout.
-    // Used to select the timeout MAGNITUDE only; it never suppresses the
-    // disconnect (see [`FORECAST_PARK_TIMEOUT_BULK`]).
-    network_tip_slot: u64,
-) -> anyhow::Result<()> {
-    use dugite_primitives::time::SlotNo;
-
-    // Measure the timeout from the last LEDGER PROGRESS, not from when parking
-    // began. A header far beyond the forecast horizon legitimately takes many
-    // blocks of catch-up apply to come into range (the gap can be ~a stability
-    // window ≈ thousands of blocks). As long as the ledger keeps advancing the
-    // peer is doing its job — disconnecting it would starve the very blockfetch
-    // that closes the gap, wedging the whole sync (all peers churn on
-    // "beyond forecast horizon", ledger can never advance). Only a genuinely
-    // stalled ledger (no apply progress at all for FORECAST_PARK_TIMEOUT) drops
-    // the peer. Mirrors cardano-node, which blocks ChainSync at the forecast
-    // horizon and waits for the ledger rather than dropping the upstream peer.
-    let mut last_progress = std::time::Instant::now();
-    let mut wakes: u32 = 0;
-    // Issue #742: track total park duration so we can emit a rate-limited
-    // WARN when a peer has been parked for >60s. In genesis bulk-sync mode
-    // the park is expected (no timeout), but being silent at DEBUG only
-    // meant this failure mode was invisible at default log level.
-    let park_start = std::time::Instant::now();
-    let mut last_warn = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_secs(120))
-        .unwrap_or(std::time::Instant::now());
-    const PARK_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-    loop {
-        let view = ledger_view.load();
-        // The forecast bound is 3k/f in every era: Haskell's
-        // `ledgerViewForecastAt` uses `SL.stabilityWindow globals`, and
-        // `mkShelleyGlobals` sets that to `computeStabilityWindow` (3k/f), never
-        // `computeRandomnessStabilisationWindow` (4k/f)
-        // (ouroboros-consensus 5.4.0.1 `Shelley/Ledger/SupportsProtocol.hs:67,77,
-        // 117,127`; cardano-ledger `Shelley/StabilityWindow.hs`). A header in
-        // [3k/f, 4k/f) past the tip is one Haskell refuses to forecast; it must
-        // wait, not be validated against a view Haskell has no ledger view for
-        // (#1251). `validate_header_full` already bounds by 3k/f.
-        // Byron forecasts `2k` slots past the tip, and from a tip in Byron a slot of
-        // Shelley is in range up to 3k/f after Shelley's first slot, wherever in Byron
-        // the tip is (`crossEraForecastByronToShelleyWrapper`, ouroboros-consensus
-        // 5.5.0.0 `Cardano/CanHardFork.hs` L434-477). `HeaderClock::forecast_end` has the
-        // three cases.
-        // For the forecast-horizon check we prefer the **freshest** tip slot
-        // available — the watch-channel value updated on every block apply
-        // (issue #654) — rather than `view.last_applied_slot`, which during
-        // catch-up sync may lag behind because `publish_ledger_view` is
-        // throttled (#698 perf gate).  Without this, the chainsync client
-        // would wake on `tip_rx.changed()` but still see the stale
-        // LedgerView, re-park, and eventually hit the
-        // FORECAST_PARK_TIMEOUT cap — exactly the regression that follows
-        // the gate land.
-        let latest_tip_slot = *tip_rx.borrow();
-        let tip_slot_no = if latest_tip_slot > 0 {
-            Some(SlotNo(latest_tip_slot))
-        } else {
-            view.last_applied_slot
-        };
-        match view.forecast_for(tip_slot_no, SlotNo(header_slot)) {
-            Ok(()) => return Ok(()),
-            Err(out) => {
-                let first_after_tip = out.at.map_or(0, |at| at.0 + 1);
-                let range = out.max_for.0.saturating_sub(first_after_tip);
-                let genesis_bulk_sync =
-                    gsm_snapshot_rx.is_some_and(|rx| rx.borrow().genesis_sync());
-                // Praos from-genesis resync is bulk sync too, but not under the rules
-                // of Genesis mode, which `genesis_bulk_sync` is about. Detect "behind
-                // the network" from the tip gap: if the highest peer-reported
-                // tip leads our local tip by more than a (per-era) stability
-                // window, our ledger is legitimately lagging the header tip and
-                // a header beyond the horizon is normal apply lag — be patient
-                // (`FORECAST_PARK_TIMEOUT_BULK`) rather than churning the peer.
-                // The signal only selects the timeout magnitude; both bounds are
-                // finite so a genuine wedge is always surfaced (a stale or
-                // peer-inflated `network_tip_slot` can only lengthen detection,
-                // never cause an infinite silent park).
-                let park_timeout = forecast_park_timeout(network_tip_slot, latest_tip_slot, range);
-                let behind_network_tip = park_timeout == FORECAST_PARK_TIMEOUT_BULK;
-                let elapsed = last_progress.elapsed();
-                if elapsed >= park_timeout && !genesis_bulk_sync {
-                    return Err(anyhow::anyhow!(
-                        "ChainSync: {peer_addr} header slot {} beyond forecast horizon \
-                         (tip {:?}, max_for {}) — no ledger progress for {:?} \
-                         (behind_network_tip={}, network_tip={}); disconnecting",
-                        header_slot,
-                        out.at,
-                        out.max_for.0,
-                        park_timeout,
-                        behind_network_tip,
-                        network_tip_slot
-                    ));
-                }
-                // Issue #742: emit a rate-limited WARN when a peer has been
-                // parked beyond the WARN interval (default 60s). This makes
-                // the stale-view deadlock visible at default log level.
-                // In non-genesis mode the hard timeout fires at 60s anyway,
-                // so the warn is primarily for the genesis bulk-sync park.
-                let total_parked = park_start.elapsed();
-                if total_parked >= PARK_WARN_INTERVAL && last_warn.elapsed() >= PARK_WARN_INTERVAL {
-                    warn!(
-                        %peer_addr,
-                        header_slot,
-                        tip = ?out.at,
-                        max_for = out.max_for.0,
-                        parked_secs = total_parked.as_secs(),
-                        genesis_bulk_sync,
-                        behind_network_tip,
-                        network_tip_slot,
-                        park_timeout_secs = park_timeout.as_secs(),
-                        "ChainSync: peer has been parked on forecast horizon for >{}s; \
-                         check that publish_ledger_view is firing after replay \
-                         (issue #742 — stale tip watch causes permanent park in \
-                         genesis bulk-sync mode)",
-                        PARK_WARN_INTERVAL.as_secs(),
-                    );
-                    last_warn = std::time::Instant::now();
-                }
-                debug!(
-                    %peer_addr,
-                    header_slot,
-                    tip = ?out.at,
-                    max_for = out.max_for.0,
-                    wakes,
-                    "ChainSync: header beyond forecast horizon; parking on tip advance"
-                );
-                // In genesis bulk sync, park indefinitely (re-check on a
-                // periodic tick as well as tip advance) — never disconnect.
-                let remaining = if genesis_bulk_sync {
-                    std::time::Duration::from_secs(5)
-                } else {
-                    park_timeout.saturating_sub(elapsed)
-                };
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(()),
-                    res = tip_rx.changed() => {
-                        if res.is_err() {
-                            // Sender dropped → node shutdown path. Let the
-                            // outer cancel handling take over.
-                            return Ok(());
-                        }
-                        wakes = wakes.saturating_add(1);
-                        // The ledger advanced — the peer is helping close the
-                        // gap. Reset the no-progress timer and re-check.
-                        last_progress = std::time::Instant::now();
-                    }
-                    _ = tokio::time::sleep(remaining) => {
-                        if genesis_bulk_sync {
-                            // Re-loop: re-read the GSM state and the horizon
-                            // (the LoE/ledger may have advanced without a
-                            // tip_rx wake under throttling). No disconnect.
-                            continue;
-                        }
-                        return Err(anyhow::anyhow!(
-                            "ChainSync: {peer_addr} header slot {} beyond forecast horizon \
-                             — no ledger progress for {:?} \
-                             (behind_network_tip={}, network_tip={}); disconnecting",
-                            header_slot,
-                            park_timeout,
-                            behind_network_tip,
-                            network_tip_slot
-                        ));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Convert a `dugite_primitives::block::Point` to a network `codec::Point`.
 fn to_codec_point(p: &Point) -> CodecPoint {
     match p {
@@ -3648,11 +3369,15 @@ pub(crate) enum ChainSyncClientResult {
     /// supply, and our own chain did not move for
     /// [`super::header_wait::OWN_CHAIN_STALL`], or we could not check it.
     OwnChainStalled,
+    /// Not one of Haskell's: a header was refused by what our ledger state says, and no
+    /// block of ours has confirmed that part of it since we started
+    /// ([`super::header_refusal`]).
+    RefusedUnproven,
 }
 
 impl ChainSyncClientResult {
     /// Each of them, in the order of the variants, with its `reason` in the metrics.
-    pub(crate) const ALL: [(Self, &'static str); 5] = [
+    pub(crate) const ALL: [(Self, &'static str); 6] = [
         (Self::AskedToTerminate, "asked_to_terminate"),
         (Self::ForkTooDeep, "fork_too_deep"),
         (Self::NoMoreIntersection, "no_more_intersection"),
@@ -3661,13 +3386,17 @@ impl ChainSyncClientResult {
             "rolled_back_past_intersection",
         ),
         (Self::OwnChainStalled, "own_chain_stalled"),
+        (Self::RefusedUnproven, "refused_unproven"),
     ];
 
     /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
     /// `Node/ExitPolicy.hs` L25-37.
     pub(crate) fn repromote_delay(self) -> std::time::Duration {
         std::time::Duration::from_secs(match self {
-            Self::ForkTooDeep | Self::NoMoreIntersection | Self::OwnChainStalled => 120,
+            Self::ForkTooDeep
+            | Self::NoMoreIntersection
+            | Self::OwnChainStalled
+            | Self::RefusedUnproven => 120,
             Self::RolledBackPastIntersection => 180,
             Self::AskedToTerminate => 10,
         })
@@ -4566,7 +4295,7 @@ pub(crate) async fn chainsync_client_task(
     // header lies beyond the current forecast horizon (matches the
     // wake-on-tip-advance design in #652 C4).
     ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
-    mut ledger_tip_rx: watch::Receiver<u64>,
+    ledger_tip_rx: watch::Receiver<u64>,
     // Issue #654 P1.b — seed Praos engine cloned per-call via
     // `validate_header_full_with_counters` (per-peer counter override,
     // see #652 C1). Read-only inside the task; the global Praos engine
@@ -5108,6 +4837,7 @@ pub(crate) async fn chainsync_client_task(
                         // it.
                         let read = super::wire_header::WireHeader::read(&header, byron_epoch_length)
                             .map_err(|e| {
+                                metrics.record_header_refused(Reason::Malformed);
                                 anyhow::anyhow!(
                                     "ChainSync: {peer_addr} sent a header that does not decode \
                                      ({} bytes): {e}; disconnecting",
@@ -5161,54 +4891,16 @@ pub(crate) async fn chainsync_client_task(
                         // loop-top reconcile pauses it again if the wire-level throttle is on.
                         lop_bucket.pause(std::time::Instant::now());
                         let our_changes = ledger_tip_rx.clone();
-                        let wait = async {
-                            let mut gate = super::header_wait::wait_for_header(
-                                &mut shadow,
-                                peer_addr,
-                                dugite_primitives::time::SlotNo(slot),
-                                arrived,
-                                chrono::Utc::now,
-                                Some(&tips),
-                                &cancel,
-                                channel.closed(),
-                            )
-                            .await;
-                            // The shadow check stops following a peer at a header it would
-                            // refuse, and that ends no session yet. The views the enforced
-                            // check then uses are those of our own tip, so the slot has to
-                            // be in its forecast range; and, as in Haskell, in that of the
-                            // last block the two chains share.
-                            if gate == super::header_wait::Gate::NoState {
-                                forecast_park_with_window(
-                                    &peer_addr,
-                                    slot,
-                                    &ledger_view,
-                                    &mut ledger_tip_rx,
-                                    &cancel,
-                                    Some(&gsm_snapshot_rx),
-                                    // #767/#sync-eval: highest peer-reported tip →
-                                    // detect Praos bulk sync (behind the network) and
-                                    // use the patient timeout, so a transient apply
-                                    // stall does not churn the whole peer set.
-                                    metrics.max_advertised_peer_tip_untrusted(),
-                                )
-                                .await?;
-                                let clock = ledger_view.load().clock;
-                                gate = super::header_wait::wait_from_intersection(
-                                    &peer_state,
-                                    peer_addr,
-                                    dugite_primitives::time::SlotNo(slot),
-                                    &clock,
-                                    security_param,
-                                    &tips,
-                                    ledger_tip_rx.clone(),
-                                    &cancel,
-                                    channel.closed(),
-                                )
-                                .await;
-                            }
-                            anyhow::Ok(gate)
-                        };
+                        let wait = super::header_wait::wait_for_header(
+                            &mut shadow,
+                            peer_addr,
+                            dugite_primitives::time::SlotNo(slot),
+                            arrived,
+                            chrono::Utc::now,
+                            Some(&tips),
+                            &cancel,
+                            channel.closed(),
+                        );
                         // The wait can be dropped where it stands: it reads nothing from
                         // the channel, and the bucket is resumed right below however it
                         // ends.
@@ -5331,9 +5023,8 @@ pub(crate) async fn chainsync_client_task(
                                 .with_outstanding(outstanding, limit));
                         };
                         use super::header_wait::Gate;
-                        let due = match gate? {
-                            Gate::Ready { due } => due,
-                            Gate::NoState => None,
+                        match gate {
+                            Gate::Ready { .. } => {}
                             Gate::TooEarly { by } => {
                                 let secs = by.as_seconds_f64();
                                 warn!(
@@ -5356,12 +5047,6 @@ pub(crate) async fn chainsync_client_task(
                                 ));
                             }
                             Gate::Stalled => {
-                                warn!(
-                                    %peer_addr,
-                                    slot,
-                                    "ChainSync: our own chain did not move while a header waited \
-                                     for it; ending the session, the peer is not at fault"
-                                );
                                 metrics
                                     .chainsync_own_chain_stalled_total
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5378,7 +5063,7 @@ pub(crate) async fn chainsync_client_task(
                                      waited for our own chain"
                                 ));
                             }
-                        };
+                        }
 
                         // After the wait, as `checkValid` comes after `checkTime` (`Client.hs`
                         // L1505-1518). The wait reads the header's slot and nothing else of
@@ -5394,6 +5079,7 @@ pub(crate) async fn chainsync_client_task(
                         // protocol violation, and is refused before it can be
                         // fetched, stored or counted by chain selection.
                         if let Err(e) = peer_headers.roll_forward(&facts) {
+                            metrics.record_header_refused(Reason::Predecessor);
                             return Err(anyhow::anyhow!(
                                 "ChainSync: {peer_addr} sent a header at slot {slot} that does \
                                  not follow its chain: {e}; disconnecting"
@@ -5409,25 +5095,10 @@ pub(crate) async fn chainsync_client_task(
                             header_block_no,
                             &dugite_primitives::hash::Hash32::from_bytes(hash),
                         ) {
+                            metrics.record_header_refused(Reason::Checkpoint);
                             return Err(anyhow::anyhow!(
                                 "ChainSync: {peer_addr} sent a header that contradicts a \
                                  checkpoint at slot {slot}: {e}; disconnecting"
-                            ));
-                        }
-
-                        // The era tag is not part of the header's hash, so nothing else here
-                        // would notice a wrong one (`HardForkEnvelopeErrWrongEra`,
-                        // `HardFork/Combinator/Ledger.hs` L395-403). Nothing is remembered of
-                        // the hash: the honest header has the same.
-                        if let Some(due) = due.filter(|due| *due != read.era) {
-                            let e = super::header_check::wrong_era(
-                                dugite_primitives::time::SlotNo(slot),
-                                due,
-                                read.era,
-                            );
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header with the wrong era tag: \
-                                 {e}; disconnecting"
                             ));
                         }
 
@@ -5441,9 +5112,41 @@ pub(crate) async fn chainsync_client_task(
                         lop_bucket.pause(std::time::Instant::now());
                         let found = shadow.roll_forward(&read, &cancel, channel.closed()).await;
                         lop_bucket.resume(std::time::Instant::now());
-                        use super::header_shadow::Unfinished;
+                        use super::header_shadow::{LeftOut, Unfinished, Verdict};
                         let found = match found {
-                            Ok(found) => found,
+                            // `checkValid` ends here for every header that is not right.
+                            Ok(Verdict::Refused(refusal)) if refusal.blames => {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} sent a header at slot {slot} that is \
+                                     not valid: {}; disconnecting",
+                                    refusal.error
+                                ));
+                            }
+                            // Reported with the refusal.
+                            Ok(Verdict::Refused(_)) => {
+                                return Ok(ChainSyncClientResult::RefusedUnproven
+                                    .with_outstanding(outstanding, limit));
+                            }
+                            // Our own chain has nothing to judge it by, although the wait
+                            // found something, or we follow the peer's chain wrongly.
+                            Ok(Verdict::LeftOut(
+                                why @ (LeftOut::OutOfPlace | LeftOut::NoState | LeftOut::Wait),
+                            )) => {
+                                warn!(
+                                    %peer_addr,
+                                    slot,
+                                    ?why,
+                                    "ChainSync: we could not judge a header; ending the session, \
+                                     the peer is not at fault"
+                                );
+                                return Ok(ChainSyncClientResult::OwnChainStalled
+                                    .with_outstanding(outstanding, limit));
+                            }
+                            // Their signatures are not verified yet.
+                            Ok(
+                                verdict @ (Verdict::Passed
+                                | Verdict::LeftOut(LeftOut::Byron | LeftOut::OlderEra)),
+                            ) => verdict.finding(),
                             // No header goes on whose check did not end.
                             Err(why @ (Unfinished::Failed | Unfinished::Stalled)) => {
                                 warn!(
@@ -6288,305 +5991,8 @@ mod seed_peer_counter_tests {
 }
 
 #[cfg(test)]
-mod forecast_park_tests {
+mod eager_validation_tests {
     use super::*;
-    use crate::node::ledger_view::LedgerView;
-    use dugite_ledger::LedgerState;
-    use dugite_primitives::protocol_params::ProtocolParameters;
-    use dugite_primitives::time::SlotNo;
-    use std::time::Duration;
-
-    /// Build a fresh `LedgerView` published into an `ArcSwap`, with the
-    /// supplied tip slot + stability window. Used by the forecast tests to
-    /// drive the helper without needing a full `Node`.
-    fn make_view_swap(tip_slot: u64, stability_window: u64) -> Arc<arc_swap::ArcSwap<LedgerView>> {
-        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-        state.tip.point = if tip_slot == 0 {
-            dugite_primitives::block::Point::Origin
-        } else {
-            dugite_primitives::block::Point::Specific(
-                SlotNo(tip_slot),
-                dugite_primitives::hash::Hash32::ZERO,
-            )
-        };
-        // No Byron era: from a tip in Byron the range is 2k, whatever the window is.
-        state.shelley_transition_epoch = 0;
-        state.stability_window_3kf = stability_window;
-        let view = LedgerView::from_state(&state);
-        Arc::new(arc_swap::ArcSwap::from_pointee(view))
-    }
-
-    /// A hang guard on the paused clock: a park waits on a timer, which the
-    /// paused clock jumps to at once, so a header that parks fails at once.
-    const PARK_HANG_GUARD: Duration = Duration::from_secs(10);
-
-    /// Issue #654: a header well within the forecast horizon returns Ok
-    /// without parking. On a paused clock every park waits on a timer, which
-    /// moves the clock: "did not park" is "the clock did not move", whatever
-    /// the CPU load.
-    #[tokio::test(start_paused = true)]
-    async fn forecast_within_horizon_returns_ok_immediately() {
-        let view = make_view_swap(1_000, 100); // max_for = 1001 + 100 = 1101
-        let (_tx, mut rx) = watch::channel(1_000u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-
-        let start = tokio::time::Instant::now();
-        tokio::time::timeout(
-            PARK_HANG_GUARD,
-            forecast_park_or_disconnect(&peer, 1_050, &view, &mut rx, &cancel, None, 0),
-        )
-        .await
-        .expect("slot 1050 is within [1000, 1101) and must not park")
-        .expect("slot 1050 is within [1000, 1101)");
-        assert_eq!(
-            tokio::time::Instant::now(),
-            start,
-            "returned without parking"
-        );
-    }
-
-    /// Byron's forecast from a ledger at Origin is `0 + 1 + 2k`, not `2k`:
-    /// Haskell's `at` is `NotOrigin lastSlot` (0 at genesis), so its `Origin`
-    /// arm is dead (`Byron/Ledger/Ledger.hs:316-323`). A header at slot `2k`
-    /// is therefore in range; the exclusive bound is `2k + 1`.
-    #[tokio::test(start_paused = true)]
-    async fn byron_forecast_at_origin_reaches_two_k_inclusive() {
-        let k = 100u64;
-        let view = byron_view(k, 1_000, 129_600);
-        let (_tx, mut rx) = watch::channel(0u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-
-        let start = tokio::time::Instant::now();
-        tokio::time::timeout(
-            PARK_HANG_GUARD,
-            forecast_park_with_window(&peer, 2 * k, &view, &mut rx, &cancel, None, 0),
-        )
-        .await
-        .expect("slot 2k is within [0, 2k + 1) and must not park")
-        .expect("in range");
-        assert_eq!(
-            tokio::time::Instant::now(),
-            start,
-            "slot 2k returned without parking"
-        );
-        // One past the bound parks (and is cancelled here).
-        cancel.cancel();
-        forecast_park_with_window(&peer, 2 * k + 1, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("cancel returns Ok");
-    }
-
-    /// The view of a ledger at Origin whose Byron era is one epoch of `end` slots.
-    fn byron_view(k: u64, end: u64, window_3kf: u64) -> Arc<arc_swap::ArcSwap<LedgerView>> {
-        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-        state.security_param = k;
-        state.byron_epoch_length = end;
-        state.shelley_transition_epoch = 1;
-        state.stability_window_3kf = window_3kf;
-        Arc::new(arc_swap::ArcSwap::from_pointee(LedgerView::from_state(
-            &state,
-        )))
-    }
-
-    /// From a tip in Byron, Shelley's range starts at Shelley's first slot, not at the
-    /// tip (`Cardano/CanHardFork.hs` L434-477).
-    #[tokio::test(start_paused = true)]
-    async fn a_shelley_header_is_in_range_from_a_tip_in_byron() {
-        let view = byron_view(100, 1_000, 300);
-        let (_tx, mut rx) = watch::channel(700u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        for (slot, passes) in [(1_299, true), (1_300, false)] {
-            let gate = tokio::time::timeout(
-                PARK_HANG_GUARD,
-                forecast_park_with_window(&peer, slot, &view, &mut rx, &cancel, None, 0),
-            )
-            .await;
-            assert_eq!(matches!(gate, Ok(Ok(()))), passes, "{slot}: {gate:?}");
-        }
-    }
-
-    /// Issue #654: a header past the horizon parks until the tip advances
-    /// enough to bring it into range, then returns Ok. On a paused clock the
-    /// only timers are the writer's 100 ms and the park's 60 s timeout, so the
-    /// park returns at exactly 100 ms if, and only if, the tip advance woke it.
-    #[tokio::test(start_paused = true)]
-    async fn forecast_parks_then_wakes_on_tip_advance() {
-        // tip=1000, sw=100 → max_for=1101 → slot 1500 is outside.
-        let view = make_view_swap(1_000, 100);
-        let (tx, mut rx) = watch::channel(1_000u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        let view_for_writer = Arc::clone(&view);
-
-        // After 100ms: advance the tip to slot 1500 so max_for = 1601 and
-        // slot 1500 becomes valid.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-            state.tip.point = dugite_primitives::block::Point::Specific(
-                SlotNo(1_500),
-                dugite_primitives::hash::Hash32::ZERO,
-            );
-            state.shelley_transition_epoch = 0;
-            state.stability_window_3kf = 100;
-            view_for_writer.store(Arc::new(LedgerView::from_state(&state)));
-            let _ = tx.send(1_500);
-        });
-
-        let start = tokio::time::Instant::now();
-        tokio::time::timeout(
-            PARK_HANG_GUARD,
-            forecast_park_or_disconnect(&peer, 1_500, &view, &mut rx, &cancel, None, 0),
-        )
-        .await
-        .expect("the park ended within the hang guard")
-        .expect("park should wake and succeed after tip advance");
-        assert_eq!(
-            tokio::time::Instant::now() - start,
-            Duration::from_millis(100),
-            "the park returned when the tip advanced"
-        );
-    }
-
-    /// Issue #654: cancellation while parked returns `Ok(())` so the outer
-    /// cancel handling can propagate.
-    #[tokio::test]
-    async fn forecast_park_returns_ok_on_cancel() {
-        let view = make_view_swap(1_000, 100);
-        let (_tx, mut rx) = watch::channel(1_000u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        let cancel_clone = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            cancel_clone.cancel();
-        });
-
-        // Header slot 2000 is way outside; only cancel can break us out
-        // (other than the 60s timeout we don't want to wait for).
-        forecast_park_or_disconnect(&peer, 2_000, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("cancel must short-circuit to Ok");
-        assert!(cancel.is_cancelled(), "it returned without parking");
-    }
-
-    /// #sync-eval Fix 1: the pure timeout-selection gate. Behind the network
-    /// tip by > a stability window ⇒ patient bulk bound; otherwise the tight
-    /// at-tip bound. The comparison is strict (`>`), and both bounds are finite.
-    #[test]
-    fn forecast_park_timeout_selects_bound_by_tip_gap() {
-        let sw = 100u64;
-        // At/near tip: gap 0, gap < sw, gap == sw (strict >) → tight bound.
-        assert_eq!(
-            forecast_park_timeout(1_000, 1_000, sw),
-            FORECAST_PARK_TIMEOUT
-        );
-        assert_eq!(
-            forecast_park_timeout(1_050, 1_000, sw),
-            FORECAST_PARK_TIMEOUT
-        );
-        assert_eq!(
-            forecast_park_timeout(1_100, 1_000, sw),
-            FORECAST_PARK_TIMEOUT,
-            "gap == stability_window is NOT behind (strict >)"
-        );
-        // Behind: gap sw+1 and far behind → patient bulk bound.
-        assert_eq!(
-            forecast_park_timeout(1_101, 1_000, sw),
-            FORECAST_PARK_TIMEOUT_BULK,
-            "gap == stability_window + 1 ⇒ behind"
-        );
-        assert_eq!(
-            forecast_park_timeout(50_000_000, 1_000, sw),
-            FORECAST_PARK_TIMEOUT_BULK
-        );
-        // Unknown / stale network tip (0) or local ahead → tight bound, never panics.
-        assert_eq!(forecast_park_timeout(0, 1_000, sw), FORECAST_PARK_TIMEOUT);
-        // Both bounds finite (no infinite park is representable).
-        assert!(
-            FORECAST_PARK_TIMEOUT_BULK.as_secs() > 0 && FORECAST_PARK_TIMEOUT_BULK.as_secs() < 3600
-        );
-    }
-
-    /// #sync-eval Fix 1: when we are far BEHIND the network tip (Praos
-    /// from-genesis bulk sync), a header beyond the forecast horizon must NOT
-    /// disconnect the peer at the tight 60s bound — that transient-stall churn
-    /// collapsed the whole peer set in the live preprod repro. It must stay
-    /// parked through `FORECAST_PARK_TIMEOUT` and only disconnect at the patient
-    /// `FORECAST_PARK_TIMEOUT_BULK` (so the watchdog is still BOUNDED — a real
-    /// wedge is surfaced, never an infinite silent park).
-    ///
-    /// On the pre-fix code this test FAILS: behind-tip used the same 60s bound,
-    /// so the task returns `Err` shortly after 60s and the "still parked at 61s"
-    /// assertion trips.
-    #[tokio::test(start_paused = true)]
-    async fn forecast_park_behind_network_tip_is_patient_then_bounded() {
-        // tip=1000, sw=100 → max_for=1101 → header 5000 is beyond the horizon.
-        let view = make_view_swap(1_000, 100);
-        // network tip leads our local tip (1000) by far more than sw=100 ⇒
-        // behind_network_tip = true ⇒ patient FORECAST_PARK_TIMEOUT_BULK.
-        let network_tip = 1_000 + 100 + 50_000;
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        // tip_rx never advances (apply wedged): only the timeout can end the park.
-        let (_tx, rx) = watch::channel(1_000u64);
-        let cancel = CancellationToken::new();
-
-        let handle = tokio::spawn(async move {
-            let mut rx = rx;
-            forecast_park_or_disconnect(&peer, 5_000, &view, &mut rx, &cancel, None, network_tip)
-                .await
-        });
-        // Let the spawned task reach its internal sleep before advancing time.
-        tokio::task::yield_now().await;
-
-        // Past the at-tip 60s bound but well under the bulk 300s bound:
-        // must still be parked (the fix — old code would have disconnected).
-        tokio::time::advance(FORECAST_PARK_TIMEOUT + Duration::from_secs(5)).await;
-        assert!(
-            !handle.is_finished(),
-            "behind network tip: must stay parked past the 60s at-tip bound, not disconnect"
-        );
-
-        // Past the bulk bound: the watchdog MUST fire (bounded — no infinite
-        // silent park even though network_tip stayed far ahead the whole time).
-        tokio::time::advance(FORECAST_PARK_TIMEOUT_BULK).await;
-        let res = handle.await.expect("task joins");
-        assert!(
-            res.is_err(),
-            "behind network tip: a genuinely wedged ledger must still disconnect at the bulk bound"
-        );
-    }
-
-    /// #sync-eval Fix 1: when we are AT/near the network tip, a header beyond
-    /// the horizon with no local progress is genuinely suspicious and must
-    /// still disconnect at the tight 60s bound (behaviour preserved).
-    #[tokio::test(start_paused = true)]
-    async fn forecast_park_at_tip_disconnects_at_60s() {
-        let view = make_view_swap(1_000, 100);
-        // network tip within one stability window of local ⇒ behind=false ⇒ 60s.
-        let network_tip = 1_000 + 50;
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        let (_tx, rx) = watch::channel(1_000u64);
-        let cancel = CancellationToken::new();
-
-        let handle = tokio::spawn(async move {
-            let mut rx = rx;
-            forecast_park_or_disconnect(&peer, 5_000, &view, &mut rx, &cancel, None, network_tip)
-                .await
-        });
-        tokio::task::yield_now().await;
-
-        // Under 60s: still parked.
-        tokio::time::advance(FORECAST_PARK_TIMEOUT - Duration::from_secs(5)).await;
-        assert!(!handle.is_finished(), "at tip: parked until the 60s bound");
-        // Past 60s: disconnects (and crucially does NOT wait the full 300s).
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let res = handle.await.expect("task joins");
-        assert!(res.is_err(), "at tip + silent: disconnect at the 60s bound");
-    }
 
     /// A pre-Conway header is not eagerly VALIDATED (it returns `Ok(false)` once it decodes; see
     /// `eager_intake_refuses_a_header_with_trailing_bytes` for the real ones), but one whose
@@ -9022,104 +8428,10 @@ mod additional_sync_tests {
 #[cfg(test)]
 mod fix1_replay_publish_tests {
     use super::*;
-    use crate::gsm::{GenesisSyncState, GsmSnapshot};
     use crate::node::ledger_view::LedgerView;
     use dugite_ledger::LedgerState;
     use dugite_primitives::protocol_params::ProtocolParameters;
     use dugite_primitives::time::SlotNo;
-    use std::time::Duration;
-
-    fn make_view_swap_at(tip_slot: u64, sw: u64) -> Arc<arc_swap::ArcSwap<LedgerView>> {
-        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-        state.tip.point = if tip_slot == 0 {
-            dugite_primitives::block::Point::Origin
-        } else {
-            dugite_primitives::block::Point::Specific(
-                SlotNo(tip_slot),
-                dugite_primitives::hash::Hash32::ZERO,
-            )
-        };
-        // No Byron era: from a tip in Byron the range is 2k, whatever the window is.
-        state.shelley_transition_epoch = 0;
-        state.stability_window_3kf = sw;
-        Arc::new(arc_swap::ArcSwap::from_pointee(LedgerView::from_state(
-            &state,
-        )))
-    }
-
-    /// Regression test for #742: before the fix, after a from-genesis replay the
-    /// tip watch was still at 0, causing `forecast_park_or_disconnect` to park
-    /// FOREVER in genesis-bulk-sync mode for any header slot > stability_window.
-    ///
-    /// This test seeds the watch at 0 (simulating post-replay stale state),
-    /// parks a header at slot 73_000_000 (typical first CSJ dynamo slot), then
-    /// simulates what `publish_ledger_view` does: advance the watch to 73_000_000
-    /// (now within horizon) and update the ArcSwap view. The function must wake
-    /// and return Ok when the watch advances. On a paused clock the only timers
-    /// are the writer's 80 ms and the park's 5 s re-check, so the park returns at
-    /// exactly 80 ms if, and only if, the tip advance woke it.
-    #[tokio::test(start_paused = true)]
-    async fn genesis_bulk_sync_park_wakes_when_tip_watch_advances() {
-        // tip=0 (stale post-replay state), sw=129600 (3k/f mainnet)
-        // max_for = 129600 from Origin — slot 73M is outside.
-        let view = make_view_swap_at(0, 129_600);
-        // tip_rx starts at 0, simulating stale view that replay left behind.
-        let (tx, mut rx) = watch::channel(0u64);
-        let cancel = CancellationToken::new();
-        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-
-        // GSM snapshot saying we're in Genesis Syncing (bulk sync, not CaughtUp).
-        let (gsm_tx, gsm_rx) = watch::channel(GsmSnapshot {
-            state: GenesisSyncState::Syncing,
-            loe_slot: None,
-            genesis_mode: true,
-        });
-        let _ = gsm_tx; // keep alive
-
-        let view_for_writer = Arc::clone(&view);
-        // After 80ms: simulate what publish_ledger_view does — advance the watch
-        // to a slot that brings the header into range.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            // Publish a fresh view with tip=73_000_000 so max_for > 73_000_000.
-            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-            state.tip.point = dugite_primitives::block::Point::Specific(
-                SlotNo(73_000_000),
-                dugite_primitives::hash::Hash32::ZERO,
-            );
-            state.shelley_transition_epoch = 0;
-            state.stability_window_3kf = 129_600;
-            view_for_writer.store(Arc::new(LedgerView::from_state(&state)));
-            let _ = tx.send(73_000_000u64);
-        });
-
-        let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            forecast_park_or_disconnect(
-                &peer,
-                73_000_000,
-                &view,
-                &mut rx,
-                &cancel,
-                Some(&gsm_rx),
-                73_000_000,
-            ),
-        )
-        .await
-        .expect("the park ended within the hang guard (10 s of paused time)");
-
-        assert!(
-            result.is_ok(),
-            "genesis bulk sync: park must wake on tip advance, got {:?}",
-            result
-        );
-        assert_eq!(
-            tokio::time::Instant::now() - start,
-            Duration::from_millis(80),
-            "the park returned when the tip watch advanced"
-        );
-    }
 
     /// Verify the tip watch channel semantics that Fix 1 relies on:
     /// a watch::Sender::send advances the borrow value immediately.

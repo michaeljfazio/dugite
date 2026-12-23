@@ -1,4 +1,4 @@
-//! What the header check that decides nothing ([`super::header_shadow`]) counts:
+//! What the check of the ChainSync headers ([`super::header_shadow`]) counts:
 //! every header that arrives, once, and every disagreement with the ledger,
 //! whatever another peer sends.
 
@@ -47,6 +47,7 @@ pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader) -> Fi
     peer.roll_forward(arrived, &CancellationToken::new(), pending())
         .await
         .expect("the check ends")
+        .finding()
 }
 
 pub(super) async fn send(peer: &mut PeerShadow, wrapped: &[u8]) -> Finding {
@@ -705,15 +706,15 @@ impl Log {
     }
 }
 
-/// A peer can cause as many refusals as it likes: none is logged above `debug`.
-/// The refusal of a block, which decides, still is.
+/// A refused header is one warning that names the peer and the header, not a second one
+/// from the engine. The refusal of a block still is the engine's.
 ///
 /// Which refusals the engine logs is taken from its source (`refusal!` in
 /// `dugite-consensus/src/praos.rs`), one line each. An opcert signature, a KES
 /// signature, a VRF output that is not the proof's and a slot that was not won have
 /// none: the caller logs those.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
+async fn a_refused_header_is_one_warning() {
     let (h, tip, slot) = node().await;
     let m = h.node.metrics.clone();
     let (log, _guard) = Log::start();
@@ -771,7 +772,12 @@ async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
             n as u64 + 1,
             "control: {what} is refused"
         );
-        assert_eq!(log.take(), "", "{what}");
+        let logged = log.take();
+        let hash = header_of(&conway_wire_header(&cbor)).header_hash.to_hex();
+        assert_eq!(logged.lines().count(), 1, "{what}: {logged}");
+        for part in [" WARN ", "refused a header", "127.0.0.1:1", &hash] {
+            assert!(logged.contains(part), "{what}: {part}: {logged}");
+        }
 
         // The ledger's check of the same block.
         let block = h.decode(&cbor).unwrap();

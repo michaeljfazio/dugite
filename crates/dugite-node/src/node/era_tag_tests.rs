@@ -1474,25 +1474,18 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
 
     // The first chainsync task subscribes afterwards and runs the gate on the
     // next header, 22 slots on.
-    let mut rx = node.ledger_tip_slot_tx.subscribe();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let peer: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
-    let gate = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        super::sync::forecast_park_or_disconnect(
-            &peer,
-            tip_slot + 22,
-            &node.ledger_view,
-            &mut rx,
-            &cancel,
-            None,
-            0,
-        ),
-    )
-    .await;
-    assert!(
-        matches!(gate, Ok(Ok(()))),
-        "a header just past the published tip passes the gate at once: {gate:?}"
+    let rx = node.ledger_tip_slot_tx.subscribe();
+    let mut peer = super::header_shadow::PeerShadow::new(
+        node.header_shadow.clone(),
+        &node.consensus,
+        "127.0.0.1:3001".parse().unwrap(),
+    );
+    peer.anchor(&ls.tip.point);
+    let standing = peer.standing(SlotNo(tip_slot + 22)).map(|s| s.era.is_ok());
+    assert_eq!(
+        standing,
+        Ok(true),
+        "a header just past the published tip is in range at once"
     );
     assert_eq!(*rx.borrow(), tip_slot, "the published tip is kept");
 

@@ -1,3 +1,4 @@
+use crate::node::header_refusal::Reason;
 use crate::node::header_shadow::{Finding, LeftOut};
 use crate::node::sync::ChainSyncClientResult;
 use dugite_network::accept::{limit_key, AcceptFailures, LogLimit};
@@ -495,6 +496,8 @@ pub struct NodeMetrics {
     /// ChainSync headers that were followed, and their blocks fetched, by what the full
     /// header check had found of them.
     chainsync_headers_followed: [AtomicU64; Finding::ALL.len()],
+    /// ChainSync headers that ended their session, by what was wrong with them.
+    chainsync_headers_refused: [AtomicU64; Reason::ALL.len()],
     /// Actual ledger-level chain-switch (reorg) events: every call to
     /// `Node::handle_ledger_rollback`, which is reached ONLY from a
     /// VolatileDB `TriggeredFork` chain switch or from `abandon_failed_fork`
@@ -560,11 +563,11 @@ pub struct NodeMetrics {
     /// Non-zero during honest sync indicates either an adversarial peer or a
     /// dugite crypto-validation bug — investigate immediately.
     pub header_validation_failures_total: AtomicU64,
-    /// ChainSync headers handed to the full header check (not enforced yet).
+    /// ChainSync headers handed to the full header check.
     pub header_check_received_total: AtomicU64,
-    /// ChainSync headers the full header check (not enforced yet) accepts.
+    /// ChainSync headers the full header check accepts.
     pub header_check_accepted_total: AtomicU64,
-    /// ChainSync headers the full header check (not enforced yet) would refuse.
+    /// ChainSync headers the full header check refused.
     pub header_check_refused_total: AtomicU64,
     /// ChainSync headers the full header check accepts again, most from another peer.
     pub header_check_repeated_total: AtomicU64,
@@ -582,7 +585,7 @@ pub struct NodeMetrics {
     pub header_check_unmeasured_older_era_total: AtomicU64,
     /// Headers on which the full header check and the ledger agree.
     pub header_check_confirmed_total: AtomicU64,
-    /// Headers the full header check would refuse although the ledger applied their block; must stay 0.
+    /// Headers the full header check refused although the ledger applied their block; must stay 0.
     pub header_check_false_refusals_total: AtomicU64,
     /// Headers the full header check accepts although the ledger refuses them; must stay 0.
     pub header_check_missed_total: AtomicU64,
@@ -961,6 +964,7 @@ impl NodeMetrics {
             chainsync_rollback_messages: AtomicU64::new(0),
             chainsync_sessions_ended: Default::default(),
             chainsync_headers_followed: Default::default(),
+            chainsync_headers_refused: Default::default(),
             ledger_reorg_total: AtomicU64::new(0),
             blocks_forged: AtomicU64::new(0),
             delegation_count: AtomicU64::new(0),
@@ -1534,13 +1538,15 @@ impl NodeMetrics {
     /// an arm here and an entry in [`ChainSyncClientResult::ALL`].
     fn count_of(&self, result: ChainSyncClientResult) -> &AtomicU64 {
         use ChainSyncClientResult::*;
-        let [asked, too_deep, none_left, rolled_back, stalled] = &self.chainsync_sessions_ended;
+        let [asked, too_deep, none_left, rolled_back, stalled, unproven] =
+            &self.chainsync_sessions_ended;
         match result {
             AskedToTerminate => asked,
             ForkTooDeep => too_deep,
             NoMoreIntersection => none_left,
             RolledBackPastIntersection => rolled_back,
             OwnChainStalled => stalled,
+            RefusedUnproven => unproven,
         }
     }
 
@@ -1552,6 +1558,15 @@ impl NodeMetrics {
 
     pub(crate) fn chainsync_headers_followed(&self, finding: Finding) -> u64 {
         self.followed_with(finding).load(Ordering::Relaxed)
+    }
+
+    /// A ChainSync header was refused.
+    pub(crate) fn record_header_refused(&self, reason: Reason) {
+        for ((of, _), count) in Reason::ALL.iter().zip(&self.chainsync_headers_refused) {
+            if *of == reason {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// As [`Self::count_of`]: a new finding needs an arm here and an entry in
@@ -1951,17 +1966,17 @@ impl NodeMetrics {
             ),
             (
                 "dugite_header_check_received_total",
-                "ChainSync headers handed to the full header check (not enforced yet)",
+                "ChainSync headers handed to the full header check",
                 &self.header_check_received_total,
             ),
             (
                 "dugite_header_check_accepted_total",
-                "ChainSync headers the full header check (not enforced yet) accepts",
+                "ChainSync headers the full header check accepts",
                 &self.header_check_accepted_total,
             ),
             (
                 "dugite_header_check_refused_total",
-                "ChainSync headers the full header check (not enforced yet) would refuse",
+                "ChainSync headers the full header check refused",
                 &self.header_check_refused_total,
             ),
             (
@@ -2006,7 +2021,7 @@ impl NodeMetrics {
             ),
             (
                 "dugite_header_check_false_refusals_total",
-                "Headers the full header check would refuse although the ledger applied their block; must stay 0",
+                "Headers the full header check refused although the ledger applied their block; must stay 0",
                 &self.header_check_false_refusals_total,
             ),
             (
@@ -2863,13 +2878,25 @@ impl NodeMetrics {
 
         out.push_str(
             "# HELP dugite_chainsync_headers_followed_total ChainSync headers that became part \
-             of a peer's chain as we follow it, also when we have their blocks, by what the full header check (not enforced yet) found\n",
+             of a peer's chain as we follow it, also when we have their blocks, by what the full header check found\n",
         );
         out.push_str("# TYPE dugite_chainsync_headers_followed_total counter\n");
         for (finding, check) in Finding::ALL {
             let count = self.chainsync_headers_followed(finding);
             out.push_str(&format!(
                 "dugite_chainsync_headers_followed_total{{check=\"{check}\"}} {count}\n"
+            ));
+        }
+
+        out.push_str(
+            "# HELP dugite_chainsync_headers_refused_total ChainSync headers that were refused \
+             and ended their session, by what was wrong with them\n",
+        );
+        out.push_str("# TYPE dugite_chainsync_headers_refused_total counter\n");
+        for ((_, reason), count) in Reason::ALL.iter().zip(&self.chainsync_headers_refused) {
+            let count = count.load(Ordering::Relaxed);
+            out.push_str(&format!(
+                "dugite_chainsync_headers_refused_total{{reason=\"{reason}\"}} {count}\n"
             ));
         }
 

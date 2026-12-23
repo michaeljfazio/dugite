@@ -102,6 +102,14 @@ impl ForgingControl {
         self.enabled.subscribe()
     }
 
+    /// Whether this is the pool we forge for. Also while the credentials are being replaced.
+    pub(crate) fn may_be_ours(&self, pool: &Hash28) -> bool {
+        let Ok(credentials) = self.credentials.try_read() else {
+            return true;
+        };
+        credentials.as_ref().is_some_and(|c| c.pool_id == *pool)
+    }
+
     /// The pool this node forges for, `None` while forging is disabled.
     pub(crate) async fn pool_id(&self) -> Option<Hash28> {
         self.credentials.read().await.as_ref().map(|c| c.pool_id)

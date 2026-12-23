@@ -267,18 +267,18 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_fetched_blocks_not_connecting_total` | Fetched blocks that did not connect to the current chain |
 | `dugite_header_full_validations_total` | Headers that went through full crypto validation |
 | `dugite_header_validation_failures_total` | Headers that failed validation |
-| `dugite_header_check_received_total` | ChainSync headers handed to the full header check, which runs beside the enforced one and does not decide yet. Headers for which the session ends earlier (wrong block number, checkpoint mismatch) are not among them. Equals the sum of the accepted, refused, repeated, out-of-place and unmeasured counters, but for the checks that still run |
+| `dugite_header_check_received_total` | ChainSync headers handed to the full header check, which decides whether a header is followed. Headers for which the session ends earlier (wrong block number, checkpoint mismatch) are not among them. Equals the sum of the accepted, refused, repeated, out-of-place and unmeasured counters, but for the checks that still run |
 | `dugite_header_check_accepted_total` | Headers the full check accepts |
-| `dugite_header_check_refused_total` | Headers the full check would refuse |
+| `dugite_header_check_refused_total` | Headers the full check refused. Each ended its session |
 | `dugite_header_check_repeated_total` | Headers the full check had already accepted, mostly from another peer, and accepts again. Their signatures and VRF proof are not verified a second time |
-| `dugite_header_check_out_of_place_total` | Headers that do not follow the one the peer sent before them. Enforcing would end the session; the header itself is not judged |
-| `dugite_header_check_unmeasured_no_state_total` | Headers not judged because the header state before them is not known |
-| `dugite_header_check_unmeasured_wait_total` | Headers not judged, then or later, because they would have to wait for our own chain |
+| `dugite_header_check_out_of_place_total` | Headers that do not follow the one the peer sent before them. It ends the session, without blaming the peer; the header itself is not judged |
+| `dugite_header_check_unmeasured_no_state_total` | Headers not judged because the header state before them is not known. Each ended its session, without blaming the peer |
+| `dugite_header_check_unmeasured_wait_total` | Headers not judged, because our own chain changed after they had waited for it. Each ended its session, without blaming the peer |
 | `dugite_header_check_unmeasured_unfinished_total` | Headers whose check did not come to an end: it failed, it found no room for 300 s, or the session was over. Each ended its session, without blaming the peer |
 | `dugite_header_check_unmeasured_byron_total` | Byron headers on Byron slots, which the full check does not judge |
 | `dugite_header_check_unmeasured_older_era_total` | Headers of the eras from Shelley to Alonzo: the full check looks at their number, slot, predecessor and era, not at their signatures |
 | `dugite_header_check_confirmed_total` | Headers on which the full check and the ledger agree: accepted and applied, or refused by both |
-| `dugite_header_check_false_refusals_total` | Headers the full check would refuse although the ledger applied their block. Must stay 0 |
+| `dugite_header_check_false_refusals_total` | Headers the full check refused although the ledger applied their block. Must stay 0: the rest of the network accepts such a header |
 | `dugite_header_check_missed_total` | Headers the full check accepts although the ledger refuses them. Must stay 0 |
 | `dugite_header_check_unconfirmed_total` | Headers whose result was forgotten before the ledger got to their block: the sessions that sent them ended or went on. Headers of forks we do not adopt end up here |
 | `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
@@ -286,6 +286,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
 | `dugite_header_history_lost_total` | How often the header states of our own last k blocks were lost. Until k more blocks are applied, headers of a chain that leaves ours before that point cannot be judged. Must stay 0 |
 | `dugite_chainsync_own_chain_stalled_total` | ChainSync sessions ended, without blaming the peer, because our own chain did not move for 300 s while one of the peer's headers waited for it |
+| `dugite_chainsync_headers_refused_total` | ChainSync headers that were refused and ended their session, by `reason`. A warning in the log names the peer, the slot, the hash and the reason of each |
 | `dugite_era_rule_disagreements_total` | Blocks of our own chain that a replay applied although they start another era than the hard-fork rule gives. It must stay 0: the same block from a peer would be refused |
 | `dugite_query_state_builds_total` | Ledger states built for local clients: at most one per block, and only when a client acquires one |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
@@ -321,8 +322,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |
-| `dugite_chainsync_headers_followed_total{check="..."}` | ChainSync headers that became part of a peer's chain as we follow it, by what the full header check found of them. Their blocks are fetched, unless we have them already. `passed`: it accepts them. `refused`: it would refuse them. The others went on without being judged: `out_of_place`, `no_state` and `wait` for the reasons of the counters above, `byron` and `older_era` because the check does not verify the headers of those eras |
-| `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. `own_chain_stalled`: its next header could not be judged, because our own chain did not move for five minutes; look for the reason in this node, not at the peer. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
+| `dugite_chainsync_headers_followed_total{check="..."}` | ChainSync headers that became part of a peer's chain as we follow it, by what the full header check found of them. Their blocks are fetched, unless we have them already. `passed`: it accepts them. `byron` and `older_era`: the check does not verify the headers of those eras. The others, `refused`, `out_of_place`, `no_state` and `wait`, must stay 0: such a header ends its session |
+| `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. `own_chain_stalled`: its next header could not be judged, because our own chain did not move for five minutes; look for the reason in this node, not at the peer. `refused_unproven`: a header was refused by what our own ledger state says, while no block since the start has confirmed that part of it. Several peers in a row point at a wrong state of ours, for example a bad import; the log then has an error that says what to do. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
 
 ### Gauges
 
