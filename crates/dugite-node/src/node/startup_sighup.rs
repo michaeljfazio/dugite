@@ -62,6 +62,8 @@ impl StartupSighup {
         let (stop, mut stopped) = oneshot::channel();
         let reloaded = Arc::new(Mutex::new(Reloaded::default()));
         let shared = reloaded.clone();
+        // Not linked to the node: `finish` waits for it, and after a panic the
+        // node listens for SIGHUP itself.
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {

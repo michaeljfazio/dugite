@@ -21,6 +21,8 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::genesis_peer_state::{CandidateFragment, WithOrigin};
@@ -135,6 +137,11 @@ struct Inner {
 /// The CSJ coordinator (Haskell `Context` + handle collection).
 pub struct CsjRegistry {
     inner: Mutex<Inner>,
+    /// A client's removal panicked (see `unregister`).
+    removal_failed: AtomicBool,
+    /// Test hook: the next removals panic.
+    #[cfg(test)]
+    panic_in_removal: AtomicBool,
     /// `csjcJumpSize` — slots between jumps (default 4320 = 2×2160).
     jump_size: u64,
     /// `CSJDisabled` ⇒ every hook is a no-op and every peer runs normally
@@ -151,9 +158,39 @@ impl CsjRegistry {
                 peers: HashMap::new(),
                 order: VecDeque::new(),
             }),
+            removal_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_in_removal: AtomicBool::new(false),
             jump_size,
             enabled,
         })
+    }
+
+    /// Whether a client panicked while it changed the state all clients share.
+    /// It cannot be used any more, so the node has to stop.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned() || self.removal_failed.load(Ordering::Acquire)
+    }
+
+    /// A client panics while it changes the shared state. Like a real one it
+    /// unregisters as it unwinds.
+    #[cfg(test)]
+    #[allow(dead_code)] // the node's tests use it, those of the library do not
+    pub(crate) fn poison_for_test(self: &Arc<Self>) {
+        struct Client(Arc<CsjRegistry>, SocketAddr, Arc<tokio::sync::Notify>);
+        impl Drop for Client {
+            fn drop(&mut self) {
+                self.0.unregister(&self.1, &self.2);
+            }
+        }
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let notify = self.register(addr, false, WithOrigin::Origin);
+        let client = Client(self.clone(), addr, notify);
+        let ended = std::thread::spawn(move || {
+            let _inner = client.0.inner.lock();
+            panic!("test: a client");
+        });
+        assert!(ended.join().is_err());
     }
 
     /// Whether CSJ is active at all.
@@ -250,13 +287,29 @@ impl CsjRegistry {
         if !self.enabled {
             return;
         }
-        let mut inner = self.inner.lock().expect("csj lock");
+        // Called as a client unwinds: a second panic would abort the process
+        // before the node can stop in order (see `is_poisoned`).
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         if inner
             .peers
             .get(addr)
             .is_some_and(|peer| Arc::ptr_eq(&peer.notify, notify))
         {
-            Self::remove_peer(&mut inner, addr);
+            // The same for a panic in here. The lock is not poisoned by one when it
+            // was taken during another panic, hence the mark.
+            let removed = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(
+                    !self.panic_in_removal.load(Ordering::Acquire),
+                    "test: a removal"
+                );
+                Self::remove_peer(&mut inner, addr);
+            }));
+            if removed.is_err() {
+                self.removal_failed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1134,6 +1187,33 @@ mod tests {
         reg.unregister(&addr(1), &first);
         assert_eq!(reg.role_of(&addr(2)), Some("dynamo"));
         assert_eq!(reg.role_of(&addr(1)), None);
+    }
+
+    /// A removal that panics while its client already unwinds does not abort the
+    /// process. The node sees it and stops.
+    #[test]
+    fn a_removal_that_panics_during_a_panic_is_reported() {
+        struct Client(Arc<CsjRegistry>, Arc<tokio::sync::Notify>);
+        impl Drop for Client {
+            fn drop(&mut self) {
+                self.0.unregister(&addr(1), &self.1);
+            }
+        }
+        for broken in [false, true] {
+            let reg = CsjRegistry::new(true, 100);
+            let client = Client(
+                reg.clone(),
+                reg.register(addr(1), false, WithOrigin::Origin),
+            );
+            reg.register(addr(2), false, WithOrigin::Origin);
+            reg.panic_in_removal.store(broken, Ordering::Release);
+            let ended = std::thread::spawn(move || {
+                let _client = client;
+                panic!("test: a client");
+            });
+            assert!(ended.join().is_err());
+            assert_eq!(reg.is_poisoned(), broken);
+        }
     }
 
     /// The next client of a peer registers before the old one has ended.

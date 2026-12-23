@@ -842,6 +842,9 @@ pub struct NodeMetrics {
     /// Surfaces a stale-UTxO-vs-fresh-ledger inconsistency window of one
     /// save cycle.
     pub utxo_flush_failed_total: AtomicU64,
+    /// Times the UTxO RPC server, or its feed of new blocks, stopped while the
+    /// node ran on.
+    pub rpc_server_failed_total: AtomicU64,
     /// 1 when the background snapshot worker task is running, 0 when it
     /// has exited. Operator gauge — a drop to 0 outside of shutdown
     /// means snapshots have stopped firing entirely.
@@ -1045,6 +1048,7 @@ impl NodeMetrics {
             snapshot_skipped_busy_total: AtomicU64::new(0),
             snapshot_failed_total: AtomicU64::new(0),
             utxo_flush_failed_total: AtomicU64::new(0),
+            rpc_server_failed_total: AtomicU64::new(0),
             snapshot_worker_alive: AtomicU64::new(0),
         }
     }
@@ -1081,6 +1085,10 @@ impl NodeMetrics {
     /// writing a snapshot.
     pub fn inc_snapshot_failed(&self) {
         self.snapshot_failed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rpc_server_failed(&self) {
+        self.rpc_server_failed_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Increment when `save_utxo_snapshot` (LSM memtable flush) fails
@@ -2005,6 +2013,11 @@ impl NodeMetrics {
                 "dugite_utxo_flush_failed_total",
                 "LSM (UTxO store) flush failures observed during Phase A of snapshot save",
                 &self.utxo_flush_failed_total,
+            ),
+            (
+                "dugite_rpc_server_failed_total",
+                "Times the UTxO RPC server, or its feed of new blocks, stopped while the node ran on",
+                &self.rpc_server_failed_total,
             ),
             (
                 "dugite_blockfetch_rx_bytes_total",

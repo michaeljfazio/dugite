@@ -521,13 +521,9 @@ async fn main() -> Result<()> {
         // Also emit through tracing so the message appears in structured log
         // files / journald / file appenders if they are still live.
         tracing::error!(panic_info = %info, "Panic");
-
-        // Give the subscriber a brief window to flush its internal buffer.
-        // We cannot call `shutdown_tracer()` here because the subscriber is not
-        // guaranteed to be a TracingSubscriber, and `tracing` itself does not
-        // expose a flush primitive. A short sleep is a best-effort approach,
-        // for a panic that ends the process.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // No wait for the log to be written: this also runs for a panic that is
+        // caught, on a thread that serves other connections. One that ends the
+        // process unwinds `main`, and that flushes the log (`log_handle`).
     }));
 
     let cli = Cli::parse();
