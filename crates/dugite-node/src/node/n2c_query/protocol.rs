@@ -386,71 +386,56 @@ pub(crate) fn handle_current_pparams(state: &NodeStateSnapshot) -> QueryResult {
     }
 }
 
-/// Handle GetProposedPParamsUpdates (tag 4) -- deprecated in Conway.
-pub(crate) fn handle_proposed_pparams_updates() -> QueryResult {
-    debug!("Query: GetProposedPParamsUpdates");
-    QueryResult::ProposedPParamsUpdates
-}
-
-/// Handle GetStakeDistribution (tag 5).
-pub(crate) fn handle_stake_distribution(state: &NodeStateSnapshot) -> QueryResult {
-    debug!("Query: GetStakeDistribution");
-    QueryResult::StakeDistribution(state.stake_pools.clone())
-}
-
 /// Handle GetGenesisConfig (tag 11) -- CompactGenesis.
-pub(crate) fn handle_genesis_config(state: &NodeStateSnapshot, n2c_version: u16) -> QueryResult {
-    debug!("Query: GetGenesisConfig (N2C V{n2c_version})");
+pub(crate) fn handle_genesis_config(state: &NodeStateSnapshot) -> QueryResult {
+    debug!("Query: GetGenesisConfig");
     if let Some(ref gc) = state.genesis_config {
-        QueryResult::GenesisConfig(Box::new(gc.clone()), n2c_version)
+        QueryResult::GenesisConfig(Box::new(gc.clone()))
     } else {
         // Fallback: genesis config from node state fields
-        QueryResult::GenesisConfig(
-            Box::new(GenesisConfigSnapshot {
-                system_start: state.system_start.clone(),
-                network_magic: state.network_magic,
-                network_id: if state.network_magic == 764824073 {
-                    1
-                } else {
-                    0
-                },
-                active_slots_coeff_num: state.active_slots_coeff_num,
-                active_slots_coeff_den: state.active_slots_coeff_den,
-                security_param: state.security_param,
-                epoch_length: state.epoch_length,
-                slots_per_kes_period: state.slots_per_kes_period,
-                max_kes_evolutions: state.max_kes_evolutions,
-                slot_length_micros: state.slot_length_micros,
-                update_quorum: state.update_quorum,
-                max_lovelace_supply: state.max_lovelace_supply,
-                protocol_params: ShelleyPParamsSnapshot {
-                    min_fee_a: state.protocol_params.min_fee_a,
-                    min_fee_b: state.protocol_params.min_fee_b,
-                    max_block_body_size: state.protocol_params.max_block_body_size as u32,
-                    max_tx_size: state.protocol_params.max_tx_size as u32,
-                    max_block_header_size: state.protocol_params.max_block_header_size as u16,
-                    key_deposit: state.protocol_params.key_deposit,
-                    pool_deposit: state.protocol_params.pool_deposit,
-                    e_max: state.protocol_params.e_max as u32,
-                    n_opt: state.protocol_params.n_opt as u16,
-                    a0_num: state.protocol_params.a0_num,
-                    a0_den: state.protocol_params.a0_den,
-                    rho_num: state.protocol_params.rho_num,
-                    rho_den: state.protocol_params.rho_den,
-                    tau_num: state.protocol_params.tau_num,
-                    tau_den: state.protocol_params.tau_den,
-                    d_num: 0,
-                    d_den: 1,
-                    extra_entropy: None,
-                    protocol_version_major: state.protocol_params.protocol_version_major,
-                    protocol_version_minor: state.protocol_params.protocol_version_minor,
-                    min_utxo_value: 0,
-                    min_pool_cost: state.protocol_params.min_pool_cost,
-                },
-                gen_delegs: Vec::new(),
-            }),
-            n2c_version,
-        )
+        QueryResult::GenesisConfig(Box::new(GenesisConfigSnapshot {
+            system_start: state.system_start.clone(),
+            network_magic: state.network_magic,
+            network_id: if state.network_magic == 764824073 {
+                1
+            } else {
+                0
+            },
+            active_slots_coeff_num: state.active_slots_coeff_num,
+            active_slots_coeff_den: state.active_slots_coeff_den,
+            security_param: state.security_param,
+            epoch_length: state.epoch_length,
+            slots_per_kes_period: state.slots_per_kes_period,
+            max_kes_evolutions: state.max_kes_evolutions,
+            slot_length_micros: state.slot_length_micros,
+            update_quorum: state.update_quorum,
+            max_lovelace_supply: state.max_lovelace_supply,
+            protocol_params: ShelleyPParamsSnapshot {
+                min_fee_a: state.protocol_params.min_fee_a,
+                min_fee_b: state.protocol_params.min_fee_b,
+                max_block_body_size: state.protocol_params.max_block_body_size as u32,
+                max_tx_size: state.protocol_params.max_tx_size as u32,
+                max_block_header_size: state.protocol_params.max_block_header_size as u16,
+                key_deposit: state.protocol_params.key_deposit,
+                pool_deposit: state.protocol_params.pool_deposit,
+                e_max: state.protocol_params.e_max as u32,
+                n_opt: state.protocol_params.n_opt as u16,
+                a0_num: state.protocol_params.a0_num,
+                a0_den: state.protocol_params.a0_den,
+                rho_num: state.protocol_params.rho_num,
+                rho_den: state.protocol_params.rho_den,
+                tau_num: state.protocol_params.tau_num,
+                tau_den: state.protocol_params.tau_den,
+                d_num: 0,
+                d_den: 1,
+                extra_entropy: None,
+                protocol_version_major: state.protocol_params.protocol_version_major,
+                protocol_version_minor: state.protocol_params.protocol_version_minor,
+                min_utxo_value: 0,
+                min_pool_cost: state.protocol_params.min_pool_cost,
+            },
+            gen_delegs: Vec::new(),
+        }))
     }
 }
 
@@ -844,25 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn test_proposed_pparams_updates() {
-        let result = handle_proposed_pparams_updates();
-        assert!(matches!(result, QueryResult::ProposedPParamsUpdates));
-    }
-
-    #[test]
-    fn test_stake_distribution() {
-        let state = make_state();
-        let result = handle_stake_distribution(&state);
-        match result {
-            QueryResult::StakeDistribution(pools) => {
-                assert_eq!(pools.len(), 2);
-                assert_eq!(pools[0].stake, 500_000_000);
-            }
-            _ => panic!("Expected StakeDistribution"),
-        }
-    }
-
-    #[test]
     fn test_account_state() {
         let state = make_state();
         let result = handle_account_state(&state);
@@ -920,9 +886,9 @@ mod tests {
             }),
             ..NodeStateSnapshot::default()
         };
-        let result = handle_genesis_config(&state, 0);
+        let result = handle_genesis_config(&state);
         match result {
-            QueryResult::GenesisConfig(gc, _version) => {
+            QueryResult::GenesisConfig(gc) => {
                 assert_eq!(gc.network_magic, 2);
                 assert_eq!(gc.network_id, 0);
                 assert_eq!(gc.epoch_length, 86400);
@@ -941,9 +907,9 @@ mod tests {
             security_param: 2160,
             ..NodeStateSnapshot::default()
         };
-        let result = handle_genesis_config(&state, 0);
+        let result = handle_genesis_config(&state);
         match result {
-            QueryResult::GenesisConfig(gc, _version) => {
+            QueryResult::GenesisConfig(gc) => {
                 assert_eq!(gc.network_magic, 2);
                 assert_eq!(gc.network_id, 0); // non-mainnet magic → testnet
                 assert_eq!(gc.epoch_length, 86400);
@@ -958,9 +924,9 @@ mod tests {
             network_magic: 764824073, // mainnet
             ..NodeStateSnapshot::default()
         };
-        let result = handle_genesis_config(&state, 0);
+        let result = handle_genesis_config(&state);
         match result {
-            QueryResult::GenesisConfig(gc, _version) => {
+            QueryResult::GenesisConfig(gc) => {
                 assert_eq!(gc.network_id, 1); // mainnet = 1
             }
             _ => panic!("Expected GenesisConfig"),

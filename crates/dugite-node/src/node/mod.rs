@@ -11939,7 +11939,7 @@ impl Node {
         let our_data = dugite_network::N2CVersionData::new(network_magic);
         let hs_result =
             dugite_network::handshake::run_n2c_handshake_server(&mut hs_ch, &our_data).await;
-        let n2c_version = match hs_result {
+        match hs_result {
             Ok(r) if r.query => {
                 debug!("N2C version query answered");
                 peer_connection::reply_written(&replied, &mux_ended).await;
@@ -11949,10 +11949,7 @@ impl Node {
                 ));
                 return Ok(());
             }
-            Ok(r) => {
-                debug!(version = r.version, "N2C handshake accepted");
-                r.version
-            }
+            Ok(r) => debug!(version = r.version, "N2C handshake accepted"),
             Err(e) => {
                 debug!("N2C handshake failed: {e}");
                 if e.refused_the_peer() {
@@ -11960,7 +11957,7 @@ impl Node {
                 }
                 return Ok(());
             }
-        };
+        }
         // The mux takes no more handshake messages.
         drop(hs_ch);
 
@@ -12065,16 +12062,10 @@ impl Node {
                     &self,
                     acquired: &Self::Acquired,
                     query_cbor: &[u8],
-                    n2c_version: u16,
                 ) -> Result<Vec<u8>, String> {
                     // Acquire read guard for this single query dispatch, then release.
                     let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::handle_query(
-                        &*guard,
-                        acquired,
-                        query_cbor,
-                        n2c_version,
-                    )
+                    dugite_network::QueryHandler::handle_query(&*guard, acquired, query_cbor)
                 }
                 fn handle_block_query(
                     &self,
@@ -12110,9 +12101,7 @@ impl Node {
             }
             let wrapper = PerQueryHandler(lsq_handler);
             if let Err(e) = protocol::local_state_query::server::LocalStateQueryServer::run(
-                &mut sq_ch,
-                &wrapper,
-                n2c_version,
+                &mut sq_ch, &wrapper,
             )
             .await
             {
@@ -17853,17 +17842,14 @@ mod tests {
             1_048_576,
         );
         let mux_task = tokio::spawn(async move { mux.run().await });
-        let version = dugite_network::handshake::run_n2c_handshake_server(
+        dugite_network::handshake::run_n2c_handshake_server(
             &mut hs,
             &dugite_network::N2CVersionData::new(network_magic),
         )
         .await
-        .unwrap()
-        .version;
-        let _ = protocol::local_state_query::server::LocalStateQueryServer::run(
-            &mut sq, &handler, version,
-        )
-        .await;
+        .unwrap();
+        let _ = protocol::local_state_query::server::LocalStateQueryServer::run(&mut sq, &handler)
+            .await;
         mux_task.abort();
     }
 
@@ -19020,16 +19006,15 @@ mod tests {
                 65536,
             );
             let mux_task = tokio::spawn(async move { mux.run().await });
-            let version = dugite_network::handshake::run_n2c_handshake_server(
+            dugite_network::handshake::run_n2c_handshake_server(
                 &mut hs,
                 &dugite_network::N2CVersionData::new(1),
             )
             .await
-            .unwrap()
-            .version;
+            .unwrap();
             let lsq = tokio::spawn(async move {
                 let _ = protocol::local_state_query::server::LocalStateQueryServer::run(
-                    &mut sq, &handler, version,
+                    &mut sq, &handler,
                 )
                 .await;
             });

@@ -55,12 +55,8 @@ pub trait QueryHandler: Send + Sync {
     /// Returns the fully-encoded MsgResult payload bytes (WITHOUT the `[4, ...]`
     /// envelope -- the server adds that). For BlockQuery QueryIfCurrent results,
     /// wrap in HFC success `[1, result]`. For other query types, return unwrapped.
-    fn handle_query(
-        &self,
-        acquired: &Self::Acquired,
-        query_cbor: &[u8],
-        n2c_version: u16,
-    ) -> Result<Vec<u8>, String>;
+    fn handle_query(&self, acquired: &Self::Acquired, query_cbor: &[u8])
+        -> Result<Vec<u8>, String>;
 
     /// Handle a Shelley BlockQuery by tag number.
     ///
@@ -98,13 +94,9 @@ pub struct LocalStateQueryServer;
 
 impl LocalStateQueryServer {
     /// Run the LocalStateQuery server loop.
-    ///
-    /// `n2c_version` is the negotiated N2C protocol version (16-23) from the
-    /// handshake phase, used for version-gated query dispatch.
     pub async fn run<H: QueryHandler>(
         channel: &mut MuxChannel,
         handler: &H,
-        n2c_version: u16,
     ) -> Result<(), ProtocolError> {
         let mut acquired: Option<H::Acquired> = None;
 
@@ -256,12 +248,13 @@ impl LocalStateQueryServer {
                         });
                     }
 
-                    let result_cbor = handler
-                        .handle_query(acquired_handle, query_cbor, n2c_version)
-                        .map_err(|e| ProtocolError::CborDecode {
-                            protocol: "LocalStateQuery",
-                            reason: format!("query dispatch: {e}"),
-                        })?;
+                    let result_cbor =
+                        handler
+                            .handle_query(acquired_handle, query_cbor)
+                            .map_err(|e| ProtocolError::CborDecode {
+                                protocol: "LocalStateQuery",
+                                reason: format!("query dispatch: {e}"),
+                            })?;
 
                     // MsgResult = [4, result]
                     let mut buf = Vec::new();
@@ -341,12 +334,7 @@ mod tests {
             }
         }
 
-        fn handle_query(
-            &self,
-            acquired: &(),
-            query_cbor: &[u8],
-            _n2c_version: u16,
-        ) -> Result<Vec<u8>, String> {
+        fn handle_query(&self, acquired: &(), query_cbor: &[u8]) -> Result<Vec<u8>, String> {
             // Simple mock: decode the consensus-level query and return a
             // canned response. For BlockQuery(QueryIfCurrent), return the
             // shelley tag wrapped in HFC success [1, tag].
@@ -458,12 +446,7 @@ mod tests {
             Ok(self.live_tip.load(std::sync::atomic::Ordering::SeqCst))
         }
 
-        fn handle_query(
-            &self,
-            acquired: &u64,
-            query_cbor: &[u8],
-            _n2c_version: u16,
-        ) -> Result<Vec<u8>, String> {
+        fn handle_query(&self, acquired: &u64, query_cbor: &[u8]) -> Result<Vec<u8>, String> {
             let mut dec = Decoder::new(query_cbor);
             let _ = dec.array();
             let tag = dec.u64().unwrap_or(999);
@@ -570,9 +553,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Acquire volatile tip
         ingress_tx
@@ -601,9 +582,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Acquire
         ingress_tx
@@ -647,9 +626,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Send MsgDone without acquiring first.
         ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
@@ -668,9 +645,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Send MsgQuery without acquiring first.
         ingress_tx
@@ -696,9 +671,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Acquire.
         ingress_tx
@@ -736,9 +709,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // MsgAcquire ImmutableTip = [10]
         let mut buf = Vec::new();
@@ -768,9 +739,7 @@ mod tests {
         let handler = MockQueryHandler; // slot > 1000 → PointNotOnChain
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // MsgAcquire specific point at slot 9999 (> 1000 → PointNotOnChain).
         // Point::Specific wire format (codec::encode_point): [slot, hash_bytes]
@@ -807,9 +776,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // First acquire.
         ingress_tx
@@ -846,9 +813,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         ingress_tx
             .send(Bytes::from(encode_acquire_volatile()))
@@ -887,9 +852,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Send a message with tag 99 (not a valid LSQ tag).
         let mut buf = Vec::new();
@@ -918,9 +881,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // First acquire.
         ingress_tx
@@ -971,9 +932,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // First acquire so we can send MsgQuery.
         ingress_tx
@@ -1010,9 +969,7 @@ mod tests {
         let handler = MockQueryHandler; // rejects slot > 1000
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // MsgAcquire SpecificPoint at slot 2000 — MockQueryHandler returns PointNotOnChain.
         let mut buf = Vec::new();
@@ -1050,9 +1007,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // MsgAcquire SpecificPoint at Origin.
         // Point::Origin wire format (codec::encode_point): []  (empty array, length 0)
@@ -1090,7 +1045,7 @@ mod tests {
         let handler_for_task = handler.clone();
 
         let handle = tokio::spawn(async move {
-            LocalStateQueryServer::run(&mut channel, handler_for_task.as_ref(), 16).await
+            LocalStateQueryServer::run(&mut channel, handler_for_task.as_ref()).await
         });
 
         // Acquire while live_tip == 100. The handle must pin 100.
@@ -1151,9 +1106,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         // Send MsgRelease without acquiring first.
         ingress_tx
@@ -1180,9 +1133,7 @@ mod tests {
         let handler = MockQueryHandler;
 
         let handle =
-            tokio::spawn(
-                async move { LocalStateQueryServer::run(&mut channel, &handler, 16).await },
-            );
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
 
         ingress_tx
             .send(Bytes::from(encode_acquire_volatile()))
