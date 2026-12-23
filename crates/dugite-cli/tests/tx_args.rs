@@ -129,6 +129,7 @@ fn script_costs_are_refused_before_any_file_is_written() {
                     .args(&common)
                     .args(more)
                     .args(costs)
+                    .env_remove("CARDANO_NODE_SOCKET_PATH")
                     .current_dir(dir.path())
                     .output()
                     .unwrap()

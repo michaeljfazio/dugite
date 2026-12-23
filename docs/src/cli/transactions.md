@@ -89,7 +89,7 @@ file as `--tx-in-datum-cbor-file`.
 
 #### Auto-balance mode
 
-When `--socket-path` is provided and `--fee` is **not** explicitly set,
+When `--socket-path` or `CARDANO_NODE_SOCKET_PATH` is given and `--fee` is **not** explicitly set,
 `transaction build` connects to the node, queries UTxO values for the given
 inputs and the current protocol parameters, computes the fee automatically,
 derives a change output at `--change-address`, and writes a balanced
@@ -108,7 +108,7 @@ dugite-cli transaction build \
 
 | Argument | Description |
 |----------|-------------|
-| `--socket-path` | Path to the node's Unix domain socket. Enables auto-balance mode when `--fee` is omitted |
+| `--socket-path` | Path to the node's Unix domain socket, else `CARDANO_NODE_SOCKET_PATH`. Enables auto-balance mode when `--fee` is omitted |
 | `--mainnet` | Use mainnet (network magic 764824073) |
 | `--testnet-magic` | Testnet network magic (e.g. 2 for preview, 1 for preprod) |
 
