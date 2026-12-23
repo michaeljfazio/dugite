@@ -1,7 +1,7 @@
 use super::address_text::{payment_address, shelley_payment_address};
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
-use super::tx_outs::{self, Datum};
+use super::tx_outs::{Datum, TxOut, TxOuts};
 use super::{key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -42,7 +42,7 @@ struct BuildArgs {
     #[command(flatten)]
     tx_ins: tx_ins::TxIns,
     #[command(flatten)]
-    tx_outs: tx_outs::TxOuts,
+    tx_outs: TxOuts,
     /// Change address (required for auto-balance mode)
     #[arg(long)]
     change_address: Option<String>,
@@ -207,19 +207,13 @@ enum TxSubcommand {
     },
     /// Calculate the minimum lovelace required for a UTxO output
     ///
-    /// Uses the Babbage/Conway formula:
-    ///   min_ada = max(1_000_000, coinsPerUTxOByte * (output_cbor_size + 160))
-    ///
-    /// Reads `coinsPerUTxOByte` (or `utxoCostPerByte`) from the protocol params
-    /// JSON and estimates the serialised output size from the --tx-out value spec.
+    /// `(160 + size of the output) * utxoCostPerByte`, with the output as it is in a transaction.
     CalculateMinRequiredUtxo {
         /// Protocol parameters file (JSON output of `query protocol-parameters`)
         #[arg(long)]
         protocol_params_file: PathBuf,
-        /// Output value specification in cardano-cli format: `address+lovelace` or
-        /// `address+lovelace+quantity policy.asset+...` for multi-asset outputs.
-        #[arg(long = "tx-out")]
-        tx_out: String,
+        #[command(flatten)]
+        tx_out: TxOuts,
     },
     /// View transaction contents
     View {
@@ -377,6 +371,22 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
         inline_datum_cbor: None,
         script_ref: None,
     })
+}
+
+/// A `--tx-out` with its datum and its script.
+fn read_output(out: &TxOut) -> Result<ParsedTxOutput> {
+    let mut output = parse_tx_output(&out.text)?;
+    output.inline_datum_cbor = match &out.inline_datum {
+        None => None,
+        Some(Datum::Value(text)) => Some(script_data::from_value(text)?),
+        Some(Datum::File(path)) => Some(script_data::from_json_file(path)?),
+    };
+    output.script_ref = out
+        .reference_script_file
+        .as_ref()
+        .map(|path| Script::read(path))
+        .transpose()?;
+    Ok(output)
 }
 
 /// Load a Conway proposal file (text envelope) and return the raw CBOR bytes.
@@ -573,6 +583,58 @@ fn build_witness_set_cbor(
     buf
 }
 
+/// An output as it is in the transaction body.
+fn encode_output(output: &ParsedTxOutput) -> Result<Vec<u8>> {
+    let mut encoded = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut encoded);
+    let value = dugite_serialization::encode_value(&output_value(output)?);
+    let addr_bytes = payment_address("--tx-out", &output.address)?.to_bytes();
+
+    let needs_map_format = output.inline_datum_cbor.is_some() || output.script_ref.is_some();
+
+    if needs_map_format {
+        // Post-Alonzo map format: {0: address, 1: value, ?2: datum_option, ?3: script_ref}
+        let mut map_count = 2u64; // 0: address, 1: value (always present)
+        if output.inline_datum_cbor.is_some() {
+            map_count += 1;
+        }
+        if output.script_ref.is_some() {
+            map_count += 1;
+        }
+        enc.map(map_count)?;
+
+        // Key 0: address
+        enc.u32(0)?;
+        enc.bytes(&addr_bytes)?;
+
+        // Key 1: value
+        enc.u32(1)?;
+        enc.writer_mut().extend_from_slice(&value);
+
+        // Key 2: inline datum — [1, #6.24(datum_cbor)]
+        if let Some(ref datum_cbor) = output.inline_datum_cbor {
+            enc.u32(2)?;
+            enc.array(2)?;
+            enc.u64(1)?; // 1 = inline datum (0 would be datum hash)
+            enc.tag(minicbor::data::Tag::new(24))?;
+            enc.bytes(datum_cbor)?;
+        }
+
+        // Key 3: script_ref — #6.24([script_type, script])
+        if let Some(ref script) = output.script_ref {
+            enc.u32(3)?;
+            enc.tag(minicbor::data::Tag::new(24))?;
+            enc.bytes(&script.reference_cbor())?;
+        }
+    } else {
+        // [address, value]
+        enc.array(2)?;
+        enc.bytes(&addr_bytes)?;
+        enc.writer_mut().extend_from_slice(&value);
+    }
+    Ok(encoded)
+}
+
 /// Build a CBOR transaction body, byte for byte as cardano-cli 11.7 does.
 ///
 /// Keys are written in the ledger encoder's order, not numerically:
@@ -667,54 +729,7 @@ fn build_tx_body_cbor(
     enc.u32(1)?;
     let mut encoded_outputs = Vec::with_capacity(outputs.len());
     for output in outputs {
-        let mut encoded = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut encoded);
-        let value = dugite_serialization::encode_value(&output_value(output)?);
-        let addr_bytes = payment_address("--tx-out", &output.address)?.to_bytes();
-
-        let needs_map_format = output.inline_datum_cbor.is_some() || output.script_ref.is_some();
-
-        if needs_map_format {
-            // Post-Alonzo map format: {0: address, 1: value, ?2: datum_option, ?3: script_ref}
-            let mut map_count = 2u64; // 0: address, 1: value (always present)
-            if output.inline_datum_cbor.is_some() {
-                map_count += 1;
-            }
-            if output.script_ref.is_some() {
-                map_count += 1;
-            }
-            enc.map(map_count)?;
-
-            // Key 0: address
-            enc.u32(0)?;
-            enc.bytes(&addr_bytes)?;
-
-            // Key 1: value
-            enc.u32(1)?;
-            enc.writer_mut().extend_from_slice(&value);
-
-            // Key 2: inline datum — [1, #6.24(datum_cbor)]
-            if let Some(ref datum_cbor) = output.inline_datum_cbor {
-                enc.u32(2)?;
-                enc.array(2)?;
-                enc.u64(1)?; // 1 = inline datum (0 would be datum hash)
-                enc.tag(minicbor::data::Tag::new(24))?;
-                enc.bytes(datum_cbor)?;
-            }
-
-            // Key 3: script_ref — #6.24([script_type, script])
-            if let Some(ref script) = output.script_ref {
-                enc.u32(3)?;
-                enc.tag(minicbor::data::Tag::new(24))?;
-                enc.bytes(&script.reference_cbor())?;
-            }
-        } else {
-            // [address, value]
-            enc.array(2)?;
-            enc.bytes(&addr_bytes)?;
-            enc.writer_mut().extend_from_slice(&value);
-        }
-        encoded_outputs.push(encoded);
+        encoded_outputs.push(encode_output(output)?);
     }
     write_var_len_list(enc.writer_mut(), &encoded_outputs);
 
@@ -1440,76 +1455,20 @@ pub(crate) fn estimate_fee(
     min_fee_a * estimated_size + min_fee_b
 }
 
-/// Compute a change output to balance the transaction.
-///
-/// Compute the minimum lovelace required for a UTxO output that carries the
-/// given native tokens.
-///
-/// The Babbage/Conway formula is:
-/// ```text
-/// min_ada = max(1_000_000, coins_per_utxo_byte * (output_size_bytes + 160))
-/// ```
-///
-/// `output_size_bytes` is a conservative estimate of the serialised output
-/// size derived from the token bundle contents:
-/// - 8 bytes overhead for the CBOR array wrapper and coin field
-/// - 28 bytes per policy ID
-/// - 1 byte CBOR map entry overhead per policy
-/// - length of asset name bytes per asset
-/// - 8 bytes per asset for the quantity
-/// - 1 byte CBOR overhead per asset entry
-///
-/// 160 is the constant overhead used by the Haskell implementation to account
-/// for the key/value UTxO entry overhead in the ledger state.
-pub(crate) fn min_ada_for_output(
-    tokens: &[(String, String, u64)],
-    inline_datum_cbor_len: usize,
-    script_ref_len: usize,
-    coins_per_utxo_byte: u64,
-) -> u64 {
-    // Estimate the serialised byte size of the value field.
-    //
-    // When there are no tokens the output is a plain coin output; the minimum
-    // is then the flat 1 ADA floor (no formula needed, just the floor).
-    let output_size_bytes: u64 =
-        if tokens.is_empty() && inline_datum_cbor_len == 0 && script_ref_len == 0 {
-            0
-        } else {
-            // Base: CBOR array(2) header (1 byte) + coin u64 (up to 9 bytes)
-            let mut size: u64 = 10;
-            // Group tokens by policy to mirror the actual CBOR grouping
-            let mut policy_map: HashMap<&str, Vec<&str>> = HashMap::new();
-            for (policy, asset_name, _) in tokens {
-                policy_map
-                    .entry(policy.as_str())
-                    .or_default()
-                    .push(asset_name.as_str());
-            }
-            for (policy_hex, assets) in &policy_map {
-                // 28-byte policy ID bytes + 1-byte CBOR header
-                size += 29;
-                // Policy-ID hex length is always 56 chars → 28 bytes; ignore hex_len / 2
-                let _ = policy_hex;
-                // Per-asset: name bytes + 1-byte header + 8-byte quantity + 1 overhead
-                for asset_name_hex in assets {
-                    size += (asset_name_hex.len() as u64) / 2 + 10;
-                }
-            }
-            // Add inline datum size (CBOR key + array header + tag24 + bytes wrapper ≈ 12 bytes overhead)
-            if inline_datum_cbor_len > 0 {
-                size += inline_datum_cbor_len as u64 + 12;
-            }
-            // Add script reference size (CBOR key + tag24 + inner array + type + bytes ≈ 12 bytes overhead)
-            if script_ref_len > 0 {
-                size += script_ref_len as u64 + 12;
-            }
-            size
-        };
-
-    const LEDGER_KEY_OVERHEAD: u64 = 160;
-    const FLAT_MIN: u64 = 1_000_000;
-    let formula = coins_per_utxo_byte.saturating_mul(output_size_bytes + LEDGER_KEY_OVERHEAD);
-    formula.max(FLAT_MIN)
+/// The least lovelace that `output` can have: the ledger's `setMinCoinTxOut`, `(160 + size of the
+/// output) * coins_per_utxo_byte`. The lovelace is part of the output, so of its size.
+fn min_lovelace(output: &ParsedTxOutput, coins_per_utxo_byte: u64) -> Result<u64> {
+    let mut output = output.clone();
+    loop {
+        let size = 160 + encode_output(&output)?.len() as u64;
+        let min = size
+            .checked_mul(coins_per_utxo_byte)
+            .context("the minimum lovelace is too large")?;
+        if min == output.lovelace {
+            return Ok(min);
+        }
+        output.lovelace = min;
+    }
 }
 
 /// Build the change output for auto-balance mode.
@@ -1535,7 +1494,7 @@ pub(crate) fn min_ada_for_output(
 /// (from inputs plus mints), which is an error.
 ///
 /// The minimum lovelace required to carry the token change bundle is checked
-/// with [`min_ada_for_output`].  If there is insufficient lovelace, an error
+/// with [`min_lovelace`].  If there is insufficient lovelace, an error
 /// is returned with a clear description of the shortfall.
 ///
 /// Returns `Some(output)` when there is spendable change, or `None` when the
@@ -1636,18 +1595,27 @@ pub(crate) fn calculate_change(
     token_change.sort();
 
     // ── Minimum-ADA check ──────────────────────────────────────────────────
-    let min_ada = min_ada_for_output(&token_change, 0, 0, coins_per_utxo_byte);
-
-    if lovelace_change < min_ada && !token_change.is_empty() {
-        bail!(
-            "Insufficient ADA for token-carrying change output: need at least {min_ada} lovelace \
-             to cover the token bundle, but only {lovelace_change} lovelace is available as change. \
-             Add more ADA to your inputs or reduce the number of native tokens."
-        );
+    let change = ParsedTxOutput {
+        address: change_address.to_string(),
+        lovelace: lovelace_change,
+        tokens: token_change,
+        inline_datum_cbor: None,
+        script_ref: None,
+    };
+    if !change.tokens.is_empty() {
+        let min_ada = min_lovelace(&change, coins_per_utxo_byte)?;
+        if lovelace_change < min_ada {
+            bail!(
+                "Insufficient ADA for token-carrying change output: need at least {min_ada} \
+                 lovelace to cover the token bundle, but only {lovelace_change} lovelace is \
+                 available as change. Add more ADA to your inputs or reduce the number of native \
+                 tokens."
+            );
+        }
     }
 
     // When there are no tokens, apply the plain 1 ADA dust floor.
-    if token_change.is_empty() {
+    if change.tokens.is_empty() {
         const MIN_UTXO_LOVELACE: u64 = 1_000_000;
         if lovelace_change < MIN_UTXO_LOVELACE {
             // Change is dust — leave it as an implicit fee contribution.
@@ -1656,17 +1624,11 @@ pub(crate) fn calculate_change(
     }
 
     // No change at all (zero lovelace, no tokens) — no output needed.
-    if lovelace_change == 0 && token_change.is_empty() {
+    if lovelace_change == 0 && change.tokens.is_empty() {
         return Ok(None);
     }
 
-    Ok(Some(ParsedTxOutput {
-        address: change_address.to_string(),
-        lovelace: lovelace_change,
-        tokens: token_change,
-        inline_datum_cbor: None,
-        script_ref: None,
-    }))
+    Ok(Some(change))
 }
 
 /// Decode the raw UTxO MsgResult payload from a `GetUTxOByTxIn` response and
@@ -1805,24 +1767,8 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .iter()
         .map(|tx_in| parse_tx_input(&tx_in.text))
         .collect::<Result<_>>()?;
-    let mut outputs: Vec<ParsedTxOutput> = tx_outs
-        .0
-        .iter()
-        .map(|out| {
-            let mut output = parse_tx_output(&out.text)?;
-            output.inline_datum_cbor = match &out.inline_datum {
-                None => None,
-                Some(Datum::Value(text)) => Some(script_data::from_value(text)?),
-                Some(Datum::File(path)) => Some(script_data::from_json_file(path)?),
-            };
-            output.script_ref = out
-                .reference_script_file
-                .as_ref()
-                .map(|path| Script::read(path))
-                .transpose()?;
-            Ok(output)
-        })
-        .collect::<Result<_>>()?;
+    let mut outputs: Vec<ParsedTxOutput> =
+        tx_outs.0.iter().map(read_output).collect::<Result<_>>()?;
 
     let collateral_inputs: Vec<(Hash32, u32)> = tx_in_collateral
         .iter()
@@ -2434,33 +2380,18 @@ impl TransactionCmd {
                 protocol_params_file,
                 tx_out,
             } => {
-                // Parse the protocol params JSON to extract coinsPerUTxOByte.
-                // cardano-cli 10.x uses "coinsPerUTxOByte"; older versions used
-                // "utxoCostPerByte" or "minUTxOValue".
-                let pp_content = std::fs::read_to_string(&protocol_params_file)?;
-                let pp: serde_json::Value = serde_json::from_str(&pp_content)?;
-
-                let coins_per_utxo_byte = pp["coinsPerUTxOByte"]
+                let [out] = &tx_out.0[..] else {
+                    bail!("give one --tx-out");
+                };
+                let parameters: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&protocol_params_file)?)?;
+                let coins_per_utxo_byte = parameters["utxoCostPerByte"]
                     .as_u64()
-                    .or_else(|| pp["utxoCostPerByte"].as_u64())
-                    .or_else(|| pp["minUTxOValue"].as_u64())
-                    .unwrap_or(4_310); // current mainnet/preview default
-
-                // Parse the --tx-out value spec to extract any native tokens.
-                // We reuse parse_tx_output() which handles both ADA-only and
-                // multi-asset formats.
-                let parsed = parse_tx_output(&tx_out)?;
+                    .context("the protocol parameters have no number \"utxoCostPerByte\"")?;
+                let output = read_output(out)?;
                 // cardano-cli takes no Byron address here.
-                shelley_payment_address("--tx-out", &parsed.address)?;
-
-                // Compute minimum ADA using the Babbage/Conway formula via the
-                // shared helper function.
-                let min_ada = min_ada_for_output(&parsed.tokens, 0, 0, coins_per_utxo_byte);
-
-                // cardano-cli output format: a JSON object with a "lovelace" key
-                // matching `cardano-cli transaction calculate-min-required-utxo`.
-                let out = serde_json::json!({ "lovelace": min_ada });
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                shelley_payment_address("--tx-out", &output.address)?;
+                println!("Coin {}", min_lovelace(&output, coins_per_utxo_byte)?);
                 Ok(())
             }
             TxSubcommand::View { tx_file } => {
@@ -3382,7 +3313,7 @@ mod tests {
             10_000_000, // total inputs
             9_800_000,  // total outputs
             200_000,    // fee
-            "addr_test1abc",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &inp,
             &out,
             &[], // no mint
@@ -3403,7 +3334,7 @@ mod tests {
             10_000_000, // total inputs
             9_700_000,  // total outputs
             299_999,    // fee  → change = 1 lovelace (dust)
-            "addr_test1abc",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &inp,
             &out,
             &[], // no mint
@@ -3421,7 +3352,7 @@ mod tests {
             11_000_000, // total inputs
             9_800_000,  // total outputs
             200_000,    // fee  → change = 1_000_000 = 1 ADA
-            "addr_test1abc",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &inp,
             &out,
             &[], // no mint
@@ -3431,7 +3362,10 @@ mod tests {
         assert!(result.is_some());
         let output = result.unwrap();
         assert_eq!(output.lovelace, 1_000_000);
-        assert_eq!(output.address, "addr_test1abc");
+        assert_eq!(
+            output.address,
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe"
+        );
         assert!(output.tokens.is_empty());
     }
 
@@ -3443,7 +3377,7 @@ mod tests {
             100_000_000_000, // 100k ADA input
             1_000_000,       // 1 ADA payment
             170_000,         // fee
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &inp,
             &out,
             &[], // no mint
@@ -3463,7 +3397,7 @@ mod tests {
             5_000_000, // 5 ADA input
             5_000_000, // 5 ADA output (no room for fee)
             200_000,   // fee
-            "addr_test1abc",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &inp,
             &out,
             &[], // no mint
@@ -3554,7 +3488,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &[], // no mint
@@ -3576,53 +3510,10 @@ mod tests {
     }
 
     #[test]
-    fn test_change_min_ada_with_tokens() {
-        // Verify min_ada_for_output returns at least 1 ADA for token bundles
-        // and scales with the number of tokens.
-
-        // ADA-only output → always 1 ADA floor.
-        assert_eq!(min_ada_for_output(&[], 0, 0, 4_310), 1_000_000);
-
-        // Single-token output: formula should exceed 1 ADA.
-        let tokens_one: Vec<(String, String, u64)> = vec![(
-            "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef7".to_string(),
-            "484f534b59".to_string(),
-            100,
-        )];
-        let min_one = min_ada_for_output(&tokens_one, 0, 0, 4_310);
-        // size = 10 (base) + 29 (policy) + (5/2=2 + 10) = 51 bytes → formula = 4310*(51+160) = 909_410 → below 1M floor → 1_000_000
-        assert!(
-            min_one >= 1_000_000,
-            "min ADA for token output must be at least 1 ADA, got {min_one}"
-        );
-
-        // Many tokens: the formula result should grow and eventually exceed the 1 ADA floor.
-        let mut many_tokens: Vec<(String, String, u64)> = Vec::new();
-        for i in 0..10u8 {
-            many_tokens.push((
-                format!("{:056x}", i), // 28-byte policy
-                format!("{:016x}", i), // 8-byte asset name
-                u64::from(i) + 1,
-            ));
-        }
-        let min_many = min_ada_for_output(&many_tokens, 0, 0, 4_310);
-        assert!(
-            min_many >= 1_000_000,
-            "multi-token min ADA must be at least 1 ADA, got {min_many}"
-        );
-        // With 10 tokens across 10 policies the formula should clearly beat 1 ADA.
-        // 10 policies × (29 + 8/2 + 10) bytes each ≈ 430 bytes → 4310*(430+160) ≈ 2.5M
-        assert!(
-            min_many > 1_000_000,
-            "with many tokens min ADA should exceed the flat 1 ADA floor, got {min_many}"
-        );
-    }
-
-    #[test]
     fn test_insufficient_ada_for_token_change() {
         // Input UTxO: 2 ADA + tokens.
         // Explicit output consumes 1.8 ADA → only 0.2 ADA available as change.
-        // But the token change output requires at least 1 ADA → must error.
+        // But the token change output requires more → must error.
 
         // 28-byte policy ID (56 hex chars), 5-byte asset name ("HOSKY")
         let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
@@ -3635,12 +3526,12 @@ mod tests {
         let output_tokens: MultiAssetMap = HashMap::new();
 
         // 2_000_000 - 1_800_000 - 100_000 = 100_000 lovelace change
-        // min_ada for a token output is at least 1_000_000 → error
+        // the change output with its tokens needs more → error
         let err = calculate_change(
             2_000_000,
             1_800_000,
             100_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &[], // no mint
@@ -3690,7 +3581,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -3732,7 +3623,7 @@ mod tests {
             10_000_000,
             7_000_000, // explicit outputs include 2 ADA for token UTxO + 5 ADA payment
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -3751,8 +3642,8 @@ mod tests {
         // Mint two different policies; neither sent to explicit outputs.
         // Both should appear in the consolidated change output.
 
-        let policy_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let policy_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let policy_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let policy_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let asset_hex = "4100"; // "A"
 
         let input_tokens: MultiAssetMap = HashMap::new();
@@ -3766,7 +3657,7 @@ mod tests {
             10_000_000,
             2_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -3808,7 +3699,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -3843,7 +3734,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -3878,7 +3769,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &[], // no mint
@@ -3916,7 +3807,7 @@ mod tests {
             10_000_000,
             5_000_000,
             170_000,
-            "addr_test1change",
+            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
             &input_tokens,
             &output_tokens,
             &mint,
@@ -4433,74 +4324,6 @@ mod tests {
         );
     }
 
-    // ── calculate-min-required-utxo: min_ada_for_output ──────────────────────
-
-    #[test]
-    fn test_min_ada_for_output_no_tokens() {
-        // ADA-only output: formula is max(1_000_000, coins_per_utxo_byte * (0 + 160)).
-        // With the current mainnet/preview default of 4_310:
-        //   4_310 * 160 = 689_600 < 1_000_000 → floor at 1 ADA.
-        let result = min_ada_for_output(&[], 0, 0, 4_310);
-        assert_eq!(result, 1_000_000, "ADA-only output must floor at 1 ADA");
-    }
-
-    #[test]
-    fn test_min_ada_for_output_single_native_token() {
-        // One native token raises the required ADA above the 1 ADA floor.
-        // The exact value depends on the size estimate; just verify it exceeds 1 ADA.
-        let tokens = vec![(
-            "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".to_string(),
-            "".to_string(),
-            1_000u64,
-        )];
-        let result = min_ada_for_output(&tokens, 0, 0, 4_310);
-        assert!(
-            result >= 1_000_000,
-            "min ADA with tokens must be at least 1 ADA, got {result}"
-        );
-    }
-
-    #[test]
-    fn test_min_ada_for_output_coins_per_utxo_byte_zero() {
-        // If coinsPerUTxOByte is 0 (pathological), the formula is 0 but the
-        // floor at 1 ADA still applies.
-        let result = min_ada_for_output(&[], 0, 0, 0);
-        assert_eq!(
-            result, 1_000_000,
-            "floor must hold even for zero cost param"
-        );
-    }
-
-    #[test]
-    fn test_min_ada_for_output_multiple_policies() {
-        // Multiple policies should cost more than one policy.
-        let one_policy = vec![(
-            "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".to_string(),
-            "token1".to_string(),
-            1u64,
-        )];
-        let two_policies = vec![
-            (
-                "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4".to_string(),
-                "token1".to_string(),
-                1u64,
-            ),
-            (
-                "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5".to_string(),
-                "token2".to_string(),
-                1u64,
-            ),
-        ];
-        let single = min_ada_for_output(&one_policy, 0, 0, 4_310);
-        let multi = min_ada_for_output(&two_policies, 0, 0, 4_310);
-        assert!(
-            multi >= single,
-            "two policies must require at least as much ADA as one"
-        );
-    }
-
-    // ── Tests for new CIP-31/32/33 and governance flags ─────────────────────
-
     #[test]
     fn test_build_tx_body_with_reference_inputs() {
         let inputs = vec![(Hash32::from_bytes([0xab; 32]), 0)];
@@ -4813,20 +4636,6 @@ mod tests {
         assert!(keys.contains(&2), "must have fee");
         assert!(keys.contains(&3), "must have ttl");
         assert!(keys.contains(&18), "must have reference_inputs");
-    }
-
-    #[test]
-    fn test_min_ada_for_output_with_datum_and_script() {
-        // Output with inline datum and script ref requires more min-ADA
-        let base = min_ada_for_output(&[], 0, 0, 4_310);
-        let with_datum = min_ada_for_output(&[], 100, 0, 4_310);
-        let with_script = min_ada_for_output(&[], 0, 200, 4_310);
-        let with_both = min_ada_for_output(&[], 100, 200, 4_310);
-
-        assert!(with_datum > base, "datum should increase min-ADA");
-        assert!(with_script > base, "script ref should increase min-ADA");
-        assert!(with_both > with_datum, "both should exceed datum-only");
-        assert!(with_both > with_script, "both should exceed script-only");
     }
 
     // ── parse_execution_units: edge cases not yet covered ────────────────────

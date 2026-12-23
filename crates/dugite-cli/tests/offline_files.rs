@@ -224,3 +224,38 @@ fn pool_metadata_is_checked_as_in_cardano_cli() {
         assert_eq!(ours, document[1].as_str(), "{text}");
     }
 }
+
+#[test]
+fn the_minimum_of_an_output_is_that_of_cardano_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = recorded();
+    let mut parameters = recorded["min_utxo_parameters"].clone();
+    std::fs::write(dir.path().join("pp"), parameters.to_string()).unwrap();
+    let command = [
+        "transaction",
+        "calculate-min-required-utxo",
+        "--protocol-params-file",
+        "pp",
+    ];
+    let outputs = recorded["min_utxo"].as_array().unwrap();
+    assert_eq!(outputs.len(), 7);
+    let mut args = Vec::new();
+    for output in outputs {
+        args = [&command[..], &["--tx-out"]].concat();
+        args.extend(
+            output[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        );
+        let ours = run(dir.path(), &args).unwrap();
+        assert_eq!(ours.trim_end(), output[1].as_str().unwrap(), "{args:?}");
+    }
+    parameters
+        .as_object_mut()
+        .unwrap()
+        .remove("utxoCostPerByte");
+    std::fs::write(dir.path().join("pp"), parameters.to_string()).unwrap();
+    assert_eq!(run(dir.path(), &args), None, "without utxoCostPerByte");
+}

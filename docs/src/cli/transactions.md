@@ -266,18 +266,18 @@ dugite-cli query protocol-parameters \
 
 ## Calculate Minimum Required UTxO
 
-Compute the minimum lovelace required for a transaction output to satisfy the `minUTxOValue` protocol parameter:
+Compute the minimum lovelace required for a transaction output to satisfy the ledger, `(160 + size of the output) * utxoCostPerByte`. The lovelace in `--tx-out` does not count:
 
 ```bash
 dugite-cli transaction calculate-min-required-utxo \
   --protocol-params-file protocol-params.json \
-  --tx-out "addr_test1qz...+0+100 policy1.asset1"
+  --tx-out "addr_test1qz...+0+1 policy1"
 ```
 
 Output:
 
 ```
-Minimum required lovelace: 1724100
+Coin 1120600
 ```
 
 This is particularly useful when constructing outputs that carry native tokens, since the minimum lovelace depends on the byte-size of the value bundle (number of policy IDs, asset names, and quantities).
