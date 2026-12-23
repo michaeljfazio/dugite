@@ -92,7 +92,7 @@ general-purpose on-disk data structure with no Cardano-specific knowledge.
 
 ### Zero-Warning Policy
 
-All code must compile with `RUSTFLAGS="-D warnings"` and pass `cargo clippy --all-targets -- -D warnings`. This is enforced by CI.
+All code must compile with `RUSTFLAGS="-D warnings"` and pass `cargo clippy --workspace --all-targets -- -D warnings`. This is enforced by CI.
 
 ### Wire-Format Compatibility
 

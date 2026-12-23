@@ -189,3 +189,59 @@ fn the_audit_fails_on_what_deny_warnings_leaves_open() {
         assert_exit(&audit("Scanning\n", 0, report), false, "unreadable report");
     }
 }
+
+/// Without `--workspace` cargo takes the default members only, which leaves out
+/// `xtask`: its clippy lints, and every member's doc tests, went unchecked.
+#[test]
+fn every_workspace_wide_cargo_command_covers_every_member() {
+    const WIDE: [&str; 4] = [
+        "cargo build",
+        "cargo clippy",
+        "cargo test",
+        "cargo nextest run",
+    ];
+    // What names its own targets is not meant to cover the workspace.
+    const NARROW: [&str; 4] = [" -p ", "--manifest-path", "--bin ", " -p\""];
+
+    let mut seen = Vec::new();
+    for file in [
+        ".github/workflows/ci.yml",
+        "scripts/ci/clippy-sarif.sh",
+        ".githooks/pre-commit",
+        "justfile",
+    ] {
+        let text = std::fs::read_to_string(repo_root().join(file)).expect(file);
+        let joined = text.replace("\\\n", " ");
+        for line in joined.lines() {
+            let line = line.trim().trim_start_matches("run: ");
+            let Some(command) = WIDE.iter().find(|c| line.starts_with(**c)) else {
+                continue;
+            };
+            if NARROW.iter().any(|n| line.contains(n)) {
+                continue;
+            }
+            assert!(line.contains("--workspace"), "{file}: {line}");
+            seen.push((file, *command));
+        }
+    }
+    for expected in [
+        (".github/workflows/ci.yml", "cargo build"),
+        (".github/workflows/ci.yml", "cargo clippy"),
+        (".github/workflows/ci.yml", "cargo nextest run"),
+        (".github/workflows/ci.yml", "cargo test"),
+        ("scripts/ci/clippy-sarif.sh", "cargo clippy"),
+        (".githooks/pre-commit", "cargo build"),
+        ("justfile", "cargo build"),
+        ("justfile", "cargo clippy"),
+        ("justfile", "cargo nextest run"),
+        ("justfile", "cargo test"),
+    ] {
+        assert!(seen.contains(&expected), "no {expected:?} was checked");
+    }
+
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("ci.yml");
+    assert!(
+        ci.contains("cargo test --workspace --doc"),
+        "CI must run the doc tests, which nextest does not"
+    );
+}

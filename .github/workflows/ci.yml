@@ -79,7 +79,7 @@ jobs:
           cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
 
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --workspace --all-targets
 
       - name: Guard against pallas-network re-entry
         run: |
@@ -90,10 +90,10 @@ jobs:
           fi
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # The fuzz crate declares `[workspace] members = ["."]`, so it is NOT
-      # part of the main workspace and `cargo build --all-targets` above never
+      # part of the main workspace and `cargo build --workspace` above never
       # compiles it. Without this guard a crate API change silently breaks a
       # fuzz target and the only signal is a nightly job failing to build —
       # which is how 11 targets sat unnoticed for 2.5 months (#971).
@@ -142,6 +142,10 @@ jobs:
         env:
           DUGITE_CBOR_DATASET_REQUIRE: "1"
         run: cargo nextest run --workspace --profile ci
+
+      # nextest runs no doc tests, and no other step does.
+      - name: Doc tests
+        run: cargo test --workspace --doc
 
       - name: Upload test results to Codecov
         if: ${{ !cancelled() }}

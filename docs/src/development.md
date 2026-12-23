@@ -13,10 +13,10 @@ Recipe arguments are **positional**, not named: `just submit-txs 100`, not `just
 just check
 
 # Individual gates
-just build                  # cargo build --release --all-targets
+just build                  # cargo build --release --workspace --all-targets
 just test                   # cargo nextest run --workspace
-just test-doc               # cargo test --doc
-just clippy                 # cargo clippy --all-targets -- -D warnings
+just test-doc               # cargo test --workspace --doc
+just clippy                 # cargo clippy --workspace --all-targets -- -D warnings
 just fmt-check              # cargo fmt --all -- --check
 just fmt                    # apply rustfmt
 
@@ -97,8 +97,8 @@ Most scripts `cd "$(dirname "$0")/../.."` before doing work, so they resolve `./
 
 ## Hard requirements
 
-- **Zero warnings** — `cargo clippy --all-targets -- -D warnings` (also run by `just clippy` and `just check`)
+- **Zero warnings** — `cargo clippy --workspace --all-targets -- -D warnings` (also run by `just clippy` and `just check`)
 - **Formatted** — `cargo fmt --all -- --check` (`just fmt-check`)
-- **All tests pass** — `cargo nextest run --workspace` and `cargo test --doc` (`just test`, `just test-doc`)
+- **All tests pass** — `cargo nextest run --workspace` and `cargo test --workspace --doc` (`just test`, `just test-doc`)
 - **CI green** before merging
 - **Focused commits** — stage explicit filenames; the pre-commit hook warns if staged paths span more than two crates (set `DUGITE_PRECOMMIT_STRICT=1` to make this fatal)
