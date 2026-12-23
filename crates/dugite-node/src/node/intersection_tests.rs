@@ -786,6 +786,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         ("no_more_intersection", 1),
         ("rolled_back_past_intersection", 7),
         ("own_chain_stalled", 0),
+        ("refused_unproven", 0),
     ] {
         let line =
             format!("dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n");
@@ -803,6 +804,7 @@ fn every_end_of_a_session_is_counted() {
         NoMoreIntersection,
         RolledBackPastIntersection,
         OwnChainStalled,
+        RefusedUnproven,
     ];
     let metrics = crate::metrics::NodeMetrics::new();
     for (n, end) in ends.into_iter().enumerate() {
@@ -1081,14 +1083,14 @@ async fn two_nodes_that_start_at_genesis_follow_each_other() {
     }
 }
 
-/// The ledger snapshot of an import is ahead of the imported blocks. The offer is
-/// the tip of the store, so the peer sends the missing blocks. They are stored,
-/// and the ledger, which has them, does not apply them again; it goes on with the
-/// first block after its own tip.
+/// A ledger ahead of the store, as no start leaves it, and with the header state of its own
+/// tip only. The offer is the tip of the store, so the peer sends headers that nothing can
+/// judge. None is taken in unjudged, and the peer is not at fault. That the session ends
+/// after 300 s: `a_wait_for_our_own_state_ends_when_our_chain_stands_still`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_behind_the_ledger_is_filled_from_the_network() {
+async fn nothing_is_taken_unjudged_into_a_store_behind_the_ledger() {
     const LEDGER: usize = 6;
-    for (immutable, stored) in [(3, 3), (0, 3), (0, 0)] {
+    for stored in [3, 0] {
         let (mut a, mut b) = (Side::new().await, Side::new().await);
         let mut chain = Vec::new();
         let mut tip = (0, Hash32::ZERO);
@@ -1102,18 +1104,13 @@ async fn a_store_behind_the_ledger_is_filled_from_the_network() {
         }
         let ledger_tip = point(chain[LEDGER - 1].1);
         assert_eq!(a.tips().await, both(ledger_tip.clone()), "test setup");
+        let restarted = super::header_wait_tests::restarted_ledger(&a.h).await;
+        a.h.node.header_shadow.publish(&restarted);
 
         // A store that ends at block `stored`.
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
-        let old = &chain[..immutable];
-        let batch: Vec<_> = old
-            .iter()
-            .zip(0..)
-            .map(|((cbor, (slot, h), _), n)| (SlotNo(*slot), h, BlockNo(n), cbor.as_slice(), false))
-            .collect();
-        db.put_blocks_batch(&batch).unwrap();
-        for (n, (cbor, (slot, h), prev)) in chain.iter().enumerate().take(stored).skip(immutable) {
+        for (n, (cbor, (slot, h), prev)) in chain.iter().enumerate().take(stored) {
             db.add_block(*h, SlotNo(*slot), BlockNo(n as u64), *prev, cbor.clone())
                 .unwrap();
         }
@@ -1127,14 +1124,23 @@ async fn a_store_behind_the_ledger_is_filled_from_the_network() {
             .write()
             .await
             .rollback_to(&store_tip);
-        assert_eq!(a.tips().await, [ledger_tip, store_tip], "test setup");
+        let tips = [ledger_tip, store_tip];
+        assert_eq!(a.tips().await, tips, "test setup");
 
         let (to_b, _) = connect(&mut a, &mut b).await;
-        until_at(&mut a, &mut b, tip).await;
-        assert_eq!(a.blocks_applied().await, 9, "each block once");
-        for (_, (_, h), _) in &chain {
-            assert!(a.h.node.chain_db.read().await.has_block(h), "a hole");
+        let start = Instant::now();
+        while !has_candidate(&a.lc, to_b).await {
+            assert!(start.elapsed() < Duration::from_secs(20), "no session");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(a.fetched.try_recv().is_err(), "a block was fetched");
+        assert_eq!(
+            candidate_of(&a.lc, to_b).await.1,
+            0,
+            "a header was taken in"
+        );
+        assert_eq!(a.tips().await, tips);
         a.assert_follows(to_b);
     }
 }

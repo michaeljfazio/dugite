@@ -1,5 +1,7 @@
-//! The full check of every ChainSync header, run beside today's without deciding
-//! anything.
+//! The full check of every ChainSync header: `checkValid` (ouroboros-consensus 5.5.0.0
+//! `MiniProtocol/ChainSync/Client.hs` L1900-1970). A header that is refused, or cannot be
+//! judged, ends the session before it becomes part of the peer's chain. Byron's headers
+//! and those from Shelley to Alonzo go on without their signatures being verified.
 //!
 //! A peer's session follows the peer's chain with a [`PeerShadow`]: the header
 //! state after each of its headers, started from our own chain's where the two
@@ -12,16 +14,15 @@
 //! header again before it applies the block:
 //!
 //! * a header refused here whose block the ledger applies
-//!   (`dugite_header_check_false_refusals_total`): enforcing it would have cut
-//!   off an honest peer;
+//!   (`dugite_header_check_false_refusals_total`): it cost us an honest
+//!   peer;
 //! * a header accepted here whose block's header the ledger refuses
 //!   (`dugite_header_check_missed_total`);
 //! * a header state of a peer's chain that is not the ledger's own for the same
 //!   block (`dugite_header_check_state_mismatches_total`).
 //!
-//! All three must stay 0. A header that is refused is still accepted by the
-//! session: a peer can send forged headers as before. How many headers went on to
-//! be followed and fetched, and what the check had found of each, is counted in
+//! All three must stay 0. How many headers went on to be followed and fetched, and
+//! what the check had found of each, is counted in
 //! `dugite_chainsync_headers_followed_total`, by [`Finding`].
 //!
 //! # What a run has measured
@@ -70,6 +71,7 @@ use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, KnownProofs,
     Prepared, Wait,
 };
+use super::header_refusal::{class_of, ProvenEpochs, Refusal, RefusedPeers};
 use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
 use super::wire_header::WireHeader;
@@ -160,16 +162,11 @@ impl Entry {
                 let reason = self.refused.as_deref().unwrap_or_default();
                 warn!(
                     slot,
-                    hash,
-                    "Header check (not enforced): refused a header whose block the ledger \
-                     applied: {reason}"
+                    hash, "Refused a header whose block the ledger applied: {reason}"
                 );
             } else {
                 count(&metrics.header_check_missed_total, 1);
-                warn!(
-                    slot,
-                    hash, "Header check (not enforced): accepted a header the ledger refuses"
-                );
+                warn!(slot, hash, "Accepted a header the ledger refuses");
             }
         } else if agrees && !std::mem::replace(&mut self.confirmed, true) {
             count(&metrics.header_check_confirmed_total, 1);
@@ -200,7 +197,7 @@ enum Outcome {
     /// Right as far as [`prepare`] can tell.
     Check(HeaderId, SlotNo, Box<CryptoCheck>),
     Accepted,
-    Refused,
+    Refused(ConsensusError),
     /// Accepted, as before.
     Repeated,
     LeftOut(LeftOut),
@@ -242,6 +239,25 @@ impl Finding {
     ];
 }
 
+/// The verdict on a header that arrived.
+#[derive(Debug)]
+#[must_use]
+pub(crate) enum Verdict {
+    Passed,
+    Refused(Refusal),
+    LeftOut(LeftOut),
+}
+
+impl Verdict {
+    pub(crate) fn finding(&self) -> Finding {
+        match self {
+            Self::Passed => Finding::Passed,
+            Self::Refused(_) => Finding::Refused,
+            Self::LeftOut(why) => Finding::LeftOut(*why),
+        }
+    }
+}
+
 /// Why nobody knows what is to be found of a header. It ends the session that
 /// brought it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,10 +277,24 @@ struct Shared {
     verdicts: parking_lot::Mutex<Verdicts>,
     /// Locked after `verdicts`, and only while that is held.
     refused_early: parking_lot::Mutex<RefusedEarly>,
+    /// The headers a session refused, which has ended since. Locked as the one above.
+    refused_lately: parking_lot::Mutex<RefusedEarly>,
     /// The blocks after the voting deadline up to a block ([`HeaderShadow::count_votes`]).
     votes: parking_lot::Mutex<HashMap<Hash32, u64>>,
     proofs: KnownProofs,
+    trust: parking_lot::Mutex<Trust>,
     metrics: Arc<NodeMetrics>,
+}
+
+/// What our own blocks have proven of the state we judge headers by.
+#[derive(Default)]
+struct Trust {
+    /// `None` until the first ledger state is shown.
+    proven: Option<ProvenEpochs>,
+    /// The last block whose header the ledger found right. It proves its epoch once it is
+    /// applied.
+    judged: Option<(Hash32, EpochNo)>,
+    refused: RefusedPeers,
 }
 
 pub(crate) struct HeaderShadow {
@@ -277,6 +307,8 @@ pub(crate) struct HeaderShadow {
     invalid_blocks: InvalidBlocks,
     /// `None` in tests that count nothing.
     chain_db: Option<Arc<SharedChainDb>>,
+    #[cfg(test)]
+    unsigned: bool,
 }
 
 /// What gives a slot its time.
@@ -373,7 +405,7 @@ impl Shared {
             }
             Err(e) => {
                 self.refuse(peer, slot, &id, &e, entry);
-                Outcome::Refused
+                Outcome::Refused(e)
             }
         }
     }
@@ -393,8 +425,9 @@ impl Shared {
             slot = slot.0,
             hash = %id.0.to_hex(),
             era = %id.1,
-            "Header check (not enforced): would refuse the header: {reason}"
+            "Header check: refused the header: {reason}"
         );
+        self.refused_lately.lock().add(*id);
         entry.refused.get_or_insert_with(|| reason.to_string());
         entry.settle(id, &self.metrics);
     }
@@ -407,8 +440,10 @@ impl HeaderShadow {
                 own: ArcSwapOption::empty(),
                 verdicts: parking_lot::Mutex::default(),
                 refused_early: parking_lot::Mutex::default(),
+                refused_lately: parking_lot::Mutex::default(),
                 votes: parking_lot::Mutex::default(),
                 proofs: KnownProofs::default(),
+                trust: parking_lot::Mutex::default(),
                 metrics,
             }),
             permits: Arc::new(Semaphore::new(checks_at_once())),
@@ -416,7 +451,49 @@ impl HeaderShadow {
             slot_times: None,
             invalid_blocks: InvalidBlocks::default(),
             chain_db: None,
+            #[cfg(test)]
+            unsigned: false,
         }
+    }
+
+    /// For tests of what comes before and after the check, with headers that nobody
+    /// signed: one that has its place on the peer's chain passes.
+    #[cfg(test)]
+    pub(crate) fn without_signatures(mut self) -> Self {
+        self.unsigned = true;
+        self
+    }
+
+    /// Our own chain is now these blocks, the oldest first, for a test without a ledger
+    /// that has applied them. The first is the oldest whose state is known.
+    #[cfg(test)]
+    pub(crate) fn show_chain(&self, blocks: &[HeaderTip]) {
+        let own = self.shared.own.load_full().expect("a published ledger");
+        let genesis = LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        let mut history = genesis.header_history();
+        for block in blocks {
+            history.follow_byron(&own.clock, *block);
+        }
+        // Up to k blocks from genesis, and genesis itself.
+        if let Some(first) = blocks.first().filter(|first| first.block_no.0 > 1) {
+            history.trim_before(first.slot);
+        }
+        self.shared.own.store(Some(Arc::new(OwnChain {
+            clock: own.clock,
+            security_param: own.security_param,
+            history,
+            views: own.views.clone(),
+        })));
+        self.changed.send_replace(());
+    }
+
+    /// Whether the header states of our own chain go back from its tip.
+    #[cfg(test)]
+    pub(crate) fn has_history(&self) -> bool {
+        let own = self.shared.own.load_full();
+        own.is_some_and(|own| !own.history.is_empty())
     }
 
     /// The store that has the blocks before our header states.
@@ -524,6 +601,82 @@ impl HeaderShadow {
         }
     }
 
+    /// The node starts from this ledger state. Until our own blocks have proven it, a
+    /// refusal that rests on it is not held against a peer ([`ProvenEpochs`]).
+    pub(crate) fn starts_from(&self, ls: &LedgerState) {
+        *self.shared.trust.lock() = Trust {
+            proven: Some(ProvenEpochs::starting_in(ls.epoch)),
+            ..Trust::default()
+        };
+    }
+
+    /// The ledger, at the parent of this block, found its header right.
+    pub(crate) fn passed_by_ledger(&self, hash: Hash32, epoch: EpochNo) {
+        self.shared.trust.lock().judged = Some((hash, epoch));
+    }
+
+    /// Every epoch is proven, as after three epochs of blocks.
+    #[cfg(test)]
+    pub(crate) fn prove(&self) {
+        let mut proven = ProvenEpochs::starting_in(EpochNo(0));
+        (0..3).for_each(|e| proven.applied(EpochNo(e)));
+        self.shared.trust.lock().proven = Some(proven);
+    }
+
+    /// Whether a refusal that rests on our state blames the peer in this epoch.
+    #[cfg(test)]
+    pub(super) fn is_proven(&self, epoch: u64) -> bool {
+        use super::header_refusal::Blame;
+        let trust = self.shared.trust.lock();
+        trust
+            .proven
+            .is_some_and(|p| p.may_blame(EpochNo(epoch), Blame::PeerOnceProven))
+    }
+
+    /// Count and report a refused header, and find who answers for it.
+    fn refused(
+        &self,
+        peer: SocketAddr,
+        era: Era,
+        tip: HeaderTip,
+        error: ConsensusError,
+    ) -> Refusal {
+        use super::header_refusal::Blame;
+        let (reason, blame) = class_of(&error);
+        self.shared.metrics.record_header_refused(reason);
+        let own = self.shared.own.load_full();
+        let epoch = own.map(|own| own.clock.epoch_of_slot(tip.slot));
+        let (blames, suspect) = {
+            let mut trust = self.shared.trust.lock();
+            let blames = match (trust.proven, epoch) {
+                (Some(proven), Some(epoch)) => proven.may_blame(epoch, blame),
+                _ => blame == Blame::Peer,
+            };
+            let suspect = (blame == Blame::PeerOnceProven)
+                .then(|| trust.refused.add(peer.ip(), tokio::time::Instant::now()))
+                .flatten();
+            (blames, suspect)
+        };
+        warn!(
+            %peer,
+            slot = tip.slot.0,
+            hash = %tip.hash.to_hex(),
+            %era,
+            held_against_peer = blames,
+            "ChainSync: refused a header: {error}"
+        );
+        if let Some(addresses) = suspect {
+            error!(
+                addresses,
+                "Headers from several peers were refused by what our own ledger state says, \
+                 and no block has confirmed that state since. The likely cause is our state, \
+                 not the peers: if this goes on, stop the node, and import the ledger state \
+                 again or start from an earlier snapshot"
+            );
+        }
+        Refusal { error, blames }
+    }
+
     fn publish_from(&self, ls: &LedgerState, recomputed: bool) {
         let clock = HeaderClock::of(ls);
         let history = ls.header_history();
@@ -554,9 +707,24 @@ impl HeaderShadow {
             views,
         });
         self.shared.own.store(Some(Arc::clone(&own)));
+        {
+            let mut trust = self.shared.trust.lock();
+            let judged = trust.judged;
+            let proven = trust
+                .proven
+                .get_or_insert(ProvenEpochs::starting_in(ls.epoch));
+            if let Some((_, epoch)) =
+                judged.filter(|(hash, _)| applied.iter().any(|tip| tip.hash == *hash))
+            {
+                proven.applied(epoch);
+                trust.judged = None;
+                trust.refused.proven();
+            }
+        }
         self.changed.send_replace(());
         let mut verdicts = self.shared.verdicts.lock();
-        if verdicts.is_empty() {
+        let mut refused_lately = self.shared.refused_lately.lock();
+        if verdicts.is_empty() && refused_lately.0.is_empty() {
             return;
         }
         for tip in applied {
@@ -567,7 +735,16 @@ impl HeaderShadow {
             if let Some(entry) = verdicts.get_mut(&id) {
                 entry.ledger = Some(Ledger::Applied);
                 entry.settle(&id, &self.shared.metrics);
+            } else if refused_lately.0.contains(&id) {
+                count(&self.shared.metrics.header_check_false_refusals_total, 1);
+                warn!(
+                    slot = tip.slot.0,
+                    hash = %tip.hash.to_hex(),
+                    "Refused a header whose block the ledger has now applied. Its session has \
+                     ended"
+                );
             }
+            refused_lately.0.retain(|refused| *refused != id);
         }
     }
 
@@ -720,7 +897,7 @@ impl PeerShadow {
         consensus: &OuroborosPraos,
         peer: SocketAddr,
     ) -> Self {
-        // Its refusals decide nothing, and a peer can cause as many as it likes.
+        // One line a refusal, which names the peer: [`HeaderShadow::refused`].
         let mut consensus = consensus.clone();
         consensus.log_refusals_at_debug();
         Self {
@@ -753,6 +930,13 @@ impl PeerShadow {
         if let Some(own) = self.shadow.shared.own.load_full() {
             self.start_again(&own);
         }
+    }
+
+    /// Whether the peer's last point is past our ledger's tip.
+    pub(crate) fn is_ahead_of_our_ledger(&self) -> bool {
+        let own = self.shadow.shared.own.load_full();
+        let ours = own.and_then(|own| own.history.current().tip());
+        self.at.slot() > ours.map(|tip| tip.slot)
     }
 
     /// The last point of the peer's chain.
@@ -833,13 +1017,13 @@ impl PeerShadow {
         Ok(standing)
     }
 
-    /// The peer's next header, and what was found of it. The error ends the session.
+    /// The peer's next header, and the verdict on it. The error ends the session.
     pub(crate) async fn roll_forward(
         &mut self,
         arrived: &WireHeader,
         cancel: &CancellationToken,
         closed: impl Future<Output = ()>,
-    ) -> Result<Finding, Unfinished> {
+    ) -> Result<Verdict, Unfinished> {
         // The next headers of a chain are judged also when a signature in it is wrong.
         let mut signed_wrong = false;
         let outcome = match self.judge(arrived) {
@@ -851,7 +1035,7 @@ impl PeerShadow {
                     Ok(verdict) => {
                         let outcome = self.shadow.shared.record(self.peer, slot, id, verdict);
                         self.hold(id);
-                        signed_wrong = matches!(outcome, Outcome::Refused);
+                        signed_wrong = matches!(outcome, Outcome::Refused(_));
                         outcome
                     }
                     Err(why) => Outcome::Unfinished(why),
@@ -865,7 +1049,7 @@ impl PeerShadow {
         // A chain is followed past a header that is right as far as we can tell.
         let followed = match &outcome {
             Outcome::Check(..) | Outcome::Accepted | Outcome::Repeated => true,
-            Outcome::Refused => signed_wrong,
+            Outcome::Refused(_) => signed_wrong,
             Outcome::LeftOut(Byron | OlderEra) => true,
             Outcome::LeftOut(OutOfPlace | NoState | Wait) => false,
             Outcome::Unfinished(_) => false,
@@ -877,10 +1061,13 @@ impl PeerShadow {
         count(&m.header_check_received_total, 1);
         let (counter, found) = match outcome {
             Outcome::Check(..) | Outcome::Accepted => {
-                (&m.header_check_accepted_total, Ok(Finding::Passed))
+                (&m.header_check_accepted_total, Ok(Verdict::Passed))
             }
-            Outcome::Repeated => (&m.header_check_repeated_total, Ok(Finding::Passed)),
-            Outcome::Refused => (&m.header_check_refused_total, Ok(Finding::Refused)),
+            Outcome::Repeated => (&m.header_check_repeated_total, Ok(Verdict::Passed)),
+            Outcome::Refused(e) => {
+                let refusal = self.shadow.refused(self.peer, arrived.era, tip, e);
+                (&m.header_check_refused_total, Ok(Verdict::Refused(refusal)))
+            }
             Outcome::Unfinished(why) => (&m.header_check_unmeasured_unfinished_total, Err(why)),
             Outcome::LeftOut(why) => (
                 match why {
@@ -890,7 +1077,7 @@ impl PeerShadow {
                     Byron => &m.header_check_unmeasured_byron_total,
                     OlderEra => &m.header_check_unmeasured_older_era_total,
                 },
-                Ok(Finding::LeftOut(why)),
+                Ok(Verdict::LeftOut(why)),
             ),
         };
         count(counter, 1);
@@ -946,6 +1133,19 @@ impl PeerShadow {
             }
         }
 
+        #[cfg(test)]
+        if self.shadow.unsigned {
+            match &arrived.header {
+                Some(header) => {
+                    let mark = parent.mark();
+                    let entropy = extra_entropy(&own.clock, &own.views, intersection, mark, slot);
+                    chain.follow(&own.clock, era, entropy, header);
+                }
+                None => chain.follow_byron(&own.clock, tip),
+            }
+            return Outcome::Accepted;
+        }
+
         let Some(header) = &arrived.header else {
             if let Some(due) = due.filter(|due| *due != Era::Byron) {
                 return self.refuse(slot, id, wrong_era(slot, due, Era::Byron));
@@ -981,7 +1181,7 @@ impl PeerShadow {
             peer = %self.peer,
             slot = slot.0,
             ?why,
-            "Header check (not enforced): would wait for our own chain"
+            "Header check: the header would have to wait for our own chain"
         );
         Outcome::LeftOut(LeftOut::Wait)
     }
@@ -1051,8 +1251,7 @@ impl PeerShadow {
                         peer = %self.peer,
                         slot = at.slot.0,
                         hash = %at.hash.to_hex(),
-                        "Header check (not enforced): the header state of the peer's \
-                         chain is not the ledger's own"
+                        "The header state of the peer's chain is not the ledger's own"
                     );
                 }
             }

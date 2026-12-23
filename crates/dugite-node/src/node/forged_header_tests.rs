@@ -12,10 +12,7 @@
 //! (`HeaderError`), so there the forger is gone at its first header and never
 //! takes part in the density comparison.
 //!
-//! In dugite the full check does not decide yet: it runs beside the session and
-//! is counted ([`super::super::header_shadow`]). The test holds it to refusing
-//! every forged header and no honest one, and prints what the forger still
-//! achieves.
+//! So it is here ([`super::super::header_shadow`]).
 
 use super::super::era_tag_tests::{wire_block_no, Harness};
 use super::super::header_shadow::Finding;
@@ -314,6 +311,8 @@ async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
     lc.ledger_tip_slot_tx.send_replace(tip_slot);
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();
+    // The peer answers for what our ledger state says.
+    lc.header_shadow.prove();
     lc.byron_epoch_length = h.node.byron_epoch_length;
     lc.active_slots_coeff = (1, 2);
     lc
@@ -394,10 +393,11 @@ async fn start_governor(h: &Harness, lc: &mut ConnectionLifecycleManager) -> Gen
     }
 }
 
-/// Every forged header would be refused and every honest one is accepted, before
-/// our ledger has any of their blocks.
+/// A forger without a key next to an honest peer: its first header ends its session, and
+/// is not followed, fetched or compared with the honest chain. Every honest header is
+/// accepted, before our ledger has any of their blocks.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis_mode() {
+async fn a_keyless_forger_is_cut_off_and_the_honest_peer_kept_in_genesis_mode() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     h.node.consensus.set_strict_verification(true);
 
@@ -491,7 +491,7 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     let m = h.node.metrics.clone();
     eventually("every header is judged", || {
         checks(&m.header_check_accepted_total) + checks(&m.header_check_refused_total)
-            >= (honest.len() + forged.len()) as u64
+            > honest.len() as u64
     })
     .await;
 
@@ -552,7 +552,7 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
             tip.0
         ));
     }
-    eprintln!("The forger still achieves:\n{}", effects.join("\n"));
+    assert!(effects.is_empty(), "{}", effects.join("\n"));
     assert!(!failed.contains(&honest_addr), "the honest session failed");
 
     let followed: Vec<_> = Finding::ALL
@@ -562,11 +562,8 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         .collect();
     assert_eq!(
         followed,
-        [
-            ("passed", honest.len() as u64),
-            ("refused", forged_accepted as u64),
-        ],
-        "the counters tell how many forged headers went on"
+        [("passed", honest.len() as u64)],
+        "no forged header went on"
     );
 
     assert_eq!(
@@ -574,7 +571,7 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
             checks(&m.header_check_accepted_total),
             checks(&m.header_check_refused_total),
         ),
-        (honest.len() as u64, forged.len() as u64),
+        (honest.len() as u64, 1),
         "(accepted, refused)"
     );
     // The honest chain has since been applied: no header of it was refused.
@@ -584,11 +581,11 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     // Every header was judged, and the honest ones agreed with the ledger.
     assert_eq!(
         checks(&m.header_check_received_total),
-        (honest.len() + forged.len()) as u64
+        honest.len() as u64 + 1
     );
     assert_eq!(
         checks(&m.header_check_confirmed_total) + checks(&m.header_check_unconfirmed_total),
-        (honest.len() + forged.len()) as u64,
+        honest.len() as u64 + 1,
         "both sessions have ended"
     );
 }
@@ -1148,6 +1145,48 @@ async fn a_rollback_off_the_chain_is_refused_before_its_age_is_judged() {
         }
         server.abort();
         genesis.task.abort();
+    }
+}
+
+/// A signed header whose VRF key is not the pool's is refused by the stake distribution of
+/// our ledger. The peer answers for it once a block has proven that state. In both cases
+/// the session ends and the header is not followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_by_a_state_that_nothing_has_proven_blames_nobody() {
+    use super::super::sync::ChainSyncClientResult::RefusedUnproven;
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let bad = signed_block(&h, CONWAY, tip.0 + 1, 2, tip.1, |hd| hd.vrf_vkey[0] ^= 1).await;
+    let bad = served(&h, &bad);
+    for proven in [false, true] {
+        let mut lc = manager(&h, tip.0).await;
+        if !proven {
+            let ledger = h.node.ledger_state.read().await;
+            lc.header_shadow.starts_from(&ledger);
+        }
+        let addr: SocketAddr = "127.0.0.1:39881".parse().unwrap();
+        let (server, task, _cancel) = start(&mut lc, addr, tip, vec![bad.clone()]);
+        let outcome = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the session ends")
+            .unwrap();
+        assert_eq!(
+            matches!(outcome, ClientProtocolOutcome::Failed(_)),
+            proven,
+            "{outcome:?}"
+        );
+        assert_eq!(
+            lc.metrics.chainsync_sessions_ended(RefusedUnproven),
+            u64::from(!proven)
+        );
+        let queued = lc.candidate_chains.read().await;
+        assert!(
+            queued
+                .get(&addr)
+                .is_none_or(|c| c.pending_headers.is_empty()),
+            "nothing is fetched from it"
+        );
+        server.abort();
     }
 }
 

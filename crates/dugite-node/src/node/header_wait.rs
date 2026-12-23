@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use dugite_ledger::state::header_state::{HeaderClock, HeaderTip};
+use dugite_ledger::state::header_state::HeaderTip;
 use dugite_primitives::era::Era;
 use dugite_primitives::time::SlotNo;
 use dugite_storage::SharedChainDb;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -27,8 +27,7 @@ use super::connection_lifecycle::CandidateChainState;
 use super::early_header::{judge_arrival, wait_for_onset, Arrival, Waited};
 use super::header_check::Wait;
 use super::header_shadow::{PeerShadow, Standing, Unplaced};
-use super::plausible_candidate::{judge, meeting, view_of_pending};
-use crate::genesis_peer_state::PeerChainState;
+use super::plausible_candidate::view_of_pending;
 
 /// How long our own chain may stand still while a header waits for something that
 /// only we can supply. Haskell has no such wait.
@@ -36,6 +35,17 @@ pub(crate) const OWN_CHAIN_STALL: Duration = Duration::from_secs(300);
 
 /// A header that still waits is reported this often.
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a wait goes on.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// As long as it takes, as in Haskell.
+    Never,
+    /// Until our own chain has stood still for [`OWN_CHAIN_STALL`].
+    Still,
+    /// Until [`OWN_CHAIN_STALL`] after this, whatever our chain does.
+    Since(Instant),
+}
 
 /// How the wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +56,6 @@ pub(crate) enum Gate {
     Ready {
         due: Option<Era>,
     },
-    /// The header state at the peer's last point is not known, so this cannot tell.
-    NoState,
     /// `InFutureHeaderExceedsClockSkew`: more than the tolerated skew early.
     TooEarly {
         by: chrono::Duration,
@@ -55,7 +63,7 @@ pub(crate) enum Gate {
     /// `CandidateTooSparse`: the peer's chain is not better than ours, and has
     /// nothing for a whole forecast range.
     TooSparse,
-    /// Our own chain did not move for [`OWN_CHAIN_STALL`].
+    /// What only we can supply did not come in [`OWN_CHAIN_STALL`].
     Stalled,
     Cancelled,
     Closed,
@@ -125,13 +133,22 @@ pub(crate) async fn wait_for_header(
     let mut moved = started;
     let mut report = started + REPORT_EVERY;
     let mut has_begun = false;
+    let mut no_state_since = None;
     loop {
         // Before the chain is read: a change after that wakes the wait below.
         changes.borrow_and_update();
-        // Whether Haskell waits here too, for as long as it takes.
-        let (why, patient) = match peer.standing(slot) {
-            Err(Unplaced::NoState) => return Gate::NoState,
-            Err(Unplaced::NoOwnChain) => ("our ledger has no state yet", false),
+        let (why, limit) = match peer.standing(slot) {
+            // Our ledger is on its way there.
+            Err(Unplaced::NoState) if peer.is_ahead_of_our_ledger() => {
+                ("our ledger is behind the peer's last header", Limit::Still)
+            }
+            // Our chain has moved away from there, or never was there: more blocks of it
+            // are no reason to go on waiting.
+            Err(Unplaced::NoState) => (
+                "we do not have the header state at the peer's last header",
+                Limit::Since(*no_state_since.get_or_insert_with(Instant::now)),
+            ),
+            Err(Unplaced::NoOwnChain) => ("our ledger has no state yet", Limit::Still),
             Ok(standing) => {
                 let timed = has_begun
                     || match arrival(peer, &standing, slot, arrived).await {
@@ -150,31 +167,37 @@ pub(crate) async fn wait_for_header(
                     };
                 match standing.era {
                     Ok(due) if timed => return Gate::Ready { due },
-                    // The horizon of the times is at or past the forecast range.
-                    Ok(_) | Err(Wait::ForecastRange) => {
+                    // The horizon of the times is at or past the forecast range, so this is
+                    // about our own era history.
+                    Ok(_) => ("our era history has no time for the slot", Limit::Still),
+                    Err(Wait::ForecastRange) => {
                         if !better_than_ours(&standing, addr, tips).await {
                             return Gate::TooSparse;
                         }
-                        ("the slot is past the forecast range", true)
+                        ("the slot is past the forecast range", Limit::Never)
                     }
-                    Err(Wait::BeyondIntersection) => ("the slot is two epochs on", false),
+                    Err(Wait::BeyondIntersection) => ("the slot is two epochs on", Limit::Still),
                     Err(Wait::UnknownVotes(tip)) => {
                         if peer.shadow().count_votes(tip).await {
                             continue;
                         }
                         (
                             "the blocks after the voting deadline cannot be counted",
-                            false,
+                            Limit::Still,
                         )
                     }
-                    Err(Wait::NoView) => ("there is no view for the slot's epoch", false),
+                    Err(Wait::NoView) => ("there is no view for the slot's epoch", Limit::Still),
                 }
             }
         };
         debug!(%addr, slot = slot.0, why, "ChainSync: a header waits for our own chain");
         loop {
-            let end = moved + OWN_CHAIN_STALL;
-            let wake = if patient { report } else { report.min(end) };
+            let end = match limit {
+                Limit::Never => None,
+                Limit::Still => Some(moved + OWN_CHAIN_STALL),
+                Limit::Since(first) => Some(first + OWN_CHAIN_STALL),
+            };
+            let wake = end.map_or(report, |end| report.min(end));
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Gate::Cancelled,
@@ -187,7 +210,16 @@ pub(crate) async fn wait_for_header(
                 _ = tokio::time::sleep_until(wake) => {}
             }
             let at = Instant::now();
-            if !patient && at >= end {
+            if end.is_some_and(|end| at >= end) {
+                warn!(
+                    %addr,
+                    slot = slot.0,
+                    why,
+                    waited_secs = started.elapsed().as_secs(),
+                    own_chain_unchanged_secs = moved.elapsed().as_secs(),
+                    "ChainSync: a header waited too long for our own chain; ending the \
+                     session, the peer is not at fault"
+                );
                 return Gate::Stalled;
             }
             if at >= report {
@@ -201,101 +233,6 @@ pub(crate) async fn wait_for_header(
                     "ChainSync: a header still waits for our own chain"
                 );
             }
-        }
-    }
-}
-
-/// `readLedgerStateHelper` with `projectLedgerView` (`Client.hs` L1770-1885) for a
-/// peer whose header states are not known: the range is that of the last block the
-/// peer's chain and ours share, not of our own tip, which can be on another fork.
-///
-/// A header past it waits until our chain has taken over enough of the peer's, for as
-/// long as that takes. If the peer's chain is no better than ours we will never do
-/// that (`checkPreferTheirsOverOurs`): [`Gate::TooSparse`]. Our chain is the one the
-/// ledger has applied, so nothing is held against the peer while the selected chain
-/// is ahead of that. That the two chains no longer meet is for the caller to see
-/// (`CurrentChainCheck::no_longer_intersects`).
-///
-/// Ends with [`Gate::NoState`] when the header is in range: the rest is still unknown.
-///
-/// `clock` has the range, by the eras of the intersection and of the slot, `k` is the
-/// security parameter.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn wait_from_intersection(
-    peer: &PeerChainState,
-    addr: SocketAddr,
-    slot: SlotNo,
-    clock: &HeaderClock,
-    k: u64,
-    tips: &Tips,
-    mut ledger_tip: watch::Receiver<u64>,
-    cancel: &CancellationToken,
-    closed: impl Future<Output = ()>,
-) -> Gate {
-    tokio::pin!(closed);
-    let started = Instant::now();
-    loop {
-        // Before the chain is read: a change after that wakes the wait below.
-        let applied = *ledger_tip.borrow_and_update();
-        let candidate = peer.fragment_snapshot();
-        {
-            // Locked in the order of the BlockFetch workers.
-            let candidates = tips.candidates.read().await;
-            let db = tips.chain_db.read().await;
-            let tip = db.get_tip_info().map(|(slot, hash, _)| (slot, hash));
-            // Mostly the peer's chain goes on from our tip, and then the rest of our
-            // chain need not be read (as in `CurrentChainCheck::intersects`).
-            let on_theirs = tip.and_then(|(slot, hash)| {
-                let i = candidate.position(slot.0, hash.as_bytes())?;
-                Some((slot, i + 1 < candidate.entries.len()))
-            });
-            let at = match on_theirs {
-                Some((slot, _)) => Some(Some(slot)),
-                None => match meeting(&candidate, &db, k) {
-                    Ok(Some(meeting)) => Some(meeting.at.map(|(slot, _)| SlotNo(slot))),
-                    Ok(None) | Err(_) => None,
-                },
-            };
-            if let Some(at) = at {
-                if slot.0 < clock.forecast_end(at, slot) {
-                    return Gate::NoState;
-                }
-                let all_applied = tip.is_some_and(|(slot, _)| slot.0 == applied);
-                let pending = candidates.get(&addr);
-                let pending = pending.map_or(&[][..], |c| &c.pending_headers);
-                let no_better = || match on_theirs {
-                    Some((_, longer)) => !longer,
-                    None => judge(&candidate, pending, &db, k) == Ok(false),
-                };
-                if all_applied && no_better() {
-                    return Gate::TooSparse;
-                }
-            }
-        }
-        debug!(
-            %addr,
-            slot = slot.0,
-            "ChainSync: a header past the forecast range of the intersection waits"
-        );
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Gate::Cancelled,
-            _ = closed.as_mut() => return Gate::Closed,
-            changed = ledger_tip.changed() => {
-                if changed.is_err() {
-                    // The node stops, and cancels the session.
-                    cancel.cancelled().await;
-                    return Gate::Cancelled;
-                }
-            }
-            // Our selected chain can change without the ledger: look again.
-            _ = tokio::time::sleep(REPORT_EVERY) => warn!(
-                %addr,
-                slot = slot.0,
-                waited_secs = started.elapsed().as_secs(),
-                "ChainSync: a header past the forecast range of the intersection still \
-                 waits for our own chain"
-            ),
         }
     }
 }
@@ -321,10 +258,6 @@ async fn arrival(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genesis_peer_state::{FragAnchor, FragEntry, PeerStateRegistry};
-    use crate::node::connection_lifecycle::PendingHeader;
-    use crate::node::fetch_better_chain_tests::{block, Leader, US};
-    use dugite_primitives::block::Point;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::BlockNo;
 
@@ -360,288 +293,5 @@ mod tests {
                 "{theirs:?} {ours:?}"
             );
         }
-    }
-
-    /// Where the peer's chain leaves ours in these tests, and our tip.
-    const FORK: u64 = 6;
-    const OURS: u64 = 10;
-    const WINDOW: u64 = 20;
-    const K: u64 = 40;
-
-    fn hash(chain: u8, n: u64) -> [u8; 32] {
-        let mut b = [chain; 32];
-        b[24..].copy_from_slice(&n.to_be_bytes());
-        b
-    }
-
-    /// The hash of the peer's block `n`: ours up to `FORK`.
-    fn theirs_at(n: u64) -> [u8; 32] {
-        hash(u8::from(n > FORK), n)
-    }
-
-    /// Slots of a chain with `byron_epochs` epochs of 100 slots before Shelley.
-    fn clock(byron_epochs: u64) -> HeaderClock {
-        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
-        let mut ledger = dugite_ledger::LedgerState::new(params);
-        ledger.stability_window_3kf = WINDOW;
-        ledger.security_param = K;
-        ledger.byron_epoch_length = 100;
-        ledger.shelley_transition_epoch = byron_epochs;
-        HeaderClock::of(&ledger)
-    }
-
-    /// A peer's session, and our chain.
-    struct Session {
-        _dir: tempfile::TempDir,
-        peer: Arc<PeerChainState>,
-        tips: Tips,
-        clock: HeaderClock,
-    }
-
-    const ADDR: &str = "192.0.2.17:3001";
-
-    impl Session {
-        fn new(
-            dir: tempfile::TempDir,
-            db: dugite_storage::ChainDB,
-            anchor: FragAnchor,
-            theirs: impl IntoIterator<Item = FragEntry>,
-        ) -> Self {
-            let peer = PeerStateRegistry::new().register(ADDR.parse().unwrap(), anchor);
-            for entry in theirs {
-                peer.on_roll_forward(entry);
-            }
-            Self {
-                _dir: dir,
-                peer,
-                tips: Tips {
-                    chain_db: Arc::new(SharedChainDb::new(db)),
-                    candidates: Arc::default(),
-                },
-                clock: clock(0),
-            }
-        }
-
-        /// The peer's chain has our blocks up to `FORK` and its own up to `theirs`. Our
-        /// chain has the blocks 1 to `OURS`. Block `n` is in slot `n`. The candidate
-        /// starts after block `anchor`.
-        fn forked(anchor: u64, theirs: u64) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
-            for n in 1..=OURS {
-                add(&mut db, hash(0, n), n, hash(0, n - 1));
-            }
-            assert_eq!(db.get_tip_info().unwrap().0, SlotNo(OURS), "control");
-            let anchor_point = match anchor {
-                0 => FragAnchor::Origin,
-                n => FragAnchor::Point(n, theirs_at(n)),
-            };
-            let entries = (anchor + 1..=theirs).map(|n| FragEntry {
-                slot: n,
-                hash: theirs_at(n),
-                block_no: n,
-            });
-            Self::new(dir, db, anchor_point, entries)
-        }
-
-        async fn wait(
-            &self,
-            slot: u64,
-            ledger_tip: &watch::Receiver<u64>,
-            cancel: &CancellationToken,
-        ) -> Gate {
-            wait_from_intersection(
-                &self.peer,
-                ADDR.parse().unwrap(),
-                SlotNo(slot),
-                &self.clock,
-                K,
-                &self.tips,
-                ledger_tip.clone(),
-                cancel,
-                std::future::pending(),
-            )
-            .await
-        }
-
-        /// The same with a ledger that has applied all of our chain, up to slot `at`.
-        /// `None` when the header still waits after 50 s.
-        async fn gate(&self, slot: u64, at: u64) -> Option<Gate> {
-            let (_tx, rx) = watch::channel(at);
-            let cancel = CancellationToken::new();
-            let wait = self.wait(slot, &rx, &cancel);
-            tokio::time::timeout(Duration::from_secs(50), wait)
-                .await
-                .ok()
-        }
-
-        /// Our chain becomes the peer's, up to its block `theirs`.
-        async fn switch_to_theirs(&self, theirs: u64) {
-            let mut db = self.tips.chain_db.write().await;
-            let fork = Point::Specific(SlotNo(FORK), Hash32::from_bytes(theirs_at(FORK)));
-            db.rollback_to_point(&fork).unwrap();
-            for n in FORK + 1..=theirs {
-                add(&mut db, theirs_at(n), n, theirs_at(n - 1));
-            }
-            let tip = db.get_tip_info().unwrap().1;
-            assert_eq!(*tip.as_bytes(), theirs_at(theirs), "control");
-        }
-    }
-
-    fn add(db: &mut dugite_storage::ChainDB, own: [u8; 32], n: u64, parent: [u8; 32]) {
-        let parent = match n {
-            1 => Hash32::ZERO,
-            _ => Hash32::from_bytes(parent),
-        };
-        let own = Hash32::from_bytes(own);
-        db.add_block(own, SlotNo(n), BlockNo(n), parent, vec![0])
-            .unwrap();
-    }
-
-    /// The range of our tip reaches slot `OURS + WINDOW`, that of the intersection
-    /// slot `FORK + WINDOW`. The intersection is a header of the candidate, or its
-    /// anchor.
-    #[tokio::test(start_paused = true)]
-    async fn the_range_is_that_of_the_intersection_and_not_of_our_tip() {
-        let last = FORK + WINDOW;
-        for anchor in [0, FORK] {
-            // A longer chain than ours: its header waits.
-            let longer = Session::forked(anchor, OURS + 1);
-            assert_eq!(longer.gate(last, OURS).await, Some(Gate::NoState));
-            for slot in [last + 1, OURS + WINDOW] {
-                assert_eq!(longer.gate(slot, OURS).await, None, "{anchor} {slot}");
-            }
-            // A shorter one: we would never switch to it.
-            let shorter = Session::forked(anchor, OURS - 1);
-            assert_eq!(
-                shorter.gate(last + 1, OURS).await,
-                Some(Gate::TooSparse),
-                "{anchor}"
-            );
-            assert_eq!(shorter.gate(last, OURS).await, Some(Gate::NoState));
-        }
-    }
-
-    /// Our chain moves to the peer's, and the header that waited passes: with the
-    /// ledger's signal at once, without one when the timer looks again.
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_ends_when_our_chain_has_moved_to_the_peers() {
-        for signal in [true, false] {
-            let session = Session::forked(0, OURS + 1);
-            let (tx, rx) = watch::channel(OURS);
-            let cancel = CancellationToken::new();
-            let started = Instant::now();
-            let (gate, ()) = tokio::join!(session.wait(FORK + WINDOW + 1, &rx, &cancel), async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                session.switch_to_theirs(OURS + 1).await;
-                if signal {
-                    tx.send_replace(OURS + 1);
-                }
-            });
-            assert_eq!(gate, Gate::NoState, "{signal}");
-            let waited = started.elapsed().as_secs();
-            let expected = if signal { 5 } else { REPORT_EVERY.as_secs() };
-            assert_eq!(waited, expected, "{signal}");
-        }
-    }
-
-    /// The peer's chain is ours, or goes on from it: then the range is that of our tip.
-    #[tokio::test(start_paused = true)]
-    async fn on_our_own_chain_the_range_is_that_of_our_tip() {
-        for (theirs, past_the_range) in [(OURS, Some(Gate::TooSparse)), (OURS + 1, None)] {
-            let session = Session::forked(0, theirs);
-            session.switch_to_theirs(OURS).await;
-            let last = OURS + WINDOW;
-            assert_eq!(session.gate(last, OURS).await, Some(Gate::NoState));
-            assert_eq!(
-                session.gate(last + 1, OURS).await,
-                past_the_range,
-                "{theirs}"
-            );
-        }
-    }
-
-    /// Chains of equal length: the header waits if its chain wins the tie, or if the
-    /// header that decides it is not at hand.
-    #[tokio::test(start_paused = true)]
-    async fn a_chain_as_long_as_ours_waits_only_if_it_wins_the_tie() {
-        for (vrf, known, expected) in [
-            (US.vrf - 1, true, None),
-            (US.vrf + 1, true, Some(Gate::TooSparse)),
-            (US.vrf + 1, false, None),
-        ] {
-            let first = block(1, 20, Hash32::ZERO, US);
-            let ours = block(2, 40, first.hash(), US);
-            let theirs = block(2, 40, first.hash(), Leader { pool: 9, vrf, ..US });
-            let (fork, tip) = (*first.hash().as_bytes(), *theirs.hash().as_bytes());
-            let dir = tempfile::tempdir().unwrap();
-            let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
-            for b in [first, ours] {
-                let (hash, prev) = (b.hash(), b.header.prev_hash);
-                let (slot, number) = (b.header.slot, b.header.block_number);
-                db.add_block(hash, slot, number, prev, b.cbor).unwrap();
-            }
-            let entry = FragEntry {
-                slot: 40,
-                hash: tip,
-                block_no: 2,
-            };
-            let session = Session::new(dir, db, FragAnchor::Point(20, fork), [entry]);
-            if known {
-                let header = PendingHeader {
-                    slot: 40,
-                    hash: tip,
-                    header_cbor: theirs.wire_header,
-                    body_size: None,
-                    prev_hash: None,
-                    block_no: None,
-                    is_ebb: false,
-                };
-                let chain = CandidateChainState {
-                    pending_headers: vec![header],
-                    ..Default::default()
-                };
-                let mut candidates = session.tips.candidates.write().await;
-                candidates.insert(ADDR.parse().unwrap(), chain);
-            }
-            let gate = session.gate(20 + WINDOW + 1, 40).await;
-            assert_eq!(gate, expected, "{vrf} {known}");
-        }
-    }
-
-    /// Byron ends at slot 100. From an intersection in Byron the range is `2k` for a
-    /// slot of Byron, and all of Shelley's from its first slot for one of Shelley.
-    #[tokio::test(start_paused = true)]
-    async fn from_byron_the_range_depends_on_the_era_of_the_slot() {
-        let mut session = Session::forked(0, OURS + 1);
-        session.clock = clock(1);
-        for (slot, expected) in [
-            (FORK + 2 * K, Some(Gate::NoState)),
-            (FORK + 2 * K + 1, None),
-            (100 + WINDOW - 1, Some(Gate::NoState)),
-            (100 + WINDOW, None),
-        ] {
-            assert_eq!(session.gate(slot, OURS).await, expected, "{slot}");
-        }
-    }
-
-    /// Our selected chain is ahead of the ledger: the peer is not cut for that. A
-    /// cancel ends the wait.
-    #[tokio::test(start_paused = true)]
-    async fn a_peer_is_not_cut_while_our_ledger_is_behind() {
-        let shorter = Session::forked(0, OURS - 1);
-        let slot = FORK + WINDOW + 1;
-        assert_eq!(shorter.gate(slot, OURS - 1).await, None);
-        // Once the ledger is there, it is.
-        let (tx, behind) = watch::channel(OURS - 1);
-        let cancel = CancellationToken::new();
-        let (gate, ()) = tokio::join!(shorter.wait(slot, &behind, &cancel), async {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            tx.send_replace(OURS);
-        });
-        assert_eq!(gate, Gate::TooSparse);
-        cancel.cancel();
-        let longer = Session::forked(0, OURS + 1);
-        assert_eq!(longer.wait(slot, &behind, &cancel).await, Gate::Cancelled);
     }
 }

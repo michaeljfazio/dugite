@@ -584,7 +584,7 @@ fn due(era: Era) -> Option<Gate> {
 }
 
 /// `h`'s ledger as a node has it that starts from its snapshot.
-async fn restarted_ledger(h: &Harness) -> dugite_ledger::LedgerState {
+pub(super) async fn restarted_ledger(h: &Harness) -> dugite_ledger::LedgerState {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger");
     let ls = h.node.ledger_state.read().await;

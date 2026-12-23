@@ -39,6 +39,7 @@ pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 mod early_header;
 mod header_check;
+pub(crate) mod header_refusal;
 pub(crate) mod header_shadow;
 mod header_wait;
 mod historicity;
@@ -268,11 +269,9 @@ fn apply_stall_detected(
 }
 
 /// How long the ledger may sit unchanged while it is BEHIND the ChainDB tip
-/// before the node halts (#1332). It equals the longest "no ledger progress"
-/// peer disconnect, `FORECAST_PARK_TIMEOUT_BULK` (300 s, used while the node is
-/// behind the network tip): a peer is dropped after 60 s (at tip) or 300 s
-/// (bulk) without ledger progress, and halting the whole node is the harsher
-/// action, so it waits for the longer of the two.
+/// before the node halts (#1332). As long as a ChainSync session waits for our own
+/// chain (`header_wait::OWN_CHAIN_STALL`): halting the whole node is the harsher
+/// action, so it does not come first.
 ///
 /// It is measured in CONSECUTIVE WATCHDOG TICKS, not wall-clock time since the
 /// last ledger advance: `timeout / interval` ticks in a row that each saw the
@@ -283,7 +282,7 @@ fn apply_stall_detected(
 /// ledger lock) would halt a healthy node; so would a tick after a process
 /// freeze or after a Genesis LoE lifts. Counting consecutive ticks needs the
 /// bad state to be observed `timeout / interval` times running.
-const LEDGER_BEHIND_STALL_TIMEOUT: Duration = sync::FORECAST_PARK_TIMEOUT_BULK;
+const LEDGER_BEHIND_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Consecutive-tick state of the "ledger behind the ChainDB" watchdog (pure).
 #[derive(Debug, Default)]
@@ -4479,7 +4478,7 @@ impl Node {
     /// ChainSync forecast horizon can be anchored on the ledger alone.
     ///
     /// The horizon of ChainSync intake is `ledger tip + 3k/f`
-    /// (`forecast_park_or_disconnect`), and peers intersect at the ChainDB tip. It
+    /// (`header_wait`), and peers intersect at the ChainDB tip. It
     /// used to be re-seeded from the ChainDB tip here (#742, #762) so a ledger
     /// left behind by a partial replay did not park every peer; that let the
     /// horizon walk forward over a ledger that never moved, once per restart.
@@ -5223,10 +5222,11 @@ impl Node {
             // `replay_from_chunk_files` apply millions of blocks without ever
             // calling `publish_ledger_view`, so the view remains frozen at 0
             // after replay. The first CSJ dynamo MsgRollForward (slot ~73M on
-            // mainnet) hit `forecast_park_or_disconnect` → max_for = 0+1+sw
+            // mainnet) hit the forecast horizon → max_for = 0+1+sw
             // → OutsideForecastRange → parks on tip_rx.changed() → nobody
             // ever calls send → deadlock (Haskell: tip watch is refreshed by
             // the chain-apply loop, not just the live-block path).
+            self.header_shadow.starts_from(&ls);
             self.publish_ledger_view(&ls);
         }
 
@@ -8933,7 +8933,7 @@ impl Node {
     ) -> Result<(), dugite_consensus::ConsensusError> {
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
         let wall_clock_slot = self.wall_clock_slot_for_header_arrival().await;
-        let verdict = self.judge_header(block, wall_clock_slot).await;
+        let verdict = self.judge_header(block, wall_clock_slot, true).await;
         if let Err(e) = &verdict {
             self.header_shadow
                 .refused_by_ledger(*block.hash(), block.era, e);
@@ -8942,10 +8942,12 @@ impl Node {
     }
 
     /// `now` is the slot the block may not be ahead of (beyond the clock skew).
+    /// `from_peer`: the block is not one we forged ([`Self::header_passed`]).
     async fn judge_header(
         &mut self,
         block: &dugite_primitives::block::Block,
         now: Option<dugite_primitives::time::SlotNo>,
+        from_peer: bool,
     ) -> Result<(), dugite_consensus::ConsensusError> {
         // Whether the tip block is a Byron EBB, needed only when `block` is one
         // too; looked up before the ledger lock is taken (never ChainDB under it).
@@ -8993,9 +8995,25 @@ impl Node {
                 self.metrics
                     .header_full_validations_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if from_peer {
+                    self.header_passed(&ls, block);
+                }
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The header of this block passed against `ls`, the state at its parent: once the block
+    /// is applied, that says that the state is right. Not so for a block of our own pool, also
+    /// one read back after a restart: we made it with the nonce and the stake of that state.
+    fn header_passed(&self, ls: &LedgerState, block: &dugite_primitives::block::Block) {
+        let pool = dugite_primitives::hash::blake2b_224(&block.header.issuer_vkey);
+        if !self.forging.may_be_ours(&pool) {
+            self.header_shadow.passed_by_ledger(
+                *block.hash(),
+                dugite_primitives::time::EpochNo(ls.epoch_of_slot(block.slot().0)),
+            );
         }
     }
 
@@ -9034,6 +9052,7 @@ impl Node {
         self.metrics
             .header_full_validations_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.header_passed(ls, block);
         Ok(())
     }
 
@@ -10635,7 +10654,7 @@ impl Node {
         // in the ChainSync client only (`InFutureCheck`), not when a block is added.
         let verdict = match origin {
             BlockOrigin::Peer(_) => self.validate_peer_header_full(block).await,
-            BlockOrigin::Own => self.judge_header(block, Some(block_slot)).await,
+            BlockOrigin::Own => self.judge_header(block, Some(block_slot), false).await,
         };
         if let Err(reason) = verdict {
             let wrong_era = matches!(reason, dugite_consensus::ConsensusError::WrongEra(_));
@@ -15081,6 +15100,8 @@ mod header_check_tests;
 mod header_envelope_tests;
 #[cfg(test)]
 mod header_history_tests;
+#[cfg(test)]
+mod header_refusal_tests;
 #[cfg(test)]
 mod header_shadow_tests;
 #[cfg(test)]
