@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::ratio::{parse_bounded_ratio_word64, RatioBounds};
 use crate::transaction::Rational;
 
 /// Parsed Dijkstra genesis configuration.
@@ -167,34 +168,10 @@ impl Serialize for PositiveInterval {
 
 impl<'de> Deserialize<'de> for PositiveInterval {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-
-        // Accept either a scientific number or a {numerator, denominator}
-        // object — same as the Haskell `FromJSON` instance.
-        let v = serde_json::Value::deserialize(deserializer)?;
-        match v {
-            serde_json::Value::Number(n) => {
-                let (num, den) = number_to_rational(&n)
-                    .ok_or_else(|| D::Error::custom(format!("non-finite number: {n}")))?;
-                PositiveInterval::new(num, den)
-                    .ok_or_else(|| D::Error::custom("PositiveInterval must be strictly positive"))
-            }
-            serde_json::Value::Object(map) => {
-                let num = map
-                    .get("numerator")
-                    .and_then(|x| x.as_u64())
-                    .ok_or_else(|| D::Error::missing_field("numerator"))?;
-                let den = map
-                    .get("denominator")
-                    .and_then(|x| x.as_u64())
-                    .ok_or_else(|| D::Error::missing_field("denominator"))?;
-                PositiveInterval::new(num, den)
-                    .ok_or_else(|| D::Error::custom("PositiveInterval must be strictly positive"))
-            }
-            other => Err(D::Error::custom(format!(
-                "expected number or {{numerator,denominator}} object, got: {other}"
-            ))),
-        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        parse_bounded_ratio_word64(raw.get(), RatioBounds::Positive)
+            .map(|r| PositiveInterval(r.to_rational()))
+            .map_err(|e| serde::de::Error::custom(format!("PositiveInterval: {e}")))
     }
 }
 
@@ -272,80 +249,6 @@ fn gcd_u64(a: u64, b: u64) -> u64 {
         a
     } else {
         gcd_u64(b, a % b)
-    }
-}
-
-/// Convert a `serde_json::Number` (either integer or a decimal scientific
-/// literal) into a `(numerator, denominator)` rational in lowest terms when
-/// possible.
-fn number_to_rational(n: &serde_json::Number) -> Option<(u64, u64)> {
-    if let Some(u) = n.as_u64() {
-        return Some((u, 1));
-    }
-    // Use the textual form to recover exact decimal scaling — `as_f64()`
-    // would round and we want bit-exact handling of cases like `1.2`.
-    let s = n.to_string();
-    parse_decimal_to_rational(&s)
-}
-
-/// Parse a decimal-literal string (e.g. `"1.2"`, `"100"`, `"0.001"`, or
-/// `"1.2e2"`) into `(numerator, denominator)`. Returns `None` for negative
-/// numbers, special floats, or values that overflow `u128`.
-fn parse_decimal_to_rational(s: &str) -> Option<(u64, u64)> {
-    let s = s.trim();
-    if s.is_empty() || s.starts_with('-') {
-        return None;
-    }
-    // Split off an exponent.
-    let (mantissa, exp) = match s.find(['e', 'E']) {
-        Some(i) => {
-            let (m, e) = s.split_at(i);
-            let e: i32 = e[1..].parse().ok()?;
-            (m, e)
-        }
-        None => (s, 0),
-    };
-    // Split mantissa on the decimal point.
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
-        None => (mantissa, ""),
-    };
-    let combined = format!("{int_part}{frac_part}");
-    if combined.is_empty() {
-        return None;
-    }
-    let value: u128 = combined.parse().ok()?;
-    let frac_len = frac_part.len() as i32;
-    let effective_exp = exp - frac_len; // 10^effective_exp scales `value`.
-
-    let (mut num, mut den) = if effective_exp >= 0 {
-        let mut v = value;
-        for _ in 0..effective_exp {
-            v = v.checked_mul(10)?;
-        }
-        (v, 1u128)
-    } else {
-        let mut d = 1u128;
-        for _ in 0..(-effective_exp) {
-            d = d.checked_mul(10)?;
-        }
-        (value, d)
-    };
-    // Reduce.
-    let g = gcd_u128(num, den);
-    num /= g;
-    den /= g;
-    // Fit into u64.
-    let num64: u64 = num.try_into().ok()?;
-    let den64: u64 = den.try_into().ok()?;
-    Some((num64, den64))
-}
-
-fn gcd_u128(a: u128, b: u128) -> u128 {
-    if b == 0 {
-        a
-    } else {
-        gcd_u128(b, a % b)
     }
 }
 
@@ -447,6 +350,51 @@ mod tests {
             "refScriptCostMultiplier": -1.2
         }"#;
         DijkstraGenesis::from_json_str(json).expect_err("negative multiplier must be rejected");
+    }
+
+    /// `PositiveInterval` is `BoundedRatio PositiveInterval Word64` (cardano-ledger
+    /// 95b369053fd3, `BaseTypes.hs` L438-463 and its `Bounded` instance): read exactly, in
+    /// `[1 % 10^19, maxBound % 1]`. Through `serde_json::Value` a long decimal was first
+    /// rounded to an `f64`.
+    #[test]
+    fn the_multiplier_is_read_exactly_and_within_its_bounds() {
+        let parse = |v: &str| {
+            DijkstraGenesis::from_json_str(&DEFAULT_JSON.replace("1.2", v))
+                .map(|g| {
+                    let m = g.ref_script_cost_multiplier;
+                    (m.numerator(), m.denominator())
+                })
+                .map_err(|e| e.to_string())
+        };
+        for (v, want) in [
+            (
+                "1.2000000000000000001",
+                (12_000_000_000_000_000_001, 10_000_000_000_000_000_000),
+            ),
+            ("0.0000000000000000001", (1, 10_000_000_000_000_000_000)),
+            ("18446744073709551615", (u64::MAX, 1)),
+            (r#"{ "numerator": 1.2e1, "denominator": 10 }"#, (6, 5)),
+        ] {
+            assert_eq!(parse(v), Ok(want), "{v}");
+        }
+        for (v, why) in [
+            ("1.20000000000000000001", "too precise"),
+            ("0.00000000000000000001", "too precise"),
+            ("18446744073709551616", "outside of bounds"),
+            ("1e20", "too big"),
+            (
+                r#"{ "numerator": 1, "denominator": 10000000000000000001 }"#,
+                "outside of bounds",
+            ),
+            (
+                r#"{ "numerator": 0, "denominator": 1 }"#,
+                "outside of bounds",
+            ),
+            ("\"1.2\"", "not a number"),
+        ] {
+            let err = parse(v).expect_err(v);
+            assert!(err.contains(why), "{v}: {err}");
+        }
     }
 
     #[test]
