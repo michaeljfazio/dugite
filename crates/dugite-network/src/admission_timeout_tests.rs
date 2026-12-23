@@ -313,11 +313,12 @@ async fn the_rejection_text_is_haskells_show_of_the_hard_fork_tx_id() {
                 .to_string()
         )
     );
-    // The first era: no `S`.
+    // The first Shelley-based era: one `S`. Byron's own ids show differently (`Condense`),
+    // but only a Conway ledger phrases this text, and it refuses a Byron tx before it is timed.
     assert_eq!(
-        submit_tagged(&s, false, 0).await,
+        submit_tagged(&s, false, 1).await,
         Outcome::Rejected(
-            "MempoolTxTooSlow (1.2s) HardForkGenTxId {getHardForkGenTxId = Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}})}"
+            "MempoolTxTooSlow (1.2s) HardForkGenTxId {getHardForkGenTxId = S (Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}}))}"
                 .to_string()
         )
     );

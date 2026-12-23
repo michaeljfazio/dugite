@@ -511,7 +511,8 @@ impl MempoolClock for LoggingClock {
 /// clock logs its reads into one list; the ORDER of that list is the assertion, so nothing here
 /// waits on a wall clock and the result is the same however loaded the machine is. A timer
 /// started before the ledger lock, after it, or anywhere before the phase-1 checks reads the
-/// clock earlier in the list.
+/// clock earlier in the list, one started after the rules ran later. The second read comes
+/// straight after the rules, before the validation gives back the ledger and its other values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
     let p = params();
@@ -551,7 +552,9 @@ async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
             "slot_config_read",
             "phase1_checked",
             "clock_read",
+            "ledger_rules_run",
             "clock_read",
+            "validation_returned",
         ]
     );
 }

@@ -67,10 +67,28 @@ impl DiffTime {
     /// From a number of seconds, as a JSON/YAML number gives it (floor to the nanosecond, as
     /// `realToFrac` into a fixed-point `DiffTime` floors to its resolution). `None` when the
     /// number is not finite, which a JSON number never is.
+    ///
+    /// aeson reads the number as the decimal it is written as, so it is the decimal that is
+    /// floored: `1.001` is 1001000000 ns, where the product `1.001 * 1e9` is a little less. The
+    /// shortest decimal that names an `f64` is the written one up to 15 digits.
     pub fn from_secs_f64(secs: f64) -> Option<Self> {
-        secs.is_finite().then(|| DiffTime {
-            nanos: (secs * 1e9).floor() as i128,
-        })
+        if !secs.is_finite() {
+            return None;
+        }
+        let decimal = secs.abs().to_string();
+        let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+        let (kept, cut) = fraction.split_at(fraction.len().min(9));
+        // Only digits, so this fails on a number too large for the type alone.
+        let magnitude = format!("{whole}{kept:0<9}")
+            .parse::<i128>()
+            .unwrap_or(i128::MAX);
+        let nanos = if secs.is_sign_negative() {
+            let rounded_away = i128::from(cut.bytes().any(|digit| digit != b'0'));
+            (-magnitude).saturating_sub(rounded_away)
+        } else {
+            magnitude
+        };
+        Some(DiffTime { nanos })
     }
 
     /// The value in nanoseconds (negative for a negative `DiffTime`).
@@ -336,6 +354,40 @@ mod tests {
                 tx_hashes: vec![],
             }
         }
+    }
+
+    /// The written decimal is floored to the nanosecond, not its product with 10^9.
+    #[test]
+    fn diff_time_reads_the_decimal_as_written() {
+        for (secs, nanos) in [
+            (1.001, 1_001_000_000),
+            (1.005, 1_005_000_000),
+            (4.35, 4_350_000_000),
+            (-0.067, -67_000_000),
+            (0.0, 0),
+            (-0.0, 0),
+            (5.0, 5_000_000_000),
+            (1e21, 1_000_000_000_000_000_000_000_000_000_000),
+            // Below a nanosecond: towards minus infinity.
+            (0.000_000_001_9, 1),
+            (-0.000_000_001_9, -2),
+            (-1e-10, -1),
+            (1e300, i128::MAX),
+        ] {
+            assert_eq!(
+                DiffTime::from_secs_f64(secs).map(DiffTime::as_nanos),
+                Some(nanos),
+                "{secs}"
+            );
+        }
+        // Every millisecond of the usual range comes out whole, either side of zero.
+        for ms in -5_000_i32..=5_000 {
+            let secs: f64 = format!("{:.3}", f64::from(ms) / 1000.0).parse().unwrap();
+            let read = DiffTime::from_secs_f64(secs).unwrap().as_nanos();
+            assert_eq!(read, i128::from(ms) * 1_000_000, "{secs}");
+        }
+        assert!(DiffTime::from_secs_f64(f64::NAN).is_none());
+        assert!(DiffTime::from_secs_f64(f64::INFINITY).is_none());
     }
 
     #[test]
