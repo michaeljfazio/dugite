@@ -14,6 +14,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `script_files/cardano-cli-11.7.json` | `script_files.rs` |
 | `tx_ins/cardano-cli-11.7.json` | `tx_ins.rs` |
 | `addresses/cardano-cli-11.7.json` | `addresses.rs` |
+| `offline_files/cardano-cli-11.7.json` | `offline_files.rs` |
 | `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |
 
 ## Upstream goldens
