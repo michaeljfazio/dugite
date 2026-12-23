@@ -183,60 +183,24 @@ pub(crate) fn with_horizon(
     config
 }
 
-/// What the blocks applied since the last mempool sync did to the pool: the transactions they
-/// confirmed and the inputs these spent.
-#[derive(Default)]
-pub(crate) struct ConfirmedTxs {
-    hashes: Vec<dugite_primitives::hash::TransactionHash>,
-    consumed: std::collections::HashSet<TransactionInput>,
-}
-
-impl ConfirmedTxs {
-    pub(crate) fn of(block_txs: &[Transaction]) -> Self {
-        let mut confirmed = Self::default();
-        confirmed.add(block_txs);
-        confirmed
-    }
-
-    /// Add the next block's transactions, and the inputs its top-level transactions spent (for
-    /// the sweep's cheap first pass): what the ledger's UTXO rule removed for them.
-    ///
-    /// A Phase-2-valid tx spends its `inputs`. A tx whose verdict is `is_valid = false` spends ONLY
-    /// its collateral inputs (`Babbage.updateUTxOState`, `Phase2Invalid`:
-    /// `utxoKeep = collateralInputs ⋪ utxo`; Alonzo likewise): its regular inputs stay unspent, so a
-    /// pooled tx that spends them is still valid after the block. Reference inputs are never spent.
-    /// The mempool sync reapplies every pooled tx against the post-block ledger with no consumed-input
-    /// shortcut (`implSyncWithLedger` -> `revalidateTxsFor'`), so this set must not be wider than the
-    /// ledger's own removal. It can be narrower: the inputs spent by a Dijkstra block tx's
-    /// sub-transactions are not listed, and the ledger pass over the pool judges those.
-    pub(crate) fn add(&mut self, block_txs: &[Transaction]) {
-        for tx in block_txs {
-            self.hashes.push(tx.hash);
-            let spent = if tx.is_valid {
-                &tx.body.inputs
-            } else {
-                &tx.body.collateral
-            };
-            self.consumed.extend(spent.iter().cloned());
-        }
-    }
-
-    pub(crate) fn hashes(&self) -> &[dugite_primitives::hash::TransactionHash] {
-        &self.hashes
-    }
-}
-
-/// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
-/// that the new tip invalidates leaves the pool, in FIFO order. `confirmed` derives the inputs
-/// the block spent itself, so no caller can hand the sweep a wider set. Returns the hashes the
-/// sweep refused; their in-pool descendants leave with them but are NOT listed (unlike
+/// The sweep after a block: every pooled tx is judged again, in FIFO order, against `ls`, the
+/// ledger with the block applied, and leaves the pool if it is refused.
+///
+/// The ledger decides alone, as in Haskell. `revalidateTxsFor'` (ouroboros-consensus 5.5.0.0
+/// `Mempool/Impl/Common.hs` L485-496) hands every pooled tx to `reapplyTxs` over the new
+/// ledger state; it is not told what the block contained. Do not put a check of the block or
+/// of a validity bound in front of the verdict: it would be a second model of the ledger's
+/// rules, and could refuse a tx that the ledger keeps.
+///
+/// The caller has removed the block's own txs from the pool, so an output that the block both
+/// made and spent is neither in `ls` nor in the pool. Returns the hashes the sweep refused;
+/// their in-pool descendants leave with them but are NOT listed (unlike
 /// [`revalidate_pool_after_rollback`], which lists every hash that left). `slot` is the
 /// mempool's, [`mempool_slot`].
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
     slot: u64,
-    confirmed: &ConfirmedTxs,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     ctx: &ValidationContext,
     rerun_phase2: bool,
@@ -247,21 +211,6 @@ pub(crate) fn sweep_pool_after_block(
         pool,
     };
     pool.revalidate_all(|tx| {
-        // Cheap first pass: an input consumed by the block just applied is gone even though
-        // the virtual-UTxO overlay may still list it.
-        if tx
-            .body
-            .inputs
-            .iter()
-            .any(|i| confirmed.consumed.contains(i))
-        {
-            return false;
-        }
-        if let Some(ttl) = tx.body.ttl {
-            if slot >= ttl.0 {
-                return false;
-            }
-        }
         // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
         // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
         // `lblStatic`), then every state-dependent predicate: the one verdict the
@@ -1213,24 +1162,15 @@ pub(super) mod tests {
     /// The per-block sweep has the same threading: a tx whose input the block just applied
     /// consumed is dropped, and so is a tx that only reads one of its outputs.
     fn sweep_removes_a_reader_of_a_dropped_tx(as_collateral: bool) {
-        let ls = ledger();
+        // The block spent A's input.
+        let ls = ledger_after(&[tx(0xE1, outpoint(0xA1, 0), 10_000_000, 400_000)]);
         let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
         let pool = pool(vec![a, c]);
-        // The block spent A's input, as a valid tx.
-        let block = [tx(0xE1, outpoint(0xA1, 0), 10_000_000, 400_000)];
         let ctx = ls.mempool_validation_context();
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed = sweep_pool_after_block(
-            &pool,
-            &ls,
-            slot,
-            &ConfirmedTxs::of(&block),
-            &slot_config(),
-            &ctx,
-            false,
-        );
+        let removed = sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false);
         // C depends on A through the input it reads (a reference or collateral input is a
         // dependency edge like a spent one), so it leaves WITH A as its descendant, and the
         // sweep lists only what it judged and refused: A.
@@ -1243,19 +1183,12 @@ pub(super) mod tests {
 
         // Control: the same reader is kept when its parent stays (the block consumed nothing
         // of A's).
+        let ls = ledger();
         let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
         let kept = self::pool(vec![a, c]);
-        let removed = sweep_pool_after_block(
-            &kept,
-            &ls,
-            slot,
-            &ConfirmedTxs::default(),
-            &slot_config(),
-            &ctx,
-            false,
-        );
+        let removed = sweep_pool_after_block(&kept, &ls, slot, &slot_config(), &ctx, false);
         assert!(
             removed.is_empty(),
             "a reader of a kept parent stays: {removed:?}"
@@ -1291,14 +1224,14 @@ pub(super) mod tests {
         f
     }
 
-    /// The ledger as the REAL apply leaves it after a block carrying `f` (Phase-2 failed): the
-    /// collateral is consumed, the regular inputs stay, and the collateral return (if any) is
+    /// The ledger as the REAL apply leaves it after a block of `txs`. Of one that failed Phase-2
+    /// the collateral is consumed, the regular inputs stay, and the collateral return (if any) is
     /// created at the index the ledger's own rule gives it (`apply_collateral_consumption`;
     /// Haskell `mkCollateralTxIn`). Nothing here places an output by hand.
     ///
     /// `ApplyOnly`: the block carries no scripts, so a full validation would refuse the failed
     /// tag as a mismatch; what is under test is the UTxO effect of the apply.
-    fn ledger_after_phase2_failed_tx(f: &Transaction) -> LedgerState {
+    fn ledger_after(txs: &[Transaction]) -> LedgerState {
         use dugite_primitives::block::{
             Block, BlockHeader, HeaderProtocol, OperationalCert, Point, ProtocolVersion, Tip,
             VrfOutput,
@@ -1342,77 +1275,139 @@ pub(super) mod tests {
                 },
                 kes_signature: vec![],
             },
-            transactions: vec![f.clone()],
+            transactions: txs.to_vec(),
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
         };
         ls.apply_block(&block, dugite_ledger::state::BlockValidationMode::ApplyOnly)
-            .expect("the real ledger applies a block with a Phase-2-failed tx");
+            .expect("the real ledger applies the block");
         ls
     }
 
-    fn sweep_with_block(
-        pool: &dugite_mempool::Mempool,
-        ls: &LedgerState,
-        block_txs: &[Transaction],
-    ) -> Vec<Hash32> {
+    fn sweep(pool: &dugite_mempool::Mempool, ls: &LedgerState) -> Vec<Hash32> {
         let ctx = ls.mempool_validation_context();
         let slot = ls.first_slot_of_epoch(4) + 10;
-        sweep_pool_after_block(
-            pool,
-            ls,
-            slot,
-            &ConfirmedTxs::of(block_txs),
-            &slot_config(),
-            &ctx,
-            false,
-        )
+        sweep_pool_after_block(pool, ls, slot, &slot_config(), &ctx, false)
     }
 
     /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
     /// (`Babbage.updateUTxOState`, `Phase2Invalid`), so a pooled tx that spends such a tx's
-    /// REGULAR input is still valid after the block and must stay. Run on the pre-block ledger,
-    /// where the consumed set is the only thing that can evict it, and on the post-block one.
+    /// REGULAR input is still valid after the block and must stay.
     #[test]
     fn a_phase2_failed_block_tx_does_not_evict_a_pooled_spender_of_its_regular_input() {
-        for post_block_ledger in [false, true] {
-            let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), false);
-            let ls = if post_block_ledger {
-                ledger_after_phase2_failed_tx(&f)
-            } else {
-                ledger()
+        let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), false);
+        let ls = ledger_after(&[f]);
+        let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let p_h = p.hash;
+        let pool = pool(vec![p]);
+        let removed = sweep(&pool, &ls);
+        assert!(
+            removed.is_empty() && pool.contains(&p_h),
+            "P spends an input the ledger left unspent and must stay; swept {removed:?}"
+        );
+    }
+
+    /// Control: the collateral IS consumed, so a pooled tx that spends it is evicted.
+    #[test]
+    fn a_phase2_failed_block_tx_evicts_a_pooled_spender_of_its_collateral() {
+        let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), true);
+        let ls = ledger_after(&[f]);
+        let q = tx(0x02, outpoint(0xA2, 0), 10_000_000, 400_000);
+        let q_h = q.hash;
+        let pool = pool(vec![q]);
+        assert_eq!(sweep(&pool, &ls), vec![q_h]);
+        assert!(pool.is_empty());
+    }
+
+    /// The block includes the pooled A and a tx B, not pooled, that spends A's output. Whoever
+    /// names that output after the block is refused, though A made it while it was pooled; a
+    /// tx that spends B's output stays.
+    #[test]
+    fn an_output_the_block_made_and_spent_is_gone_for_every_pooled_tx() {
+        let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let b = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+        let ls = ledger_after(&[a.clone(), b]);
+        for names in ["spends", "reads", "pledges"] {
+            let c = match names {
+                "spends" => tx(0x03, outpoint(0x01, 0), 9_600_000, 400_000),
+                _ => reader_of(
+                    0x03,
+                    outpoint(0xA2, 0),
+                    outpoint(0x01, 0),
+                    names == "pledges",
+                ),
             };
-            // P spends F's regular input (0xA1), which the ledger did NOT consume.
-            let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
-            let p_h = p.hash;
-            let pool = pool(vec![p]);
-            let removed = sweep_with_block(&pool, &ls, &[f]);
-            assert!(
-                removed.is_empty() && pool.contains(&p_h),
-                "post_block_ledger={post_block_ledger}: P spends an input the ledger left \
-                 unspent and must stay; swept {removed:?}"
-            );
+            let d = tx(0x04, outpoint(0x02, 0), 9_200_000, 400_000);
+            let (c_h, d_h) = (c.hash, d.hash);
+            let pool = pool(vec![a.clone(), c, d]);
+            pool.remove_txs_with_reason(&[a.hash], dugite_mempool::MempoolRemoveReason::Mined);
+            assert_eq!(sweep(&pool, &ls), vec![c_h], "C {names} the output");
+            assert_eq!(pool.tx_hashes_ordered(), vec![d_h], "C {names} the output");
         }
     }
 
-    /// Control: the collateral IS consumed, so a pooled tx that spends it is evicted (on the
-    /// pre-block ledger the consumed set alone must do it).
+    /// The ledger decides when a tx expires. A Shelley `ttl` is the LAST slot the tx is valid in
+    /// (`Shelley/Rules/Utxo.hs`, `validateTimeToLive`: `ttl >= slot`), from Allegra on the bound
+    /// is the first slot it is not (`inInterval`). The sweep used to apply the later rule to
+    /// both, and dropped a Shelley tx one slot early.
     #[test]
-    fn a_phase2_failed_block_tx_evicts_a_pooled_spender_of_its_collateral() {
-        for post_block_ledger in [false, true] {
-            let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), true);
-            let ls = if post_block_ledger {
-                ledger_after_phase2_failed_tx(&f)
-            } else {
-                ledger()
-            };
-            let q = tx(0x02, outpoint(0xA2, 0), 10_000_000, 400_000);
-            let q_h = q.hash;
-            let pool = pool(vec![q]);
-            let removed = sweep_with_block(&pool, &ls, &[f]);
-            assert_eq!(removed, vec![q_h], "post_block_ledger={post_block_ledger}");
-            assert!(pool.is_empty());
+    fn a_pooled_tx_expires_at_the_slot_its_era_says() {
+        for (major, last_valid) in [(2, 0), (10, 1)] {
+            let mut ls = ledger();
+            ls.epochs.protocol_params.protocol_version_major = major;
+            let slot = ls.first_slot_of_epoch(4) + 10;
+            for (ttl, stays) in [(slot + last_valid, true), (slot + last_valid - 1, false)] {
+                let mut t = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+                t.body.ttl = Some(SlotNo(ttl));
+                let pool = pool(vec![t]);
+                sweep(&pool, &ls);
+                assert_eq!(
+                    pool.len() == 1,
+                    stays,
+                    "protocol version {major}, ttl {ttl} at slot {slot}"
+                );
+            }
+        }
+    }
+
+    /// What the sweep costs at a full pool: when the block spent no pooled input, and when it
+    /// spent every one of them. The times are printed, not judged. In release:
+    /// `cargo nextest run --release -p dugite-node --run-ignored only -E
+    /// 'test(sweep_cost_at_a_full_pool)' --no-capture`
+    #[test]
+    #[ignore = "a measurement, run by hand in release"]
+    fn sweep_cost_at_a_full_pool() {
+        let count = dugite_mempool::MempoolConfig::default().max_transactions as u32;
+        let id = |n: u32, kind: u8| {
+            let mut hash = [kind; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            Hash32::from_bytes(hash)
+        };
+        let input = |n: u32| TransactionInput {
+            transaction_id: id(n, 0xC1),
+            index: 0,
+        };
+        for spent_by_the_block in [false, true] {
+            let mut ls = ledger();
+            let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig {
+                max_bytes: 1 << 30,
+                ..Default::default()
+            });
+            for n in 0..count {
+                if !spent_by_the_block {
+                    ls.utxo.utxo_set.insert(input(n), output(10_000_000));
+                }
+                let mut t = tx(0, input(n), 10_000_000, 400_000);
+                t.hash = id(n, 0xC2);
+                t.witness_set.vkey_witnesses = vec![byron_fixture::witness(&t.hash)];
+                pool.add_tx(t.hash, t, 200).expect("room");
+            }
+            let start = std::time::Instant::now();
+            let refused = sweep(&pool, &ls).len() as u32;
+            let took = start.elapsed();
+            assert_eq!(refused, if spent_by_the_block { count } else { 0 });
+            println!("SWEEP COST {count} pooled txs, {refused} refused: {took:?}");
         }
     }
 
@@ -1422,7 +1417,7 @@ pub(super) mod tests {
     #[test]
     fn a_pooled_tx_spending_the_collateral_return_of_a_phase2_failed_tx_stays() {
         let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), true);
-        let ls = ledger_after_phase2_failed_tx(&f);
+        let ls = ledger_after(std::slice::from_ref(&f));
         assert_eq!(f.body.outputs.len(), 1);
         // The real apply put the return at (F, |outputs|) and created no regular output.
         assert!(ls.utxo.utxo_set.contains(&outpoint(0xF1, 1)));
@@ -1431,7 +1426,7 @@ pub(super) mod tests {
         let on_regular = tx(0x04, outpoint(0xF1, 0), 9_000_000, 400_000);
         let (ret_h, reg_h) = (on_return.hash, on_regular.hash);
         let pool = pool(vec![on_return, on_regular]);
-        let removed = sweep_with_block(&pool, &ls, &[f]);
+        let removed = sweep(&pool, &ls);
         assert_eq!(
             removed,
             vec![reg_h],
@@ -1447,7 +1442,7 @@ pub(super) mod tests {
         let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
         let p_h = p.hash;
         let pool = pool(vec![p]);
-        let removed = sweep_with_block(&pool, &ledger(), &[valid]);
+        let removed = sweep(&pool, &ledger_after(&[valid]));
         assert_eq!(removed, vec![p_h]);
     }
 
@@ -1592,15 +1587,8 @@ pub(super) mod tests {
             assert_eq!(after_rollback.tx_hashes_ordered(), expected_pool);
 
             let after_block = pool(vec![voter.clone(), plain.clone()]);
-            let swept = sweep_pool_after_block(
-                &after_block,
-                &ls,
-                slot,
-                &ConfirmedTxs::default(),
-                &slot_config(),
-                &ctx,
-                false,
-            );
+            let swept =
+                sweep_pool_after_block(&after_block, &ls, slot, &slot_config(), &ctx, false);
             assert_eq!(swept, expected_removed, "block sweep, elected={elected}");
             assert_eq!(after_block.tx_hashes_ordered(), expected_pool);
 
@@ -1664,17 +1652,8 @@ pub(super) mod tests {
 
         // The pass removes the dropped parent and every tx that reads or spends its outputs.
         let removed = if by_sweep {
-            let block = [tx(0xE2, outpoint(0xA9, 0), 10_000_000, 400_000)];
             let ctx = ls.mempool_validation_context();
-            sweep_pool_after_block(
-                &pool,
-                &ls,
-                slot,
-                &ConfirmedTxs::of(&block),
-                &slot_config(),
-                &ctx,
-                false,
-            )
+            sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false)
         } else {
             rollback_pass(&pool, &ls, slot)
         };

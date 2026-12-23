@@ -1966,8 +1966,8 @@ enum Phase2FlushOutcome {
 #[derive(Default)]
 struct ForkReplay {
     last: Option<dugite_primitives::block::Block>,
-    /// What the replayed blocks, `last` included, did to the mempool.
-    confirmed: forge_snapshot::ConfirmedTxs,
+    /// The transactions of the replayed blocks, `last` included.
+    confirmed: Vec<dugite_primitives::hash::TransactionHash>,
 }
 
 /// Outcome of a `TriggeredFork` switch-plan execution.
@@ -10009,7 +10009,9 @@ impl Node {
                                     });
                                 }
                             }
-                            replay.confirmed.add(&fork_block.transactions);
+                            replay
+                                .confirmed
+                                .extend(fork_block.transactions.iter().map(|tx| tx.hash));
                             replay.last = Some(fork_block);
                         }
                         // The next block would be judged against a state that is
@@ -10089,7 +10091,7 @@ impl Node {
         let (block, confirmed) = match replay.last {
             Some(last) if tip.hash() == Some(last.hash()) => (Some(last), replay.confirmed),
             // The replayed blocks are off the chain again and confirm nothing.
-            _ => (self.stored_block(&tip).await, Default::default()),
+            _ => (self.stored_block(&tip).await, Vec::new()),
         };
         if let Some(block) = &block {
             self.post_block_apply_updates(block, block.slot(), block.block_number())
@@ -11133,7 +11135,7 @@ impl Node {
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
-        let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
+        let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
         self.sync_mempool_with_ledger(&confirmed).await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
@@ -11726,17 +11728,18 @@ impl Node {
     /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
     /// that cadence allows.
     ///
-    /// `confirmed` is what the blocks the ledger adopted since the last sync did: one block, or
-    /// all those of a fork switch. Haskell's sync takes no such list, it revalidates the pool
+    /// `confirmed` are the txs of the blocks the ledger adopted since the last sync: one block,
+    /// or all those of a fork switch. Haskell's sync takes no such list, it revalidates the pool
     /// against the new ledger state and a tx whose inputs are spent drops out; its children stay,
     /// because their inputs are in that state (`revalidateTxsFor`).
-    async fn sync_mempool_with_ledger(&mut self, confirmed: &forge_snapshot::ConfirmedTxs) {
+    async fn sync_mempool_with_ledger(
+        &mut self,
+        confirmed: &[dugite_primitives::hash::TransactionHash],
+    ) {
         let timing = post_apply_timing_enabled();
         let t_start = if timing { Some(Instant::now()) } else { None };
 
-        // Mempool sweep.  Remove confirmed txs first, then run the
-        //    input-conflict / TTL revalidation just like apply_fetched_block
-        //    used to do inline.
+        // Mempool sweep: remove the confirmed txs, then judge the others against the new ledger.
         //
         // ONE sync, as Haskell's `implSyncWithLedger` commits it in one step under the state
         // lock (ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L651-683): the removal of what
@@ -11753,11 +11756,9 @@ impl Node {
         // gave the state up to wait), only for one that is judging, and that one needs no
         // lock this task holds: the block's ledger write was released before this runs.
         let sync = self.mempool.begin_sync().await;
-        if !confirmed.hashes().is_empty() {
-            self.mempool.remove_txs_with_reason(
-                confirmed.hashes(),
-                dugite_mempool::MempoolRemoveReason::Mined,
-            );
+        if !confirmed.is_empty() {
+            self.mempool
+                .remove_txs_with_reason(confirmed, dugite_mempool::MempoolRemoveReason::Mined);
         }
         // The Phase-2 basis is recorded at every block, mempool empty or not.
         let (rerun_phase2, after_rollback) = {
@@ -11834,7 +11835,6 @@ impl Node {
                 &self.mempool,
                 &ls,
                 mempool_slot.0,
-                confirmed,
                 &slot_config,
                 &ctx,
                 rerun_phase2,
@@ -14878,7 +14878,7 @@ impl Node {
                 // for a block that was adopted: a forged block the ledger refused returned
                 // above), as Haskell's mempool sync is its own thread (see
                 // `sync_mempool_with_ledger`).
-                let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
+                let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
                 self.sync_mempool_with_ledger(&confirmed).await;
             }
             Err(e) => {
