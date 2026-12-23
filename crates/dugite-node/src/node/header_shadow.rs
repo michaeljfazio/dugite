@@ -408,8 +408,8 @@ impl HeaderShadow {
         let (Some(own), Some(db)) = (self.shared.own.load_full(), &self.chain_db) else {
             return false;
         };
-        let deadline = own.clock.voting_deadline(tip.slot);
-        let counted = db.read().await.count_blocks_back_from(&tip.hash, deadline);
+        let from = own.clock.votes_count_from(tip.slot);
+        let counted = db.read().await.count_blocks_back_from(&tip.hash, from);
         let blocks = match counted {
             // The first block of a chain has number 0. A number that may be too low
             // is as good when it is enough.

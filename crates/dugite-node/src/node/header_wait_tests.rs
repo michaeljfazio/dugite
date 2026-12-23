@@ -763,7 +763,6 @@ async fn the_era_history_is_written_before_the_ledger_is_published() {
 async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
     // The window is 3k/f = 24 slots, and the deadline 100 - 2 * 24 = 52.
     const K: u64 = 4;
-    const BABBAGE: (Era, u64, u8) = (Era::Babbage, 8, 6);
     for (targets, due) in [
         (&[20, 40, 52, 64, 76][..], Era::Babbage),
         (&[20, 40, 52, 60, 68, 76][..], Era::Conway),
@@ -773,42 +772,81 @@ async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
         assert!(tip.0 < 20, "control");
         h.schedule_hard_fork(9).await;
         for (number, target) in (2..).zip(targets) {
-            let mut slot = (tip.0 + 1).max(*target);
-            tip = loop {
-                let mut won = false;
-                let cbor =
-                    signed_block(&h, BABBAGE, slot, number, tip.1, |hd| won = wins(hd)).await;
-                if won {
-                    break (slot, *h.deliver(&cbor).await.hash());
-                }
-                slot += 1;
-            };
-            assert_eq!(h.ledger_tip_point().await, at(tip), "control: it applies");
+            tip = extend(&mut h, tip, number, *target).await;
         }
         assert!((76..EPOCH_LENGTH).contains(&tip.0), "control");
-        let next = |peer| async move {
-            let cancel = CancellationToken::new();
-            let mut peer: PeerShadow = peer;
-            let mut waiting = Box::pin(wait(&mut peer, EPOCH_LENGTH, &cancel));
-            over(&mut waiting).await
-        };
-        let ready = Some(Gate::Ready { due: Some(due) });
-        assert_eq!(next(session(&h, &at(tip))).await, ready, "never stopped");
-
-        let loaded = restarted_ledger(&h).await;
-        let start = loaded.header_history().current().mark().after_voting;
-        assert_eq!(start.blocks, 0, "control: the history starts again");
-        assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
-        let restarted = |shadow: HeaderShadow| {
-            shadow.publish(&loaded);
-            let addr = "127.0.0.1:1".parse().unwrap();
-            let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
-            peer.anchor(&at(tip));
-            peer
-        };
-        let new = || HeaderShadow::new(Arc::new(NodeMetrics::new()));
-        let stored = new().with_chain_db(h.node.chain_db.clone());
-        assert_eq!(next(restarted(stored)).await, ready, "started again");
-        assert_eq!(next(restarted(new())).await, None, "nothing to count in");
+        due_after_a_restart(&h, tip, EPOCH_LENGTH, due).await;
     }
+}
+
+/// Apply the first Babbage block that the pool wins at or after `target`.
+async fn extend(h: &mut Harness, tip: (u64, Hash32), number: u64, target: u64) -> (u64, Hash32) {
+    let from = target.max(tip.0 + 1);
+    let (tip, cbor) = won_block(h, (Era::Babbage, 8, 6), from, number, tip.1).await;
+    h.deliver(&cbor).await;
+    assert_eq!(h.ledger_tip_point().await, at(tip), "control: it applies");
+    tip
+}
+
+/// A header at `slot`, in the epoch after that of our `tip`, is due in the era `due`,
+/// for a node that never stopped and for one that starts again at `tip` and has its
+/// store. Without the store the header waits.
+async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Era) {
+    let ready = self::due(due);
+    assert_eq!(
+        gate(session(h, &at(tip)), slot).await,
+        ready,
+        "never stopped"
+    );
+
+    let loaded = restarted_ledger(h).await;
+    let start = loaded.header_history().current().mark().after_voting;
+    assert_eq!(start.blocks, 0, "control: the history starts again");
+    assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
+    let restarted = |shadow: HeaderShadow| {
+        shadow.publish(&loaded);
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
+        peer.anchor(&at(tip));
+        peer
+    };
+    let new = || HeaderShadow::new(Arc::new(NodeMetrics::new()));
+    let stored = new().with_chain_db(h.node.chain_db.clone());
+    assert_eq!(gate(restarted(stored), slot).await, ready, "started again");
+    assert_eq!(
+        gate(restarted(new()), slot).await,
+        None,
+        "nothing to count in"
+    );
+}
+
+/// In an epoch shorter than two stability windows every block comes after the voting
+/// deadline, which is in the epoch before. The blocks there do not count: the count
+/// starts again with each epoch (`Shelley/Ledger/Ledger.hs` L554-559).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_in_a_short_epoch_counts_the_blocks_of_that_epoch_only() {
+    // The window is 3k/f = 60 slots, and the deadline of epoch 1 is 200 - 120 = 80.
+    const K: u64 = 10;
+    let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
+    let mut tip = h.bootstrap(Era::Babbage, 8).await;
+    assert!(tip.0 < 80, "control");
+    let mut number = 1;
+    let mut before = 0;
+    while tip.0 < EPOCH_LENGTH {
+        number += 1;
+        let target = if number == 2 { 50 } else { 80 };
+        tip = extend(&mut h, tip, number, target).await;
+        before += u64::from((80..EPOCH_LENGTH).contains(&tip.0));
+    }
+    // The update is proposed in epoch 1, for epoch 2.
+    h.schedule_hard_fork(9).await;
+    let mut inside = 1;
+    for target in [120, 140, 160] {
+        number += 1;
+        tip = extend(&mut h, tip, number, target).await;
+        inside += 1;
+    }
+    assert!((160..2 * EPOCH_LENGTH).contains(&tip.0), "control");
+    assert!(inside < K && K <= before + inside, "control: {before}");
+    due_after_a_restart(&h, tip, 2 * EPOCH_LENGTH, Era::Babbage).await;
 }

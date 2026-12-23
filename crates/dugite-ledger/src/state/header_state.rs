@@ -116,6 +116,14 @@ impl HeaderClock {
         self.first_slot_of_epoch(next)
             .saturating_sub(self.window_3kf.saturating_mul(2))
     }
+
+    /// The first slot whose block counts for [`AfterVoting`] in the epoch `slot` is in.
+    /// The count starts again with every epoch (L554-559), and in one shorter than two
+    /// stability windows the deadline is before its start.
+    pub fn votes_count_from(&self, slot: SlotNo) -> u64 {
+        self.voting_deadline(slot)
+            .max(self.first_slot_of_epoch(self.epoch_of_slot(slot).0))
+    }
 }
 
 /// The nonces of `PraosState` (`Protocol/Praos.hs` L270-290) that header
