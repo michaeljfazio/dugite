@@ -14361,8 +14361,7 @@ impl Node {
             },
         };
         let ls = base.state();
-        let (max_block_body_size, max_block_ex_mem, max_block_ex_steps) =
-            ls.block_capacity_after_tick(next_slot.0);
+        let (max_block_body_size, _, _) = ls.block_capacity_after_tick(next_slot.0);
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
         // The pool as `implGetSnapshotFor` hands it to the forger: revalidated against the
         // ledger ticked to the forging slot (#1623). The ledger read lock is held across the
@@ -14394,9 +14393,6 @@ impl Node {
             next_slot,
             recorded_basis.as_ref(),
             500,
-            max_block_body_size as usize,
-            max_block_ex_mem,
-            max_block_ex_steps,
         );
         drop(live);
         debug!(
@@ -14410,7 +14406,7 @@ impl Node {
             // Matches cardano-node's cardanoProtocolVersion (hardcoded per software release).
             // Respects ExperimentalHardForksEnabled: false→10,8  true→11,0
             protocol_version: self.config.node_protocol_version(),
-            _max_block_body_size: max_block_body_size,
+            max_block_body_size,
             _max_txs_per_block: 500,
             era: current_era,
             slots_per_kes_period,

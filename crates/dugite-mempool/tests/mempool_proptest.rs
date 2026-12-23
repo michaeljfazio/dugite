@@ -591,9 +591,12 @@ proptest! {
 
         // Add n_txs transactions in a well-known order, recording their hashes.
         let mut insertion_hashes: Vec<Hash32> = Vec::with_capacity(n_txs);
+        // What each counts against the block's budget.
+        let mut measures: Vec<usize> = Vec::with_capacity(n_txs);
         for (i, &size) in tx_sizes.iter().enumerate().take(n_txs) {
             let tx_hash = unique_hash(i as u8);
             let tx = make_unique_tx();
+            measures.push(dugite_mempool::capacity::tx_in_block_size(&tx, size as u64) as usize);
             let res = mempool.add_tx(tx_hash, tx, size);
             prop_assert!(
                 matches!(res, Ok(MempoolAddResult::Added)),
@@ -628,10 +631,10 @@ proptest! {
         // not be (unless they fit).
         //
         // Simpler and fully correct approach: compute what the expected prefix is
-        // ourselves (accumulate sizes until budget is exhausted) and compare.
+        // ourselves (accumulate measures until budget is exhausted) and compare.
         let mut expected_prefix_len = 0;
         let mut accumulated_size = 0usize;
-        for &size in &tx_sizes[..n_txs] {
+        for &size in &measures {
             if accumulated_size + size > block_budget {
                 break;
             }

@@ -405,9 +405,6 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
                     SlotNo(slot),
                     Some(&basis),
                     count,
-                    BODY,
-                    u64::MAX,
-                    u64::MAX,
                 );
                 times.push(start.elapsed());
             }

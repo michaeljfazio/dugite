@@ -29,7 +29,8 @@ fn filtered_selection_skips_refused_txs_without_removing_them() {
         .collect();
     let refused = hashes[0];
     // Budget for exactly two txs: the refused one must not eat into it.
-    let got = mempool.get_txs_for_block_filtered(10, 200, u64::MAX, u64::MAX, u64::MAX, |tx| {
+    let two = 2 * dugite_mempool::capacity::tx_in_block_size(&tx(1), 100) as usize;
+    let got = mempool.get_txs_for_block_filtered(10, two, u64::MAX, u64::MAX, u64::MAX, |tx| {
         (tx.hash != refused).then_some(0)
     });
     let got: Vec<_> = got.iter().map(|t| t.hash).collect();
