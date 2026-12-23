@@ -199,7 +199,12 @@ mod byte_limit_tests {
         before: &[Vec<u8>],
         run: impl AsyncFnOnce(&mut MuxChannel) -> ProtocolError,
     ) {
-        let (egress_tx, _egress_rx) = mpsc::channel(64);
+        // What the protocol sends is taken, as the egress task takes it. Left unread, the queue
+        // fills and a protocol that sends more than it holds before it reads never gets to
+        // read: the pipelined ChainSync client sends its 300 requests first. It then waits in
+        // `send`, which the first check below takes for waiting for the rest of the message.
+        let (egress_tx, mut egress_rx) = mpsc::channel(64);
+        let sent = tokio::spawn(async move { while egress_rx.recv().await.is_some() {} });
         let (ingress_tx, ingress_rx) = mpsc::channel(64);
         let mut channel = MuxChannel::new(
             2,
@@ -230,6 +235,7 @@ mod byte_limit_tests {
             ),
             other => panic!("{state} at {limit}: {other:?}"),
         }
+        sent.abort();
     }
 
     /// The limits of the servers, `byteLimits*` of ouroboros-network 2.1.1.0.
