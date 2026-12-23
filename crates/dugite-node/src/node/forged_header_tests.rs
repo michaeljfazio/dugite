@@ -935,8 +935,13 @@ async fn a_header_on_an_invalid_block_ends_the_session() {
         let mut lc = manager(&h, tip.0).await;
         let addr: SocketAddr = "127.0.0.1:39831".parse().unwrap();
         let blocks = h.node.header_shadow.invalid_blocks();
-        let hash = Hash32::from_bytes(headers[marked].1);
-        blocks.write().await.insert_for(hash, "test".into(), cause);
+        let (slot, hash) = (
+            SlotNo(headers[marked].0),
+            Hash32::from_bytes(headers[marked].1),
+        );
+        let mut cache = blocks.write().await;
+        cache.insert_for(hash, slot, "test".into(), cause);
+        drop(cache);
 
         // One header at a time, so that the rule for the next header is what ends it.
         let pace = Arc::new(tokio::sync::Semaphore::new(0));
@@ -979,19 +984,29 @@ async fn a_block_found_invalid_later_ends_the_sessions_that_have_it() {
     let addr: SocketAddr = "127.0.0.1:39841".parse().unwrap();
     let registry = lc.peer_registry.clone();
     let (server, task, _cancel) = start(&mut lc, addr, tip, headers.clone());
-    eventually("the chain is taken in", || {
-        registry.get(&addr).is_some_and(|p| p.is_idling())
+    // An honest peer has offered the first header and may not have validated its block.
+    let honest: SocketAddr = "127.0.0.1:39842".parse().unwrap();
+    let first = headers[..1].to_vec();
+    let (honest_server, honest_task, _honest_cancel) = start(&mut lc, honest, tip, first);
+    eventually("the chains are taken in", || {
+        [addr, honest]
+            .iter()
+            .all(|a| registry.get(a).is_some_and(|p| p.is_idling()))
     })
     .await;
     let blocks = h.node.header_shadow.invalid_blocks();
     for (at, cause) in [(2, Block), (1, Ours)] {
-        let hash = Hash32::from_bytes(headers[at].1);
-        blocks.write().await.insert_for(hash, "test".into(), cause);
+        let (slot, hash) = (SlotNo(headers[at].0), Hash32::from_bytes(headers[at].1));
+        let mut cache = blocks.write().await;
+        cache.insert_for(hash, slot, "test".into(), cause);
+        drop(cache);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!task.is_finished(), "{at} {cause:?}");
     }
-    let hash = Hash32::from_bytes(headers[0].1);
-    blocks.write().await.insert_for(hash, "test".into(), Block);
+    let (slot, hash) = (SlotNo(headers[0].0), Hash32::from_bytes(headers[0].1));
+    let mut cache = blocks.write().await;
+    cache.insert_for(hash, slot, "test".into(), Block);
+    drop(cache);
     let outcome = tokio::time::timeout(Duration::from_secs(20), task).await;
     let outcome = outcome.expect("the session ends").expect("no panic");
     assert!(
@@ -1002,7 +1017,10 @@ async fn a_block_found_invalid_later_ends_the_sessions_that_have_it() {
         !lc.candidate_chains.read().await.contains_key(&addr),
         "nothing is fetched from it any more"
     );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!honest_task.is_finished(), "the honest peer stays");
     server.abort();
+    honest_server.abort();
 }
 
 /// In Genesis mode a peer that has no more headers, or rolls one back, is held to the

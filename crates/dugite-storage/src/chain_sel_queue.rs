@@ -194,40 +194,47 @@ pub enum InvalidCause {
 /// An entry in the invalid-block cache.
 struct InvalidEntry {
     cause: InvalidCause,
+    /// The slot of the block.
+    slot: SlotNo,
     /// Human-readable reason the block was rejected.
     reason: String,
     /// Monotonic instant at which this entry was inserted.
     inserted_at: Instant,
 }
 
-/// Bounded cache of recently-rejected block hashes, with TTL expiry.
+/// The blocks that were refused: Haskell's `cdbInvalid` (`ChainDbEnv`,
+/// ouroboros-consensus 5.5.0.0).
 ///
-/// Matches Haskell's `invalidBlocks :: STM.TVar (Set (RealPoint blk))` field
-/// in `ChainDbEnv`.  The cache is consulted by `add_block_runner` before
-/// writing any block to storage; if the block is already known-invalid the
-/// runner immediately returns `Invalid` without re-validating.
+/// `add_block_runner` asks it before it stores a block, chain selection adopts no
+/// chain through one of its blocks, and ChainSync ends the session of a peer whose
+/// chain has one that is at fault itself ([`Self::refuted`]).
 ///
-/// The cache is bounded to [`InvalidBlockCache::MAX_ENTRIES`] entries.  When
-/// the cache is full, the oldest entry is evicted before inserting the new one
-/// (FIFO eviction, not LRU, to match the simplicity of the Haskell implementation).
+/// As in Haskell, an entry is kept until the immutable tip is past the slot of the
+/// block (`garbageCollectBlocks`, `ChainDB/Impl/Background.hs` L454-458:
+/// `Map.filter ((>= slotNo) . invalidBlockSlotNo)`). No chain that can still be
+/// selected has the block then.
 ///
-/// TTL expiry is lazy: entries are not proactively removed, but any lookup
-/// that finds a stale entry (older than `ttl`) treats it as absent and
-/// removes it.
+/// Two things are our own:
 ///
-/// Haskell's `cdbInvalid` has no such bounds; its garbage collection drops the
-/// entries from before the collected slot (`garbageCollectBlocks`,
-/// `ChainDB/Impl/Background.hs`). This cache needs no pruning by slot. Its size
-/// is bounded by `MAX_ENTRIES`, and an entry that old decides nothing: a block at
-/// or below the immutable tip is ignored before the cache is asked, and a
-/// candidate chain through it branched off before that tip and cannot win.
+/// - A block that only we could not judge ([`InvalidCause::Ours`], unknown to
+///   Haskell) is forgotten after `ttl`: it can be on everybody else's chain, and
+///   may be tried again.
+/// - There are at most [`Self::MAX_ENTRIES`]. The slot is the peer's to choose, so
+///   entries from far ahead would never leave. The oldest one makes room, with a
+///   warning.
+///
+/// Forgetting an entry costs only work: the block is judged again if it is offered
+/// again, and refused for the same reason. It never makes a block invalid, so no
+/// peer is held to anything by it.
 pub struct InvalidBlockCache {
     /// Map from block hash to invalidation reason and insertion instant.
     entries: HashMap<BlockHeaderHash, InvalidEntry>,
-    /// Time-to-live for each cache entry.
+    /// How long a block that only we could not judge is kept.
     ttl: Duration,
     /// Insertion-order queue for FIFO eviction (oldest first).
     order: std::collections::VecDeque<BlockHeaderHash>,
+    /// How many entries had to make room for another.
+    evicted: u64,
     /// Stored blocks whose slot has not come yet, with that slot. They are not
     /// invalid: chain selection passes over them until they are released.
     early: HashMap<BlockHeaderHash, SlotNo>,
@@ -237,15 +244,11 @@ pub struct InvalidBlockCache {
 }
 
 impl InvalidBlockCache {
-    /// Maximum number of entries retained without eviction.
-    ///
-    /// Matches a reasonable upper bound for the number of distinct invalid
-    /// blocks that could arrive in a TTL window.  Haskell uses an unbounded
-    /// `Set` but GC handles it; we use a bounded structure to cap memory.
+    /// Maximum number of entries retained without eviction. Haskell's map has no
+    /// bound but the immutable tip.
     pub const MAX_ENTRIES: usize = 1_024;
 
-    /// Default TTL: 10 minutes.  After this interval, a cached entry is
-    /// treated as absent and removed on next lookup.
+    /// How long a block that only we could not judge is kept: 10 minutes.
     pub const DEFAULT_TTL: Duration = Duration::from_secs(600);
 
     /// Create a new cache with the default capacity and TTL.
@@ -259,6 +262,7 @@ impl InvalidBlockCache {
             entries: HashMap::new(),
             ttl,
             order: std::collections::VecDeque::new(),
+            evicted: 0,
             early: HashMap::new(),
             changed: tokio::sync::watch::Sender::new(()),
         }
@@ -274,29 +278,37 @@ impl InvalidBlockCache {
     pub fn refuted(&self, hash: &BlockHeaderHash) -> Option<&str> {
         self.entries
             .get(hash)
-            .filter(|e| e.cause == InvalidCause::Block && e.inserted_at.elapsed() < self.ttl)
+            .filter(|e| e.cause == InvalidCause::Block)
             .map(|e| e.reason.as_str())
     }
 
-    /// Insert a block hash into the cache with the given rejection reason.
+    /// Insert the block `hash` of `slot` into the cache with the given rejection reason.
     ///
     /// If the cache has reached [`MAX_ENTRIES`], the oldest entry is evicted
     /// first.  If `hash` is already present its entry is updated in-place
-    /// (TTL reset, reason updated) without affecting the eviction queue order.
-    pub fn insert(&mut self, hash: BlockHeaderHash, reason: String) {
-        self.insert_for(hash, reason, InvalidCause::Block);
+    /// (TTL reset, reason updated) without affecting the eviction queue order,
+    /// but an invalid block stays one if we cannot judge it another time.
+    pub fn insert(&mut self, hash: BlockHeaderHash, slot: SlotNo, reason: String) {
+        self.insert_for(hash, slot, reason, InvalidCause::Block);
     }
 
     /// [`Self::insert`] with whose failure it is.
-    pub fn insert_for(&mut self, hash: BlockHeaderHash, reason: String, cause: InvalidCause) {
+    pub fn insert_for(
+        &mut self,
+        hash: BlockHeaderHash,
+        slot: SlotNo,
+        reason: String,
+        cause: InvalidCause,
+    ) {
+        if cause == InvalidCause::Ours && self.refuted(&hash).is_some() {
+            return;
+        }
         self.changed.send_replace(());
-        if self.entries.contains_key(&hash) {
+        if let Some(entry) = self.entries.get_mut(&hash) {
             // Refresh the existing entry in-place; no queue change needed.
-            if let Some(entry) = self.entries.get_mut(&hash) {
-                entry.cause = cause;
-                entry.reason = reason;
-                entry.inserted_at = Instant::now();
-            }
+            entry.cause = cause;
+            entry.reason = reason;
+            entry.inserted_at = Instant::now();
             return;
         }
 
@@ -304,6 +316,17 @@ impl InvalidBlockCache {
         if self.entries.len() >= Self::MAX_ENTRIES {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
+                // Whoever fills the cache must not fill the log with it.
+                if self.evicted.is_multiple_of(Self::MAX_ENTRIES as u64) {
+                    warn!(
+                        entries = Self::MAX_ENTRIES,
+                        forgotten = self.evicted + 1,
+                        forgotten_block = %oldest.to_hex(),
+                        "Too many invalid blocks to remember: the oldest are forgotten, and \
+                         judged again if they are offered again"
+                    );
+                }
+                self.evicted += 1;
             }
         }
 
@@ -311,11 +334,23 @@ impl InvalidBlockCache {
             hash,
             InvalidEntry {
                 cause,
+                slot,
                 reason,
                 inserted_at: Instant::now(),
             },
         );
         self.order.push_back(hash);
+    }
+
+    /// Forget the blocks from before `slot`, that of the immutable tip. Nobody is
+    /// woken: this makes no block invalid (Haskell keeps the fingerprint).
+    pub fn forget_before(&mut self, slot: SlotNo) {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.slot >= slot);
+        if self.entries.len() < before {
+            let entries = &self.entries;
+            self.order.retain(|hash| entries.contains_key(hash));
+        }
     }
 
     /// Look up a block hash in the cache.
@@ -331,7 +366,9 @@ impl InvalidBlockCache {
     /// [`Self::get`] at the time `now`.
     fn get_at(&mut self, hash: &BlockHeaderHash, now: Instant) -> Option<&str> {
         if let Some(entry) = self.entries.get(hash) {
-            if now.saturating_duration_since(entry.inserted_at) < self.ttl {
+            if entry.cause == InvalidCause::Block
+                || now.saturating_duration_since(entry.inserted_at) < self.ttl
+            {
                 // Entry is still valid — return a reference to the reason.
                 // Safety: re-borrow through the map for lifetime correctness.
                 return self.entries.get(hash).map(|e| e.reason.as_str());
@@ -828,7 +865,7 @@ async fn process_add_block(
     // `ChainDB/Impl/ChainSel.hs` L432-448): too old, already stored, invalid.
     // The first two punish nobody; only the third does. An old block that is
     // also in the invalid cache is therefore ignored without a complaint.
-    {
+    let immutable_slot = {
         // Acquire a read lock — no writes needed just for these checks.
         let db = chain_db.read().await;
         if db.is_older_than_immutable_tip(block_no, crate::chain_db::is_byron_ebb_envelope(&cbor)) {
@@ -843,7 +880,8 @@ async fn process_add_block(
             trace!(hash = %hash.to_hex(), "chain_sel: block already known");
             return AddBlockResult::AlreadyKnown;
         }
-    }
+        db.get_immutable_tip_point().and_then(|tip| tip.slot())
+    };
 
     // A block the node forged itself takes this same path (Haskell's forge
     // calls `ChainDB.addBlockAsync chainDB noPunish newBlock`, NodeKernel/
@@ -861,6 +899,9 @@ async fn process_add_block(
     // check is a zero-cost no-op during healthy sync.
     let invalid_snapshot: Option<HashSet<Hash32>> = {
         let mut cache = invalid_cache.write().await;
+        if let Some(slot) = immutable_slot {
+            cache.forget_before(slot);
+        }
         if let Some(reason) = cache.get(hash) {
             debug!(
                 hash = %hash.to_hex(),
@@ -1756,11 +1797,11 @@ mod tests {
         }
 
         // Mark b3 invalid (as if its replay had failed).
-        handle
-            .invalid_cache
-            .write()
-            .await
-            .insert(b3, "test: forced invalid".to_string());
+        handle.invalid_cache.write().await.insert(
+            b3,
+            SlotNo(70),
+            "test: forced invalid".to_string(),
+        );
 
         // b4 extends the fork to block_no 4 — strictly longer than a3 — so it
         // WOULD normally trigger a switch. But the fork's chain contains the
@@ -1806,11 +1847,11 @@ mod tests {
                 .unwrap();
         }
         // b2 is rejected; its descendants are stored on top of it.
-        handle
-            .invalid_cache
-            .write()
-            .await
-            .insert(b2, "test: forced invalid".to_string());
+        handle.invalid_cache.write().await.insert(
+            b2,
+            SlotNo(70),
+            "test: forced invalid".to_string(),
+        );
         {
             let mut db = chain_db.write().await;
             for (h, slot, bn, prev) in [
@@ -1886,7 +1927,7 @@ mod tests {
             .invalid_cache
             .write()
             .await
-            .insert(hh(b), "test: rejected".to_string());
+            .insert(hh(b), SlotNo(70), "test: rejected".to_string());
         chain_db
             .write()
             .await
@@ -2170,11 +2211,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        handle
-            .invalid_cache
-            .write()
-            .await
-            .insert(h(0xB2), "test: forced invalid".to_string());
+        handle.invalid_cache.write().await.insert(
+            h(0xB2),
+            SlotNo(70),
+            "test: forced invalid".to_string(),
+        );
         {
             let mut db = chain_db.write().await;
             // Poisoned b-fork to block 5; valid c-fork to block 3.
@@ -2237,11 +2278,11 @@ mod tests {
                 .unwrap();
         }
         // common -> b2 -> b3 -> b4 (invalid) -> b5
-        handle
-            .invalid_cache
-            .write()
-            .await
-            .insert(h(0xB4), "test: forced invalid".to_string());
+        handle.invalid_cache.write().await.insert(
+            h(0xB4),
+            SlotNo(70),
+            "test: forced invalid".to_string(),
+        );
         {
             let mut db = chain_db.write().await;
             let mut prev = common;
@@ -2333,7 +2374,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 4. InvalidBlockCache: insert / lookup / TTL
+    // 4. InvalidBlockCache: insert / lookup / forgetting
     // -----------------------------------------------------------------------
 
     #[test]
@@ -2344,7 +2385,7 @@ mod tests {
         // Initially absent.
         assert!(cache.get(&hash).is_none());
 
-        cache.insert(hash, "bad VRF proof".to_string());
+        cache.insert(hash, SlotNo(5), "bad VRF proof".to_string());
 
         // Now present.
         let reason = cache.get(&hash).expect("should be in cache");
@@ -2377,13 +2418,13 @@ mod tests {
 
     #[test]
     fn only_a_block_that_is_at_fault_itself_is_refuted() {
-        let mut cache = InvalidBlockCache::with_ttl(Duration::from_millis(200));
+        let mut cache = InvalidBlockCache::new();
         let mut changes = cache.changes();
         let (bad, ours) = (Hash32::from_bytes([1; 32]), Hash32::from_bytes([2; 32]));
-        cache.insert(bad, "bad".into());
+        cache.insert(bad, SlotNo(5), "bad".into());
         assert!(changes.has_changed().unwrap());
         changes.borrow_and_update();
-        cache.insert_for(ours, "store".into(), InvalidCause::Ours);
+        cache.insert_for(ours, SlotNo(5), "store".into(), InvalidCause::Ours);
         assert!(changes.has_changed().unwrap());
         assert_eq!(
             (cache.refuted(&bad), cache.refuted(&ours)),
@@ -2392,31 +2433,53 @@ mod tests {
         // Neither is selected.
         assert!(cache.get(&bad).is_some() && cache.get(&ours).is_some());
         // Judged again, it can turn out to be the block after all.
-        cache.insert(ours, "bad too".into());
+        cache.insert(ours, SlotNo(5), "bad too".into());
         assert_eq!(cache.refuted(&ours), Some("bad too"));
-        std::thread::sleep(Duration::from_millis(250));
-        assert_eq!((cache.refuted(&bad), cache.refuted(&ours)), (None, None));
+        // But not the other way round.
+        changes.borrow_and_update();
+        cache.insert_for(ours, SlotNo(5), "store".into(), InvalidCause::Ours);
+        assert_eq!(cache.refuted(&ours), Some("bad too"));
+        assert!(!changes.has_changed().unwrap());
     }
 
+    /// Only what we could not judge ourselves is forgotten with time. An invalid
+    /// block stays invalid.
     #[test]
-    fn test_invalid_block_cache_ttl_expiry() {
+    fn only_a_block_we_could_not_judge_is_forgotten_with_time() {
         let mut cache = InvalidBlockCache::new();
-        let hash = Hash32::from_bytes([0x22; 32]);
+        let (bad, ours) = (Hash32::from_bytes([1; 32]), Hash32::from_bytes([2; 32]));
+        cache.insert(bad, SlotNo(5), "bad".into());
+        cache.insert_for(ours, SlotNo(5), "store".into(), InvalidCause::Ours);
+        let end = cache.entries[&ours].inserted_at + InvalidBlockCache::DEFAULT_TTL;
 
-        cache.insert(hash, "expired entry".to_string());
-        let end = cache.entries[&hash].inserted_at + InvalidBlockCache::DEFAULT_TTL;
-
-        // Entry is present until its lifetime is over.
         let just_before = end - Duration::from_nanos(1);
-        assert_eq!(cache.get_at(&hash, just_before), Some("expired entry"));
+        assert_eq!(cache.get_at(&ours, just_before), Some("store"));
+        assert_eq!(cache.get_at(&ours, end), None);
+        assert_eq!(cache.len(), 1, "removed when it is looked up");
 
-        // Lookup should find the entry expired and return None.
-        assert!(
-            cache.get_at(&hash, end).is_none(),
-            "expired entry should be absent"
+        let much_later = end + Duration::from_secs(86_400);
+        assert_eq!(cache.get_at(&bad, much_later), Some("bad"));
+        assert_eq!(cache.refuted(&bad), Some("bad"));
+    }
+
+    /// An entry stays until the immutable tip is past its slot, and nobody is woken
+    /// when it goes. The room is free again.
+    #[test]
+    fn a_block_from_before_the_immutable_tip_is_forgotten() {
+        let mut cache = InvalidBlockCache::new();
+        let hash = |n: u8| Hash32::from_bytes([n; 32]);
+        for n in 1..=3 {
+            cache.insert(hash(n), SlotNo(u64::from(n) * 10), format!("{n}"));
+        }
+        let mut changes = cache.changes();
+        changes.borrow_and_update();
+        cache.forget_before(SlotNo(20));
+        assert_eq!(
+            [1, 2, 3].map(|n| cache.refuted(&hash(n)).is_some()),
+            [false, true, true]
         );
-        // Lazy removal should have shrunk the map.
-        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.order, [hash(2), hash(3)]);
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[test]
@@ -2424,11 +2487,11 @@ mod tests {
         let mut cache = InvalidBlockCache::new();
         let hash = Hash32::from_bytes([0x33; 32]);
 
-        cache.insert(hash, "reason A".to_string());
+        cache.insert(hash, SlotNo(5), "reason A".to_string());
         assert_eq!(cache.len(), 1);
 
         // Re-inserting the same hash updates reason, does not grow the cache.
-        cache.insert(hash, "reason B".to_string());
+        cache.insert(hash, SlotNo(5), "reason B".to_string());
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.get(&hash).unwrap(), "reason B");
     }
@@ -2442,7 +2505,7 @@ mod tests {
             let mut bytes = [0u8; 32];
             let idx_bytes = (i as u64).to_be_bytes();
             bytes[..8].copy_from_slice(&idx_bytes);
-            cache.insert(Hash32::from_bytes(bytes), format!("reason {i}"));
+            cache.insert(Hash32::from_bytes(bytes), SlotNo(5), format!("reason {i}"));
         }
         assert_eq!(cache.len(), InvalidBlockCache::MAX_ENTRIES);
 
@@ -2454,7 +2517,11 @@ mod tests {
         // Inserting one more entry should evict the oldest (i=0).
         let mut new_bytes = [0xFF; 32];
         new_bytes[0] = 0xFE; // make it unique
-        cache.insert(Hash32::from_bytes(new_bytes), "new entry".to_string());
+        cache.insert(
+            Hash32::from_bytes(new_bytes),
+            SlotNo(5),
+            "new entry".to_string(),
+        );
 
         // Cache size must stay bounded.
         assert_eq!(cache.len(), InvalidBlockCache::MAX_ENTRIES);
@@ -2483,7 +2550,7 @@ mod tests {
         // Pre-seed the invalid cache.
         {
             let mut cache = handle.invalid_cache.write().await;
-            cache.insert(hash, "pre-seeded invalid".to_string());
+            cache.insert(hash, SlotNo(5), "pre-seeded invalid".to_string());
         }
 
         let result = handle
@@ -3759,6 +3826,28 @@ mod tests {
         assert_eq!(chain_db.read().await.get_tip().block_number, BlockNo(9));
     }
 
+    /// The cache follows the immutable tip, here at slot 70: the next block that comes
+    /// in clears out what is from before it.
+    #[tokio::test]
+    async fn invalid_blocks_are_forgotten_when_the_immutable_tip_is_past_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, chain_db) = immutable_to_7(dir.path(), 9).await;
+        let tip = chain_db.read().await.get_immutable_tip_point();
+        assert_eq!(tip.and_then(|tip| tip.slot()), Some(SlotNo(70)));
+        let hash = |n: u8| Hash32::from_bytes([n; 32]);
+        for (n, slot) in [(201, 69), (202, 70), (203, 95)] {
+            let mut cache = handle.invalid_cache.write().await;
+            cache.insert(hash(n), SlotNo(slot), "bad".into());
+        }
+        let r = submit_old(&handle, 108, 95, 8, 7, vec![0x55]).await;
+        assert_eq!(r, AddBlockResult::StoredAsFork);
+        let cache = handle.invalid_cache.read().await;
+        assert_eq!(
+            [201, 202, 203].map(|n| cache.refuted(&hash(n)).is_some()),
+            [false, true, true]
+        );
+    }
+
     /// Age is asked first, as in Haskell's `chainSelSync`: an old block that is
     /// in the ImmutableDB, or known to be invalid, is only ignored.
     #[tokio::test]
@@ -3770,7 +3859,7 @@ mod tests {
             .invalid_cache
             .write()
             .await
-            .insert(bad, "bad".to_string());
+            .insert(bad, SlotNo(70), "bad".to_string());
         for (hash, number) in [(5, 5), (7, 7), (107, 7)] {
             let r = submit_old(&handle, hash, 70, number, number - 1, vec![0x55]).await;
             assert_eq!(r, AddBlockResult::OlderThanImmutableTip, "block {hash}");
