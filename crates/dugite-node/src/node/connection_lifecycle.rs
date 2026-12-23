@@ -8154,7 +8154,7 @@ pub(crate) mod tests {
         addr: SocketAddr,
         channel: dugite_network::MuxChannel,
         cancel: CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> tokio::task::JoinHandle<ClientProtocolOutcome> {
         tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel))
     }
 

@@ -7165,6 +7165,7 @@ mod chainsync_task_tests {
         )
         .await
         .unwrap();
+        let found = found.map(|intersection| intersection.point);
         assert_eq!(found, Some(CodecPoint::Specific(60, *h(60).as_bytes())));
 
         let (_, _, frame) = egress_rx.recv().await.unwrap();
