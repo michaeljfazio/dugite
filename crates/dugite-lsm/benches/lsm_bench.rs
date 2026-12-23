@@ -243,6 +243,85 @@ fn bench_apply_batch(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Many blocks at the node's memtable size, into a memtable that holds a
+//     million entries: 600 outputs created and 500 spent per block.
+// ---------------------------------------------------------------------------
+
+fn bench_blocks(c: &mut Criterion) {
+    const BLOCKS: u64 = 200;
+    const CREATED: u64 = 600;
+    let mut group = c.benchmark_group("lsm/blocks");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(BLOCKS));
+
+    let blocks: Vec<_> = (0..BLOCKS)
+        .map(|b| {
+            let first = 10_000_000 + b * CREATED;
+            (
+                (first..first + CREATED)
+                    .map(|i| (make_key(i), make_value(i)))
+                    .collect::<Vec<_>>(),
+                (b * 500..(b + 1) * 500)
+                    .map(|i| make_key(i * 7))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let filled = || {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            memtable_size: 512 * 1024 * 1024,
+            ..bench_config()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        tree.set_wal_enabled(false);
+        for i in 0..1_000_000 {
+            tree.insert(&make_key(i), &make_value(i)).unwrap();
+        }
+        (dir, tree)
+    };
+
+    group.bench_function("apply_200", |b| {
+        b.iter_batched(
+            filled,
+            |(dir, mut tree)| {
+                for (inserts, deletes) in &blocks {
+                    tree.apply_batch(inserts, deletes).unwrap();
+                }
+                (dir, tree)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    // The same with a read view taken after every block and kept for one more.
+    group.bench_function("apply_200_with_a_view_each", |b| {
+        b.iter_batched(
+            filled,
+            |(dir, mut tree)| {
+                let mut view = tree.read_view().unwrap();
+                for (inserts, deletes) in &blocks {
+                    tree.apply_batch(inserts, deletes).unwrap();
+                    view = black_box(tree.read_view().unwrap());
+                }
+                (dir, tree, view)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function("flush_1m", |b| {
+        b.iter_batched(
+            filled,
+            |(dir, mut tree)| {
+                tree.flush().unwrap();
+                (dir, tree)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
 // 5. Snapshot save + load
 // ---------------------------------------------------------------------------
 
@@ -291,6 +370,7 @@ criterion_group!(
     bench_point_lookup,
     bench_prefix_scan,
     bench_apply_batch,
+    bench_blocks,
     bench_snapshot,
 );
 criterion_main!(lsm_benches);

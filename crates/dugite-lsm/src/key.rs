@@ -3,15 +3,19 @@
 //! Keys are arbitrary byte sequences compared lexicographically, matching the
 //! natural ordering of Cardano UTxO keys (32-byte tx hash + 4-byte index BE).
 
+use std::sync::Arc;
+
 /// A variable-length byte key that orders lexicographically.
+///
+/// Shared: a clone copies a pointer, not the bytes.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
-pub struct Key(Vec<u8>);
+pub struct Key(Arc<[u8]>);
 
 impl Key {
     /// Create a key from raw bytes.
     #[inline]
     pub fn new(data: Vec<u8>) -> Self {
-        Key(data)
+        Key(data.into())
     }
 
     /// Returns the key bytes as a slice.
@@ -32,10 +36,10 @@ impl Key {
         self.0.is_empty()
     }
 
-    /// Consume the key and return the underlying bytes.
+    /// The bytes, copied out.
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+        self.0.to_vec()
     }
 }
 
@@ -63,21 +67,21 @@ impl AsRef<[u8]> for Key {
 impl From<&[u8]> for Key {
     #[inline]
     fn from(data: &[u8]) -> Self {
-        Key(data.to_vec())
+        Key(Arc::from(data))
     }
 }
 
 impl<const N: usize> From<[u8; N]> for Key {
     #[inline]
     fn from(data: [u8; N]) -> Self {
-        Key(data.to_vec())
+        Key(Arc::from(data))
     }
 }
 
 impl From<Vec<u8>> for Key {
     #[inline]
     fn from(data: Vec<u8>) -> Self {
-        Key(data)
+        Key(data.into())
     }
 }
 

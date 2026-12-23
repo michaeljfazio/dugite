@@ -1134,9 +1134,9 @@ impl LedgerState {
             self.utxo.utxo_set.set_store_paired(false);
             return Ok(UtxoStoreRestore::Unpaired { label });
         };
-        store.restore_from_snapshot(&name).map_err(|e| {
-            LedgerError::EpochTransition(format!("Failed to restore UTxO store snapshot: {e}"))
-        })?;
+        store
+            .restore_from_snapshot(&name)
+            .map_err(LedgerError::UtxoStoreRestore)?;
         store.count_entries();
         self.utxo.utxo_set.rebuild_address_index();
         self.utxo.utxo_set.set_store_paired(true);
@@ -1161,9 +1161,9 @@ impl LedgerState {
         let Some(name) = paired_utxo_snapshot(store, &want) else {
             return Ok(false);
         };
-        store.restore_from_snapshot(&name).map_err(|e| {
-            LedgerError::EpochTransition(format!("Failed to restore UTxO store snapshot: {e}"))
-        })?;
+        store
+            .restore_from_snapshot(&name)
+            .map_err(LedgerError::UtxoStoreRestore)?;
         Ok(true)
     }
 
@@ -1188,9 +1188,9 @@ impl LedgerState {
         let Some(name) = paired_utxo_snapshot(store, &want) else {
             return Ok(false);
         };
-        store.restore_from_snapshot(&name).map_err(|e| {
-            LedgerError::EpochTransition(format!("Failed to restore UTxO store snapshot: {e}"))
-        })?;
+        store
+            .restore_from_snapshot(&name)
+            .map_err(LedgerError::UtxoStoreRestore)?;
         store.count_entries();
         let mut store = self.utxo.utxo_set.detach_store().expect("checked above");
         store.set_indexing_enabled(true);

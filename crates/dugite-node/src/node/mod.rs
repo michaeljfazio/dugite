@@ -1144,6 +1144,16 @@ fn attach_utxo_store_at_open(
                  replay will re-apply VolatileDB blocks without validation"
             );
         }
+        Err(dugite_ledger::state::LedgerError::UtxoStoreRestore(e))
+            if e.is_out_of_file_handles() =>
+        {
+            return Err(anyhow::anyhow!(
+                "No file handle is left to restore the UTxO store from its snapshot: {e}. The \
+                 restore has the files of the store and of the snapshot open together. Raise \
+                 the limit on open files (`ulimit -n`) and restart: the restore is then \
+                 repeated and completed. The database is not damaged."
+            ));
+        }
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "UTxO store restore failed: {e}. The store's state is unknown; restart to \
@@ -12632,7 +12642,8 @@ impl Node {
         }
     }
 
-    /// The error that refuses to start on a UTxO store another process holds.
+    /// The error that refuses to start on a UTxO store another process holds, or
+    /// that there is no file handle left to open.
     fn utxo_store_locked_error(
         store_dir: &std::path::Path,
         e: &dugite_ledger::utxo_store::UtxoStoreError,
@@ -12649,6 +12660,14 @@ impl Node {
                 "Cannot tell whether another process holds the UTxO store at {}: {e}. A store \
                  that may be held is neither opened, moved, restored nor wiped. Check the disk \
                  and permissions and restart.{changed}",
+                store_dir.display()
+            );
+        }
+        if e.is_out_of_file_handles() {
+            return anyhow::anyhow!(
+                "No file handle is left to open the UTxO store at {}: {e}. The store keeps a \
+                 file open for each of its runs. It is not moved, restored or wiped for this. \
+                 Raise the limit on open files (`ulimit -n`) and restart.{changed}",
                 store_dir.display()
             );
         }
@@ -19465,8 +19484,9 @@ pub(crate) enum StoreProbe {
     /// about the tree): the snapshots that read it are set aside and the
     /// ledger replays, as for any store that cannot be trusted.
     Unusable,
-    /// Another process holds the store. The node must refuse to start: the
-    /// store is neither quarantined nor wiped.
+    /// Another process holds the store, or no file handle is left to open it.
+    /// The node must refuse to start: the store is neither quarantined nor
+    /// wiped.
     Locked(dugite_ledger::utxo_store::UtxoStoreError),
     /// The tree is damaged: a run its manifest names cannot be opened, or a
     /// snapshot restore was interrupted. A paired store snapshot can repair
@@ -19477,7 +19497,8 @@ pub(crate) enum StoreProbe {
 /// How a UTxO store open failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoreOpenFailure {
-    /// A live session holds the store.
+    /// A live session holds the store, or whether the store is held or whole
+    /// cannot be told (the lock cannot be read, no file handle is left).
     Locked,
     /// The tree on disk is damaged or half-restored.
     Damaged,
@@ -19488,7 +19509,7 @@ pub(crate) enum StoreOpenFailure {
 pub(crate) fn classify_store_open_failure(
     e: &dugite_ledger::utxo_store::UtxoStoreError,
 ) -> StoreOpenFailure {
-    if e.is_locked() || e.is_lock_failed() {
+    if e.is_locked() || e.is_lock_failed() || e.is_out_of_file_handles() {
         StoreOpenFailure::Locked
     } else if e.is_damaged() {
         StoreOpenFailure::Damaged

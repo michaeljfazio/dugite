@@ -1,14 +1,18 @@
 //! Variable-length byte value for LSM-tree storage.
 
+use std::sync::Arc;
+
 /// A variable-length byte value.
+///
+/// Shared: a clone copies a pointer, not the bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Value(Vec<u8>);
+pub struct Value(Arc<[u8]>);
 
 impl Value {
     /// Create a value from raw bytes.
     #[inline]
     pub fn new(data: Vec<u8>) -> Self {
-        Value(data)
+        Value(data.into())
     }
 
     /// Returns the value bytes as a slice.
@@ -29,10 +33,10 @@ impl Value {
         self.0.is_empty()
     }
 
-    /// Consume the value and return the underlying bytes.
+    /// The bytes, copied out.
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+        self.0.to_vec()
     }
 }
 
@@ -46,20 +50,20 @@ impl AsRef<[u8]> for Value {
 impl From<&[u8]> for Value {
     #[inline]
     fn from(data: &[u8]) -> Self {
-        Value(data.to_vec())
+        Value(Arc::from(data))
     }
 }
 
 impl<const N: usize> From<[u8; N]> for Value {
     #[inline]
     fn from(data: [u8; N]) -> Self {
-        Value(data.to_vec())
+        Value(Arc::from(data))
     }
 }
 
 impl From<Vec<u8>> for Value {
     #[inline]
     fn from(data: Vec<u8>) -> Self {
-        Value(data)
+        Value(data.into())
     }
 }

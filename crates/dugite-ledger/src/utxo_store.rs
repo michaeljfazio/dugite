@@ -25,14 +25,14 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use tempfile::TempDir;
 
-use dugite_lsm::{Key, LsmConfig, LsmTree, Value};
+use dugite_lsm::{Key, LsmConfig, LsmTree, ReadView, Value};
 use dugite_primitives::address::Address;
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use tracing::{debug, info};
 
-use crate::utxo::UtxoError;
+use crate::utxo::{UtxoError, UtxoLookup};
 
 /// The first file system or data error a [`UtxoStore`] met. The store is not
 /// used again after it.
@@ -91,6 +91,35 @@ pub struct UtxoStore {
     /// dropped, rather than being leaked via `std::mem::forget`.
     #[cfg(test)]
     _temp_dir: Option<TempDir>,
+}
+
+/// The UTxO set as it was when [`UtxoStore::read_view`] was called.
+///
+/// Blocks applied to the store afterwards do not change it, and it never waits
+/// for them, not even for a compaction. Like the store, it panics on a read
+/// error, and on an entry that does not decode, rather than answer that an
+/// output does not exist.
+pub struct UtxoReadView(ReadView);
+
+impl UtxoLookup for UtxoReadView {
+    fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
+        match self.0.get(&encode_key(input)) {
+            Ok(value) => value.map(|value| {
+                decode_value(&value).unwrap_or_else(|e| {
+                    let (tx, index) = (&input.transaction_id, input.index);
+                    panic!("FATAL: the stored output {tx}#{index} does not decode: {e}")
+                })
+            }),
+            Err(e) => panic!("FATAL: UtxoReadView lookup failed: {e}"),
+        }
+    }
+
+    fn contains(&self, input: &TransactionInput) -> bool {
+        match self.0.get(&encode_key(input)) {
+            Ok(value) => value.is_some(),
+            Err(e) => panic!("FATAL: UtxoReadView contains failed: {e}"),
+        }
+    }
 }
 
 // Key encoding: 32-byte tx_hash + 4-byte index (big-endian)
@@ -517,6 +546,12 @@ impl UtxoStore {
         let key = encode_key(input);
         self.or_stop("lookup get", self.tree().get(&key))
             .map(|value| self.decode_or_stop("lookup", input, &value))
+    }
+
+    /// The set as it is now, to read while blocks are applied to the store.
+    /// Nothing is copied.
+    pub fn read_view(&self) -> UtxoReadView {
+        UtxoReadView(self.or_stop("read view", self.tree().read_view()))
     }
 
     /// List every `(input, output)` pair whose output address matches `addr`.
@@ -1085,22 +1120,34 @@ impl UtxoStoreError {
         )
     }
 
+    /// There was no file handle left to open the store with. The store on disk
+    /// may be whole.
+    pub fn is_out_of_file_handles(&self) -> bool {
+        match self {
+            UtxoStoreError::Io(e) => dugite_lsm::is_out_of_file_handles(e),
+            UtxoStoreError::Lsm(e) => e.is_out_of_file_handles(),
+            UtxoStoreError::Failed(failure) => failure.out_of_file_handles,
+            UtxoStoreError::SchemaMismatch { .. } => false,
+        }
+    }
+
     /// The tree on disk is damaged or half-restored: a run its manifest
     /// names cannot be opened, the manifest is bad or gone while runs exist,
-    /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of the store can repair
-    /// it; the store as it is cannot be read.
+    /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of
+    /// the store can repair it; the store as it is cannot be read.
     pub fn is_damaged(&self) -> bool {
-        matches!(
-            self,
-            UtxoStoreError::Lsm(
-                dugite_lsm::Error::RunUnavailable { .. }
-                    | dugite_lsm::Error::ManifestMissing { .. }
-                    | dugite_lsm::Error::RestoreInProgress
-                    | dugite_lsm::Error::Manifest(_)
-                    | dugite_lsm::Error::ChecksumMismatch { .. }
-                    | dugite_lsm::Error::WalCorruption { .. }
+        !self.is_out_of_file_handles()
+            && matches!(
+                self,
+                UtxoStoreError::Lsm(
+                    dugite_lsm::Error::RunUnavailable { .. }
+                        | dugite_lsm::Error::ManifestMissing { .. }
+                        | dugite_lsm::Error::RestoreInProgress
+                        | dugite_lsm::Error::Manifest(_)
+                        | dugite_lsm::Error::ChecksumMismatch { .. }
+                        | dugite_lsm::Error::WalCorruption { .. }
+                )
             )
-        )
     }
 }
 
@@ -1203,6 +1250,52 @@ mod tests {
         assert_eq!(removed.value.coin.0, 5_000_000);
         assert_eq!(store.len(), 0);
         assert!(!store.contains(&input));
+    }
+
+    /// A run that no file handle was left for is not a damaged run.
+    #[cfg(unix)]
+    #[test]
+    fn test_running_out_of_file_handles_is_not_damage() {
+        let run = |code| {
+            UtxoStoreError::Lsm(dugite_lsm::Error::RunUnavailable {
+                run_id: 1,
+                source: Box::new(std::io::Error::from_raw_os_error(code).into()),
+            })
+        };
+        for (code, out_of_handles) in [(23, true), (24, true), (2, false), (5, false)] {
+            let e = run(code);
+            assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
+            assert_eq!(e.is_damaged(), !out_of_handles, "{e}");
+
+            // A step of an open store that failed for it, such as a restore.
+            let error = std::io::Error::from_raw_os_error(code).into();
+            let failed = UtxoStore::new_temp().unwrap().failed("restore", &error);
+            let e = UtxoStoreError::from(failed);
+            assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
+        }
+    }
+
+    #[test]
+    fn test_a_read_view_does_not_see_later_blocks() {
+        let mut store = UtxoStore::new_temp().unwrap();
+        let (spent, created) = (make_input(1, 0), make_input(2, 0));
+        store.insert(spent.clone(), make_output(5));
+        let view = store.read_view();
+        store
+            .apply_transaction(
+                &created.transaction_id,
+                std::slice::from_ref(&spent),
+                &[make_output(4)],
+            )
+            .unwrap();
+        store.flush().unwrap();
+
+        assert!(view.contains(&spent) && !view.contains(&created));
+        assert_eq!(view.lookup(&spent).map(|o| o.value.coin.0), Some(5));
+        assert_eq!(view.lookup(&created), None);
+        let after = store.read_view();
+        assert!(!after.contains(&spent) && after.contains(&created));
+        assert_eq!(after.lookup(&created).map(|o| o.value.coin.0), Some(4));
     }
 
     #[test]

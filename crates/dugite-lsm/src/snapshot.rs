@@ -160,6 +160,11 @@ pub fn list_snapshots(snapshots_dir: &Path) -> Vec<String> {
     names
 }
 
+/// The metadata file of the snapshot `name`.
+pub(crate) fn metadata_path(snapshots_dir: &Path, name: &str) -> PathBuf {
+    snapshots_dir.join(name).join("metadata.bin")
+}
+
 /// Load snapshot metadata.
 pub fn load_snapshot_metadata(snapshots_dir: &Path, name: &str) -> Result<SnapshotMetadata> {
     let snap_dir = snapshots_dir.join(name);
@@ -167,8 +172,7 @@ pub fn load_snapshot_metadata(snapshots_dir: &Path, name: &str) -> Result<Snapsh
         return Err(Error::SnapshotNotFound(name.to_string()));
     }
 
-    let meta_path = snap_dir.join("metadata.bin");
-    let meta_bytes = fs::read(&meta_path)?;
+    let meta_bytes = fs::read(metadata_path(snapshots_dir, name))?;
     SnapshotMetadata::from_bytes(&meta_bytes)
 }
 
