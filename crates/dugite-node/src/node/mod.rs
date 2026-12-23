@@ -7814,8 +7814,8 @@ impl Node {
                                 // #931: keep the diagnostics mirror in step on
                                 // the regression edge too (see the tick site).
                                 pm.set_sync_trusted_clamp_active(trusted_restriction.is_some());
+                                let to_demote = pm.swept_by_clamp(trusted_restriction.as_ref());
                                 governor.set_sync_trusted_restriction(trusted_restriction);
-                                let to_demote = pm.untrusted_established_outbound();
                                 if !to_demote.is_empty() {
                                     info!(
                                         count = to_demote.len(),
