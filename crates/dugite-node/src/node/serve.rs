@@ -343,27 +343,6 @@ impl LedgerUtxoProvider {
         );
         None
     }
-
-    /// Read the live ledger and the undo plan under the documented lock order, at a
-    /// moment where both are at the same block ([`Self::with_coherent`]).
-    fn with_pinned<T>(
-        &self,
-        at: &UtxoViewPoint,
-        f: impl FnOnce(&LedgerState, &[dugite_ledger::UtxoDiff]) -> T,
-    ) -> Option<T> {
-        tokio::task::block_in_place(|| {
-            self.with_coherent(|ledger, seq| {
-                let undo = Self::undo_diffs(seq, at)?;
-                if !undo.is_empty() {
-                    tracing::debug!(
-                        blocks = undo.len(),
-                        "UTxO query: undoing blocks applied after the acquired point"
-                    );
-                }
-                Some(f(ledger, &undo))
-            })?
-        })
-    }
 }
 
 /// Whether two points are the same block. `Origin` has two spellings
@@ -508,49 +487,100 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
         self.utxos_at_addresses_bytes(&[addr_bytes.to_vec()], at, usize::MAX)
     }
 
-    /// One lock and one undo plan for the whole set of addresses.
+    /// One undo plan for the whole set of addresses, and no output read under a lock.
+    ///
+    /// Under the ledger and `LedgerSeq` locks only this is taken: the undo plan, a read
+    /// view of the store, and a copy of the address index's inputs for the asked
+    /// addresses. The outputs are read from the view after the locks are released, so a
+    /// request for thousands of addresses does not make block apply wait for its reads.
+    /// (The address index is a plain map inside the store and has no view of its own;
+    /// that is why its entries for the asked addresses are copied.) The in-memory set
+    /// has no view: its entries are copied under the lock, from memory.
     fn utxos_at_addresses_bytes(
         &self,
         addrs: &[Vec<u8>],
         at: &UtxoViewPoint,
         limit: usize,
     ) -> Option<Vec<UtxoSnapshot>> {
-        // block_in_place + blocking_read so this works when called from within
-        // a tokio async runtime (avoids the "cannot block" panic).
-        self.with_pinned(at, |ledger, undo| {
-            let index = UndoIndex::build(net_effects(undo_steps(undo)), |o| o.address.clone());
-            let mut results = Vec::new();
-            for addr_bytes in addrs {
-                let addr = match dugite_primitives::address::Address::from_bytes(addr_bytes) {
-                    Ok(a) => a,
+        use dugite_ledger::UtxoLookup;
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+        /// What the live set has at one address.
+        enum Live {
+            /// The index's inputs; the outputs are in the view.
+            Inputs(Vec<TransactionInput>),
+            /// The in-memory set's entries.
+            Entries(Vec<(TransactionInput, TransactionOutput)>),
+        }
+        let decoded: Vec<dugite_primitives::address::Address> = addrs
+            .iter()
+            .filter_map(|addr_bytes| {
+                match dugite_primitives::address::Address::from_bytes(addr_bytes) {
+                    Ok(a) => Some(a),
                     Err(e) => {
                         // The query handler logs one warning per query.
                         tracing::debug!(
                             "UTxO query: address decode failed: {e} (bytes len={})",
                             addr_bytes.len()
                         );
-                        continue;
+                        None
                     }
-                };
-                let mut set: std::collections::HashMap<_, _> = ledger
-                    .utxo
-                    .utxo_set
-                    .utxos_at_address(&addr)
-                    .into_iter()
-                    .collect();
+                }
+            })
+            .collect();
+        tokio::task::block_in_place(|| {
+            let (index, view, per_address) = self.with_coherent(|ledger, seq| {
+                let undo = Self::undo_diffs(seq, at)?;
+                let index = UndoIndex::build(net_effects(undo_steps(&undo)), |o| o.address.clone());
+                let set = &ledger.utxo.utxo_set;
+                let view = set.read_view();
+                // The undo plan can take away at most its removals: past the limit by
+                // more than that, the result is over the limit whatever follows.
+                let enough = limit.saturating_add(index.removes.len());
+                let mut taken = 0usize;
+                let mut per_address = Vec::with_capacity(decoded.len());
+                for addr in &decoded {
+                    let live = if view.is_some() {
+                        let inputs = set.inputs_at_address(addr);
+                        taken = taken.saturating_add(inputs.len());
+                        Live::Inputs(inputs)
+                    } else {
+                        let entries = set.utxos_at_address(addr);
+                        taken = taken.saturating_add(entries.len());
+                        Live::Entries(entries)
+                    };
+                    per_address.push(live);
+                    if taken > enough {
+                        break;
+                    }
+                }
+                Some((index, view, per_address))
+            })??;
+            // Both locks are released here.
+            let mut results = Vec::new();
+            for (addr, live) in decoded.iter().zip(per_address) {
+                let mut set: std::collections::HashMap<TransactionInput, TransactionOutput> =
+                    match live {
+                        Live::Entries(entries) => entries.into_iter().collect(),
+                        Live::Inputs(inputs) => inputs
+                            .into_iter()
+                            .filter_map(|input| {
+                                let output = view.as_ref()?.lookup(&input)?;
+                                Some((input, output))
+                            })
+                            .collect(),
+                    };
                 // The plan is chain-wide: an input's output has one address, so the last
                 // effect on an input is the same whichever address it is scoped to. A
                 // removal for another address's input is simply absent from `set`; a
                 // restore whose output sits at another address must not appear here.
                 if !index.is_empty() {
                     set.retain(|input, _| !index.is_removed(input));
-                    for (input, output) in index.restores_at(&addr) {
+                    for (input, output) in index.restores_at(addr) {
                         set.insert(input.clone(), output.clone());
                     }
                 }
                 tracing::debug!(
-                    addr_type = ?std::mem::discriminant(&addr),
-                    index_size = ledger.utxo.utxo_set.address_index_size(),
+                    addr_type = ?std::mem::discriminant(addr),
                     utxos_found = set.len(),
                     "UTxO query by address"
                 );
@@ -562,44 +592,79 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
                     break;
                 }
             }
-            results
+            Some(results)
         })
     }
 
+    /// The undo plan and a read view of the store are taken under the locks; the
+    /// outputs are read from the view after the locks are released. The in-memory set
+    /// has no view: the asked inputs are looked up under the lock, from memory.
     fn utxos_by_tx_inputs(
         &self,
         inputs: &[(Vec<u8>, u32)],
         at: &UtxoViewPoint,
     ) -> Option<Vec<UtxoSnapshot>> {
-        self.with_pinned(at, |ledger, undo| {
-            // Resolve every input against the pinned view with `undo_into`'s semantics: the
-            // last effect on an input over EVERY delta decides (an output created in one
-            // block and spent in a later one appears in both; stopping at the newest delta
-            // would see only the spend and report a UTxO that did not exist at the pinned
-            // point). The plan is built ONCE per query; each input is then one lookup.
-            let plan = net_effects(undo_steps(undo));
-            let mut results = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for (tx_hash_bytes, idx) in inputs {
-                if tx_hash_bytes.len() != 32 || !seen.insert((tx_hash_bytes.clone(), *idx)) {
-                    continue;
-                }
+        use dugite_ledger::UtxoLookup;
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+        // The asked inputs, each once, in the order asked.
+        let mut seen = std::collections::HashSet::new();
+        let asked: Vec<TransactionInput> = inputs
+            .iter()
+            .filter(|(tx_hash_bytes, idx)| {
+                tx_hash_bytes.len() == 32 && seen.insert((tx_hash_bytes.clone(), *idx))
+            })
+            .map(|(tx_hash_bytes, idx)| {
                 let mut hash_arr = [0u8; 32];
                 hash_arr.copy_from_slice(tx_hash_bytes);
-                let tx_input = dugite_primitives::transaction::TransactionInput {
+                TransactionInput {
                     transaction_id: dugite_primitives::hash::Hash32::from_bytes(hash_arr),
                     index: *idx,
+                }
+            })
+            .collect();
+        enum Live {
+            View(dugite_ledger::utxo_store::UtxoReadView),
+            Found(std::collections::HashMap<TransactionInput, TransactionOutput>),
+        }
+        tokio::task::block_in_place(|| {
+            let (plan, live) = self.with_coherent(|ledger, seq| {
+                // Resolve every input against the pinned view with `undo_into`'s
+                // semantics: the last effect on an input over EVERY delta decides (an
+                // output created in one block and spent in a later one appears in both;
+                // stopping at the newest delta would see only the spend and report a
+                // UTxO that did not exist at the pinned point). The plan is built ONCE
+                // per query; each input is then one lookup.
+                let undo = Self::undo_diffs(seq, at)?;
+                let plan = net_effects(undo_steps(&undo));
+                let set = &ledger.utxo.utxo_set;
+                let live = match set.read_view() {
+                    Some(view) => Live::View(view),
+                    None => Live::Found(
+                        asked
+                            .iter()
+                            .filter(|input| !plan.contains_key(*input))
+                            .filter_map(|input| Some((input.clone(), set.lookup(input)?)))
+                            .collect(),
+                    ),
                 };
-                let output = match plan.get(&tx_input) {
+                Some((plan, live))
+            })??;
+            // Both locks are released here.
+            let mut results = Vec::new();
+            for tx_input in &asked {
+                let output = match plan.get(tx_input) {
                     Some(UndoEffect::Restore(o)) => Some(o.clone()),
                     Some(UndoEffect::Remove) => None,
-                    None => ledger.utxo.utxo_set.lookup(&tx_input),
+                    None => match &live {
+                        Live::View(view) => view.lookup(tx_input),
+                        Live::Found(found) => found.get(tx_input).cloned(),
+                    },
                 };
                 if let Some(output) = output {
-                    results.push(utxo_to_snapshot(&tx_input, &output));
+                    results.push(utxo_to_snapshot(tx_input, &output));
                 }
             }
-            results
+            Some(results)
         })
     }
 
@@ -1552,7 +1617,7 @@ impl LedgerTxValidator {
         // correct alignment is to wait, not to invent a verdict.
         // `block_in_place` is this file's own established idiom for a
         // lock that may briefly block a worker — `LedgerUtxoProvider::
-        // with_pinned` above already takes this EXACT `ledger` lock with
+        // with_coherent` above already takes this EXACT `ledger` lock with
         // `blocking_read()` for LSQ UTxO queries. It hands the worker's
         // task queue to a replacement thread while parked, so the wait
         // does not starve the async pool; the parked duration is bounded
@@ -2321,6 +2386,11 @@ mod tests {
             (bare(0xfc), txout(6)),
             (bare(0xff), txout(7)),
         ];
+        let touched: Vec<TransactionInput> = created
+            .iter()
+            .chain(&spent)
+            .map(|(input, _)| input.clone())
+            .collect();
         let mut delta = LedgerDelta::new(SlotNo(10), Hash32::from_bytes([10u8; 32]), BlockNo(1));
         delta.utxo_diff = dugite_ledger::UtxoDiff {
             inserts: created.clone(),
@@ -2381,6 +2451,50 @@ mod tests {
         let took = started.elapsed();
         assert!(at_block == want_at_block, "pinned at the block: the store");
         assert!(at_anchor == want_at_anchor, "pinned at the anchor: undone");
+
+        // The other two queries read the same view. Every output is at one address, so
+        // by address the answer is the whole set of the point.
+        let sorted = |found: Vec<UtxoSnapshot>| {
+            let mut all: Vec<(Vec<u8>, u32, u64)> = found
+                .into_iter()
+                .map(|u| (u.tx_hash, u.output_index, u.lovelace))
+                .collect();
+            all.sort();
+            all
+        };
+        let address = vec![0x61u8; 29];
+        for (at, want) in [
+            (
+                UtxoViewPoint::Specific {
+                    slot: 10,
+                    hash: [10u8; 32],
+                },
+                &want_at_block,
+            ),
+            (UtxoViewPoint::Origin, &want_at_anchor),
+        ] {
+            let by_address = provider
+                .utxos_at_addresses_bytes(std::slice::from_ref(&address), &at, usize::MAX)
+                .expect("the point is in the window");
+            assert!(&sorted(by_address) == want, "by address at {at:?}");
+            // By input: everything the block touched, one untouched entry and one input
+            // that never existed.
+            let asked: Vec<(Vec<u8>, u32)> = touched
+                .iter()
+                .chain([&input(1, 1), &bare(0x77)])
+                .map(|i| (i.transaction_id.as_ref().to_vec(), i.index))
+                .collect();
+            let by_input = provider
+                .utxos_by_tx_inputs(&asked, &at)
+                .expect("the point is in the window");
+            let want_by_input: Vec<_> = want
+                .iter()
+                .filter(|(hash, index, _)| asked.contains(&(hash.clone(), *index)))
+                .cloned()
+                .collect();
+            assert!(!want_by_input.is_empty());
+            assert!(sorted(by_input) == want_by_input, "by input at {at:?}");
+        }
 
         // A point outside the window is refused, not answered from another point.
         assert!(provider
