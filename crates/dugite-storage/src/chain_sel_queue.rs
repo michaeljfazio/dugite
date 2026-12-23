@@ -309,8 +309,13 @@ impl InvalidBlockCache {
     ///
     /// Returns `None` if the block is unknown or its entry has expired.
     pub fn get(&mut self, hash: &BlockHeaderHash) -> Option<&str> {
+        self.get_at(hash, Instant::now())
+    }
+
+    /// [`Self::get`] at the time `now`.
+    fn get_at(&mut self, hash: &BlockHeaderHash, now: Instant) -> Option<&str> {
         if let Some(entry) = self.entries.get(hash) {
-            if entry.inserted_at.elapsed() < self.ttl {
+            if now.saturating_duration_since(entry.inserted_at) < self.ttl {
                 // Entry is still valid — return a reference to the reason.
                 // Safety: re-borrow through the map for lifetime correctness.
                 return self.entries.get(hash).map(|e| e.reason.as_str());
@@ -2286,20 +2291,21 @@ mod tests {
 
     #[test]
     fn test_invalid_block_cache_ttl_expiry() {
-        // Use a TTL short enough to expire within a test.
-        let mut cache = InvalidBlockCache::with_ttl(Duration::from_millis(1));
+        let mut cache = InvalidBlockCache::new();
         let hash = Hash32::from_bytes([0x22; 32]);
 
         cache.insert(hash, "expired entry".to_string());
+        let end = cache.entries[&hash].inserted_at + InvalidBlockCache::DEFAULT_TTL;
 
-        // Entry is present immediately after insertion.
-        assert!(cache.get(&hash).is_some());
-
-        // Wait for TTL to expire.
-        std::thread::sleep(Duration::from_millis(10));
+        // Entry is present until its lifetime is over.
+        let just_before = end - Duration::from_nanos(1);
+        assert_eq!(cache.get_at(&hash, just_before), Some("expired entry"));
 
         // Lookup should find the entry expired and return None.
-        assert!(cache.get(&hash).is_none(), "expired entry should be absent");
+        assert!(
+            cache.get_at(&hash, end).is_none(),
+            "expired entry should be absent"
+        );
         // Lazy removal should have shrunk the map.
         assert_eq!(cache.len(), 0);
     }
