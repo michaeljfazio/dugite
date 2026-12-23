@@ -7746,7 +7746,7 @@ impl Node {
                                             // it to Cold directly rather than leaving it
                                             // dangling.
                                             if let Err(e) =
-                                                lifecycle.demote_to_cold(addr, &mut pm).await
+                                                lifecycle.release_outbound(addr, &mut pm).await
                                             {
                                                 if matches!(e, LifecycleError::NotConnected(_)) {
                                                     pm.peer_disconnected(&addr);

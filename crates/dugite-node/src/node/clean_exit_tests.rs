@@ -15,7 +15,7 @@ use super::connection_lifecycle::tests::{
     use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, LifecycleError, PeerFailureKind};
-use super::networking::{NodePeerManager, PeerManagerConfig};
+use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 use dugite_network::codec::Point;
 use dugite_network::peer::governor::{
@@ -1250,6 +1250,113 @@ async fn a_promotion_that_our_policy_refuses_is_no_failure() {
         .handle_governor_action(GovernorAction::PromoteToWarm(cold), &mut us.pm)
         .await;
     assert_eq!(us.failures_of(cold), 0);
+}
+
+impl Us {
+    /// The peer is a local root that is not `trustable`.
+    fn make_untrusted_root(&mut self, addr: SocketAddr) {
+        self.pm.add_local_root_group(LocalRootGroupInfo {
+            name: "relay".into(),
+            addrs: vec![addr],
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            trustable: false,
+        });
+    }
+
+    /// What `Node::run` does at a tick while only trusted peers are allowed.
+    async fn clamp_tick(&mut self) {
+        for addr in self.pm.untrusted_established_outbound() {
+            self.lc
+                .handle_governor_action(GovernorAction::DemoteToCold(addr), &mut self.pm)
+                .await;
+        }
+        self.sweep().await;
+    }
+}
+
+/// While only trusted peers are allowed, we stop following a relay that is not
+/// one, and it goes on following us on the same connection, whoever opened it
+/// (`ConnectionManager/Core.hs` L1968-1986: `DuplexState` to `InboundState
+/// Duplex`). It is no established peer of ours then, until it is promoted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_the_clamp_refuses_goes_on_following_us() {
+    for opened in [Opened::ByThem, Opened::ByUs] {
+        let mut us = Us::new();
+        let (addr, conn) = us.warm_peer(opened).await;
+        us.make_untrusted_root(addr);
+        let mut remote = us.promote(addr, conn).await;
+        let mut sync = remote.conn.chainsync_client_channel.take().unwrap();
+        let find = ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]);
+        sync.send(encode_message(&find)).await.unwrap();
+        let found = decode_message(&recv(&mut sync).await).unwrap();
+        assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
+        assert_eq!(first_rollback(&mut sync).await, Point::Origin);
+        assert_eq!(us.pm.untrusted_established_outbound(), [addr], "{opened:?}");
+
+        us.lc.store_sync_trusted_clamp(Some(Default::default()));
+        us.clamp_tick().await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert_eq!(next_header(&mut sync).await, 1, "while our clients stop");
+        remote.refuse_every_point().await;
+        remote.expect_the_others_done().await;
+        let start = Instant::now();
+        while !us.pm.untrusted_established_outbound().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "{opened:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            us.clamp_tick().await;
+        }
+        us.clamp_tick().await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert_eq!(directions(&us), (0, 1), "{opened:?}");
+        for n in 2..=OUR_LEN {
+            assert_eq!(next_header(&mut sync).await, n);
+        }
+
+        us.lc.store_sync_trusted_clamp(None);
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        remote.expect_find_intersect().await;
+        assert_eq!(us.pm.untrusted_established_outbound(), [addr], "{opened:?}");
+    }
+}
+
+/// Of a peer that does not use us, the clamp closes the connection that we
+/// opened. One that the peer opened is closed when it has been idle, though the
+/// peer is a local root.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clamp_closes_what_the_peer_does_not_use() {
+    let mut us = Us::new();
+    let (addr, ours) = us.warm_peer(Opened::ByUs).await;
+    us.make_untrusted_root(addr);
+    let _ours = us.promote(addr, ours).await;
+    let _theirs = us.pair_with(addr).await;
+    us.lc.store_sync_trusted_clamp(Some(Default::default()));
+    us.lc.set_idle_timeout(Duration::from_secs(1000));
+    us.clamp_tick().await;
+    assert_eq!(
+        us.lc.connection_count(),
+        1,
+        "the one that we opened is closed"
+    );
+    assert_eq!(us.lc.inbound_connection_count(), 1);
+    assert_eq!(us.state(addr), PeerState::Warm);
+    assert_eq!(directions(&us), (0, 1));
+    assert!(us.pm.untrusted_established_outbound().is_empty());
+
+    us.lc.set_idle_timeout(Duration::ZERO);
+    us.clamp_tick().await;
+    assert!(!us.lc.has_connection(&addr), "idle");
+
+    let mut us = Us::new();
+    let (addr, conn) = us.warm_peer(Opened::ByUs).await;
+    us.make_untrusted_root(addr);
+    let _remote = us.promote(addr, conn).await;
+    us.lc.store_sync_trusted_clamp(Some(Default::default()));
+    us.clamp_tick().await;
+    assert!(!us.lc.has_connection(&addr), "nobody uses it");
+    assert_eq!(us.failures_of(addr), 0);
 }
 
 /// The candidate of a connection that was closed is gone, and its client does not
