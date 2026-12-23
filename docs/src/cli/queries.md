@@ -298,20 +298,30 @@ Query the constitutional committee:
 dugite-cli query committee-state --socket-path ./node.sock
 ```
 
-Output:
+The output is the JSON cardano-cli prints (`--out-file` writes it to a file):
 
-```
-Constitutional Committee State (Conway)
-=======================================
-Active Members: 7
-Resigned Members: 1
-
-Cold Credential                                                    Hot Credential
---------------------------------------------------------------------------------------------------------------------------------------
-a1b2c3d4...                                                        e5f6a7b8...
-
-Resigned:
-  d4e5f6a7...
+```json
+{
+    "committee": {
+        "keyHash-65fc709a5e019b8aba76f6977c1c8770e4b36fa76f434efc588747b7": {
+            "expiration": 300,
+            "hotCredsAuthStatus": {
+                "contents": null,
+                "tag": "MemberResigned"
+            },
+            "nextEpochChange": {
+                "contents": 350,
+                "tag": "TermAdjusted"
+            },
+            "status": "Active"
+        }
+    },
+    "epoch": 150,
+    "threshold": {
+        "denominator": 3,
+        "numerator": 2
+    }
+}
 ```
 
 ## Transaction Mempool

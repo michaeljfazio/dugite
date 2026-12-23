@@ -119,6 +119,11 @@ fn query_bytes(name: &str) -> Vec<u8> {
         "stake_distribution2" => vec![
             0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x18, 0x25,
         ],
+        // `[3, [0, [0, [6, [27, cold, hot, statuses]]]]]`: three empty tagged sets.
+        "committee_state" => vec![
+            0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x84, 0x18, 0x1b, 0xd9, 0x01, 0x02,
+            0x80, 0xd9, 0x01, 0x02, 0x80, 0xd9, 0x01, 0x02, 0x80,
+        ],
         other => panic!("{other}"),
     }
 }
@@ -961,4 +966,39 @@ fn stake_address_info_prints_what_cardano_cli_prints() {
         answered += 1;
     }
     assert_eq!((answered, refused), (26, 10));
+}
+
+/// cardano-ledger 8af7a3a915's goldens for `queryCommitteeMembersState`: the
+/// node's reply bytes (two values in one list) and, dedented, the JSON of each.
+/// The second holds every status, hot credential state and next epoch change,
+/// resignations with and without an anchor included.
+#[test]
+fn committee_state_prints_the_haskell_golden_json() {
+    let cbor = fixture("n2c_committee_state", "golden", "cbor");
+    // `82 <empty state: 4 bytes> <full state>`.
+    for (state, want) in [
+        (
+            &cbor[1..5],
+            include_str!("fixtures/n2c_committee_state/golden/empty.json"),
+        ),
+        (
+            &cbor[5..],
+            include_str!("fixtures/n2c_committee_state/golden/members.json"),
+        ),
+    ] {
+        let mut reply = vec![0x82, 0x04, 0x81];
+        reply.extend_from_slice(state);
+        let script = Script(vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (query_bytes("committee_state"), reply),
+        ]);
+        let (output, asked) = run(&["committee-state"], script);
+        assert!(
+            output.status.success(),
+            "{}; asked {asked:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_answered("committee-state", &asked, "committee_state");
+        assert_eq!(stdout(&output), want.trim_end_matches('\n'));
+    }
 }

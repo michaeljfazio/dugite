@@ -4,6 +4,7 @@ pub mod bls_registration;
 pub mod byron;
 pub mod cert_view;
 pub mod cip_format;
+mod committee_state;
 pub(crate) mod credential;
 pub mod debug;
 pub mod friendly;

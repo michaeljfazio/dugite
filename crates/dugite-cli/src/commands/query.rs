@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
 use super::{
-    address_text, credential, haskell_json, kes_period_info, key_file, leadership,
+    address_text, committee_state, credential, haskell_json, kes_period_info, key_file, leadership,
     stake_address_info,
 };
 
@@ -170,6 +170,12 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
+        /// Output as JSON (the default)
+        #[arg(long)]
+        output_json: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query the transaction mempool
     TxMempool {
@@ -2948,6 +2954,8 @@ impl QueryCmd {
             QuerySubcommand::CommitteeState {
                 socket_path,
                 testnet_magic,
+                output_json: _,
+                out_file,
             } => {
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
@@ -2958,100 +2966,12 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [array(3) [map_members, maybe_threshold, epoch]]]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // consumed wrapper
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // CommitteeMembersState array(3)
-                let _ = decoder.array();
-
-                // [0] Map<ColdCredential, CommitteeMemberState>
-                // Each entry: (cold_cip0129, hot_cip0129, status_tag)
-                let mut members: Vec<(String, String, u32)> = Vec::new();
-                let mut resigned_count = 0u64;
-
-                // `encodeMap`: indefinite above 23 members.
-                read_map_items(&mut decoder, |decoder| {
-                    // Key: ColdCredential array(2) [type, hash]
-                    let _ = decoder.array();
-                    let cold_type = decoder.u8().unwrap_or(0);
-                    let cold_bytes = decoder.bytes().unwrap_or(&[]).to_vec();
-                    // Encode with CIP-0129 cc_cold1 / cc_cold_script1
-                    let cold = dugite_primitives::encode_cc_cold_from_cbor(cold_type, &cold_bytes)
-                        .unwrap_or_else(|_| hex::encode(&cold_bytes));
-
-                    // Value: CommitteeMemberState array(4)
-                    let _ = decoder.array();
-                    // [0] HotCredAuthStatus
-                    let status_arr = decoder.array().unwrap_or(Some(1)).unwrap_or(1);
-                    let status_tag = decoder.u32().unwrap_or(1);
-                    let mut hot = String::new();
-                    if status_tag == 0 && status_arr >= 2 {
-                        // MemberAuthorized: [0, hot_credential]
-                        let _ = decoder.array(); // [type, hash]
-                        let hot_type = decoder.u8().unwrap_or(0);
-                        let hot_bytes = decoder.bytes().unwrap_or(&[]).to_vec();
-                        // Encode with CIP-0129 cc_hot1 / cc_hot_script1
-                        hot = dugite_primitives::encode_cc_hot_from_cbor(hot_type, &hot_bytes)
-                            .unwrap_or_else(|_| hex::encode(&hot_bytes));
-                    } else if status_tag == 2 {
-                        resigned_count += 1;
-                        // MemberResigned: skip maybe_anchor
-                        if status_arr >= 2 {
-                            decoder.skip().ok();
-                        }
-                    }
-                    // [1] MemberStatus
-                    decoder.skip().ok();
-                    // [2] Maybe EpochNo
-                    decoder.skip().ok();
-                    // [3] NextEpochChange
-                    decoder.skip().ok();
-
-                    members.push((cold, hot, status_tag));
-                });
-
-                // [1] Maybe threshold
-                decoder.skip().ok();
-                // [2] Current epoch
-                let epoch = decoder.u64().unwrap_or(0);
-
-                println!("Constitutional Committee State (Conway)");
-                println!("=======================================");
-                println!("Epoch: {epoch}");
-                println!(
-                    "Active Members: {}",
-                    members.iter().filter(|(_, _, s)| *s == 0).count()
-                );
-                println!("Resigned Members: {resigned_count}");
-
-                let authorized: Vec<_> = members.iter().filter(|(_, _, s)| *s == 0).collect();
-                if !authorized.is_empty() {
-                    // CIP-0129 identifiers: cc_cold1/cc_cold_script1 and cc_hot1/cc_hot_script1
-                    println!(
-                        "\n{:<65} {:<65}",
-                        "Cold Credential (CIP-0129)", "Hot Credential (CIP-0129)"
-                    );
-                    println!("{}", "-".repeat(132));
-                    for (cold, hot, _) in &authorized {
-                        println!("{cold:<65} {hot:<65}");
+                let rendered = committee_state::render(&raw)?;
+                match out_file {
+                    Some(path) => std::fs::write(&path, &rendered)?,
+                    None => {
+                        use std::io::Write;
+                        std::io::stdout().lock().write_all(rendered.as_bytes())?;
                     }
                 }
 
