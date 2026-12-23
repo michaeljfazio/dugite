@@ -425,6 +425,9 @@ pub struct Mempool {
     /// Entries are added when a tx is admitted and removed when it is evicted,
     /// confirmed, or cascaded away.
     virtual_utxo: PoolMap<TransactionInput, TransactionOutput>,
+    /// How many outputs of `virtual_utxo` readers were given a copy of.
+    #[cfg(any(test, feature = "test-support"))]
+    virtual_outputs_copied: AtomicUsize,
     /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
     /// When tx B needs an output of tx A (which is still unconfirmed) as a
@@ -618,6 +621,8 @@ impl Mempool {
             fee_index: RwLock::new(PoolBTree::new()),
             claimed_inputs: PoolMap::new(),
             virtual_utxo: PoolMap::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            virtual_outputs_copied: AtomicUsize::new(0),
             dependents: RwLock::new(PoolHashMap::new()),
             total_bytes: RwLock::new(0),
             total_measure_bytes: AtomicUsize::new(0),
@@ -2621,7 +2626,19 @@ impl Mempool {
     /// view — on-chain UTxO first, virtual UTxO as a fallback — enabling Phase-1
     /// validation of transactions that chain off unconfirmed mempool outputs.
     pub fn lookup_virtual_utxo(&self, input: &TransactionInput) -> Option<TransactionOutput> {
-        self.virtual_utxo.get(input).map(|r| r.clone())
+        let output = self.virtual_utxo.get(input).map(|r| r.clone());
+        #[cfg(any(test, feature = "test-support"))]
+        self.virtual_outputs_copied
+            .fetch_add(usize::from(output.is_some()), Ordering::Relaxed);
+        output
+    }
+
+    /// How many pooled outputs were copied out so far, by lookups and snapshots, so a test can
+    /// count what a submission costs instead of timing it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn virtual_outputs_copied(&self) -> usize {
+        self.virtual_outputs_copied.load(Ordering::Relaxed)
     }
 
     /// Return a snapshot of the current virtual UTxO entries.
@@ -2633,12 +2650,18 @@ impl Mempool {
     /// txs as it goes (the rollback pass, the post-block sweep): a removed tx's
     /// outputs would stay visible, so a later tx that reads them as a reference input
     /// or collateral would be kept.  Those passes read `lookup_virtual_utxo`, which
-    /// reflects every removal made so far.
+    /// reflects every removal made so far.  So does admission: this copies every pending
+    /// output, too much for each submitted tx.
     pub fn virtual_utxo_snapshot(&self) -> HashMap<TransactionInput, TransactionOutput> {
-        self.virtual_utxo
+        let copy: HashMap<_, _> = self
+            .virtual_utxo
             .iter()
             .map(|r| (r.key().clone(), r.value().clone()))
-            .collect()
+            .collect();
+        #[cfg(any(test, feature = "test-support"))]
+        self.virtual_outputs_copied
+            .fetch_add(copy.len(), Ordering::Relaxed);
+        copy
     }
 
     /// Number of entries currently in the virtual UTxO set.
