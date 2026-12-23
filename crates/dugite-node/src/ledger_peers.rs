@@ -37,6 +37,9 @@ use num_rational::BigRational;
 use num_traits::{One, Zero};
 use rand::{Rng, RngCore};
 
+mod big_pool_count;
+pub use big_pool_count::big_ledger_pool_count;
+
 // ── Configuration: useLedgerAfterSlot ────────────────────────────────────────
 
 /// The topology's `useLedgerAfterSlot`, decoded as cardano-node does
@@ -238,10 +241,7 @@ pub fn accumulate_big_ledger_stake(pools: &[LedgerPool]) -> Vec<BigPool> {
     let total_big = BigInt::from(total);
     let mut out = Vec::new();
     let mut before: u128 = 0;
-    for pool in pools {
-        if before * 10 > total * 9 {
-            break;
-        }
+    for pool in &pools[..big_ledger_pool_count(pools.iter().map(|p| p.stake))] {
         let stake = u128::from(pool.stake);
         before += stake;
         out.push(BigPool {

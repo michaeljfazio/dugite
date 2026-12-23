@@ -13,7 +13,7 @@
 //! new ones.
 //!
 //! These two files are self-contained: `types.rs` has no `crate::` references
-//! and `encoding.rs` refers only to `types`.
+//! and `encoding.rs` refers only to `types` and to `crate::ledger_peers`, see there.
 
 // Both files are `pub` in dugite-node; only the items a target actually calls
 // are reachable here, so dead_code fires on the rest. An artefact of the
