@@ -714,7 +714,7 @@ fn dump_snapshot_ledger(
     let mut conway_committee_threshold: Option<(u64, u64)> = None;
     let mut conway_committee_members: Vec<([u8; 32], u64)> = Vec::new();
     let mut conway_constitution: Option<dugite_primitives::transaction::Constitution> = None;
-    let mut conway_initial_dreps: Vec<(dugite_primitives::hash::Hash28, u64)> = Vec::new();
+    let mut conway_injection = genesis::ConwayInjection::default();
     let mut conway_v3_cost_model: Option<Vec<i64>> = None;
     if let Some(ref genesis_path) = node_config.conway_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
@@ -726,11 +726,17 @@ fn dump_snapshot_ledger(
                 )
             })?;
             genesis.apply_to_protocol_params(&mut protocol_params);
-            conway_committee_threshold = genesis.committee_threshold();
+            conway_committee_threshold = Some(genesis.committee_threshold());
             conway_committee_members = genesis.committee_members();
-            conway_constitution = genesis.to_ledger_constitution();
-            conway_initial_dreps = genesis.initial_dreps_as_entries();
-            conway_v3_cost_model = genesis.plutus_v3_cost_model.clone();
+            conway_constitution = Some(genesis.to_ledger_constitution());
+            if node::chain_starts_in_conway(
+                protocol_params.protocol_version_major,
+                &node_config.hard_fork_triggers(),
+            ) {
+                conway_injection =
+                    genesis.injection(genesis_path.parent(), shelley_genesis_opt.as_ref())?;
+            }
+            conway_v3_cost_model = Some(genesis.plutus_v3_cost_model.clone());
             info!("Conway genesis loaded");
         }
     }
@@ -738,11 +744,9 @@ fn dump_snapshot_ledger(
     // Build ConwayGenesisInit for era-transition rules before variables are consumed.
     let conway_genesis_init = if conway_committee_threshold.is_some()
         || !conway_committee_members.is_empty()
-        || !conway_initial_dreps.is_empty()
         || conway_v3_cost_model.is_some()
     {
         Some(dugite_ledger::eras::ConwayGenesisInit {
-            initial_dreps: conway_initial_dreps.clone(),
             committee_members: conway_committee_members.clone(),
             committee_threshold: conway_committee_threshold,
             constitution: conway_constitution.clone(),
@@ -789,13 +793,13 @@ fn dump_snapshot_ledger(
         &genesis_config,
         &byron_genesis_utxos,
         byron_genesis_loaded.as_ref(),
+        &conway_injection,
     );
     node::seed_conway_genesis(
         &mut ledger,
         conway_committee_threshold,
         &conway_committee_members,
         conway_constitution,
-        &conway_initial_dreps,
     );
 
     Ok(DumpLedger {

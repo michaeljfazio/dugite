@@ -60,7 +60,15 @@ fn boot_with_triggers(pv: u64, triggers: &std::collections::BTreeMap<Era, u64>) 
         None,
         triggers.clone(),
     );
-    super::Node::init_fresh_ledger(&params, &params, Some(&genesis), &config, &[], None)
+    super::Node::init_fresh_ledger(
+        &params,
+        &params,
+        Some(&genesis),
+        &config,
+        &[],
+        None,
+        &Default::default(),
+    )
 }
 
 /// The ledger the node boots from for a chain at protocol version `pv`.

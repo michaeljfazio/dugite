@@ -239,7 +239,15 @@ fn genesis_ledger(network: &str, magic: u64) -> dugite_ledger::LedgerState {
         None,
         std::collections::BTreeMap::new(),
     );
-    super::Node::init_fresh_ledger(&params, &params, None, &config, &utxos, Some(&genesis))
+    super::Node::init_fresh_ledger(
+        &params,
+        &params,
+        None,
+        &config,
+        &utxos,
+        Some(&genesis),
+        &Default::default(),
+    )
 }
 
 pub(super) async fn preprod_harness() -> Harness {

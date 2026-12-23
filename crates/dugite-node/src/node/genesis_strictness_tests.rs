@@ -66,16 +66,25 @@ fn start(dir: &Path) -> anyhow::Result<Node> {
 
 /// The devnet genesis set with `edit` applied to the Shelley file.
 fn devnet_with(edit: impl FnOnce(&mut Value)) -> tempfile::TempDir {
+    devnet_with_era("shelley", edit)
+}
+
+/// The devnet genesis set with `edit` applied to the file of `era`.
+fn devnet_with_era(era: &str, edit: impl FnOnce(&mut Value)) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    for era in ["byron", "shelley", "alonzo", "conway"] {
-        let name = format!("{era}-genesis.json");
+    for file in ["byron", "shelley", "alonzo", "conway"] {
+        let name = format!("{file}-genesis.json");
         std::fs::copy(devnet_dir().join(&name), dir.path().join(&name)).expect("copy");
     }
-    let path = dir.path().join("shelley-genesis.json");
+    edit_genesis(dir.path(), era, edit);
+    dir
+}
+
+fn edit_genesis(dir: &Path, era: &str, edit: impl FnOnce(&mut Value)) {
+    let path = dir.join(format!("{era}-genesis.json"));
     let mut v: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
     edit(&mut v);
     std::fs::write(&path, v.to_string()).expect("write");
-    dir
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -707,4 +716,417 @@ fn the_query_snapshot_reports_the_ledger_ratios_of_every_genesis() {
             ("local devnet", 1, 1)
         ]
     );
+}
+
+/// `FromJSON AlonzoGenesis` (`Alonzo/Genesis.hs` L224-245), `FromJSON ConwayGenesis`
+/// (`Conway/Genesis.hs` L156-165) and the parsers under them.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_refuses_each_alonzo_and_conway_entry_haskell_does_not_parse() {
+    /// Removes the key at `path`, or gives it `value`.
+    fn put(v: &mut Value, path: &[&str], value: Option<Value>) {
+        let (last, parents) = path.split_last().unwrap();
+        let object = parents.iter().fold(v, |v, k| &mut v[*k]);
+        let object = object.as_object_mut().expect("an object");
+        match value {
+            Some(value) => object.insert(last.to_string(), value),
+            None => object.remove(*last),
+        };
+    }
+    let missing: &[(&str, &[&str])] = &[
+        ("alonzo", &["lovelacePerUTxOWord"]),
+        ("alonzo", &["costModels"]),
+        ("conway", &["constitution"]),
+        ("conway", &["constitution", "anchor"]),
+        ("conway", &["constitution", "anchor", "dataHash"]),
+        ("conway", &["committee"]),
+        ("conway", &["committee", "members"]),
+        ("conway", &["committee", "threshold"]),
+        ("conway", &["minFeeRefScriptCostPerByte"]),
+        ("conway", &["plutusV3CostModel"]),
+        ("conway", &["poolVotingThresholds", "ppSecurityGroup"]),
+        ("conway", &["dRepVotingThresholds", "ppNetworkGroup"]),
+        ("conway", &["dRepVotingThresholds", "ppEconomicGroup"]),
+        ("conway", &["dRepVotingThresholds", "ppTechnicalGroup"]),
+        ("conway", &["dRepVotingThresholds", "ppGovGroup"]),
+    ];
+    let short = "ab".repeat(27);
+    let long = "ab".repeat(29);
+    let key = "ab".repeat(28);
+    let mut cases: Vec<(&str, Vec<&str>, Option<Value>, String)> = missing
+        .iter()
+        .map(|(era, path)| {
+            let last = path.last().unwrap();
+            (*era, path.to_vec(), None, format!("missing field `{last}`"))
+        })
+        .collect();
+    let mut put_case = |era, path: &[&'static str], value, reason: &str| {
+        cases.push((era, path.to_vec(), Some(value), reason.to_string()));
+    };
+    let models: &[&str] = &["costModels"];
+    put_case("alonzo", models, json!({}), "expected \"PlutusV1\"");
+    put_case(
+        "alonzo",
+        models,
+        json!({ "PlutusV2": vec![0; 175] }),
+        "expected \"PlutusV1\"",
+    );
+    put_case(
+        "alonzo",
+        models,
+        json!({ "PlutusV1": vec![0; 165] }),
+        "supplied 165 does not match the expected number of 166",
+    );
+    put_case(
+        "alonzo",
+        models,
+        json!({ "PlutusV1": vec!["0"; 166] }),
+        "expected an array or an object of integers",
+    );
+    let unnamed: serde_json::Map<String, Value> =
+        (0..166).map(|i| (format!("key-{i}"), json!(0))).collect();
+    put_case(
+        "alonzo",
+        models,
+        json!({ "PlutusV1": unnamed }),
+        "parameter name missing from cost model",
+    );
+    put_case(
+        "alonzo",
+        &["extraConfig", "costModels", "PlutusV2"],
+        json!(["0"]),
+        "extraConfig.costModels.PlutusV2",
+    );
+    put_case(
+        "conway",
+        &["plutusV3CostModel"],
+        json!(vec![0; 297]),
+        "supplied 297 does not match the expected number of 251",
+    );
+    put_case(
+        "conway",
+        &["constitution", "script"],
+        json!(short),
+        "Invalid string length",
+    );
+    for (member, reason) in [
+        (key.clone(), "invalid credential"),
+        (format!("keyhash-{key}"), "invalid credential"),
+        (format!("keyHash-{short}"), "invalid hash"),
+        (format!("scriptHash-{long}"), "invalid hash"),
+    ] {
+        put_case(
+            "conway",
+            &["committee", "members"],
+            json!({ member.clone(): 1 }),
+            reason,
+        );
+        put_case(
+            "conway",
+            &["initialDReps"],
+            json!({ member: { "expiry": 1, "deposit": 1 } }),
+            reason,
+        );
+    }
+    put_case(
+        "conway",
+        &["committee", "members"],
+        json!({ format!("keyHash-{key}"): "1" }),
+        "expected u64",
+    );
+    for (state, field) in [
+        (json!({ "deposit": 1 }), "expiry"),
+        (json!({ "expiry": 1 }), "deposit"),
+        (
+            json!({ "expiry": 1, "deposit": 1, "anchor": { "url": "" } }),
+            "dataHash",
+        ),
+    ] {
+        put_case(
+            "conway",
+            &["initialDReps"],
+            json!({ format!("keyHash-{key}"): state }),
+            &format!("missing field `{field}`"),
+        );
+    }
+
+    for (delegatee, reason) in [
+        (json!({}), "does not contain a dRep or a poolId field"),
+        (json!({ "dRep": "drep-abstain" }), "invalid credential"),
+        (json!({ "dRep": "alwaysAbstain" }), "Invalid DRep"),
+        (json!({ "dRep": format!("keyHash-{key}") }), "Invalid DRep"),
+        (
+            json!({ "dRep": format!("drep-keyHash-{short}") }),
+            "invalid hash",
+        ),
+        (json!({ "poolId": short }), "Invalid string length"),
+        (
+            json!({ "poolId": key }),
+            "which the Shelley genesis does not register",
+        ),
+    ] {
+        put_case(
+            "conway",
+            &["extraConfig", "delegs"],
+            json!({ "data": { format!("keyHash-{key}"): delegatee } }),
+            reason,
+        );
+    }
+
+    for (era, path, value, reason) in cases {
+        let name = format!("{era} {path:?} = {value:?}");
+        let dir = devnet_with_era(era, |v| put(v, &path, value));
+        match start(dir.path()) {
+            Ok(_) => panic!("{name}: the node started"),
+            Err(e) => assert!(format!("{e:#}").contains(&reason), "{name}: {e:#}"),
+        }
+    }
+}
+
+/// `parseCostModels False [PlutusV1]` reads no other language, so a model under another one
+/// is neither refused nor used. An object is read by parameter name.
+#[test]
+fn the_alonzo_genesis_supplies_plutus_v1_only_in_parameter_order() {
+    let load = |models: Value| {
+        let dir = devnet_with_era("alonzo", |v| {
+            v["costModels"] = models;
+            v.as_object_mut().unwrap().remove("extraConfig");
+        });
+        let genesis =
+            crate::genesis::AlonzoGenesis::load(&dir.path().join("alonzo-genesis.json")).unwrap();
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.cost_models = Default::default();
+        genesis.apply_to_protocol_params(&mut params);
+        genesis.apply_extra_config_cost_models(&mut params);
+        params.cost_models
+    };
+    let in_order: Vec<i64> = (0..166).collect();
+    let got = load(json!({ "PlutusV1": in_order, "PlutusV2": [1], "PlutusV3": "x" }));
+    assert_eq!(got.plutus_v1.as_ref(), Some(&in_order));
+    assert_eq!((got.plutus_v2, got.plutus_v3), (None, None));
+
+    // cardano-node's own two spellings: mainnet's object, whose first values on chain are
+    // these, and the array cardano-cli writes into a devnet genesis.
+    let read = |path: PathBuf| -> Value {
+        serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json")
+    };
+    let mainnet = read(manifest_dir().join("../../config/mainnet/alonzo-genesis.json"));
+    assert!(mainnet["costModels"]["PlutusV1"].is_object());
+    let mainnet = load(mainnet["costModels"].clone()).plutus_v1.unwrap();
+    assert_eq!(mainnet.len(), 166);
+    assert_eq!(
+        mainnet[..17],
+        [197209, 0, 1, 1, 396231, 621, 0, 1, 150000, 1000, 0, 1, 150000, 32, 2477736, 29175, 4]
+    );
+    let devnet = read(devnet_dir().join("alonzo-genesis.json"));
+    let array: Vec<i64> = serde_json::from_value(devnet["costModels"]["PlutusV1"].clone()).unwrap();
+    assert_eq!(load(devnet["costModels"].clone()).plutus_v1, Some(array));
+}
+
+/// `injectDRepsThenDelegs` (`Conway/Transition.hs` L85-110) inserts each `DRepState` as given,
+/// and only when the chain starts in Conway; `Conway/Translation.hs` starts with no DReps.
+#[tokio::test(flavor = "multi_thread")]
+async fn genesis_dreps_are_registered_as_given_and_only_on_a_chain_that_starts_in_conway() {
+    use dugite_primitives::credentials::Credential;
+    let (key, script) = ("ab".repeat(28), "cd".repeat(28));
+    let dreps = json!({
+        format!("keyHash-{key}"): {
+            "expiry": 7, "deposit": 11,
+            "anchor": { "url": "https://drep.example", "dataHash": "ef".repeat(32) },
+            "delegators": ["ignored"],
+        },
+        format!("scriptHash-{script}"): { "expiry": 1_000, "deposit": 0 },
+    });
+    let boot = |major: u64, injected: bool| {
+        let dir = devnet_with_era("conway", |v| {
+            if injected {
+                v["extraConfig"]["initialDReps"] = json!({ "data": dreps });
+            } else {
+                v["extraConfig"]["initialDReps"] = json!({});
+                v["initialDReps"] = dreps.clone();
+            }
+        });
+        edit_genesis(dir.path(), "shelley", |v| {
+            v["protocolParams"]["protocolVersion"]["major"] = json!(major);
+        });
+        start(dir.path()).unwrap_or_else(|e| panic!("PV {major}: {e:#}"))
+    };
+    for injected in [false, true] {
+        let node = boot(10, injected);
+        let ledger = node.ledger_state.read().await;
+        let hash = |h: &str| Hash28::from_hex(h).unwrap();
+        let state = |cred: Credential| {
+            let d = &ledger.gov.governance.dreps[&cred.to_typed_hash32()];
+            assert_eq!(d.credential, cred);
+            assert!(d.delegs.is_empty());
+            let anchor = d
+                .anchor
+                .as_ref()
+                .map(|a| (a.url.clone(), a.data_hash.to_hex()));
+            (d.drep_expiry.0, d.deposit.0, anchor)
+        };
+        assert_eq!(ledger.gov.governance.dreps.len(), 2);
+        assert_eq!(
+            state(Credential::VerificationKey(hash(&key))),
+            (
+                7,
+                11,
+                Some(("https://drep.example".to_string(), "ef".repeat(32)))
+            )
+        );
+        assert_eq!(state(Credential::Script(hash(&script))), (1_000, 0, None));
+    }
+    let babbage = boot(8, false);
+    assert!(
+        babbage
+            .ledger_state
+            .read()
+            .await
+            .gov
+            .governance
+            .dreps
+            .is_empty(),
+        "a chain that starts before Conway gets none"
+    );
+}
+
+/// `InjectionNotAllowedOnMainnet`, from either place the DReps can be given.
+#[test]
+fn genesis_dreps_are_refused_on_mainnet() {
+    let state = json!({ format!("keyHash-{}", "ab".repeat(28)): { "expiry": 1, "deposit": 1 } });
+    for legacy in [true, false] {
+        let dir = devnet_with_era("conway", |v| {
+            if legacy {
+                v["initialDReps"] = state.clone();
+                v.as_object_mut().unwrap().remove("extraConfig");
+            } else {
+                v["extraConfig"]["initialDReps"] = json!({ "data": state });
+            }
+        });
+        let genesis =
+            crate::genesis::ConwayGenesis::load(&dir.path().join("conway-genesis.json")).unwrap();
+        assert_eq!(
+            genesis.initial_dreps(None, false).expect("a testnet").len(),
+            1
+        );
+        let err = genesis.initial_dreps(None, true).expect_err("mainnet");
+        assert!(err.to_string().contains("not allowed on Mainnet"), "{err}");
+    }
+}
+
+/// `processDelegation` (`Conway/Rules/Deleg.hs` L308-380) for each `delegs` entry, from either
+/// place, after the staking and the DReps and before the stake distribution is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn genesis_delegations_are_applied_only_on_a_chain_that_starts_in_conway() {
+    use dugite_primitives::credentials::Credential;
+    use dugite_primitives::transaction::DRep;
+    let shelley: Value =
+        serde_json::from_slice(&std::fs::read(devnet_dir().join("shelley-genesis.json")).unwrap())
+            .unwrap();
+    let stake: Vec<(String, String)> = shelley["staking"]["stake"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(cred, pool)| (cred.clone(), pool.as_str().unwrap().to_string()))
+        .collect();
+    let (moved, voter, stray_vote) = (&stake[0], &stake[1], &stake[2]);
+    let new_pool = shelley["staking"]["pools"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .find(|p| **p != moved.1)
+        .unwrap()
+        .clone();
+    let (drep, nobody) = ("ab".repeat(28), "cd".repeat(28));
+    let delegs = json!({
+        format!("keyHash-{}", moved.0): { "poolId": new_pool, "dRep": "drep-alwaysAbstain" },
+        format!("keyHash-{}", voter.0): { "dRep": format!("drep-keyHash-{drep}") },
+        format!("keyHash-{}", stray_vote.0): { "dRep": format!("drep-scriptHash-{nobody}") },
+        format!("keyHash-{nobody}"): { "dRep": format!("drep-keyHash-{drep}") },
+    });
+    let boot = |major: u64, injected: bool| {
+        let dir = devnet_with_era("conway", |v| {
+            v["extraConfig"] = json!({});
+            v["initialDReps"] =
+                json!({ format!("keyHash-{drep}"): { "expiry": 100, "deposit": 1 } });
+            if injected {
+                v["extraConfig"]["delegs"] = json!({ "data": delegs });
+            } else {
+                v["delegs"] = delegs.clone();
+            }
+        });
+        edit_genesis(dir.path(), "shelley", |v| {
+            v["protocolParams"]["protocolVersion"]["major"] = json!(major);
+        });
+        start(dir.path()).unwrap_or_else(|e| panic!("PV {major}: {e:#}"))
+    };
+    let hash = |h: &str| Hash28::from_hex(h).unwrap();
+    let key = |h: &str| Credential::VerificationKey(hash(h)).to_typed_hash32();
+    for injected in [false, true] {
+        let node = boot(10, injected);
+        let ledger = node.ledger_state.read().await;
+        let gov = &ledger.gov.governance;
+        assert_eq!(ledger.certs.delegations[&key(&moved.0)], hash(&new_pool));
+        assert_eq!(ledger.certs.delegations[&key(&voter.0)], hash(&voter.1));
+        assert_eq!(gov.vote_delegations.len(), 3);
+        assert_eq!(gov.vote_delegations[&key(&moved.0)], DRep::Abstain);
+        assert_eq!(
+            gov.vote_delegations[&key(&voter.0)],
+            DRep::KeyHash(key(&drep))
+        );
+        assert_eq!(
+            gov.vote_delegations[&key(&stray_vote.0)],
+            DRep::ScriptHash(hash(&nobody))
+        );
+        // The credential without an account gets none, but the DRep lists it.
+        assert!(!ledger.certs.reward_accounts.contains_key(&key(&nobody)));
+        let listed: std::collections::BTreeSet<_> =
+            gov.dreps[&key(&drep)].delegs.iter().copied().collect();
+        assert_eq!(listed, [key(&voter.0), key(&nobody)].into_iter().collect());
+        // The first leader schedule counts the stake where `delegs` put it.
+        let set = ledger.epochs.snapshots.set.as_ref().expect("set");
+        assert_eq!(set.delegations[&key(&moved.0)], hash(&new_pool));
+    }
+    let babbage = boot(8, false);
+    let ledger = babbage.ledger_state.read().await;
+    assert!(ledger.gov.governance.vote_delegations.is_empty());
+    assert_eq!(ledger.certs.delegations[&key(&moved.0)], hash(&moved.1));
+}
+
+/// `resolveInjectionSource "delegs"`: one source only, and none on Mainnet.
+#[test]
+fn genesis_delegations_from_two_places_or_on_mainnet_are_refused() {
+    let delegs = json!({
+        format!("keyHash-{}", "ab".repeat(28)): { "dRep": "drep-alwaysNoConfidence" }
+    });
+    let refusal = |legacy: bool, injected: bool, mainnet: bool| {
+        let dir = devnet_with_era("conway", |v| {
+            v["extraConfig"] = json!({});
+            if legacy {
+                v["delegs"] = delegs.clone();
+            }
+            if injected {
+                v["extraConfig"]["delegs"] = json!({ "data": delegs });
+            }
+        });
+        if mainnet {
+            edit_genesis(dir.path(), "shelley", |v| v["networkId"] = json!("Mainnet"));
+        }
+        let load = |era: &str| dir.path().join(format!("{era}-genesis.json"));
+        let mut shelley: ShelleyGenesis =
+            serde_json::from_slice(&std::fs::read(load("shelley")).unwrap()).unwrap();
+        shelley.staking = None;
+        crate::genesis::ConwayGenesis::load(&load("conway"))
+            .unwrap()
+            .injection(None, Some(&shelley))
+            .err()
+            .map(|e| format!("{e:#}"))
+    };
+    assert_eq!(refusal(true, false, false), None);
+    assert_eq!(refusal(false, true, false), None);
+    let both = refusal(true, true, false).expect("two sources");
+    assert!(both.contains("Conflicting injection sources"), "{both}");
+    for (legacy, injected) in [(true, false), (false, true)] {
+        let err = refusal(legacy, injected, true).expect("mainnet");
+        assert!(err.contains("delegs is not allowed on Mainnet"), "{err}");
+    }
 }

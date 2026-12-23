@@ -1228,14 +1228,13 @@ pub(crate) fn refresh_heavy_at_tip_gauges(metrics: &crate::metrics::NodeMetrics,
 
 // ─── NodeArgs ────────────────────────────────────────────────────────────────
 
-/// Seed what a Conway genesis puts into a ledger beside the protocol parameters: the
-/// committee, the constitution and the DReps. The node and `dump-snapshot` both call it.
+/// Seed the committee and the constitution of a Conway genesis. The node and `dump-snapshot`
+/// both call it. The DReps and delegations are part of [`Node::init_fresh_ledger`].
 pub(crate) fn seed_conway_genesis(
     ledger: &mut LedgerState,
     committee_threshold: Option<(u64, u64)>,
     committee_members: &[([u8; 32], u64)],
     constitution: Option<dugite_primitives::transaction::Constitution>,
-    initial_dreps: &[(dugite_primitives::hash::Hash28, u64)],
 ) {
     seed_conway_genesis_committee(ledger, committee_threshold, committee_members);
 
@@ -1247,52 +1246,44 @@ pub(crate) fn seed_conway_genesis(
             debug!("Seeded constitution from Conway genesis");
         }
     }
-
-    seed_conway_genesis_dreps(ledger, initial_dreps);
 }
 
-/// Seed the Conway genesis initial DReps into a ledger that starts from genesis
-/// or has not yet reached Conway.
+/// Register the Conway genesis `initialDReps` in a ledger at genesis, each state exactly as
+/// the file gives it.
 ///
-/// Haskell adds them only when translating into Conway
-/// (`addDefaultDRepsToState`, expiry = 0 + drep_activity, bootstrap phase with
-/// no dormant subtraction); afterwards the DRep set changes by certificates
-/// only, and may be empty. A ledger restored at a chain point already in Conway
-/// holds its DReps as the chain left them, so seeding it would bring back
-/// registrations the chain removed.
-fn seed_conway_genesis_dreps(
+/// `injectDRepsThenDelegs` (cardano-ledger 95b369053fd3, `Conway/Transition.hs` L85-110) is
+/// `Map.insert cred drepState`: the expiry is the file's, not `drepActivity` from now. It runs
+/// only when the chain STARTS in Conway (`injectIntoTestState` of the first era); the
+/// Babbage->Conway translation begins with no DReps (`def & certDStateL .. & certPStateL ..`,
+/// `Conway/Translation.hs`). `dreps` is therefore empty on every other chain.
+pub(crate) fn seed_conway_genesis_dreps(
     ledger: &mut LedgerState,
-    conway_initial_dreps: &[(dugite_primitives::hash::Hash28, u64)],
+    dreps: &crate::genesis::ListMap<
+        dugite_primitives::credentials::Credential,
+        crate::genesis::GenesisDRepState,
+    >,
 ) {
-    if ledger.tip.point != Point::Origin && ledger.era >= dugite_primitives::era::Era::Conway {
+    use dugite_primitives::value::Lovelace;
+    use dugite_primitives::EpochNo;
+    if ledger.tip.point != Point::Origin || dreps.is_empty() {
         return;
     }
-    if ledger.gov.governance.dreps.is_empty() && !conway_initial_dreps.is_empty() {
-        use dugite_ledger::state::DRepRegistration;
-        use dugite_primitives::credentials::Credential;
-        use dugite_primitives::value::Lovelace;
-        use dugite_primitives::EpochNo;
-        let count = conway_initial_dreps.len();
-        let drep_activity = ledger.epochs.protocol_params.drep_activity;
-        let gov = std::sync::Arc::make_mut(&mut ledger.gov.governance);
-        for (hash28, deposit) in conway_initial_dreps {
-            let credential = Credential::VerificationKey(*hash28);
-            let cred_hash = credential.to_typed_hash32();
-            gov.dreps.insert(
-                cred_hash,
-                DRepRegistration {
-                    credential,
-                    deposit: Lovelace(*deposit),
-                    anchor: None,
-                    registered_epoch: EpochNo(0),
-                    drep_expiry: EpochNo(drep_activity),
-                    active: true,
-                    delegs: Default::default(),
-                },
-            );
-        }
-        debug!("Seeded {} initial DReps from Conway genesis", count);
+    let gov = std::sync::Arc::make_mut(&mut ledger.gov.governance);
+    for (credential, state) in dreps.iter() {
+        gov.dreps.insert(
+            credential.to_typed_hash32(),
+            dugite_ledger::state::DRepRegistration {
+                credential: credential.clone(),
+                deposit: Lovelace(state.deposit),
+                anchor: state.anchor.as_ref().map(|a| a.to_ledger()),
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(state.expiry),
+                active: true,
+                delegs: Default::default(),
+            },
+        );
     }
+    debug!("Seeded {} initial DReps from Conway genesis", dreps.len());
 }
 
 /// Seed the Conway genesis committee into a ledger that starts from genesis or
@@ -2447,7 +2438,7 @@ impl Node {
         let mut conway_committee_threshold: Option<(u64, u64)> = None;
         let mut conway_committee_members: Vec<([u8; 32], u64)> = Vec::new();
         let mut conway_constitution: Option<dugite_primitives::transaction::Constitution> = None;
-        let mut conway_initial_dreps: Vec<(dugite_primitives::hash::Hash28, u64)> = Vec::new();
+        let mut conway_injection = crate::genesis::ConwayInjection::default();
         let mut conway_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
         let mut conway_v3_cost_model: Option<Vec<i64>> = None;
         if let Some(ref genesis_path) = args.config.conway_genesis_file {
@@ -2461,11 +2452,20 @@ impl Node {
                         "Conway genesis loaded",
                     );
                     conway_genesis_file_hash = Some(hash);
-                    conway_committee_threshold = genesis.committee_threshold();
+                    conway_committee_threshold = Some(genesis.committee_threshold());
                     conway_committee_members = genesis.committee_members();
-                    conway_constitution = genesis.to_ledger_constitution();
-                    conway_initial_dreps = genesis.initial_dreps_as_entries();
-                    conway_v3_cost_model = genesis.plutus_v3_cost_model.clone();
+                    conway_constitution = Some(genesis.to_ledger_constitution());
+                    if chain_starts_in_conway(
+                        protocol_params.protocol_version_major,
+                        &args.config.hard_fork_triggers(),
+                    ) {
+                        conway_injection = genesis
+                            .injection(genesis_path.parent(), shelley_genesis.as_ref())
+                            .map_err(|e| {
+                                e.context(format!("the Conway genesis {}", genesis_path.display()))
+                            })?;
+                    }
+                    conway_v3_cost_model = Some(genesis.plutus_v3_cost_model.clone());
                     genesis.apply_to_protocol_params(&mut protocol_params);
                 }
                 // Fatal, as for Byron and Shelley above.
@@ -2592,10 +2592,8 @@ impl Node {
         let conway_genesis_init = {
             let has_data = conway_committee_threshold.is_some()
                 || !conway_committee_members.is_empty()
-                || !conway_initial_dreps.is_empty()
                 || conway_v3_cost_model.is_some();
             has_data.then(|| dugite_ledger::eras::ConwayGenesisInit {
-                initial_dreps: conway_initial_dreps.clone(),
                 committee_members: conway_committee_members.clone(),
                 committee_threshold: conway_committee_threshold,
                 constitution: conway_constitution.clone(),
@@ -3017,6 +3015,7 @@ impl Node {
                     &genesis_config,
                     &byron_genesis_utxos,
                     byron_genesis_loaded.as_ref(),
+                    &conway_injection,
                 )
             }
         };
@@ -3025,7 +3024,6 @@ impl Node {
             conway_committee_threshold,
             &conway_committee_members,
             conway_constitution,
-            &conway_initial_dreps,
         );
 
         // The Conway genesis init data for the era-transition rules (and the
@@ -12371,6 +12369,7 @@ impl Node {
         genesis_config: &dugite_ledger::GenesisConfig,
         byron_genesis_utxos: &[(Vec<u8>, u64)],
         byron_genesis: Option<&ByronGenesis>,
+        conway_injection: &crate::genesis::ConwayInjection,
     ) -> LedgerState {
         let network_magic = genesis_config.network_magic;
         let mut ledger = LedgerState::new(protocol_params.clone());
@@ -12482,6 +12481,18 @@ impl Node {
             }
         }
 
+        // `conwayRegisterInitialFundsThenStaking` (cardano-ledger 8af7a3a915, `Conway/
+        // Transition.hs` L170-187): the DReps, then the `delegs`, after the staking and before
+        // `resetStakeDistribution`. The caller passes none unless the chain starts in Conway.
+        seed_conway_genesis_dreps(&mut ledger, &conway_injection.initial_dreps);
+        for (credential, delegatee) in conway_injection.delegs.iter() {
+            ledger.seed_genesis_conway_delegation(
+                credential,
+                delegatee.pool_id,
+                delegatee.drep.as_ref(),
+            );
+        }
+
         // Populate the initial stake snapshot from seeded pools/delegations so
         // cold-start leader election has a non-empty `set`.  Mirrors Haskell's
         // `resetStakeDistribution` in cardano-ledger Shelley/Transition.hs.
@@ -12556,7 +12567,7 @@ impl Node {
 /// 0; an era without one follows the protocol-version rule
 /// (`TriggerHardForkAtVersion`), so Conway is active at epoch 0 when the
 /// genesis protocol major has reached Conway's first major.
-fn chain_starts_in_conway(
+pub(crate) fn chain_starts_in_conway(
     genesis_pv_major: u64,
     triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> bool {
@@ -14820,10 +14831,16 @@ mod tests {
             params.clone(),
             params.clone(),
         );
-        let dreps = [(
-            dugite_primitives::hash::Hash28::from_bytes([7u8; 28]),
-            500u64,
-        )];
+        let dreps = crate::genesis::ListMap(vec![(
+            dugite_primitives::credentials::Credential::VerificationKey(
+                dugite_primitives::hash::Hash28::from_bytes([7u8; 28]),
+            ),
+            crate::genesis::GenesisDRepState {
+                expiry: 9,
+                anchor: None,
+                deposit: 500,
+            },
+        )]);
         let mut imported = dugite_ledger::LedgerState::from_haskell_snapshot(&hs);
         assert!(imported.gov.governance.dreps.is_empty());
         super::seed_conway_genesis_dreps(&mut imported, &dreps);
@@ -18791,7 +18808,15 @@ mod tests {
             None,
             std::collections::BTreeMap::new(),
         );
-        let ledger = Node::init_fresh_ledger(&params, &params, Some(&genesis), &config, &[], None);
+        let ledger = Node::init_fresh_ledger(
+            &params,
+            &params,
+            Some(&genesis),
+            &config,
+            &[],
+            None,
+            &Default::default(),
+        );
 
         let key = |hex: &str| {
             Credential::VerificationKey(Hash28::from_hex(hex).unwrap()).to_typed_hash32()

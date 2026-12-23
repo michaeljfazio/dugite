@@ -150,7 +150,15 @@ fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
         None,
         std::collections::BTreeMap::new(),
     );
-    super::Node::init_fresh_ledger(&params, &params, Some(genesis), &config, &[], None)
+    super::Node::init_fresh_ledger(
+        &params,
+        &params,
+        Some(genesis),
+        &config,
+        &[],
+        None,
+        &Default::default(),
+    )
 }
 
 pub(super) fn pool_block(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
