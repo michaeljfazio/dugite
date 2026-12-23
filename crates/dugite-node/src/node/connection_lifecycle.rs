@@ -3169,8 +3169,8 @@ impl ConnectionLifecycleManager {
     /// The KeepAlive protocol sends periodic pings to detect dead connections.
     /// Runs for the entire Warm lifetime of the connection.
     ///
-    /// In Haskell, KeepAlive uses a 90-second interval and the Governor
-    /// monitors RTT measurements from responses.
+    /// A ping every 10 s; one that is not answered within 60 s ends the
+    /// connection, as in cardano-node.
     fn make_keepalive_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
         let keepalive_rtt_tx = self.keepalive_rtt_tx.clone();
         Box::new(move |mut channel, cancel| {
@@ -3226,15 +3226,7 @@ impl ConnectionLifecycleManager {
                         debug!(%addr, "keepalive task completed");
                         ClientProtocolOutcome::Ended
                     }
-                    Err(e) => {
-                        if let dugite_network::error::ProtocolError::KeepAliveTimeout {
-                            consecutive_failures,
-                        } = &e
-                        {
-                            warn!(%addr, consecutive_failures, "keepalive: peer unresponsive");
-                        }
-                        ClientProtocolOutcome::Failed(e.to_string())
-                    }
+                    Err(e) => ClientProtocolOutcome::Failed(e.to_string()),
                 }
             })
         })

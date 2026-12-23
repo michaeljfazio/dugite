@@ -201,7 +201,7 @@ per-protocol sections below give the upstream number.
 | BlockFetch batch | 2000 blocks per range; 2 500 000 B per `MsgBlock`; range span ≤ 432 000 slots | `protocol/blockfetch/` |
 | BlockFetch in-flight ranges | 100 per peer | `protocol/blockfetch/decision.rs` |
 | TxSubmission2 | 10 txids per request, `maxUnacked` 100, 1000 in-flight txids | `protocol/txsubmission/server.rs` |
-| KeepAlive | cookie `u16` randomly seeded per connection; ping every 10 s; pong timeout 30 s; 3 consecutive misses closes the connection; server accepts at most 144 000 pings/session | `protocol/keepalive/` |
+| KeepAlive | a random `u16` cookie for each ping; ping every 10 s; the first ping not answered within 60 s closes the connection; server accepts at most 144 000 pings/session | `protocol/keepalive/` |
 | PeerSharing | requests **8** peers per round, max **2** requests in flight globally; decode cap 255 addresses; non-routable addresses (RFC1918, CGNAT 100.64/10, loopback, link-local, IPv6 ULA) filtered on both sides | `protocol/peersharing/`, `node/connection_lifecycle.rs` |
 | Mux SDU payload read timeout | 30 s after a header arrives (header wait is deliberately unbounded) | `mux/ingress.rs` |
 | Inbound connection idle timeout | 300 s | `connection/manager.rs` |

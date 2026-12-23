@@ -343,16 +343,6 @@ pub enum ProtocolError {
         /// The time it had.
         limit: std::time::Duration,
     },
-    /// KeepAlive response timed out repeatedly, indicating an unresponsive peer.
-    ///
-    /// After `consecutive_failures` consecutive pong timeouts (default threshold: 3),
-    /// the KeepAlive client returns this error to signal that the peer should be
-    /// demoted and the connection closed. This provides faster failure detection
-    /// than waiting for the mux to die via TCP timeout or idle detection.
-    KeepAliveTimeout {
-        /// Number of consecutive pong timeouts before giving up.
-        consecutive_failures: u32,
-    },
     /// The remote peer violated a protocol integrity invariant. Unlike
     /// [`Self::BoundsExceeded`] (a resource/count bound), this signals that the
     /// peer delivered data inconsistent with what it attested — e.g. a
@@ -464,14 +454,6 @@ impl fmt::Display for ProtocolError {
                     f,
                     "{protocol}: the peer sent nothing in state {state} for {} s",
                     limit.as_secs()
-                )
-            }
-            Self::KeepAliveTimeout {
-                consecutive_failures,
-            } => {
-                write!(
-                    f,
-                    "KeepAlive: {consecutive_failures} consecutive response timeouts"
                 )
             }
             Self::Mux(e) => write!(f, "mux: {e}"),
@@ -701,11 +683,15 @@ mod tests {
         .to_string()
         .contains("bounds exceeded"));
 
-        assert!(ProtocolError::KeepAliveTimeout {
-            consecutive_failures: 3,
-        }
-        .to_string()
-        .contains("3 consecutive"));
+        assert_eq!(
+            ProtocolError::ExceededTimeLimit {
+                protocol: "KeepAlive",
+                state: "StServer",
+                limit: std::time::Duration::from_secs(60),
+            }
+            .to_string(),
+            "KeepAlive: the peer sent nothing in state StServer for 60 s"
+        );
     }
 
     #[test]
@@ -744,8 +730,10 @@ mod tests {
         let ne = NetworkError::Handshake(HandshakeError::Timeout);
         assert!(ne.to_string().contains("handshake"));
 
-        let ne = NetworkError::Protocol(ProtocolError::KeepAliveTimeout {
-            consecutive_failures: 2,
+        let ne = NetworkError::Protocol(ProtocolError::ExceededTimeLimit {
+            protocol: "KeepAlive",
+            state: "StServer",
+            limit: std::time::Duration::from_secs(60),
         });
         assert!(ne.to_string().contains("protocol"));
 
@@ -778,8 +766,10 @@ mod tests {
 
     #[test]
     fn protocol_to_network_error() {
-        let pe = ProtocolError::KeepAliveTimeout {
-            consecutive_failures: 1,
+        let pe = ProtocolError::ExceededTimeLimit {
+            protocol: "KeepAlive",
+            state: "StServer",
+            limit: std::time::Duration::from_secs(60),
         };
         let ne: NetworkError = pe.into();
         assert!(matches!(ne, NetworkError::Protocol(_)));
