@@ -76,6 +76,9 @@ jobs:
   cargo-audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
     steps:
       - uses: actions/checkout@v7
 
@@ -106,3 +109,12 @@ jobs:
       - name: Audit fuzz/Cargo.lock
         if: ${{ !cancelled() && steps.install-audit.outcome != 'failure' }}
         run: scripts/ci/cargo-audit-strict.sh fuzz/Cargo.lock
+
+      # Every ignored advisory has an owner issue that is still open. A closed
+      # owner fails; an unreachable GitHub only warns, except on the weekly run.
+      - name: Check the owners of ignored advisories
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ADVISORY_OWNERS_REQUIRE_ANSWER: ${{ github.event_name == 'schedule' && '1' || '0' }}
+        run: scripts/ci/advisory-owners.sh
