@@ -1729,6 +1729,10 @@ impl Node {
                     // the blocks past the one the chunk replay stopped at.
                     return false;
                 }
+                if *shutdown_rx.borrow() {
+                    // It has saved what it did. The LSM replay would go on.
+                    return false;
+                }
                 // Don't return — fall through to LSM replay check below.
                 // Chunk files from Mithril may not cover blocks that were
                 // previously synced by Dugite and flushed to ImmutableDB.
@@ -1889,9 +1893,8 @@ impl Node {
                     step("chunks");
                 }
                 metrics.record_progress();
-                // Check shutdown every 1000 blocks
-                let seen = counts.applied + counts.skipped;
-                if seen.is_multiple_of(1000) && *shutdown_rx.borrow() {
+                if *shutdown_rx.borrow() {
+                    let seen = counts.applied + counts.skipped;
                     info!("Shutdown requested during chunk replay at block {seen}");
                     return Err(anyhow::anyhow!(REPLAY_SHUTDOWN));
                 }
@@ -2053,8 +2056,21 @@ impl Node {
                 }
             }
 
-            // Re-enable address indexing and rebuild the index
-            {
+            // A stop only saves, as the replay does on its way: the replay that goes
+            // on from there rebuilds at its end. On a large ledger the rebuilds take
+            // longer than the save, and what stops the node waits for a limited time.
+            let stopped = result
+                .as_ref()
+                .is_err_and(|e| e.to_string() == REPLAY_SHUTDOWN);
+            if stopped {
+                let mut ls = ledger_state.blocking_write();
+                ls.utxo.utxo_set.set_wal_enabled(true);
+                ls.utxo.utxo_set.set_indexing_enabled(true);
+                if counts.applied == 0 {
+                    return (result, counts);
+                }
+            } else {
+                // Re-enable address indexing and rebuild the index
                 let mut ls = ledger_state.blocking_write();
                 ls.utxo.utxo_set.set_wal_enabled(true); // Re-enable WAL after replay
                 ls.utxo.utxo_set.set_indexing_enabled(true);
@@ -2298,8 +2314,8 @@ impl Node {
             ls.epoch
         };
         loop {
-            // Check shutdown every 1000 blocks
-            if replayed.is_multiple_of(1000) && replayed > 0 && *shutdown_rx.borrow() {
+            // At the last block the replay ends as it always does.
+            if current_slot < end_slot && *shutdown_rx.borrow() {
                 // A halt stops the replay through the same signal, and can come
                 // from a reader beside it. Nothing is saved after one.
                 if let Some(reason) = self.ledger_halted() {
@@ -2308,13 +2324,25 @@ impl Node {
                 }
                 info!(
                     replayed,
-                    current_slot, "Shutdown requested during LSM replay, saving snapshot"
+                    current_slot,
+                    saves = replayed > 0 && !validating_volatile,
+                    "Shutdown requested during LSM replay"
                 );
+                // Only that: see the chunk replay. The next start does the rest.
+                // Among the blocks of the VolatileDB not even that, as on the way: a
+                // snapshot within k blocks of the tip is no start point, so the next
+                // start would pass it over.
                 let mut ls = self.ledger_state.write().await;
-                if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &self.database_path) {
-                    warn!("Failed to save snapshot on shutdown: {e}");
+                ls.utxo.utxo_set.set_wal_enabled(true);
+                ls.utxo.utxo_set.set_indexing_enabled(true);
+                if replayed > 0 && !validating_volatile {
+                    if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &self.database_path)
+                    {
+                        error!("Failed to save snapshot on shutdown: {e}");
+                    }
                 }
-                break;
+                self.publish_ledger_view(&ls);
+                return pushed_deltas || keep_volatile_window;
             }
 
             let (block_data, next_is_volatile) = {

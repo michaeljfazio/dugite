@@ -236,8 +236,9 @@ terminationGracePeriodSeconds: 300
 ```
 
 A clean stop flushes the ChainDB and saves the ledger snapshot. If Kubernetes kills
-the node before that, the next start
-[checks every stored block](../reference/troubleshooting.md), so do not lower this.
+the node before that, the next start may
+[check every stored block](../reference/troubleshooting.md#stopping-the-node), and a
+ledger replay loses up to 30 minutes of its work. So do not lower this.
 
 ### Security contexts
 

@@ -67,8 +67,8 @@ pub use rewards::{
 pub use rewards::Rat;
 pub(crate) use rewards::{apply_negative_rewards, apply_reserves_delta};
 pub use snapshot::{
-    check_snapshot_backend_match, infer_backend_from_snapshot, BackendCheckResult, SnapshotBackend,
-    SnapshotMeta,
+    check_snapshot_backend_match, infer_backend_from_snapshot, save_progress, BackendCheckResult,
+    SnapshotBackend, SnapshotMeta,
 };
 pub use snapshot_format::LedgerStateSnapshot;
 pub use substates::{CertSubState, ConsensusSubState, EpochSubState, GovSubState, UtxoSubState};

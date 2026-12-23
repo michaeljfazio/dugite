@@ -43,7 +43,7 @@ docker pull ghcr.io/michaeljfazio/dugite:<version>
 The image is distroless, runs as non-root (uid 65532), ships all four binaries (`dugite-node`, `dugite-cli`, `dugite-config`, `dugite-monitor`), and bundles the `config/` tree at `/opt/dugite/config/`. `ENTRYPOINT` is `dugite-node`; the default command runs a preview relay.
 
 ```bash
-docker run --rm \
+docker run --rm --stop-timeout 300 \
   -v dugite-db:/opt/dugite/db \
   -v dugite-ipc:/opt/dugite/ipc \
   -p 3001:3001 \
@@ -54,6 +54,8 @@ docker run --rm \
       --socket-path /opt/dugite/ipc/node.sock \
       --host-addr 0.0.0.0 --port 3001
 ```
+
+`--stop-timeout 300` gives the node [time to stop](./reference/troubleshooting.md#stopping-the-node); Docker's default is 10 s.
 
 A Helm chart is published alongside the image as an OCI artifact:
 

@@ -87,16 +87,36 @@ On SIGTERM the node demotes its peers, flushes volatile blocks to the
 ImmutableDB, fsyncs the chunk and secondary index files, writes the primary
 index and `tip.meta`, persists the mmap block index, stamps the
 `immutable/clean` marker, and finally saves a ledger snapshot. The flush and
-persist phase has a 30 s budget; the final snapshot has its own 120 s budget on
-large databases. Wait for the process to actually exit.
+persist phase has a 30 s budget; the final snapshot, with the UTxO store's part of it, is
+given up when it has written nothing for 120 s. Wait for the process to actually exit.
 
-If the node is busy and cannot begin with this within 90 s, for example at the end
-of a ledger replay, it exits by itself without these steps. If it had stored blocks
-since its start, there is then no marker, and the next start checks every stored
-block. Give the node 300 s before a SIGKILL: `TimeoutStopSec=300` in the
-systemd units we ship, `terminationGracePeriodSeconds: 300` in the Helm chart. For
-Docker, where the default is 10 s, use `docker stop --time 300` or start the
-container with `--stop-timeout 300`.
+If the node is stuck and cannot begin with this within 90 s, it exits by itself
+without these steps. If it had stored blocks since its start, there is then no
+marker, and the next start checks every stored block.
+
+Give the node 300 s before a SIGKILL. A stop that is stuck ends by itself after 250 s
+at most.
+
+| Supervisor | Setting | |
+|---|---|---|
+| systemd | `TimeoutStopSec=300` | in the units we ship |
+| Kubernetes | `terminationGracePeriodSeconds: 300` | the Helm chart's default |
+| Docker | `--stop-timeout 300` for `docker run`, or `docker stop --time 300` | Docker's default is 10 s |
+| Docker Compose | `stop_grace_period: 300s` | Compose's default is 10 s |
+
+**During the ledger replay of a start**, a stop saves a ledger snapshot of what is
+replayed so far and exits; the next start goes on from there. Only in the last part of
+the replay, the newest blocks up to the security parameter (2160 on mainnet), it saves
+none, because a start cannot begin among them: the next one goes on from the snapshot
+before. The 90 s do not end it
+while a step of the replay finishes or the snapshot is being written. Measured on
+preprod with 1.1 million UTxOs, by a version that also rebuilt its indexes on a stop:
+8 s. For mainnet it is not measured yet.
+
+If the node is killed all the same, or the power goes, the next start goes on from the
+last snapshot. A replay saves one every 30 minutes, so at worst it loses the work of
+the last 30 minutes and of a save under way. In the first 30 minutes there is none yet,
+and the replay begins again where it began.
 
 `kill -9` skips every one of those steps. The recorded consequences are a
 rebuilt block index at minimum, and — historically — a lost active-chunk index
