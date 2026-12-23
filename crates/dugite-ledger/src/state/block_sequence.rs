@@ -41,7 +41,7 @@ pub struct BlockSequence<'a> {
     params: &'a ProtocolParameters,
     slot: u64,
     contexts: TxContexts,
-    /// `None` until an accepted tx changes something other than the UTxO.
+    /// `None` until an accepted tx touches something other than the UTxO.
     state: Option<Threaded>,
     /// Delegators of DReps that left, whose DRep delegation is still in `state` and must read
     /// as cleared: [`Self::settle`] an account before anything reads it.
@@ -273,7 +273,7 @@ impl<'a> BlockSequence<'a> {
     /// A phase-2-invalid tx changes the UTxO only. The pre-Conway effects that are not in these
     /// sub-states (`GenesisKeyDelegation`, update proposals) are not threaded.
     pub fn accept(&mut self, tx: &Transaction, utxo: &impl UtxoLookup) -> Result<(), LedgerError> {
-        if tx.is_valid && changes_more_than_utxo(tx) {
+        if tx.is_valid && touches_more_than_utxo(tx) {
             let named = Named::by(tx);
             self.settle_accounts(&named);
             let mut state = match self.state.take() {
@@ -379,7 +379,9 @@ fn set_aside_delegators(state: &mut Threaded, named: &Named) -> Vec<imbl::HashSe
     aside
 }
 
-fn changes_more_than_utxo(tx: &Transaction) -> bool {
+/// Whether the era rules read or write more than the UTxO for `tx`. Account balance intervals
+/// change nothing, but the rules hold them against the accounts and can refuse the tx.
+fn touches_more_than_utxo(tx: &Transaction) -> bool {
     let b = &tx.body;
     !b.certificates.is_empty()
         || !b.withdrawals.is_empty()
@@ -387,6 +389,8 @@ fn changes_more_than_utxo(tx: &Transaction) -> bool {
         || !b.proposal_procedures.is_empty()
         || !b.direct_deposits.is_empty()
         || !b.sub_transactions.is_empty()
+        || !b.account_balance_intervals.is_empty()
+        || !b.starting_account_balance_intervals.is_empty()
 }
 
 #[cfg(test)]
@@ -747,6 +751,46 @@ mod tests {
             assert_ne!(before, after, "{what} did something");
             seq.accept(&tx, &UtxoSet::new()).unwrap();
             assert_state_is(&mut seq, &eager, what);
+        }
+    }
+
+    /// A tx whose only special content is an account balance interval is held against the
+    /// accounts the earlier txs of the block left: the first tx takes the 5 of account 1.
+    #[test]
+    fn a_balance_interval_is_held_against_the_state_the_earlier_txs_left() {
+        let (mut ls, mut params) = ledger();
+        ls.era = Era::Dijkstra;
+        params.protocol_version_major = 12;
+        let dijkstra = |tag, edit: Edit| {
+            let mut tx = tx(tag, edit);
+            tx.era = Era::Dijkstra;
+            tx
+        };
+        let exactly = |b| vec![(account(1), AccountBalanceInterval::exactly(Lovelace(b)))];
+        for starting in [false, true] {
+            let mut seq = BlockSequence::new(&ls, &params, 10);
+            let interval = |tag, balance| {
+                let intervals = exactly(balance);
+                dijkstra(
+                    tag,
+                    Box::new(move |b| match starting {
+                        true => b.starting_account_balance_intervals = intervals,
+                        false => b.account_balance_intervals = intervals,
+                    }),
+                )
+            };
+            let none = UtxoSet::new();
+            seq.accept(&interval(1, 5), &none).expect("holds at first");
+            let withdrawal = dijkstra(
+                2,
+                Box::new(|b| {
+                    b.withdrawals.insert(account(1), Lovelace(5));
+                }),
+            );
+            seq.accept(&withdrawal, &none).expect("the withdrawal");
+            let refused = seq.accept(&interval(3, 5), &none).unwrap_err().to_string();
+            assert!(refused.contains("AccountBalanceIntervals"), "{refused}");
+            seq.accept(&interval(4, 0), &none).expect("holds now");
         }
     }
 

@@ -1325,6 +1325,9 @@ pub fn convert_validation_error(
         VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
         },
+        VE::AccountBalanceIntervalsNotMet { failures } => {
+            TxValidationError::ScriptFailed { reason: failures }
+        }
         VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalKeyNotAnAccount: {key}"),
         },
@@ -2113,6 +2116,11 @@ mod tests {
             (
                 "WithdrawalsExceedAccountBalance",
                 "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "AccountBalanceIntervalsNotMet",
+                "Dijkstra ENTITIES / SUBENTITIES balance intervals; Dijkstra-only, no \
+                 TxValidationError arm yet",
             ),
             (
                 "WithdrawalKeyNotAnAccount",
