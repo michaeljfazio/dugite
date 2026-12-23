@@ -945,12 +945,13 @@ fn governance_and_pool_queries_print_what_cardano_cli_prints() {
 }
 
 /// `fixtures/n2c_utxo_queries.json`: outputs with every kind of address, value, datum and reference
-/// script in each output form, the selection of addresses, inputs and DReps, and replies that are
+/// script in each output form (a native script in CBOR that is not the ledger's too, which
+/// cardano-cli writes anew), the selection of addresses, inputs and DReps, and replies that are
 /// not a UTxO.
 #[test]
 fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
     let utxo = include_str!("fixtures/n2c_utxo_queries.json");
-    assert_eq!(prints_what_cardano_cli_prints(utxo), (23, 7));
+    assert_eq!(prints_what_cardano_cli_prints(utxo), (25, 7));
 }
 
 /// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.
