@@ -1,0 +1,55 @@
+name: Scheduled Tests
+
+# Ignored tests that guard behaviour nothing else in CI checks. Not a PR gate.
+on:
+  schedule:
+    # Nightly: the append across more than ten thousand chunks.
+    - cron: '30 2 * * *'
+    # Weekly, Sundays: the certificate chain of the live preview aggregator.
+    - cron: '30 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  immutable-gap:
+    name: Append across more than 10,000 chunks
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 2 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      # --no-tests=fail notices a renamed test.
+      - name: Run the test
+        run: cargo nextest run -p dugite-storage --run-ignored only --no-tests=fail -E 'test(more_than_ten_thousand)'
+
+  mithril-certificate:
+    name: Preview Mithril certificate chain
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '30 4 * * 0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      - name: Install protoc
+        # dugite-node depends on dugite-rpc, whose build.rs needs protoc.
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      # This depends on a live server: look at a failure before counting it as
+      # a defect.
+      - name: Run the test
+        run: cargo nextest run -p dugite-node --run-ignored only --no-tests=fail -E 'test(verify_preview_certificate_chain)'
