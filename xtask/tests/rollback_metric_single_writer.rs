@@ -171,7 +171,7 @@ fn old_conflated_metric_name_is_no_longer_exported() {
 
 /// Scripts, configuration and docs must not read the retired name either: a
 /// reader of a metric that is not served sees nothing, or 0. Comment lines may
-/// name it, to explain the rename.
+/// name it, to explain the rename, and so may the upgrade guide.
 #[test]
 fn old_conflated_metric_name_is_not_read_outside_comments() {
     let root = repo_root();
@@ -187,6 +187,10 @@ fn old_conflated_metric_name_is_not_read_outside_comments() {
     let mut readers = Vec::new();
     for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         let name = std::str::from_utf8(name).expect("UTF-8 path");
+        // Operators look for the old name there, to replace it in their dashboards.
+        if name == "docs/src/reference/upgrading.md" {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(root.join(name)) else {
             continue; // binary fixtures
         };
