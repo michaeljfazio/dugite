@@ -14,8 +14,9 @@
 //! 2. **[`SnapshotScheduler`]** — Decides when to persist the LedgerSeq anchor
 //!    state to disk.  Triggers on epoch boundary, slot-delta thresholds, or
 //!    graceful shutdown — mirroring Haskell's `defaultSnapshotPolicy` in
-//!    `LedgerDB/Snapshots.hs` (slot interval `k * 2`, rate limit 10 min,
-//!    jitter `[5 min, 10 min]`).  The actual persistence is carried out by a
+//!    `LedgerDB/Snapshots.hs` (rate limit 10 min, and once the node has been
+//!    caught up a random delay of 5 min to 6 h).  The actual persistence is
+//!    carried out by a
 //!    caller-supplied callback so that this module remains free of any
 //!    `dugite-ledger` dependency.
 //!
@@ -79,18 +80,14 @@ pub const DEFAULT_SNAPSHOT_SLOT_INTERVAL: u64 = 4_320;
 /// or after a wake-from-suspend slot catch-up).
 pub const DEFAULT_SNAPSHOT_RATE_LIMIT: Duration = Duration::from_secs(600);
 
-/// Lower bound of the jitter window applied after a slot-interval trigger.
-///
-/// Matches Haskell's `fiveMinutes = 5 * 60`.  Once the slot delta exceeds
-/// the interval, the actual snapshot fire time is deferred by a uniform
-/// random delay in `[DEFAULT_SNAPSHOT_JITTER_MIN, DEFAULT_SNAPSHOT_JITTER_MAX]`
-/// to spread snapshot I/O load across a population of nodes.
+/// Shortest random delay between a trigger and its snapshot, once the node has been
+/// caught up: Haskell's `fiveMinutes` in `mithrilSnapshotPolicyArgs`
+/// (`LedgerDB/Snapshots.hs` L670-690, ouroboros-consensus 5.5.0.0).
 pub const DEFAULT_SNAPSHOT_JITTER_MIN: Duration = Duration::from_secs(5 * 60);
 
-/// Upper bound of the jitter window applied after a slot-interval trigger.
-///
-/// Matches Haskell's `tenMinutes = 10 * 60`.
-pub const DEFAULT_SNAPSHOT_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+/// Longest such delay: Haskell's `sixHours`, in the same place. It keeps the work
+/// away from the epoch boundary and spreads the writes of the network's nodes.
+pub const DEFAULT_SNAPSHOT_JITTER_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Minimum wall-clock gap between epoch-boundary snapshots during bulk sync
 /// (catch-up mode, issue #747).  Default 30 minutes — 3× the at-tip rate
@@ -261,10 +258,21 @@ impl Default for GcScheduler {
 /// 1. **Epoch boundary** — the current epoch number is greater than the epoch
 ///    at the last snapshot.
 /// 2. **Slot interval** — the slot delta since the last snapshot exceeds
-///    `snapshot_slot_interval` (default `k * 2`).  Subject to the rate limit
-///    and jitter described below.
+///    `snapshot_slot_interval` (default `k * 2`).
 /// 3. **Graceful shutdown** — [`SnapshotScheduler::request_shutdown_snapshot`]
 ///    forces an immediate snapshot regardless of counters.
+///
+/// The first two are subject to a rate limit, and wait out a random delay once the
+/// node has been caught up ([`SnapshotScheduler::note_caught_up`]). Until then nothing
+/// is delayed, as in Haskell (`delaySnapshotsOnceCaughtUp`, `Node.hs` L885-907). Nor is
+/// the first snapshot of a run, which Haskell does not have: it is there for a rollback
+/// deeper than the ledger states in memory, and restarts are not simultaneous.
+///
+/// While a delay runs, no other trigger is looked at, as Haskell takes no request
+/// while one is being served (`snapshotRequestInFlight`). Haskell delays the WRITE of a
+/// state it holds on to; here the snapshot is TAKEN after the delay, of the state the
+/// ledger has then. The UTxO store's part of a snapshot is written when it is taken, so
+/// a delay after that would not spread it, and nothing has to be kept in memory.
 ///
 /// The actual I/O is performed by a caller-supplied `save_fn` closure.  This
 /// keeps `dugite-storage` free of any `dugite-ledger` dependency.
@@ -277,9 +285,7 @@ impl Default for GcScheduler {
 ///
 /// * `defInterval = k * 2` slots (the slot-based trigger).
 /// * `defRateLimit = 600 s` (10 min hard floor between any two snapshots).
-/// * `[fiveMinutes, tenMinutes] = [300, 600] s` random jitter applied after
-///   the slot trigger fires, so that the actual write time is offset by a
-///   uniform random delay in that window.
+/// * `sfaDelaySnapshotRange`, 5 minutes to 6 hours: the uniform random delay.
 ///
 /// The slot-based trigger is era-stable — Haskell uses `k * 2` slots rather
 /// than a block count because block density varies across eras.  Issue #701.
@@ -299,9 +305,9 @@ pub struct SnapshotScheduler {
     /// `LowLevelGenesisOptions`.  Always snapshot on graceful shutdown
     /// regardless of this limit.
     bulk_sync_rate_limit: Duration,
-    /// Lower bound of the post-trigger jitter window.
+    /// Shortest random delay after a trigger.
     jitter_min: Duration,
-    /// Upper bound of the post-trigger jitter window.
+    /// Longest random delay after a trigger.
     jitter_max: Duration,
     /// Slot number of the most recently completed snapshot.  `None` until the
     /// first snapshot is taken — in which case the next call to
@@ -314,11 +320,14 @@ pub struct SnapshotScheduler {
     last_snapshot_time: Option<Instant>,
     /// Epoch number at the time of the last snapshot.
     last_snapshot_epoch: Option<EpochNo>,
-    /// When the slot trigger fires, the scheduler defers the actual snapshot
-    /// to this deadline (uniform random in `[jitter_min, jitter_max]` after
-    /// the trigger time).  Cleared when the snapshot is recorded.  Mirrors
-    /// Haskell's deferred-fire pattern.
+    /// When the delay of the snapshot now due is over (uniform random in
+    /// `[jitter_min, jitter_max]` after its trigger).  Cleared when the
+    /// snapshot is recorded.
     pending_deadline: Option<Instant>,
+    /// Whether the node has been caught up since it started. Never goes back to
+    /// `false`: a node that falls behind again, for example because it lost its
+    /// peers, keeps delaying (`recordGsmState`, `Node/GSM.hs` L593-597).
+    has_been_caught_up: bool,
     /// Immediately take a snapshot on the next call regardless of counters.
     shutdown_requested: bool,
     /// Total number of snapshots taken.
@@ -355,6 +364,7 @@ impl SnapshotScheduler {
             last_snapshot_time: None,
             last_snapshot_epoch: None,
             pending_deadline: None,
+            has_been_caught_up: false,
             shutdown_requested: false,
             snapshots_taken: 0,
             catchup_mode: false,
@@ -403,6 +413,16 @@ impl SnapshotScheduler {
         let changed = self.catchup_mode != catchup;
         self.catchup_mode = catchup;
         changed
+    }
+
+    /// The node is caught up: from now on, snapshots wait out a random delay.
+    pub fn note_caught_up(&mut self) {
+        self.has_been_caught_up = true;
+    }
+
+    /// Whether [`Self::note_caught_up`] has been called.
+    pub fn has_been_caught_up(&self) -> bool {
+        self.has_been_caught_up
     }
 
     /// Whether the scheduler is currently in catch-up mode.
@@ -468,14 +488,14 @@ impl SnapshotScheduler {
     /// 1. `shutdown_requested` is set, or
     /// 2. the current epoch is greater than the last-snapshot epoch (and the
     ///    rate limit has elapsed), or
-    /// 3. the slot delta exceeds `snapshot_slot_interval`, the jittered
-    ///    deadline has elapsed, and the rate limit has elapsed.
+    /// 3. the slot delta exceeds `snapshot_slot_interval` and the rate limit
+    ///    has elapsed.
     ///
-    /// The first slot-interval trigger sets a deferred deadline (uniform
-    /// random in `[jitter_min, jitter_max]` from "now").  Subsequent calls
-    /// return `false` until that deadline elapses.  After firing, callers
-    /// MUST call [`Self::record_snapshot_taken`] to clear the pending state
-    /// and arm the next interval.
+    /// Once the node has been caught up, 2 and 3 only set a deadline (uniform
+    /// random in `[jitter_min, jitter_max]` from "now"), and calls return
+    /// `false` until it has passed.  After firing, callers MUST call
+    /// [`Self::record_snapshot_taken`] to clear the pending state and arm the
+    /// next interval; without it, the next call fires again.
     ///
     /// `block_no` is logged for diagnostics; the firing decision is purely
     /// slot- and clock-based.
@@ -485,12 +505,24 @@ impl SnapshotScheduler {
 
     /// Internal: same as [`Self::maybe_snapshot_check`] but accepts an
     /// injected `Instant` for deterministic unit testing of the rate
-    /// limit and jitter window.
+    /// limit and the delay.
     pub fn maybe_snapshot_check_at(
         &mut self,
         current_epoch: EpochNo,
         current_slot: SlotNo,
         now: Instant,
+    ) -> bool {
+        self.check_with(current_epoch, current_slot, now, random_delay)
+    }
+
+    /// [`Self::maybe_snapshot_check_at`] with the source of the delay: `draw` gets the
+    /// shortest and the longest one.
+    fn check_with(
+        &mut self,
+        current_epoch: EpochNo,
+        current_slot: SlotNo,
+        now: Instant,
+        draw: impl FnOnce(Duration, Duration) -> Duration,
     ) -> bool {
         // 1. Shutdown — always fires immediately, no rate limit / jitter.
         if self.shutdown_requested {
@@ -498,8 +530,14 @@ impl SnapshotScheduler {
             return true;
         }
 
+        // A snapshot is due and waits for its deadline: it was judged when it was
+        // triggered, and nothing else is until it is taken.
+        if let Some(deadline) = self.pending_deadline {
+            return now >= deadline;
+        }
+
         // Rate limit must be satisfied before any slot or epoch trigger can
-        // fire (matches Haskell `defRateLimit`).  Skip rate-limit on first
+        // fire (matches Haskell `sfaRateLimit`).  Skip rate-limit on first
         // snapshot.
         //
         // Issue #747: during catch-up (genesis bulk sync), apply a LONGER
@@ -516,69 +554,45 @@ impl SnapshotScheduler {
             .last_snapshot_time
             .map(|t| now.saturating_duration_since(t) >= effective_rate_limit)
             .unwrap_or(true);
-
-        // 2. Epoch boundary.
-        let epoch_boundary = match self.last_snapshot_epoch {
-            None => true, // First snapshot always triggers
-            Some(last) => current_epoch > last,
-        };
-        if epoch_boundary && rate_limit_ok {
-            self.last_decision = LastDecision::EpochBoundary;
-            // Epoch boundary clears any pending slot-trigger deadline — it
-            // supersedes the slower slot interval.
-            self.pending_deadline = None;
-            return true;
-        }
-
-        // 3. Slot interval (suppressed in catch-up mode).
-        if self.catchup_mode {
+        if !rate_limit_ok {
             return false;
         }
+
         let slot_delta = current_slot
             .0
             .saturating_sub(self.last_snapshot_slot.map(|s| s.0).unwrap_or(0));
-        if slot_delta < self.snapshot_slot_interval {
-            return false;
-        }
-
-        // Slot trigger conditions met — either set the deferred deadline or
-        // check whether it has elapsed.
-        match self.pending_deadline {
+        let decision = match self.last_snapshot_epoch {
+            // The first snapshot of a run is not delayed.
             None => {
-                // Arm the deferred fire.
-                let jitter = self.draw_jitter();
-                let deadline = now + jitter;
-                self.pending_deadline = Some(deadline);
-                debug!(
-                    epoch = current_epoch.0,
-                    slot = current_slot.0,
-                    slot_delta,
-                    jitter_secs = jitter.as_secs(),
-                    "SnapshotScheduler: slot trigger fired, deferring snapshot",
-                );
-                false
+                self.last_decision = LastDecision::EpochBoundary;
+                return true;
             }
-            Some(deadline) => {
-                if now >= deadline && rate_limit_ok {
-                    self.last_decision = LastDecision::SlotInterval;
-                    true
-                } else {
-                    false
-                }
+            Some(last) if current_epoch > last => LastDecision::EpochBoundary,
+            // Suppressed in catch-up mode.
+            Some(_) if !self.catchup_mode && slot_delta >= self.snapshot_slot_interval => {
+                LastDecision::SlotInterval
             }
-        }
-    }
+            Some(_) => return false,
+        };
+        self.last_decision = decision;
 
-    /// Draw a uniform random jitter delay in `[jitter_min, jitter_max]`.
-    fn draw_jitter(&self) -> Duration {
-        if self.jitter_max <= self.jitter_min {
-            return self.jitter_min;
+        let delay = if self.has_been_caught_up {
+            draw(self.jitter_min, self.jitter_max)
+        } else {
+            Duration::ZERO
+        };
+        if delay.is_zero() {
+            return true;
         }
-        let span = self.jitter_max - self.jitter_min;
-        let span_micros = span.as_micros().min(u64::MAX as u128) as u64;
-        let mut rng = rand::rng();
-        let offset_micros = rng.random_range(0..=span_micros);
-        self.jitter_min + Duration::from_micros(offset_micros)
+        self.pending_deadline = Some(now + delay);
+        info!(
+            epoch = current_epoch.0,
+            slot = current_slot.0,
+            reason = self.last_decision_reason(),
+            delay_secs = delay.as_secs(),
+            "A ledger snapshot is due, and is taken after a random delay"
+        );
+        false
     }
 
     /// String describing the most recent firing decision (for logging).
@@ -644,6 +658,12 @@ impl SnapshotScheduler {
     pub fn has_pending_deadline(&self) -> bool {
         self.pending_deadline.is_some()
     }
+}
+
+/// A uniform random duration in `[min, max]` (Haskell's `mkRandomSnapshotDelay`).
+fn random_delay(min: Duration, max: Duration) -> Duration {
+    let span_micros = max.saturating_sub(min).as_micros().min(u64::MAX as u128) as u64;
+    min + Duration::from_micros(rand::rng().random_range(0..=span_micros))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -807,10 +827,7 @@ mod tests {
     // ── SnapshotScheduler (slot-based + jitter, #701) ───────────────────────
 
     /// Helper — build a scheduler with deterministic timing for tests:
-    /// rate_limit = 0, jitter_min = jitter_max = 0.  This collapses the
-    /// jittered fire to "fire on the call that crosses the slot threshold,"
-    /// matching the old block-count behaviour while preserving the slot-based
-    /// trigger semantics.
+    /// no rate limit and no delay, so a trigger fires on the call that meets it.
     fn test_scheduler(slot_interval: u64) -> SnapshotScheduler {
         SnapshotScheduler::with_slot_interval(slot_interval).with_test_timing(
             Duration::ZERO,
@@ -836,12 +853,8 @@ mod tests {
         assert_eq!(sched.last_snapshot_slot(), Some(SlotNo(1)));
     }
 
-    /// Slot-based trigger arms a deadline when
-    /// `current_slot - last_snapshot_slot >= interval`, and fires on the
-    /// next call after the deadline elapses.
-    ///
-    /// `test_scheduler` uses zero jitter, so the deadline elapses immediately
-    /// — the trigger fires on the very next call.
+    /// The slot trigger fires when `current_slot - last_snapshot_slot >= interval`,
+    /// at once while the node has not been caught up.
     #[test]
     fn snapshot_scheduler_slot_trigger_fires_at_interval() {
         let mut sched = test_scheduler(100);
@@ -855,11 +868,7 @@ mod tests {
         assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(50), t0));
         assert!(!sched.has_pending_deadline());
 
-        // Slot 101 — delta 100 == interval, ARMS a (zero-duration) deadline.
-        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t0));
-        assert!(sched.has_pending_deadline(), "deadline should be armed");
-
-        // Next call — deadline elapsed (zero duration), fires.
+        // Slot 101 — delta 100 == interval, fires.
         assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t0));
         sched.record_snapshot_taken_at(EpochNo(0), SlotNo(101), t0);
         assert!(!sched.has_pending_deadline());
@@ -942,16 +951,13 @@ mod tests {
         sched.record_snapshot_taken_at(EpochNo(0), SlotNo(1), t0);
         assert_eq!(sched.snapshots_taken(), 1);
 
-        // Slot trigger requires two calls (arm + fire) even with zero jitter.
-        assert!(!sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t0));
         assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t0));
         sched.record_snapshot_taken_at(EpochNo(0), SlotNo(101), t0);
         assert_eq!(sched.snapshots_taken(), 2);
     }
 
-    /// Jitter window — when configured, the slot trigger arms a pending
+    /// Once the node has been caught up, the slot trigger arms a pending
     /// deadline and the check returns false until the deadline elapses.
-    /// This pins the Haskell deferred-fire semantics.
     #[test]
     fn snapshot_scheduler_slot_trigger_jitter_deferral() {
         let mut sched = SnapshotScheduler::with_slot_interval(100).with_test_timing(
@@ -959,10 +965,10 @@ mod tests {
             Duration::from_millis(100),
             Duration::from_millis(100),
         );
+        sched.note_caught_up();
         let t0 = Instant::now();
 
-        // First snapshot at slot 1 via epoch boundary (no deferral on epoch
-        // boundary).
+        // First snapshot at slot 1 (no deferral for the first one of a run).
         assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(1), t0));
         sched.record_snapshot_taken_at(EpochNo(0), SlotNo(1), t0);
 
@@ -1007,6 +1013,90 @@ mod tests {
         assert!(sched.maybe_snapshot_check_at(EpochNo(0), SlotNo(101), t2));
     }
 
+    /// The scheduler with production timing after the first snapshot of a run, at
+    /// slot 1 of epoch 0, taken at the returned time.
+    fn after_the_first_snapshot(caught_up: bool) -> (SnapshotScheduler, Instant) {
+        let mut sched = SnapshotScheduler::with_slot_interval(4_320);
+        if caught_up {
+            sched.note_caught_up();
+        }
+        let t0 = Instant::now();
+        let no_draw =
+            |_: Duration, _: Duration| -> Duration { panic!("the first snapshot has no delay") };
+        assert!(sched.check_with(EpochNo(0), SlotNo(1), t0, no_draw));
+        sched.record_snapshot_taken_at(EpochNo(0), SlotNo(1), t0);
+        (sched, t0)
+    }
+
+    /// `delaySnapshotsOnceCaughtUp`: both triggers wait out the delay that was drawn,
+    /// and no other trigger is looked at meanwhile, or draws again.
+    #[test]
+    fn a_caught_up_node_takes_a_snapshot_after_the_delay_drawn() {
+        let delay = Duration::from_secs(3 * 60 * 60);
+        // An epoch boundary, then the slot interval.
+        for (epoch, slot) in [(1, 100), (0, 4_321)] {
+            let (mut sched, t0) = after_the_first_snapshot(true);
+            let due = t0 + Duration::from_secs(20 * 60);
+            let mut range = None;
+            assert!(
+                !sched.check_with(EpochNo(epoch), SlotNo(slot), due, |min, max| {
+                    range = Some((min, max));
+                    delay
+                })
+            );
+            assert_eq!(
+                range,
+                Some((Duration::from_secs(300), Duration::from_secs(21_600)))
+            );
+            let no_draw = |_: Duration, _: Duration| -> Duration { panic!("a second draw") };
+            let just_before = due + delay - Duration::from_millis(1);
+            assert!(!sched.check_with(EpochNo(2), SlotNo(9_000), just_before, no_draw));
+            // Behind again: the delay that runs is kept.
+            sched.set_catchup_mode(true);
+            assert!(sched.check_with(EpochNo(2), SlotNo(9_001), due + delay, no_draw));
+            // The worker was busy: nothing was recorded, and the next block asks again.
+            assert!(sched.check_with(EpochNo(2), SlotNo(9_002), due + delay, no_draw));
+            sched.record_snapshot_taken_at(EpochNo(2), SlotNo(9_002), due + delay);
+            assert!(!sched.has_pending_deadline());
+            assert!(!sched.check_with(EpochNo(2), SlotNo(9_003), due + delay, no_draw));
+        }
+    }
+
+    /// A node that syncs writes at once, and a node that has fallen behind still delays.
+    #[test]
+    fn only_a_node_that_has_been_caught_up_delays() {
+        let hour = Duration::from_secs(60 * 60);
+        let (mut syncing, t0) = after_the_first_snapshot(false);
+        syncing.set_catchup_mode(true);
+        let no_draw = |_: Duration, _: Duration| -> Duration { panic!("a delay while syncing") };
+        assert!(syncing.check_with(EpochNo(1), SlotNo(100), t0 + hour, no_draw));
+
+        let (mut behind, t0) = after_the_first_snapshot(true);
+        behind.set_catchup_mode(true);
+        assert!(!behind.check_with(EpochNo(1), SlotNo(100), t0 + hour, |_, _| hour));
+        assert!(behind.has_pending_deadline());
+    }
+
+    /// The snapshot of a clean stop does not wait for a delay that is running.
+    #[test]
+    fn a_stop_does_not_wait_for_the_delay() {
+        let (mut sched, t0) = after_the_first_snapshot(true);
+        let due = t0 + Duration::from_secs(20 * 60);
+        assert!(!sched.check_with(EpochNo(1), SlotNo(100), due, |_, max| max));
+        sched.request_shutdown_snapshot();
+        assert!(sched.maybe_snapshot_check_at(EpochNo(1), SlotNo(100), due));
+    }
+
+    /// The delay drawn in production is in the range, ends included, and varies.
+    #[test]
+    fn the_random_delay_is_in_the_range() {
+        let (min, max) = (DEFAULT_SNAPSHOT_JITTER_MIN, DEFAULT_SNAPSHOT_JITTER_MAX);
+        let drawn: Vec<_> = (0..100).map(|_| random_delay(min, max)).collect();
+        assert!(drawn.iter().all(|d| (min..=max).contains(d)));
+        assert!(drawn.iter().any(|d| *d != drawn[0]));
+        assert_eq!(random_delay(min, min), min);
+    }
+
     /// Constants — Haskell parity check.  These values are load-bearing for
     /// production behaviour and must not regress silently.  See
     /// `defaultSnapshotPolicy` in
@@ -1029,8 +1119,8 @@ mod tests {
         );
         assert_eq!(
             DEFAULT_SNAPSHOT_JITTER_MAX,
-            Duration::from_secs(10 * 60),
-            "tenMinutes"
+            Duration::from_secs(6 * 60 * 60),
+            "sixHours"
         );
     }
 

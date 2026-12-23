@@ -19,9 +19,13 @@
 //!
 //! Channel capacity = 1. If the worker is still writing the previous
 //! snapshot when a new request arrives, the apply path's `try_send`
-//! returns `Full` and the save is skipped (logged + counted). This
-//! mirrors cardano-node's `SnapshotDelayRange` random-delay gate, which
-//! skips taking a snapshot when one was taken too recently.
+//! returns `Full` and the save is skipped (logged + counted), as
+//! cardano-node drops a request while another is in flight
+//! (`tryEnqueueSnapshotRequest`, `LedgerDB/Snapshots.hs`).
+//!
+//! The random delay of a snapshot at the tip (`SnapshotDelayRange`) is not
+//! here: `SnapshotScheduler` waits it out before the request is made, so the
+//! worker writes at once and a stop has no delay to wait for.
 //!
 //! ## Panic isolation
 //!
@@ -43,7 +47,7 @@ use crate::metrics::NodeMetrics;
 
 /// Default bounded channel capacity. Capacity 1 means at most one
 /// in-flight save + one buffered request; further requests are
-/// `Full`-skipped (matches cardano-node's delay-gate semantics).
+/// `Full`-skipped.
 pub const SNAPSHOT_WORKER_CHANNEL_CAPACITY: usize = 1;
 
 /// One unit of work for the snapshot worker.

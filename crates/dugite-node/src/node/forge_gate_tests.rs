@@ -228,6 +228,44 @@ async fn a_block_far_behind_the_wall_clock_applies_in_catch_up_mode() {
     );
 }
 
+/// Ledger snapshots wait out a random delay once the node has been caught up: with the
+/// wall clock at its tip and the sync state machine in `CaughtUp`, and still after it
+/// has fallen behind again.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshots_are_delayed_once_the_node_has_been_caught_up() {
+    use crate::gsm::{GenesisSyncState, GsmSnapshot};
+    let mut h = Harness::new(PV).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let behind = STABILITY_WINDOW + 1;
+    for (n, state, wall_clock_after, delayed) in [
+        (2, GenesisSyncState::CaughtUp, behind, false),
+        (3, GenesisSyncState::Syncing, 1, false),
+        (4, GenesisSyncState::CaughtUp, 1, true),
+        (5, GenesisSyncState::Syncing, behind, true),
+    ] {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, n, tip.1)
+            .await;
+        h.node.gsm_snapshot_rx = tokio::sync::watch::channel(GsmSnapshot {
+            state,
+            loe_slot: None,
+        })
+        .1;
+        h.node.wall_clock_slot_for_test = Some(slot + wall_clock_after);
+        tip = (slot, *h.deliver(&cbor).await.hash());
+        assert_eq!(
+            h.ledger_tip_point().await,
+            Point::Specific(SlotNo(slot), tip.1),
+            "block {n} applies"
+        );
+        assert_eq!(
+            h.node.bg_snapshot_scheduler.has_been_caught_up(),
+            delayed,
+            "after block {n}"
+        );
+    }
+}
+
 /// An empty DB (Origin) inside the first 3k/f slots forges: Haskell's forecast
 /// from Origin covers `for < succWithOrigin Origin + 3k/f = 3k/f`
 /// (`Shelley/Ledger/SupportsProtocol.hs:105,127`). Nothing else gates it here:

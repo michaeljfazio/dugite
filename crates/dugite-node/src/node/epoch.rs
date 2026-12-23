@@ -628,8 +628,7 @@ impl Node {
     ///   record the snapshot as taken on its scheduler.
     /// - `Skipped` — worker was busy (channel full) or pre-flight
     ///   capacity check failed. Caller must NOT record the snapshot
-    ///   as taken; the scheduler retries on the next block. Mirrors
-    ///   cardano-node's `SnapshotDelayRange` delay-gate skip.
+    ///   as taken; the scheduler retries on the next block.
     /// - `Closed` — worker shutdown has begun, or the UTxO store failed,
     ///   which stops the node; do not retry.
     pub async fn try_snapshot_async(&self) -> super::snapshot_worker::SnapshotEnqueue {
