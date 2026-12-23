@@ -2046,7 +2046,18 @@ fn parse_protocol_params_cbor(payload: &[u8]) -> Result<String, NetworkError> {
 
 /// Decode the nested `MsgRejectTx` reason from CBOR wire format.
 pub(crate) fn decode_reject_reason(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
-    let _ = decoder.array().ok()?;
+    // `encodeEitherMismatch`: two eras when the tx is not of the ledger's, one element otherwise.
+    if decoder.array().ok()? == Some(2) {
+        let mut era = || {
+            decoder.array().ok()?;
+            decoder.u8().ok()?;
+            Some(decoder.str().ok()?.to_string())
+        };
+        let (tx, ledger) = (era()?, era()?);
+        return Some(format!(
+            "the transaction is for the {tx} era, but the node is in the {ledger} era"
+        ));
+    }
     let _ = decoder.array().ok()?;
     let _era_idx = decoder.u8().ok()?;
     let n_errors = decoder.array().ok()??;
@@ -2670,6 +2681,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_wrong_era_refusal_names_both_eras() {
+        let err = crate::TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index: 1,
+            tx_era_name: "Shelley".to_string(),
+            ledger_era_index: 6,
+            ledger_era_name: "Conway".to_string(),
+        };
+        let bytes = crate::protocol::local_tx_submission::encode::encode_apply_tx_err(&err, 6);
+        assert_eq!(
+            decode_reject_reason(&mut minicbor::Decoder::new(&bytes)).as_deref(),
+            Some("the transaction is for the Shelley era, but the node is in the Conway era")
+        );
+    }
+
     /// A tx refused for its validity interval tells the user the bounds, not just the slot.
     #[test]
     fn a_validity_interval_refusal_shows_its_bounds() {
@@ -2735,7 +2761,7 @@ mod tests {
     fn reject_reason_reads_withdrawal_maps_at_every_size() {
         for n in [1usize, 23, 24, 100] {
             // [ [ era, [ [8, Map account coin] ] ] ] as `decode_reject_reason` reads it
-            let mut cbor = vec![0x82, 0x82, 0x06, 0x81, 0x82, 0x08];
+            let mut cbor = vec![0x81, 0x82, 0x06, 0x81, 0x82, 0x08];
             if n <= 23 {
                 cbor.push(0xa0 | n as u8);
             } else {
