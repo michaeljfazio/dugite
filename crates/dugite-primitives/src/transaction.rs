@@ -1339,8 +1339,8 @@ pub struct SubTransaction {
     /// (`hashScript`, `Core.hs`, cardano-ledger 95b369053fd3), so the
     /// witness-set native scripts must be hashed over their original spans
     /// (recovered from this field), never over a re-encode. `None` when the
-    /// sub-tx was constructed in-memory; callers then fall back to a
-    /// re-encode, as the top-level `Transaction::raw_witness_cbor` does.
+    /// sub-tx was constructed in-memory; its scripts are then hashed over a
+    /// re-encode, but only if the transaction around it has no wire bytes either.
     #[serde(default, skip_serializing)]
     pub raw_witness_cbor: Option<Vec<u8>>,
 }

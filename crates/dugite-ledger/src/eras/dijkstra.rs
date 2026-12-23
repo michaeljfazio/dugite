@@ -958,6 +958,10 @@ fn apply_sub_transactions(
         // `required_witnesses` resolves each input in `utxo.utxo_set`, the
         // original UTxO, exactly as `validateNeededWitnesses ... originalUtxo`
         // does (`Rules/SubUtxow.hs:237`); every input is original (above).
+        //
+        // The envelope has no wire bytes, so no native script may be hashed from it:
+        // its witness set would count as built in memory and be encoded again. The
+        // script hashes come from `aggregate_native_provided` and from `sub` itself.
         let envelope = Transaction {
             era: dugite_primitives::era::Era::Dijkstra,
             hash: sub.tx_id,

@@ -2750,6 +2750,16 @@ mod tests {
         state.utxo.utxo_set.insert(input, output);
     }
 
+    /// A block's transaction tagged `is_valid = false` has its Phase-2 outcome errors
+    /// dropped. Missing original bytes of a script are not such an error.
+    #[test]
+    fn missing_original_script_bytes_are_not_a_phase2_outcome() {
+        assert!(!is_phase2_outcome_error(&ValidationError::MissingRawCbor));
+        assert!(is_phase2_outcome_error(&ValidationError::ScriptFailed(
+            String::new()
+        )));
+    }
+
     // ── Test 1: Byron-era block with one tx consuming a UTxO ─────────────────
 
     #[test]

@@ -6,8 +6,8 @@
 //! - a Dijkstra tx whose tag-6 script is spelled non-canonically (indefinite outer array)
 //!   validates clean, because the hash over the original bytes matches the locked address;
 //! - the same decoded tx relabelled `Era::Conway` does not, since Conway's grammar cannot
-//!   read the script, the extractor yields nothing, and the canonical re-encode hashes
-//!   differently (this state is unreachable from the wire, where a Conway tx with tag 6
+//!   read the script, the extractor yields nothing, and the ledger refuses the witness
+//!   for its missing original bytes (this state is unreachable from the wire, where a Conway tx with tag 6
 //!   never decodes; it only distinguishes `tx.era` from a constant).
 //!
 //! Both sites are covered for the Dijkstra tx: the witness set and a reference script on a
@@ -225,7 +225,7 @@ fn dijkstra_reference_script_hash_uses_the_original_bytes_in_mint_and_extraneous
 }
 
 /// The ledger reads a witness script under `tx.era`: relabelled Conway, the original bytes
-/// are unreadable, the hash falls back to the canonical re-encode and no longer matches.
+/// are unreadable, and the transaction is refused for that.
 ///
 /// A reference script is not re-read: it carries the bytes its output was decoded from, so
 /// the relabelled tx still validates through a reference input.
@@ -233,8 +233,10 @@ fn dijkstra_reference_script_hash_uses_the_original_bytes_in_mint_and_extraneous
 fn the_same_tx_labelled_conway_does_not_validate() {
     let errors = validation_errors(Era::Conway, Site::Witness);
     assert!(
-        !errors.is_empty(),
-        "witness: validation must depend on tx.era"
+        errors
+            .iter()
+            .any(|e| e.contains("original bytes of a native script witness are missing")),
+        "witness: validation must depend on tx.era: {errors:?}"
     );
     let errors = validation_errors(Era::Conway, Site::ReferenceInput);
     assert!(

@@ -20115,7 +20115,7 @@ mod tests {
             assert!(
                 errors
                     .iter()
-                    .any(|e| matches!(e, ValidationError::ScriptFailed(m) if m.contains("raw witness set"))),
+                    .any(|e| matches!(e, ValidationError::MissingRawCbor)),
                 "{errors:?}"
             );
             assert!(
@@ -20124,6 +20124,58 @@ mod tests {
                 ),
                 "no re-encode fallback: {errors:?}"
             );
+        }
+
+        /// A top-level native script witness whose original bytes are missing is
+        /// refused and provides no hash: the re-encode would have been the hash that
+        /// locks the input. Neither the tag `is_valid = false` nor wire bytes kept
+        /// for the body alone change that. A transaction built in memory has no wire
+        /// bytes at all, and its script is hashed over its encoding.
+        #[test]
+        fn native_witness_without_its_original_bytes_is_refused() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let locked = txin([0x05; 32]);
+            let mut utxo = UtxoSet::new();
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.witness_set.native_scripts.push(script);
+            let verdict = |tx: &Transaction| {
+                let errors = validate(tx, &utxo);
+                (
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::MissingRawCbor)),
+                    errors.iter().any(|e| {
+                        matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex())
+                    }),
+                )
+            };
+            assert_eq!(verdict(&tx), (false, false), "built in memory");
+            tx.raw_witness_cbor = Some(vec![0xa1, 0x01, 0x81, 0x82, 0x01, 0x80]);
+            assert_eq!(verdict(&tx), (false, false), "with its original bytes");
+            let other_form = vec![0xa1, 0x01, 0x81, 0x9f, 0x01, 0x80, 0xff];
+            tx.raw_witness_cbor = Some(other_form);
+            assert_eq!(verdict(&tx), (false, true), "with bytes of another hash");
+
+            for (what, raw) in [
+                ("no script in the bytes", vec![0xa0]),
+                (
+                    "two scripts in the bytes",
+                    vec![0xa1, 0x01, 0x82, 0x82, 0x01, 0x80, 0x82, 0x01, 0x80],
+                ),
+                ("cut off", vec![0xa1, 0x01, 0x81, 0x82]),
+            ] {
+                for is_valid in [true, false] {
+                    tx.is_valid = is_valid;
+                    tx.raw_witness_cbor = Some(raw.clone());
+                    assert_eq!(verdict(&tx), (true, true), "{what}, is_valid {is_valid}");
+                }
+            }
+            tx.is_valid = true;
+            tx.raw_witness_cbor = None;
+            tx.raw_body_cbor = Some(vec![0xa0]);
+            assert_eq!(verdict(&tx), (true, true), "only the body's bytes");
         }
 
         /// A sub-tx witness native script counts at the top level again (#1289,

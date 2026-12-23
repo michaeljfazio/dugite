@@ -1729,8 +1729,8 @@ fn read_native_script_spans(
 /// canonical re-encode. A non-canonically-but-validly-encoded native script (e.g. an
 /// indefinite-length outer array, or a non-minimal integer field) therefore hashes
 /// differently from `encode_native_script(decoded)`. This lets the ledger hash over
-/// the original bytes with a re-encode fallback only when the raw CBOR is absent
-/// (locally-constructed transactions). Era-agnostic. See issue #862.
+/// the original bytes; it refuses a transaction from the wire for which this returns
+/// `None` or another number of spans than the decoder read scripts. See issue #862.
 ///
 /// Returns `None` if the witness set CBOR is unavailable/malformed or carries no
 /// `native_scripts` key.
