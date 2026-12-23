@@ -42,9 +42,10 @@ Only use `--release` when running against a live network.
 
 **Error:** `Handshake failed: version mismatch`
 
-Dugite proposes N2N versions **15 and 14** (preferring 15) and N2C versions
-**16 through 23**. This error usually means the peer supports neither N2N 14 nor
-15. Note that network-magic mismatch produces a *refusal*, not a version
+Dugite proposes N2N versions **15 and 14** (preferring 15) and N2C version
+**23** only, as cardano-node 11.2 does. This error usually means the peer supports
+neither N2N 14 nor 15, or that a local client (`cardano-cli`, a wallet, ogmios) is
+older than cardano-node 10.7.0, which introduced N2C 23. Note that network-magic mismatch produces a *refusal*, not a version
 mismatch — check both. Ensure you are connecting to an up-to-date cardano-node:
 - **Mainnet / Preprod:** cardano-node 10.x+ required
 - **Preview:** cardano-node 11.0.1+ required (preview is at Protocol Version 11; peers running 10.x will reject the handshake)

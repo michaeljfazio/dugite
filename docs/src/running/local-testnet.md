@@ -300,22 +300,29 @@ and validator accept every transaction class that mainnet allows.
 ./testnet/local-devnet/tx-zoo/run-all.sh --summary  # totals from the last run
 ```
 
-The zoo covers 12 categories (111 scripts total):
+The zoo covers 19 categories (178 scripts total):
 
 | Category | Scripts | Covers |
 |----------|---------|--------|
-| `01-bookkeeping` | 8 | simple-pay, multi-output, metadata CIP-20/CIP-25, validity intervals, required signers, treasury donation, tx chaining |
+| `01-bookkeeping` | 10 | simple-pay, multi-output, metadata CIP-20/CIP-25, validity intervals, required signers, treasury donation, tx chaining |
 | `02-native-scripts` | 7 | all/any/atLeast policies, time-locked, burns, pay-to-script, spend-from-script |
-| `03-plutus` | 14 | V1/V2/V3 spend, mint, inline datums, reference scripts, reference inputs, datum-hash reveal, collateral consumption |
-| `04-stake` | 7 | register, delegate, combined certs, deregister, pool register/retire, reward withdrawal |
+| `03-plutus` | 13 | V1/V2/V3 spend, mint, inline datums, reference scripts, reference inputs, datum-hash reveal, collateral consumption |
+| `04-stake` | 9 | register, delegate, combined certs, deregister, pool register/retire, reward withdrawal |
 | `05-governance-certs` | 8 | DRep register/update/deregister, vote-delegation (DRep + always-abstain + always-no-confidence), CC hot-key authorisation, CC resignation |
 | `06-proposals` | 7 | Info, ParameterChange, HardForkInitiation, TreasuryWithdrawal, NoConfidence, UpdateCommittee, NewConstitution |
-| `07-voting` | 8 | DRep + SPO + CC yes/no/abstain |
-| `08-negative` | 19 | min-utxo violation, fee-too-low, expired TTL, insufficient collateral, double-spend, and other rejection paths |
-| `09-cli-parity` | 24 | runs `cardano-cli` against **both** sockets and diffs the answers |
+| `07-voting` | 7 | DRep + SPO + CC yes/no/abstain |
+| `08-negative` | 20 | min-utxo violation, fee-too-low, expired TTL, insufficient collateral, double-spend, and other rejection paths |
+| `09-cli-parity` | 23 | runs `cardano-cli` against **both** sockets and diffs the answers |
 | `10-gov-lifecycle` | 5 | end-to-end proposal -> vote -> ratify -> enact |
-| `11-mempool` | 3 | mempool admission and eviction behaviour |
+| `11-mempool` | 7 | TTL eviction, input conflicts, drain latency, replay and resubmission, chained txs, shared reference inputs |
 | `12-post-enactment` | 1 | state after a governance action is enacted |
+| `13-script-purposes` | 9 | scripts for certificates, withdrawals, votes and proposals |
+| `14-gov-negatives` | 6 | rejected votes, proposal deposits and treasury withdrawals |
+| `15-asset-lattice` | 13 | multi-asset mints and burns, tx size limits, nested native scripts |
+| `16-cert-negatives` | 7 | rejected stake, DRep and pool certificates |
+| `17-context-inspecting` | 8 | validators that inspect their ScriptContext, ExUnits brackets |
+| `18-plutus-edges` | 12 | collateral, reference-input and datum edge cases |
+| `19-era-negatives` | 6 | certificates and updates of earlier eras, rejected in Conway |
 
 Each script submits through the dugite relay socket and waits for inclusion
 at that same socket to guarantee diffusion + validation on the dugite path
