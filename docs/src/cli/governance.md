@@ -273,7 +273,8 @@ dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qz...+5000000" \
   --change-address "addr_test1qp..." \
-  --fee 200000 \
+  --socket-path ./node.sock \
+  --testnet-magic 2 \
   --certificate-file drep-reg.cert \
   --out-file tx.body
 

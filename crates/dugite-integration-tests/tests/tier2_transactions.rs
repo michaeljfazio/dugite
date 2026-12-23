@@ -71,12 +71,10 @@ fn current_slot(socket: &str) -> u64 {
 }
 
 /// Build, sign, and submit a transaction. Returns the tx hash.
-#[allow(clippy::too_many_arguments)]
 fn build_sign_submit(
     socket: &str,
     tx_ins: &[&str],
     tx_outs: &[&str],
-    change_address: &str,
     fee: u64,
     ttl: u64,
     skey: &str,
@@ -97,16 +95,7 @@ fn build_sign_submit(
     }
     let fee_str = fee.to_string();
     let ttl_str = ttl.to_string();
-    args.extend_from_slice(&[
-        "--change-address",
-        change_address,
-        "--fee",
-        &fee_str,
-        "--ttl",
-        &ttl_str,
-        "--out-file",
-        &tx_body,
-    ]);
+    args.extend_from_slice(&["--fee", &fee_str, "--ttl", &ttl_str, "--out-file", &tx_body]);
     args.extend_from_slice(extra_args);
 
     run_cli_ok(&args);
@@ -159,7 +148,9 @@ fn tier2_self_transfer() {
     let ttl = current_slot(&socket) + 600; // ~10 minutes from now
 
     let tx_out = format!("{}+{}", addr, send_amount);
-    let txid = build_sign_submit(&socket, &[&tx_in], &[&tx_out], &addr, fee, ttl, &skey, &[]);
+    let change = format!("{}+{}", addr, utxo.lovelace - send_amount - fee);
+    let tx_outs = [tx_out.as_str(), &change];
+    let txid = build_sign_submit(&socket, &[&tx_in], &tx_outs, fee, ttl, &skey, &[]);
 
     assert_eq!(txid.len(), 64, "TxId should be 64 hex chars");
 
@@ -192,7 +183,9 @@ fn tier2_two_party_transfer() {
     let ttl = current_slot(&socket) + 600;
 
     let tx_out = format!("{}+{}", recipient_addr, send_amount);
-    let txid = build_sign_submit(&socket, &[&tx_in], &[&tx_out], &addr, fee, ttl, &skey, &[]);
+    let change = format!("{}+{}", addr, utxo.lovelace - send_amount - fee);
+    let tx_outs = [tx_out.as_str(), &change];
+    let txid = build_sign_submit(&socket, &[&tx_in], &tx_outs, fee, ttl, &skey, &[]);
 
     assert_eq!(txid.len(), 64);
 
@@ -245,6 +238,7 @@ fn tier2_metadata_transaction() {
     let tx_body = dir.path().join("tx.raw").display().to_string();
     let tx_signed = dir.path().join("tx.signed").display().to_string();
 
+    let change = format!("{}+{}", addr, utxo.lovelace - 2_000_000 - fee);
     run_cli_ok(&[
         "transaction",
         "build",
@@ -252,8 +246,8 @@ fn tier2_metadata_transaction() {
         &tx_in,
         "--tx-out",
         &tx_out,
-        "--change-address",
-        &addr,
+        "--tx-out",
+        &change,
         "--fee",
         &fee.to_string(),
         "--ttl",
@@ -329,6 +323,7 @@ fn tier2_expired_ttl_rejection() {
 
     let tx_out = format!("{}+2000000", addr);
 
+    let change = format!("{}+{}", addr, utxo.lovelace - 2_000_000 - 200_000);
     run_cli_ok(&[
         "transaction",
         "build",
@@ -336,8 +331,8 @@ fn tier2_expired_ttl_rejection() {
         &tx_in,
         "--tx-out",
         &tx_out,
-        "--change-address",
-        &addr,
+        "--tx-out",
+        &change,
         "--fee",
         "200000",
         "--ttl",
@@ -400,7 +395,6 @@ fn tier2_multi_input_consolidation() {
         &socket,
         &[&tx_in_0, &tx_in_1],
         &[&tx_out],
-        &addr,
         fee,
         ttl,
         &skey,
@@ -435,6 +429,7 @@ fn tier2_min_fee_accuracy() {
     let ttl = current_slot(&socket) + 600;
     let tx_out = format!("{}+2000000", addr);
 
+    let change = format!("{}+{}", addr, utxo.lovelace - 2_000_000 - 200_000);
     // Build with placeholder fee
     run_cli_ok(&[
         "transaction",
@@ -443,8 +438,8 @@ fn tier2_min_fee_accuracy() {
         &tx_in,
         "--tx-out",
         &tx_out,
-        "--change-address",
-        &addr,
+        "--tx-out",
+        &change,
         "--fee",
         "200000",
         "--ttl",
@@ -478,6 +473,7 @@ fn tier2_min_fee_accuracy() {
     let tx_body2 = dir.path().join("tx2.raw").display().to_string();
     let tx_signed = dir.path().join("tx2.signed").display().to_string();
 
+    let change = format!("{}+{}", addr, utxo.lovelace - 2_000_000 - exact_fee);
     run_cli_ok(&[
         "transaction",
         "build",
@@ -485,8 +481,8 @@ fn tier2_min_fee_accuracy() {
         &tx_in,
         "--tx-out",
         &tx_out,
-        "--change-address",
-        &addr,
+        "--tx-out",
+        &change,
         "--fee",
         &exact_fee.to_string(),
         "--ttl",
