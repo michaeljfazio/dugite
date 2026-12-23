@@ -234,6 +234,42 @@ pub(super) fn apply_until(ledger: &mut LedgerState, next: &mut (u64, u64, Hash32
     }
 }
 
+/// The deposits a genesis ledger holds, through `Node::init_fresh_ledger` (the path of
+/// a node start and of the snapshot dump alike).
+///
+/// cardano-ledger 8af7a3a915, `Shelley/Transition.hs`: `injectStakePools` stores each
+/// pool as `mkStakePoolState epoch ppPoolDeposit mempty params`, and
+/// `injectStakeCredentials` registers each `sgsStake` credential with
+/// `deposit = ppKeyDeposit`. `utxosDeposited` itself starts at zero
+/// (`createInitialState`: `smartUTxOState pp initialUtxo zero zero govState zero`) and
+/// neither function adds to it; the first epoch boundary recomputes it from the
+/// stored deposits (`totalObligation`).
+#[test]
+fn the_genesis_pool_and_its_staker_hold_their_deposits() {
+    let ledger = genesis_ledger();
+    let params = &ledger.epochs.protocol_params;
+    assert_eq!(
+        (params.pool_deposit.0, params.key_deposit.0),
+        (500_000_000, 2_000_000),
+        "the deposits of the genesis file"
+    );
+
+    assert_eq!(
+        ledger.certs.pool_deposits.get(&pool_id()).copied(),
+        Some(500_000_000)
+    );
+    assert_eq!(ledger.certs.pool_deposits.len(), 1);
+    assert_eq!(
+        ledger.certs.stake_key_deposits.get(&stake_cred()).copied(),
+        Some(2_000_000)
+    );
+    assert_eq!(ledger.certs.stake_key_deposits.len(), 1);
+    assert_eq!(
+        ledger.certs.total_stake_key_deposits, 0,
+        "the pot is not credited at genesis"
+    );
+}
+
 /// The genesis snapshots: go = set = mark = the genesis stake, as cardano-node
 /// 11.2.x's `seedInitialStakeSnapshots` leaves them on an epoch-0 trigger.
 #[test]
