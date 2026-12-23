@@ -720,7 +720,27 @@ impl PeerConnection {
             SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
             SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
         });
+        Self::open(
+            bearer,
+            addr,
+            local_addr,
+            network_magic,
+            initiator_only,
+            peer_sharing,
+        )
+        .await
+    }
 
+    /// The part of [`Self::connect`] after the TCP connect: the mux and the
+    /// handshake on a connection that we opened.
+    async fn open(
+        bearer: TcpBearer,
+        addr: SocketAddr,
+        local_addr: SocketAddr,
+        network_magic: u64,
+        initiator_only: bool,
+        peer_sharing: bool,
+    ) -> Result<Self, PeerConnectionError> {
         info!(%addr, %local_addr, "TCP connected, starting mux + handshake");
         // `connect_from` has done this for a bound socket already.
         bearer
@@ -730,8 +750,10 @@ impl PeerConnection {
         // Create mux (we are initiator).
         let mut mux = Mux::new(bearer, true);
 
-        // Subscribe handshake channel (protocol 0) — consumed during handshake.
-        let mut handshake_ch = mux.subscribe(
+        // Subscribe handshake channel (protocol 0) — consumed during handshake. In
+        // both directions: a peer that opened the connection at the same moment
+        // proposes as an initiator too.
+        let mut handshake_ch = mux.subscribe_both_directions(
             PROTOCOL_HANDSHAKE,
             Direction::InitiatorDir,
             DEFAULT_INGRESS_LIMIT,
@@ -2203,6 +2225,74 @@ mod tests {
             [1, 0, 0, 1, 0],
             "chainsync, blockfetch, txsubmission, keepalive, peersharing"
         );
+    }
+
+    /// A true TCP simultaneous open: one connection, two initiators. Each side reads
+    /// the other's proposal, chooses from it and sends nothing more, and the
+    /// mini-protocols then run in both directions. Both ends run what `connect` runs
+    /// once TCP is up.
+    #[tokio::test]
+    async fn two_initiators_on_one_connection_complete_the_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (a, b) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let open = |stream: tokio::net::TcpStream| {
+            let (local, remote) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
+            let bearer = TcpBearer::new(stream).unwrap();
+            PeerConnection::open(bearer, remote, local, MAGIC, false, true)
+        };
+        let (a, b) = tokio::join!(open(a.unwrap()), open(b.unwrap().0));
+        let (mut a, mut b) = (a.expect("one side"), b.expect("the other side"));
+        assert_eq!(a.version, b.version);
+        assert!(
+            a.peer_sharing && b.peer_sharing,
+            "both offered peer sharing"
+        );
+
+        let msg = vec![0x81, 0x00];
+        for (from, to) in [
+            (&a.chainsync_client_channel, &mut b.chainsync_server_channel),
+            (&b.chainsync_client_channel, &mut a.chainsync_server_channel),
+        ] {
+            from.as_ref().unwrap().send(msg.clone()).await.unwrap();
+            let got = to.as_mut().unwrap().recv().await.unwrap();
+            assert_eq!(got[..], msg[..]);
+        }
+        settle().await;
+        assert!(!a.mux_ended.is_cancelled() && !b.mux_ended.is_cancelled());
+    }
+
+    /// The same through `connect`, with a simultaneous open that the kernel makes: two
+    /// sockets dial each other's bound address, and nothing listens at either. A SYN that
+    /// comes before the other side has dialled is refused, so both dial until they cross.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_completes_the_handshake_of_a_simultaneous_open() {
+        let [a, b] = {
+            // Held together, so that the two ports differ. Closed before the first dial.
+            let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            [bind(), bind()].map(|listener| listener.local_addr().unwrap())
+        };
+        let dial = |from: SocketAddr, to: SocketAddr| {
+            tokio::spawn(async move {
+                loop {
+                    match PeerConnection::connect(to, MAGIC, false, false, None, Some(from)).await {
+                        Ok(conn) => break conn,
+                        // No connection yet. Any later failure is one of the handshake.
+                        Err(PeerConnectionError::Connect(..)) => tokio::task::yield_now().await,
+                        Err(e) => panic!("{from} to {to}: {e}"),
+                    }
+                }
+            })
+        };
+        let both = async { tokio::join!(dial(a, b), dial(b, a)) };
+        let (at_a, at_b) = tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("the two dials cross");
+        let (at_a, at_b) = (at_a.expect("one side"), at_b.expect("the other side"));
+        // One connection: each side is bound to the address that the other one dialled.
+        assert_eq!((at_a.local_addr, at_a.addr), (a, b));
+        assert_eq!((at_b.local_addr, at_b.addr), (b, a));
+        assert_eq!(at_a.version, at_b.version);
     }
 
     /// A panic in the task of a responder closes the connection, for the peer too.

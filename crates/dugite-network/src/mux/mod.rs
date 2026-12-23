@@ -264,6 +264,32 @@ impl<B: Bearer> Mux<B> {
         )
     }
 
+    /// As [`Self::subscribe`], for a channel that also takes what arrives for the
+    /// other direction.
+    ///
+    /// For the handshake of a connection that we opened. If the peer opened it at
+    /// the same moment (a TCP simultaneous open), its proposal comes with the
+    /// initiator's direction bit, where an answer has the responder's. Haskell runs
+    /// the handshake before the mux, over a channel that does not look at the bit
+    /// (`bearerAsChannel`, network-mux 1.2.0.0 `Network/Mux/Types.hs` L507-518).
+    pub fn subscribe_both_directions(
+        &mut self,
+        protocol_id: u16,
+        direction: Direction,
+        ingress_limit: usize,
+    ) -> MuxChannel {
+        let channel = self.subscribe(protocol_id, direction, ingress_limit);
+        let route = &self.ingress_routes[&(protocol_id, direction)];
+        let same = ingress::IngressRoute {
+            tx: Arc::clone(&route.tx),
+            limit: route.limit,
+            bytes_in_flight: Arc::clone(&route.bytes_in_flight),
+        };
+        self.ingress_routes
+            .insert((protocol_id, direction.flip()), same);
+        channel
+    }
+
     /// Run the multiplexer. Spawns ingress and egress tasks and blocks until
     /// the bearer is closed or an error occurs.
     ///
