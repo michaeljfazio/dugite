@@ -99,8 +99,8 @@ gives. If one is not, that is a warning and no genesis hash is checked. What onl
 a block producer refuses is a warning too: its defaults for the root and known
 peer targets differ from a relay's, and the file does not say which it is for.
 
-It also warns of an `AcceptedConnectionsLimit` that `dugite-node` accepts and
-`cardano-node` refuses: in a flat file one without all three members, and in an
+It also warns of an `AcceptedConnectionsLimit` that `cardano-node` and
+`dugite-node` both refuse at startup: in a flat file one without all three members, and in an
 envelope one whose soft limit is above its hard limit, defaults included.
 
 `validate` does not check everything the node does at startup. It does not decode
