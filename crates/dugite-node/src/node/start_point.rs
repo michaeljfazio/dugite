@@ -977,6 +977,10 @@ mod wipe_tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         if std::fs::write(locked.join("probe"), b"x").is_ok() {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must not run this test as root: it would check nothing"
+            );
             eprintln!("skipped: running as a user that ignores directory permissions");
             return;
         }
@@ -1006,6 +1010,10 @@ mod wipe_tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         if std::fs::write(locked.join("probe"), b"x").is_ok() {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must not run this test as root: it would check nothing"
+            );
             eprintln!("skipped: running as a user that ignores directory permissions");
             return;
         }

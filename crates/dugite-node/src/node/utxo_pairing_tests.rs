@@ -724,6 +724,10 @@ async fn a_closed_folder_of_store_snapshots_refuses_the_start_and_changes_nothin
     // chmod does not stop root: skip where the directory is still readable.
     if std::fs::read_dir(&snapshots).is_ok() {
         mode(0o755).expect("chmod back");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must not run this test as root: it would check nothing"
+        );
         eprintln!("skipped: running as a user that ignores directory permissions");
         return;
     }
@@ -909,6 +913,10 @@ async fn a_database_folder_that_cannot_be_listed_refuses_the_start() {
     mode(0o300).expect("chmod");
     if std::fs::read_dir(&db).is_ok() {
         mode(0o755).expect("chmod back");
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must not run this test as root: it would check nothing"
+        );
         eprintln!(
             "NOT CHECKED: this user (root?) ignores directory permissions; \
              a_failed_listing_of_the_database_folder_never_costs_the_store covers the case"
@@ -2057,6 +2065,10 @@ async fn an_unwipeable_stale_store_stops_the_node() {
     // chmod does not stop root: skip where the directory is still writable.
     if std::fs::write(locked.join("probe"), b"x").is_ok() {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must not run this test as root: it would check nothing"
+        );
         eprintln!("skipped: running as a user that ignores directory permissions");
         return;
     }
