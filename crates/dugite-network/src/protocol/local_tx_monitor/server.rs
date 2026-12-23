@@ -5,11 +5,13 @@
 
 use minicbor::{Decoder, Encoder};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 use crate::MempoolProvider;
+use dugite_primitives::transaction::Transaction;
 
 // Message tags
 const TAG_DONE: u64 = 0;
@@ -30,6 +32,9 @@ const AWAIT_POLL: Duration = Duration::from_millis(50);
 struct MonitorSnapshot {
     /// Transaction hashes in the snapshot.
     tx_hashes: Vec<[u8; 32]>,
+    /// The transactions of `tx_hashes`, shared with the pool. A client holds one snapshot at a
+    /// time, so what it keeps alive is at most one full pool.
+    txs: Vec<Arc<Transaction>>,
     /// Set for O(1) membership checks.
     tx_set: HashSet<[u8; 32]>,
     /// Haskell's `msNumBytes`: the sum of every transaction's charge (`sizeTxF` + 4), the
@@ -116,6 +121,7 @@ impl LocalTxMonitorServer {
 
                     snapshot = Some(MonitorSnapshot {
                         tx_hashes,
+                        txs: snap.txs,
                         tx_set,
                         charged_bytes: snap.charged_bytes,
                         capacity_bytes: snap.capacity_bytes,
@@ -156,40 +162,32 @@ impl LocalTxMonitorServer {
                     let mut buf = Vec::new();
                     let mut enc = Encoder::new(&mut buf);
 
-                    if snap.next_tx_index < snap.tx_hashes.len() {
-                        let tx_hash = &snap.tx_hashes[snap.next_tx_index];
-                        snap.next_tx_index += 1;
-
-                        // Try to get the tx CBOR + era from mempool.
-                        let tx_hash_obj = dugite_primitives::Hash::from_bytes(*tx_hash);
-                        match (
-                            mempool.get_tx_cbor(&tx_hash_obj),
-                            mempool.get_tx(&tx_hash_obj),
-                        ) {
-                            (Some(tx_cbor), Some(tx)) => {
-                                // #874: MsgReplyNextTx present = [6, <GenTx>] where
-                                // <GenTx> is the era-tagged CBOR-in-CBOR form
-                                // cardano-node uses (byte-identical to MsgSubmitTx),
-                                // so ogmios and other Haskell mempool monitors can
-                                // decode it:
-                                //   [6, [era_index, tag(24) bstr(tx_cbor)]]
-                                // The HFC era index is 0-based (Conway=6); the
-                                // per-era Shelley GenTx ToCBOR wraps the tx in
-                                // tag(24). Previously we emitted a bare bytestring
-                                // [6, bstr(tx)] which no Haskell decoder accepts.
-                                enc.array(2).expect("infallible");
-                                enc.u64(TAG_REPLY_NEXT_TX).expect("infallible");
-                                enc.array(2).expect("infallible");
-                                enc.u32(tx.era.to_era_index()).expect("infallible");
-                                enc.tag(minicbor::data::Tag::new(24)).expect("infallible");
-                                enc.bytes(&tx_cbor).expect("infallible");
-                            }
-                            _ => {
-                                // Tx was removed from mempool since snapshot — skip
-                                enc.array(1).expect("infallible");
-                                enc.u64(TAG_REPLY_NEXT_TX).expect("infallible");
-                            }
-                        }
+                    // `recvMsgNextTx` serves the snapshot's own txs and reads nothing from the
+                    // mempool (ouroboros-consensus 5.5.0.0 `LocalTxMonitor/Server.hs`
+                    // L54-61): a tx that has left the pool since the acquire is still sent.
+                    // Only a tx built in memory has no bytes to send.
+                    let next = snap.txs.get(snap.next_tx_index).and_then(|tx| {
+                        let cbor = tx.raw_cbor.as_deref()?;
+                        Some((tx.era, cbor))
+                    });
+                    snap.next_tx_index += 1;
+                    if let Some((era, tx_cbor)) = next {
+                        // #874: MsgReplyNextTx present = [6, <GenTx>] where
+                        // <GenTx> is the era-tagged CBOR-in-CBOR form
+                        // cardano-node uses (byte-identical to MsgSubmitTx),
+                        // so ogmios and other Haskell mempool monitors can
+                        // decode it:
+                        //   [6, [era_index, tag(24) bstr(tx_cbor)]]
+                        // The HFC era index is 0-based (Conway=6); the
+                        // per-era Shelley GenTx ToCBOR wraps the tx in
+                        // tag(24). Previously we emitted a bare bytestring
+                        // [6, bstr(tx)] which no Haskell decoder accepts.
+                        enc.array(2).expect("infallible");
+                        enc.u64(TAG_REPLY_NEXT_TX).expect("infallible");
+                        enc.array(2).expect("infallible");
+                        enc.u32(era.to_era_index()).expect("infallible");
+                        enc.tag(minicbor::data::Tag::new(24)).expect("infallible");
+                        enc.bytes(tx_cbor).expect("infallible");
                     } else {
                         // No more transactions — MsgReplyNextTx with no tx
                         enc.array(1).expect("infallible");
@@ -318,11 +316,9 @@ mod tests {
     use dugite_primitives::mempool::{
         MempoolAddError, MempoolAddResult, MempoolProvider, MempoolSnapshot,
     };
-    use dugite_primitives::transaction::Transaction;
     use dugite_primitives::value::Lovelace;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     // ─── Test infrastructure ─────────────────────────────────────────────────
@@ -390,9 +386,6 @@ mod tests {
             self.txs.lock().unwrap().contains_key(&tx_hash.0)
         }
         fn get_tx(&self, tx_hash: &Hash<32>) -> Option<Transaction> {
-            // #874: the monitor server now needs the tx era to emit the
-            // era-tagged GenTx. The mock stores Conway-era txs; return a
-            // minimal Transaction carrying the era so the encoder can index it.
             self.txs.lock().unwrap().get(&tx_hash.0).map(|_| {
                 let mut tx = Transaction::empty_with_hash(*tx_hash);
                 tx.era = dugite_primitives::era::Era::Conway;
@@ -438,8 +431,18 @@ mod tests {
             self.cap * MOCK_BYTES_PER_CAP_UNIT + MOCK_CAP_BYTES_EXTRA
         }
         fn snapshot(&self) -> MempoolSnapshot {
-            // Not in the literal: a guard there is held to its end, and the next would wait.
-            let tx_hashes = self.tx_hashes_ordered();
+            let (tx_hashes, txs): (Vec<_>, Vec<_>) = self
+                .txs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, (cbor, _))| {
+                    let mut tx = Transaction::empty_with_hash(Hash::from_bytes(*id));
+                    tx.era = dugite_primitives::era::Era::Conway;
+                    tx.raw_cbor = Some(cbor.clone());
+                    (tx.hash, Arc::new(tx))
+                })
+                .unzip();
             MempoolSnapshot {
                 tx_count: tx_hashes.len(),
                 total_bytes: self.total_bytes(),
@@ -447,6 +450,7 @@ mod tests {
                 capacity_bytes: self.capacity_bytes(),
                 slot: self.slot.load(std::sync::atomic::Ordering::SeqCst),
                 tx_hashes,
+                txs,
             }
         }
     }

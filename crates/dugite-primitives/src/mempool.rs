@@ -5,6 +5,7 @@
 //! coupling between the two crates.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::hash::TransactionHash;
 use crate::transaction::Transaction;
@@ -178,6 +179,10 @@ pub struct MempoolSnapshot {
     /// the ledger it is synced with (0 at the origin). LocalTxMonitor's `MsgAcquired` gives it.
     pub slot: u64,
     pub tx_hashes: Vec<TransactionHash>,
+    /// The transactions of `tx_hashes`, in the same order. They are the pool's own objects, so
+    /// a snapshot costs a reference per tx, and it keeps a tx that has left the pool since, as
+    /// Haskell's `snapshotTxs` does.
+    pub txs: Vec<Arc<Transaction>>,
 }
 
 /// Trait abstracting mempool operations.
@@ -271,6 +276,10 @@ mod tests {
             capacity_bytes: 178_176,
             slot: 7,
             tx_hashes: hashes.clone(),
+            txs: hashes
+                .iter()
+                .map(|h| Arc::new(Transaction::empty_with_hash(*h)))
+                .collect(),
         };
         assert_eq!(snap.tx_count, 2);
         assert_eq!(snap.total_bytes, 1024);
@@ -286,6 +295,7 @@ mod tests {
             capacity_bytes: 0,
             slot: 0,
             tx_hashes: vec![],
+            txs: vec![],
         };
         assert_eq!(snap.tx_count, 0);
         assert!(snap.tx_hashes.is_empty());
@@ -352,6 +362,7 @@ mod tests {
                 capacity_bytes: 0,
                 slot: 0,
                 tx_hashes: vec![],
+                txs: vec![],
             }
         }
     }
