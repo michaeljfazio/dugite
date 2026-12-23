@@ -7628,12 +7628,15 @@ impl Node {
                             governor.promotion_cold_completed(&addr);
                             debug!(%addr, "background cold->warm refused by policy: {reason}");
                         }
-                        Err((addr, ConnectError::Io(error))) => {
+                        Err((addr, error @ (ConnectError::Io(_) | ConnectError::Refused(_)))) => {
                             in_flight_connects.remove(&addr);
                             // Clear the governor's in-flight tracking so it retries
                             // the peer on the next tick rather than skipping it forever.
                             governor.promotion_cold_completed(&addr);
                             debug!(%addr, "background cold->warm failed: {error}");
+                            if let Some(ref mut lifecycle) = self.connection_lifecycle {
+                                lifecycle.dial_failed(addr, &error);
+                            }
                             let mut pm = peer_manager.write().await;
                             charge_failed_connect(
                                 self.connection_lifecycle.as_ref(),

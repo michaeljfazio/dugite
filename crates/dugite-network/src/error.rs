@@ -244,6 +244,13 @@ impl HandshakeError {
                 | Self::UndecodableVersionData { .. }
         )
     }
+
+    /// Whether the two sides could not agree: the peer refused us, or we cannot
+    /// take what it accepted. Haskell's `HandshakeProtocolError`; a timeout, a
+    /// message that does not decode and a failed connection are not.
+    pub fn is_refusal(&self) -> bool {
+        self.refused_the_peer() || matches!(self, Self::Refused { .. })
+    }
 }
 
 impl fmt::Display for HandshakeError {
