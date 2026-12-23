@@ -1605,6 +1605,7 @@ mod tests {
                 Ok(())
             }
         }
+        crate::test_log::keep_callsites_live();
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
