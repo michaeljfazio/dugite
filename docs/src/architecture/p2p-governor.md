@@ -21,7 +21,8 @@ address, with `PeerInfo.state` holding each peer's temperature.
 | Big-ledger-peer / local-root tracking | Tracked as separate `HashSet<SocketAddr>` / group lists passed into the governor, not as a per-peer category enum |
 | Fetch bandwidth ("GSV"/"fetchyness") | EWMA bytes/sec per peer from completed BlockFetch ranges, used to rank peers for the single bulk-sync fetch slot (see [Sync Pipeline](./sync-pipeline.md)) |
 | Reputation scoring | `0.4×reputation + 0.4×latency_score + 0.2×failure_score`; +0.01 per success, -0.1 per failure |
-| Exponential backoff | 5s → 10s → 20s → 40s → 80s → 160s (capped) ± 2s fuzz on connection failure |
+| Exponential backoff | 5s → 10s → 20s → 40s → 80s → 160s (capped) ± 2s fuzz after a failed dial |
+| Fixed delay | 10 s plus 0.1 to 4 s after an established connection has failed |
 | Inbound connection limit | Configurable max inbound connections |
 | `DiffusionMode` | InitiatorOnly / InitiatorAndResponder |
 | Failure count | Not decayed with time; cleared 120 s after the peer is made hot (cardano-node's `policyClearFailCountDelay`), unless it fails first. A peer that is not a root is forgotten on its sixth failure in a row |

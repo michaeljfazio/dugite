@@ -1490,7 +1490,7 @@ impl CleanEnd {
 
 /// `repromoteErrorDelay` (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs`
 /// L82).
-const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
+pub(super) const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
 
 /// `defaultTimeWaitTimeout` (ouroboros-network 2.1.1.0
 /// `ConnectionManager/Core.hs` L274).
@@ -2788,7 +2788,7 @@ impl ConnectionLifecycleManager {
 
     /// Record a failure and close the peer's connections.
     async fn fail_peer(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
-        peer_manager.peer_failed(&addr);
+        peer_manager.established_peer_failed(&addr);
         if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
             debug!(%addr, error = %e, "peer-failure teardown: no live connection");
@@ -3016,7 +3016,7 @@ impl ConnectionLifecycleManager {
             // `peer_disconnected` also performs is issued explicitly first
             // so it happens even when the peer is forgotten outright.
             peer_manager.peer_disconnected(&addr);
-            peer_manager.peer_failed(&addr);
+            peer_manager.established_peer_failed(&addr);
             warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
         } else {
             warn!(%cid, was_hot, "removed dead connection (peer still has another)");
