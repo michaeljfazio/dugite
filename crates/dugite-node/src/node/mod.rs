@@ -2989,7 +2989,8 @@ impl Node {
                 };
                 let hash = *state.tip.point.hash()?;
                 // Record it, so the next start and the pruner need no load.
-                if let Some(mut meta) = dugite_ledger::SnapshotMeta::load(path) {
+                let own = dugite_ledger::SnapshotMeta::read_own(path);
+                if let Some(mut meta) = own.ok().flatten() {
                     meta.tip_hash = Some(hash.to_hex());
                     if let Err(e) = meta.write_atomic(path) {
                         warn!(snapshot = %path.display(), "Failed to record the snapshot's tip: {e}");
@@ -12701,13 +12702,10 @@ impl Node {
     /// Whether the snapshot at `snapshot_path` carries its UTxOs inline, so
     /// it can be kept while the store beside it is wiped.
     ///
-    /// The sidecar's backend tag alone is not enough: `save_snapshot` renames
-    /// the `.bin` into place before it writes the sidecar, and a failed sidecar
-    /// write is not fatal, so an LSM `.bin` can sit beside an older in-memory
-    /// sidecar. The sidecar must therefore also describe THIS file: its
-    /// `state_checksum` must equal the header's payload checksum (bytes 5..37
-    /// of `DUGT` + version + checksum + payload). Anything else is treated as
-    /// an LSM snapshot, which is quarantined with the store.
+    /// The sidecar's backend tag alone is not enough: an earlier build could leave
+    /// an LSM `.bin` beside an older in-memory sidecar. The sidecar must therefore
+    /// also describe THIS file (`SnapshotMeta::describes`). Anything else is treated
+    /// as an LSM snapshot, which is quarantined with the store.
     fn snapshot_carries_inline_utxos(
         snapshot_path: &std::path::Path,
     ) -> std::result::Result<bool, dugite_ledger::state::UnreadableStoreSnapshot> {
@@ -12724,21 +12722,7 @@ impl Node {
         if meta.backend != dugite_ledger::SnapshotBackend::DugiteMem.as_tag() {
             return Ok(false);
         }
-        let mut header = [0u8; 37];
-        let read = std::fs::File::open(snapshot_path)
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
-        match read {
-            Ok(()) if &header[..4] == b"DUGT" => {}
-            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
-                return Err(dugite_ledger::state::UnreadableStoreSnapshot::new(
-                    snapshot_path,
-                    &e,
-                ));
-            }
-            _ => return Ok(false),
-        }
-        let file_checksum: String = header[5..37].iter().map(|b| format!("{b:02x}")).collect();
-        if meta.state_checksum != file_checksum {
+        if !meta.describes(snapshot_path)? {
             warn!(
                 snapshot = %snapshot_path.display(),
                 "Ledger snapshot sidecar does not describe the snapshot beside it \
