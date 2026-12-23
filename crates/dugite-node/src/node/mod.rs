@@ -10097,8 +10097,7 @@ impl Node {
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
-        let slot = tip.slot().unwrap_or(dugite_primitives::time::SlotNo(0));
-        self.sync_mempool_with_ledger(&confirmed, slot).await;
+        self.sync_mempool_with_ledger(&confirmed).await;
     }
 
     /// The stored block at `point`, without its witnesses.
@@ -11134,7 +11133,7 @@ impl Node {
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
         let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
-        self.sync_mempool_with_ledger(&confirmed, block_slot).await;
+        self.sync_mempool_with_ledger(&confirmed).await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -11730,11 +11729,7 @@ impl Node {
     /// all those of a fork switch. Haskell's sync takes no such list, it revalidates the pool
     /// against the new ledger state and a tx whose inputs are spent drops out; its children stay,
     /// because their inputs are in that state (`revalidateTxsFor`).
-    async fn sync_mempool_with_ledger(
-        &mut self,
-        confirmed: &forge_snapshot::ConfirmedTxs,
-        block_slot: dugite_primitives::time::SlotNo,
-    ) {
+    async fn sync_mempool_with_ledger(&mut self, confirmed: &forge_snapshot::ConfirmedTxs) {
         let timing = post_apply_timing_enabled();
         let t_start = if timing { Some(Instant::now()) } else { None };
 
@@ -11779,8 +11774,8 @@ impl Node {
             )
         };
         if !self.mempool.is_empty() {
-            let tip_slot = block_slot;
             let ls = self.ledger_state.read().await;
+            let mempool_slot = forge_snapshot::mempool_slot(&ls.tip.point);
             // #996: this is dugite-bp's OWN-FORGE path — the one that minted
             // the block cardano-node rejected with
             // `ConwayCommitteeHasPreviouslyResigned` and then refused for the
@@ -11791,12 +11786,8 @@ impl Node {
             // block. Haskell's `reapplyTxs` re-runs every state-dependent
             // predicate here; so do we now.
             let slot_config = {
-                let mut sc = ls.slot_config;
-                let eh = self.era_history.read().await;
-                if let Some(h) = eh.safe_zone_horizon_slot(tip_slot) {
-                    sc.safe_zone_horizon_slot = Some(h);
-                }
-                sc
+                let history = self.era_history.read().await;
+                forge_snapshot::with_horizon(ls.slot_config, &history, &ls.tip.point)
             };
             let virtual_utxos = self.mempool.virtual_utxo_snapshot();
             let utxo_view =
@@ -11815,7 +11806,7 @@ impl Node {
                         tx,
                         &utxo_view,
                         &ls.epochs.protocol_params,
-                        tip_slot.0,
+                        mempool_slot.0,
                         tx_size,
                         Some(&slot_config),
                         ctx.clone(),
@@ -11841,7 +11832,7 @@ impl Node {
             forge_snapshot::sweep_pool_after_block(
                 &self.mempool,
                 &ls,
-                tip_slot.0,
+                mempool_slot.0,
                 confirmed,
                 &slot_config,
                 &ctx,
@@ -11859,7 +11850,6 @@ impl Node {
 
         if let Some(t0) = t_start {
             info!(
-                slot = block_slot.0,
                 mempool_us = t0.elapsed().as_micros(),
                 "post_apply_timing: mempool sync"
             );
@@ -12122,17 +12112,10 @@ impl Node {
         let ltm_mempool = mempool;
         let ltm_ledger = ledger;
         let ltm_task = tokio::spawn(async move {
-            let current_slot = || {
-                // Use try_read to avoid blocking — return 0 if lock is contended
-                ltm_ledger
-                    .try_read()
-                    .map(|ls| ls.tip.point.slot().map(|s| s.0).unwrap_or(0))
-                    .unwrap_or(0)
-            };
             if let Err(e) = protocol::local_tx_monitor::server::LocalTxMonitorServer::run(
                 &mut tm_ch,
                 ltm_mempool.as_ref(),
-                current_slot,
+                || serve::monitor_slot(&ltm_ledger),
             )
             .await
             {
@@ -14895,7 +14878,7 @@ impl Node {
                 // above), as Haskell's mempool sync is its own thread (see
                 // `sync_mempool_with_ledger`).
                 let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
-                self.sync_mempool_with_ledger(&confirmed, next_slot).await;
+                self.sync_mempool_with_ledger(&confirmed).await;
             }
             Err(e) => {
                 self.metrics
@@ -15497,6 +15480,8 @@ mod mempool_backpressure_tests;
 mod mempool_capacity_tests;
 #[cfg(test)]
 mod mempool_chain_tests;
+#[cfg(test)]
+mod mempool_slot_tests;
 #[cfg(test)]
 mod mempool_timeout_tests;
 #[cfg(test)]

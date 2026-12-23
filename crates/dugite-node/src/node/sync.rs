@@ -1596,7 +1596,7 @@ impl Node {
             // Owned, so the pass can run on the blocking pool.
             let ledger = self.ledger_state.clone().read_owned().await;
             let ledger_era = self.era_history.read().await.current_era();
-            let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
+            let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
             // Inject the live safe-zone horizon into the SlotConfig so the
             // post-rollback re-admission path also rejects past-horizon
             // Plutus txs (mirrors Haskell `TimeTranslationPastHorizon`).
@@ -1604,14 +1604,8 @@ impl Node {
             // be re-admitted to the mempool even if its validity bound now
             // crosses the new horizon.
             let slot_config = {
-                let mut sc = ledger.slot_config;
-                let eh = self.era_history.read().await;
-                if let Some(h) =
-                    eh.safe_zone_horizon_slot(dugite_primitives::time::SlotNo(current_slot))
-                {
-                    sc.safe_zone_horizon_slot = Some(h);
-                }
-                sc
+                let history = self.era_history.read().await;
+                super::forge_snapshot::with_horizon(ledger.slot_config, &history, &ledger.tip.point)
             };
             // A REAPPLY, as Haskell's revalidation is (`revalidateTxsFor'` calls `reapplyTxs`,
             // ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs` L494; the ledger reapplies
@@ -1640,7 +1634,7 @@ impl Node {
                     &window,
                     &ledger,
                     ledger_era,
-                    current_slot,
+                    mempool_slot.0,
                     &slot_config,
                     rerun_phase2,
                 );

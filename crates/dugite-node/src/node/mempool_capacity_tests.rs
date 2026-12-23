@@ -120,13 +120,29 @@ pub(super) fn tx_bytes(i: u32, shape: Shape, p: &ProtocolParameters) -> Vec<u8> 
     tx_bytes_with_script(i, shape, p, always_succeeds())
 }
 
+/// As [`tx_bytes`], valid only before the slot `ttl`.
+pub(super) fn tx_bytes_until(i: u32, shape: Shape, p: &ProtocolParameters, ttl: u64) -> Vec<u8> {
+    build_tx_bytes(i, shape, p, always_succeeds(), Some(ttl))
+}
+
 /// As [`tx_bytes`], minting under `script`.
 fn tx_bytes_with_script(i: u32, shape: Shape, p: &ProtocolParameters, script: Vec<u8>) -> Vec<u8> {
+    build_tx_bytes(i, shape, p, script, None)
+}
+
+fn build_tx_bytes(
+    i: u32,
+    shape: Shape,
+    p: &ProtocolParameters,
+    script: Vec<u8>,
+    ttl: Option<u64>,
+) -> Vec<u8> {
     let policy = blake2b_224_tagged(3, &script);
     let mut value = Value::lovelace(FUND - shape.fee);
     let mut body = TransactionBody {
         inputs: vec![txin(i, 0x10)],
         fee: Lovelace(shape.fee),
+        ttl: ttl.map(dugite_primitives::time::SlotNo),
         reference_inputs: (0..shape.reference_inputs).map(|r| txin(r, 0x30)).collect(),
         ..Default::default()
     };
