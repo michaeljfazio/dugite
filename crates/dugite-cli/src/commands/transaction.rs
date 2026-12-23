@@ -2,7 +2,7 @@ use super::address_text::{payment_address, shelley_payment_address};
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
 use super::tx_outs::{self, Datum};
-use super::{key_file, script_data, tx_ins};
+use super::{key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -54,7 +54,7 @@ struct BuildArgs {
     #[arg(long)]
     fee: Option<u64>,
     /// Time-to-live (slot number)
-    #[arg(long)]
+    #[arg(long, visible_alias = "invalid-hereafter")]
     ttl: Option<u64>,
     /// Certificate files to include
     #[arg(long)]
@@ -103,7 +103,7 @@ struct BuildArgs {
     #[arg(long)]
     read_only_tx_in_reference: Vec<String>,
     /// Vote file(s) to include in the transaction (Conway governance).
-    /// Text-envelope file with type containing "Vote".
+    /// Text-envelope file with the type "Governance voting procedures".
     #[arg(long)]
     vote_file: Vec<PathBuf>,
     /// Proposal file(s) to include in the transaction (Conway governance).
@@ -310,85 +310,74 @@ pub(crate) struct ParsedTxOutput {
     pub(crate) script_ref: Option<Script>,
 }
 
-/// Parse a tx output string into address, lovelace, and optional native tokens.
-///
-/// Supported formats:
-/// - `address+amount` (ADA only)
-/// - `address+amount+"policy_id.asset_name amount+..."` (with native tokens)
+/// Parse `address+value`. The value is what cardano-cli takes: terms with a `+` between them, each
+/// `5000000`, `5000000 lovelace` or `3 policy_id.asset_name`, added up. A space may take the place
+/// of the first `+`. `policy_id.asset_name 3`, with the quantity last, is dugite-cli's own.
 fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
-    let parts: Vec<&str> = s.splitn(3, '+').collect();
-    if parts.len() < 2 {
-        bail!("Invalid tx output format: '{s}'. Expected address+amount[+tokens]");
-    }
-    // cardano-cli allows spaces after the address, not before it.
-    let address = parts[0].trim_end().to_string();
-    payment_address("--tx-out", &address)?;
-    let lovelace: u64 = parts[1].trim().parse()?;
+    let (address, value) = s
+        .split_once(|c: char| c == '+' || c.is_whitespace())
+        .with_context(|| {
+            format!("Invalid tx output format: '{s}'. Expected address+amount[+tokens]")
+        })?;
+    payment_address("--tx-out", address)?;
+    let value = value.trim_start();
+    // The `+` after a space: `address + 5`
+    let value = match s[address.len()..].starts_with('+') {
+        true => value,
+        false => value.strip_prefix('+').unwrap_or(value),
+    };
 
-    let mut tokens = Vec::new();
-    if parts.len() == 3 {
-        // Parse multi-asset tokens: "policy.name qty+policy.name qty+..."
-        let token_str = parts[2].trim().trim_matches('"');
-        for token_part in token_str.split('+') {
-            let token_part = token_part.trim();
-            if token_part.is_empty() {
-                continue;
-            }
-            // Format: "policy_id.asset_name qty" or "policy_id qty"
-            let token_parts: Vec<&str> = token_part.splitn(2, ' ').collect();
-            if token_parts.len() != 2 {
-                bail!("Invalid token format: '{token_part}'. Expected 'policy_id.asset_name quantity'");
-            }
-            let qty: u64 = token_parts[1].trim().parse()?;
-            let asset_id = token_parts[0];
-            let (policy, asset_name) = if let Some(dot_pos) = asset_id.find('.') {
-                (
-                    asset_id[..dot_pos].to_string(),
-                    asset_id[dot_pos + 1..].to_string(),
-                )
-            } else {
-                (asset_id.to_string(), String::new())
-            };
-            // Validate policy is valid hex (56 chars = 28 bytes)
-            if policy.len() != 56 {
-                bail!(
-                    "Invalid policy ID length: expected 56 hex chars, got {}",
-                    policy.len()
-                );
-            }
-            hex::decode(&policy)?;
-            tokens.push((policy, asset_name, qty));
+    let mut lovelace: Option<u64> = None;
+    let mut tokens: Vec<(String, String, u64)> = Vec::new();
+    let add = |sum: u64, quantity: u64| {
+        sum.checked_add(quantity)
+            .with_context(|| format!("the amounts in '{s}' are too large"))
+    };
+    for (index, term) in value.split('+').enumerate() {
+        let words: Vec<&str> = term.trim_matches('"').split_whitespace().collect();
+        let (quantity, asset) = match words[..] {
+            [] if index > 0 => continue,
+            [quantity] | [quantity, "lovelace"] => (quantity, None),
+            [quantity, asset] if quantity.parse::<u64>().is_ok() => (quantity, Some(asset)),
+            [asset, quantity] => (quantity, Some(asset)),
+            _ => bail!("Invalid amount '{term}' in '{s}'"),
+        };
+        let quantity: u64 = quantity
+            .parse()
+            .with_context(|| format!("Invalid quantity '{quantity}' in '{s}'"))?;
+        let Some(asset) = asset else {
+            lovelace = Some(add(lovelace.unwrap_or(0), quantity)?);
+            continue;
+        };
+        let (policy, name) = asset.split_once('.').unwrap_or((asset, ""));
+        if policy.len() != 56 {
+            bail!(
+                "Invalid policy ID length: expected 56 hex chars, got {}",
+                policy.len()
+            );
+        }
+        hex::decode(policy).with_context(|| format!("Invalid policy ID '{policy}'"))?;
+        let bytes = hex::decode(name).with_context(|| format!("Invalid asset name '{name}'"))?;
+        if bytes.len() > 32 {
+            bail!("The asset name '{name}' is longer than 32 bytes");
+        }
+        let (policy, name) = (policy.to_ascii_lowercase(), name.to_ascii_lowercase());
+        match tokens
+            .iter_mut()
+            .find(|(p, n, _)| (p, n) == (&policy, &name))
+        {
+            Some((_, _, sum)) => *sum = add(*sum, quantity)?,
+            None => tokens.push((policy, name, quantity)),
         }
     }
 
     Ok(ParsedTxOutput {
-        address,
-        lovelace,
+        address: address.to_string(),
+        lovelace: lovelace.with_context(|| format!("no lovelace in '{s}'"))?,
         tokens,
         inline_datum_cbor: None,
         script_ref: None,
     })
-}
-
-/// Load a Conway vote file (text envelope) and return the raw CBOR bytes.
-fn load_vote_file(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Failed to read vote file '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON in vote file '{}': {e}", path.display()))?;
-    let type_str = env["type"].as_str().unwrap_or("");
-    if !type_str.contains("Vote") {
-        bail!(
-            "Expected a vote file but got type '{}' in '{}'",
-            type_str,
-            path.display()
-        );
-    }
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in '{}'", path.display()))?;
-    hex::decode(cbor_hex)
-        .map_err(|e| anyhow::anyhow!("Invalid hex in vote file '{}': {e}", path.display()))
 }
 
 /// Load a Conway proposal file (text envelope) and return the raw CBOR bytes.
@@ -825,22 +814,11 @@ fn build_tx_body_cbor(
         enc.bytes(aux_hash.as_bytes())?;
     }
 
-    // Field 19: voting procedures (Conway governance) — raw CBOR passthrough
+    // Field 19: voting procedures (Conway governance)
     if !votes.is_empty() {
         enc.u32(19)?;
-        // Each vote file contains a complete voting_procedures map entry;
-        // when there is exactly one vote file, pass through its raw CBOR directly.
-        // Multiple vote files: merge into a single map would require decoding;
-        // for now we support the single-file case (most common).
-        if votes.len() == 1 {
-            enc.writer_mut().extend_from_slice(&votes[0]);
-        } else {
-            // Multiple vote files: write as raw CBOR concatenation.
-            // The caller is responsible for ensuring this produces valid CBOR.
-            for vote_cbor in votes {
-                enc.writer_mut().extend_from_slice(vote_cbor);
-            }
-        }
+        enc.writer_mut()
+            .extend_from_slice(&vote_files::merge(votes)?);
     }
 
     // Field 20: proposal procedures (optional) — `OSet ProposalProcedure`
@@ -1034,8 +1012,9 @@ pub(crate) struct ScriptWitness {
     /// Raw flat-encoded script bytes (the `cborHex` payload from the text envelope
     /// is itself CBOR-wrapped bytes; we store the inner bytes here).
     pub(crate) script_bytes: Vec<u8>,
-    /// CBOR encoding of the datum `PlutusData` for this input.
-    pub(crate) datum_cbor: Vec<u8>,
+    /// CBOR encoding of the datum `PlutusData` for this input. `None` if the output has it inline,
+    /// or has none: the witness set then has none either.
+    pub(crate) datum_cbor: Option<Vec<u8>>,
     /// CBOR encoding of the redeemer `PlutusData` for this input.
     pub(crate) redeemer_data_cbor: Vec<u8>,
     /// Execution units budget.
@@ -1046,11 +1025,17 @@ pub(crate) struct ScriptWitness {
     pub(crate) redeemer_index: u32,
 }
 
-/// Parse a `--tx-in-execution-units` string like `"1000000,500000000"`.
+/// Parse a `--tx-in-execution-units` string: `mem,steps`, or in parentheses `(steps,mem)`, which
+/// is the form of cardano-cli, with the other order.
 pub(crate) fn parse_execution_units(s: &str) -> Result<ExUnits> {
-    let (mem_str, steps_str) = s
-        .split_once(',')
-        .ok_or_else(|| anyhow::anyhow!("Invalid execution units '{s}'. Expected mem,steps"))?;
+    let cardano = s.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+    let (first, second) = cardano.unwrap_or(s).split_once(',').ok_or_else(|| {
+        anyhow::anyhow!("Invalid execution units '{s}'. Expected mem,steps or (steps,mem)")
+    })?;
+    let (mem_str, steps_str) = match cardano {
+        Some(_) => (second, first),
+        None => (first, second),
+    };
     let mem = mem_str
         .trim()
         .parse::<u64>()
@@ -1116,12 +1101,8 @@ fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
 fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
     let datums: std::collections::BTreeMap<Hash32, &[u8]> = witnesses
         .iter()
-        .map(|w| {
-            (
-                dugite_primitives::hash::blake2b_256(&w.datum_cbor),
-                w.datum_cbor.as_slice(),
-            )
-        })
+        .filter_map(|w| w.datum_cbor.as_deref())
+        .map(|datum| (dugite_primitives::hash::blake2b_256(datum), datum))
         .collect();
     let elems: Vec<Vec<u8>> = datums.values().map(|d| d.to_vec()).collect();
     let mut buf = Vec::new();
@@ -1221,14 +1202,15 @@ pub(crate) fn compute_script_data_hash_offline(
     // Redeemers: Conway map form, shared byte-for-byte with witness-set key 5.
     let redeemers_term = conway_redeemers_term(witnesses);
 
-    // Datums: bare array of the raw per-witness datum bytes, shared with key 4.
+    // Datums: the tagged set of the raw datum bytes, shared with key 4.
     let datums_term = conway_datums_term(witnesses);
     // Decoded datums only serve to satisfy the "datums present" gate in
     // `compute_script_data_hash`; the raw `datums_term` bytes drive the hash so
     // the original datum encoding (and therefore each datum hash) is preserved.
     let plutus_data: Vec<PlutusData> = witnesses
         .iter()
-        .map(|w| decode_script_data(&w.datum_cbor))
+        .filter_map(|w| w.datum_cbor.as_deref())
+        .map(decode_script_data)
         .collect();
 
     Ok(Some(dugite_serialization::compute_script_data_hash(
@@ -1239,7 +1221,7 @@ pub(crate) fn compute_script_data_hash_offline(
         has_v2,
         has_v3,
         Some(&redeemers_term),
-        Some(&datums_term),
+        (!plutus_data.is_empty()).then_some(datums_term.as_slice()),
         /*redeemers_map_form=*/ true,
     )))
 }
@@ -1300,9 +1282,12 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
     let v2_scripts = scripts(PlutusVersion::V2, 2);
     let v3_scripts = scripts(PlutusVersion::V3, 3);
 
+    let has_datums = witnesses.iter().any(|w| w.datum_cbor.is_some());
+
     // Keys in the ledger's order (`TxWits.hs` L535-549): 3, 6, 7, then
-    // datums 4 and redeemers 5.
-    let key_count = 2
+    // datums 4, which are left out if there are none, and redeemers 5.
+    let key_count = 1
+        + usize::from(has_datums)
         + usize::from(!v1_scripts.is_empty())
         + usize::from(!v2_scripts.is_empty())
         + usize::from(!v3_scripts.is_empty());
@@ -1322,8 +1307,10 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
     }
 
     // Key 4: datums — shared with the script_data_hash preimage.
-    minicbor::Encoder::new(&mut buf).u32(4).expect("infallible");
-    buf.extend_from_slice(&conway_datums_term(witnesses));
+    if has_datums {
+        minicbor::Encoder::new(&mut buf).u32(4).expect("infallible");
+        buf.extend_from_slice(&conway_datums_term(witnesses));
+    }
 
     // Key 5: redeemers — Conway **map** form `{ [tag, index] => [data, ex_units] }`
     // (era-correct; the legacy array form is hard-rejected from PV12, #885).
@@ -1883,10 +1870,21 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         {
             bail!("input {} is given twice with a script", tx_in.text);
         }
+        let datum_cbor = match &args.datum {
+            tx_ins::Datum::File(path) => Some(script_data::from_json_file(path)?),
+            tx_ins::Datum::Inline => None,
+            // CIP-69: a PlutusV3 script can do without a datum.
+            tx_ins::Datum::NotGiven if version == PlutusVersion::V3 => None,
+            tx_ins::Datum::NotGiven => bail!(
+                "the input {} needs --tx-in-datum-file, or --tx-in-inline-datum-present if the \
+                 datum is in the output: only a PlutusV3 script can do without",
+                tx_in.text
+            ),
+        };
         script_witnesses.push(ScriptWitness {
             version,
             script_bytes,
-            datum_cbor: script_data::from_json_file(&args.datum_file)?,
+            datum_cbor,
             redeemer_data_cbor: script_data::from_json_file(&args.redeemer_file)?,
             ex_units: parse_execution_units(&args.execution_units)?,
             redeemer_index,
@@ -1957,7 +1955,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     // ── Load Conway governance files ────────────────────────────────────────
     let votes: Vec<Vec<u8>> = vote_file
         .iter()
-        .map(load_vote_file)
+        .map(|path| vote_files::read(path))
         .collect::<Result<_>>()?;
 
     let proposals: Vec<Vec<u8>> = proposal_file
@@ -2685,7 +2683,7 @@ impl TransactionCmd {
                 enc.bytes(&signature)?;
 
                 let witness_env = serde_json::json!({
-                    "type": "TxWitness ShelleyEra",
+                    "type": "TxWitness ConwayEra",
                     "description": "",
                     "cborHex": hex::encode(&witness_cbor)
                 });
@@ -2755,7 +2753,7 @@ impl TransactionCmd {
                 }
 
                 let tx_env = serde_json::json!({
-                    "type": "Witnessed Tx ConwayEra",
+                    "type": "Tx ConwayEra",
                     "description": "",
                     "cborHex": hex::encode(&tx_cbor)
                 });
@@ -4087,7 +4085,9 @@ mod tests {
         ScriptWitness {
             version,
             script_bytes: vec![0x01],
-            datum_cbor: dugite_serialization::encode_plutus_data(&PlutusData::Integer(1i64.into())),
+            datum_cbor: Some(dugite_serialization::encode_plutus_data(
+                &PlutusData::Integer(1i64.into()),
+            )),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&PlutusData::Integer(
                 0i64.into(),
             )),
@@ -4174,7 +4174,7 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V2,
             script_bytes: vec![0x01, 0x02, 0x03],
-            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1_000_000,
@@ -4198,7 +4198,7 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V1,
             script_bytes: vec![0xde, 0xad],
-            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 100,
@@ -4226,7 +4226,7 @@ mod tests {
         let mk = |v, i| ScriptWitness {
             version: v,
             script_bytes: vec![0xaa, 0xbb],
-            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1234,
@@ -4310,7 +4310,7 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V2,
             script_bytes: vec![0x01],
-            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1000,

@@ -33,5 +33,6 @@ mod tx_ins;
 pub mod tx_metadata;
 mod tx_outs;
 pub(crate) mod utxo_reply;
+mod vote_files;
 
 pub mod envelope;
