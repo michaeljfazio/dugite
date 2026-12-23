@@ -20,7 +20,7 @@
 //! source switch, and the Genesis HAA (five active big ledger peers) does
 //! not drop because peers were rediscovered.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -413,12 +413,11 @@ async fn running_relay(
     h
 }
 
-/// Register [`LEDGER_POOLS`] equal-stake pools, and put the immutable tip
-/// (the LedgerSeq anchor) at `immutable_slot` and the volatile tip at
-/// `volatile_slot`.
-async fn set_ledger(h: &Harness, immutable_slot: u64, volatile_slot: u64) {
-    let mut ls = h.node.ledger_state.write().await;
+/// Register [`LEDGER_POOLS`] equal-stake pools, each with one delegator: the start of the
+/// node sums the stake of the pools up from the delegators'.
+fn register_pools(ls: &mut LedgerState) {
     let mut set = StakeSnapshot::empty(ls.epoch);
+    let (mut delegations, mut stake) = (HashMap::new(), HashMap::new());
     let params = Arc::make_mut(&mut ls.certs.pool_params);
     for (i, relay) in ledger_relays().into_iter().enumerate() {
         let id = Hash28::from_bytes([0x40 + i as u8; 28]);
@@ -445,9 +444,22 @@ async fn set_ledger(h: &Harness, immutable_slot: u64, volatile_slot: u64) {
                 metadata_hash: None,
             },
         );
-        set.pool_stake.insert(id, Lovelace(1_000_000_000_000));
+        let (delegator, coin) = (Hash32::from_bytes([0x40 + i as u8; 32]), 1_000_000_000_000);
+        delegations.insert(delegator, id);
+        stake.insert(delegator, Lovelace(coin));
+        set.pool_stake.insert(id, Lovelace(coin));
     }
+    set.delegations = Arc::new(delegations);
+    set.stake_distribution = Arc::new(stake);
     ls.epochs.snapshots.set = Some(set);
+}
+
+/// Register [`LEDGER_POOLS`] equal-stake pools, and put the immutable tip
+/// (the LedgerSeq anchor) at `immutable_slot` and the volatile tip at
+/// `volatile_slot`.
+async fn set_ledger(h: &Harness, immutable_slot: u64, volatile_slot: u64) {
+    let mut ls = h.node.ledger_state.write().await;
+    register_pools(&mut ls);
     let tip = |slot: u64| Tip {
         point: Point::Specific(SlotNo(slot), Hash32::from_bytes([0x77; 32])),
         block_number: BlockNo(1),
@@ -1194,7 +1206,15 @@ fn a_big_ledger_peer_named_a_local_root_on_sighup_is_one_no_more() {
         .unwrap();
         let topology = Topology::load(&h.node.topology_path).expect("a valid topology");
         let public_roots = std::sync::RwLock::new(Vec::new());
-        super::add_reloaded_topology_peers(&h.node.peer_manager, &public_roots, &topology).await;
+        let roots = super::topology_roots::TopologyRoots::new(h.node.topology.clone());
+        super::add_reloaded_topology_peers(
+            &h.node.peer_manager,
+            &public_roots,
+            &roots,
+            &dugite_network::peer::discovery::NoopDnsResolver,
+            topology,
+        )
+        .await;
         assert_eq!(
             *public_roots.read().unwrap(),
             vec![(public_root.ip().to_string(), public_root.port())],
@@ -1314,6 +1334,61 @@ fn the_running_governor_learns_big_ledger_peers_from_the_snapshot() {
             pm.big_ledger_peers().iter().all(|a| relays.contains(a)),
             "every big ledger peer is a snapshot relay"
         );
+    });
+}
+
+/// Run a Genesis relay with no peer snapshot and [`LEDGER_POOLS`] pools in its
+/// ledger, which stays on the stored chain, `useLedgerAfterSlot` = `use_ledger_after`, until its
+/// governor's first big-ledger-peer request has been answered. Returns the big
+/// ledger peers it then knows.
+async fn answered_by_the_running_worker(use_ledger_after: i64) -> HashSet<SocketAddr> {
+    let mut h = prepared(String::new()).await;
+    let topology = topology_with(closed_loopback_addr(), None, use_ledger_after)
+        .replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
+    assert!(!topology.contains("peerSnapshotFile"), "{topology}");
+    std::fs::write(&h.node.topology_path, topology).unwrap();
+    h.node.topology = Topology::load(&h.node.topology_path).unwrap();
+    register_pools(&mut *h.node.ledger_state.write().await);
+    let pm = h.node.peer_manager.clone();
+    let wait = async {
+        let mut requested = false;
+        loop {
+            {
+                let pm = pm.read().await;
+                // Not due: a request is in progress, or its answer set the time
+                // of the next one. Due again: the answer was applied.
+                let due = pm
+                    .big_ledger_peer_request_due(Instant::now(), usize::MAX, true)
+                    .is_some();
+                requested |= !due;
+                if !pm.big_ledger_peers().is_empty() || (requested && due) {
+                    return pm.big_ledger_peers().clone();
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        r = h.node.run() => panic!("Node::run returned: {r:?}"),
+        known = wait => known,
+        () = tokio::time::sleep(Duration::from_secs(60)) => {
+            panic!("no big-ledger-peer request was answered")
+        }
+    }
+}
+
+/// `Node::run` builds its ledger-peers worker with the topology's
+/// `useLedgerAfterSlot`: with ledger peers off, the pools of the ledger it
+/// holds never become big ledger peers. With `Always` they do.
+#[test]
+fn node_run_gives_its_worker_the_topologys_use_ledger_peers() {
+    with_hang_guard("blp_run_use_ledger_peers", || async {
+        let relays: HashSet<SocketAddr> = ledger_relays().into_iter().collect();
+        let always = answered_by_the_running_worker(0).await;
+        assert!(!always.is_empty(), "control: the ledger is a source");
+        assert!(always.is_subset(&relays), "{always:?}");
+        assert_eq!(answered_by_the_running_worker(-1).await, HashSet::new());
     });
 }
 

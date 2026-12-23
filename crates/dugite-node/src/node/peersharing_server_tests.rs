@@ -31,7 +31,8 @@ use super::connection_lifecycle::tests::servers_peer_manager;
 use super::connection_lifecycle::ConnectionLifecycleManager;
 use super::networking::NodePeerManager;
 use super::peer_connection::PeerConnection;
-use crate::topology::{LocalRootGroup, Topology};
+use super::topology_roots::TopologyRoots;
+use crate::topology::Topology;
 
 const MAGIC: u64 = 764_824_073;
 
@@ -65,8 +66,8 @@ struct Net {
     /// The end of the peer that asks.
     remote: PeerConnection,
     client: MuxChannel,
-    /// Our topology's local roots.
-    roots: Vec<LocalRootGroup>,
+    /// The topology in force.
+    roots: TopologyRoots,
 }
 
 /// Each name with the address it has now.
@@ -127,7 +128,7 @@ async fn net(outbound: bool, ours: bool, theirs: bool) -> Net {
         lc,
         remote,
         client,
-        roots: Vec::new(),
+        roots: TopologyRoots::new(topology(&[])),
     }
 }
 
@@ -174,27 +175,31 @@ impl Net {
             let other = topology(&[(*member, advertise)]).local_roots.remove(0);
             group.access_points.extend(other.access_points);
         }
-        self.roots.push(group);
-        let roots = &self.roots;
-        servers_peer_manager(&self.lc)
-            .write()
-            .await
-            .set_local_root_flags(roots);
-        self.resolve(&Names::new([]), &mut HashMap::new()).await;
+        let mut topology = self.roots.topology();
+        topology.local_roots.push(group);
+        let shared = servers_peer_manager(&self.lc);
+        self.roots.reconfigure(&shared, topology).await;
     }
 
     /// Startup's resolution of the local roots, and each later one.
-    async fn resolve(&self, dns: &Names, last: &mut HashMap<(String, u16), Vec<SocketAddr>>) {
+    async fn resolve(&self, dns: &Names) {
         let shared = servers_peer_manager(&self.lc);
-        super::resolve_local_roots(&shared, dns, &self.roots, last).await;
+        self.roots.resolve(dns, &shared).await;
     }
 
     /// A SIGHUP reload of a topology with these local roots, each with its
-    /// `advertise` flag.
+    /// `advertise` flag. No name resolves during it.
     async fn reload(&self, roots: &[(&str, bool)]) {
         let topology = topology(roots);
         let shared = servers_peer_manager(&self.lc);
-        super::add_reloaded_topology_peers(&shared, &Default::default(), &topology).await;
+        super::add_reloaded_topology_peers(
+            &shared,
+            &Default::default(),
+            &self.roots,
+            &Names::new([]),
+            topology,
+        )
+        .await;
     }
 
     /// The answer to `MsgShareRequest amount`, `None` if the connection ends.
@@ -346,12 +351,10 @@ async fn a_local_root_hidden_by_a_reload_is_hidden_at_every_port() {
 /// topology and does not bring back the flags of the old one.
 #[tokio::test]
 async fn a_reloaded_topology_stays_in_force_when_names_resolve_again() {
-    // Two names that the reload itself resolves without asking a DNS server.
     let mut net = net(false, true, true).await;
     net.local_root(true, &["localhost:3001"]).await;
     let names = Names::new([("localhost", "1.2.3.4"), ("localhost.", "5.6.7.8")]);
-    let mut last = HashMap::new();
-    net.resolve(&names, &mut last).await;
+    net.resolve(&names).await;
     net.dial("1.2.3.4:3001").await;
     net.learn_and_dial("5.6.7.8:4000").await;
     net.learn_and_dial("5.6.7.9:3001").await;
@@ -360,7 +363,7 @@ async fn a_reloaded_topology_stays_in_force_when_names_resolve_again() {
 
     net.reload(&[("localhost:3001", false), ("localhost.:3001", false)])
         .await;
-    net.resolve(&names, &mut last).await;
+    net.resolve(&names).await;
     assert_eq!(net.ask().await, addrs(["5.6.7.9:3001"]));
 
     net.reload(&[("localhost:3001", true)]).await;
@@ -370,7 +373,7 @@ async fn a_reloaded_topology_stays_in_force_when_names_resolve_again() {
         addrs(shown),
         "at once: its address is known"
     );
-    net.resolve(&names, &mut last).await;
+    net.resolve(&names).await;
     assert_eq!(net.ask().await, addrs(shown));
 }
 
@@ -388,18 +391,17 @@ async fn a_hidden_name_that_does_not_resolve_stays_hidden() {
     }
     assert_eq!(net.ask().await, addrs(["9.9.9.9:3001"]));
 
-    let mut last = HashMap::new();
     let a = ("a.example", "1.2.3.4");
-    net.resolve(&Names::new([a]), &mut last).await;
+    net.resolve(&Names::new([a])).await;
     assert_eq!(net.ask().await, addrs(["9.9.9.9:3001"]), "b is unknown");
 
     let both = Names::new([a, ("b.example", "1.2.3.5")]);
     let rest = ["9.9.9.9:3001", "5.6.7.8:3001"];
-    net.resolve(&both, &mut last).await;
+    net.resolve(&both).await;
     assert_eq!(net.ask().await, addrs(rest));
 
     // Now only one of them resolves.
-    net.resolve(&Names::new([a]), &mut last).await;
+    net.resolve(&Names::new([a])).await;
     assert_eq!(net.ask().await, addrs(rest));
     let members = net.pm(|pm| pm.local_root_groups()[1].addrs.clone()).await;
     assert_eq!(members, ["1.2.3.4:3001", "1.2.3.5:3001"].map(addr));
@@ -410,10 +412,8 @@ async fn a_hidden_name_that_does_not_resolve_stays_hidden() {
 async fn a_hidden_name_hides_its_former_address_too() {
     let mut net = net(false, true, true).await;
     net.local_root(false, &["a.example:3001"]).await;
-    let mut last = HashMap::new();
     for ip in ["1.2.3.4", "1.2.3.5"] {
-        net.resolve(&Names::new([("a.example", ip)]), &mut last)
-            .await;
+        net.resolve(&Names::new([("a.example", ip)])).await;
     }
     for peer in ["1.2.3.4:4000", "1.2.3.5:4000", "5.6.7.8:3001"] {
         net.learn_and_dial(peer).await;
