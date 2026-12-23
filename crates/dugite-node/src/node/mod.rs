@@ -13613,7 +13613,12 @@ impl Node {
 
     /// Haskell `TraceDidntAdoptBlock` (Error): the forged block is stored and
     /// not selected.
-    fn forged_block_not_adopted(
+    ///
+    /// The counters tell the two reasons apart. A block that is no longer than
+    /// the selected chain lost to another block. One that is longer was held back
+    /// by the Limit on Eagerness (Genesis mode, while syncing), and can still be
+    /// selected when that moves.
+    async fn forged_block_not_adopted(
         &self,
         block: &dugite_primitives::block::Block,
         slot: dugite_primitives::time::SlotNo,
@@ -13625,9 +13630,14 @@ impl Node {
             block_hash = %block.hash().to_hex(),
             "TraceDidntAdoptBlock: forged block stored as fork, not selected",
         );
-        self.metrics
-            .forge_race_lost
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tip = self.chain_db.read().await.get_tip();
+        let longer = tip.point == Point::Origin || block.block_number() > tip.block_number;
+        let counter = if longer {
+            &self.metrics.forge_deferred
+        } else {
+            &self.metrics.forge_race_lost
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Remove the transactions of a forged block the ledger refused from the
@@ -13707,7 +13717,7 @@ impl Node {
                 "TraceAdoptedBlock",
             );
         } else {
-            self.forged_block_not_adopted(block, slot);
+            self.forged_block_not_adopted(block, slot).await;
         }
     }
 
@@ -14532,7 +14542,7 @@ impl Node {
                         // Stored and not selected: another block got there first,
                         // or (Genesis mode) the Limit on Eagerness does not reach
                         // this one. The selection did not change.
-                        self.forged_block_not_adopted(&block, next_slot);
+                        self.forged_block_not_adopted(&block, next_slot).await;
                         return;
                     }
                     Some(dugite_storage::AddBlockResult::TriggeredFork {

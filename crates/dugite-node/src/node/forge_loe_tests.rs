@@ -178,6 +178,9 @@ async fn presyncing_a_forged_block_past_k_is_stored_and_not_adopted() {
         .blocks_forged
         .load(std::sync::atomic::Ordering::Relaxed);
 
+    let lost_before = counter(&h.node.metrics.forge_race_lost);
+    let deferred_before = counter(&h.node.metrics.forge_deferred);
+
     // Block 4 (position; wire 3): depth k + 1.
     let past = forge_next(&mut h, k_slot + 1, k_slot + 1 + 6 * K)
         .await
@@ -218,6 +221,16 @@ async fn presyncing_a_forged_block_past_k_is_stored_and_not_adopted() {
             .load(std::sync::atomic::Ordering::Relaxed),
         adopted_count,
         "no TraceAdoptedBlock for it"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.forge_deferred),
+        deferred_before + 1,
+        "the LoE holds it back"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.forge_race_lost),
+        lost_before,
+        "it lost to no block"
     );
 }
 
@@ -543,6 +556,7 @@ async fn a_forged_block_does_not_select_a_stored_chain_without_it() {
     );
     let forged_before = counter(&h.node.metrics.blocks_forged);
     let lost_before = counter(&h.node.metrics.forge_race_lost);
+    let deferred_before = counter(&h.node.metrics.forge_deferred);
     let after_fork = fork[2].0 + 1;
     let Some(Forged::StoredNotAdopted { slot: b3_slot, .. }) =
         forge_next(&mut h, after_fork, after_fork + 6 * K).await
@@ -561,10 +575,11 @@ async fn a_forged_block_does_not_select_a_stored_chain_without_it() {
         "B3 is not adopted"
     );
     assert_eq!(
-        counter(&h.node.metrics.forge_race_lost),
-        lost_before + 1,
-        "TraceDidntAdoptBlock for B3"
+        counter(&h.node.metrics.forge_deferred),
+        deferred_before + 1,
+        "TraceDidntAdoptBlock for B3, which extends the selection: the LoE holds it back"
     );
+    assert_eq!(counter(&h.node.metrics.forge_race_lost), lost_before);
 
     h.node.reprocess_stored_blocks().await;
     let f4 = Point::Specific(SlotNo(fork[2].0), fork[2].1);

@@ -292,6 +292,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_forge_failures_total` | Block forge attempts that failed |
 | `dugite_blocks_announced_total` | Blocks successfully announced to peers |
 | `dugite_forge_race_lost_total` | Forged blocks that lost the race to another pool |
+| `dugite_forge_deferred_total` | Forged blocks that were stored but not adopted at once, because the Limit on Eagerness (Genesis mode, while syncing) did not reach them. They lost to no other block |
 | `dugite_forge_slot_battles_total` | Slot battles entered |
 | `dugite_forge_announce_no_subscribers_total` | Forged blocks with no peer to announce to |
 | `dugite_n2n_connections_total` | Total N2N (peer-to-peer) connections accepted |
