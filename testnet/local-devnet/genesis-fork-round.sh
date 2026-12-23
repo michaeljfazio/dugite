@@ -73,7 +73,7 @@
 # omitting the --shelley-{kes,vrf,operational-certificate} triple, so dugite-bp ran
 # as a plain relay with no forging keys. A node with no forging keys is
 # indistinguishable, from the outside, from a node whose forge gates are blocking
-# it: no forges, no leadership checks, no "Deferring forge" line either.
+# it: no forges, no leadership checks, and no line saying why.
 #
 # The lesson generalises past this script: when a negative result says "the node
 # refused to do X", first prove the node was CONFIGURED to do X.

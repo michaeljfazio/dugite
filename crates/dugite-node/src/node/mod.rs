@@ -13489,9 +13489,11 @@ pub(crate) enum WallClockSlot {
 /// let one peer flip it; the wall clock is local and a peer cannot move it.
 ///
 /// `wall_clock_slot` is `None` when the wall clock is past the era history's
-/// horizon (or before system start). That tip is not current: Haskell's
-/// `realDurationUntilTooOld` returns `Already` on `PastHorizon`
-/// (`Ouroboros/Consensus/Node/GSM.hs:484-502`).
+/// horizon (or before system start). That tip is not current. The horizon is
+/// that of the ledger tip before the block being applied, so a node that comes
+/// back into range applies one block in catch-up mode even if the block is
+/// recent. (The GSM's `realDurationUntilTooOld` is a different judgement: it
+/// converts the tip's slot, not the wall clock.)
 ///
 /// The window is the forecast range (3k/f), not the GSM's 20-minute
 /// `maxCaughtUpAge`: these switches trade durability and freshness for
@@ -16565,8 +16567,7 @@ mod tests {
 
     /// "At tip" for the block-apply switches: the block's slot is in its own
     /// forecast range of the wall clock. No wall-clock slot (past the era
-    /// history's horizon) is NOT at tip, as Haskell's `realDurationUntilTooOld`
-    /// answers `Already` on `PastHorizon` (`Node/GSM.hs:496`).
+    /// history's horizon) is NOT at tip.
     #[test]
     fn own_tip_is_current_is_judged_against_the_wall_clock() {
         let stability = dugite_consensus::stability_window_slots(40, (1, 2));
