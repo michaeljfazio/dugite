@@ -391,6 +391,95 @@ async fn a_small_rewind_holds_the_slot_and_checks_none_twice() {
     assert!(warned.iter().all(|l| l.contains("WARN")), "{warned:?}");
 }
 
+/// The wake of the issue: the previous check was 134 microseconds into slot 50 and
+/// the wall clock then loses a millisecond against the monotonic clock the sleep
+/// runs on, so the reading after the full sleep is a millisecond BEFORE slot 51.
+/// As Haskell does (`checkValidClockChange`, `m >= n` with `n == m`): one Warning,
+/// slot 50 is not handed out again, and slot 51 is handed out once, at its start
+/// and not before it, after one more millisecond of sleep. The slots after it come
+/// one a second with no further Warning.
+#[tokio::test(start_paused = true)]
+async fn a_wake_just_before_the_boundary_holds_the_slot_and_checks_the_next_once() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    let eh = shelley_only();
+    let origin = at(&system_start(), 50.000_134);
+    let (wall, step) = steppable_clock(origin);
+    let mut sc = ForgeClock::new(
+        Arc::new(RwLock::new(eh.clone())),
+        Some(system_start()),
+        Duration::from_secs(1),
+        wall,
+        Box::new(|| None),
+    );
+    // A second reader of the same stepped wall clock, for the times of the checks.
+    let wall_now = {
+        let step = step.clone();
+        let base = tokio::time::Instant::now();
+        move || {
+            origin
+                + chrono::Duration::from_std(base.elapsed()).unwrap()
+                + chrono::Duration::milliseconds(step.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    };
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
+
+    // The wall clock falls one millisecond behind the monotonic clock.
+    step.fetch_add(-1, std::sync::atomic::Ordering::SeqCst);
+    let slept_from = tokio::time::Instant::now();
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(51))));
+    let checked_at = wall_now();
+    assert_in_slot(&eh, 51, checked_at);
+    // At its start, as `assert_at_start` has it: tokio's timer rounds a wake up to
+    // its millisecond, so "at" is within a few of them, never before.
+    assert_at_start(&eh, &[(50, origin), (51, checked_at)]);
+    // The time left in slot 50 (1 s less 134 microseconds) and the millisecond the
+    // wall clock lost: not a second sleep of a whole slot.
+    let slept = slept_from.elapsed();
+    let least = Duration::from_micros(1_000_000 - 134 + 1_000);
+    assert!(
+        slept >= least && slept < least + Duration::from_millis(5),
+        "{slept:?}"
+    );
+    assert_eq!(
+        logs.lines_with(MOVED_BACK).len(),
+        1,
+        "the early reading is traced once: {:?}",
+        logs.lines_with(MOVED_BACK)
+    );
+
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(bounded_wake(&mut sc).await.unwrap().unwrap().0);
+        assert_in_slot(&eh, *got.last().unwrap(), wall_now());
+    }
+    assert_eq!(got, vec![52, 53, 54], "one check per slot, in order");
+    assert_eq!(logs.lines_with(MOVED_BACK).len(), 1, "no further Warning");
+}
+
+/// A wall clock and a monotonic clock that agree never give a reading in the slot
+/// the clock already holds: over many slots, with a processing delay after each
+/// check, the rewind Warning is not traced once, and every slot is checked once.
+#[tokio::test(start_paused = true)]
+async fn clocks_that_agree_never_read_a_slot_twice() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    let eh = shelley_only();
+    let origin = at(&system_start(), 50.000_134);
+    let (sc, eh) = clock_for(eh, origin);
+    let checks = new_clock_checks(sc, origin, &[0, 1, 37, 999, 0, 250], 300).await;
+    let slots: Vec<u64> = checks.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, (50..350).collect::<Vec<u64>>());
+    for (slot, when) in &checks {
+        assert_in_slot(&eh, *slot, *when);
+    }
+    assert_eq!(
+        logs.lines_with(MOVED_BACK),
+        Vec::<String>::new(),
+        "no reading fell into a slot the clock already held"
+    );
+}
+
 /// A rewind beyond the tolerance ends the node with the fatal
 /// `SystemClockMovedBack m n`.
 #[tokio::test(start_paused = true)]
