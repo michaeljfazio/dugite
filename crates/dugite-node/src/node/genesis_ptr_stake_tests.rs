@@ -208,11 +208,98 @@ fn pv10_genesis_that_starts_in_babbage_keeps_the_fund_until_the_transition() {
     assert!(ledger.epochs.ptr_stake.is_empty());
 }
 
-/// A Conway fork trigger at epoch 0 is a chain that starts in Conway.
+/// A Conway fork trigger at epoch 0 is a chain that starts in Conway, though its
+/// protocol version is still Babbage's.
 #[test]
 fn conway_trigger_at_epoch_zero_is_a_chain_that_starts_in_conway() {
     let triggers: std::collections::BTreeMap<Era, u64> = [(Era::Conway, 0)].into_iter().collect();
-    let ledger = boot_with_triggers(10, &triggers);
+    let ledger = boot_with_triggers(8, &triggers);
     assert!(ledger.epochs.ptr_stake_excluded);
     assert!(ledger.epochs.ptr_stake.is_empty());
+}
+
+/// The era schedule steps one era at a time and stops at the first that is not
+/// due: a later era's trigger or a high protocol version does not skip one.
+#[test]
+fn the_start_era_stops_at_the_first_era_that_is_not_due() {
+    type Triggers = &'static [(Era, u64)];
+    let cases: [(u64, Triggers, u64, Era); 9] = [
+        (10, &[], 0, Era::Conway),
+        (12, &[], 0, Era::Dijkstra),
+        (8, &[], 0, Era::Babbage),
+        (10, &[(Era::Conway, 2)], 0, Era::Babbage),
+        (10, &[(Era::Conway, 2), (Era::Dijkstra, 0)], 0, Era::Babbage),
+        (10, &[(Era::Babbage, 3)], 0, Era::Alonzo),
+        (10, &[(Era::Babbage, 3), (Era::Conway, 0)], 0, Era::Alonzo),
+        (10, &[], 208, Era::Byron),
+        (2, &[(Era::Shelley, 0)], 208, Era::Shelley),
+    ];
+    for (pv, triggers, transition, era) in cases {
+        let map = triggers.iter().copied().collect();
+        assert_eq!(
+            super::chain_start_era(pv, &map, transition),
+            era,
+            "PV {pv}, {triggers:?}, Shelley at {transition}"
+        );
+        assert_eq!(
+            super::chain_starts_in_conway(pv, &map, transition),
+            era >= Era::Conway,
+            "PV {pv}, {triggers:?}, Shelley at {transition}"
+        );
+    }
+}
+
+/// The first reward calculation reads `d` and the protocol version of the
+/// genesis parameters: `d` as given up to Alonzo, 0 from Babbage on, by the era
+/// the chain starts in.
+#[test]
+fn the_previous_parameters_at_genesis_follow_the_start_era() {
+    use dugite_primitives::transaction::Rational;
+    let ratio = |numerator, denominator| Rational {
+        numerator,
+        denominator,
+    };
+    let boot = |pv: u64, magic: u64, triggers: &[(Era, u64)]| {
+        let genesis = genesis_with_pointer_fund();
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = pv;
+        params.d = ratio(1, 2);
+        let config = super::Node::build_genesis_config(
+            Some(&genesis),
+            None,
+            magic,
+            0,
+            1000,
+            None,
+            triggers.iter().copied().collect(),
+        );
+        let ledger = super::Node::init_fresh_ledger(
+            &params,
+            &params,
+            Some(&genesis),
+            &config,
+            &[],
+            None,
+            &Default::default(),
+        );
+        (
+            ledger.epochs.prev_d,
+            ledger.epochs.prev_protocol_version_major,
+        )
+    };
+    assert_eq!(boot(10, 42, &[]), (ratio(0, 1), 10));
+    assert_eq!(boot(8, 42, &[]), (ratio(0, 1), 8), "starts in Babbage");
+    assert_eq!(
+        boot(10, 42, &[(Era::Conway, 2)]),
+        (ratio(0, 1), 10),
+        "starts in Babbage"
+    );
+    assert_eq!(boot(6, 42, &[]), (ratio(1, 2), 6), "starts in Alonzo");
+    assert_eq!(
+        boot(10, 42, &[(Era::Babbage, 3)]),
+        (ratio(1, 2), 10),
+        "starts in Alonzo"
+    );
+    // Mainnet's magic: starts in Byron, and keeps what it had.
+    assert_eq!(boot(2, 764_824_073, &[]), (ratio(1, 1), 6));
 }

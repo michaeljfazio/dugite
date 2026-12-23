@@ -2443,6 +2443,15 @@ impl Node {
         let mut conway_committee_threshold: Option<(u64, u64)> = None;
         let mut conway_committee_members: Vec<([u8; 32], u64)> = Vec::new();
         let mut conway_constitution: Option<dugite_primitives::transaction::Constitution> = None;
+        // The network magic, which gives the Shelley transition epoch, and so the
+        // era the chain starts in: the Conway genesis below depends on it.
+        let network_magic = args.config.network_magic.unwrap_or_else(|| {
+            if let Some(ref sg) = shelley_genesis {
+                sg.network_magic
+            } else {
+                args.config.network.magic()
+            }
+        });
         let mut conway_injection = crate::genesis::ConwayInjection::default();
         let mut conway_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
         let mut conway_v3_cost_model: Option<Vec<i64>> = None;
@@ -2463,6 +2472,7 @@ impl Node {
                     if chain_starts_in_conway(
                         protocol_params.protocol_version_major,
                         &args.config.hard_fork_triggers(),
+                        epoch::shelley_transition_epoch_for_magic(network_magic),
                     ) {
                         conway_injection = genesis
                             .injection(genesis_path.parent(), shelley_genesis.as_ref())
@@ -2563,14 +2573,6 @@ impl Node {
             );
         }
 
-        // Compute network magic early — needed for shelley transition epoch lookup
-        let network_magic = args.config.network_magic.unwrap_or_else(|| {
-            if let Some(ref sg) = shelley_genesis {
-                sg.network_magic
-            } else {
-                args.config.network.magic()
-            }
-        });
         info!(
             network = match network_magic {
                 764824073 => "mainnet",
@@ -12397,10 +12399,12 @@ impl Node {
         // 2 starts in Babbage and keeps counting pointer stake until its own
         // transition. An existing database written before this fix keeps
         // flag=false and has to be wiped.
-        let starts_in_conway = chain_starts_in_conway(
+        let start_era = chain_start_era(
             protocol_params.protocol_version_major,
             &genesis_config.hard_fork_triggers,
+            genesis_config.shelley_transition_epoch,
         );
+        let starts_in_conway = start_era >= dugite_primitives::era::Era::Conway;
         if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
         }
@@ -12449,12 +12453,26 @@ impl Node {
             }
         }
 
-        // Seed Shelley genesis initial funds and staking (used by custom devnets;
-        // empty on mainnet/preview/preprod).
+        // The initial parameters' `ppExtraEntropy`. It stays until an update replaces it;
+        // only Shelley to Alonzo fold it into the epoch nonce.
         if let Some(genesis) = shelley_genesis {
-            // The initial parameters' `ppExtraEntropy`. It stays until an update replaces it;
-            // only Shelley to Alonzo fold it into the epoch nonce.
             ledger.consensus.extra_entropy = genesis.protocol_params.extra_entropy.0;
+        }
+
+        // Seed the Shelley genesis initial funds and staking (used by custom devnets; empty on
+        // mainnet/preview/preprod), only when the chain does not start in Byron:
+        // cardano-node's `perEraInjections` is `fn (Comp . pure)` for Byron and
+        // `shelleyInjection` for every later era (ouroboros-consensus 5.5.0.0,
+        // `Ouroboros/Consensus/Cardano/Node.hs` L879-946; "registered /only if/" L498-501).
+        // A chain that starts in Byron never gets them, not at its Shelley hard fork either.
+        let injects = start_era.is_shelley_based();
+        if !injects && shelley_genesis.is_some_and(|g| g.has_injections()) {
+            warn!(
+                "The Shelley genesis has initial funds or staking, which are not used: \
+                 the chain starts in Byron"
+            );
+        }
+        if let Some(genesis) = shelley_genesis.filter(|_| injects) {
             let shelley_utxos = genesis.initial_utxos();
             if !shelley_utxos.is_empty() {
                 let tuples: Vec<(Vec<u8>, u64)> = shelley_utxos
@@ -12474,7 +12492,8 @@ impl Node {
                 // `injectStakeCredentials` registers none.
                 for (index, (cred, pool_id)) in staking.stake.iter().enumerate() {
                     // As cardano-node: `error $ delegationInvariantMsg`
-                    // (cardano-ledger `Shelley/Transition.hs` L299, L586).
+                    // (cardano-ledger `Shelley/Transition.hs` L299, L586), which it reaches
+                    // through `injectIntoTestState` in the `shelleyInjection` above.
                     // `ShelleyGenesis::load_with_hash` has refused such a file;
                     // this covers a genesis that was not loaded by it.
                     assert!(
@@ -12506,43 +12525,38 @@ impl Node {
         // No-op on the Mithril-restore path (snapshots already loaded).
         ledger.finalize_genesis_state();
 
-        // === Conway-from-genesis correction ===
+        // === The previous epoch's parameters at genesis ===
         //
-        // For chains that boot directly in Conway (e.g. local devnet at
-        // PV10+), the default genesis init has the wrong `prev_d`, which
-        // would otherwise compound into a ~3.6T-lovelace per-boundary
-        // ledger divergence vs the Haskell reference (see
-        // .claude/skills/devnet-validate/audit-findings/
-        // 2026-05-28-round2-rupd-divergence.md):
+        // `createInitialState` (cardano-ledger 8af7a3a915, `Shelley/Transition.hs`
+        // L456-459) starts with `prevPParams = curPParams`, the genesis ones, and
+        // `startStep` (`Shelley/LedgerState/PulsingReward.hs` L126) reads `d` from
+        // them as `ppDG`. That is the genesis `decentralisationParam` in Shelley to
+        // Alonzo, and always 0 from Babbage on, which has no such parameter
+        // (`Babbage/PParams.hs` L199, `ppDG = to (const minBound)`): so the era the
+        // chain starts in decides it, not the protocol version.
         //
-        // `LedgerState::new` defaults `prev_d = 1/1` (Shelley overlay
-        // convention). Conway always has `d = 0`, so at boundary 0→1
-        // `compute_reward_update` would take the overlay branch and
-        // drain `floor(rho * reserves)` from reserves to treasury
-        // immediately. Haskell with the correct `prev_d = 0/1` enters
-        // the non-overlay branch and sees `bprev_total_blocks = 0`
-        // (no preceding epoch), producing `expansion = 0`. Override
-        // `prev_d` to Conway's invariant.
-        //
-        // The genesis stake snapshots are NOT touched here: they are seeded
-        // separately, below, by whether the genesis ledger is Shelley-based,
-        // not by protocol version.
-        //
-        // Byron-genesis chains (mainnet/preprod) and the Mithril-restore path
-        // are unaffected: they never reach Conway during the harmful
-        // boundary 0→1 window, or they load their state from a file.
-        let conway_from_genesis = ledger.epochs.protocol_params.protocol_version_major >= 9;
-        if conway_from_genesis {
-            ledger.epochs.prev_d = dugite_primitives::transaction::Rational {
-                numerator: 0,
-                denominator: 1,
+        // `LedgerState::new` leaves `d = 1` and major 6. With those, a chain that
+        // starts in Babbage or later would pay full monetary expansion at its first
+        // boundary. A chain that starts in Byron keeps them, as it always has.
+        if start_era.is_shelley_based() {
+            let params = &ledger.epochs.protocol_params;
+            let prev_d = if start_era >= dugite_primitives::era::Era::Babbage {
+                dugite_primitives::transaction::Rational {
+                    numerator: 0,
+                    denominator: 1,
+                }
+            } else {
+                params.d.clone()
             };
-            ledger.epochs.prev_protocol_version_major =
-                ledger.epochs.protocol_params.protocol_version_major;
+            let prev_major = params.protocol_version_major;
             info!(
-                pv = ledger.epochs.protocol_params.protocol_version_major,
-                "Conway-from-genesis: set prev_d=0/1 for Haskell-faithful RUPD timing"
+                era = %start_era,
+                pv = prev_major,
+                prev_d = %format!("{}/{}", prev_d.numerator, prev_d.denominator),
+                "Previous-epoch parameters set from the genesis"
             );
+            ledger.epochs.prev_d = prev_d;
+            ledger.epochs.prev_protocol_version_major = prev_major;
         }
 
         // === Genesis stake snapshots on an epoch-0 Shelley trigger ===
@@ -12568,26 +12582,30 @@ impl Node {
     }
 }
 
-/// Whether the chain's FIRST block is in Conway or later, as the ledger's own
-/// era schedule decides it (`era_due_at_epoch`): an era with a
-/// `TestXHardForkAtEpoch` trigger is active at epoch 0 only when the trigger is
-/// 0; an era without one follows the protocol-version rule
-/// (`TriggerHardForkAtVersion`), so Conway is active at epoch 0 when the
-/// genesis protocol major has reached Conway's first major.
+/// The era of the chain's first block: the ledger's own era schedule
+/// ([`dugite_ledger::era_due_from`]) at epoch 0.
+pub(crate) fn chain_start_era(
+    genesis_pv_major: u64,
+    triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+    shelley_transition_epoch: u64,
+) -> dugite_primitives::era::Era {
+    dugite_ledger::era_due_from(
+        dugite_primitives::era::Era::Byron,
+        triggers,
+        shelley_transition_epoch,
+        genesis_pv_major,
+        0,
+    )
+}
+
+/// Whether the chain's first block is in Conway or later ([`chain_start_era`]).
 pub(crate) fn chain_starts_in_conway(
     genesis_pv_major: u64,
     triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+    shelley_transition_epoch: u64,
 ) -> bool {
-    use dugite_primitives::era::Era;
-    // A Dijkstra fork at epoch 0 implies Conway at epoch 0 (eras step one at a
-    // time at one boundary).
-    if triggers.get(&Era::Dijkstra) == Some(&0) {
-        return true;
-    }
-    match triggers.get(&Era::Conway) {
-        Some(&at) => at == 0,
-        None => Era::from_protocol_major(genesis_pv_major) >= Era::Conway,
-    }
+    chain_start_era(genesis_pv_major, triggers, shelley_transition_epoch)
+        >= dugite_primitives::era::Era::Conway
 }
 
 /// The registration of a Shelley genesis pool, under the key of its `staking.pools` entry.
