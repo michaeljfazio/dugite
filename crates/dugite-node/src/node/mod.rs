@@ -15170,11 +15170,15 @@ pub(crate) async fn big_ledger_peer_step(
             let seq = ledger_seq.read().await;
             worker.refresh(now + started.elapsed(), &*seq);
         }
-        let answer = match worker.answer(n).await {
+        let answer = worker.answer(n).await;
+        let answer = match answer {
             Some((peers, ttl)) => BigLedgerPeerAnswer::BigLedgerPeers(peers, ttl),
             None => {
-                let (roots, ttl) = worker.public_roots(&public_roots).await;
-                BigLedgerPeerAnswer::PublicRoots(roots, ttl)
+                let (lookups, source) = (worker.public_roots(public_roots), worker.source());
+                // The worker is free while the names are looked up: a SIGHUP takes it.
+                drop(worker);
+                let (roots, ttl) = lookups.await;
+                return (BigLedgerPeerAnswer::PublicRoots(roots, ttl), source);
             }
         };
         (answer, worker.source())

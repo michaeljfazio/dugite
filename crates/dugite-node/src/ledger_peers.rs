@@ -1013,6 +1013,59 @@ impl ImmutableLedger for dugite_ledger::ledger_seq::LedgerSeq {
     }
 }
 
+/// A resolver whose every query is bounded: one that is not answered in time has no
+/// answer.
+struct BoundedDnsResolver {
+    inner: Arc<dyn DnsResolver>,
+    query_timeout: Duration,
+}
+
+#[async_trait::async_trait]
+impl DnsResolver for BoundedDnsResolver {
+    async fn srv_lookup(&self, host: &str) -> Result<Vec<SrvRecord>, String> {
+        timed(self.query_timeout, self.inner.srv_lookup(host))
+            .await
+            .unwrap_or_else(|| Err("no answer in time".to_string()))
+    }
+    async fn a_aaaa_lookup(&self, host: &str) -> Vec<IpAddr> {
+        timed(self.query_timeout, self.inner.a_aaaa_lookup(host))
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// `publicRootPeersProvider` (ouroboros-network 2.1.1.0
+/// `RootPeersDNS/PublicRootPeers.hs` L92-131): every access point looked up, at
+/// most `limits.max_concurrency` at once, every address kept, with `ttlForResults`
+/// of the answers' TTLs. A name that is not answered in time gives no address and
+/// takes none from the others.
+///
+/// Our lookup tries a name as an SRV record first and then as a host, so it can be
+/// several queries, one after the other, each with its own time.
+async fn resolve_public_roots(
+    resolver: Arc<dyn DnsResolver>,
+    roots: Vec<(String, u16)>,
+    limits: DnsLimits,
+) -> (BTreeSet<SocketAddr>, Duration) {
+    use futures::StreamExt;
+    let resolver = Arc::new(BoundedDnsResolver {
+        inner: resolver,
+        query_timeout: limits.query_timeout,
+    });
+    let addrs = futures::stream::iter(roots)
+        .map(move |(host, port)| {
+            let resolver = resolver.clone();
+            async move {
+                dugite_network::peer::discovery::resolve_with_srv(&*resolver, &host, port).await
+            }
+        })
+        .buffer_unordered(limits.max_concurrency.max(1))
+        .flat_map(futures::stream::iter)
+        .collect()
+        .await;
+    (addrs, PUBLIC_ROOTS_TTL)
+}
+
 /// `ledgerPeersThread`'s state and its handling of one big-ledger-peer
 /// request (ON `LedgerPeers.hs` L225-357).
 pub struct LedgerPeersWorker {
@@ -1067,19 +1120,13 @@ impl LedgerPeersWorker {
     }
 
     /// The configured public roots for a request the worker answered
-    /// `Nothing` (ouroboros-network 2.1.1.0 `PeerSelectionActions.hs`
-    /// L156-163, `publicRootPeersProvider`): every access point looked up,
-    /// every address kept, with `ttlForResults` of the answers' TTLs.
-    pub async fn public_roots(&self, roots: &[(String, u16)]) -> (BTreeSet<SocketAddr>, Duration) {
-        let lookups = roots.iter().map(|(host, port)| {
-            dugite_network::peer::discovery::resolve_with_srv(self.resolver.as_ref(), host, *port)
-        });
-        let addrs: BTreeSet<SocketAddr> = futures::future::join_all(lookups)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-        (addrs, PUBLIC_ROOTS_TTL)
+    /// `Nothing`. The lookups borrow nothing from the worker, so that they do not
+    /// keep it locked.
+    pub fn public_roots(
+        &self,
+        roots: Vec<(String, u16)>,
+    ) -> impl std::future::Future<Output = (BTreeSet<SocketAddr>, Duration)> + Send + use<> {
+        resolve_public_roots(self.resolver.clone(), roots, self.limits)
     }
 
     /// The source the current maps came from.
