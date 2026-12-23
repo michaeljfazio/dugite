@@ -53,7 +53,7 @@ transaction build-raw` work unchanged. It also writes a body without a
 | `--tx-out-reference-script-file` | Reference script (CIP-33), native or Plutus, of the `--tx-out` before it |
 | `--vote-file` | Vote file of dugite-cli or cardano-cli to include (Conway governance). Can be repeated; two votes of one voter on the same action are refused |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
-| `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
+| `--calculate-plutus-script-cost` | Not supported yet: refused before any file is written. The costs are computed by the CLI, not by the node; use `cardano-cli conway transaction calculate-plutus-script-cost` |
 
 The options of a script belong to the `--tx-in` before them, and the three `--tx-out-*` options
 to the `--tx-out` before them, as in cardano-cli:

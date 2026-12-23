@@ -921,23 +921,6 @@ impl N2CClient {
         self.block_query(&inner).await
     }
 
-    /// Evaluate a transaction and return script execution costs (`EvaluateTx` -- Shelley query tag 36).
-    ///
-    /// This queries the node to evaluate the Plutus scripts in the given transaction
-    /// and return the actual execution units consumed by each script.
-    ///
-    /// The `tx_body_cbor` should be the raw CBOR-encoded transaction body.
-    /// Returns a CBOR-encoded evaluation result that can be parsed into script costs.
-    pub async fn evaluate_tx(&mut self, tx_body_cbor: &[u8]) -> Result<Vec<u8>, NetworkError> {
-        // Inner: array(2)[36, tx_body_cbor]
-        let mut inner = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut inner);
-        enc.array(2).map_err(cbor_err)?;
-        enc.u32(36).map_err(cbor_err)?; // EvaluateTx
-        enc.bytes(tx_body_cbor).map_err(cbor_err)?;
-        self.block_query(&inner).await
-    }
-
     // ── LocalTxMonitor ───────────────────────────────────────────────────
 
     /// Acquire a mempool snapshot. Returns the slot number.

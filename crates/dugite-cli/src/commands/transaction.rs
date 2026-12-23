@@ -134,9 +134,9 @@ struct BuildArgs {
     /// Testnet network magic (e.g. 2 for preview, 1 for preprod)
     #[arg(long)]
     testnet_magic: Option<u64>,
-    /// Calculate the Plutus script execution costs and write the result to a JSON file.
-    /// When used with --socket-path, the node evaluates script costs using the
-    /// current protocol parameters and ledger state.
+    /// Not supported yet, refused before any file is written. The costs are computed by the
+    /// program that builds the transaction, not by the node; `cardano-cli conway transaction
+    /// calculate-plutus-script-cost` computes them for a transaction file.
     #[arg(long)]
     calculate_plutus_script_cost: Option<PathBuf>,
 }
@@ -1744,6 +1744,15 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         calculate_plutus_script_cost,
     } = args;
 
+    if calculate_plutus_script_cost.is_some() {
+        bail!(
+            "--calculate-plutus-script-cost is not supported: dugite-cli does not compute script \
+             costs yet, and a node does not compute them for a client. No file was written. \
+             Build the transaction without this option and use `cardano-cli conway transaction \
+             calculate-plutus-script-cost` on it."
+        );
+    }
+
     let certificate_file = [certificate_file, certificate].concat();
 
     if tx_ins.0.is_empty() {
@@ -2121,50 +2130,6 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     std::fs::write(&out_file, serde_json::to_string_pretty(&envelope)?)?;
     println!("Transaction body written to: {}", out_file.display());
-
-    if let Some(ref cost_file) = calculate_plutus_script_cost {
-        if let Some(ref sock) = socket_path {
-            let magic = if mainnet {
-                764824073u64
-            } else {
-                testnet_magic.unwrap_or(764824073)
-            };
-            let mut client = dugite_network::N2CClient::connect(sock, magic)
-                .await
-                .map_err(|e| {
-                    anyhow::anyhow!("Cannot connect to node socket '{}': {e}", sock.display())
-                })?;
-            client
-                .acquire()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
-
-            let result = client
-                .evaluate_tx(&tx_body_cbor)
-                .await
-                .map_err(|e| anyhow::anyhow!("Script cost evaluation failed: {e}"))?;
-
-            client.release().await.ok();
-            client.done().await.ok();
-
-            let json = serde_json::from_slice(&result).unwrap_or_else(|_| {
-                serde_json::json!({
-                    "cborHex": hex::encode(&result),
-                    "error": "Unable to parse script costs from node response"
-                })
-            });
-            std::fs::write(cost_file, serde_json::to_string_pretty(&json)?)?;
-            println!("Script costs written to: {}", cost_file.display());
-        } else {
-            println!("Warning: --calculate-plutus-script-cost requires --socket-path. Skipping script cost calculation.");
-            let empty_costs = serde_json::json!({
-                "type": "ScriptCosts",
-                "costs": []
-            });
-            std::fs::write(cost_file, serde_json::to_string_pretty(&empty_costs)?)?;
-            println!("Empty script costs written to: {}", cost_file.display());
-        }
-    }
 
     Ok(())
 }
