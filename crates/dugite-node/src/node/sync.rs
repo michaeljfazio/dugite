@@ -511,9 +511,14 @@ impl Node {
     }
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
+        // Every rollback of a fork switch, those for a block it refuses included.
+        let judge_pool = !self
+            .switching_fork
+            .load(std::sync::atomic::Ordering::SeqCst);
         let tip_before = self.ledger_state.read().await.tip.point.clone();
-        // The generation before the rollback. The inner rollback's slow path runs the atomic
-        // revalidation (`Mempool::revalidate_atomically`), which ADVANCES the generation under
+        // The generation before the rollback. With `judge_pool` the inner rollback's slow
+        // path runs the atomic revalidation (`Mempool::revalidate_atomically`), which
+        // ADVANCES the generation under
         // the admission locks it holds (a submitter parked on them must not insert a tx the
         // pass never saw). Between this read and the inner rollback's return the generation is
         // advanced by that pass and by nothing else that runs:
@@ -535,9 +540,9 @@ impl Node {
         // A future `&self` apply path would break this invariant in release builds, where the
         // `debug_assert!` below is compiled out.
         let generation_before = self.mempool.phase2_generation();
-        let rolled_back = self.handle_rollback_inner(rollback_point).await;
+        let rolled_back = self.handle_rollback_inner(rollback_point, judge_pool).await;
         let generation_after = self.mempool.phase2_generation();
-        // At most the one pass advance (the fast path runs no pass: none).
+        // At most the one pass advance (the fast path and a switch run no pass: none).
         debug_assert!(
             generation_after.wrapping_sub(generation_before) <= 1,
             "only the rollback's own revalidation pass advances the generation during a rollback"
@@ -558,7 +563,7 @@ impl Node {
             // would spend a second of a submitter's `MAX_STALE_BASIS_RETRIES` on one event: a
             // slow-path switch would then cost three advances (pass, forget, the next block's
             // re-run) against three attempts, and an honest tx would be refused. The fast path
-            // ran no pass, so it advances here.
+            // and a switch ran no pass, so they advance here.
             super::forget_phase2_basis(
                 &mut recorded,
                 &self.mempool,
@@ -1181,7 +1186,7 @@ impl Node {
         );
     }
 
-    async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
+    async fn handle_rollback_inner(&self, rollback_point: &Point, judge_pool: bool) -> bool {
         // Chain selection writes genesis as slot 0 with an all-zero hash, the ledger as
         // `Origin` (`Point::denotes_origin`). One form from here on: compared as they
         // come, a ledger at genesis would seem not to be there.
@@ -1481,7 +1486,9 @@ impl Node {
             fragment.rollback_to(rollback_point);
         }
 
-        // 3. Re-validate mempool transactions against the rolled-back ledger state.
+        // 3. Re-validate mempool transactions against the rolled-back ledger state, except
+        // during a fork switch, which syncs the pool once its replay is over
+        // (`Node::switching_fork`).
         //
         // Every INSERT is excluded for the pass (`Mempool::revalidate_atomically`, which follows
         // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
@@ -1501,8 +1508,8 @@ impl Node {
         // rollback, and a window is not re-entrant): only here, where nothing below re-enters.
         // Lock order: the window, then the ledger read.
         let window = self.mempool.begin_sync().await;
-        let pending_count = self.mempool.len();
-        // An empty pool needs no pass: its window closes here.
+        let pending_count = if judge_pool { self.mempool.len() } else { 0 };
+        // An empty pool needs no pass, and a switch wants none: the window closes here.
         let window = (pending_count > 0).then_some(window);
         if pending_count > 0 {
             let window = window.expect("opened for a non-empty pool");

@@ -103,6 +103,35 @@ async fn deliver_deferred(
     block
 }
 
+/// The metrics and the snapshot that N2C queries read show the block `at`.
+async fn assert_followed(h: &Harness, at: &Point) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tip = h.node.ledger_state.read().await.tip.clone();
+    assert_eq!(&tip.point, at, "the ledger");
+    let m = &h.node.metrics;
+    let shown = (m.slot_number.load(Relaxed), m.block_number.load(Relaxed));
+    let slot = at.slot().map_or(0, |s| s.0);
+    assert_eq!(shown, (slot, tip.block_number.0), "the metrics");
+    let queries = h.node.query_handler.read().await;
+    assert_eq!(&queries.state().tip.point, at, "the N2C snapshot");
+}
+
+/// Pool two txs: one that spends an output of `block`, and is invalid once that is undone,
+/// and one that is valid on `A` too. Returns the second.
+async fn pool_a_tx_of_the_window(h: &Harness, block: &Block) -> Hash32 {
+    let change = TransactionInput {
+        transaction_id: block.transactions[0].hash,
+        index: 0,
+    };
+    let invalid = signed_spend(&spender(), change, 9_600_000);
+    let valid = signed_spend(&spender(), utxo(0x48), 10_000_000);
+    let kept = valid.hash;
+    for tx in [invalid, valid] {
+        h.node.mempool.add_tx(tx.hash, tx, 600).expect("pooled");
+    }
+    kept
+}
+
 /// Make the pending window entry at `idx` fail evaluation with a block-fatal
 /// collection error: a work item whose transaction cannot be decoded.
 fn poison(h: &mut Harness, idx: usize) {
@@ -182,6 +211,64 @@ async fn a_refused_deferred_block_is_marked_invalid_and_the_chain_cut_back() {
     assert_peer_reported_once(&mut h);
     assert_eq!(h.node.defer_phase2_window, 0, "deferral is switched off");
     assert!(h.node.pending_phase2.is_empty());
+}
+
+/// The followers of the ledger go back with it, though no block may follow: the metrics,
+/// the N2C snapshot and the mempool.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_shows_the_parent_of_a_refused_deferred_block() {
+    let (mut h, a) = deferring_harness().await;
+    let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    h.node.update_query_state().await;
+    assert_followed(&h, &point((b.slot().0, *b.hash()))).await;
+    let kept = pool_a_tx_of_the_window(&h, &b).await;
+    poison(&mut h, 0);
+
+    let out = h.node.flush_pending_phase2(false, None).await;
+
+    assert_eq!(out, Phase2FlushOutcome::Rejected);
+    assert_followed(&h, &point(a)).await;
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![kept]);
+}
+
+/// The same when the flush runs ahead of a fork switch and refuses the intersection: the
+/// switch is given up before its replay begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_shows_where_a_switch_given_up_before_its_replay_leaves_it() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (_slot, cbor)) = window_then_fork(&mut h, a, 0).await;
+    h.node.update_query_state().await;
+    let old = &window[2];
+    assert_followed(&h, &point((old.slot().0, *old.hash()))).await;
+    let kept = pool_a_tx_of_the_window(&h, &window[0]).await;
+    poison(&mut h, 0);
+    h.deliver(&cbor).await;
+
+    assert_followed(&h, &point(a)).await;
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![kept]);
+}
+
+/// A tip whose block cannot be read, and Origin, which has none, are shown too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tip_without_a_readable_block_is_shown() {
+    let (mut h, a) = deferring_harness().await;
+    let unreadable = Point::Specific(SlotNo(a.0), Hash32::from_bytes([0xEE; 32]));
+    for tip in [unreadable, Point::Origin] {
+        h.node.update_query_state().await;
+        h.node.metrics.set_slot(99);
+        h.node.metrics.set_block_number(98);
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            if tip == Point::Origin {
+                ls.tip.block_number = dugite_primitives::time::BlockNo(0);
+            }
+            ls.tip.point = tip.clone();
+        }
+        h.node
+            .follow_fork_switch(super::ForkReplay::default())
+            .await;
+        assert_followed(&h, &tip).await;
+    }
 }
 
 /// The stall itself, seen from the outside: after a refusal the node must
