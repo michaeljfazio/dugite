@@ -1530,57 +1530,102 @@ mod tests {
     /// Versions up to v2.8.0 could leave blocks out of the chain they stored, after a
     /// Mithril import for example. Files, indexes, checksums and `tip.meta` are all in
     /// order, and a clean stop left an empty marker. The first start finds the gap all
-    /// the same, within a chunk and at its borders, and ends at the block before it, with
-    /// that block's number; the rest can be stored again.
+    /// the same and ends at the block before it, with that block's number; the rest can
+    /// be stored again. So does a start without a marker, and with this version's marker
+    /// one that finds the gap between two chunks. No start is refused.
     #[test]
     fn a_gap_left_by_an_older_version_is_cut_at_the_first_start() {
-        // Three blocks to a chunk.
-        for gone in [4..5, 5..6, 6..7, 4..6, 5..7, 3..6, 5..10, 13..14] {
-            let what = format!("blocks {gone:?} are gone");
-            let chain = chain();
-            let number = |b: &Stored| {
-                let (_, number, _) = dugite_serialization::extract_block_identity(&b.cbor).unwrap();
-                number.0
-            };
-            let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
-                for b in blocks {
-                    db.append_block(b.slot, number(b), &b.hash, &b.cbor, false)
-                        .unwrap();
+        // Three blocks to a chunk; the last chunk holds 12 to 14.
+        let gaps = [
+            ("inside a chunk", 4..5, false),
+            ("the end of a chunk", 4..6, true),
+            ("the last block of a chunk", 5..6, true),
+            ("the first block of a chunk", 6..7, true),
+            ("both sides of a border", 5..7, true),
+            ("a whole chunk", 3..6, true),
+            ("two whole chunks", 3..9, true),
+            ("over two chunks", 5..10, true),
+            ("inside the last chunk", 13..14, false),
+            ("the last block before the last chunk", 11..12, true),
+            ("the first block of the last chunk", 12..13, true),
+            ("both sides of the last border", 11..13, true),
+            ("the whole chunk before the last", 9..12, true),
+            ("over two chunks into the last", 8..13, true),
+        ];
+        let chain = chain();
+        let number = |b: &Stored| {
+            let (_, number, _) = dugite_serialization::extract_block_identity(&b.cbor).unwrap();
+            number.0
+        };
+        let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
+            for b in blocks {
+                db.append_block(b.slot, number(b), &b.hash, &b.cbor, false)
+                    .unwrap();
+            }
+        };
+        for (what, gone, between_chunks) in gaps {
+            for vouched_for_by in ["an older version", "nobody", "this version"] {
+                if vouched_for_by == "this version" && !between_chunks {
+                    // Its marker says that the blocks were checked.
+                    continue;
                 }
-            };
-            let dir = tempfile::tempdir().unwrap();
-            let mut db = open(dir.path()).unwrap();
-            store(&mut db, &chain[..gone.start]);
-            store(&mut db, &chain[gone.end..]);
-            db.flush().unwrap();
-            drop(db);
-            assert!(dir.path().join("tip.meta").exists(), "control");
-            let marker = dir.path().join(CLEAN_MARKER);
-            let of_this_version = std::fs::read(&marker).unwrap();
-            assert!(!of_this_version.is_empty(), "control");
-            std::fs::write(&marker, b"").unwrap();
+                let what = format!("{what} is gone, vouched for by {vouched_for_by}");
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = open(dir.path()).unwrap();
+                store(&mut db, &chain[..gone.start]);
+                store(&mut db, &chain[gone.end..]);
+                db.flush().unwrap();
+                drop(db);
+                assert!(dir.path().join("tip.meta").exists(), "control");
+                let marker = dir.path().join(CLEAN_MARKER);
+                let of_this_version = std::fs::read(&marker).unwrap();
+                assert!(!of_this_version.is_empty(), "control");
+                match vouched_for_by {
+                    "an older version" => std::fs::write(&marker, b"").unwrap(),
+                    "nobody" => std::fs::remove_file(&marker).unwrap(),
+                    _ => {}
+                }
 
-            let mut opened = None;
-            let log = logged(|| opened = Some(open(dir.path()).unwrap()));
-            let mut db = opened.unwrap();
-            assert!(log.contains("there is a gap"), "{what}: {log}");
-            assert_holds(&db, &chain, gone.start);
-            assert_eq!(db.tip_block_no(), number(&chain[gone.start - 1]), "{what}");
-            assert!(!marker.exists(), "{what}");
+                let mut opened = None;
+                let log = logged(|| opened = Some(open(dir.path())));
+                let mut db = opened.unwrap().unwrap_or_else(|e| panic!("{what}: {e}"));
+                let in_the_last = gone.end > 11 && vouched_for_by == "this version";
+                let reason = if in_the_last {
+                    "does not chain onto the previous chunk"
+                } else {
+                    "there is a gap"
+                };
+                assert!(log.contains(reason), "{what}: {log}");
+                assert_holds(&db, &chain, gone.start);
+                assert_eq!(db.tip_block_no(), number(&chain[gone.start - 1]), "{what}");
+                assert!(!marker.exists(), "{what}");
 
-            store(&mut db, &chain[gone.start..]);
-            assert_holds(&db, &chain, LEN);
-            db.flush().unwrap();
-            drop(db);
-            assert_eq!(std::fs::read(&marker).unwrap(), of_this_version, "{what}");
-            let mut opened = None;
-            let log = logged(|| opened = Some(open(dir.path()).unwrap()));
-            assert_holds(&opened.unwrap(), &chain, LEN);
-            assert!(
-                !log.contains("checking every stored block"),
-                "{what}: {log}"
-            );
+                store(&mut db, &chain[gone.start..]);
+                assert_holds(&db, &chain, LEN);
+                db.flush().unwrap();
+                drop(db);
+                assert_eq!(std::fs::read(&marker).unwrap(), of_this_version, "{what}");
+                let mut opened = None;
+                let log = logged(|| opened = Some(open(dir.path()).unwrap()));
+                assert_holds(&opened.unwrap(), &chain, LEN);
+                assert!(
+                    !log.contains("checking every stored block"),
+                    "{what}: {log}"
+                );
+            }
         }
+    }
+
+    /// A marker that cannot be read is an error, not a missing one, and changes nothing.
+    #[test]
+    fn a_marker_that_cannot_be_read_refuses_the_start() {
+        let (dir, _) = stored(true);
+        let marker = dir.path().join(CLEAN_MARKER);
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let before = files(dir.path());
+        assert!(open(dir.path()).is_err());
+        assert_eq!(files(dir.path()), before);
     }
 
     /// The marker of another version costs one check, not one at every start, and no

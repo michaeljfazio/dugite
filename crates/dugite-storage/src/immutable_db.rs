@@ -1200,9 +1200,10 @@ impl ImmutableDB {
     ///   above a hole — quarantine it (bounded loss; the tip falls back to
     ///   the previous chunk and sync re-fetches forward). This automates the
     ///   2026-07-28 incident recovery.
-    /// - Mismatch deeper in the chain: hard error. Auto-truncating from a
-    ///   deep break would discard an unbounded amount of chain; the operator
-    ///   chooses (usually `mithril-import`).
+    /// - Mismatch deeper in the chain: an error, which
+    ///   [`Self::open_for_writing_checked`] settles by the full check: it cuts the
+    ///   chain there. Without a clean marker that check has run before this one.
+    ///   Only a read-only open ends with the error.
     /// - A first block the decoder cannot read (e.g. an era gap) skips the
     ///   check with a warning — never destroy data on a decoder limitation.
     ///
@@ -2121,8 +2122,9 @@ impl ImmutableDB {
     ///
     /// Without the clean marker every stored block is checked first, as
     /// cardano-node does (`Node.hs` L516-522), and the chain is cut at the first
-    /// damaged one. With it, only the last chunk is, and the indexes of the
-    /// others are looked over; what that finds is then settled by the full check.
+    /// damaged one. With it, only the blocks of the last chunk are; of the others the
+    /// indexes are looked over and that each chunk follows the one before. What that
+    /// finds is then settled by the full check.
     ///
     /// `genesis_parents`: what the first block of the chain may name as its parent,
     /// see [`validate`].
