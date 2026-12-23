@@ -107,6 +107,10 @@ pub(crate) fn decode_utxo_reply(raw: &[u8], output_era: u16) -> Result<Vec<UtxoE
         let key = item_span(&mut d, raw, "transaction input")?;
         let input = dugite_serialization::decode_transaction_input(key)
             .map_err(|e| anyhow!("UTxO reply: bad transaction input: {e}"))?;
+        // `TxIx` is a `Word16` in cardano-ledger; the decoder above takes 32 bits.
+        if input.index > u32::from(u16::MAX) {
+            bail!("UTxO reply: the output index of {input} does not fit 16 bits");
+        }
         let value = item_span(&mut d, raw, "transaction output")?;
         let output = dugite_serialization::decode_transaction_output(output_era, value)
             .map_err(|e| anyhow!("UTxO reply: bad output for {input}: {e}"))?;
@@ -165,6 +169,26 @@ mod tests {
         v.extend_from_slice(&[0x01, 0x00, 0x03, 0xd8, 0x18, 0x47, 0x82, lang]);
         v.extend_from_slice(&[0x44, 0xde, 0xad, 0xbe, 0xef]);
         v
+    }
+
+    /// For the same two replies cardano-cli 11.7.0.0 prints `..#65535` and ends with
+    /// `DeserialiseFailure 39 "expected word16"`.
+    #[test]
+    fn an_output_index_has_16_bits() {
+        let reply = |index: u32| {
+            let mut v = vec![0x82, 0x04, 0x81, 0xa1, 0x82, 0x58, 0x20];
+            v.extend_from_slice(&[0x31; 32]);
+            v.push(0x1a);
+            v.extend_from_slice(&index.to_be_bytes());
+            v.extend_from_slice(&[0x82, 0x58, 0x1d, 0x60]);
+            v.extend_from_slice(&[0x11; 28]);
+            v.push(0x01);
+            v
+        };
+        let read = decode_utxo_reply(&reply(65_535), 6).expect("the last index");
+        assert_eq!(read[0].input.index, 65_535);
+        let refused = decode_utxo_reply(&reply(65_536), 6).unwrap_err();
+        assert!(refused.to_string().contains("16 bits"), "{refused}");
     }
 
     #[test]
