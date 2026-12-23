@@ -187,6 +187,77 @@ async fn a_reload_starts_a_standby_producer() {
         .expect("the standby forges after the reload");
 }
 
+/// What a node shares of its peers by default, and the role its topology notices are
+/// written for, as the node reads them: both from `has_forging_credentials`.
+fn shares_peers_and_role(h: &Harness) -> (bool, bool) {
+    let role = h.node.has_forging_credentials;
+    let config = super::peer_manager_config(&h.node.config, &h.node.topology, role);
+    assert_eq!(
+        config.peer_sharing_enabled,
+        h.node.config.effective_peer_sharing(role)
+    );
+    (config.peer_sharing_enabled, role)
+}
+
+/// The role is the start's. A standby started with its credential files is a block
+/// producer from the start for the peer-sharing default and the topology notices
+/// (cardano-node's `hasProtocolFile`, `POM.hs` L949-955 and `TopologyP2P.hs` L143, over
+/// the configuration of the start, `Run.hs` L628-629). A SIGHUP that starts it forging,
+/// and one that stops it, change neither: it never shares its peers by default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_turns_forging_on_or_off_leaves_the_role_of_the_start() {
+    let (mut h, tip, paths) = node_with_files(true).await;
+    // `Node::new` sets this for a node that names its credential files, forging or not
+    // (`config_envelope_startup_tests`); the harness builds its node without them.
+    h.node.has_forging_credentials = true;
+    h.node.config.peer_sharing = None;
+    let reloader = h.node.forging_reloader();
+    assert_eq!(shares_peers_and_role(&h), (false, true), "a standby");
+
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert!(h.node.forging.is_enabled());
+    assert_eq!(shares_peers_and_role(&h), (false, true), "forging");
+    h.forge_first_block_in(tip + 1, tip + 100)
+        .await
+        .expect("the standby forges after the reload");
+
+    let _hidden = hide(&paths.kes);
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    assert!(!h.node.forging.is_enabled());
+    assert_eq!(
+        shares_peers_and_role(&h),
+        (false, true),
+        "a producer that no longer forges is no relay"
+    );
+}
+
+/// The other direction: a node started without credential files is a relay, and no
+/// SIGHUP makes it forge, also when the files are there. `updateBlockForging` reads the
+/// files the start's configuration names (`Run.hs` L653-657, `ncProtocolFiles nc`), and
+/// this one names none. So no node forges while it shares its peers as a relay does by
+/// default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_does_not_start_a_node_that_named_no_credential_files() {
+    let mut h = Harness::new(PV).await;
+    let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+    let _unnamed = write_credentials(h.dir.path(), 0, 0x33);
+    h.node.config.peer_sharing = None;
+    assert!(h.node.credential_paths.is_none());
+    assert_eq!(shares_peers_and_role(&h), (true, false));
+
+    assert_eq!(
+        h.node.forging_reloader().reload().await,
+        ForgingUpdate::Disabled
+    );
+    assert!(!h.node.forging.is_enabled());
+    assert_eq!(is_block_producer(&h), 0);
+    assert_eq!(shares_peers_and_role(&h), (true, false));
+    for slot in tip + 1..tip + 20 {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+    }
+    assert_eq!(leader_checks(&h), 0, "a relay checks nothing");
+}
+
 /// A VRF key file that other users can read refuses the start, but not a reload.
 /// cardano-node 11.2.4 calls `checkVRFFilePermissions` once, in `runNode` (`Run.hs`
 /// L208-209). A SIGHUP goes through `mkConsensusProtocol` only (`updateBlockForging`),
