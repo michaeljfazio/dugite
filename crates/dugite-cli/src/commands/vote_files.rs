@@ -1,102 +1,144 @@
 //! `--vote-file`: the votes of all files in one `VotingProcedures`, as cardano-cli writes it.
 
-use anyhow::{bail, Context, Result};
-use minicbor::Decoder;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use dugite_primitives::credentials::Credential;
+use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::transaction::{Anchor, GovActionId, Vote, Voter, VotingProcedure};
+use minicbor::{data::Type, Decoder};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+type Votes = BTreeMap<GovActionId, VotingProcedure>;
+
 /// The CBOR in a vote file, a text envelope.
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
+    const TYPE: &str = "Governance voting procedures";
     let name = path.display();
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read vote file '{name}'"))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
         .with_context(|| format!("Invalid JSON in vote file '{name}'"))?;
     let kind = envelope["type"].as_str().unwrap_or("");
-    // cardano-cli 11.7 and `governance vote create` write "Governance voting procedures".
-    let lower = kind.to_ascii_lowercase();
-    if !lower.contains("vote") && !lower.contains("voting") {
-        bail!("Expected a vote file but got type '{kind}' in '{name}'");
+    if kind != TYPE {
+        bail!("Expected a vote file, type '{TYPE}', but got type '{kind}' in '{name}'");
     }
     let cbor = envelope["cborHex"]
         .as_str()
         .with_context(|| format!("Missing cborHex in '{name}'"))?;
-    hex::decode(cbor).with_context(|| format!("Invalid hex in vote file '{name}'"))
+    let cbor = hex::decode(cbor).with_context(|| format!("Invalid hex in vote file '{name}'"))?;
+    decode(&cbor).with_context(|| format!("Invalid votes in vote file '{name}'"))?;
+    Ok(cbor)
 }
 
 /// `{voter => {action id => procedure}}` of all `files`, each of which has that form.
 ///
 /// Two votes of a voter on the same action are refused, as in cardano-cli.
 pub(crate) fn merge(files: &[Vec<u8>]) -> Result<Vec<u8>> {
-    // A `Voter` sorts by kind, and in a kind the scripts are before the keys
-    // (`Conway/Governance/Procedures.hs`, `Credential.hs`). An action id sorts by its bytes.
-    type Votes = BTreeMap<Vec<u8>, Vec<u8>>;
-    let mut voters: BTreeMap<(usize, Vec<u8>), Votes> = BTreeMap::new();
+    let mut merged: BTreeMap<Voter, Votes> = BTreeMap::new();
     for file in files {
-        let mut decoder = Decoder::new(file);
-        for (voter, votes) in entries(&mut decoder).context("not a map of votes")? {
-            let kind = Decoder::new(&voter)
-                .array()
-                .and_then(|_| Decoder::new(&voter[1..]).u8())
-                .ok()
-                .and_then(|tag| [1, 0, 3, 2, 4].iter().position(|t| *t == tag))
-                .context("not a voter in a vote file")?;
-            let merged = voters.entry((kind, voter)).or_default();
-            for (action, procedure) in entries(&mut Decoder::new(&votes))? {
-                if let Some(action) = merged
-                    .insert(action.clone(), procedure)
-                    .is_some()
-                    .then_some(action)
-                {
-                    bail!(
-                        "the vote files have two votes of the same voter on the action {}",
-                        hex::encode(action)
-                    );
+        for (voter, votes) in decode(file)? {
+            let of_voter = merged.entry(voter).or_default();
+            for (action, procedure) in votes {
+                let id = format!("{}#{}", action.transaction_id.to_hex(), action.action_index);
+                if of_voter.insert(action, procedure).is_some() {
+                    bail!("the vote files have two votes of the same voter on the action {id}");
                 }
             }
         }
-        if decoder.position() != file.len() {
-            bail!("a vote file has bytes after its votes");
-        }
     }
-    let voters = voters
-        .into_iter()
-        .map(|((_, voter), votes)| (voter, map(votes.into_iter())));
-    Ok(map(voters))
+    Ok(dugite_serialization::encode_voting_procedures(&merged))
 }
 
-/// The entries of the map at the decoder, each as its bytes.
-fn entries(decoder: &mut Decoder) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+/// `VotingProcedures`, with the checks of the ledger's decoder: no voter and no action twice,
+/// and no voter without votes. cardano-cli also refuses a file without a voter.
+fn decode(cbor: &[u8]) -> Result<BTreeMap<Voter, Votes>> {
+    let mut decoder = Decoder::new(cbor);
+    let voters = map(&mut decoder, "voter", voter, |d| {
+        let votes = map(d, "action", action_id, procedure)?;
+        ensure!(!votes.is_empty(), "a voter without votes");
+        Ok(votes)
+    })?;
+    ensure!(!voters.is_empty(), "no votes");
+    ensure!(decoder.position() == cbor.len(), "bytes after the votes");
+    Ok(voters)
+}
+
+fn map<K: Ord, V>(
+    decoder: &mut Decoder,
+    what: &str,
+    key: impl Fn(&mut Decoder) -> Result<K>,
+    value: impl Fn(&mut Decoder) -> Result<V>,
+) -> Result<BTreeMap<K, V>> {
     let length = decoder.map()?;
-    let mut entries = Vec::new();
-    let mut item = |decoder: &mut Decoder| -> Result<Vec<u8>> {
-        let start = decoder.position();
-        decoder.skip()?;
-        Ok(decoder.input()[start..decoder.position()].to_vec())
-    };
+    let mut entries = BTreeMap::new();
     loop {
         match length {
             Some(length) if entries.len() as u64 == length => return Ok(entries),
-            None if decoder.datatype()? == minicbor::data::Type::Break => {
+            None if decoder.datatype()? == Type::Break => {
                 decoder.skip()?;
                 return Ok(entries);
             }
-            _ => entries.push((item(decoder)?, item(decoder)?)),
+            _ => {}
+        }
+        let key = key(decoder)?;
+        if entries.insert(key, value(decoder)?).is_some() {
+            bail!("the same {what} twice");
         }
     }
 }
 
-/// A map as the ledger writes it: without a length if it has more than 23 entries.
-fn map(entries: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>) -> Vec<u8> {
-    let count = entries.len();
-    let long = count > 23;
-    let mut cbor = vec![if long { 0xbf } else { 0xa0 | count as u8 }];
-    for (key, value) in entries {
-        cbor.extend(key);
-        cbor.extend(value);
-    }
-    if long {
-        cbor.push(0xff);
-    }
-    cbor
+/// The start of a pair.
+fn pair(decoder: &mut Decoder, what: &str) -> Result<()> {
+    ensure!(decoder.array()? == Some(2), "{what} is not a pair");
+    Ok(())
+}
+
+fn hash<const N: usize>(decoder: &mut Decoder) -> Result<[u8; N]> {
+    let bytes = decoder.bytes()?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("a hash of {} bytes instead of {N}", bytes.len()))
+}
+
+fn voter(decoder: &mut Decoder) -> Result<Voter> {
+    pair(decoder, "a voter")?;
+    let tag = decoder.u8()?;
+    let hash = Hash28::from_bytes(hash(decoder)?);
+    Ok(match tag {
+        0 => Voter::ConstitutionalCommittee(Credential::VerificationKey(hash)),
+        1 => Voter::ConstitutionalCommittee(Credential::Script(hash)),
+        2 => Voter::DRep(Credential::VerificationKey(hash)),
+        3 => Voter::DRep(Credential::Script(hash)),
+        4 => Voter::StakePool(hash.to_hash32_padded()),
+        _ => bail!("unknown kind of voter {tag}"),
+    })
+}
+
+fn action_id(decoder: &mut Decoder) -> Result<GovActionId> {
+    pair(decoder, "an action id")?;
+    Ok(GovActionId {
+        transaction_id: Hash32::from_bytes(hash(decoder)?),
+        action_index: decoder.u16()?.into(),
+    })
+}
+
+fn procedure(decoder: &mut Decoder) -> Result<VotingProcedure> {
+    pair(decoder, "a vote")?;
+    let vote = match decoder.u8()? {
+        0 => Vote::No,
+        1 => Vote::Yes,
+        2 => Vote::Abstain,
+        other => bail!("unknown vote {other}"),
+    };
+    let anchor = if decoder.datatype()? == Type::Null {
+        decoder.null()?;
+        None
+    } else {
+        pair(decoder, "an anchor")?;
+        let url = decoder.str()?.to_string();
+        ensure!(url.len() <= 128, "an anchor URL of more than 128 bytes");
+        let data_hash = Hash32::from_bytes(hash(decoder)?);
+        Some(Anchor { url, data_hash })
+    };
+    Ok(VotingProcedure { vote, anchor })
 }

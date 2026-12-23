@@ -21,7 +21,7 @@ fn the_same_command_line_gives_the_same_transaction() {
         std::fs::write(dir.path().join(name), content.to_string()).unwrap();
     }
     let cases = recorded["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 52);
+    assert_eq!(cases.len(), 95);
     let (mut refused, mut wrong) = (0, Vec::new());
     for case in cases {
         let mut args: Vec<&str> = case["args"]
@@ -44,7 +44,21 @@ fn the_same_command_line_gives_the_same_transaction() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(refused, 16);
+    assert_eq!(refused, 39);
+
+    // cardano-cli's `--mint` has another form, and a minting script in the witnesses.
+    let mints = recorded["mint"].as_array().unwrap();
+    assert_eq!(mints.len(), 5);
+    for case in mints {
+        let args: Vec<&str> = case["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let body = build_raw(dir.path(), &args).unwrap();
+        assert_eq!(hex::encode(body), case["body"], "mint {}", case["name"]);
+    }
 }
 
 /// The types that cardano-cli 11.7.0.0 gives the files of a witness and of a signed transaction.

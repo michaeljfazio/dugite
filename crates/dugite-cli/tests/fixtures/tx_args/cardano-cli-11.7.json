@@ -176,6 +176,101 @@
    "type": "Governance voting procedures",
    "description": "",
    "cborHex": "a18202581ccdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcda1825820abababababababababababababababababababababababababababababababab178201f6"
+  },
+  "x-ok": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-of-another-type": {
+   "type": "Governance vote",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-type-in-lower-case": {
+   "type": "governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-empty": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a0"
+  },
+  "x-voter-without-votes": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a0"
+  },
+  "x-voter-twice": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a28202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f68202581c11111111111111111111111111111111111111111111111111111111a18258203333333333333333333333333333333333333333333333333333333333333333008201f6"
+  },
+  "x-action-twice": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a28258202222222222222222222222222222222222222222222222222222222222222222008201f68258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-unknown-vote": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008203f6"
+  },
+  "x-unknown-voter": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18205581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-short-voter": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581b111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-short-transaction-id": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a182581f22222222222222222222222222222222222222222222222222222222222222008201f6"
+  },
+  "x-index-65535": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a1825820222222222222222222222222222222222222222222222222222222222222222219ffff8201f6"
+  },
+  "x-index-65536": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a182582022222222222222222222222222222222222222222222222222222222222222221a000100008201f6"
+  },
+  "x-anchor": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a1825820222222222222222222222222222222222222222222222222222222222222222200820182616158204444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "x-short-anchor-hash": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201826161581f44444444444444444444444444444444444444444444444444444444444444"
+  },
+  "x-long-url": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a1825820222222222222222222222222222222222222222222222222222222222222222200820182788161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616158204444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "x-bytes-after-it": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f600"
+  },
+  "x-without-lengths": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "bf8202581c11111111111111111111111111111111111111111111111111111111bf8258202222222222222222222222222222222222222222222222222222222222222222008201f6ffff"
+  },
+  "x-not-sorted": {
+   "type": "Governance voting procedures",
+   "description": "",
+   "cborHex": "a28202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f68200581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6"
   }
  },
  "cases": [
@@ -1205,6 +1300,978 @@
     "m0"
    ],
    "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a18202581ccdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdbf825820abababababababababababababababababababababababababababababababab008201f6825820abababababababababababababababababababababababababababababababab018201f6825820abababababababababababababababababababababababababababababababab028201f6825820abababababababababababababababababababababababababababababababab038201f6825820abababababababababababababababababababababababababababababababab048201f6825820abababababababababababababababababababababababababababababababab058201f6825820abababababababababababababababababababababababababababababababab068201f6825820abababababababababababababababababababababababababababababababab078201f6825820abababababababababababababababababababababababababababababababab088201f6825820abababababababababababababababababababababababababababababababab098201f6825820abababababababababababababababababababababababababababababababab0a8201f6825820abababababababababababababababababababababababababababababababab0b8201f6825820abababababababababababababababababababababababababababababababab0c8201f6825820abababababababababababababababababababababababababababababababab0d8201f6825820abababababababababababababababababababababababababababababababab0e8201f6825820abababababababababababababababababababababababababababababababab0f8201f6825820abababababababababababababababababababababababababababababababab108201f6825820abababababababababababababababababababababababababababababababab118201f6825820abababababababababababababababababababababababababababababababab128201f6825820abababababababababababababababababababababababababababababababab138201f6825820abababababababababababababababababababababababababababababababab148201f6825820abababababababababababababababababababababababababababababababab158201f6825820abababababababababababababababababababababababababababababababab168201f6825820abababababababababababababababababababababababababababababababab178201f6ffa0f5f6"
+  },
+  {
+   "name": "out A+5+2 P.bb+3 P.aa",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+2 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.bb+3 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.aa",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581ccccccccccccccccccccccccccccccccccccccccccccccccccccccccca241aa0341bb020205a0f5f6"
+  },
+  {
+   "name": "out A+5+2 P.bbbb+3 P.cc+1 P",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+2 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.bbbb+3 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.cc+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581ccccccccccccccccccccccccccccccccccccccccccccccccccccccccca3400142bbbb0241cc030205a0f5f6"
+  },
+  {
+   "name": "out A+5+0 P.aa",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+0 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.aa",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b050205a0f5f6"
+  },
+  {
+   "name": "out A+5+0 P.aa+1 P.bb",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+0 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.aa+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.bb",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581ccccccccccccccccccccccccccccccccccccccccccccccccccccccccca141bb010205a0f5f6"
+  },
+  {
+   "name": "out A+5+0 P.aa+0 P.bb+2 Q.aa",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+0 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.aa+0 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.bb+2 c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0.aa",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581cc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0a141aa020205a0f5f6"
+  },
+  {
+   "name": "out A+5+",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": null
+  },
+  {
+   "name": "out A+5++3",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5++3",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": null
+  },
+  {
+   "name": "out A++5",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw++5",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": null
+  },
+  {
+   "name": "out A+\"5\"",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+\"5\"",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": null
+  },
+  {
+   "name": "out A+5+\"3 P.aa\"",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+\"3 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.aa\"",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": null
+  },
+  {
+   "name": "out A+05",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+05",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b050205a0f5f6"
+  },
+  {
+   "name": "out 23 names",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.16+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.15+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.14+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.13+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.12+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.11+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.10+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0f+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0e+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0d+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0c+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0b+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0a+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.09+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.08+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.07+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.06+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.05+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.04+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.03+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.02+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.01+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.00",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581cccccccccccccccccccccccccccccccccccccccccccccccccccccccccb7410001410101410201410301410401410501410601410701410801410901410a01410b01410c01410d01410e01410f014110014111014112014113014114014115014116010205a0f5f6"
+  },
+  {
+   "name": "out 23 policies",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+1 00000000000000000000000000000000000000000000000000000016.aa+1 00000000000000000000000000000000000000000000000000000015.aa+1 00000000000000000000000000000000000000000000000000000014.aa+1 00000000000000000000000000000000000000000000000000000013.aa+1 00000000000000000000000000000000000000000000000000000012.aa+1 00000000000000000000000000000000000000000000000000000011.aa+1 00000000000000000000000000000000000000000000000000000010.aa+1 0000000000000000000000000000000000000000000000000000000f.aa+1 0000000000000000000000000000000000000000000000000000000e.aa+1 0000000000000000000000000000000000000000000000000000000d.aa+1 0000000000000000000000000000000000000000000000000000000c.aa+1 0000000000000000000000000000000000000000000000000000000b.aa+1 0000000000000000000000000000000000000000000000000000000a.aa+1 00000000000000000000000000000000000000000000000000000009.aa+1 00000000000000000000000000000000000000000000000000000008.aa+1 00000000000000000000000000000000000000000000000000000007.aa+1 00000000000000000000000000000000000000000000000000000006.aa+1 00000000000000000000000000000000000000000000000000000005.aa+1 00000000000000000000000000000000000000000000000000000004.aa+1 00000000000000000000000000000000000000000000000000000003.aa+1 00000000000000000000000000000000000000000000000000000002.aa+1 00000000000000000000000000000000000000000000000000000001.aa+1 00000000000000000000000000000000000000000000000000000000.aa",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205b7581c00000000000000000000000000000000000000000000000000000000a141aa01581c00000000000000000000000000000000000000000000000000000001a141aa01581c00000000000000000000000000000000000000000000000000000002a141aa01581c00000000000000000000000000000000000000000000000000000003a141aa01581c00000000000000000000000000000000000000000000000000000004a141aa01581c00000000000000000000000000000000000000000000000000000005a141aa01581c00000000000000000000000000000000000000000000000000000006a141aa01581c00000000000000000000000000000000000000000000000000000007a141aa01581c00000000000000000000000000000000000000000000000000000008a141aa01581c00000000000000000000000000000000000000000000000000000009a141aa01581c0000000000000000000000000000000000000000000000000000000aa141aa01581c0000000000000000000000000000000000000000000000000000000ba141aa01581c0000000000000000000000000000000000000000000000000000000ca141aa01581c0000000000000000000000000000000000000000000000000000000da141aa01581c0000000000000000000000000000000000000000000000000000000ea141aa01581c0000000000000000000000000000000000000000000000000000000fa141aa01581c00000000000000000000000000000000000000000000000000000010a141aa01581c00000000000000000000000000000000000000000000000000000011a141aa01581c00000000000000000000000000000000000000000000000000000012a141aa01581c00000000000000000000000000000000000000000000000000000013a141aa01581c00000000000000000000000000000000000000000000000000000014a141aa01581c00000000000000000000000000000000000000000000000000000015a141aa01581c00000000000000000000000000000000000000000000000000000016a141aa010205a0f5f6"
+  },
+  {
+   "name": "23 outputs",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+2",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+3",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+4",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+6",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+7",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+8",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+9",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+10",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+11",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+12",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+13",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+14",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+15",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+16",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+17",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+18",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+19",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+20",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+21",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+22"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000019782581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f424082581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0282581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0382581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0482581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0582581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0682581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0782581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0882581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0982581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0a82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0b82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0c82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0d82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0e82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0f82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1082581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1282581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1382581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1482581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1582581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b160205a0f5f6"
+  },
+  {
+   "name": "23 withdrawals",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--withdrawal",
+    "stake_test1uqtpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9seqe34x+23",
+    "--withdrawal",
+    "stake_test1uq2329g4z52329g4z52329g4z52329g4z52329g4z52329g2w99j2+22",
+    "--withdrawal",
+    "stake_test1uq2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q6m8052+21",
+    "--withdrawal",
+    "stake_test1uqf3xycnzvf3xycnzvf3xycnzvf3xycnzvf3xycnzvf3xyc9scztu+20",
+    "--withdrawal",
+    "stake_test1uqfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyys496gdu+19",
+    "--withdrawal",
+    "stake_test1uqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygxtxu2s+18",
+    "--withdrawal",
+    "stake_test1uqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqk7ykvs+17",
+    "--withdrawal",
+    "stake_test1uq8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rck8nfdq+16",
+    "--withdrawal",
+    "stake_test1uq8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qursxj3rtq+15",
+    "--withdrawal",
+    "stake_test1uqxs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rg4udhvv+14",
+    "--withdrawal",
+    "stake_test1uqxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrq9f0a2v+13",
+    "--withdrawal",
+    "stake_test1uq9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzc6zss46+12",
+    "--withdrawal",
+    "stake_test1uq9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2hj6n6+11",
+    "--withdrawal",
+    "stake_test1uqysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgeeww5k+10",
+    "--withdrawal",
+    "stake_test1uqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqfvvyjk+9",
+    "--withdrawal",
+    "stake_test1uqrswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcjx2auh+8",
+    "--withdrawal",
+    "stake_test1uqrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpszngh6h+7",
+    "--withdrawal",
+    "stake_test1uqzs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg3a5ram+6",
+    "--withdrawal",
+    "stake_test1uqzqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqpgkfmm+5",
+    "--withdrawal",
+    "stake_test1uqpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqc7rfyyd+4",
+    "--withdrawal",
+    "stake_test1uqpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqswktwzd+3",
+    "--withdrawal",
+    "stake_test1uqqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgach69p+2",
+    "--withdrawal",
+    "stake_test1uqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdd4srp+1"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020505b7581de00000000000000000000000000000000000000000000000000000000001581de00101010101010101010101010101010101010101010101010101010102581de00202020202020202020202020202020202020202020202020202020203581de00303030303030303030303030303030303030303030303030303030304581de00404040404040404040404040404040404040404040404040404040405581de00505050505050505050505050505050505050505050505050505050506581de00606060606060606060606060606060606060606060606060606060607581de00707070707070707070707070707070707070707070707070707070708581de00808080808080808080808080808080808080808080808080808080809581de0090909090909090909090909090909090909090909090909090909090a581de00a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b581de00b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c581de00c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0d581de00d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e581de00e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0f581de00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f10581de01010101010101010101010101010101010101010101010101010101011581de01111111111111111111111111111111111111111111111111111111112581de01212121212121212121212121212121212121212121212121212121213581de01313131313131313131313131313131313131313131313131313131314581de01414141414141414141414141414141414141414141414141414141415581de01515151515151515151515151515151515151515151515151515151516581de01616161616161616161616161616161616161616161616161616161617a0f5f6"
+  },
+  {
+   "name": "out 24 names",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.17+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.16+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.15+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.14+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.13+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.12+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.11+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.10+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0f+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0e+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0d+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0c+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0b+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.0a+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.09+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.08+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.07+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.06+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.05+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.04+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.03+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.02+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.01+1 cccccccccccccccccccccccccccccccccccccccccccccccccccccccc.00",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205a1581cccccccccccccccccccccccccccccccccccccccccccccccccccccccccbf410001410101410201410301410401410501410601410701410801410901410a01410b01410c01410d01410e01410f01411001411101411201411301411401411501411601411701ff0205a0f5f6"
+  },
+  {
+   "name": "out 24 policies",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5+1 00000000000000000000000000000000000000000000000000000017.aa+1 00000000000000000000000000000000000000000000000000000016.aa+1 00000000000000000000000000000000000000000000000000000015.aa+1 00000000000000000000000000000000000000000000000000000014.aa+1 00000000000000000000000000000000000000000000000000000013.aa+1 00000000000000000000000000000000000000000000000000000012.aa+1 00000000000000000000000000000000000000000000000000000011.aa+1 00000000000000000000000000000000000000000000000000000010.aa+1 0000000000000000000000000000000000000000000000000000000f.aa+1 0000000000000000000000000000000000000000000000000000000e.aa+1 0000000000000000000000000000000000000000000000000000000d.aa+1 0000000000000000000000000000000000000000000000000000000c.aa+1 0000000000000000000000000000000000000000000000000000000b.aa+1 0000000000000000000000000000000000000000000000000000000a.aa+1 00000000000000000000000000000000000000000000000000000009.aa+1 00000000000000000000000000000000000000000000000000000008.aa+1 00000000000000000000000000000000000000000000000000000007.aa+1 00000000000000000000000000000000000000000000000000000006.aa+1 00000000000000000000000000000000000000000000000000000005.aa+1 00000000000000000000000000000000000000000000000000000004.aa+1 00000000000000000000000000000000000000000000000000000003.aa+1 00000000000000000000000000000000000000000000000000000002.aa+1 00000000000000000000000000000000000000000000000000000001.aa+1 00000000000000000000000000000000000000000000000000000000.aa",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b8205bf581c00000000000000000000000000000000000000000000000000000000a141aa01581c00000000000000000000000000000000000000000000000000000001a141aa01581c00000000000000000000000000000000000000000000000000000002a141aa01581c00000000000000000000000000000000000000000000000000000003a141aa01581c00000000000000000000000000000000000000000000000000000004a141aa01581c00000000000000000000000000000000000000000000000000000005a141aa01581c00000000000000000000000000000000000000000000000000000006a141aa01581c00000000000000000000000000000000000000000000000000000007a141aa01581c00000000000000000000000000000000000000000000000000000008a141aa01581c00000000000000000000000000000000000000000000000000000009a141aa01581c0000000000000000000000000000000000000000000000000000000aa141aa01581c0000000000000000000000000000000000000000000000000000000ba141aa01581c0000000000000000000000000000000000000000000000000000000ca141aa01581c0000000000000000000000000000000000000000000000000000000da141aa01581c0000000000000000000000000000000000000000000000000000000ea141aa01581c0000000000000000000000000000000000000000000000000000000fa141aa01581c00000000000000000000000000000000000000000000000000000010a141aa01581c00000000000000000000000000000000000000000000000000000011a141aa01581c00000000000000000000000000000000000000000000000000000012a141aa01581c00000000000000000000000000000000000000000000000000000013a141aa01581c00000000000000000000000000000000000000000000000000000014a141aa01581c00000000000000000000000000000000000000000000000000000015a141aa01581c00000000000000000000000000000000000000000000000000000016a141aa01581c00000000000000000000000000000000000000000000000000000017a141aa01ff0205a0f5f6"
+  },
+  {
+   "name": "24 outputs",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+2",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+3",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+4",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+6",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+7",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+8",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+9",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+10",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+11",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+12",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+13",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+14",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+15",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+16",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+17",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+18",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+19",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+20",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+21",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+22",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+23"
+   ],
+   "tx": "84a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000019f82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f424082581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0282581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0382581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0482581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0582581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0682581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0782581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0882581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0982581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0a82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0b82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0c82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0d82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0e82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b0f82581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1082581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1282581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1382581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1482581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1582581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1682581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b17ff0205a0f5f6"
+  },
+  {
+   "name": "24 withdrawals",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--withdrawal",
+    "stake_test1uqt3w9chzut3w9chzut3w9chzut3w9chzut3w9chzut3w9cf4mmnx+24",
+    "--withdrawal",
+    "stake_test1uqtpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9seqe34x+23",
+    "--withdrawal",
+    "stake_test1uq2329g4z52329g4z52329g4z52329g4z52329g4z52329g2w99j2+22",
+    "--withdrawal",
+    "stake_test1uq2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q6m8052+21",
+    "--withdrawal",
+    "stake_test1uqf3xycnzvf3xycnzvf3xycnzvf3xycnzvf3xycnzvf3xyc9scztu+20",
+    "--withdrawal",
+    "stake_test1uqfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyys496gdu+19",
+    "--withdrawal",
+    "stake_test1uqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygxtxu2s+18",
+    "--withdrawal",
+    "stake_test1uqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqk7ykvs+17",
+    "--withdrawal",
+    "stake_test1uq8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rck8nfdq+16",
+    "--withdrawal",
+    "stake_test1uq8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qursxj3rtq+15",
+    "--withdrawal",
+    "stake_test1uqxs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rgdp5xs6rg4udhvv+14",
+    "--withdrawal",
+    "stake_test1uqxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrq9f0a2v+13",
+    "--withdrawal",
+    "stake_test1uq9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzc6zss46+12",
+    "--withdrawal",
+    "stake_test1uq9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2hj6n6+11",
+    "--withdrawal",
+    "stake_test1uqysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgeeww5k+10",
+    "--withdrawal",
+    "stake_test1uqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqfvvyjk+9",
+    "--withdrawal",
+    "stake_test1uqrswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcjx2auh+8",
+    "--withdrawal",
+    "stake_test1uqrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpszngh6h+7",
+    "--withdrawal",
+    "stake_test1uqzs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg3a5ram+6",
+    "--withdrawal",
+    "stake_test1uqzqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqpgkfmm+5",
+    "--withdrawal",
+    "stake_test1uqpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqc7rfyyd+4",
+    "--withdrawal",
+    "stake_test1uqpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqswktwzd+3",
+    "--withdrawal",
+    "stake_test1uqqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgach69p+2",
+    "--withdrawal",
+    "stake_test1uqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqdd4srp+1"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020505bf581de00000000000000000000000000000000000000000000000000000000001581de00101010101010101010101010101010101010101010101010101010102581de00202020202020202020202020202020202020202020202020202020203581de00303030303030303030303030303030303030303030303030303030304581de00404040404040404040404040404040404040404040404040404040405581de00505050505050505050505050505050505050505050505050505050506581de00606060606060606060606060606060606060606060606060606060607581de00707070707070707070707070707070707070707070707070707070708581de00808080808080808080808080808080808080808080808080808080809581de0090909090909090909090909090909090909090909090909090909090a581de00a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b581de00b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0c581de00c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0d581de00d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0e581de00e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0f581de00f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f10581de01010101010101010101010101010101010101010101010101010101011581de01111111111111111111111111111111111111111111111111111111112581de01212121212121212121212121212121212121212121212121212121213581de01313131313131313131313131313131313131313131313131313131314581de01414141414141414141414141414141414141414141414141414141415581de01515151515151515151515151515151515151515151515151515151516581de01616161616161616161616161616161616161616161616161616161617581de0171717171717171717171717171717171717171717171717171717171818ffa0f5f6"
+  },
+  {
+   "name": "--invalid-hereafter +5",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--invalid-hereafter",
+    "+5"
+   ],
+   "tx": null
+  },
+  {
+   "name": "--ttl +5",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--ttl",
+    "+5"
+   ],
+   "tx": null
+  },
+  {
+   "name": "--invalid-hereafter  5",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--invalid-hereafter",
+    " 5"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f424002050305a0f5f6"
+  },
+  {
+   "name": "units (+1,2)",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-in-script-file",
+    "s1",
+    "--tx-in-datum-file",
+    "j1",
+    "--tx-in-redeemer-file",
+    "j2",
+    "--tx-in-execution-units",
+    "(+1,2)"
+   ],
+   "tx": null
+  },
+  {
+   "name": "units (1,+2)",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-in-script-file",
+    "s1",
+    "--tx-in-datum-file",
+    "j1",
+    "--tx-in-redeemer-file",
+    "j2",
+    "--tx-in-execution-units",
+    "(1,+2)"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file ok",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-ok"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6a0f5f6"
+  },
+  {
+   "name": "vote file of another type",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-of-another-type"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file type in lower case",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-type-in-lower-case"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file empty",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-empty"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file voter without votes",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-voter-without-votes"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file voter twice",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-voter-twice"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file action twice",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-action-twice"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file unknown vote",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-unknown-vote"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file unknown voter",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-unknown-voter"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file short voter",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-short-voter"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file short transaction id",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-short-transaction-id"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file index 65535",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-index-65535"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a18202581c11111111111111111111111111111111111111111111111111111111a1825820222222222222222222222222222222222222222222222222222222222222222219ffff8201f6a0f5f6"
+  },
+  {
+   "name": "vote file index 65536",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-index-65536"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file anchor",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-anchor"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a18202581c11111111111111111111111111111111111111111111111111111111a1825820222222222222222222222222222222222222222222222222222222222222222200820182616158204444444444444444444444444444444444444444444444444444444444444444a0f5f6"
+  },
+  {
+   "name": "vote file short anchor hash",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-short-anchor-hash"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file long url",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-long-url"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file bytes after it",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-bytes-after-it"
+   ],
+   "tx": null
+  },
+  {
+   "name": "vote file without lengths",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-without-lengths"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a18202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6a0f5f6"
+  },
+  {
+   "name": "vote file not sorted",
+   "args": [
+    "--tx-in-collateral",
+    "0000000000000000000000000000000000000000000000000000000000000000#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000",
+    "--fee",
+    "5",
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--vote-file",
+    "x-not-sorted"
+   ],
+   "tx": "84a500d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000dd9010281825820000000000000000000000000000000000000000000000000000000000000000000018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b1a000f4240020513a28200581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f68202581c11111111111111111111111111111111111111111111111111111111a18258202222222222222222222222222222222222222222222222222222222222222222008201f6a0f5f6"
+  }
+ ],
+ "mint": [
+  {
+   "name": "order",
+   "args": [
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--fee",
+    "5",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.bb+2",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.aa+1"
+   ],
+   "body": "a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b05020509a1581c5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9a241aa0141bb02"
+  },
+  {
+   "name": "burn",
+   "args": [
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--fee",
+    "5",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.aa-30",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9+5"
+   ],
+   "body": "a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b05020509a1581c5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9a2400541aa381d"
+  },
+  {
+   "name": "zero",
+   "args": [
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--fee",
+    "5",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.bb+0",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.aa+1"
+   ],
+   "body": "a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b05020509a1581c5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9a141aa01"
+  },
+  {
+   "name": "twice",
+   "args": [
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--fee",
+    "5",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.aa+2",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.aa+3"
+   ],
+   "body": "a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b05020509a1581c5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9a141aa05"
+  },
+  {
+   "name": "24",
+   "args": [
+    "--tx-in",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0",
+    "--tx-out",
+    "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+5",
+    "--fee",
+    "5",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.17+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.16+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.15+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.14+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.13+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.12+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.11+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.10+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0f+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0e+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0d+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0c+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0b+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.0a+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.09+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.08+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.07+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.06+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.05+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.04+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.03+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.02+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.01+1",
+    "--mint",
+    "5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9.00+1"
+   ],
+   "body": "a400d9010281825820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00018182581d6082e016828989cd9d809b50d6976d9efa9bc5b2c1a78d4b3bfa1bb83b05020509a1581c5334c8c55ec6518f2e262da617d3170bf0722f43813d64dbaf0ff0b9bf410001410101410201410301410401410501410601410701410801410901410a01410b01410c01410d01410e01410f01411001411101411201411301411401411501411601411701ff"
   }
  ]
 }

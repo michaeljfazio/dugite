@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
+use dugite_primitives::value::{AssetName, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -51,10 +52,10 @@ struct BuildArgs {
     /// automatically from protocol parameters (auto-balance mode).
     /// When omitted without `--socket-path` a default of 200 000 lovelace
     /// is used (offline / build-raw compatible behaviour).
-    #[arg(long)]
+    #[arg(long, value_parser = whole_number)]
     fee: Option<u64>,
     /// Time-to-live (slot number)
-    #[arg(long, visible_alias = "invalid-hereafter")]
+    #[arg(long, visible_alias = "invalid-hereafter", value_parser = whole_number)]
     ttl: Option<u64>,
     /// Certificate files to include
     #[arg(long)]
@@ -217,7 +218,7 @@ enum TxSubcommand {
         #[arg(long)]
         protocol_params_file: PathBuf,
         /// Output value specification in cardano-cli format: `address+lovelace` or
-        /// `address+lovelace+"policy.asset qty+..."` for multi-asset outputs.
+        /// `address+lovelace+quantity policy.asset+...` for multi-asset outputs.
         #[arg(long = "tx-out")]
         tx_out: String,
     },
@@ -333,10 +334,9 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
         sum.checked_add(quantity)
             .with_context(|| format!("the amounts in '{s}' are too large"))
     };
-    for (index, term) in value.split('+').enumerate() {
-        let words: Vec<&str> = term.trim_matches('"').split_whitespace().collect();
+    for term in value.split('+') {
+        let words: Vec<&str> = term.split_whitespace().collect();
         let (quantity, asset) = match words[..] {
-            [] if index > 0 => continue,
             [quantity] | [quantity, "lovelace"] => (quantity, None),
             [quantity, asset] if quantity.parse::<u64>().is_ok() => (quantity, Some(asset)),
             [asset, quantity] => (quantity, Some(asset)),
@@ -402,32 +402,26 @@ fn load_proposal_file(path: &PathBuf) -> Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("Invalid hex in proposal file '{}': {e}", path.display()))
 }
 
-/// Encode a multi-asset token map into the CBOR encoder.
-/// Produces: `map { policy_id_bytes => map { asset_name_bytes => quantity } }`
-fn encode_multiasset_tokens(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    tokens: &[(String, String, u64)],
-) -> Result<()> {
-    let mut policy_map: std::collections::BTreeMap<Vec<u8>, Vec<(Vec<u8>, u64)>> =
-        std::collections::BTreeMap::new();
-    for (policy_hex, asset_name_hex, qty) in tokens {
-        let policy_bytes = hex::decode(policy_hex)?;
-        let asset_bytes = hex::decode(asset_name_hex).unwrap_or_default();
-        policy_map
-            .entry(policy_bytes)
-            .or_default()
-            .push((asset_bytes, *qty));
-    }
-    enc.map(policy_map.len() as u64)?;
-    for (policy_bytes, assets) in &policy_map {
-        enc.bytes(policy_bytes)?;
-        enc.map(assets.len() as u64)?;
-        for (asset_name, qty) in assets {
-            enc.bytes(asset_name)?;
-            enc.u64(*qty)?;
+/// The value of an output, in the ledger's order and without the assets of quantity 0.
+fn output_value(output: &ParsedTxOutput) -> Result<Value> {
+    let mut value = Value::lovelace(output.lovelace);
+    for (policy, name, quantity) in &output.tokens {
+        if *quantity > 0 {
+            let assets = value.multi_asset.entry(Hash28::from_hex(policy)?);
+            let name = AssetName(hex::decode(name)?);
+            *assets.or_default().entry(name).or_insert(0) += quantity;
         }
     }
-    Ok(())
+    Ok(value)
+}
+
+/// A number as cardano-cli reads it: digits, without a sign.
+fn whole_number(s: &str) -> Result<u64, String> {
+    let digits = s.trim();
+    if digits.starts_with('+') {
+        return Err(format!("'{digits}' has a sign"));
+    }
+    digits.parse().map_err(|e| format!("'{digits}': {e}"))
 }
 
 // ─── Haskell Set / OSet encoding ────────────────────────────────────────────
@@ -672,8 +666,11 @@ fn build_tx_body_cbor(
     // Outputs with inline datum and/or script ref use the Babbage+ map format:
     //   {0: address, 1: value, ?2: datum_option, ?3: script_ref}
     enc.u32(1)?;
-    enc.array(outputs.len() as u64)?;
+    let mut encoded_outputs = Vec::with_capacity(outputs.len());
     for output in outputs {
+        let mut encoded = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut encoded);
+        let value = dugite_serialization::encode_value(&output_value(output)?);
         let addr_bytes = payment_address("--tx-out", &output.address)?.to_bytes();
 
         let needs_map_format = output.inline_datum_cbor.is_some() || output.script_ref.is_some();
@@ -695,13 +692,7 @@ fn build_tx_body_cbor(
 
             // Key 1: value
             enc.u32(1)?;
-            if output.tokens.is_empty() {
-                enc.u64(output.lovelace)?;
-            } else {
-                enc.array(2)?;
-                enc.u64(output.lovelace)?;
-                encode_multiasset_tokens(&mut enc, &output.tokens)?;
-            }
+            enc.writer_mut().extend_from_slice(&value);
 
             // Key 2: inline datum — [1, #6.24(datum_cbor)]
             if let Some(ref datum_cbor) = output.inline_datum_cbor {
@@ -718,20 +709,15 @@ fn build_tx_body_cbor(
                 enc.tag(minicbor::data::Tag::new(24))?;
                 enc.bytes(&script.reference_cbor())?;
             }
-        } else if output.tokens.is_empty() {
-            // Simple output: [address, amount]
-            enc.array(2)?;
-            enc.bytes(&addr_bytes)?;
-            enc.u64(output.lovelace)?;
         } else {
-            // Multi-asset output: [address, [lovelace, {policy: {asset: qty}}]]
+            // [address, value]
             enc.array(2)?;
             enc.bytes(&addr_bytes)?;
-            enc.array(2)?;
-            enc.u64(output.lovelace)?;
-            encode_multiasset_tokens(&mut enc, &output.tokens)?;
+            enc.writer_mut().extend_from_slice(&value);
         }
+        encoded_outputs.push(encoded);
     }
+    write_var_len_list(enc.writer_mut(), &encoded_outputs);
 
     // Field 2: fee
     enc.u32(2)?;
@@ -758,10 +744,19 @@ fn build_tx_body_cbor(
         ordered.sort_by(|a, b| {
             dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0)
         });
-        enc.map(ordered.len() as u64)?;
+        // `encodeMap`: with a length up to 23 entries, without one above.
+        let long = ordered.len() > 23;
+        if long {
+            enc.begin_map()?;
+        } else {
+            enc.map(ordered.len() as u64)?;
+        }
         for (reward_addr, amount) in ordered {
             enc.bytes(reward_addr)?;
             enc.u64(*amount)?;
+        }
+        if long {
+            enc.end()?;
         }
     }
 
@@ -778,27 +773,15 @@ fn build_tx_body_cbor(
     // Field 9: mint (optional) — map { policy_id: { asset_name: quantity } }
     if !mint.is_empty() {
         enc.u32(9)?;
-        enc.map(mint.len() as u64)?;
-        for (policy_bytes, assets) in mint {
-            enc.bytes(policy_bytes)?;
-            enc.map(assets.len() as u64)?;
-            for (asset_name, qty) in assets {
-                enc.bytes(asset_name)?;
-                // Mint quantities can be negative (burning)
-                if *qty >= 0 {
-                    enc.u64(*qty as u64)?;
-                } else {
-                    // CBOR negative integer: encode as -(1+n) → major type 1
-                    let neg = (-1 - *qty) as u64;
-                    // Manual CBOR major type 1 encoding
-                    let neg_bytes = minicbor::to_vec(neg)?;
-                    // Set major type to 1 (negative)
-                    let mut neg_cbor = neg_bytes;
-                    neg_cbor[0] = (neg_cbor[0] & 0x1f) | 0x20;
-                    enc.writer_mut().extend_from_slice(&neg_cbor);
-                }
-            }
+        let mut policies = std::collections::BTreeMap::new();
+        for (policy, assets) in mint {
+            let assets = assets
+                .iter()
+                .map(|(name, quantity)| (AssetName(name.clone()), *quantity));
+            policies.insert(Hash28::try_from(policy.as_slice())?, assets.collect());
         }
+        enc.writer_mut()
+            .extend_from_slice(&dugite_serialization::encode_mint(&policies));
     }
 
     // Field 11: script_data_hash (optional — present when Plutus scripts are used)
@@ -837,7 +820,7 @@ type MintEntry = (Vec<u8>, Vec<(Vec<u8>, i64)>);
 /// Format: "policy_id.asset_name_hex+quantity" or "policy_id.asset_name_hex-quantity" (for burn)
 fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
     use std::collections::BTreeMap;
-    let mut policy_map: BTreeMap<Vec<u8>, Vec<(Vec<u8>, i64)>> = BTreeMap::new();
+    let mut policy_map: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i64>> = BTreeMap::new();
 
     for arg in mint_args {
         // Split on '+' or find '-' for negative quantities
@@ -876,13 +859,29 @@ fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
                 .map_err(|e| anyhow::anyhow!("Invalid asset name hex '{asset_hex}': {e}"))?
         };
 
-        policy_map
+        if policy_bytes.len() != 28 || asset_bytes.len() > 32 {
+            bail!("Invalid mint '{arg}': a policy ID has 28 bytes, an asset name at most 32");
+        }
+
+        let sum = policy_map
             .entry(policy_bytes)
             .or_default()
-            .push((asset_bytes, qty));
+            .entry(asset_bytes)
+            .or_insert(0);
+        *sum = sum
+            .checked_add(qty)
+            .with_context(|| format!("the mint quantities of '{policy_asset}' are too large"))?;
     }
 
-    Ok(policy_map.into_iter().collect())
+    // As cardano-cli, without the assets of quantity 0.
+    let mut entries = Vec::new();
+    for (policy, mut assets) in policy_map {
+        assets.retain(|_, quantity| *quantity != 0);
+        if !assets.is_empty() {
+            entries.push((policy, assets.into_iter().collect()));
+        }
+    }
+    Ok(entries)
 }
 
 /// Parse a cardano-cli JSON native script into our NativeScript type.
@@ -1036,13 +1035,9 @@ pub(crate) fn parse_execution_units(s: &str) -> Result<ExUnits> {
         Some(_) => (second, first),
         None => (first, second),
     };
-    let mem = mem_str
-        .trim()
-        .parse::<u64>()
+    let mem = whole_number(mem_str)
         .map_err(|e| anyhow::anyhow!("Invalid mem in execution units '{s}': {e}"))?;
-    let steps = steps_str
-        .trim()
-        .parse::<u64>()
+    let steps = whole_number(steps_str)
         .map_err(|e| anyhow::anyhow!("Invalid steps in execution units '{s}': {e}"))?;
     Ok(ExUnits { mem, steps })
 }
@@ -2879,7 +2874,7 @@ mod tests {
     #[test]
     fn test_parse_tx_output_with_tokens() {
         let policy = "a".repeat(56);
-        let s = format!("{ADDRESS}+5000000+\"{policy}.deadbeef 100\"");
+        let s = format!("{ADDRESS}+5000000+{policy}.deadbeef 100");
         let output = parse_tx_output(&s).unwrap();
         assert_eq!(output.address, ADDRESS);
         assert_eq!(output.lovelace, 5000000);
@@ -4877,7 +4872,7 @@ mod tests {
     fn test_parse_tx_output_short_policy_rejected() {
         // Policy ID must be exactly 56 hex chars (28 bytes)
         let short_policy = "aabb"; // only 4 chars
-        let s = format!("{ADDRESS}+5000000+\"{short_policy}.deadbeef 100\"");
+        let s = format!("{ADDRESS}+5000000+{short_policy}.deadbeef 100");
         assert!(parse_tx_output(&s).is_err());
     }
 }
