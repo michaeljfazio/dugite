@@ -462,6 +462,8 @@ output needs a change:
   `nextRatifyState`, `previousPParams` and `proposals`. Fields of the old summary such as
   `committeeSize`, `constitutionUrl` and `actionType` are gone.
 - `ratify-state` prints JSON instead of text, and `pool-params` the same JSON as `pool-state`.
+- `spo-stake-distribution` prints a list of `[pool, stake, DRep of its reward account or null]`
+  instead of an object from the pool to its stake.
 - `proposals` needs `--governance-action-tx-id` and `--governance-action-index` together.
 
 **The `governance` commands refuse hashes of a wrong length**, and half of a pair: an anchor needs its
