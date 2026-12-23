@@ -1084,7 +1084,7 @@ impl NodeMetrics {
     }
 
     /// Increment when the worker channel was full and the save was
-    /// skipped (matches cardano-node's `SnapshotDelayRange` semantics).
+    /// skipped.
     pub fn inc_snapshot_skipped_busy(&self) {
         self.snapshot_skipped_busy_total
             .fetch_add(1, Ordering::Relaxed);
