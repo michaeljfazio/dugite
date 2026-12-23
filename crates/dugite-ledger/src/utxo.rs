@@ -138,6 +138,9 @@ pub struct UtxoSet {
     /// attach. Never persisted.
     #[serde(skip)]
     drained_at_attach: bool,
+    /// This state has no UTxO set, see [`Self::absent`]. Never persisted.
+    #[serde(skip)]
+    absent: bool,
 }
 
 impl UtxoSet {
@@ -150,7 +153,31 @@ impl UtxoSet {
             journal: None,
             store_paired: false,
             drained_at_attach: false,
+            absent: false,
         }
+    }
+
+    /// The set of a state that has none, as every state a `LedgerSeq` rebuilds: the outputs are
+    /// in the live ledger only. That is not an empty set, in which every input would be unknown,
+    /// so asking it for an output, or changing it, panics. [`Self::attach_store`] gives the state
+    /// a set.
+    pub fn absent() -> Self {
+        UtxoSet {
+            absent: true,
+            ..Self::new()
+        }
+    }
+
+    /// Whether this is the set of a state that has none ([`Self::absent`]).
+    pub fn is_absent(&self) -> bool {
+        self.absent
+    }
+
+    fn assert_present(&self) {
+        assert!(
+            !self.absent,
+            "this ledger state has no UTxO set: read the live ledger's"
+        );
     }
 
     /// Start recording an undo journal (see [`Self::rollback_journal`]).
@@ -198,6 +225,7 @@ impl UtxoSet {
     pub fn attach_store(&mut self, store: UtxoStore) {
         self.store_paired = !store.holds_entries() && self.utxos.is_empty();
         self.store = Some(store);
+        self.absent = false;
         // Clear in-memory data to free RAM
         self.utxos.clear();
         self.utxos.shrink_to_fit();
@@ -319,6 +347,7 @@ impl UtxoSet {
     /// Look up a UTxO by input reference.
     /// Returns an owned value (cloned from HashMap or deserialized from LSM).
     pub fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
+        self.assert_present();
         if let Some(ref store) = self.store {
             return store.lookup(input);
         }
@@ -335,6 +364,7 @@ impl UtxoSet {
         &self,
         addr: &Address,
     ) -> Vec<(TransactionInput, TransactionOutput)> {
+        self.assert_present();
         if let Some(ref store) = self.store {
             return store.outputs_for_address(addr);
         }
@@ -365,6 +395,7 @@ impl UtxoSet {
         cred: &dugite_primitives::credentials::Credential,
         max_items: usize,
     ) -> Vec<(TransactionInput, TransactionOutput)> {
+        self.assert_present();
         if self.store.is_some() {
             // LSM-store path: no payment-credential secondary index
             // exists yet. Return empty rather than scanning the whole
@@ -400,6 +431,7 @@ impl UtxoSet {
         asset_name: Option<&[u8]>,
         max_items: usize,
     ) -> Vec<(TransactionInput, TransactionOutput)> {
+        self.assert_present();
         if self.store.is_some() {
             return Vec::new();
         }
@@ -417,6 +449,7 @@ impl UtxoSet {
 
     /// Insert a new UTxO
     pub fn insert(&mut self, input: TransactionInput, output: TransactionOutput) {
+        self.assert_present();
         if self.journal.is_some() {
             let prior = self.lookup(&input);
             if let Some(j) = self.journal.as_mut() {
@@ -452,6 +485,7 @@ impl UtxoSet {
     }
 
     fn remove_unjournaled(&mut self, input: &TransactionInput) -> Option<TransactionOutput> {
+        self.assert_present();
         if let Some(ref mut store) = self.store {
             return store.remove(input);
         }
@@ -472,6 +506,7 @@ impl UtxoSet {
 
     /// Check if a UTxO exists
     pub fn contains(&self, input: &TransactionInput) -> bool {
+        self.assert_present();
         if let Some(ref store) = self.store {
             return store.contains(input);
         }
@@ -485,6 +520,7 @@ impl UtxoSet {
         inputs: &[TransactionInput],
         outputs: &[TransactionOutput],
     ) -> Result<(), UtxoError> {
+        self.assert_present();
         if let Some(ref mut store) = self.store {
             return store.apply_transaction(tx_hash, inputs, outputs);
         }
@@ -540,6 +576,7 @@ impl UtxoSet {
 
     /// Calculate total ADA in the UTxO set
     pub fn total_lovelace(&self) -> Lovelace {
+        self.assert_present();
         if let Some(ref store) = self.store {
             return store.total_lovelace();
         }
@@ -554,6 +591,7 @@ impl UtxoSet {
         &self,
         address: &Address,
     ) -> Vec<(TransactionInput, TransactionOutput)> {
+        self.assert_present();
         if let Some(ref store) = self.store {
             return store.utxos_at_address(address);
         }
@@ -601,6 +639,7 @@ impl UtxoSet {
     where
         F: FnMut(&TransactionInput, &TransactionOutput),
     {
+        self.assert_present();
         if let Some(ref store) = self.store {
             store.scan_all(|input, output| f(&input, &output));
             return;
@@ -640,6 +679,7 @@ impl Clone for UtxoSet {
             journal: None,
             store_paired: false,
             drained_at_attach: false,
+            absent: self.absent,
         }
     }
 }
@@ -692,6 +732,80 @@ mod tests {
         assert_eq!(utxo_set.len(), 1);
         assert!(utxo_set.contains(&input));
         assert_eq!(utxo_set.lookup(&input).unwrap().value.coin.0, 5_000_000);
+    }
+
+    /// The set of a state that has none refuses every question about outputs and every change,
+    /// and so does its clone. Attaching a store gives the state a set.
+    #[test]
+    fn a_state_without_a_utxo_set_does_not_answer_as_an_empty_one() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let input = TransactionInput {
+            transaction_id: Hash32::ZERO,
+            index: 0,
+        };
+        let output = make_output(1);
+        type Use<'a> = Box<dyn Fn(&mut UtxoSet) + 'a>;
+        let uses: Vec<(&str, Use)> = vec![
+            ("lookup", Box::new(|s| drop(s.lookup(&input)))),
+            (
+                "contains",
+                Box::new(|s| {
+                    let _ = s.contains(&input);
+                }),
+            ),
+            ("scan_all", Box::new(|s| s.scan_all(|_, _| ()))),
+            (
+                "total_lovelace",
+                Box::new(|s| {
+                    let _ = s.total_lovelace();
+                }),
+            ),
+            (
+                "outputs_for_address",
+                Box::new(|s| drop(s.outputs_for_address(&output.address))),
+            ),
+            (
+                "utxos_at_address",
+                Box::new(|s| drop(s.utxos_at_address(&output.address))),
+            ),
+            (
+                "outputs_for_payment_credential",
+                Box::new(|s| {
+                    let key = dugite_primitives::credentials::Credential::VerificationKey(
+                        dugite_primitives::hash::Hash28::ZERO,
+                    );
+                    drop(s.outputs_for_payment_credential(&key, 1))
+                }),
+            ),
+            (
+                "outputs_for_asset",
+                Box::new(|s| {
+                    let policy = dugite_primitives::hash::Hash28::ZERO;
+                    drop(s.outputs_for_asset(&policy, None, 1))
+                }),
+            ),
+            (
+                "insert",
+                Box::new(|s| s.insert(input.clone(), output.clone())),
+            ),
+            ("remove", Box::new(|s| drop(s.remove(&input)))),
+            (
+                "apply_transaction",
+                Box::new(|s| drop(s.apply_transaction(&Hash32::ZERO, &[], &[]))),
+            ),
+        ];
+        for (name, used) in &uses {
+            for mut set in [UtxoSet::absent(), UtxoSet::absent().clone()] {
+                let answered = catch_unwind(AssertUnwindSafe(|| used(&mut set))).is_ok();
+                assert!(!answered, "{name} of an absent set");
+            }
+            used(&mut UtxoSet::new());
+        }
+
+        let mut set = UtxoSet::absent();
+        set.attach_store(UtxoStore::new_temp().unwrap());
+        assert!(!set.is_absent());
+        assert!(set.lookup(&input).is_none());
     }
 
     #[test]

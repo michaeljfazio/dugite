@@ -19,8 +19,9 @@
 //!   not just UTxO (also delegations, rewards, pools, governance, nonces, epoch
 //!   transitions, protocol parameters).
 //! - **Checkpoints**: Full `LedgerState` snapshots stored in memory every
-//!   `checkpoint_interval` blocks (default 100).  Limits reconstruction cost to
-//!   at most `checkpoint_interval` delta applications.
+//!   `checkpoint_interval` blocks (default 100), the newest `MAX_CHECKPOINTS` of
+//!   them. A state near the tip then costs at most about `checkpoint_interval`
+//!   delta applications; an older one is reconstructed from the anchor.
 //!
 //! # Memory budget (preview testnet, k=2160)
 //!
@@ -28,10 +29,7 @@
 //! |--------------------|-------|---------------|-----------|
 //! | Anchor             | 1     | ~80 MB        | ~80 MB    |
 //! | Deltas             | 2160  | ~5–50 KB      | ~2–20 MB  |
-//! | Checkpoints (k/100)| ~22   | ~80 MB        | ~1.76 GB  |
-//!
-//! Checkpoints dominate.  If memory pressure is a concern the checkpoint interval
-//! can be increased (e.g. 500) at the cost of slower state reconstruction.
+//! | Checkpoints        | 3     | ~80 MB        | ~240 MB   |
 //!
 //! # Rollback
 //!
@@ -852,6 +850,11 @@ pub struct LedgerSeq {
     incoherent: bool,
 }
 
+/// How many checkpoints are kept, the newest ones. Each is a copy of every map of the ledger
+/// state that is not persistent. Rollbacks need states near the tip; three leave a checkpoint
+/// within three intervals of the tip after a rollback of up to two.
+const MAX_CHECKPOINTS: usize = 3;
+
 impl LedgerSeq {
     /// Create a new `LedgerSeq` anchored at the given state.
     ///
@@ -948,10 +951,9 @@ impl LedgerSeq {
     /// Reconstruct the ledger state at the current tip by applying deltas
     /// from the nearest checkpoint.
     ///
-    /// The returned state has an **incomplete UTxO set** — it contains only
-    /// UTxOs that changed within the volatile window. N2C queries and mempool
-    /// validation should use the live `ledger_state` (which has the LSM store),
-    /// not this reconstructed state.
+    /// The returned state has **no UTxO set** ([`crate::utxo::UtxoSet::absent`]):
+    /// asking it for an output panics. The outputs are in the live
+    /// `ledger_state` only (which has the LSM store).
     ///
     /// Cost: O(`checkpoint_interval`) delta applications — at most
     /// `checkpoint_interval` blocks regardless of how many deltas exist.
@@ -965,8 +967,7 @@ impl LedgerSeq {
     /// Reconstruct the ledger state after applying the first `index + 1`
     /// deltas (0-indexed).
     ///
-    /// The returned state has an **incomplete UTxO set** — only UTxOs that
-    /// changed between the base state and the requested index are present.
+    /// The returned state has **no UTxO set**, as [`Self::tip_state`]'s.
     /// Non-UTxO state (delegations, rewards, governance, epochs) is complete.
     pub fn state_at_index(&self, index: usize) -> LedgerState {
         debug_assert!(
@@ -1018,9 +1019,9 @@ impl LedgerSeq {
     /// If the number of deltas would exceed `k`, `advance_anchor` is called
     /// first to move the oldest delta into the anchor.
     ///
-    /// After appending, if the new delta's index is a multiple of
-    /// `checkpoint_interval - 1` (i.e. every N blocks), a full checkpoint
-    /// is stored.
+    /// After appending, if the newest checkpoint is `checkpoint_interval`
+    /// blocks back (or there is none and the window is that long), a full
+    /// checkpoint is stored.
     pub fn push(&mut self, delta: LedgerDelta) {
         // #985 invariant 5: the delta must chain onto the current tip. It is
         // checked BEFORE `advance_anchor` below, because advancing folds a
@@ -1059,17 +1060,24 @@ impl LedgerSeq {
         self.deltas.push_back(delta);
         let new_idx = self.deltas.len() - 1;
 
-        // Store a checkpoint every `checkpoint_interval` blocks.
-        // Checkpoint is taken at indices checkpoint_interval-1, 2*(checkpoint_interval)-1, …
+        // Store a checkpoint every `checkpoint_interval` blocks, counted from the newest one.
+        // In a window that is not full they are at indices checkpoint_interval-1,
+        // 2*(checkpoint_interval)-1, … Once it is full every push shifts them down and `new_idx`
+        // stays at k-1, so the index itself says nothing about when the last one was taken.
         //
         // Skipped during catch-up mode because every checkpoint Arc-clone
         // bumps the refcount on the anchor's substates, which forces the
         // next `advance_anchor` → `apply_delta_to_state` → `Arc::make_mut`
         // path to CoW-deep-clone any mutated HashMap.  See the field
         // comment on `catchup_mode` for the full rationale (#702).
-        if !self.catchup_mode && (new_idx + 1).is_multiple_of(self.checkpoint_interval) {
+        let newest = self.checkpoints.last_key_value().map(|(&idx, _)| idx);
+        let since = newest.map_or(new_idx + 1, |idx| new_idx - idx);
+        if !self.catchup_mode && since >= self.checkpoint_interval {
             let cp = Box::new(self.state_at_index(new_idx));
             self.checkpoints.insert(new_idx, cp);
+            while self.checkpoints.len() > MAX_CHECKPOINTS {
+                self.checkpoints.pop_first();
+            }
         }
     }
 
@@ -1237,6 +1245,8 @@ impl LedgerSeq {
 /// compiler will warn only if the enum is `#[non_exhaustive]` — therefore
 /// reviewers MUST audit this function when adding new delta variants.
 pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
+    #[cfg(test)]
+    tests::DELTAS_APPLIED.with(|n| n.set(n.get() + 1));
     // ── 0. Pointer-stake exclusion (Babbage->Conway) ─────────────────────────
     //
     // Placed before the UTxO diff so the fork block's own inputs/outputs are
@@ -1431,6 +1441,10 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
     // the same function the live path uses, so the keys are guaranteed
     // identical — the fix is symmetric by construction.
 
+    // A state of a `LedgerSeq` has no UTxO set. Collecting the outputs of the
+    // blocks applied to it would grow the anchor for as long as the node runs.
+    let keep_outputs = !state.utxo.utxo_set.is_absent();
+
     // Inserts: new outputs add stake.
     for (input, output) in &diff.inserts {
         let coin = output.value.coin.0;
@@ -1443,7 +1457,9 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
             }
             StakeRouting::None => {}
         }
-        state.utxo.utxo_set.insert(input.clone(), output.clone());
+        if keep_outputs {
+            state.utxo.utxo_set.insert(input.clone(), output.clone());
+        }
     }
 
     // Deletes: spent outputs subtract stake.
@@ -1458,7 +1474,9 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
             }
             StakeRouting::None => {}
         }
-        state.utxo.utxo_set.remove(input);
+        if keep_outputs {
+            state.utxo.utxo_set.remove(input);
+        }
     }
 }
 
@@ -2599,6 +2617,66 @@ mod tests {
         assert_eq!(tip.utxo.epoch_fees.0, 9_000_000);
     }
 
+    thread_local! {
+        /// Deltas applied to a state by this thread.
+        pub(super) static DELTAS_APPLIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// What a fork switch by one block costs a node that has long been at the tip, wherever the
+    /// last checkpoint is: at most an interval of deltas, not the window.
+    #[test]
+    fn a_rollback_by_one_in_a_full_window_applies_at_most_an_interval_of_deltas() {
+        // As on mainnet (k = 2160, interval 100): the window is no multiple of the interval.
+        const K: u64 = 23;
+        const INTERVAL: usize = 5;
+        let mut seq = LedgerSeq::new(make_anchor(), K, INTERVAL);
+        let mut worst = 0;
+        for n in 1..=10 * K {
+            seq.push(make_delta(n, n as u8, n));
+            if n <= 5 * K {
+                continue;
+            }
+            assert_eq!(seq.len(), K as usize, "a full window");
+            seq.rollback(1);
+            let before = DELTAS_APPLIED.get();
+            let state = seq.tip_state();
+            worst = worst.max(DELTAS_APPLIED.get() - before);
+            assert_eq!(state.utxo.epoch_fees.0, n - 1);
+            seq.push(make_delta(n, n as u8, n));
+        }
+        assert!(worst > 0, "deltas are counted");
+        assert!(worst <= INTERVAL, "{worst} deltas applied");
+    }
+
+    /// A full window keeps having checkpoints near its tip, though every new delta then goes to
+    /// the same index, and never more than [`MAX_CHECKPOINTS`]. States are the right ones, also
+    /// after a rollback.
+    #[test]
+    fn a_full_window_keeps_checkpoints_near_the_tip() {
+        // As on mainnet (k = 2160, interval 100): the window is no multiple of the interval.
+        const K: u64 = 23;
+        const INTERVAL: usize = 5;
+        let mut seq = LedgerSeq::new(make_anchor(), K, INTERVAL);
+        let push = |seq: &mut LedgerSeq, n: u64| {
+            let mut delta = make_delta(n, n as u8, 0);
+            delta.block_fields.epoch_fees = Lovelace(n);
+            seq.push(delta);
+        };
+        for n in 1..=200u64 {
+            push(&mut seq, n);
+            assert!(seq.checkpoints.len() <= MAX_CHECKPOINTS);
+            if n >= INTERVAL as u64 {
+                let newest = seq.checkpoints.last_key_value().expect("a checkpoint").0;
+                assert!(seq.len() - 1 - newest < INTERVAL, "block {n}");
+            }
+            assert_eq!(seq.tip_state().utxo.epoch_fees.0, n);
+        }
+        seq.rollback(12);
+        assert_eq!(seq.tip_state().utxo.epoch_fees.0, 188);
+        push(&mut seq, 189);
+        assert_eq!(seq.tip_state().utxo.epoch_fees.0, 189);
+    }
+
     // ── Push / rollback cycle ─────────────────────────────────────────────────
 
     #[test]
@@ -2720,17 +2798,59 @@ mod tests {
 
     // ── Lightweight checkpoints (#432) ───────────────────────────────────────
 
+    /// Block `i` with one output of its own.
+    fn make_delta_with_output(i: u8) -> LedgerDelta {
+        let mut delta = make_delta(i as u64, i, (i as u64) * 1_000_000);
+        let input = dugite_primitives::transaction::TransactionInput {
+            transaction_id: make_hash(i),
+            index: 0,
+        };
+        let output = dugite_primitives::transaction::TransactionOutput {
+            address: dugite_primitives::address::Address::Enterprise(
+                dugite_primitives::address::EnterpriseAddress {
+                    network: dugite_primitives::network::NetworkId::Testnet,
+                    payment: dugite_primitives::credentials::Credential::VerificationKey(
+                        dugite_primitives::hash::Hash28::from_bytes([i; 28]),
+                    ),
+                },
+            ),
+            value: dugite_primitives::value::Value::lovelace(1_000_000),
+            datum: dugite_primitives::transaction::OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        delta.utxo_diff.record_insert(input, output);
+        delta
+    }
+
+    /// The anchor of the node's sequence takes in every block that leaves the window, for as
+    /// long as the node runs. It must not collect their outputs.
+    #[test]
+    fn the_anchor_does_not_collect_the_outputs_of_the_blocks_it_absorbs() {
+        let mut seq = LedgerSeq::new(make_anchor().clone_without_utxos(), 2, 100);
+        for i in 1u8..=6 {
+            seq.push(make_delta_with_output(i));
+        }
+        let anchor = seq.anchor_state();
+        assert_eq!(anchor.utxo.epoch_fees.0, 4_000_000, "blocks 1 to 4");
+        assert_eq!(anchor.utxo.utxo_set.len(), 0);
+        assert!(anchor.utxo.utxo_set.is_absent());
+    }
+
     #[test]
     fn test_checkpoint_has_empty_utxo_set() {
         let anchor = make_anchor();
         let mut seq = LedgerSeq::new(anchor, 300, 5);
         for i in 1u8..=5 {
-            seq.push(make_delta(i as u64, i, (i as u64) * 1_000_000));
+            seq.push(make_delta_with_output(i));
         }
         // Checkpoint created at index 4 (5th delta, interval=5)
         assert!(seq.checkpoints.contains_key(&4));
         let cp = &seq.checkpoints[&4];
         assert_eq!(cp.utxo.utxo_set.len(), 0);
+        assert!(cp.utxo.utxo_set.is_absent(), "and says it has none");
+        assert_eq!(cp.utxo.epoch_fees.0, 5_000_000, "the rest is the state's");
     }
 
     #[test]

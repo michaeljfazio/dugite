@@ -62,7 +62,7 @@ fn signer(i: u32) -> PaymentSigningKey {
     PaymentSigningKey::from_bytes(&seed).unwrap()
 }
 
-fn id(tag: &str, i: u32) -> Hash28 {
+pub fn id(tag: &str, i: u32) -> Hash28 {
     blake2b_224(&[tag.as_bytes(), &i.to_be_bytes()].concat())
 }
 
@@ -122,14 +122,14 @@ pub fn pool(operator: u32, vrf_keyhash: Hash32) -> Certificate {
     })
 }
 
-fn funds(i: u32) -> TransactionInput {
+pub fn funds(i: u32) -> TransactionInput {
     TransactionInput {
         transaction_id: id("funds", i).to_hash32_padded(),
         index: 0,
     }
 }
 
-fn output(i: u32, lovelace: u64) -> TransactionOutput {
+pub fn output(i: u32, lovelace: u64) -> TransactionOutput {
     TransactionOutput {
         address: Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
@@ -275,14 +275,20 @@ pub fn ledger(size: Size) -> LedgerState {
     ls
 }
 
-/// Apply `transactions` as the next block, fully validated. The header is not a valid Praos
-/// header: only the ledger reads this block.
+/// Apply `transactions` as the next block, fully validated.
 pub fn apply(ls: &mut LedgerState, transactions: Vec<Transaction>) -> Result<(), LedgerError> {
+    let block = next_block(ls, transactions);
+    ls.apply_block(&block, BlockValidationMode::ValidateAll)
+}
+
+/// The next block with `transactions`. Its header is not a valid Praos header: only the ledger
+/// reads this block.
+pub fn next_block(ls: &LedgerState, transactions: Vec<Transaction>) -> Block {
     let Point::Specific(slot, prev_hash) = ls.tip.point.clone() else {
         panic!("a tip")
     };
     let number = ls.tip.block_number.0 + 1;
-    let block = Block {
+    Block {
         header: BlockHeader {
             header_hash: blake2b_256(&number.to_be_bytes()),
             prev_hash,
@@ -317,8 +323,7 @@ pub fn apply(ls: &mut LedgerState, transactions: Vec<Transaction>) -> Result<(),
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
-    };
-    ls.apply_block(&block, BlockValidationMode::ValidateAll)
+    }
 }
 
 pub fn yes() -> VotingProcedure {
