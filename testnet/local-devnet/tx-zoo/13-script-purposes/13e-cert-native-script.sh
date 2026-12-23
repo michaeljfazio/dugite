@@ -60,7 +60,12 @@ cardano-cli conway transaction sign \
 
 # A native-script witness carries NO redeemer — assert that explicitly, so a
 # future change that silently turns this into a Plutus path is caught.
-if python3 "$ZOO_LIB/tx-cbor-tool.py" redeemers --in "$SIGNED" 2>/dev/null | grep -q .; then
+if ! REDEEMERS=$(python3 "$ZOO_LIB/tx-cbor-tool.py" redeemers --in "$SIGNED" 2>&1); then
+    zoo_fail "could not read the redeemers: $REDEEMERS"
+    zoo_record "$NAME" FAIL "" "redeemers-unreadable"
+    exit 1
+fi
+if [ -n "$REDEEMERS" ]; then
     zoo_fail "native-script certificate unexpectedly carries a redeemer"
     zoo_record "$NAME" FAIL "" "unexpected-redeemer"
     exit 1

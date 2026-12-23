@@ -54,7 +54,7 @@ if rpc_available "$RPC_BP_ADDR"; then
                 utxorpc.v1alpha.submit.SubmitService utxorpc.v1beta.submit.SubmitService \
                 utxorpc.v1alpha.sync.SyncService utxorpc.v1beta.sync.SyncService \
                 utxorpc.v1alpha.watch.WatchService utxorpc.v1beta.watch.WatchService; do
-        if printf '%s' "$SERVICES" | grep -q "$want"; then
+        if grep -q "$want" <<<"$SERVICES"; then
             rpc_row "service-present" "${want%%.*}" "$want" PASS "advertised"
         else
             rpc_row "service-present" "-" "$want" FAIL "service NOT advertised by the running node"

@@ -333,7 +333,7 @@ if [ -n "$FU" ]; then
             NM=$(basename "$s" .sock)
             if [ "$RC" -eq 0 ]; then
                 bad "$NM ACCEPTED a withdrawal of $WRONG against a balance of $REWARD"
-            elif printf '%s' "$OUT" | grep -qiE 'WithdrawalsNotInRewards|IncompleteWithdrawals|withdrawal'; then
+            elif grep -qiE 'WithdrawalsNotInRewards|IncompleteWithdrawals|withdrawal' <<<"$OUT"; then
                 ok "$NM rejected the wrong amount with a withdrawal-class error"
             else
                 bad "$NM rejected, but not with a withdrawal error: $(printf '%s' "$OUT" | head -c 200)"
@@ -471,7 +471,7 @@ pool_registered_ids() {
     cardano-cli conway query stake-pools --testnet-magic "$LD_MAGIC" --socket-path "$1" --output-json 2>/dev/null \
         | jq -r '.[]' 2>/dev/null
 }
-pool_is_live() { pool_registered_ids "$1" | grep -qFx "$2"; }
+pool_is_live() { grep -qFx "$2" <(pool_registered_ids "$1"); }
 
 # ---- RISK (documented, not verified against a live run — see final report):
 # exact key spelling for `query stake-snapshot`'s per-pool/per-total fields.

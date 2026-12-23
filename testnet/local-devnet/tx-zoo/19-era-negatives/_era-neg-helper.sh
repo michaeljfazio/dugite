@@ -303,13 +303,13 @@ era_neg_assert_wrong_era_both() {
         return 0
     fi
 
-    if printf '%s' "$dugite_line" | grep -qiE 'EraMismatch|otherEraName|WrongEra|era of the node'; then
+    if grep -qiE 'EraMismatch|otherEraName|WrongEra|era of the node' <<<"$dugite_line"; then
         zoo_ok "$name: rejected with an era mismatch — $detail"
         zoo_record "$name" PASS "$txid" "$detail"
         return 0
     fi
 
-    if printf '%s' "$dugite_line" | grep -qiE 'decode failed|DeserialiseFailure'; then
+    if grep -qiE 'decode failed|DeserialiseFailure' <<<"$dugite_line"; then
         zoo_fail "$name: dugite rejected via a CBOR DECODE error, not an era check — this is the pre-#1047 accident and means the wire-era check did not fire — $detail"
         zoo_record "$name" FAIL "$txid" "decode-not-era-check: $detail"
         return 1

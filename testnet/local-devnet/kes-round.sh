@@ -86,7 +86,7 @@ note() { printf '\033[0;36m[NOTE]\033[0m %s\n' "$*"; }
 # tell "dugite-bp did the wrong thing" from "dugite-bp was never measured".
 inconc() { printf '\033[0;33m[INCONCLUSIVE]\033[0m %s\n' "$*"; FAILURES=$((FAILURES + 1)); }
 
-# Count dugite-bp leadership checks recorded after a log mark.
+# Why step 2 also counts dugite-bp's leadership checks.
 #
 # #1055/#1057: "dugite-bp forged 0 blocks in the post-expiry window" is
 # trivially true for a forger that is not even RUNNING leadership checks — and
@@ -94,11 +94,6 @@ inconc() { printf '\033[0;33m[INCONCLUSIVE]\033[0m %s\n' "$*"; FAILURES=$((FAILU
 # catch-up gate silently skipping every slot before the KES gate could be
 # reached). Without this discriminator the KES round reported a clean PASS for a
 # node that had been dead for 20 minutes for an unrelated reason.
-dbp_leader_checks_since() {
-    local mark="$1"
-    awk -v m="$mark" 'NR > m && /TraceStartLeadershipCheck/ {c++} END{print c+0}' \
-        "$LD_LOGS/dugite-bp.log" 2>/dev/null
-}
 
 if [ "$SKIP_SETUP" -eq 0 ]; then
     step "setup + run (two-forger mode + short-KES genesis overlay)"
@@ -120,6 +115,7 @@ set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
 . ./lib/expect-log-errors.sh
+. ./lib/kes-window.sh
 set +e
 
 [ -f "$LD_GENESIS/.two-forgers" ] || {
@@ -156,10 +152,15 @@ step_row() {
 }
 
 # ---------------------------------------------------------------- constants --
-# Must match config/spec/overlays/kes-short.json exactly.
-SLOTS_PER_KES=120
-MAX_KES_EVOLUTIONS=10
-KES_DEATH_SLOT=$((MAX_KES_EVOLUTIONS * SLOTS_PER_KES))   # 1200
+# From the genesis the nodes run and the certificate dugite-bp starts with: the
+# overlay kes-short.json gives 120 and 10, a certificate of period 0 slot 1200.
+SLOTS_PER_KES=$(jq -r .slotsPerKESPeriod "$LD_GENESIS/shelley-genesis.json" 2>/dev/null)
+MAX_KES_EVOLUTIONS=$(jq -r .maxKESEvolutions "$LD_GENESIS/shelley-genesis.json" 2>/dev/null)
+P1_CERT_PERIOD=$(opcert_kes_period "$LD_KEYS/pool1/opcert.cert")
+KES_DEATH_SLOT=$(kes_expiry_slot "$P1_CERT_PERIOD" "$SLOTS_PER_KES" "$MAX_KES_EVOLUTIONS") || {
+    echo "cannot compute the KES expiry slot: slotsPerKESPeriod='$SLOTS_PER_KES' maxKESEvolutions='$MAX_KES_EVOLUTIONS' certificate period='$P1_CERT_PERIOD'"
+    exit 2
+}
 
 # ---------------------------------------------------------------- helpers ----
 tip_json() { cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$1" 2>/dev/null; }
@@ -306,8 +307,8 @@ step_row "1-baseline" "$F0"
 # ============================================================ STEP A =========
 F0=$FAILURES
 step "A. pool2 (cardano-bp) KES refresh before dugite-bp's death at slot $KES_DEATH_SLOT"
-REFRESH_LOW="${KES_P2_REFRESH_LOW:-1000}"
-REFRESH_HIGH="${KES_P2_REFRESH_HIGH:-1150}"
+REFRESH_LOW="${KES_P2_REFRESH_LOW:-$((KES_DEATH_SLOT - 200))}"
+REFRESH_HIGH="${KES_P2_REFRESH_HIGH:-$((KES_DEATH_SLOT - 50))}"
 if wait_until_slot "$REFRESH_LOW" "$(( $(date +%s) + 1800 ))" "pool2-refresh-wait"; then
     S_NOW=$(cur_slot)
     if [ "$S_NOW" -ge "$REFRESH_HIGH" ]; then
@@ -362,11 +363,17 @@ else
     bad "RED-PROOF FAILED: cardano-bp (the healthy control) forged 0 blocks in a 30s window — the zero-forge check below cannot be trusted"
 fi
 
+# The window starts at the expiry slot: up to the slot before it dugite-bp may
+# and should forge. Its blocks and leadership checks are counted by the slot in
+# the line, so neither a slow poll nor a late line moves one over the edge.
+wait_until_slot "$KES_DEATH_SLOT" "$(( $(date +%s) + 300 ))" "kes-expiry-slot" \
+    || inconc "the chain did not reach the expiry slot $KES_DEATH_SLOT"
 note "observation window: ${OBS_WINDOW}s from slot $(cur_slot)"
-DBP_BEFORE=$(dbp_forge_count); CBP_BEFORE=$(cbp_forge_count)
+CBP_BEFORE=$(cbp_forge_count)
 sleep "$OBS_WINDOW"
-DBP_AFTER=$(dbp_forge_count); CBP_AFTER=$(cbp_forge_count)
-DBP_DELTA=$((DBP_AFTER - DBP_BEFORE))
+CBP_AFTER=$(cbp_forge_count)
+DBP_DELTA=$(events_from_slot "$LD_LOGS/dugite-bp.log" "$MARK_DBP" TraceForgedBlock slot "$KES_DEATH_SLOT")
+DBP_DELTA=${DBP_DELTA:-0}
 CBP_DELTA=$((CBP_AFTER - CBP_BEFORE))
 note "window deltas: dugite-bp=+$DBP_DELTA cardano-bp=+$CBP_DELTA"
 
@@ -379,7 +386,8 @@ note "window deltas: dugite-bp=+$DBP_DELTA cardano-bp=+$CBP_DELTA"
 # without reaching (or logging) the KES check at all. #1057 produced exactly
 # that, and this round's "forged 0 blocks" read as a KES pass for 20 minutes of
 # a completely dead node.
-DBP_CHECKS=$(dbp_leader_checks_since "$MARK_DBP")
+DBP_CHECKS=$(events_from_slot "$LD_LOGS/dugite-bp.log" "$MARK_DBP" TraceStartLeadershipCheck current_slot "$KES_DEATH_SLOT")
+DBP_CHECKS=${DBP_CHECKS:-0}
 note "dugite-bp leadership checks in window: $DBP_CHECKS"
 if [ "$DBP_CHECKS" -eq 0 ]; then
     inconc "dugite-bp ran 0 leadership checks in the ${OBS_WINDOW}s window — it was not forging for some reason OTHER than KES expiry (wedged, not caught up, or not a block producer). The zero-forge predicate below is vacuous; investigate dugite-bp.log before trusting this step (#1055/#1057)"
@@ -394,7 +402,7 @@ if [ "$DBP_DELTA" -eq 0 ]; then
         note "dugite-bp forged 0 new blocks — NOT counted as a pass, see the INCONCLUSIVE above"
     fi
 else
-    bad "dugite-bp forged $DBP_DELTA block(s) after its KES key should have expired at slot $KES_DEATH_SLOT"
+    bad "dugite-bp forged $DBP_DELTA block(s) in slots from $KES_DEATH_SLOT on, where its KES key has expired"
 fi
 if [ "$CBP_DELTA" -gt 0 ]; then
     ok "cardano-bp (refreshed KES) kept forging ($CBP_DELTA blocks) in the same window"

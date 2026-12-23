@@ -95,7 +95,7 @@ for label_sock in "relay:$ZOO_SOCKET" "cardano-bp:$LD_CARDANO_BP_SOCK"; do
     esac
     # Which of the two wordings is right is cardano-node's to say (compared
     # below); either way it must be about spent inputs, not a lost connection.
-    if printf '%s' "$OUT" | grep -qE 'BadInputsUTxO|All inputs are spent'; then
+    if grep -qE 'BadInputsUTxO|All inputs are spent' <<<"$OUT"; then
         zoo_ok "$label: rejected replay ($SHORT)"
         DETAIL="$DETAIL $label=rejected[$SHORT]"
     else

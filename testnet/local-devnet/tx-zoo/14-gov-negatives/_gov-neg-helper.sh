@@ -48,7 +48,7 @@ expect_gov_rejection() {
         zoo_record "$name" FAIL "" "accepted-expected-$want"
         return 1
     fi
-    if echo "$out" | grep -q "$want"; then
+    if grep -q "$want" <<<"$out"; then
         zoo_ok "$name: rejected with $want${note:+ ($note)}"
         zoo_record "$name" PASS "" "rejected-$want"
         return 0

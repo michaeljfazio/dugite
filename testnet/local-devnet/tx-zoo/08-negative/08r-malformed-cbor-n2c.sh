@@ -59,7 +59,8 @@ fi
 POST_LINES=$(wc -l < "$LD_LOGS/dugite-bp.log" 2>/dev/null || echo 0)
 PANIC=0
 if [ "$POST_LINES" -gt "$PRE_LINES" ]; then
-    if awk "NR>$PRE_LINES" "$LD_LOGS/dugite-bp.log" | grep -qiE 'panicked|PANIC'; then
+    # Not `awk | grep -q`: under pipefail a panic followed by much log counts as absent.
+    if grep -qiE 'panicked|PANIC' <(awk "NR>$PRE_LINES" "$LD_LOGS/dugite-bp.log"); then
         PANIC=1
     fi
 fi

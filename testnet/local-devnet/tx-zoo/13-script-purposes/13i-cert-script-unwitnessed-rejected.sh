@@ -86,7 +86,12 @@ cardano-cli conway transaction sign \
     --out-file      "$SIGNED" >/dev/null
 
 # Sanity: the transaction really does carry NO script witness.
-if python3 "$ZOO_LIB/tx-cbor-tool.py" redeemers --in "$SIGNED" 2>/dev/null | grep -q .; then
+if ! REDEEMERS=$(python3 "$ZOO_LIB/tx-cbor-tool.py" redeemers --in "$SIGNED" 2>&1); then
+    zoo_fail "could not read the redeemers: $REDEEMERS"
+    zoo_record "$NAME" FAIL "" "redeemers-unreadable"
+    exit 1
+fi
+if [ -n "$REDEEMERS" ]; then
     zoo_fail "test is not testing what it claims — a redeemer is present"
     zoo_record "$NAME" FAIL "" "unexpected-redeemer"
     exit 1
@@ -102,7 +107,7 @@ if [ "$RC" -eq 0 ]; then
     exit 1
 fi
 
-if echo "$OUT" | grep -q "MissingScriptWitnessesUTXOW"; then
+if grep -q "MissingScriptWitnessesUTXOW" <<<"$OUT"; then
     zoo_ok "rejected with MissingScriptWitnessesUTXOW (matches cardano-node)"
     zoo_record "$NAME" PASS "" "rejected-MissingScriptWitnessesUTXOW"
     exit 0

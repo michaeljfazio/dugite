@@ -64,7 +64,7 @@ OUT=$(cardano-cli conway transaction submit --testnet-magic "$LD_MAGIC" \
     zoo_fail "$NAME: ACCEPTED a ${SIZE}B tx over maxTxSize ${MAX}B"
     zoo_record "$NAME" FAIL "" "accepted-over-limit"; exit 1
 }
-if echo "$OUT" | grep -qiE 'MaxTxSizeUTxO|TxTooLarge|too large'; then
+if grep -qiE 'MaxTxSizeUTxO|TxTooLarge|too large' <<<"$OUT"; then
     zoo_ok "$NAME: rejected with a size failure at ${SIZE}B"
     zoo_record "$NAME" PASS "" "rejected-MaxTxSizeUTxO-witness-bloat"
 else

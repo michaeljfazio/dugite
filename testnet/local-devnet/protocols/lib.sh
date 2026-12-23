@@ -97,7 +97,9 @@ adv_check_no_panic() {
     [ -f "$log" ] || return 0
     local total; total=$(wc -l < "$log")
     if [ "$total" -gt "$since_line" ]; then
-        if awk "NR>$since_line" "$log" | grep -qiE 'panicked|PANIC|thread.*panicked'; then
+        # Not `awk | grep -q`: common.sh sets pipefail, grep -q leaves at the first
+        # panic, awk dies of the closed pipe, and the panic would count as absent.
+        if grep -qiE 'panicked|PANIC|thread.*panicked' <(awk "NR>$since_line" "$log"); then
             return 1
         fi
     fi
@@ -146,7 +148,7 @@ adv_check_no_new_errors() {
 
 # Assert devnet is up and relay socket is reachable
 adv_require_devnet() {
-    if ! lsof -iTCP:"$ADV_TARGET_PORT" -sTCP:LISTEN -P -n 2>/dev/null | grep -q LISTEN; then
+    if ! grep -q LISTEN <(lsof -iTCP:"$ADV_TARGET_PORT" -sTCP:LISTEN -P -n 2>/dev/null); then
         log_error "dugite-relay N2N port $ADV_TARGET_PORT not listening — is the devnet running?"
         exit 2
     fi

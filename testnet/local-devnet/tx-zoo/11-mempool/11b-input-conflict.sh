@@ -80,7 +80,7 @@ SUBMIT2_OUT=$(cardano-cli conway transaction submit \
     --socket-path   "$ZOO_SOCKET" \
     --tx-file       "$TX2" 2>&1) && SUBMIT2_RC=0 || SUBMIT2_RC=$?
 
-if [ "$SUBMIT2_RC" -ne 0 ] || echo "$SUBMIT2_OUT" | grep -qiE 'conflict|input|utxo|invalid|error|reject'; then
+if [ "$SUBMIT2_RC" -ne 0 ] || grep -qiE 'conflict|input|utxo|invalid|error|reject' <<<"$SUBMIT2_OUT"; then
     zoo_record "$NAME" PASS "$TXID2" "input-conflict-rejected rc=$SUBMIT2_RC"
 else
     zoo_record "$NAME" FAIL "$TXID2" "conflicting-tx-silently-accepted: $SUBMIT2_OUT"

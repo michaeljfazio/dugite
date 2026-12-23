@@ -123,7 +123,7 @@ if grep -qiE 'budget|ExUnits|exceed' "$UNDER_ERR"; then
 else
     for lg in "$LD_ROOT/logs/dugite-relay.log" "$LD_ROOT/logs/dugite-bp.log"; do
         [ -f "$lg" ] || continue
-        if tail -400 "$lg" | grep -qi 'budget exhausted'; then UNDER_REASON="node-log"; break; fi
+        if grep -qi 'budget exhausted' <(tail -400 "$lg"); then UNDER_REASON="node-log"; break; fi
     done
 fi
 if [ -z "$UNDER_REASON" ]; then

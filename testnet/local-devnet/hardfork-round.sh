@@ -336,7 +336,7 @@ run_16e() {
     row=$(tail -n +2 "$csv" 2>/dev/null | tail -1)
     status=$(printf '%s' "$row" | awk -F, '{print $3}')
     detail=$(printf '%s' "$row" | awk -F, '{print $5}')
-    if [ "$status" = "PASS" ] && printf '%s' "$detail" | grep -q "$want"; then
+    if [ "$status" = "PASS" ] && grep -q "$want" <<<"$detail"; then
         ok "$sid" "16e observed $want at PV$want_pv (row: $row)"
     else
         bad "$sid" "16e expected $want at PV$want_pv but got status=$status detail=$detail (row: $row; log: $EVID/16e-$sid.log)"
