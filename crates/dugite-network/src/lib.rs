@@ -880,13 +880,12 @@ pub enum TxValidationError {
     MissingWitness {
         input: String,
     },
-    TtlExpired {
+    /// The tx's whole validity interval, not only the bound that was violated, and the slot it
+    /// was judged at.
+    OutsideValidityInterval {
+        invalid_before: Option<u64>,
+        invalid_hereafter: Option<u64>,
         current_slot: u64,
-        ttl: u64,
-    },
-    NotYetValid {
-        current_slot: u64,
-        valid_from: u64,
     },
     /// **CATCH-ALL — do NOT give this variant a typed encoder arm.**
     ///

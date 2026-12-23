@@ -871,7 +871,22 @@ pub fn enrich_validation_errors(
 
     // Everything not combined above goes through the existing per-error
     // mapping (typed where #979/#1025 already cover it, generic otherwise).
+    let mut interval_reported = false;
     for (i, e) in errors.into_iter().enumerate() {
+        // `failureUnless (inInterval slot (txb ^. vldtTxBodyL)) $ OutsideValidityIntervalUTxO
+        // (txb ^. vldtTxBodyL) slot` (cardano-ledger 8af7a3a915, `Allegra/Rules/Utxo.hs`
+        // L242-244): one failure with the tx's whole interval, also when an empty interval
+        // violates both bounds.
+        if let VE::TtlExpired { current_slot, .. } | VE::NotYetValid { current_slot, .. } = e {
+            if !std::mem::replace(&mut interval_reported, true) {
+                mapped.push(TxValidationError::OutsideValidityInterval {
+                    invalid_before: tx.body.validity_interval_start.map(|s| s.0),
+                    invalid_hereafter: tx.body.ttl.map(|s| s.0),
+                    current_slot,
+                });
+            }
+            continue;
+        }
         if !consumed[i] {
             mapped.push(convert_validation_error_at_pv(e, pv_major));
         }
@@ -1040,13 +1055,20 @@ pub fn convert_validation_error(
         VE::TxTooLarge { maximum, actual } => TxValidationError::TxTooLarge { maximum, actual },
         VE::MissingRequiredSigner(signer) => TxValidationError::MissingRequiredSigner { signer },
         VE::MissingWitness(input) => TxValidationError::MissingWitness { input },
-        VE::TtlExpired { current_slot, ttl } => TxValidationError::TtlExpired { current_slot, ttl },
+        // Without the tx only the violated bound is known; `enrich_validation_errors` has the
+        // tx and reports both.
+        VE::TtlExpired { current_slot, ttl } => TxValidationError::OutsideValidityInterval {
+            invalid_before: None,
+            invalid_hereafter: Some(ttl),
+            current_slot,
+        },
         VE::NotYetValid {
             current_slot,
             valid_from,
-        } => TxValidationError::NotYetValid {
+        } => TxValidationError::OutsideValidityInterval {
+            invalid_before: Some(valid_from),
+            invalid_hereafter: None,
             current_slot,
-            valid_from,
         },
         // `ValidationError::ScriptFailed` has exactly ONE producer —
         // `phase2_admission_error`, for `is_valid = true` + a genuine evaluation
@@ -2290,6 +2312,56 @@ mod tests {
             member(0x90, 1),
         );
         assert_eq!(hex::encode(bytes), expected);
+    }
+
+    /// The rejection carries the tx's whole validity interval, whichever bound was violated, and
+    /// is one failure also when an empty interval violates both (cardano-ledger 8af7a3a915,
+    /// `Allegra/Rules/Utxo.hs` L242-244).
+    ///
+    /// Expected bytes are derived from the encoder rules, not captured from a Haskell node. Only
+    /// the interval failures are kept: this transaction is deliberately minimal.
+    #[test]
+    fn a_validity_rejection_reaches_the_wire_with_both_bounds_of_the_tx() {
+        use dugite_primitives::time::SlotNo;
+        let slot = 300;
+        for (invalid_before, invalid_hereafter, violated, failure) in [
+            // [2, [[100], [200]], 300]
+            (Some(100), Some(200), 1, "8302828118648118c819012c"),
+            // [2, [[400], [500]], 300]
+            (Some(400), Some(500), 1, "83028281190190811901f419012c"),
+            // [2, [[], [200]], 300]
+            (None, Some(200), 1, "830282808118c819012c"),
+            // [2, [[400], []], 300]
+            (Some(400), None, 1, "830282811901908019012c"),
+            // [2, [[400], [200]], 300]
+            (Some(400), Some(200), 2, "830282811901908118c819012c"),
+        ] {
+            let tx = minimal_tx(dugite_primitives::transaction::TransactionBody {
+                validity_interval_start: invalid_before.map(SlotNo),
+                ttl: invalid_hereafter.map(SlotNo),
+                ..Default::default()
+            });
+            let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            let utxo = dugite_ledger::utxo::UtxoSet::new();
+            let interval: Vec<VE> = dugite_ledger::validation::validate_transaction(
+                &tx, &utxo, &params, slot, 300, None,
+            )
+            .expect_err("outside its interval")
+            .into_iter()
+            .filter(|e| matches!(e, VE::TtlExpired { .. } | VE::NotYetValid { .. }))
+            .collect();
+            assert_eq!(interval.len(), violated, "{interval:?}");
+
+            let rejection = rejection_from_validation_errors(interval, &tx, &utxo, 10);
+            let bytes = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+                &rejection, 6,
+            );
+            assert_eq!(
+                hex::encode(bytes),
+                format!("8182068182018200{failure}"),
+                "invalid_before {invalid_before:?}, invalid_hereafter {invalid_hereafter:?}"
+            );
+        }
     }
 
     /// `ZeroTreasuryWithdrawalsGOV` must be re-derived from

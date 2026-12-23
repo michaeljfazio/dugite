@@ -144,32 +144,22 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         }
 
         // Tag 2: OutsideValidityIntervalUTxO — [validity_interval, current_slot]
-        TxValidationError::TtlExpired { current_slot, ttl } => {
-            encode_utxo_failure(enc, 2, |enc| {
-                // ValidityInterval: array(2)[ SNothing (lower), SJust ttl (upper) ]
-                enc.array(2).expect("infallible");
-                // SNothing = array(0)
-                enc.array(0).expect("infallible");
-                // SJust ttl = array(1)[ ttl ]
-                enc.array(1).expect("infallible");
-                enc.u64(*ttl).expect("infallible");
-                // current_slot
-                enc.u64(*current_slot).expect("infallible");
-            });
-        }
-        TxValidationError::NotYetValid {
+        // (`Conway/Rules/Utxo.hs` L328; the interval is `array(2)` of two `StrictMaybe`s,
+        // `Allegra/Scripts.hs` L155-159, cardano-ledger 8af7a3a915).
+        TxValidationError::OutsideValidityInterval {
+            invalid_before,
+            invalid_hereafter,
             current_slot,
-            valid_from,
         } => {
             encode_utxo_failure(enc, 2, |enc| {
-                // ValidityInterval: array(2)[ SJust valid_from (lower), SNothing (upper) ]
                 enc.array(2).expect("infallible");
-                // SJust valid_from = array(1)[ valid_from ]
-                enc.array(1).expect("infallible");
-                enc.u64(*valid_from).expect("infallible");
-                // SNothing = array(0)
-                enc.array(0).expect("infallible");
-                // current_slot
+                for bound in [invalid_before, invalid_hereafter] {
+                    // SNothing = array(0), SJust slot = array(1)[ slot ]
+                    enc.array(bound.iter().len() as u64).expect("infallible");
+                    if let Some(slot) = bound {
+                        enc.u64(*slot).expect("infallible");
+                    }
+                }
                 enc.u64(*current_slot).expect("infallible");
             });
         }
@@ -3722,79 +3712,37 @@ mod tests {
         assert_eq!(expected, 16_384, "maximum (expected) second");
     }
 
+    /// cardano-node's bytes for `OutsideValidityIntervalUTxO`: always the tx's two bounds,
+    /// whichever was violated, then the slot.
     #[test]
-    fn test_encode_ttl_expired() {
-        let err = TxValidationError::TtlExpired {
-            current_slot: 1000,
-            ttl: 500,
+    fn outside_validity_interval_carries_both_bounds() {
+        let utxo_failure = |invalid_before, invalid_hereafter| {
+            let bytes = encode_apply_tx_err(
+                &TxValidationError::OutsideValidityInterval {
+                    invalid_before,
+                    invalid_hereafter,
+                    current_slot: 300,
+                },
+                6,
+            );
+            let mut dec = Decoder::new(&bytes);
+            dec.array().unwrap();
+            dec.array().unwrap();
+            dec.u16().unwrap();
+            dec.array().unwrap();
+            assert_eq!(decode_ledger_tag(&mut dec), 1);
+            assert_eq!(decode_utxow_tag(&mut dec), 0);
+            hex::encode(&bytes[dec.position()..])
         };
-        let bytes = encode_apply_tx_err(&err, 6);
-
-        let mut dec = Decoder::new(&bytes);
-        dec.array().unwrap();
-        dec.array().unwrap();
-        dec.u16().unwrap();
-        dec.array().unwrap();
-        assert_eq!(decode_ledger_tag(&mut dec), 1);
-        assert_eq!(decode_utxow_tag(&mut dec), 0);
-
-        let arr_len = dec.array().unwrap().unwrap();
-        assert_eq!(arr_len, 3);
-        let tag = dec.u8().unwrap();
-        assert_eq!(tag, 2, "OutsideValidityIntervalUTxO");
-
-        // ValidityInterval: array(2)[ SNothing, SJust(ttl) ]
-        let vi_len = dec.array().unwrap().unwrap();
-        assert_eq!(vi_len, 2);
-        // SNothing (lower bound) = array(0)
-        let lower_len = dec.array().unwrap().unwrap();
-        assert_eq!(lower_len, 0, "no lower bound for TtlExpired");
-        // SJust(ttl) (upper bound) = array(1)[ttl]
-        let upper_len = dec.array().unwrap().unwrap();
-        assert_eq!(upper_len, 1);
-        let ttl = dec.u64().unwrap();
-        assert_eq!(ttl, 500);
-
-        // current_slot
-        let current = dec.u64().unwrap();
-        assert_eq!(current, 1000);
-    }
-
-    #[test]
-    fn test_encode_not_yet_valid() {
-        let err = TxValidationError::NotYetValid {
-            current_slot: 100,
-            valid_from: 500,
-        };
-        let bytes = encode_apply_tx_err(&err, 6);
-
-        let mut dec = Decoder::new(&bytes);
-        dec.array().unwrap();
-        dec.array().unwrap();
-        dec.u16().unwrap();
-        dec.array().unwrap();
-        assert_eq!(decode_ledger_tag(&mut dec), 1);
-        assert_eq!(decode_utxow_tag(&mut dec), 0);
-
-        let arr_len = dec.array().unwrap().unwrap();
-        assert_eq!(arr_len, 3);
-        let tag = dec.u8().unwrap();
-        assert_eq!(tag, 2, "OutsideValidityIntervalUTxO");
-
-        // ValidityInterval: array(2)[ SJust(valid_from), SNothing ]
-        let vi_len = dec.array().unwrap().unwrap();
-        assert_eq!(vi_len, 2);
-        // SJust(valid_from) = array(1)[valid_from]
-        let lower_len = dec.array().unwrap().unwrap();
-        assert_eq!(lower_len, 1);
-        let valid_from = dec.u64().unwrap();
-        assert_eq!(valid_from, 500);
-        // SNothing (upper) = array(0)
-        let upper_len = dec.array().unwrap().unwrap();
-        assert_eq!(upper_len, 0, "no upper bound for NotYetValid");
-
-        let current = dec.u64().unwrap();
-        assert_eq!(current, 100);
+        // [2, [[100], [200]], 300]
+        assert_eq!(
+            utxo_failure(Some(100), Some(200)),
+            "8302828118648118c819012c"
+        );
+        // [2, [[], [200]], 300]
+        assert_eq!(utxo_failure(None, Some(200)), "830282808118c819012c");
+        // [2, [[400], []], 300]
+        assert_eq!(utxo_failure(Some(400), None), "830282811901908019012c");
     }
 
     #[test]
