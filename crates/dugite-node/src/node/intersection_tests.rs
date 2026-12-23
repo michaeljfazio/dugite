@@ -259,6 +259,18 @@ impl Peer {
         }
     }
 
+    /// As [`Self::offer`]. Waits for ever if the client has ended without one: its
+    /// channel is closed a moment before [`Us::ended`] hears of the end.
+    pub(super) async fn offer_unless_gone(&mut self) -> Vec<Wire> {
+        match self.egress.recv().await {
+            Some(message) => match self.read(&message.2) {
+                ChainSyncMessage::MsgFindIntersect(points) => points,
+                other => panic!("expected MsgFindIntersect, got {other:?}"),
+            },
+            None => std::future::pending().await,
+        }
+    }
+
     pub(super) async fn requested(&mut self) {
         let msg = self.next().await;
         assert!(matches!(msg, ChainSyncMessage::MsgRequestNext), "{msg:?}");

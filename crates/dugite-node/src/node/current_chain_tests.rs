@@ -7,7 +7,6 @@ use super::connection_lifecycle::tests::{
     candidate_of, has_candidate, in_genesis_state, ledger_moved_to, set_active_slots_and_csj,
     set_historicity_cutoff, stop_chainsync,
 };
-use super::connection_lifecycle::PeerFailureKind;
 use super::current_chain::CurrentChainCheck;
 use super::intersection_tests::{hash, ours, peer_addr, Peer, Us, K};
 use super::sync::ChainSyncClientResult;
@@ -122,7 +121,7 @@ async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
             peer.has_none().await;
             assert_eq!(
                 us.ended().await,
-                PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection)
+                Ok(ChainSyncClientResult::NoMoreIntersection)
             );
             continue;
         }
@@ -293,7 +292,7 @@ async fn a_switch_to_a_sibling_of_the_intersection_keeps_the_session() {
     peer.has_none().await;
     assert_eq!(
         us.ended().await,
-        PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection)
+        Ok(ChainSyncClientResult::NoMoreIntersection)
     );
 }
 
@@ -317,7 +316,7 @@ async fn a_switch_while_a_header_waits_is_noticed() {
     peer.has_none().await;
     assert_eq!(
         us.ended().await,
-        PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection)
+        Ok(ChainSyncClientResult::NoMoreIntersection)
     );
 }
 
@@ -342,7 +341,7 @@ async fn a_switch_that_ends_the_wait_is_noticed() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(db);
     peer.has_none().await;
-    let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+    let end = Ok(ChainSyncClientResult::NoMoreIntersection);
     assert_eq!(us.ended().await, end);
 }
 
@@ -397,7 +396,7 @@ async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
         let offer = peer.offer().await;
         if silent {
             let end = us.ended().await;
-            assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+            assert!(end.is_err(), "{end:?}");
             continue;
         }
         if slow {
@@ -410,7 +409,7 @@ async fn the_limit_on_patience_runs_on_after_a_wait_that_our_chain_ends() {
             assert!(us.goes_on().await, "the wait was not the peer's");
         }
         let end = us.ended().await;
-        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+        assert!(end.is_err(), "{end:?}");
         if slow {
             assert!(start.elapsed() < Duration::from_secs(1), "it ran on");
         }
@@ -447,7 +446,7 @@ async fn the_replies_on_their_way_are_collected_first() {
             assert!(us.goes_on().await, "an end we asked for is not reported");
         } else {
             peer.has_none().await;
-            let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+            let end = Ok(ChainSyncClientResult::NoMoreIntersection);
             assert_eq!(us.ended().await, end);
         }
     }
@@ -493,7 +492,7 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 last = Some(peer.header(n, last).await);
             }
-            peer.offer().await
+            peer.offer_unless_gone().await
         };
         let (end, offer) = tokio::select! {
             end = us.ended() => (Some(end), vec![]),
@@ -501,7 +500,7 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
         };
         assert_eq!(end.is_none(), stays, "{case}: {end:?}");
         if let Some(end) = end {
-            assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+            assert!(end.is_err(), "{case}: {end:?}");
         } else {
             let idle = us.registry.get(&peer_addr()).unwrap().is_idling();
             assert_eq!(idle, awaits, "{case}");
@@ -510,7 +509,7 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
                 peer.found(offer[0].clone(), offer[0].clone()).await;
                 peer.requested().await;
                 let end = us.ended().await;
-                assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+                assert!(end.is_err(), "{case}: {end:?}");
             }
         }
     }
@@ -635,7 +634,7 @@ async fn a_header_that_waits_has_the_jumpers_follow() {
         .await;
 
     let point = Wire::Specific(LAST, last);
-    assert_eq!(jumper.offer().await, [point.clone()]);
+    assert_eq!(jumper.offer().await, std::slice::from_ref(&point));
     jumper.found(point.clone(), point).await;
     assert!(jumper.is_silent().await);
     let from = (100, *hash(0, 100).as_bytes());
@@ -716,7 +715,7 @@ async fn a_rollback_before_our_last_k_blocks_is_noticed() {
     peer.requested().await;
     peer.header_in_slot(156, 210, Some(back)).await;
     peer.has_none().await;
-    let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+    let end = Ok(ChainSyncClientResult::NoMoreIntersection);
     assert_eq!(us.ended().await, end);
 }
 
