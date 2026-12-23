@@ -43,7 +43,7 @@ struct Script(Vec<Exchange>);
 
 /// What the mock saw, in order. `QUERY_BEFORE_ACQUIRE` and `UNEXPECTED ..` end the session
 /// the way a real node would.
-async fn serve(listener: tokio::net::UnixListener, script: Script) -> Vec<String> {
+async fn serve(listener: tokio::net::UnixListener, magic: u64, script: Script) -> Vec<String> {
     use dugite_network::protocol;
     let (stream, _) = listener.accept().await.unwrap();
     let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
@@ -60,7 +60,7 @@ async fn serve(listener: tokio::net::UnixListener, script: Script) -> Vec<String
     let mux_task = tokio::spawn(async move { mux.run().await });
     dugite_network::handshake::run_n2c_handshake_server(
         &mut hs,
-        &dugite_network::N2CVersionData::new(MAGIC),
+        &dugite_network::N2CVersionData::new(magic),
     )
     .await
     .unwrap();
@@ -144,6 +144,22 @@ fn run(args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
 
 /// [`run`] in the working directory `cwd`.
 fn run_in(cwd: &Path, args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
+    let magic = MAGIC.to_string();
+    run_on(
+        MAGIC,
+        cwd,
+        &[args, &["--testnet-magic", &magic]].concat(),
+        script,
+    )
+}
+
+/// [`run_in`] against a node of the network `magic`; `args` name the network.
+fn run_on(
+    magic: u64,
+    cwd: &Path,
+    args: &[&str],
+    script: Script,
+) -> (std::process::Output, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -152,15 +168,13 @@ fn run_in(cwd: &Path, args: &[&str], script: Script) -> (std::process::Output, V
         .build()
         .unwrap();
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
-    let server = rt.spawn(serve(listener, script));
+    let server = rt.spawn(serve(listener, magic, script));
     let output = Command::new(BIN)
         .current_dir(cwd)
         .arg("query")
         .args(args)
         .arg("--socket-path")
         .arg(&socket)
-        .arg("--testnet-magic")
-        .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
     let asked = rt
@@ -1156,5 +1170,61 @@ fn committee_state_prints_the_haskell_golden_json() {
         );
         assert_answered("committee-state", &asked, "committee_state");
         assert_eq!(stdout(&output), want.trim_end_matches('\n'));
+    }
+}
+
+/// The magic of the handshake doesn't tell `--mainnet` from `--testnet-magic 764824073`:
+/// cardano-cli 11.7.0.0 asks the node for its Shelley genesis and exits 1 if the network differs.
+/// It asks nothing of a node in Byron.
+#[test]
+fn a_query_refuses_a_node_of_the_other_network() {
+    const MAINNET_MAGIC: u64 = 764_824_073;
+    let genesis_query = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x0b];
+    // `[4, [[systemStart, 764824073, network id, 12 more fields]]]`
+    let genesis = |network_id: u8| {
+        let mut reply = vec![0x82, 0x04, 0x81, 0x8f, 0x83, 0x19, 0x07, 0xe1, 0x01, 0x00];
+        reply.extend([0x1a, 0x2d, 0x96, 0x4a, 0x09, network_id]);
+        reply.extend([0x00; 12]);
+        reply
+    };
+    let mainnet = &["--mainnet"][..];
+    let testnet = &["--testnet-magic", "764824073"][..];
+    let cases = [
+        (mainnet, 6, 1, None),
+        (testnet, 6, 0, None),
+        (
+            testnet,
+            6,
+            1,
+            Some("a testnet with network magic 764824073, but the node is on mainnet."),
+        ),
+        (
+            mainnet,
+            6,
+            0,
+            Some("mainnet, but the node is on a testnet with network magic 764824073."),
+        ),
+        (testnet, 0, 1, None),
+    ];
+    for (network, era, network_id, refusal) in cases {
+        let script = Script(vec![
+            (query_bytes("era"), vec![0x82, 0x04, era]),
+            (genesis_query.clone(), genesis(network_id)),
+            (query_bytes("history"), tip_fixture("history")),
+        ]);
+        let args = [&["era-history"][..], network].concat();
+        let (output, asked) = run_on(MAINNET_MAGIC, Path::new("."), &args, script);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let case = format!("{network:?}, era {era}, id {network_id}: {stderr} ({asked:?})");
+        match refusal {
+            None => assert!(output.status.success(), "{case}"),
+            Some(text) => {
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert_eq!(stdout(&output), "", "{case}");
+                assert!(stderr.contains(text), "{case}");
+            }
+        }
+        let genesis_asked = asked.contains(&format!("query {}", hex::encode(&genesis_query)));
+        assert_eq!(genesis_asked, era != 0, "{case}");
     }
 }
