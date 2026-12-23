@@ -36,3 +36,7 @@ def test_tip_parity_rule() -> None:
 
 def test_fork_depth_verdict() -> None:
     assert run_self_test("test-fork-depth.sh").count("ALL PASS") == 1
+
+
+def test_tx_load_verdict() -> None:
+    assert run_self_test("test-tx-load.sh").count("ALL PASS") == 1
