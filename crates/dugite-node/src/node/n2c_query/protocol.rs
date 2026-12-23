@@ -225,6 +225,7 @@ pub fn handle_non_myopic_rewards_unless(
     let keys = match super::filter::filter_arg_binary(
         decoder,
         "GetNonMyopicMemberRewards",
+        super::filter::SetArgShape::Required,
         OnEmptySet::NoItems,
         read_non_myopic_key,
         cmp_non_myopic_key,

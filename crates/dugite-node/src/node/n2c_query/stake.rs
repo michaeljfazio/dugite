@@ -7,7 +7,8 @@ use num_rational::BigRational;
 use tracing::debug;
 
 use super::filter::{
-    filter_arg, read_credential, read_pool_id, restrict_keys, OnEmptySet, SetArgShape,
+    filter_arg, filter_arg_binary, read_credential, read_pool_id, restrict_keys, OnEmptySet,
+    SetArgShape,
 };
 use crate::ledger_peers::accumulate_big_ledger_stake;
 use crate::node::n2c_query::types::{
@@ -83,12 +84,14 @@ pub(crate) fn handle_stake_pool_params(
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetStakePoolParams");
-    let filter_pools = match filter_arg(
+    // `fromCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L854.
+    let filter_pools = match filter_arg_binary(
         decoder,
         "GetStakePoolParams",
         SetArgShape::Required,
         OnEmptySet::NoItems,
         read_pool_id,
+        Ord::cmp,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -122,12 +125,14 @@ pub(crate) fn handle_pool_state(
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetPoolState");
-    let filter_pools = match filter_arg(
+    // `fromCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L856.
+    let filter_pools = match filter_arg_binary(
         decoder,
         "GetPoolState",
         SetArgShape::Optional,
         OnEmptySet::NoItems,
         read_pool_id,
+        Ord::cmp,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -209,7 +214,7 @@ pub(crate) fn handle_stake_distribution2(state: &NodeStateSnapshot) -> QueryResu
 
 /// Handle GetPoolDistr2 (tag 36).
 ///
-/// Argument: Maybe (tag(258) Set<KeyHash StakePool>)
+/// Argument: `Maybe (Set (KeyHash StakePool))`, as for [`handle_pool_state`].
 ///
 /// total_active_stake is the denominator for the per-pool stake rational and
 /// always reflects ALL delegated stake (including orphaned delegations to retired
@@ -220,12 +225,14 @@ pub(crate) fn handle_pool_distr2(
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetPoolDistr2");
-    let filter_pools = match filter_arg(
+    // `fromCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L885.
+    let filter_pools = match filter_arg_binary(
         decoder,
         "GetPoolDistr2",
         SetArgShape::Optional,
         OnEmptySet::NoItems,
         read_pool_id,
+        Ord::cmp,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -330,12 +337,14 @@ pub(crate) fn handle_stake_snapshots(
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetStakeSnapshots");
-    let filter_pools = match filter_arg(
+    // `fromCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L857.
+    let filter_pools = match filter_arg_binary(
         decoder,
         "GetStakeSnapshots",
         SetArgShape::Optional,
         OnEmptySet::NoItems,
         read_pool_id,
+        Ord::cmp,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -394,13 +403,15 @@ pub(crate) fn handle_stake_deleg_deposits(
     debug!("Query: GetStakeDelegDeposits");
     // Upstream answers this one with `Set.foldl\' lookupInsert Map.empty
     // stakeCreds` — it iterates the *requested* set, so an empty set yields an
-    // empty map. dugite answered with every deposit until #963.
-    let filter_creds = match filter_arg(
+    // empty map. dugite answered with every deposit until #963. The set is read with
+    // `fromCBOR` (ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L858).
+    let filter_creds = match filter_arg_binary(
         decoder,
         "GetStakeDelegDeposits",
         SetArgShape::Required,
         OnEmptySet::NoItems,
         read_credential,
+        super::encoding::cmp_ledger_credential,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -1422,29 +1433,6 @@ mod tests {
         }
     }
 
-    /// `encodeContainerSkel` always writes a definite array, but #938 settled
-    /// that dugite reads both framings wherever upstream might produce either.
-    #[test]
-    fn test_indefinite_length_set_is_accepted() {
-        let state = make_state_with_pools();
-        let mut cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cbor);
-        enc.array(1).unwrap(); // Just
-        enc.tag(minicbor::data::Tag::new(258)).unwrap();
-        enc.begin_array().unwrap();
-        enc.bytes(&[1u8; 28]).unwrap();
-        enc.end().unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cbor);
-        match handle_pool_state(&state, &mut dec) {
-            QueryResult::PoolState { pool_params, .. } => {
-                assert_eq!(pool_params.len(), 1);
-                assert_eq!(pool_params[0].pool_id, vec![1u8; 28]);
-            }
-            other => panic!("Expected PoolState, got {other:?}"),
-        }
-    }
-
     /// A malformed argument must answer with an error, never with a superset.
     /// This is the actual severity of #963: the filter failed **open**, so a
     /// parse failure was indistinguishable from "give me everything".
@@ -1631,7 +1619,7 @@ mod tests {
     fn test_pool_state_filtered() {
         let mut state = make_state_with_pools();
         state.pending_retirements = vec![(vec![1u8; 28], 150), (vec![2u8; 28], 150)];
-        let cbor = make_pool_filter_cbor(&[1u8; 28]);
+        let cbor = make_just_pools_filter_cbor(&[&[1u8; 28]]);
         let mut dec = minicbor::Decoder::new(&cbor);
         let result = handle_pool_state(&state, &mut dec);
         match result {
@@ -1704,7 +1692,7 @@ mod tests {
     #[test]
     fn test_stake_snapshots_empty_set_selects_no_pools() {
         let state = make_stake_snapshots_state();
-        let cbor = make_empty_set_filter_cbor();
+        let cbor = make_just_pools_filter_cbor(&[]);
         let mut dec = minicbor::Decoder::new(&cbor);
         let result = handle_stake_snapshots(&state, &mut dec);
         match result {
@@ -1719,7 +1707,7 @@ mod tests {
     #[test]
     fn test_stake_snapshots_filter_single_pool() {
         let state = make_stake_snapshots_state();
-        let cbor = make_pool_filter_cbor(&[2u8; 28]);
+        let cbor = make_just_pools_filter_cbor(&[&[2u8; 28]]);
         let mut dec = minicbor::Decoder::new(&cbor);
         let result = handle_stake_snapshots(&state, &mut dec);
         match result {
@@ -1736,18 +1724,19 @@ mod tests {
         }
     }
 
-    /// Feed the full Shelley inner query body `[20, tag(258) [hash1, hash2]]`
+    /// Feed the full Shelley inner query body `[20, [tag(258) [hash1, hash2]]]`
     /// through the same parsing the dispatcher would apply — verifies that the
     /// argument is consumed correctly and filtering hits the expected pool set.
     #[test]
     fn test_stake_snapshots_parses_tagged_set_from_query_body() {
         let state = make_stake_snapshots_state();
 
-        // Build the inner Shelley query body: [20, tag(258) [p1, p2]]
+        // Build the inner Shelley query body: [20, [tag(258) [p1, p2]]]
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).unwrap();
         enc.u32(20).unwrap();
+        enc.array(1).unwrap(); // Just
         enc.tag(minicbor::data::Tag::new(258)).unwrap();
         enc.array(2).unwrap();
         enc.bytes(&[1u8; 28]).unwrap();
@@ -1982,7 +1971,7 @@ mod tests {
     #[test]
     fn test_pool_distr2_filtered() {
         let state = make_state_with_pools();
-        let cbor = make_pool_filter_cbor(&[2u8; 28]);
+        let cbor = make_just_pools_filter_cbor(&[&[2u8; 28]]);
         let mut dec = minicbor::Decoder::new(&cbor);
         let result = handle_pool_distr2(&state, &mut dec);
         match result {
@@ -2095,6 +2084,142 @@ mod tests {
                 assert_eq!(vote, 0, "Unknown pool → DefaultNo (0)");
             }
             _ => panic!("Expected StakePoolDefaultVote"),
+        }
+    }
+
+    // ─── The sets read with `fromCBOR` ──────────────────────────────────
+
+    /// What the queries with a `fromCBOR` set argument get on the wire, `MsgQuery [3, ..]`.
+    fn conway_answer(message: &[u8]) -> QueryResult {
+        let mut handler = crate::node::n2c_query::QueryHandler::new(11);
+        handler.update_state(NodeStateSnapshot {
+            era: 6,
+            ..NodeStateSnapshot::default()
+        });
+        handler.handle_query_cbor(message)
+    }
+
+    /// Requests that cardano-cli 11.7.0.0 (git rev 206291115d, of cardano-node 11.2.4) and
+    /// `dugite-cli` sent to a responder that recorded them, on 2026-12-23. The ids were given
+    /// in descending order and one of them twice.
+    ///
+    /// No request of cardano-cli has tag 17: its `query pool-params` sends tag 19, and nothing
+    /// in cardano-cli 11.7.0.0 uses cardano-api's `queryStakePoolParameters`.
+    #[test]
+    fn the_sets_the_command_line_clients_send_are_accepted() {
+        let conway = "82038200820082068209";
+        let one = "11".repeat(28);
+        let two = "22".repeat(28);
+        let pools = format!("d9010282581c{one}581c{two}");
+        // Script credentials come before key credentials.
+        let credentials = format!("d90102848201581c{one}8201581c{two}8200581c{one}8200581c{two}");
+        let cardano_cli = [
+            // query pool-state, query pool-params
+            format!("{conway}821381{pools}"),
+            format!("{conway}821380"),
+            // query stake-snapshot
+            format!("{conway}821481{pools}"),
+            format!("{conway}821480"),
+            // query stake-address-info
+            format!("82038200820082068216d90102818200581c{one}"),
+            format!("82038200820082068216d90102818201581c{one}"),
+            // query drep-state
+            format!("8203820082008206821819{credentials}"),
+            "8203820082008206821819d9010280".to_string(),
+            // query leadership-schedule --current
+            format!("{conway}82182481d9010281581c{one}"),
+        ];
+        let dugite_cli = [
+            format!("82038200820082068211{pools}"),
+            format!("8203820082008206821381{pools}"),
+            "8203820082008206821380".to_string(),
+            format!("8203820082008206821481{pools}"),
+            "8203820082008206821480".to_string(),
+            format!("82038200820082068216d90102818200581c{one}"),
+            format!("82038200820082068216d90102818201581c{one}"),
+            "8203820082008206821819d9010280".to_string(),
+            format!("820382008200820682182481d9010281581c{one}"),
+        ];
+        for request in cardano_cli.iter().chain(&dugite_cli) {
+            let answer = conway_answer(&hex::decode(request).unwrap());
+            assert!(
+                !matches!(answer, QueryResult::Error(_)),
+                "{request}: {answer:?}"
+            );
+        }
+    }
+
+    /// `decodeSetSkel` and `decodeMaybe` (cardano-binary 1.9.1.0 `Cardano/Binary/FromCBOR.hs`
+    /// L550-575 and L445-453): the tag 258, a definite length, strictly ascending elements in
+    /// their Haskell `Ord`, and the wrapper where the argument is a `Maybe`.
+    #[test]
+    fn a_set_that_cardano_node_refuses_is_refused() {
+        let pool = |byte: u8| [&[0x58, 0x1c][..], &[byte; 28]].concat();
+        let credential = |kind: u8, byte: u8| [&[0x82, kind][..], &pool(byte)].concat();
+        let pools = [pool(1), pool(2)];
+        // `data Credential = ScriptHashObj | KeyHashObj`: the script comes first, whatever the
+        // hashes and the wire's tags are.
+        let credentials = [credential(1, 2), credential(0, 1)];
+        for (tag, optional, [low, high]) in [
+            (17u8, false, &pools),
+            (19, true, &pools),
+            (20, true, &pools),
+            (22, false, &credentials),
+            (25, false, &credentials),
+            (36, true, &pools),
+        ] {
+            let refusal = |argument: &[&[u8]]| {
+                let query = [&[0x82, 0x18, tag][..], &argument.concat()].concat();
+                let direct = [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, 6][..], &query].concat();
+                let in_get_cbor =
+                    [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, 6, 0x82, 9][..], &query].concat();
+                let [direct, in_get_cbor] =
+                    [direct, in_get_cbor].map(|message| match conway_answer(&message) {
+                        QueryResult::Error(reason) => Some(reason),
+                        _ => None,
+                    });
+                assert_eq!(direct.is_some(), in_get_cbor.is_some(), "tag {tag}");
+                direct
+            };
+            let just: &[u8] = if optional { &[0x81] } else { &[] };
+            let set = &[0xd9, 0x01, 0x02][..];
+
+            for good in [
+                vec![just, set, &[0x80]],
+                vec![just, set, &[0x81], high],
+                vec![just, set, &[0x82], low, high],
+            ] {
+                assert_eq!(refusal(&good), None, "tag {tag}: {good:02x?}");
+            }
+            for (bad, why) in [
+                (vec![just, &[0x82], low, high], "expected set tag 258"),
+                (
+                    vec![just, &[0xd9, 0x01, 0x03, 0x82], low, high],
+                    "expected set tag 258",
+                ),
+                (
+                    vec![just, set, &[0x9f], low, high, &[0xff]],
+                    "indefinite-length set",
+                ),
+                (vec![just, set, &[0x82], high, low], "strictly ascending"),
+                (vec![just, set, &[0x82], low, low], "strictly ascending"),
+            ] {
+                let reason = refusal(&bad).unwrap_or_else(|| panic!("tag {tag}: {why}"));
+                assert!(reason.contains(why), "tag {tag}: {reason}");
+            }
+            if optional {
+                assert_eq!(refusal(&[&[0x80]]), None, "tag {tag}: Nothing");
+                for (bad, why) in [
+                    (vec![set, &[0x82], low, high], "expected Maybe wrapper"),
+                    (
+                        vec![&[0x9f][..], set, &[0x82], low, high, &[0xff]],
+                        "indefinite-length Maybe",
+                    ),
+                ] {
+                    let reason = refusal(&bad).unwrap_or_else(|| panic!("tag {tag}: {why}"));
+                    assert!(reason.contains(why), "tag {tag}: {reason}");
+                }
+            }
         }
     }
 }

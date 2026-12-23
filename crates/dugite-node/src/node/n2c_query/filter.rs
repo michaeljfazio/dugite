@@ -120,31 +120,36 @@ pub fn parse_set<T>(
         // A `Maybe` is always an array, so a leading tag cannot be the wrapper.
         // Accept a bare (tagged) set as `Just` for clients that omit it —
         // unambiguous, since a `Set` never begins with anything else.
-        if decoder.datatype().map_err(|e| err(e.to_string()))? != Type::Tag {
-            let len = decoder
-                .array()
-                .map_err(|e| err(format!("expected Maybe wrapper: {e}")))?
-                .ok_or_else(|| {
-                    err(
-                        "indefinite-length Maybe wrapper; cardano-binary's encodeMaybe \
-                         always writes a definite array(0) or array(1)",
-                    )
-                })?;
-            match len {
-                // `encodeMaybe Nothing = encodeListLen 0`
-                0 => return Ok(None),
-                // `encodeMaybe (Just x) = encodeListLen 1 <> x`
-                1 => {}
-                n => {
-                    return Err(err(format!(
-                        "Maybe wrapper must be array(0) or array(1), got array({n})"
-                    )));
-                }
-            }
+        let has_wrapper = decoder.datatype().map_err(|e| err(e.to_string()))? != Type::Tag;
+        if has_wrapper && !read_maybe(decoder)? {
+            return Ok(None);
         }
     }
 
     read_set(decoder, read_elem).map(Some)
+}
+
+/// `cardano-binary`'s `decodeMaybe` (cardano-binary 1.9.1.0 `Cardano/Binary/FromCBOR.hs`
+/// L445-453) up to the value: whether there is one.
+fn read_maybe(decoder: &mut minicbor::Decoder<'_>) -> Result<bool, FilterArgError> {
+    let len = decoder
+        .array()
+        .map_err(|e| err(format!("expected Maybe wrapper: {e}")))?
+        .ok_or_else(|| {
+            err(
+                "indefinite-length Maybe wrapper; cardano-binary's encodeMaybe \
+                 always writes a definite array(0) or array(1)",
+            )
+        })?;
+    match len {
+        // `encodeMaybe Nothing = encodeListLen 0`
+        0 => Ok(false),
+        // `encodeMaybe (Just x) = encodeListLen 1 <> x`
+        1 => Ok(true),
+        n => Err(err(format!(
+            "Maybe wrapper must be array(0) or array(1), got array({n})"
+        ))),
+    }
 }
 
 /// Read `toCBOR (Set a)`: an optional `tag(258)` followed by an array.
@@ -272,12 +277,15 @@ pub fn refuse_repeats<T: Eq + std::hash::Hash>(
 /// `Cardano/Binary/FromCBOR.hs` L555-575), which is stricter than the era-aware sets
 /// [`filter_arg`] reads: the tag 258 is REQUIRED, the list is DEFINITE, and the elements must
 /// be strictly ascending (`DecoderErrorCanonicityViolation "Set"` otherwise). A query whose
-/// argument ouroboros-consensus writes with `toCBOR` (not `toEraCBOR`) is decoded by this.
+/// argument ouroboros-consensus writes with `toCBOR` (not `toEraCBOR`) is decoded by this, in
+/// every era and at every protocol version. With [`SetArgShape::Optional`] the set stands in
+/// the wrapper of `decodeMaybe`, which is required too.
 ///
 /// `cmp` is the element type's `Ord`. Same `Ok(None)` / `Err` contract as [`filter_arg`].
 pub fn filter_arg_binary<T>(
     decoder: &mut minicbor::Decoder<'_>,
     query: &str,
+    shape: SetArgShape,
     on_empty: OnEmptySet,
     read_elem: impl Fn(&mut minicbor::Decoder<'_>, usize) -> Result<T, FilterArgError>,
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
@@ -287,6 +295,9 @@ pub fn filter_arg_binary<T>(
         Box::new(QueryResult::Error(format!("{query}: {e}")))
     };
     if decoder.position() >= decoder.input().len() {
+        return Ok(None);
+    }
+    if shape == SetArgShape::Optional && !read_maybe(decoder).map_err(fail)? {
         return Ok(None);
     }
     let items = (|| -> Result<Vec<T>, FilterArgError> {
