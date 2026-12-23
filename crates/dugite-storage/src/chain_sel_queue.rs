@@ -1318,7 +1318,7 @@ mod tests {
                 db.add_block(b.hash, slot, number, parent, b.cbor.clone())
                     .unwrap();
             }
-            assert_eq!(db.flush_k_deep_on_shutdown().unwrap(), 7);
+            assert_eq!(db.flush_to_immutable_batch(50).unwrap(), 7);
             db.persist().unwrap();
             db.remove_volatile_blocks_durable(&[chain[lost]]).unwrap();
             drop(db);

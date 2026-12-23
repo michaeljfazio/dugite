@@ -2193,6 +2193,14 @@ fn halt_for_store_failure(
     }
 }
 
+/// Blocks copied to the ImmutableDB under one hold of the ChainDB write lock.
+const FLUSH_BATCH_SIZE: u64 = 50;
+
+/// How long the shutdown copies blocks to the ImmutableDB. The orderly stop of the
+/// ChainDB and the up to 20 s for the snapshot worker have to fit in the 30 s after
+/// which the process is ended.
+const SHUTDOWN_COPY_BUDGET: Duration = Duration::from_secs(5);
+
 /// Stop the node when the selected chain does not follow the ImmutableDB: the
 /// copy refuses to leave blocks out, and would refuse again on every run. The
 /// next start drops what does not follow the ImmutableDB's tip and selects anew.
@@ -8616,27 +8624,104 @@ impl Node {
             .saturating_add(self.consensus.security_param)
     }
 
-    /// The shutdown flush of finalised blocks, bounded like the runtime flush by
-    /// the ledger tip (see [`Self::flush_lag_retain`]).
-    pub(crate) async fn flush_chain_db_for_shutdown(&self) {
-        let retain = self.flush_lag_retain().await;
-        let mut db = self.chain_db.write().await;
-        // `flush_k_deep_on_shutdown` is the k-deep flush from the ChainDB tip, on
-        // the ChainDB's k, which is consensus's k (see `Node::new`); the retain
-        // form keeps k blocks under the ledger tip instead.
-        let flushed = if retain <= self.consensus.security_param {
-            db.flush_k_deep_on_shutdown()
-        } else {
-            db.flush_to_immutable_batch_retain(retain, u64::MAX)
-        };
-        match flushed {
-            Ok(n) if n > 0 => info!(blocks = n, "Flushed volatile blocks to ImmutableDB"),
-            Ok(_) => {}
-            Err(e) => {
-                error!("Failed to flush volatile blocks on shutdown: {e}");
-                halt_if_not_the_next_block(&self.ledger_halt, &e);
+    /// Copy finalised blocks to the ImmutableDB: at most `max_batches` batches of
+    /// `batch_size` blocks. At least `retain` blocks stay in the VolatileDB. Returns how
+    /// many blocks were copied, also when a batch failed.
+    ///
+    /// Never a block the ledger has not applied, and k blocks of rollback room stay
+    /// under the applied tip: the gap-bridge re-applies ImmutableDB blocks without
+    /// validation, which is Haskell's reapply of its own validated chain and is sound
+    /// only if everything below the immutable tip passed the ledger rules (#1216).
+    ///
+    /// The ChainDB write lock is released between batches, so that the ChainSync servers
+    /// and clients can read. A batch that holds it for long makes peers drop the
+    /// connection for a timeout.
+    ///
+    /// Finalisation is k-based in EVERY consensus mode. The Ouroboros Genesis LoE
+    /// constrains chain SELECTION (which tip we adopt), NOT immutable finalisation: in
+    /// ouroboros-consensus `copyToImmutableDB` runs unconditionally whenever the chain is
+    /// longer than its k-deep suffix, never gated by the LoE/GSM state. A previous build
+    /// gated this on `loe_slot`, which (because PreSyncing pins the LoE at genesis during
+    /// Byron, when no big-ledger peers exist) froze the immutable tip and let the
+    /// VolatileDB grow without bound.
+    pub(crate) async fn copy_to_immutable(
+        &self,
+        retain: u64,
+        batch_size: u64,
+        max_batches: usize,
+    ) -> (u64, Result<(), ChainDBError>) {
+        let mut copied = 0;
+        for batch in 0..max_batches {
+            if batch > 0 {
+                tokio::task::yield_now().await;
+            }
+            // The chain can grow between two batches.
+            let retain = retain.max(self.flush_lag_retain().await);
+            {
+                let mut db = self.chain_db.write().await;
+                // Synchronous I/O under the lock: `block_in_place` lets the runtime go on
+                // with network and timer tasks.
+                let result = tokio::task::block_in_place(|| {
+                    db.flush_to_immutable_batch_retain(retain, batch_size)
+                });
+                match result {
+                    Ok(0) => break,
+                    Ok(n) => copied += n,
+                    Err(e) => {
+                        halt_if_not_the_next_block(&self.ledger_halt, &e);
+                        if let ChainDBError::PartlyFlushed { moved, .. } = e {
+                            copied += moved;
+                        }
+                        self.halt_if_storage_stopped(&db);
+                        return (copied, Err(e));
+                    }
+                }
             }
         }
+        (copied, Ok(()))
+    }
+
+    /// The shutdown flush of finalised blocks, in the batches of the runtime flush, and
+    /// the orderly stop of the ChainDB. The last k selected blocks and every fork block
+    /// stay in the VolatileDB, whose log is read again at the next start, so a restarted
+    /// node can still roll back up to k. Haskell's `closeDB` copies nothing; its background `copyToImmutableDB`
+    /// keeps the same k (ouroboros-consensus 5.5.0.0 `ChainDB/Impl/Background.hs`).
+    pub(crate) async fn flush_chain_db_for_shutdown(&self) {
+        self.flush_chain_db_within(SHUTDOWN_COPY_BUDGET).await;
+    }
+
+    /// No batch is started once `budget` is used up: the next session copies the rest.
+    /// The ChainDB is stopped in order all the same. Without that the next start would
+    /// check every stored block.
+    pub(crate) async fn flush_chain_db_within(&self, budget: Duration) {
+        let started = Instant::now();
+        let k = self.chain_db.read().await.security_param_k() as u64;
+        let mut copied = 0;
+        loop {
+            // Nothing yields between this and `persist`: after a batch that took very
+            // long, the caller's timeout would end the process there.
+            if started.elapsed() >= budget {
+                info!(
+                    "The time to copy blocks to the ImmutableDB at the shutdown is used up. \
+                     Any that are left are copied in the next session"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+            let (blocks, result) = self.copy_to_immutable(k, FLUSH_BATCH_SIZE, 1).await;
+            copied += blocks;
+            if let Err(e) = result {
+                error!("Failed to flush volatile blocks on shutdown: {e}");
+                break;
+            }
+            if blocks == 0 {
+                break;
+            }
+        }
+        if copied > 0 {
+            info!(blocks = copied, "Flushed volatile blocks to ImmutableDB");
+        }
+        let mut db = self.chain_db.write().await;
         if let Err(e) = db.persist() {
             error!("Failed to persist ChainDB on shutdown: {e}");
         }
@@ -11427,69 +11512,18 @@ impl Node {
             })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
-        // Never flush a block the ledger has not applied, and keep k blocks of
-        // rollback room under the applied tip. A block moves to the ImmutableDB
-        // only once it is k deep AND applied: the gap-bridge re-applies ImmutableDB
-        // blocks without validation, which is Haskell's reapply of its own
-        // validated chain and is sound only if everything below the immutable tip
-        // passed the ledger rules (#1216). `retain_blocks` is raised to the number
-        // of stored blocks the ledger is behind plus k.
-        let retain_blocks = retain_blocks.max(self.flush_lag_retain().await);
-
-        // Flush k-deep volatile blocks to ImmutableDB in bounded batches,
-        // releasing the ChainDB write lock between batches so inbound ChainSync
-        // server reads (and the per-peer ChainSync client tasks) are not
-        // starved during a large catch-up flush.  Batch size 50 matches the
-        // value proven in the legacy `process_forward_blocks` path: a larger
-        // batch holds the ChainDB write lock long enough (ImmutableDB append +
-        // VolatileDB WAL rewrite) that peers time out their ChainSync idle
-        // timeout mid-flush and drop the connection — during the from-genesis
-        // peer-connection storm that churn could strand the header source and
-        // stall the sync.
-        const FLUSH_BATCH_SIZE: u64 = 50;
-        let mut total_flushed: u64 = 0;
-        loop {
-            let flushed = {
-                let mut db = self.chain_db.write().await;
-                // Finalisation is k-based in EVERY consensus mode. The
-                // Ouroboros Genesis LoE constrains chain SELECTION (which tip we
-                // adopt), NOT immutable finalisation: in ouroboros-consensus
-                // `copyToImmutableDB` runs unconditionally whenever the chain is
-                // longer than its k-deep suffix, never gated by the LoE/GSM
-                // state. A previous build gated this flush on `loe_slot`, which
-                // (because PreSyncing pins the LoE at genesis during Byron, when
-                // no big-ledger peers exist) froze the immutable tip and let the
-                // VolatileDB grow without bound (observed 1.6M blocks → O(N) CPU
-                // storm → wedge ~epoch 208). Always flush k-deep.
-                // #767: the ImmutableDB batch flush is synchronous I/O held
-                // under `chain_db.write()`. Wrap in `block_in_place` (same
-                // rationale as the snapshot LSM flush and #653 apply) so the
-                // runtime keeps servicing network/timer tasks and the 5s
-                // peer-deactivate cascade is not triggered.
-                let result = tokio::task::block_in_place(|| {
-                    db.flush_to_immutable_batch_retain(retain_blocks, FLUSH_BATCH_SIZE)
-                });
-                match result {
-                    Ok(n) => n,
-                    Err(e) => {
-                        warn!(error = %e, "background-maintenance: flush to immutable failed");
-                        halt_if_not_the_next_block(&self.ledger_halt, &e);
-                        // The blocks moved before the failure left the VolatileDB,
-                        // so what follows a flush is due for them. The next run
-                        // continues at the block that failed.
-                        if let ChainDBError::PartlyFlushed { moved, .. } = e {
-                            total_flushed += moved;
-                        }
-                        self.halt_if_storage_stopped(&db);
-                        0
-                    }
-                }
-            };
-            total_flushed += flushed;
-            if flushed == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
+        // One pass copies at most 1000 blocks. A larger backlog (after the upgrade of a
+        // database that could not copy, for example) takes several passes, and the main
+        // loop applies blocks in between. A pass is due after 256 applied blocks at the
+        // latest, so the backlog shrinks.
+        const MAX_BATCHES: usize = 20;
+        let (total_flushed, result) = self
+            .copy_to_immutable(retain_blocks, FLUSH_BATCH_SIZE, MAX_BATCHES)
+            .await;
+        if let Err(e) = result {
+            // The blocks moved before the failure left the VolatileDB, so what follows a
+            // flush is due for them.
+            warn!(error = %e, "background-maintenance: flush to immutable failed");
         }
 
         // Delete what the ImmutableDB passed a minute ago. It can be due on a tick

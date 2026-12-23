@@ -714,7 +714,8 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
             db.remove_volatile_blocks_durable(&[block(20).hash]).err(),
         );
         refused("flush_to_immutable", db.flush_to_immutable().err());
-        refused("flush on shutdown", db.flush_k_deep_on_shutdown().err());
+        let result = db.flush_to_immutable_batch(50);
+        refused("flush_to_immutable_batch", result.err());
         refused("persist", db.persist().err());
         assert!(db.sync_volatile_wal().is_err(), "{what}");
         assert!(

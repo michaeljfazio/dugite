@@ -368,6 +368,61 @@ async fn shutdown_flush_keeps_k_blocks_under_the_ledger_tip() {
     );
 }
 
+/// A backlog is copied in passes that end after a number of batches, so that the main
+/// loop can apply a block in between. A shutdown without time to copy stops the ChainDB in
+/// order all the same. One with time copies what is left, to the same place, and the next
+/// start has every block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_is_copied_in_passes_and_the_rest_at_the_shutdown() {
+    let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
+    let path = h.dir.path().join("chain-db-k2");
+    let open = || {
+        let config = dugite_storage::StorageConfig::default().immutable;
+        dugite_storage::ChainDB::open_with_config(&path, &config, 2).expect("open")
+    };
+    *h.node.chain_db.write().await = open();
+    let mut blocks = vec![h.bootstrap(Era::Conway, PV).await];
+    for n in 2..=12 {
+        let (slot, prev) = blocks[blocks.len() - 1];
+        blocks.push(super::startup_replay_tests::extend(&mut h, slot + 1, n, prev).await);
+    }
+    // Two batches of two blocks.
+    let (copied, result) = h.node.copy_to_immutable(2, 2, 2).await;
+    assert_eq!((copied, result.is_ok()), (4, true));
+    assert_eq!(immutable_slot(&h).await, Some(blocks[3].0));
+
+    let (slot, prev) = blocks[11];
+    let last = super::startup_replay_tests::extend(&mut h, slot + 1, 13, prev).await;
+    blocks.push(last);
+    assert_eq!(immutable_slot(&h).await, Some(blocks[3].0));
+
+    let closed = tempfile::tempdir().unwrap();
+    let other = |n: u8| dugite_storage::ChainDB::open(&closed.path().join(n.to_string()));
+    let marker = path.join("immutable/clean");
+    assert!(!marker.exists(), "control");
+    h.node
+        .flush_chain_db_within(std::time::Duration::ZERO)
+        .await;
+    assert_eq!(
+        immutable_slot(&h).await,
+        Some(blocks[3].0),
+        "nothing copied"
+    );
+    assert!(marker.exists(), "an orderly stop");
+
+    *h.node.chain_db.write().await = other(1).expect("open");
+    *h.node.chain_db.write().await = open();
+    assert_eq!(h.chain_db_tip_point().await, point(last));
+    h.node.flush_chain_db_for_shutdown().await;
+    assert_eq!(immutable_slot(&h).await, Some(blocks[10].0), "k deep");
+    *h.node.chain_db.write().await = other(2).expect("open");
+    let db = open();
+    assert_eq!(db.get_tip().point, point(last));
+    for (_, hash) in &blocks {
+        assert!(db.get_block(hash).expect("readable").is_some());
+    }
+}
+
 /// From Origin the first block's parent is genesis, not a block hash: the
 /// parent check must not stop a bridge that starts at Origin.
 #[tokio::test(flavor = "multi_thread")]
