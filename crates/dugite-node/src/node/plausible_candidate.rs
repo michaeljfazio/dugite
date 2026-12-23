@@ -1,11 +1,10 @@
 //! Whether a peer's chain is worth fetching.
 
 use super::connection_lifecycle::{CandidateChainState, PendingHeader};
-use super::sync::header_facts;
+use super::wire_header::WireHeader;
 use crate::genesis_peer_state::{CandidateFragment, FragAnchor};
 use dugite_consensus::SelectView;
 use dugite_primitives::block::Point;
-use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::BlockNo;
 use dugite_storage::{ChainDB, SharedChainDb};
@@ -288,16 +287,12 @@ pub(super) fn view_of_pending(
 /// What the chain order reads from a header as ChainSync carries it. The era, and
 /// in Byron whether it is a boundary block, are those of its envelope.
 fn view_of_wire_header(header: &PendingHeader, block_no: u64) -> Option<SelectView> {
-    let facts = header_facts(&header.header_cbor, header.slot, header.hash, block_no)?;
-    if facts.byron {
-        return Some(SelectView::of_byron(BlockNo(block_no), facts.byron_ebb));
-    }
-    let decoded =
-        dugite_serialization::decode_wire_wrapped_block_header(&header.header_cbor).ok()?;
-    let mut d = minicbor::Decoder::new(&header.header_cbor);
-    d.array().ok()?;
-    let era = Era::from_era_index(d.u16().ok()?)?;
-    Some(SelectView::of_header(era, &decoded, false))
+    // Byron's slot is not read, so the length of its epochs does not matter.
+    let read = WireHeader::read(&header.header_cbor, 0).ok()?;
+    Some(match &read.header {
+        None => SelectView::of_byron(BlockNo(block_no), read.facts.byron_ebb),
+        Some(decoded) => SelectView::of_header(read.era, decoded, false),
+    })
 }
 
 /// [`walk_to_fork`] over what the VolatileDB holds.
@@ -369,6 +364,7 @@ mod tests {
     use super::*;
     use crate::genesis_peer_state::FragEntry;
     use crate::node::fetch_better_chain_tests::{block, Leader, TestBlock, US};
+    use dugite_primitives::era::Era;
     use dugite_primitives::time::SlotNo;
 
     /// More than any chain here has.

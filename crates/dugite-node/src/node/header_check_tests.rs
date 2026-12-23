@@ -15,8 +15,8 @@ use dugite_primitives::value::Lovelace;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check::{prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait};
-use super::header_shadow::{HeaderShadow, PeerShadow, WireHeader};
-use super::header_shadow_tests::send_wire;
+use super::header_shadow::{HeaderShadow, PeerShadow};
+use super::header_shadow_tests::send as send_header;
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 
 pub(super) const K: u64 = 15;
@@ -505,7 +505,7 @@ async fn a_disagreement_with_the_ledger_is_counted_once() {
         let (mut h, tip, slot) = node().await;
         let m = h.node.metrics.clone();
         let cbor = signed_block(&h, CONWAY, slot, 2, tip.1, |_| {}).await;
-        let (at, header) = wire(&h, &cbor);
+        let (_, header) = wire(&h, &cbor);
 
         // A session whose check is wrong: its engine allows no protocol version.
         let mut wrong = h.node.consensus.clone();
@@ -522,15 +522,7 @@ async fn a_disagreement_with_the_ledger_is_counted_once() {
         if ledger_first {
             h.deliver(&cbor).await;
         }
-        send_wire(
-            &mut peer,
-            &WireHeader {
-                tip: at,
-                prev_hash: None,
-                wrapped: &header,
-            },
-        )
-        .await;
+        send_header(&mut peer, &header).await;
         eventually("refused", || read(&m.header_check_refused_total) == 1).await;
         if !ledger_first {
             assert_eq!(read(&m.header_check_false_refusals_total), 0);
@@ -555,15 +547,7 @@ async fn a_disagreement_with_the_ledger_is_counted_once() {
         "127.0.0.1:1".parse().unwrap(),
     );
     peer.anchor(&h.ledger_tip_point().await);
-    send_wire(
-        &mut peer,
-        &WireHeader {
-            tip: at,
-            prev_hash: None,
-            wrapped: &header,
-        },
-    )
-    .await;
+    send_header(&mut peer, &header).await;
     eventually("accepted", || read(&m.header_check_accepted_total) == 1).await;
     // Not for what the header is: our clock, or our tip.
     h.node.header_shadow.refused_by_ledger(
@@ -592,7 +576,7 @@ async fn a_wrong_tag_does_not_raise_an_alarm_for_the_right_one() {
     let (mut h, tip, slot) = node().await;
     let m = h.node.metrics.clone();
     let cbor = signed_block(&h, CONWAY, slot, 2, tip.1, |_| {}).await;
-    let (at, mut header) = wire(&h, &cbor);
+    let (_, mut header) = wire(&h, &cbor);
     let consensus = h.node.consensus.clone();
     let session = |shadow: &Arc<HeaderShadow>, at: &Point| {
         let mut p = PeerShadow::new(shadow.clone(), &consensus, "127.0.0.1:1".parse().unwrap());
@@ -602,41 +586,17 @@ async fn a_wrong_tag_does_not_raise_an_alarm_for_the_right_one() {
     let point = h.ledger_tip_point().await;
     let mut liar = session(&h.node.header_shadow, &point);
     let mut honest = session(&h.node.header_shadow, &point);
-    send_wire(
-        &mut honest,
-        &WireHeader {
-            tip: at,
-            prev_hash: None,
-            wrapped: &header,
-        },
-    )
-    .await;
+    send_header(&mut honest, &header).await;
     assert_eq!((header[0], header[1]), (0x82, 6));
     header[1] = 5;
-    send_wire(
-        &mut liar,
-        &WireHeader {
-            tip: at,
-            prev_hash: None,
-            wrapped: &header,
-        },
-    )
-    .await;
+    send_header(&mut liar, &header).await;
     assert_eq!(read(&m.header_check_refused_total), 1);
     h.deliver(&cbor).await;
     assert_eq!(h.ledger_tip_point().await.slot().unwrap().0, slot);
     eventually("accepted", || read(&m.header_check_accepted_total) == 1).await;
     // Again, now that our chain has the block.
     let mut late = session(&h.node.header_shadow, &point);
-    send_wire(
-        &mut late,
-        &WireHeader {
-            tip: at,
-            prev_hash: None,
-            wrapped: &header,
-        },
-    )
-    .await;
+    send_header(&mut late, &header).await;
     assert_eq!(read(&m.header_check_refused_total), 2);
     assert_eq!(read(&m.header_check_false_refusals_total), 0);
 }
@@ -668,12 +628,7 @@ async fn a_session_keeps_the_state_over_rollbacks_and_our_own_blocks() {
         "127.0.0.1:1".parse().unwrap(),
     );
     let send = async |peer: &mut PeerShadow, i: usize| {
-        let arrived = WireHeader {
-            tip: chain[i].0,
-            prev_hash: None,
-            wrapped: &chain[i].1,
-        };
-        send_wire(peer, &arrived).await;
+        send_header(peer, &chain[i].1).await;
     };
     let at = |i: usize| Point::Specific(chain[i].0.slot, chain[i].0.hash);
     peer.anchor(&h.ledger_tip_point().await);

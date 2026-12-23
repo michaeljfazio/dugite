@@ -72,6 +72,7 @@ use super::header_check::{
 };
 use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
+use super::wire_header::WireHeader;
 use crate::metrics::NodeMetrics;
 
 /// Header checks that run at once: half the cores, so that block apply and the
@@ -215,7 +216,6 @@ pub(crate) enum LeftOut {
     NoState,
     /// Our own chain is not far enough to judge it. It is not judged later.
     Wait,
-    Undecodable,
     Byron,
     /// From Shelley to Alonzo.
     OlderEra,
@@ -231,13 +231,12 @@ pub(crate) enum Finding {
 
 impl Finding {
     /// Each of them with its `check` in the metrics.
-    pub(crate) const ALL: [(Self, &'static str); 8] = [
+    pub(crate) const ALL: [(Self, &'static str); 7] = [
         (Self::Passed, "passed"),
         (Self::Refused, "refused"),
         (Self::LeftOut(LeftOut::OutOfPlace), "out_of_place"),
         (Self::LeftOut(LeftOut::NoState), "no_state"),
         (Self::LeftOut(LeftOut::Wait), "wait"),
-        (Self::LeftOut(LeftOut::Undecodable), "undecodable"),
         (Self::LeftOut(LeftOut::Byron), "byron"),
         (Self::LeftOut(LeftOut::OlderEra), "older_era"),
     ];
@@ -687,34 +686,6 @@ pub(crate) struct Standing {
     pub theirs: Option<HeaderTip>,
 }
 
-/// A header off the wire.
-pub(crate) struct WireHeader<'a> {
-    pub tip: HeaderTip,
-    /// `None` when it cannot be read.
-    pub prev_hash: Option<Hash32>,
-    pub wrapped: &'a [u8],
-}
-
-/// `[era, #6.24(header)]`: the era, and the length of the header, which is 0 for
-/// Byron's other wrapper. `None` when it is not a header's.
-pub(crate) fn era_and_size(wrapped: &[u8]) -> Option<(Era, u64)> {
-    let mut d = minicbor::Decoder::new(wrapped);
-    d.array().ok()?;
-    let era = match d.u64().ok()? {
-        0 => return Some((Era::Byron, 0)),
-        1 => Era::Shelley,
-        2 => Era::Allegra,
-        3 => Era::Mary,
-        4 => Era::Alonzo,
-        5 => Era::Babbage,
-        6 => Era::Conway,
-        7 => Era::Dijkstra,
-        _ => return None,
-    };
-    d.tag().ok()?;
-    Some((era, d.bytes().ok()?.len() as u64))
-}
-
 impl PeerShadow {
     pub(crate) fn new(
         shadow: Arc<HeaderShadow>,
@@ -837,7 +808,7 @@ impl PeerShadow {
     /// The peer's next header, and what was found of it. The error ends the session.
     pub(crate) async fn roll_forward(
         &mut self,
-        arrived: &WireHeader<'_>,
+        arrived: &WireHeader,
         cancel: &CancellationToken,
         closed: impl Future<Output = ()>,
     ) -> Result<Finding, Unfinished> {
@@ -860,14 +831,15 @@ impl PeerShadow {
             }
             outcome => outcome,
         };
-        self.at = Point::Specific(arrived.tip.slot, arrived.tip.hash);
+        let tip = arrived.tip();
+        self.at = Point::Specific(tip.slot, tip.hash);
         use LeftOut::*;
         // A chain is followed past a header that is right as far as we can tell.
         let followed = match &outcome {
             Outcome::Check(..) | Outcome::Accepted | Outcome::Repeated => true,
             Outcome::Refused => signed_wrong,
             Outcome::LeftOut(Byron | OlderEra) => true,
-            Outcome::LeftOut(OutOfPlace | NoState | Wait | Undecodable) => false,
+            Outcome::LeftOut(OutOfPlace | NoState | Wait) => false,
             Outcome::Unfinished(_) => false,
         };
         if !followed {
@@ -889,7 +861,6 @@ impl PeerShadow {
                     Wait => &m.header_check_unmeasured_wait_total,
                     Byron => &m.header_check_unmeasured_byron_total,
                     OlderEra => &m.header_check_unmeasured_older_era_total,
-                    Undecodable => &m.header_check_unmeasured_undecodable_total,
                 },
                 Ok(Finding::LeftOut(why)),
             ),
@@ -899,9 +870,11 @@ impl PeerShadow {
     }
 
     /// Everything but the cryptography.
-    fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
+    fn judge(&mut self, arrived: &WireHeader) -> Outcome {
         use Outcome::LeftOut as Not;
-        let seen = self.pinned.take().filter(|p| p.slot == arrived.tip.slot);
+        let tip = arrived.tip();
+        let slot = tip.slot;
+        let seen = self.pinned.take().filter(|p| p.slot == slot);
         let (own, intersection) = match seen {
             Some(pinned) => (pinned.own, pinned.intersection),
             None => match self.meet() {
@@ -910,24 +883,9 @@ impl PeerShadow {
             },
         };
 
-        let Some((era, size)) = era_and_size(arrived.wrapped) else {
-            return Not(LeftOut::Undecodable);
-        };
-        let header = if era == Era::Byron {
-            None
-        } else {
-            match dugite_serialization::decode_wire_wrapped_block_header(arrived.wrapped) {
-                Ok(header) => Some(header),
-                Err(_) => return Not(LeftOut::Undecodable),
-            }
-        };
-        let (id, slot, prev_hash) = match &header {
-            Some(h) => ((h.header_hash, era), h.slot, Some(h.prev_hash)),
-            None => ((arrived.tip.hash, era), arrived.tip.slot, arrived.prev_hash),
-        };
-        let Some(prev_hash) = prev_hash else {
-            return Not(LeftOut::Undecodable);
-        };
+        let era = arrived.era;
+        let id = (tip.hash, era);
+        let prev_hash = Hash32::from_bytes(arrived.facts.prev_hash);
 
         let Some(chain) = &mut self.chain else {
             return Not(LeftOut::NoState);
@@ -939,7 +897,7 @@ impl PeerShadow {
         let in_place = match parent.tip() {
             Some(tip) => prev_hash == tip.hash,
             // Byron's first header names the genesis.
-            None => header.is_none() || prev_hash == Hash32::ZERO,
+            None => arrived.header.is_none() || prev_hash == Hash32::ZERO,
         };
         if !in_place {
             return Not(LeftOut::OutOfPlace);
@@ -960,11 +918,11 @@ impl PeerShadow {
             }
         }
 
-        let Some(header) = header else {
+        let Some(header) = &arrived.header else {
             if let Some(due) = due.filter(|due| *due != Era::Byron) {
                 return self.refuse(slot, id, wrong_era(slot, due, Era::Byron));
             }
-            chain.follow_byron(&own.clock, arrived.tip);
+            chain.follow_byron(&own.clock, tip);
             return Not(LeftOut::Byron);
         };
         let prepared = prepare(
@@ -974,9 +932,9 @@ impl PeerShadow {
             &self.consensus,
             &from,
             &Arrived {
-                header: &header,
+                header,
                 era,
-                size,
+                size: arrived.size,
             },
         );
         let entropy = extra_entropy(&own.clock, &own.views, intersection, parent.mark(), slot);
@@ -986,7 +944,7 @@ impl PeerShadow {
             Prepared::OlderEra => Not(LeftOut::OlderEra),
             Prepared::Check(check) => Outcome::Check(id, slot, check),
         };
-        chain.follow(&own.clock, era, entropy, &header);
+        chain.follow(&own.clock, era, entropy, header);
         outcome
     }
 

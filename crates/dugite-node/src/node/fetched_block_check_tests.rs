@@ -194,10 +194,7 @@ mod every_era {
     use super::super::connection_lifecycle::{
         decode_fetched_block, select_fetch_runs, ExpectedBlocks, PendingHeader,
     };
-    use super::super::sync::{
-        extract_hash_from_header, extract_header_fetch_info,
-        extract_slot_block_no_from_wrapped_header,
-    };
+    use super::super::wire_header::WireHeader;
     use dugite_network::protocol::chainsync::server::extract_header_for_chainsync;
     use dugite_primitives::block::Block;
     use dugite_primitives::era::Era;
@@ -277,15 +274,13 @@ mod every_era {
 
     /// What the ChainSync client keeps of a header.
     fn pending(header_cbor: Vec<u8>) -> PendingHeader {
-        let (slot, _) = extract_slot_block_no_from_wrapped_header(&header_cbor, BYRON_EPOCH_SLOTS)
-            .expect("the client reads the slot");
-        let (body_size, prev_hash) = extract_header_fetch_info(&header_cbor);
+        let read = WireHeader::read(&header_cbor, BYRON_EPOCH_SLOTS).expect("the client reads it");
         PendingHeader {
-            slot,
-            hash: extract_hash_from_header(&header_cbor),
+            slot: read.facts.slot,
+            hash: read.facts.hash,
             header_cbor,
-            body_size,
-            prev_hash,
+            body_size: read.body_size(),
+            prev_hash: Some(read.facts.prev_hash),
             block_no: None,
             is_ebb: false,
         }
