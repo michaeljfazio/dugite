@@ -1199,6 +1199,46 @@ mod tests {
         }
     }
 
+    /// After a refused chain the selection goes on with the candidates of the block that
+    /// started it: they contain that block, and a stored chain without it is not looked
+    /// at (`chainSelectionForBlock` builds its candidates once, `Impl/ChainSel.hs`
+    /// L739-771, and `go` takes the next of them). Only a reprocess looks at all forks.
+    #[test]
+    fn after_a_refused_chain_only_those_with_the_added_block_are_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        // 1, then one fork of 2 and 3 and another of 12 and 13.
+        for (n, block_no, prev) in [
+            (1, 1, Hash32::ZERO),
+            (2, 2, h(1)),
+            (3, 3, h(2)),
+            (12, 2, h(1)),
+            (13, 3, h(12)),
+        ] {
+            let slot = SlotNo(u64::from(n) * 10);
+            db.add_block(h(n), slot, BlockNo(block_no), prev, fake_cbor(&h(n)))
+                .unwrap();
+        }
+        let tips = |trigger, invalid: Option<&HashSet<Hash32>>| {
+            let failed = FailedSwitch {
+                trigger,
+                ..Default::default()
+            };
+            let mut tips = candidate_tips(&db, &Candidates::After(failed), invalid);
+            tips.sort();
+            tips
+        };
+        // 1, 2, 3 came first and is the current chain, which a reprocess leaves out
+        // (`loePoints`, L388-399).
+        assert_eq!(db.get_tip_info().unwrap().1, h(3), "control");
+        assert_eq!(tips(None, None), [h(13)], "a reprocess");
+        assert_eq!(tips(Some(h(2)), None), [h(3)]);
+        assert_eq!(tips(Some(h(12)), None), [h(13)]);
+        let refused = HashSet::from([h(3)]);
+        assert_eq!(tips(Some(h(2)), Some(&refused)), [h(2)], "cut before it");
+    }
+
     // -----------------------------------------------------------------------
     // 1. AlreadyKnown: duplicate block
     // -----------------------------------------------------------------------
