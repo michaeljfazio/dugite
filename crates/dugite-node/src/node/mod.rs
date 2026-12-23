@@ -11960,6 +11960,8 @@ impl Node {
                 return Ok(());
             }
         };
+        // The mux takes no more handshake messages.
+        drop(hs_ch);
 
         // Spawn protocol tasks — each runs until the client disconnects
         // or an error occurs. The mux handle keeps the transport alive.
