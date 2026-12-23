@@ -395,7 +395,9 @@ struct Undo {
 #[derive(Clone)]
 pub struct HeaderHistory {
     current: HeaderState,
-    undo: imbl::Vector<Undo>,
+    /// Behind a pointer: the vector moves chunks of 64 records through the stack,
+    /// which took over 600 KiB of it in a debug build when it held the records.
+    undo: imbl::Vector<Arc<Undo>>,
 }
 
 /// The ledger state has one of these: its `Debug` must not print k records.
@@ -441,13 +443,13 @@ impl HeaderHistory {
         header: &BlockHeader,
     ) {
         let undo = self.current.follow(clock, era, extra_entropy, header);
-        self.undo.push_back(undo);
+        self.undo.push_back(Arc::new(undo));
     }
 
     /// Record the next header, of the Byron era.
     pub fn follow_byron(&mut self, clock: &HeaderClock, tip: HeaderTip) {
         let undo = self.current.follow_byron(clock, tip);
-        self.undo.push_back(undo);
+        self.undo.push_back(Arc::new(undo));
     }
 
     /// The `i`th state, the oldest first; the last is the current one.
@@ -641,10 +643,12 @@ impl HeaderHistory {
         match part {
             0 => self.current.nonces.evolving = wrong,
             1 => self.current.after_voting.blocks += 1,
-            2 => self.undo.back_mut().expect("a header").counter = None,
+            2 => Arc::make_mut(self.undo.back_mut().expect("a header")).counter = None,
             _ => {
                 at -= 5;
-                self.undo.get_mut(at).expect("a header").nonces.lab = wrong;
+                Arc::make_mut(self.undo.get_mut(at).expect("a header"))
+                    .nonces
+                    .lab = wrong;
             }
         }
         self.tip_at(at).expect("not Origin")
@@ -709,7 +713,7 @@ impl LedgerState {
         let undo = h
             .current
             .advance(&clock, tip, Nonces::of(&self.consensus), counter);
-        h.undo.push_back(undo);
+        h.undo.push_back(Arc::new(undo));
         // As `DiffSeq::push_bounded`: 0 is a ledger without its genesis terms.
         while self.security_param > 0 && h.undo.len() as u64 > self.security_param {
             h.undo.pop_front();

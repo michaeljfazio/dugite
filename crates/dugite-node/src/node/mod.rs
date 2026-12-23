@@ -4847,7 +4847,8 @@ impl Node {
     /// the reason and saves nothing.
     pub async fn run(&mut self) -> Result<()> {
         use futures::FutureExt;
-        let ran = std::panic::AssertUnwindSafe(self.run_until_stopped())
+        // Boxed: this future is large, and every caller would hold it on its stack.
+        let ran = std::panic::AssertUnwindSafe(Box::pin(self.run_until_stopped()))
             .catch_unwind()
             .await;
         match (ran, self.ledger_halted()) {
