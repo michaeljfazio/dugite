@@ -354,6 +354,16 @@ impl UtxoSet {
         self.utxos.get(input).cloned()
     }
 
+    /// The inputs the address index has for `address`, copied; no output is read. See
+    /// [`UtxoStore::inputs_at_address`].
+    pub fn inputs_at_address(&self, address: &Address) -> Vec<TransactionInput> {
+        self.assert_present();
+        if let Some(ref store) = self.store {
+            return store.inputs_at_address(address);
+        }
+        self.address_index.get(address).cloned().unwrap_or_default()
+    }
+
     /// List every `(input, output)` pair whose output address matches
     /// `addr`. Issue #672 — `QueryService.SearchUtxos` follow-up.
     ///

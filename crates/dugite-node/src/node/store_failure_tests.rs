@@ -271,6 +271,68 @@ fn a_failed_read_for_a_client_stops_a_running_node() {
     });
 }
 
+/// The other two UTxO queries, by address and for the whole set: each is answered from a read
+/// view of the store after the ledger's lock is released, and its failed read stops the node
+/// like one of the store itself.
+#[test]
+fn a_failed_read_in_any_utxo_query_stops_a_running_node() {
+    for (whole, operation) in [(false, "lookup get"), (true, "scan range")] {
+        with_hang_guard("a_failed_read_in_any_utxo_query", move || async move {
+            let mut storage = lsm();
+            storage.utxo.block_cache_size_mb = 0;
+            let mut h = Harness::new_with(PV, 40, storage).await;
+            let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+            add_output(&h, 1).await;
+            h.node.save_ledger_snapshot().await;
+            let path = h.dir.path().join("topology.json");
+            std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).unwrap();
+            h.node.topology = crate::topology::Topology::load(&path).unwrap();
+            h.node.topology_path = path;
+            let (clock, _) = counted_clock(&h, tip + 1, 1_000_000).await;
+            h.node.slot_clock_now_for_test = Some(clock);
+            let socket = h.node.socket_path.clone();
+            let active = active(&h);
+            let client = tokio::spawn(async move {
+                let mut client = loop {
+                    match dugite_network::N2CClient::connect(&socket, 42).await {
+                        Ok(client) => break client,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                };
+                client.acquire().await.expect("acquire");
+                let addresses = [out(&key(), 1).address.to_bytes()].into();
+                for failing in [false, true] {
+                    if failing {
+                        empty_the_run_files(&active);
+                    }
+                    let answer = if whole {
+                        client.query_utxo_whole().await
+                    } else {
+                        client.query_utxo_by_addresses(&addresses).await
+                    };
+                    if failing {
+                        assert!(
+                            answer.is_err(),
+                            "whole {whole}: an answer without the output"
+                        );
+                    } else {
+                        let (answer, id) = (answer.expect("answer"), input(1).transaction_id);
+                        let found = answer.windows(32).any(|w| w == id.as_bytes());
+                        assert!(found, "control: the output is in the answer");
+                    }
+                }
+            });
+            let stopped = tokio::time::timeout(Duration::from_secs(60), h.node.run()).await;
+            let asked = tokio::time::timeout(Duration::from_secs(20), client).await;
+            asked.expect("the session ends").expect("no panic");
+            let e = stopped.expect("the node goes on").expect_err("an error");
+            let e = e.to_string();
+            let reason = format!("UTxO store {operation} failed");
+            assert!(e.contains(&reason), "whole {whole}: {e}");
+        });
+    }
+}
+
 /// The reason `run` returns names the cause and its remedy, and a later halt
 /// does not replace it.
 #[tokio::test(flavor = "multi_thread")]

@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use tempfile::TempDir;
 
@@ -49,7 +49,99 @@ pub struct UtxoStoreFailure {
     pub out_of_file_handles: bool,
 }
 
-type FailureHook = Box<dyn Fn(&UtxoStoreFailure) + Send + Sync>;
+type FailureHook = Arc<dyn Fn(&UtxoStoreFailure) + Send + Sync>;
+
+/// The first failure of a store and who is told about it: one for the store and all its
+/// read views, so a read that fails in a view stops the store and the node as well.
+#[derive(Default)]
+struct Failures {
+    first: OnceLock<UtxoStoreFailure>,
+    /// Locked while `first` is set and while the hook is, so that a hook is told exactly
+    /// once whichever comes first. Not held while the hook runs.
+    hook: parking_lot::Mutex<Option<FailureHook>>,
+}
+
+impl Failures {
+    fn on_failure(&self, hook: FailureHook) {
+        let failure = {
+            let mut slot = self.hook.lock();
+            *slot = Some(hook.clone());
+            self.first.get()
+        };
+        if let Some(failure) = failure {
+            hook(failure);
+        }
+    }
+
+    /// Note that `operation` failed, and return the first failure.
+    fn failed(&self, operation: &'static str, e: &dugite_lsm::Error) -> UtxoStoreFailure {
+        self.note(UtxoStoreFailure {
+            operation,
+            error: e.to_string(),
+            disk_full: e.is_disk_full(),
+            out_of_file_handles: e.is_out_of_file_handles(),
+        })
+    }
+
+    /// Keep `failure` if it is the first one, tell the hook, and return the
+    /// first one.
+    fn note(&self, failure: UtxoStoreFailure) -> UtxoStoreFailure {
+        let mut first = false;
+        let (failure, hook) = {
+            let hook = self.hook.lock();
+            let failure = self.first.get_or_init(|| {
+                first = true;
+                failure
+            });
+            (failure, hook.clone())
+        };
+        if let (true, Some(hook)) = (first, hook) {
+            hook(failure);
+        }
+        failure.clone()
+    }
+
+    fn assert_usable(&self) {
+        if let Some(failure) = self.first.get() {
+            panic!("FATAL: the UTxO store is not used after a failure: {failure}");
+        }
+    }
+
+    /// The value of a tree operation, or a panic. See "Failures" at [`UtxoStore`].
+    fn or_stop<T>(&self, operation: &'static str, result: Result<T, dugite_lsm::Error>) -> T {
+        result.unwrap_or_else(|e| {
+            self.failed(operation, &e);
+            panic!("FATAL: UtxoStore {operation} failed: {e}");
+        })
+    }
+
+    /// The entry of the store is unreadable: a panic, as for a failed read.
+    fn stop_undecodable(&self, operation: &'static str, error: String) -> ! {
+        self.note(UtxoStoreFailure {
+            operation,
+            error: error.clone(),
+            disk_full: false,
+            out_of_file_handles: false,
+        });
+        panic!("FATAL: UtxoStore {operation} failed: {error}");
+    }
+
+    /// The output stored for `input`, or a panic.
+    fn decode_or_stop(
+        &self,
+        operation: &'static str,
+        input: &TransactionInput,
+        value: &Value,
+    ) -> TransactionOutput {
+        decode_value(value).unwrap_or_else(|e| {
+            let (tx, index) = (&input.transaction_id, input.index);
+            self.stop_undecodable(
+                operation,
+                format!("the stored output {tx}#{index} does not decode: {e}"),
+            )
+        })
+    }
+}
 
 /// LSM-tree backed UTxO set.
 ///
@@ -82,10 +174,8 @@ pub struct UtxoStore {
     address_index: HashMap<Address, HashSet<TransactionInput>>,
     /// When false, address index operations are skipped (for fast replay).
     indexing_enabled: bool,
-    /// The first failure.
-    failure: OnceLock<UtxoStoreFailure>,
-    /// Told about the first failure.
-    failure_hook: Option<FailureHook>,
+    /// The first failure, of the store or of one of its views.
+    failures: Arc<Failures>,
     /// Owned temporary directory for test-only stores created via `new_temp()`.
     /// Holding this here ensures the directory is cleaned up when the store is
     /// dropped, rather than being leaked via `std::mem::forget`.
@@ -98,31 +188,33 @@ pub struct UtxoStore {
 /// Blocks applied to the store afterwards do not change it, and it never waits
 /// for them, not even for a compaction. Like the store, it panics on a read
 /// error, and on an entry that does not decode, rather than answer that an
-/// output does not exist.
-pub struct UtxoReadView(ReadView);
+/// output does not exist. Such a failure is the store's: it is kept, the hook is
+/// told, and neither the store nor any view of it is used again.
+pub struct UtxoReadView {
+    view: ReadView,
+    failures: Arc<Failures>,
+}
 
 impl UtxoLookup for UtxoReadView {
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
-        match self.0.get(&encode_key(input)) {
-            Ok(value) => value.map(|value| {
-                decode_value(&value).unwrap_or_else(|e| {
-                    let (tx, index) = (&input.transaction_id, input.index);
-                    panic!("FATAL: the stored output {tx}#{index} does not decode: {e}")
-                })
-            }),
-            Err(e) => panic!("FATAL: UtxoReadView lookup failed: {e}"),
-        }
+        let value = self.view().get(&encode_key(input));
+        self.failures
+            .or_stop("lookup get", value)
+            .map(|value| self.failures.decode_or_stop("lookup", input, &value))
     }
 
     fn contains(&self, input: &TransactionInput) -> bool {
-        match self.0.get(&encode_key(input)) {
-            Ok(value) => value.is_some(),
-            Err(e) => panic!("FATAL: UtxoReadView contains failed: {e}"),
-        }
+        let value = self.view().get(&encode_key(input));
+        self.failures.or_stop("contains get", value).is_some()
     }
 }
 
 impl UtxoReadView {
+    fn view(&self) -> &ReadView {
+        self.failures.assert_usable();
+        &self.view
+    }
+
     /// Every entry of the view, in ascending order of `(transaction id, index)`: the key
     /// is the id followed by the index in big-endian, so the store's key order is the
     /// order of `TxIn`.
@@ -144,21 +236,18 @@ impl UtxoReadView {
         for prefix in 0u8..=255 {
             from[0] = prefix;
             to[0] = prefix;
-            let entries = match self.0.range(&Key::from(&from[..]), &Key::from(&to[..])) {
-                Ok(entries) => entries,
-                Err(e) => panic!("FATAL: UtxoReadView scan failed: {e}"),
-            };
+            let entries = self
+                .view()
+                .range(&Key::from(&from[..]), &Key::from(&to[..]));
+            let entries = self.failures.or_stop("scan range", entries);
             for (key, value) in entries {
                 let Some(input) = decode_key(&key) else {
-                    panic!(
-                        "FATAL: UtxoReadView scan: a stored key has {} bytes",
-                        key.as_ref().len()
+                    self.failures.stop_undecodable(
+                        "scan",
+                        format!("a stored key has {} bytes", key.as_ref().len()),
                     )
                 };
-                let output = decode_value(&value).unwrap_or_else(|e| {
-                    let (tx, index) = (&input.transaction_id, input.index);
-                    panic!("FATAL: the stored output {tx}#{index} does not decode: {e}")
-                });
+                let output = self.failures.decode_or_stop("scan", &input, &value);
                 if !f(input, output) {
                     return;
                 }
@@ -248,8 +337,7 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
-            failure: OnceLock::new(),
-            failure_hook: None,
+            failures: Default::default(),
             #[cfg(test)]
             _temp_dir: None,
         }
@@ -438,8 +526,7 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
-            failure: OnceLock::new(),
-            failure_hook: None,
+            failures: Default::default(),
             _temp_dir: Some(dir),
         })
     }
@@ -447,92 +534,39 @@ impl UtxoStore {
     /// Call `hook` at the first failure, on the thread that meets it, or now
     /// when there has been one.
     pub fn on_failure(&mut self, hook: impl Fn(&UtxoStoreFailure) + Send + Sync + 'static) {
-        if let Some(failure) = self.failure.get() {
-            hook(failure);
-        }
-        self.failure_hook = Some(Box::new(hook));
+        self.failures.on_failure(Arc::new(hook));
     }
 
     /// The first failure, after which the store is not used again.
     pub fn failure(&self) -> Option<&UtxoStoreFailure> {
-        self.failure.get()
-    }
-
-    /// Note that `operation` failed, and return the first failure.
-    fn failed(&self, operation: &'static str, e: &dugite_lsm::Error) -> UtxoStoreFailure {
-        self.note(UtxoStoreFailure {
-            operation,
-            error: e.to_string(),
-            disk_full: e.is_disk_full(),
-            out_of_file_handles: e.is_out_of_file_handles(),
-        })
-    }
-
-    /// Keep `failure` if it is the first one, tell the hook, and return the
-    /// first one.
-    fn note(&self, failure: UtxoStoreFailure) -> UtxoStoreFailure {
-        let mut first = false;
-        let failure = self.failure.get_or_init(|| {
-            first = true;
-            failure
-        });
-        if let (true, Some(hook)) = (first, &self.failure_hook) {
-            hook(failure);
-        }
-        failure.clone()
+        self.failures.first.get()
     }
 
     /// The tree, for an operation that has no error in its result.
     fn tree(&self) -> &LsmTree {
-        self.assert_usable();
+        self.failures.assert_usable();
         &self.tree
     }
 
     /// See [`Self::tree`].
     fn tree_mut(&mut self) -> &mut LsmTree {
-        self.assert_usable();
+        self.failures.assert_usable();
         &mut self.tree
     }
 
-    fn assert_usable(&self) {
-        if let Some(failure) = self.failure.get() {
-            panic!("FATAL: the UTxO store is not used after a failure: {failure}");
-        }
-    }
-
-    /// The value of a tree operation, or a panic. See "Failures" above.
+    /// See [`Failures::or_stop`].
     fn or_stop<T>(&self, operation: &'static str, result: Result<T, dugite_lsm::Error>) -> T {
-        result.unwrap_or_else(|e| {
-            self.failed(operation, &e);
-            panic!("FATAL: UtxoStore {operation} failed: {e}");
-        })
+        self.failures.or_stop(operation, result)
     }
 
-    /// The entry of the store is unreadable: a panic, as for a failed read.
-    fn stop_undecodable(&self, operation: &'static str, error: String) -> ! {
-        self.note(UtxoStoreFailure {
-            operation,
-            error: error.clone(),
-            disk_full: false,
-            out_of_file_handles: false,
-        });
-        panic!("FATAL: UtxoStore {operation} failed: {error}");
-    }
-
-    /// The output stored for `input`, or a panic.
+    /// See [`Failures::decode_or_stop`].
     fn decode_or_stop(
         &self,
         operation: &'static str,
         input: &TransactionInput,
         value: &Value,
     ) -> TransactionOutput {
-        decode_value(value).unwrap_or_else(|e| {
-            let (tx, index) = (&input.transaction_id, input.index);
-            self.stop_undecodable(
-                operation,
-                format!("the stored output {tx}#{index} does not decode: {e}"),
-            )
-        })
+        self.failures.decode_or_stop(operation, input, value)
     }
 
     /// Number of UTxO entries.
@@ -596,7 +630,20 @@ impl UtxoStore {
     /// The set as it is now, to read while blocks are applied to the store.
     /// Nothing is copied.
     pub fn read_view(&self) -> UtxoReadView {
-        UtxoReadView(self.or_stop("read view", self.tree().read_view()))
+        UtxoReadView {
+            view: self.or_stop("read view", self.tree().read_view()),
+            failures: self.failures.clone(),
+        }
+    }
+
+    /// The inputs the address index has for `address`, copied; no output is read. Empty
+    /// when indexing is off. For a reader that takes these and a [`Self::read_view`]
+    /// under one lock and reads the outputs from the view after releasing it.
+    pub fn inputs_at_address(&self, address: &Address) -> Vec<TransactionInput> {
+        self.address_index
+            .get(address)
+            .map(|inputs| inputs.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// List every `(input, output)` pair whose output address matches `addr`.
@@ -974,7 +1021,7 @@ impl UtxoStore {
             let entries = self.or_stop("scan_all range", self.tree().range(&from, &to));
             for (key, value) in entries {
                 let Some(input) = decode_key(&key) else {
-                    self.stop_undecodable(
+                    self.failures.stop_undecodable(
                         "scan",
                         format!("a stored key has {} bytes", key.as_ref().len()),
                     )
@@ -1040,7 +1087,7 @@ impl UtxoStore {
         self.check_usable()?;
         self.tree
             .save_snapshot(name, label)
-            .map_err(|e| self.failed("snapshot", &e))?;
+            .map_err(|e| self.failures.failed("snapshot", &e))?;
         debug!("UTxO store snapshot saved: {name} ({label})");
         Ok(())
     }
@@ -1066,12 +1113,14 @@ impl UtxoStore {
     /// failure of the store, as for [`Self::save_snapshot_labeled`].
     pub fn flush(&mut self) -> Result<(), UtxoStoreError> {
         self.check_usable()?;
-        self.tree.flush().map_err(|e| self.failed("flush", &e))?;
+        self.tree
+            .flush()
+            .map_err(|e| self.failures.failed("flush", &e))?;
         Ok(())
     }
 
     fn check_usable(&self) -> Result<(), UtxoStoreError> {
-        match self.failure.get() {
+        match self.failures.first.get() {
             Some(failure) => Err(failure.clone().into()),
             None => Ok(()),
         }
@@ -1100,7 +1149,7 @@ impl UtxoStore {
         self.check_usable()?;
         if let Err(e) = self.tree.restore_from_snapshot(name) {
             return Err(if self.tree.is_restoring() {
-                self.failed("restore", &e).into()
+                self.failures.failed("restore", &e).into()
             } else {
                 e.into()
             });
@@ -1445,7 +1494,10 @@ mod tests {
 
             // A step of an open store that failed for it, such as a restore.
             let error = std::io::Error::from_raw_os_error(code).into();
-            let failed = UtxoStore::new_temp().unwrap().failed("restore", &error);
+            let failed = UtxoStore::new_temp()
+                .unwrap()
+                .failures
+                .failed("restore", &error);
             let e = UtxoStoreError::from(failed);
             assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
         }
@@ -2329,6 +2381,21 @@ mod tests {
             assert!(store.save_snapshot("s").is_err(), "{operation}");
         }
 
+        // The same for a view of the store, and the store stops with it.
+        type Read = fn(&UtxoReadView, &TransactionInput);
+        let reads: [(&str, Read); 2] = [
+            ("lookup", |v, bad| drop(v.lookup(bad))),
+            ("scan", |v, _| v.scan_while(|_, _| true)),
+        ];
+        for (operation, read) in reads {
+            let (store, healthy) = store_with_raw_entry(&encode_key(&bad), garbage);
+            let view = store.read_view();
+            assert!(view.lookup(&healthy).is_some(), "control");
+            let used = catch_unwind(AssertUnwindSafe(|| read(&view, &bad)));
+            assert!(used.is_err(), "view: {operation}");
+            assert_eq!(store.failure().expect("kept").operation, operation);
+        }
+
         let (store, _) = store_with_raw_entry(&Key::from([0x22, 1, 2]), garbage);
         let scan = catch_unwind(AssertUnwindSafe(|| store.scan_all(|_, _| ())));
         assert!(scan.is_err());
@@ -2541,6 +2608,39 @@ mod tests {
         assert_eq!(told.lock().len(), 2);
     }
 
+    /// A read that fails in a view is the store's failure: the hook is told once, also one
+    /// that was set after the view was taken, and neither the store nor another view of it is
+    /// read again.
+    #[test]
+    fn test_a_read_error_in_a_view_stops_the_store() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        type Read = fn(&UtxoReadView, &TransactionInput);
+        let reads: [(&str, Read); 3] = [
+            ("lookup get", |v, input| drop(v.lookup(input))),
+            ("contains get", |v, input| _ = v.contains(input)),
+            ("scan range", |v, _| v.scan_while(|_, _| true)),
+        ];
+        for (operation, read) in reads {
+            let (mut store, input, _dir) = make_store_with_corrupt_entry();
+            let (view, other) = (store.read_view(), store.read_view());
+            let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let t = told.clone();
+            store.on_failure(move |f| t.lock().push(f.clone()));
+
+            assert!(catch_unwind(AssertUnwindSafe(|| read(&view, &input))).is_err());
+            let first = store.failure().expect("kept").clone();
+            assert_eq!(first.operation, operation);
+            assert_eq!(*told.lock(), std::slice::from_ref(&first));
+
+            // Not in the store, so a read of it would answer without an error.
+            let absent = make_input(9, 0);
+            assert!(catch_unwind(AssertUnwindSafe(|| store.lookup(&absent))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| other.lookup(&absent))).is_err());
+            assert!(store.save_snapshot("s").is_err());
+            assert_eq!(told.lock().len(), 1, "told once");
+        }
+    }
+
     /// A read that fails is such a failure too, and the cause is recognised.
     #[test]
     fn test_a_read_error_is_kept_with_its_cause() {
@@ -2551,7 +2651,9 @@ mod tests {
 
         let cause = |code: i32| {
             let store = UtxoStore::new_temp().unwrap();
-            let f = store.failed("flush", &std::io::Error::from_raw_os_error(code).into());
+            let f = store
+                .failures
+                .failed("flush", &std::io::Error::from_raw_os_error(code).into());
             (f.disk_full, f.out_of_file_handles)
         };
         #[cfg(unix)]
