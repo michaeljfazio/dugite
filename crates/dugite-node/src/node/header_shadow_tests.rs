@@ -543,8 +543,7 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
                 let (_stop, stopped) = tokio::sync::watch::channel(false);
                 h.node.replay_ledger_from_storage(stopped).await;
             }
-            // With `DUGITE_TRUSTED_CATCHUP` the startup replay and the bridge look
-            // at these two alone.
+            // These two alone, for the reason they give.
             StoredBlockNumber | StoredWrongEra => {
                 use dugite_ledger::state::LedgerError;
                 let error = if path == StoredBlockNumber {

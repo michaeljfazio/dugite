@@ -205,9 +205,13 @@ async fn fork_replay_with_an_unusable_ledger_seq_rejects_the_bad_block_and_keeps
 
 /// The snapshot slow path of a rollback adopts a snapshot and replays the
 /// stored chain to the target. The stored copy of the first block after the
-/// snapshot is replaced by `corrupt(bytes)` (same hash), the seq is made
-/// unusable, and a rollback to that block is attempted.
-async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Harness, bool) {
+/// snapshot is replaced by `corrupt(bytes)` (same hash), in the ImmutableDB if
+/// `immutable` says so, the seq is made unusable, and a rollback to that block is
+/// attempted. Returns the two blocks, too: the snapshot's and the replaced one.
+async fn slow_path_rollback_over(
+    immutable: bool,
+    corrupt: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> (Harness, bool, [(u64, dugite_primitives::hash::Hash32); 2]) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let a = h.bootstrap(Era::Conway, PV).await;
     h.node.save_ledger_snapshot().await;
@@ -227,14 +231,22 @@ async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Har
         // extends it and is the stored successor the replay reads.
         db.rollback_to_point(&point(a)).unwrap();
         db.remove_volatile_blocks_durable(&[x1.1]).unwrap();
-        db.add_block(
-            x1.1,
-            block.slot(),
-            block.block_number(),
-            *block.prev_hash(),
-            bad,
-        )
-        .unwrap();
+        let (slot, number) = (block.slot(), block.block_number());
+        if immutable {
+            let a_bytes = db.get_block(&a.1).unwrap().expect("a stored");
+            let (a_slot, a_number) = db.get_volatile_block_meta(&a.1).expect("a volatile");
+            db.put_blocks_batch(&[
+                (a_slot, &a.1, a_number, &a_bytes, false),
+                (slot, &x1.1, number, &bad, false),
+            ])
+            .unwrap();
+            // The copy takes them out of the VolatileDB.
+            db.remove_volatile_blocks_durable(&[a.1]).unwrap();
+            assert!(db.get_volatile_block_meta(&x1.1).is_none(), "control");
+        } else {
+            db.add_block(x1.1, slot, number, *block.prev_hash(), bad)
+                .unwrap();
+        }
     }
     // Anchored on a point that is on no chain here: it can reconstruct neither
     // the rollback target nor the snapshot tip the ledger will be put at.
@@ -247,7 +259,7 @@ async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Har
     )
     .await;
     let ok = h.node.handle_ledger_rollback(&point(x1)).await;
-    (h, ok)
+    (h, ok, [a, x1])
 }
 
 /// The replay after the snapshot adoption stops short without a partial apply
@@ -256,7 +268,8 @@ async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Har
 /// reports failure and the node keeps running.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_rollback_that_stops_short_reanchors_the_seq() {
-    let (h, ok) = slow_path_rollback_over(|bytes| bytes[..bytes.len() / 2].to_vec()).await;
+    let (h, ok, _) =
+        slow_path_rollback_over(false, |bytes| bytes[..bytes.len() / 2].to_vec()).await;
     assert!(!ok, "the rollback did not reach its target");
     assert!(
         h.node.ledger_halted().is_none(),
@@ -265,16 +278,34 @@ async fn snapshot_rollback_that_stops_short_reanchors_the_seq() {
     assert_seq_usable(&h).await;
 }
 
-/// A stored block that fails its `ApplyOnly` apply after the snapshot replaced
-/// the ledger leaves a partially applied ledger with no undo: the node halts
-/// (the next start recovers from a snapshot) instead of carrying on.
+/// A block of the ImmutableDB that fails its `ApplyOnly` apply after the snapshot
+/// replaced the ledger leaves a partially applied ledger with no undo: the node
+/// halts (the next start recovers from a snapshot) instead of carrying on.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_rollback_that_fails_to_apply_a_stored_block_halts_the_ledger() {
     // A Babbage era tag on a Conway ledger: it decodes, and the apply refuses it.
-    let (h, ok) = slow_path_rollback_over(|bytes| super::era_tag_tests::retag(bytes, 6)).await;
+    let retag = |bytes: &[u8]| super::era_tag_tests::retag(bytes, 6);
+    let (h, ok, _) = slow_path_rollback_over(true, retag).await;
     assert!(!ok);
+    let halted = h.node.ledger_halted().unwrap_or_default();
     assert!(
-        h.node.ledger_halted().is_some(),
-        "a failed apply during the replay halts the ledger"
+        halted.contains("A block of the ImmutableDB"),
+        "a failed apply during the replay halts the ledger: {halted:?}"
     );
+}
+
+/// The same block in the VolatileDB is judged, as every block nobody is known to have
+/// judged: it is refused before anything of it is applied, so there is nothing to halt
+/// for. The ledger and the selection stay at its parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_rollback_refuses_a_volatile_block_the_ledger_does_not_accept() {
+    let retag = |bytes: &[u8]| super::era_tag_tests::retag(bytes, 6);
+    let (h, ok, [a, x1]) = slow_path_rollback_over(false, retag).await;
+    assert!(!ok);
+    assert!(h.node.ledger_halted().is_none(), "nothing was half applied");
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert_eq!(h.chain_db_tip_point().await, point(a), "one chain again");
+    let stored = h.node.chain_db.read().await.get_volatile_block_meta(&x1.1);
+    assert!(stored.is_none(), "the wrong copy is gone");
+    assert_seq_usable(&h).await;
 }

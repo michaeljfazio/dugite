@@ -470,16 +470,17 @@ async fn a_failure_while_the_store_is_opened_names_the_remedy() {
     assert_start_names_the_remedy(crash.image.path());
 }
 
-/// The size probe reads a store without labels before the ledger is chosen. A
-/// value there that does not decode is named in the same way.
+/// A store without labels is wiped, not read: a value in it that does not decode is
+/// not in the way of the start from genesis.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failure_in_the_size_probe_names_the_remedy() {
-    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+async fn what_an_unlabelled_store_holds_does_not_stop_the_start() {
     let crash = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
     let (key, garbage) = undecodable();
     store_of(crash.image.path()).insert(&key, &garbage).unwrap();
-    let _probe = super::tests_store_probe::LoweredProbe::to(0);
-    assert_start_names_the_remedy(crash.image.path());
+    let node = build_node(crash.image.path(), lsm());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    assert_eq!(node.ledger_halted(), None);
+    assert!(sorted_utxo(&node).await.is_empty());
 }
 
 /// A start restores the snapshot saved with the ledger snapshot before it reads

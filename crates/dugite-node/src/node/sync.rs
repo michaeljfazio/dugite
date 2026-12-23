@@ -30,10 +30,86 @@ use super::Node;
 
 #[cfg(test)]
 tokio::task_local! {
-    /// A test's `DUGITE_REPLAY_LIMIT`, scoped to the task that replays.
-    pub(crate) static REPLAY_LIMIT_FOR_TEST: u64;
     /// Called for every block of a startup replay, with the source of the block.
     pub(crate) static REPLAY_STEP_FOR_TEST: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+    /// For a test of the replay's own snapshots, scoped to the task that replays:
+    /// one is due after every block, and this is called with its slot once it is
+    /// saved.
+    pub(crate) static AFTER_REPLAY_SNAPSHOT_FOR_TEST: std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+}
+
+/// How often the startup replay saves a ledger snapshot while it is on blocks of
+/// the ImmutableDB.
+///
+/// cardano-node saves none before its replay is over. A replay from genesis takes
+/// hours to days, though, and a node killed in it would begin again each time.
+/// A save holds the replay up for as long as it takes to write (up to minutes on a
+/// large ledger), so it is rare. What the replay computes does not depend on it.
+const REPLAY_SNAPSHOT_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// The snapshots the startup replay saves on its way ([`REPLAY_SNAPSHOT_EVERY`]).
+struct ReplaySnapshots {
+    every: std::time::Duration,
+    last: std::time::Instant,
+    /// The tip slot of the last one saved.
+    previous: Option<u64>,
+    #[cfg(test)]
+    after_save: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+impl ReplaySnapshots {
+    fn new() -> Self {
+        let every = REPLAY_SNAPSHOT_EVERY;
+        #[cfg(test)]
+        let after_save = AFTER_REPLAY_SNAPSHOT_FOR_TEST.try_with(Clone::clone).ok();
+        #[cfg(test)]
+        let every = after_save.as_ref().map_or(every, |_| Default::default());
+        Self {
+            #[cfg(test)]
+            after_save,
+            every,
+            last: std::time::Instant::now(),
+            previous: None,
+        }
+    }
+
+    /// Save `ls` if it is time. Its tip has to be a block of the ImmutableDB: such a
+    /// snapshot is a start point, whatever the depth of the block. This one and the
+    /// one before it are kept, and what is older than both goes. A failure is logged;
+    /// one of the UTxO store has halted the node as well.
+    fn save_if_due(
+        &mut self,
+        ls: &mut dugite_ledger::LedgerState,
+        database_path: &std::path::Path,
+    ) {
+        if self.last.elapsed() < self.every {
+            return;
+        }
+        match super::epoch::save_snapshot_files(ls, database_path) {
+            Ok(path) => {
+                info!(
+                    snapshot = %path.display(),
+                    "Replay: ledger snapshot saved; an interrupted replay goes on from here"
+                );
+                if let Some(floor) = self.previous {
+                    // Both are at or below the ImmutableDB tip, and everything
+                    // newer stays, so a chain switch at the start has what it needs.
+                    let keep = super::start_point::Keep {
+                        floor,
+                        at_the_immutable_tip: Vec::new(),
+                    };
+                    super::start_point::prune_snapshots(database_path, Some(&keep), 2);
+                }
+                self.previous = ls.tip.point.slot().map(|s| s.0);
+                #[cfg(test)]
+                if let (Some(after_save), Some(slot)) = (&self.after_save, self.previous) {
+                    after_save(slot);
+                }
+            }
+            Err(e) => error!("Failed to save a ledger snapshot during the replay: {e}"),
+        }
+        self.last = std::time::Instant::now();
+    }
 }
 
 // ─── Genesis block validation (free function, used by tests) ─────────────────
@@ -240,12 +316,12 @@ impl ChunkReplayHalt {
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
             ChunkReplayHalt::ApplyFailed { .. } => {
-                "No ledger snapshot was written. The ledger snapshot and the stored chain \
+                "The state it stopped at was not saved. The ledger snapshot and the stored chain \
                  disagree, or a stored block is damaged: re-import the database with \
                  `dugite-node mithril-import`, or restore it from a good copy."
             }
             ChunkReplayHalt::StartNotFound { .. } => {
-                "No ledger snapshot was written. The ledger snapshot is not on the chain the \
+                "The state it stopped at was not saved. The ledger snapshot is not on the chain the \
                  ImmutableDB holds: re-import the database with `dugite-node mithril-import`, \
                  or restore it from a good copy."
             }
@@ -511,17 +587,14 @@ impl Node {
         Box::pin(self.handle_ledger_rollback_boxed(rollback_point))
     }
 
-    /// As [`Self::handle_ledger_rollback`], and logs when the target was not
-    /// reached. Callers that cannot act on the result use this rather than
-    /// discarding it.
-    pub(crate) async fn rollback_ledger_logged(&self, rollback_point: &Point, context: &str) {
-        if !self.handle_ledger_rollback(rollback_point).await {
-            warn!(
-                context,
-                target = ?rollback_point,
-                "Ledger rollback did not reach its target: the ledger and the selected \
-                 chain may disagree"
-            );
+    /// As [`Self::handle_ledger_rollback`], for callers that cannot act on the result.
+    /// When the target was not reached, the selected chain is cut back to where the
+    /// ledger is and the stored blocks are selected again, or the node halts.
+    pub(crate) async fn rollback_ledger_and_settle(&self, rollback_point: &Point) {
+        if !self.handle_ledger_rollback(rollback_point).await
+            && self.settle_after_a_failed_rollback(rollback_point).await
+        {
+            self.reselect.request();
         }
     }
 
@@ -537,13 +610,15 @@ impl Node {
         //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
         //    lock does NOT give this: the rollback drops it several times.)
         //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->
-        //    `rollback_ledger_logged`) is the one other advancer, and it advances at most once.
-        //    It cannot add to the outer rollback's own advance: the outer reaches the bridge
-        //    only from the "target ahead of the ledger" branch of `handle_rollback_inner`, which
-        //    RETURNS the bridge's result before the revalidation pass (step 3) that advances.
-        //    So an outer that nests has run no pass, and the pair of them advance once. (The
-        //    sync window of step 3 is opened after that branch too, so the nested rollback's
-        //    window is not taken under the outer's: a window is not re-entrant.)
+        //    `rollback_ledger_and_settle`) is the one other advancer, and it advances at most
+        //    once. It cannot add to the outer rollback's own advance. The outer reaches the
+        //    bridge from two places of `handle_rollback_inner`: a target ahead of the ledger,
+        //    where it returns the bridge's result, and a restored snapshot below the target,
+        //    where it returns if the bridge did not get there. A bridge that nested refused a
+        //    block, so it did not get there. Both return before the revalidation pass (step 3)
+        //    that advances: an outer that nests has run no pass, and the pair of them advance
+        //    once. (The sync window of step 3 is opened after both too, so the nested
+        //    rollback's window is not taken under the outer's: a window is not re-entrant.)
         //  * the submit paths only read the generation.
         // A future `&self` apply path would break this invariant in release builds, where the
         // `debug_assert!` below is compiled out.
@@ -630,32 +705,6 @@ impl Node {
             let mut eh = self.era_history.write().await;
             super::epoch::reconcile_era_history(&mut eh, self.network_magic, ls);
         }
-    }
-
-    /// Mark an unpaired UTxO store paired once it and the ledger have both
-    /// reached the ChainDB tip.
-    ///
-    /// An unpaired store at startup is ahead of the ledger snapshot, at a
-    /// point on the stored chain: every block it applied was stored first.
-    /// Re-applying the chain from the ledger snapshot with `ApplyOnly`
-    /// re-inserts outputs it already holds and spends them again in the same
-    /// blocks, so once the replay passes the store's own position (the
-    /// ChainDB tip is at or after it) the two agree. Until then nothing may
-    /// label a store snapshot with the ledger tip.
-    ///
-    /// Not covered: a power loss that keeps store writes but loses the
-    /// ChainDB's, which leaves the store ahead of every stored block.
-    pub(crate) async fn pair_utxo_store_at_chain_tip(&self, chain_tip: &Point) {
-        let mut ls = self.ledger_state.write().await;
-        if ls.utxo.utxo_set.store_is_paired() || ls.tip.point != *chain_tip {
-            return;
-        }
-        ls.utxo.utxo_set.set_store_paired(true);
-        info!(
-            tip = %dugite_ledger::state::utxo_snapshot_label(chain_tip),
-            "UTxO store and ledger have both reached the ChainDB tip; the store \
-             holds the UTxO set at the ledger tip again"
-        );
     }
 
     /// Put the ledger, and the UTxO store with it, at the newest canonical
@@ -833,9 +882,8 @@ impl Node {
     /// `Storage/LedgerDB/Forker.hs` `validate` picks `ApplyVal` for a block not
     /// applied before). So VolatileDB blocks get the ledger rules in full here and
     /// ImmutableDB ones are re-applied, as the startup replay does (#1216).
-    /// An unpaired UTxO store may be ahead of the ledger and validating would
-    /// reject honest blocks; the startup replay makes the same exception, and
-    /// `DUGITE_TRUSTED_CATCHUP` opts out as it does on the other apply paths.
+    /// `DUGITE_TRUSTED_CATCHUP` does not change that: it is about blocks a peer
+    /// sends, and nothing says that a stored block was ever judged.
     ///
     /// The Praos header checks (VRF, KES, opcert, leader, block number, era
     /// tag) run first, per block, against the state of its parent
@@ -885,17 +933,6 @@ impl Node {
             },
         }
 
-        let trusted = std::env::var("DUGITE_TRUSTED_CATCHUP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let can_validate_volatile = !trusted
-            && self
-                .ledger_state
-                .read()
-                .await
-                .utxo
-                .utxo_set
-                .store_is_paired();
         let mut current_slot = ledger_slot;
         // Point cursor: a Byron EBB shares its slot with the first main block of
         // the epoch, so the walk must step by (slot, hash) — a slot-only step
@@ -909,7 +946,8 @@ impl Node {
         let mut seq_anchored = false;
         let mut rejected: Option<Rejected> = None;
 
-        while current_slot < rollback_slot {
+        // To the target itself: a Byron EBB and the main block after it share a slot.
+        while target.hash().is_some_and(|h| *h != current_hash) {
             let (next, volatile) = {
                 let db = self.chain_db.read().await;
                 let next = db.get_next_block_after_point(
@@ -935,11 +973,7 @@ impl Node {
             if next_slot.0 > rollback_slot {
                 break;
             }
-            let validate = can_validate_volatile && volatile;
-            // The header check reads nothing from the UTxO store, so it does not
-            // wait for the store to be paired: a store that is ahead of the
-            // ledger only makes the LEDGER rules unusable.
-            let check_header = !trusted && volatile;
+            let validate = volatile;
             // ApplyOnly never reads the witness set, so it decodes minimally;
             // ValidateAll needs the full block.
             let decoded = if validate {
@@ -968,6 +1002,11 @@ impl Node {
             let mut ls = self.ledger_state.write().await;
             let epoch = ls.epoch;
             if validate {
+                if !ls.utxo.utxo_set.store_is_paired() {
+                    drop(ls);
+                    self.halt_on_an_unpaired_store("The gap-bridge");
+                    return false;
+                }
                 // The locks are released between blocks so the apply path is not
                 // starved over a long window (the alternative, holding the ledger
                 // lock across the whole walk, would block live applies and queries
@@ -1000,7 +1039,8 @@ impl Node {
                 }
                 // A VolatileDB body is stored before its hash is checked against
                 // the header.
-                if block.era.is_shelley_based()
+                if (block.era.is_shelley_based()
+                    || crate::node::byron_body_proof_check(&block).is_some())
                     && !crate::node::stored_body_bound_to_header(&block, &cbor)
                 {
                     rejected = Some(Rejected::Unbound {
@@ -1072,66 +1112,11 @@ impl Node {
                     }
                 }
             } else {
-                if volatile {
-                    // The ledger rules cannot be used here (the UTxO store is not
-                    // known to be at the ledger tip), but the header check is
-                    // independent of the store. Same preconditions as above: the
-                    // parent state must be the one the walk believes it is.
-                    let tip_hash = ls.tip.point.hash().copied().unwrap_or(Hash32::ZERO);
-                    if tip_hash != current_hash
-                        || (ls.tip.point != Point::Origin && *block.prev_hash() != tip_hash)
-                    {
-                        warn!(
-                            slot = next_slot.0,
-                            "Gap-bridge: the stored block does not extend the ledger tip — \
-                             stopping, nothing rejected"
-                        );
-                        break;
-                    }
-                    if check_header {
-                        if let Err(error) = self.validate_stored_header(&ls, &block, tip_is_ebb) {
-                            let parent = ls.tip.point.clone();
-                            rejected = Some(Rejected::Header {
-                                block: Box::new(block),
-                                cbor,
-                                error,
-                                parent,
-                            });
-                            break;
-                        }
-                    } else if let Err(error) = ls.check_block_no(&block, tip_is_ebb) {
-                        // `DUGITE_TRUSTED_CATCHUP` opts out of the header crypto,
-                        // never of block-number continuity (as in the startup
-                        // replay).
-                        let parent = ls.tip.point.clone();
-                        rejected = Some(Rejected::Ledger {
-                            block: Box::new(block),
-                            cbor,
-                            error,
-                            parent,
-                        });
-                        break;
-                    } else if let Err(error) = self
-                        .consensus
-                        .validate_if_checkpoint(block.block_number().0, block.hash())
-                    {
-                        // Nor of the checkpoints, the next envelope check.
-                        let parent = ls.tip.point.clone();
-                        rejected = Some(Rejected::Header {
-                            block: Box::new(block),
-                            cbor,
-                            error,
-                            parent,
-                        });
-                        break;
-                    }
-                }
                 if let Err(e) = ls.apply_block(&block, BlockValidationMode::ApplyOnly) {
-                    warn!(
-                        slot = next_slot.0,
-                        "Gap-bridge: ledger apply failed: {e} — stopping advance"
-                    );
-                    break;
+                    // Part of the block may be applied, with no undo.
+                    drop(ls);
+                    self.halt_on_a_failed_reapply(next_slot, &e);
+                    return false;
                 }
                 // No delta was pushed: the window no longer ends at this state.
                 seq_anchored = false;
@@ -1253,7 +1238,45 @@ impl Node {
         }
     }
 
+    /// Reapplying a block of the ImmutableDB "can't possibly fail"
+    /// (ouroboros-consensus `Ledger/Abstract.hs`, `reapplyBlockLedgerResult`). If it
+    /// does, part of the block may be in the ledger, and nothing can take it out.
+    fn halt_on_a_failed_reapply(
+        &self,
+        slot: dugite_primitives::time::SlotNo,
+        error: &dugite_ledger::state::LedgerError,
+    ) {
+        self.halt_ledger(
+            &format!(
+                "A block of the ImmutableDB (slot {}) could not be applied again: {error}.",
+                slot.0
+            ),
+            "Restart the node: it goes on from the newest ledger snapshot on the selected chain.",
+        );
+    }
+
+    /// No stored block may be applied unjudged, and none can be judged against a UTxO
+    /// store that is not known to be at the ledger tip.
+    fn halt_on_an_unpaired_store(&self, who: &str) {
+        self.halt_ledger(
+            &format!(
+                "{who} reached the VolatileDB with a UTxO store that is not known to hold the \
+                 UTxO set at the ledger tip."
+            ),
+            "Restart the node: it starts from a ledger snapshot saved with its UTxO store, or \
+             replays from genesis over the stored blocks.",
+        );
+    }
+
     async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
+        // Chain selection writes genesis as slot 0 with an all-zero hash, the ledger as
+        // `Origin` (`Point::denotes_origin`). One form from here on: compared as they
+        // come, a ledger at genesis would seem not to be there.
+        let rollback_point = if rollback_point.denotes_origin() {
+            &Point::Origin
+        } else {
+            rollback_point
+        };
         let rollback_slot = rollback_point.slot().map(|s| s.0).unwrap_or(0);
 
         // This function is reached ONLY via `handle_ledger_rollback`, which
@@ -1295,33 +1318,45 @@ impl Node {
             }
         }
 
-        // Classify the rollback event relative to the current ledger tip.
+        // Where the ledger is relative to the target. By point, not by slot: the
+        // ledger can hold another block in the target's slot.
         {
-            let ls = self.ledger_state.read().await;
-            let ledger_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-
-            if rollback_slot == ledger_slot {
-                // Already at the rollback point — genuine no-op.
-                debug!(
-                    rollback_slot,
-                    ledger_slot, "Rollback point equals ledger tip, skipping"
-                );
+            let ledger_tip = self.ledger_state.read().await.tip.point.clone();
+            if ledger_tip == *rollback_point {
+                debug!(rollback_slot, "Rollback point is the ledger tip, skipping");
                 return true;
             }
-
-            if rollback_slot > ledger_slot {
-                // The rollback target is AHEAD of the ledger (a restart whose replay
-                // stopped short, or a ledger left behind by a rejected block): advance
-                // it by replaying the stored blocks, see `bridge_ledger_to_point`.
-                let ledger_hash = ls
-                    .tip
-                    .point
-                    .hash()
-                    .copied()
-                    .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
-                drop(ls);
+            let ledger_slot = ledger_tip.slot().map_or(0, |s| s.0);
+            // The target is AHEAD of the ledger on the same chain (a restart whose
+            // replay stopped short, or a ledger left behind by a rejected block):
+            // advance it by replaying the stored blocks. A Byron EBB and the main
+            // block after it share a slot. A ledger that is on another chain has to
+            // go back first, whatever its slot.
+            let ledger_hash = ledger_tip.hash().copied();
+            let ahead = match (rollback_point.hash(), ledger_hash) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(target), Some(tip)) => {
+                    let db = self.chain_db.read().await;
+                    let after_in_the_slot = || {
+                        let stored = |hash| db.get_volatile_block_meta(hash).map(|(_, no)| no);
+                        stored(target).is_some_and(|no| stored(&tip).is_none_or(|t| no > t))
+                    };
+                    db.is_on_chain(&tip)
+                        && (rollback_slot > ledger_slot
+                            || (rollback_slot == ledger_slot
+                                && db.is_on_chain(target)
+                                && after_in_the_slot()))
+                }
+            };
+            if ahead {
                 return self
-                    .bridge_ledger_to_point(rollback_point, rollback_slot, ledger_slot, ledger_hash)
+                    .bridge_ledger_to_point(
+                        rollback_point,
+                        rollback_slot,
+                        ledger_slot,
+                        ledger_hash.unwrap_or(dugite_primitives::hash::Hash32::ZERO),
+                    )
                     .await;
             }
         }
@@ -1429,148 +1464,46 @@ impl Node {
             }
 
             if let Some(snapshot_path) = best_snapshot {
-                {
-                    {
-                        let mut ls = self.ledger_state.write().await;
-                        let snapshot_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                        info!(
-                            snapshot_slot,
-                            utxos = ls.utxo.utxo_set.len(),
-                            "Ledger and UTxO store restored to a paired snapshot for rollback"
-                        );
-
-                        let replay_from = snapshot_slot;
-
-                        // Replay blocks from snapshot tip to rollback point.
-                        // In-memory UTxOs from the snapshot are correct at snapshot_slot;
-                        // LSM store has been restored from its matching snapshot.
-                        // ApplyOnly mode correctly inserts all outputs without re-running
-                        // validation, ensuring the UTxO set is canonical at rollback_slot.
-                        let db = self.chain_db.read().await;
-                        let mut current_slot = replay_from;
-                        let mut replayed = 0u64;
-                        // An `ApplyOnly` failure leaves the ledger partially
-                        // applied: it is then a state of no chain.
-                        let mut apply_failed = false;
-                        // Point cursor (slot, hash): steps through same-slot
-                        // Byron EBB/main pairs that a slot-only walk skips.
-                        let mut current_hash = ls
-                            .tip
-                            .point
-                            .hash()
-                            .copied()
-                            .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
-                        while current_slot < rollback_slot {
-                            match db.get_next_block_after_point(
-                                dugite_primitives::time::SlotNo(current_slot),
-                                &current_hash,
-                            ) {
-                                Ok(Some((next_slot, next_hash, cbor))) => {
-                                    if next_slot.0 > rollback_slot {
-                                        break;
-                                    }
-                                    // Minimal decode: rollback replay uses ApplyOnly
-                                    // mode, so witness-set data is never read.
-                                    match dugite_serialization::decode_block_minimal_with_byron_epoch_length(&cbor, self.byron_epoch_length) {
-                                        Ok(block) => {
-                                            if let Err(e) = ls.apply_block(&block, BlockValidationMode::ApplyOnly) {
-                                                error!(
-                                                    slot = next_slot.0,
-                                                    "Ledger apply failed during rollback replay: {e} — aborting replay"
-                                                );
-                                                apply_failed = true;
-                                                break;
-                                            }
-                                            replayed += 1;
-                                            current_slot = next_slot.0;
-                                            current_hash = next_hash;
-                                        }
-                                        Err(e) => {
-                                            warn!("Failed to decode block during replay: {e}");
-                                            break;
-                                        }
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    if !self.halt_if_unreadable(&e) {
-                                        warn!("Failed to read block during replay: {e}");
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        // Defense-in-depth (2026-05-29): the replay loop above
-                        // breaks early on the first apply/decode error, which
-                        // can leave the ledger far below `rollback_slot` (worst
-                        // case: an epoch-0 snapshot whose replay broke
-                        // immediately leaves the ledger at genesis).  Returning
-                        // `true` here would tell the caller the ledger is at the
-                        // rollback point when it is not — the TriggeredFork
-                        // caller then applies fork blocks onto a wrong-tip ledger
-                        // ("does not connect to tip") and clears the VolatileDB,
-                        // an unrecoverable stall.  The primary defence is the
-                        // `k`-cap in `VolatileDB::switch_chain` (this snapshot
-                        // path is unreachable for in-window forks), but if we
-                        // ever land here without reaching the target, report
-                        // failure: the ledger now trails the chain, which the
-                        // `rollback_slot > ledger_slot` gap-bridge above replays
-                        // forward on the next event — recoverable, unlike
-                        // `clear_volatile`.
-                        let final_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                        if apply_failed {
-                            // The snapshot replaced the ledger wholesale and a
-                            // stored block then failed to apply, with no undo:
-                            // this ledger is partially applied and the seq
-                            // describes another chain. Nothing here can repair
-                            // it; the next start recovers from a snapshot.
-                            drop(ls);
-                            self.halt_ledger(
-                                &format!(
-                                    "Replaying the stored chain after restoring a snapshot for a \
-                                     rollback to slot {rollback_slot} failed to apply a block \
-                                     (ledger reached slot {final_slot})."
-                                ),
-                                "Restart the node: it resumes from the newest ledger snapshot \
-                                 on the selected chain.",
-                            );
-                            return false;
-                        }
-                        if final_slot < rollback_slot {
-                            // The ledger was replaced wholesale and stopped short
-                            // (a decode or read error, no partial apply): it is
-                            // a state of the chain, but the seq describes the
-                            // chain it replaced.
-                            self.reanchor_ledger_seq_on(
-                                &ls,
-                                "rollback via snapshot slow path (incomplete)",
-                            )
-                            .await;
-                            // Publish whatever state we reached so downstream
-                            // views are consistent with the ledger.
-                            self.publish_ledger_view(&ls);
-                            warn!(
-                                snapshot_slot,
-                                rollback_slot,
-                                replayed,
-                                final_slot,
-                                "Snapshot rollback incomplete: ledger did not reach the \
-                                 rollback target (replay broke early). Reporting failure so \
-                                 the caller skips fork replay; the ledger trails the chain and \
-                                 will be replayed forward on the next event."
-                            );
-                            return false;
-                        }
-                        // Publish view after snapshot-load + replay (#651 P2 / #652 P0).
-                        self.publish_ledger_view(&ls);
-                        info!(
-                            snapshot_slot,
+                let snapshot_tip = {
+                    let ls = self.ledger_state.read().await;
+                    // The snapshot replaced the ledger wholesale: the window
+                    // describes the chain it replaced.
+                    self.reanchor_ledger_seq_on(&ls, "rollback restored a ledger snapshot")
+                        .await;
+                    self.publish_ledger_view(&ls);
+                    ls.tip.point.clone()
+                };
+                let snapshot_slot = snapshot_tip.slot().map_or(0, |s| s.0);
+                info!(
+                    snapshot_slot,
+                    rollback_slot,
+                    snapshot = %snapshot_path.display(),
+                    "Ledger and UTxO store restored to a paired snapshot for rollback"
+                );
+                // Up to the target over the stored blocks. Those of the VolatileDB
+                // are validated in full: Haskell applies a block without validation
+                // only if it knows that it validated it before (`getPrevApplied`),
+                // and nothing here records that. Validating one again costs time.
+                if snapshot_tip != *rollback_point
+                    && !self
+                        .bridge_ledger_to_point(
+                            rollback_point,
                             rollback_slot,
-                            replayed,
-                            snapshot = %snapshot_path.display(),
-                            "Ledger state restored from snapshot and replayed to rollback point"
-                        );
-                    }
+                            snapshot_slot,
+                            snapshot_tip
+                                .hash()
+                                .copied()
+                                .unwrap_or(dugite_primitives::hash::Hash32::ZERO),
+                        )
+                        .await
+                {
+                    warn!(
+                        snapshot_slot,
+                        rollback_slot,
+                        "The ledger was restored from a snapshot and did not reach the \
+                         rollback target over the stored blocks"
+                    );
+                    return false;
                 }
             } else {
                 // No canonical ledger snapshot found at or before the rollback
@@ -1871,9 +1804,6 @@ impl Node {
                      the database is stranded; re-import via `dugite-node mithril-import` (#768)."
                 );
             }
-            if ledger_slot == db_tip_slot {
-                self.pair_utxo_store_at_chain_tip(&db_tip.point).await;
-            }
             return false; // Ledger is already caught up (or ahead — see warning above)
         }
 
@@ -1882,21 +1812,14 @@ impl Node {
             ls.tip.block_number.0
         });
 
-        // Development only: cap the startup replay. The stored blocks it
-        // skips are later applied by the gap-bridge with `ApplyOnly`, without
-        // validation, so a node started with this set must not be trusted to
-        // judge blocks or produce them.
+        // Development only: cap the startup replay. `settle_chain_db_with_ledger`
+        // then catches the ledger up over the ImmutableDB, as the replay would, and
+        // the blocks of the VolatileDB are selected again and validated. It saves
+        // no snapshots on the way.
         let replay_limit: u64 = std::env::var("DUGITE_REPLAY_LIMIT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(u64::MAX);
-        // Tests set the limit for their own task only. Setting the process
-        // environment from a test leaked the limit into every other test
-        // replaying concurrently in the same `cargo test` process.
-        #[cfg(test)]
-        let replay_limit = REPLAY_LIMIT_FOR_TEST
-            .try_with(|limit| *limit)
-            .unwrap_or(replay_limit);
         if blocks_behind > replay_limit {
             warn!(
                 blocks_behind,
@@ -1904,8 +1827,8 @@ impl Node {
                 db_tip_slot,
                 ledger_slot,
                 "Skipping ledger replay: gap exceeds DUGITE_REPLAY_LIMIT (development \
-                 only). The skipped stored blocks will be applied WITHOUT validation; \
-                 unset DUGITE_REPLAY_LIMIT for a node that judges or produces blocks."
+                 only). The ledger is caught up over the ImmutableDB without saving \
+                 snapshots, and the blocks after it are validated."
             );
             return false;
         }
@@ -1954,6 +1877,7 @@ impl Node {
         let ledger_state = self.ledger_state.clone();
         let database_path = self.database_path.clone();
         let halt = self.ledger_halt.subscribe();
+        let mut snapshots = ReplaySnapshots::new();
         let replay_dir = replay_dir.to_path_buf();
         let bel = self.byron_epoch_length;
         let metrics = self.metrics.clone();
@@ -1973,8 +1897,6 @@ impl Node {
             let start = std::time::Instant::now();
             let mut counts = ChunkReplayCounts::default();
             let mut last_log = std::time::Instant::now();
-            // Issue #695: chunk replay produces no intermediate snapshots;
-            // a single save fires after the loop exits.
 
             // The ledger tip: the replay applies every block after it.
             let (mut start_at, search_from_slot) = {
@@ -2081,12 +2003,10 @@ impl Node {
                             last_log = std::time::Instant::now();
                         }
 
-                        // Issue #695: no snapshots during chunk-file
-                        // replay. Mirrors Haskell cardano-node, which
-                        // does not launch the snapshot background task
-                        // until `replayStartingWith` returns. The
-                        // existing post-loop save (below) writes a
-                        // single snapshot once replay completes.
+                        snapshots.save_if_due(&mut ls_guard, &database_path);
+                        if let Some(reason) = halt.borrow().as_ref() {
+                            return Err(anyhow::anyhow!("the node is halting: {reason}"));
+                        }
                     }
                     Err(e) => {
                         // #680 diagnostic: dump exact slice characteristics
@@ -2296,7 +2216,7 @@ impl Node {
     /// applied, leaving the ledger stuck at the fork snapshot tip.
     /// Returns `true` when it pushed LedgerSeq deltas — see
     /// [`Self::replay_ledger_from_storage`].
-    async fn replay_from_lsm(
+    pub(super) async fn replay_from_lsm(
         &mut self,
         db_tip: dugite_primitives::block::Tip,
         shutdown_rx: watch::Receiver<bool>,
@@ -2308,22 +2228,6 @@ impl Node {
         // `Node::new` started the ledger from a snapshot whose tip the
         // ChainDB places on the selected chain, so the replay below connects;
         // a snapshot on a dead fork is never a start point.
-
-        // Validate the VolatileDB only against a store known to hold the UTxO
-        // set at the ledger tip: restored from its paired snapshot when the
-        // node opened. Otherwise the store may
-        // be ahead of the ledger (a crash past the last ledger snapshot, or a
-        // store snapshot from before they carried their tip), and validating
-        // would reject honest blocks whose inputs it has already spent. Those
-        // blocks are re-applied with `ApplyOnly`, which converges an ahead
-        // store, as before startup validation existed.
-        let can_validate_volatile = self
-            .ledger_state
-            .read()
-            .await
-            .utxo
-            .utxo_set
-            .store_is_paired();
 
         // Determine the slot range to replay: from the current ledger tip to
         // the ChainDB tip.  Use slots rather than block numbers — block numbers
@@ -2410,13 +2314,10 @@ impl Node {
         // does the same: once it reaches the VolatileDB it applies every block
         // with `ValidateAll`, pushing a delta per block so a rejected block can
         // be undone, and stops at the first rejected one.
+        // `DUGITE_TRUSTED_CATCHUP` does not change that: it is about blocks a
+        // peer sends, and nothing says that a stored block was ever judged.
         let mut validating_volatile = false;
-        // Set once the replay has reached the VolatileDB, whether or not the
-        // ledger rules can validate it: the header check does not need the store.
-        let mut volatile_reached = false;
-        let trusted = std::env::var("DUGITE_TRUSTED_CATCHUP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let mut snapshots = ReplaySnapshots::new();
         // Set once the validated volatile blocks are being pushed onto a
         // re-anchored LedgerSeq, which the caller then keeps.
         let mut keep_volatile_window = false;
@@ -2482,10 +2383,21 @@ impl Node {
                         break;
                     }
 
-                    if next_is_volatile {
-                        volatile_reached = true;
-                    }
-                    if next_is_volatile && !validating_volatile && can_validate_volatile {
+                    if next_is_volatile && !validating_volatile {
+                        // Every start leaves the store at the ledger tip. If this one
+                        // did not, the blocks cannot be judged, and none may be
+                        // applied unjudged.
+                        if !self
+                            .ledger_state
+                            .read()
+                            .await
+                            .utxo
+                            .utxo_set
+                            .store_is_paired()
+                        {
+                            self.halt_on_an_unpaired_store("The startup replay");
+                            break;
+                        }
                         validating_volatile = true;
                         // The window has to start at the state the volatile
                         // blocks are applied to, so a rejected one can be undone
@@ -2571,26 +2483,19 @@ impl Node {
                                 break;
                             }
                             // Looked up before the ledger lock is taken.
-                            let check_header = volatile_reached && !trusted;
-                            let tip_is_ebb =
-                                volatile_reached && self.tip_is_byron_ebb_for(&block).await;
+                            let tip_is_ebb = validate && self.tip_is_byron_ebb_for(&block).await;
                             let mut ls = self.ledger_state.write().await;
                             if validate {
                                 self.ensure_failed_apply_is_undoable(&ls).await;
                             }
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
-                            // The check reads nothing from the UTxO store, so it runs
-                            // for every VolatileDB block whether or not the store is
-                            // paired (an unpaired store only rules out the LEDGER
-                            // rules); only `DUGITE_TRUSTED_CATCHUP` opts out.
-                            // A block that does not extend the ledger tip is judged
-                            // against the wrong parent state (the nonce across an
-                            // epoch, the counters, the stake): an earlier ApplyOnly
-                            // failure only warns, so the ledger can trail the walk.
-                            // That is not the block's fault: stop, reject nothing.
+                            // A block that does not extend the ledger tip would be
+                            // judged against the wrong parent state (the nonce across
+                            // an epoch, the counters, the stake). That is not the
+                            // block's fault: stop, reject nothing.
                             // (Origin: the first block extends genesis.)
-                            if volatile_reached
+                            if validate
                                 && ls.tip.point != Point::Origin
                                 && ls.tip.point.hash() != Some(block.prev_hash())
                             {
@@ -2602,7 +2507,7 @@ impl Node {
                                 );
                                 break;
                             }
-                            if check_header {
+                            if validate {
                                 // Full header validation, as for a peer block on the
                                 // live path and as Haskell's `initialChainSelection`
                                 // does for every block it has not applied before
@@ -2631,53 +2536,6 @@ impl Node {
                                         &e,
                                         &parent_point,
                                         "startup replay: header validation failed",
-                                    )
-                                    .await;
-                                    break;
-                                }
-                            } else if volatile_reached {
-                                // `DUGITE_TRUSTED_CATCHUP` opts out of the header
-                                // crypto, never of the envelope's block-number
-                                // continuity: a stored block must not take the chain
-                                // by an inflated number.
-                                if let Err(e) = ls.check_block_no(&block, tip_is_ebb) {
-                                    let parent_point = ls.tip.point.clone();
-                                    drop(ls);
-                                    error!(
-                                        slot = next_slot.0,
-                                        hash = %next_hash.to_hex(),
-                                        "Replay: VolatileDB block has the wrong block number: \
-                                         {e} — chain kept at its parent"
-                                    );
-                                    self.reject_stored_block(
-                                        &block,
-                                        &cbor,
-                                        &e,
-                                        &parent_point,
-                                        "startup replay: block number check failed",
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                // Nor of the checkpoints, the next envelope check.
-                                if let Err(e) = self
-                                    .consensus
-                                    .validate_if_checkpoint(block.block_number().0, block.hash())
-                                {
-                                    let parent_point = ls.tip.point.clone();
-                                    drop(ls);
-                                    error!(
-                                        slot = next_slot.0,
-                                        hash = %next_hash.to_hex(),
-                                        "Replay: VolatileDB block contradicts a checkpoint: \
-                                         {e} — chain kept at its parent"
-                                    );
-                                    self.reject_stored_block_header(
-                                        &block,
-                                        &cbor,
-                                        &e,
-                                        &parent_point,
-                                        "startup replay: checkpoint mismatch",
                                     )
                                     .await;
                                     break;
@@ -2726,24 +2584,12 @@ impl Node {
                                         break;
                                     }
                                 }
-                            } else if delta_replay {
-                                // #1057: in the delta regime every replayed block must
-                                // also land in the LedgerSeq, so the anchor stays where
-                                // it is (Origin) and the chain remains rollback-able.
-                                // Same mode — ApplyOnly — so this changes what is
-                                // RECORDED about the replay, never its result.
-                                match ls
-                                    .apply_block_with_delta(&block, BlockValidationMode::ApplyOnly)
-                                {
-                                    Ok(delta) => delta_opt = Some(delta),
-                                    Err(e) => {
-                                        warn!(slot = next_slot.0, "Replay ledger apply failed: {e}")
-                                    }
-                                }
                             } else if let Err(e) =
                                 ls.apply_block(&block, BlockValidationMode::ApplyOnly)
                             {
-                                warn!(slot = next_slot.0, "Replay ledger apply failed: {e}");
+                                drop(ls);
+                                self.halt_on_a_failed_reapply(next_slot, &e);
+                                break;
                             }
                             if published_epoch != ls.epoch {
                                 self.header_shadow.publish(&ls);
@@ -2782,12 +2628,12 @@ impl Node {
                                 last_log = std::time::Instant::now();
                             }
 
-                            // Issue #695: no snapshots during LSM
-                            // replay. Mirrors Haskell behavior — the
-                            // background snapshot task is not active
-                            // during replay. The existing post-loop
-                            // save (below) produces a single snapshot
-                            // once replay completes.
+                            if !validate {
+                                snapshots.save_if_due(&mut ls, &self.database_path);
+                                if self.ledger_halted().is_some() {
+                                    break;
+                                }
+                            }
 
                             // Lock order per `Node`'s own docs: ledger_state is
                             // released BEFORE ledger_seq is taken.
@@ -2875,10 +2721,6 @@ impl Node {
             self.metrics.set_slot(slot);
             self.metrics.set_block_number(ls.tip.block_number.0);
             self.metrics.set_epoch(ls.epoch.0);
-        }
-
-        if !*shutdown_rx.borrow() {
-            self.pair_utxo_store_at_chain_tip(&db_tip.point).await;
         }
 
         // Re-enable WAL and address indexing after replay

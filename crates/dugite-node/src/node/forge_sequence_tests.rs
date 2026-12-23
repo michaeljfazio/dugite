@@ -30,11 +30,11 @@ const FEE: u64 = 1_000_000;
 const DEPOSIT: u64 = 2_000_000;
 const REWARD: u64 = 5_000_000;
 
-fn other_key() -> Key {
+pub(super) fn other_key() -> Key {
     Key::from_bytes(&[8u8; 32]).unwrap()
 }
 
-fn cred(key: &Key) -> Credential {
+pub(super) fn cred(key: &Key) -> Credential {
     Credential::VerificationKey(key.verification_key().hash())
 }
 
@@ -309,7 +309,7 @@ async fn a_proposal_refunding_an_account_an_earlier_tx_deregisters() {
     })
 }
 
-fn pool_registration(operator: &Key, vrf: u8) -> Certificate {
+pub(super) fn pool_registration(operator: &Key, vrf: u8) -> Certificate {
     Certificate::PoolRegistration(PoolParams {
         operator: operator.verification_key().hash(),
         vrf_keyhash: Hash32::from_bytes([vrf; 32]),

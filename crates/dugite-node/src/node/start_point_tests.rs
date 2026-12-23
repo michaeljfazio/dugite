@@ -845,27 +845,297 @@ async fn the_replay_save_writes_the_paired_store_snapshot() {
     );
 }
 
-/// A store written before labels, with an empty ImmutableDB (#1057): even
-/// the released any-depth rule is held to k deep there, so a shallow
-/// snapshot does not start the node.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unlabelled_store_with_an_empty_immutable_db_needs_k_deep() {
-    let storage = lsm_storage();
-    let mut c = Chain::new(&storage, 2, 1000).await;
-    c.grow(1, false).await;
-    let s = c.snapshot().await;
+/// The database of a node killed after `blocks` blocks, before its first snapshot,
+/// most of them in the ImmutableDB.
+async fn killed_before_the_first_snapshot(
+    storage: &dugite_storage::StorageConfig,
+) -> (tempfile::TempDir, Point, Point) {
+    let mut c = Chain::new(storage, 2, 2).await;
+    c.grow(7, true).await;
+    let (immutable, tip) = {
+        let db = c.h.node.chain_db.read().await;
+        (db.get_immutable_tip_point(), db.get_tip().point)
+    };
     let crash = c.crash().await;
-    {
-        let mut store =
-            dugite_ledger::utxo_store::UtxoStore::open(db(crash.path()).join("utxo-store"))
-                .expect("open store");
-        store
-            .delete_snapshot(&dugite_ledger::state::utxo_store_snapshot_name(s.0))
-            .expect("delete");
-        store.save_snapshot("ledger").expect("legacy save");
-        assert!(!store.has_labelled_snapshot(), "control: a pre-label store");
+    assert!(
+        super::start_point::ledger_snapshot_files(&db(crash.path())).is_empty(),
+        "control: no snapshot"
+    );
+    (crash, immutable.expect("control: immutable blocks"), tip)
+}
+
+/// A first sync that is killed before its first snapshot: the next start replays the
+/// stored blocks from genesis and says why. If that replay is killed too, the start
+/// after it goes on from the replay's newest snapshot, not from genesis again.
+async fn a_killed_genesis_replay_goes_on_from_its_snapshot(chunks: bool) {
+    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let storage = lsm_storage();
+    let (crash, immutable, chain_tip) = killed_before_the_first_snapshot(&storage).await;
+    let (logs, guard) = super::forge_clock_tests::capture_logs();
+    let mut node = build_node(crash.path(), storage.clone());
+    drop(guard);
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    let warned = logs.lines_with("from genesis over the stored blocks");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("there is no ledger snapshot"),
+        "{warned:?}"
+    );
+
+    // What a kill right after the first, and right after the third, snapshot leaves.
+    let kills = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let after_save: std::sync::Arc<dyn Fn(u64) + Send + Sync> = {
+        let (kills, live) = (kills.clone(), crash.path().to_path_buf());
+        std::sync::Arc::new(move |slot| {
+            let image = tempfile::tempdir().expect("tempdir");
+            super::utxo_pairing_tests::copy_image(&live, image.path());
+            kills.lock().push((slot, image));
+        })
+    };
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    super::sync::AFTER_REPLAY_SNAPSHOT_FOR_TEST
+        .scope(after_save, async {
+            if chunks {
+                node.replay_from_chunk_files(&db(crash.path()).join("immutable"), stopped)
+                    .await;
+            } else {
+                let tip = node.chain_db.read().await.get_tip();
+                node.replay_from_lsm(tip, stopped).await;
+            }
+        })
+        .await;
+    assert_eq!(node.ledger_halted(), None);
+    drop(node);
+
+    let kills = std::mem::take(&mut *kills.lock());
+    assert!(kills.len() >= 4, "control: {} snapshots", kills.len());
+    assert_eq!(
+        Some(kills.last().unwrap().0),
+        immutable.slot().map(|s| s.0),
+        "one after every immutable block, none after a volatile one"
+    );
+    for n in [0, 2] {
+        let (slot, image) = &kills[n];
+        let node = build_node(image.path(), storage.clone());
+        let start = node.ledger_state.read().await.tip.point.clone();
+        assert_eq!(start.slot(), Some(SlotNo(*slot)), "kill {n}: the snapshot");
+        assert!(super::utxo_pairing_tests::store_paired(&node).await);
+        let kept = super::start_point::ledger_snapshot_files(&db(image.path()));
+        assert_eq!(kept.len(), (n + 1).min(2), "kill {n}: the newest two");
+        assert_eq!(node.chain_db.read().await.get_tip().point, chain_tip);
+        // And it ends where an uninterrupted replay of the ImmutableDB ends.
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        node.replay_from_chunk_files(&db(image.path()).join("immutable"), stopped)
+            .await;
+        assert_eq!(node.ledger_halted(), None);
+        assert_eq!(node.ledger_state.read().await.tip.point, immutable);
     }
-    assert!(!ledger_files_at(crash.path(), s.0).is_empty(), "control");
-    let (tip, _) = start(crash.path(), &storage).await;
-    assert_eq!(tip, Point::Origin, "the shallow snapshot is not used");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_genesis_replay_of_the_chunks_goes_on_from_its_snapshot() {
+    a_killed_genesis_replay_goes_on_from_its_snapshot(true).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_genesis_replay_of_the_chain_db_goes_on_from_its_snapshot() {
+    a_killed_genesis_replay_goes_on_from_its_snapshot(false).await;
+}
+
+/// The database of a chain over five epochs, all but its last blocks in the
+/// ImmutableDB and no ledger snapshot: a genesis fund registers its account and a pool
+/// and delegates to it, and is spent into two accounts later on. The replay applies the
+/// ImmutableDB without the header checks, so no block needs to be a leader's.
+async fn killed_over_five_epochs(storage: &dugite_storage::StorageConfig) -> tempfile::TempDir {
+    use super::forge_sequence_tests::{cred, other_key, pool_registration};
+    use dugite_primitives::address::{Address, BaseAddress};
+    use dugite_primitives::network::NetworkId;
+    use dugite_primitives::transaction::{Certificate, Transaction, TransactionInput};
+    use dugite_primitives::value::Lovelace;
+
+    const FUND: u64 = 9_000_000_000_000;
+    let sk = super::mempool_capacity_tests::sk();
+    let address = |stake: &_| {
+        Address::Base(BaseAddress {
+            network: NetworkId::Testnet,
+            payment: cred(&sk),
+            stake: cred(stake),
+        })
+    };
+    let fund = hex::encode(address(&sk).to_bytes());
+    let mut h = Harness::new_with_genesis(PV, 2, storage.clone(), |g| {
+        let funded = g.replace(
+            r#""initialFunds": {}"#,
+            &format!(r#""initialFunds": {{ "{fund}": {FUND} }}"#),
+        );
+        assert_ne!(funded, g, "control: the fund is in the genesis");
+        funded
+    })
+    .await;
+    let tx = |input: TransactionInput, outputs: &[(Address, u64)], certificates| {
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        tx.era = Era::Conway;
+        tx.body.inputs = vec![input];
+        tx.body.outputs = outputs
+            .iter()
+            .map(|(address, coin)| {
+                let mut out = super::utxo_pairing_tests::out(&sk, *coin);
+                out.address = address.clone();
+                out
+            })
+            .collect();
+        tx.body.fee = Lovelace(1_000_000);
+        tx.body.certificates = certificates;
+        let raw = dugite_serialization::encode_transaction_body(&tx.body);
+        tx.hash = dugite_primitives::hash::blake2b_256(&raw);
+        tx.raw_body_cbor = Some(raw);
+        tx
+    };
+    let genesis_utxo = super::utxo_pairing_tests::sorted_utxo(&h.node).await;
+    assert_eq!(genesis_utxo.len(), 1, "control: the genesis fund");
+    let register = |key| Certificate::ConwayStakeRegistration {
+        credential: cred(key),
+        deposit: Lovelace(2_000_000),
+    };
+    let delegate = |key| Certificate::StakeDelegation {
+        credential: cred(key),
+        pool_hash: other_key().verification_key().hash(),
+    };
+    let left = FUND - 505_000_000;
+    let first = tx(
+        genesis_utxo[0].0.clone(),
+        &[(address(&sk), left)],
+        vec![
+            register(&sk),
+            register(&other_key()),
+            pool_registration(&other_key(), 0x77),
+            delegate(&sk),
+            delegate(&other_key()),
+        ],
+    );
+    let split = tx(
+        TransactionInput {
+            transaction_id: first.hash,
+            index: 0,
+        },
+        &[
+            (address(&sk), left / 3),
+            (address(&other_key()), left - left / 3 - 1_000_000),
+        ],
+        vec![],
+    );
+    let mut parent = Hash32::ZERO;
+    for position in 1..=16u64 {
+        let txs = match position {
+            2 => vec![first.clone()],
+            9 => vec![split.clone()],
+            _ => vec![],
+        };
+        let slot = position * 30;
+        let cbor = super::body_binding_tests::forge_with(&mut h, slot, position, parent, txs).await;
+        let b = h.decode(&cbor).expect("decodes");
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(*b.hash(), b.slot(), b.block_number(), parent, cbor)
+            .expect("store");
+        parent = *b.hash();
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        assert!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap() >= 12);
+        db.persist().expect("persist");
+        db.sync_volatile_wal().expect("sync");
+    }
+    let crash = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(h.dir.path(), crash.path());
+    crash
+}
+
+/// Everything a ledger snapshot holds, as its file has it, and the sorted UTxO set.
+async fn whole_state(node: &super::Node) -> (Vec<u8>, String) {
+    let utxo = super::utxo_pairing_tests::sorted_utxo(node).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("state.bin");
+    let ls = node.ledger_state.read().await.clone_without_utxos();
+    ls.save_snapshot(&file).expect("write");
+    (std::fs::read(&file).expect("read"), format!("{utxo:?}"))
+}
+
+/// A snapshot saved in the middle of a replay, with the address index off and the
+/// replay's last stake rebuild still to come, is as good as any: from every one of
+/// them, over four epoch boundaries, the replay ends in the state, byte for byte, of one
+/// that was never interrupted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_from_any_of_its_snapshots_ends_in_the_same_state() {
+    let storage = lsm_storage();
+    let crash = killed_over_five_epochs(&storage).await;
+    let replayed = |dir: std::path::PathBuf| {
+        let storage = storage.clone();
+        async move {
+            let node = build_node(&dir, storage);
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            node.replay_from_chunk_files(&db(&dir).join("immutable"), stopped)
+                .await;
+            assert_eq!(node.ledger_halted(), None);
+            node
+        }
+    };
+    let copy = |from: &std::path::Path| {
+        let image = tempfile::tempdir().expect("tempdir");
+        super::utxo_pairing_tests::copy_image(from, image.path());
+        image
+    };
+
+    let uninterrupted = copy(crash.path());
+    let node = replayed(uninterrupted.path().to_path_buf()).await;
+    {
+        let ls = node.ledger_state.read().await;
+        assert!(ls.epoch.0 >= 4, "control: epoch {}", ls.epoch.0);
+        for snap in [&ls.epochs.snapshots.mark, &ls.epochs.snapshots.go] {
+            let snap = snap.as_ref().expect("control: a snapshot");
+            assert!(snap.pool_stake.values().any(|s| s.0 > 0), "control: stake");
+        }
+        assert_eq!(ls.certs.delegations.len(), 2, "control: delegations");
+    }
+    let expected = whole_state(&node).await;
+    drop(node);
+
+    let kills = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let after_save: std::sync::Arc<dyn Fn(u64) + Send + Sync> = {
+        let (kills, live) = (kills.clone(), crash.path().to_path_buf());
+        std::sync::Arc::new(move |slot| {
+            let image = tempfile::tempdir().expect("tempdir");
+            super::utxo_pairing_tests::copy_image(&live, image.path());
+            kills.lock().push((slot, image));
+        })
+    };
+    let node = super::sync::AFTER_REPLAY_SNAPSHOT_FOR_TEST
+        .scope(after_save, replayed(crash.path().to_path_buf()))
+        .await;
+    assert!(
+        whole_state(&node).await == expected,
+        "saving does not change the state"
+    );
+    drop(node);
+    let kills = std::mem::take(&mut *kills.lock());
+    assert!(kills.len() >= 12, "control: {} snapshots", kills.len());
+    for (slot, image) in &kills {
+        let start = start(copy(image.path()).path(), &storage).await.0;
+        assert_eq!(start.slot(), Some(SlotNo(*slot)), "control: from there");
+        let node = replayed(image.path().to_path_buf()).await;
+        assert!(
+            whole_state(&node).await == expected,
+            "from the snapshot at slot {slot}"
+        );
+    }
+}
+
+/// Without the seam no snapshot is due in a replay this short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_replay_saves_no_snapshot_on_the_way() {
+    let (crash, _, _) = killed_before_the_first_snapshot(&lsm_storage()).await;
+    let node = build_node(crash.path(), lsm_storage());
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    node.replay_from_chunk_files(&db(crash.path()).join("immutable"), stopped)
+        .await;
+    let files = super::start_point::ledger_snapshot_files(&db(crash.path()));
+    assert_eq!(files.len(), 1, "the one at its end: {files:?}");
 }
