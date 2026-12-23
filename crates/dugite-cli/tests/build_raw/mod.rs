@@ -1,16 +1,17 @@
-//! `transaction build-raw` with one input, and the outputs of what it wrote.
+//! `transaction build-raw`, and the outputs of what it wrote.
 
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-/// Runs in `dir` and writes the file `tx` there.
+/// Runs in `dir` and writes the file `tx` there. The input is `3333..#0` if `args` name none.
 pub fn build_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = dir.join("tx");
     let _ = std::fs::remove_file(&out);
     let input = format!("{}#0", "33".repeat(32));
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
-        .args(["transaction", "build-raw", "--tx-in", &input])
+        .args(["transaction", "build-raw"])
+        .args(if args.contains(&"--tx-in") { vec![] } else { vec!["--tx-in", &input] })
         .args(args)
         .args(["--out-file", "tx"])
         .current_dir(dir)

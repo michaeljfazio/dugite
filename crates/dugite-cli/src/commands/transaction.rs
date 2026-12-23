@@ -1,6 +1,6 @@
 use super::script_file::Script;
 use super::tx_outs::{self, Datum};
-use super::{key_file, script_data};
+use super::{key_file, script_data, tx_ins};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -24,7 +24,8 @@ pub struct TransactionCmd {
 
 /// Arguments shared between `transaction build` and `transaction build-raw`.
 ///
-/// Both subcommands accept the exact same flags and produce the same output.
+/// Both subcommands accept the exact same flags and produce the same output;
+/// only `build-raw` also does so without a `--tx-out`.
 /// `build-raw` exists for cardano-cli naming compatibility — many downstream
 /// scripts and tools invoke `cardano-cli transaction build-raw` specifically.
 ///
@@ -35,9 +36,8 @@ pub struct TransactionCmd {
 /// If `--fee` IS set the old manual-balance behaviour is preserved.
 #[derive(Args, Debug)]
 struct BuildArgs {
-    /// Transaction inputs (format: tx_hash#index)
-    #[arg(long, num_args = 1..)]
-    tx_in: Vec<String>,
+    #[command(flatten)]
+    tx_ins: tx_ins::TxIns,
     #[command(flatten)]
     tx_outs: tx_outs::TxOuts,
     /// Change address (required for auto-balance mode)
@@ -87,28 +87,6 @@ struct BuildArgs {
         value_parser = tx_metadata::parse_metadata_cbor_file_arg
     )]
     metadata_cbor_file: Vec<tx_metadata::MetadataFileArg>,
-    /// Plutus script file for an input. The Nth one goes to the Nth --tx-in.
-    ///
-    /// Must be a text-envelope file whose `type` begins with "PlutusScriptV1",
-    /// "PlutusScriptV2", or "PlutusScriptV3".  So give the inputs that a script
-    /// locks before all others.  cardano-cli is different: there a script
-    /// belongs to the `--tx-in` before it.
-    #[arg(long)]
-    tx_in_script_file: Vec<PathBuf>,
-    /// Datum JSON file for the `--tx-in-script-file` with the same number.
-    /// Uses the cardano-cli JSON PlutusData schema
-    /// (`{"int": N}` / `{"bytes": "hex"}` / `{"list": [...]}` /
-    ///  `{"map": [...]}` / `{"constructor": N, "fields": [...]}`).
-    #[arg(long)]
-    tx_in_datum_file: Vec<PathBuf>,
-    /// Redeemer JSON file for the `--tx-in-script-file` with the same number.
-    /// Same JSON schema as `--tx-in-datum-file`.
-    #[arg(long)]
-    tx_in_redeemer_file: Vec<PathBuf>,
-    /// Execution units budget for the `--tx-in-script-file` with the same
-    /// number.  Format: `mem,steps`  (e.g. `1000000,500000000`).
-    #[arg(long)]
-    tx_in_execution_units: Vec<String>,
     /// Collateral inputs for Plutus scripts (format: tx_hash#index)
     #[arg(long)]
     tx_in_collateral: Vec<String>,
@@ -168,7 +146,7 @@ enum TxSubcommand {
     /// Build a transaction body — cardano-cli compatible alias for `build`
     ///
     /// Accepts the same arguments as `transaction build` and produces identical
-    /// output. Provided for compatibility with scripts that call
+    /// output, also without a `--tx-out`. Provided for compatibility with scripts that call
     /// `cardano-cli transaction build-raw`.
     BuildRaw(BuildArgs),
     /// Sign a transaction
@@ -1793,9 +1771,9 @@ fn extract_fee_params(params_json: &str) -> Result<(u64, u64, u64)> {
 ///      for stability — one extra iteration is sufficient because the change
 ///      output size is constant (a plain ADA output).
 ///   7. Writes the final balanced body.
-async fn cmd_build(args: BuildArgs) -> Result<()> {
+async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     let BuildArgs {
-        tx_in,
+        tx_ins,
         tx_outs,
         change_address,
         fee: explicit_fee,
@@ -1806,10 +1784,6 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         json_metadata_detailed_schema,
         metadata_json_file,
         metadata_cbor_file,
-        tx_in_script_file,
-        tx_in_datum_file,
-        tx_in_redeemer_file,
-        tx_in_execution_units,
         tx_in_collateral,
         required_signer_hash,
         mint,
@@ -1827,20 +1801,22 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
 
     let certificate_file = [certificate_file, certificate].concat();
 
-    if tx_in.is_empty() {
+    if tx_ins.0.is_empty() {
         bail!("At least one --tx-in is required");
     }
     // In auto-balance mode (no explicit fee, socket-path given) the user may
     // omit --tx-out entirely when all funds are being swept to --change-address.
-    // In manual / offline mode at least one output is required.
+    // `build-raw` writes a body without outputs, as cardano-cli does; the manual
+    // mode of `build` requires one.
     let auto_balance_mode = explicit_fee.is_none() && socket_path.is_some();
-    if tx_outs.0.is_empty() && !auto_balance_mode {
+    if tx_outs.0.is_empty() && !auto_balance_mode && !raw {
         bail!("At least one --tx-out is required");
     }
 
-    let inputs: Vec<(Hash32, u32)> = tx_in
+    let inputs: Vec<(Hash32, u32)> = tx_ins
+        .0
         .iter()
-        .map(|s| parse_tx_input(s))
+        .map(|tx_in| parse_tx_input(&tx_in.text))
         .collect::<Result<_>>()?;
     let mut outputs: Vec<ParsedTxOutput> = tx_outs
         .0
@@ -1878,92 +1854,35 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
 
     let parsed_mint = parse_mint_args(&mint)?;
 
-    // ── Parse Plutus script witnesses ───────────────────────────────────────
-    //
-    // The four `--tx-in-script-file`, `--tx-in-datum-file`,
-    // `--tx-in-redeemer-file`, and `--tx-in-execution-units` arguments are
-    // matched by count: the i-th occurrence of each goes to the i-th `--tx-in`,
-    // whether a script locks that input or not.  cardano-cli gives them to the
-    // `--tx-in` before them, so a command line with a key input first has
-    // another meaning there.
-    //
-    // Validation: if any script file is given, a matching datum, redeemer, and
-    // execution units argument must also be present at the same index.
-    let script_witness_count = tx_in_script_file.len();
-    if !tx_in_datum_file.is_empty() && tx_in_datum_file.len() != script_witness_count {
-        bail!(
-            "--tx-in-datum-file count ({}) must match --tx-in-script-file count ({})",
-            tx_in_datum_file.len(),
-            script_witness_count
-        );
-    }
-    if !tx_in_redeemer_file.is_empty() && tx_in_redeemer_file.len() != script_witness_count {
-        bail!(
-            "--tx-in-redeemer-file count ({}) must match --tx-in-script-file count ({})",
-            tx_in_redeemer_file.len(),
-            script_witness_count
-        );
-    }
-    if !tx_in_execution_units.is_empty() && tx_in_execution_units.len() != script_witness_count {
-        bail!(
-            "--tx-in-execution-units count ({}) must match --tx-in-script-file count ({})",
-            tx_in_execution_units.len(),
-            script_witness_count
-        );
-    }
-
-    let mut script_witnesses: Vec<ScriptWitness> = Vec::with_capacity(script_witness_count);
-    for i in 0..script_witness_count {
-        let script_file = &tx_in_script_file[i];
-        let Script::Plutus(version, script_bytes) = Script::read_checked(script_file)? else {
+    // ── Plutus script witnesses ─────────────────────────────────────────────
+    let input_set = ledger_set(&inputs);
+    let mut script_witnesses: Vec<ScriptWitness> = Vec::new();
+    for (tx_in, spent) in tx_ins.0.iter().zip(&inputs) {
+        let Some(args) = &tx_in.script else {
+            continue;
+        };
+        let Script::Plutus(version, script_bytes) = Script::read_checked(&args.script_file)? else {
             bail!(
                 "--tx-in-script-file takes a Plutus script, '{}' has a native one",
-                script_file.display()
+                args.script_file.display()
             );
         };
-
-        let datum_cbor = if i < tx_in_datum_file.len() {
-            script_data::from_json_file(&tx_in_datum_file[i])?
-        } else {
-            bail!(
-                "--tx-in-datum-file not provided for script witness at position {i}. \
-                 Each --tx-in-script-file requires a matching --tx-in-datum-file."
-            );
-        };
-
-        let redeemer_data_cbor = if i < tx_in_redeemer_file.len() {
-            script_data::from_json_file(&tx_in_redeemer_file[i])?
-        } else {
-            bail!(
-                "--tx-in-redeemer-file not provided for script witness at position {i}. \
-                 Each --tx-in-script-file requires a matching --tx-in-redeemer-file."
-            );
-        };
-
-        let ex_units = if i < tx_in_execution_units.len() {
-            parse_execution_units(&tx_in_execution_units[i])?
-        } else {
-            bail!(
-                "--tx-in-execution-units not provided for script witness at position {i}. \
-                 Each --tx-in-script-file requires a matching --tx-in-execution-units."
-            );
-        };
-
-        // The i-th script witness spends the i-th `--tx-in`; its redeemer
-        // points at that input's position in the body's input `Set`.
-        let Some(spent) = inputs.get(i) else {
-            bail!("--tx-in-script-file at position {i} has no matching --tx-in");
-        };
-        let redeemer_index = ledger_set(&inputs)
+        // The redeemer points at the input's position in the body's `Set`.
+        let redeemer_index = input_set
             .binary_search(spent)
             .expect("input is in its own set") as u32;
-
+        if script_witnesses
+            .iter()
+            .any(|witness| witness.redeemer_index == redeemer_index)
+        {
+            bail!("input {} is given twice with a script", tx_in.text);
+        }
         script_witnesses.push(ScriptWitness {
             version,
             script_bytes,
-            datum_cbor,
-            redeemer_data_cbor,
-            ex_units,
+            datum_cbor: script_data::from_json_file(&args.datum_file)?,
+            redeemer_data_cbor: script_data::from_json_file(&args.redeemer_file)?,
+            ex_units: parse_execution_units(&args.execution_units)?,
             redeemer_index,
         });
     }
@@ -2307,12 +2226,15 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
 impl TransactionCmd {
     pub fn run(self) -> Result<()> {
         match self.command {
-            // `build` and `build-raw` are identical — both delegate to cmd_build().
             // cmd_build is async (it may connect to the node for auto-balance),
             // so we drive it with a single-threaded tokio runtime here.
-            TxSubcommand::Build(args) | TxSubcommand::BuildRaw(args) => {
+            TxSubcommand::Build(args) => {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(cmd_build(args))
+                rt.block_on(cmd_build(args, false))
+            }
+            TxSubcommand::BuildRaw(args) => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(cmd_build(args, true))
             }
             TxSubcommand::Sign {
                 tx_body_file,

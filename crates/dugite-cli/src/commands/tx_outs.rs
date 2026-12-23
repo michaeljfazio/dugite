@@ -102,7 +102,7 @@ impl FromArgMatches for TxOuts {
 }
 
 /// An argument and its place on the command line.
-type Placed = (usize, String);
+pub(super) type Placed = (usize, String);
 
 fn group(
     tx_outs: Vec<Placed>,
@@ -129,7 +129,7 @@ fn group(
     ];
     for (option, arguments, datum) in datums {
         for argument in arguments {
-            let (index, text) = owner(option, argument, &places)?;
+            let (index, text) = owner(option, argument, ("--tx-out", "output"), &places)?;
             if outs[index].inline_datum.replace(datum(text)).is_some() {
                 return Err(format!("{option}: output {index} has a datum already"));
             }
@@ -137,7 +137,7 @@ fn group(
     }
     let option = "--tx-out-reference-script-file";
     for argument in script_files {
-        let (index, text) = owner(option, argument, &places)?;
+        let (index, text) = owner(option, argument, ("--tx-out", "output"), &places)?;
         let script = &mut outs[index].reference_script_file;
         if script.replace(text.into()).is_some() {
             return Err(format!("{option}: output {index} has a script already"));
@@ -146,26 +146,28 @@ fn group(
     Ok(outs)
 }
 
-/// The index of the output that the argument belongs to, and the argument without its `INDEX:`.
-fn owner(
+/// The index of the owner that the argument belongs to, and the argument without its `INDEX:`.
+/// `owners` has the places of the option `owner_option`, `noun` names one of them.
+pub(super) fn owner(
     option: &str,
     (place, text): Placed,
-    tx_outs: &[usize],
+    (owner_option, noun): (&str, &str),
+    owners: &[usize],
 ) -> Result<(usize, String), String> {
     if let Some((index, rest)) = text.split_once(':') {
         if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
             return match index.parse() {
-                Ok(index) if index < tx_outs.len() => Ok((index, rest.to_owned())),
+                Ok(index) if index < owners.len() => Ok((index, rest.to_owned())),
                 _ => Err(format!(
-                    "{option}: there is no output {index}; {} are given, counted from 0",
-                    tx_outs.len()
+                    "{option}: there is no {noun} {index}; {} are given, counted from 0",
+                    owners.len()
                 )),
             };
         }
     }
-    match tx_outs.iter().rposition(|tx_out| *tx_out < place) {
+    match owners.iter().rposition(|owner| *owner < place) {
         Some(index) => Ok((index, text)),
-        None => Err(format!("{option} has no --tx-out before it")),
+        None => Err(format!("{option} has no {owner_option} before it")),
     }
 }
 

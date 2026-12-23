@@ -12,6 +12,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `plutus_spend/cardano-cli-11.7.json` | `datum_bytes.rs` |
 | `hash_strings/cardano-cli-11.7.json` | `hash_strings.rs` |
 | `script_files/cardano-cli-11.7.json` | `script_files.rs` |
+| `tx_ins/cardano-cli-11.7.json` | `tx_ins.rs` |
 
 ## The two query files
 
@@ -33,3 +34,4 @@ cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply
 - `plutus_spend`: `tx` is the whole transaction that `transaction build-raw` wrote for one input with a script, datum and redeemer. The names in `datum` and `redeemer` stand for the entries of `data`. The execution units were 22 memory and 11 steps, the protocol parameters `golden/tx-set-encoding/pp.json`, the script `46450101002499`.
 - `hash_strings`: for each option the strings that cardano-cli took and those that it refused. All stand for `hash`, or for a hash that is a byte too short or too long: bech32 and bech32m, upper and mixed case, other prefixes, a wrong checksum, padding bits that are not zero.
 - `script_files`: `file` is the content of the script file. `raw`, `once`, `twice` and `thrice` in the names count the byte strings around the flat program. `hash` is the output of `hash script` and of `transaction policyid`, `credential` the script hash in a stake registration certificate, `reference` the reference script in an output, `witness` the whole transaction with the script as witness of the input. The datum and the redeemer were `{"int":42}`, the units 1 memory and 2 steps, the protocol parameters `golden/tx-set-encoding/pp.json`. `null` where cardano-cli refused the file.
+- `tx_ins`: `tx` is the whole transaction that `transaction build-raw` wrote for `args` followed by a collateral input (if `args` has none), one output, the fee 5 and the protocol parameters `golden/tx-set-encoding/pp.json`, `null` where it refused the command line. `without_tx_out` had no output. Execution units are in cardano-cli's form `(steps, memory)`.

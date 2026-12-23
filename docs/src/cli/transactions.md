@@ -15,7 +15,8 @@ dugite-cli transaction build \
 
 `transaction build-raw` accepts the identical flag set and produces
 identical output — it exists only so scripts that call `cardano-cli
-transaction build-raw` work unchanged.
+transaction build-raw` work unchanged. It also writes a body without a
+`--tx-out`, as cardano-cli does.
 
 ### Arguments
 
@@ -38,10 +39,10 @@ transaction build-raw` work unchanged.
 
 | Argument | Description |
 |----------|-------------|
-| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) for an input. The Nth one goes to the Nth `--tx-in`, see below |
-| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the `--tx-in-script-file` with the same number |
-| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the `--tx-in-script-file` with the same number |
-| `--tx-in-execution-units` | Execution units budget for the `--tx-in-script-file` with the same number, format `mem,steps` |
+| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) that locks the `--tx-in` before it. The input needs the next three options too |
+| `--tx-in-datum-file` | Datum of the `--tx-in` before it, a JSON file in the detailed schema: `{"int": 42}` |
+| `--tx-in-redeemer-file` | Redeemer of the `--tx-in` before it, a JSON file in the same schema |
+| `--tx-in-execution-units` | Execution units budget of the `--tx-in` before it, format `mem,steps` |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
@@ -53,26 +54,25 @@ transaction build-raw` work unchanged.
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
 
-**The `--tx-in-*` options are counted, not placed.** The first `--tx-in-script-file` goes to the
-first `--tx-in`, wherever it stands, and so on. Give the inputs that a script locks before all
-others. In cardano-cli the options belong to the `--tx-in` before them, so the same command line can
-mean another input there.
-
-The three `--tx-out-*` options belong to the `--tx-out` before them, as in
-cardano-cli:
+The four options of a script belong to the `--tx-in` before them, and the three `--tx-out-*` options
+to the `--tx-out` before them, as in cardano-cli:
 
 ```bash
 dugite-cli transaction build-raw \
   --tx-in <tx_hash>#0 \
+  --tx-in <tx_hash>#1 --tx-in-script-file script.plutus --tx-in-datum-file datum.json \
+    --tx-in-redeemer-file redeemer.json --tx-in-execution-units 1000000,500000000 \
+  --tx-in-collateral <tx_hash>#2 \
+  --protocol-params-file params.json \
   --tx-out "$PAYMENT+2000000" \
   --tx-out "$SCRIPT+3000000" --tx-out-inline-datum-value 42 \
   --fee 200000 --out-file tx.raw
 ```
 
-An option before the first `--tx-out` and a second datum or script for the same
-output are refused. This is a difference from cardano-cli, which gives them to
-the `--tx-out` that comes next. `INDEX:VALUE` names the output instead, counted
-from 0: `--tx-out-inline-datum-value 1:42`.
+An option before the first `--tx-in` or `--tx-out`, and a second one of the same kind for the same
+input or output, are refused. This is a difference from cardano-cli, which gives them to the one
+that comes next. `INDEX:VALUE` names the input or output instead, counted from 0 in the order of the
+command line: `--tx-out-inline-datum-value 1:42`, `--tx-in-script-file 1:script.plutus`.
 
 Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
 output that was locked with the hash of the same value in other bytes, for example with lists that

@@ -154,7 +154,7 @@ without it. Let your supervisor restart the node after exit code 1. See
 [Troubleshooting](./troubleshooting.md#a-task-of-the-node-panicked-or-ended).
 
 **Check every script that calls `dugite-cli transaction build` or `build-raw` before you use it with
-this release.** Two things have another meaning now. The old command line still exits with 0 and
+this release.** Three things have another meaning now. The old command line still exits with 0 and
 builds a **different transaction**:
 
 - `--tx-out-inline-datum-value` takes JSON without a schema, as in cardano-cli. `'{"int":42}'` was
@@ -165,6 +165,17 @@ builds a **different transaction**:
   they stood. For the two `-file` options, command lines with `INDEX:`, or with one output and
   the option after it, mean the same as before. `--tx-out-inline-datum-value` changes in every
   case, also with `INDEX:`.
+- `--tx-in-script-file`, `--tx-in-datum-file`, `--tx-in-redeemer-file` and `--tx-in-execution-units`
+  belong to the `--tx-in` before them, as in cardano-cli. The first ones went to the first `--tx-in`,
+  wherever they stood. With `--tx-in A --tx-in B --tx-in-script-file ...` the script now locks B and
+  no longer A. A command line means the same as before only if no input without a script stands
+  before an input with one; that the script directly follows its input is not enough. A list of all
+  inputs followed by several scripts is refused.
+
+  In two cases dugite-cli refuses what cardano-cli 11.7 accepts. An option before the first `--tx-in`:
+  cardano-cli gives it to the first input, although options elsewhere belong to the input before
+  them. The same input twice with a script each: cardano-cli writes the input once but a redeemer for
+  index 0 and one for index 1, and no node accepts that transaction.
 
 Funds are at risk: an output at a PlutusV1 or V2 script address that has no datum, or not the one
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
