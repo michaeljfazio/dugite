@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use dugite_primitives::hash::Hash32;
 use dugite_storage::immutable_db::ImmutableDBError;
+use dugite_storage::immutable_validation::GenesisStart;
 use dugite_storage::{progress, ImmutableConfig, ImmutableDB};
 
 /// `10 * k` of preprod.
@@ -32,7 +33,10 @@ fn the_check_of_the_stored_blocks_marks_its_progress() {
         dir.path(),
         &ImmutableConfig::default(),
         CHUNK_SIZE,
-        &[Hash32::from_bytes([1; 32])],
+        &GenesisStart {
+            parents: vec![Hash32::from_bytes([1; 32])],
+            byron_slots: 0,
+        },
         |_, _| true,
     );
     let (idle, took) = (progress::idle().unwrap(), opened_at.elapsed());

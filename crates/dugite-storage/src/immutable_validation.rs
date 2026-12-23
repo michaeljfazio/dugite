@@ -606,7 +606,18 @@ pub fn validate(
     genesis_parents: &[Hash32],
     body_check: BodyCheck,
 ) -> Result<Validation, ImmutableDBError> {
-    check(dir, chunk_size, genesis_parents, body_check, false)
+    let genesis = GenesisStart::from_parents(genesis_parents);
+    validate_from(dir, chunk_size, &genesis, body_check)
+}
+
+/// [`validate`] for a chain that starts as `genesis` says.
+pub fn validate_from(
+    dir: &Path,
+    chunk_size: u64,
+    genesis: &GenesisStart,
+    body_check: BodyCheck,
+) -> Result<Validation, ImmutableDBError> {
+    check(dir, chunk_size, genesis, body_check, false)
 }
 
 /// Whether the index of the last chunk that holds data is the one its blocks give, and
@@ -648,6 +659,123 @@ pub(crate) fn last_of_is_intact(
     Ok(true)
 }
 
+/// How the chain of the configured network starts.
+#[derive(Debug, Clone, Default)]
+pub struct GenesisStart {
+    /// The hashes besides the null hash of the later eras that mean "follows genesis"
+    /// (the Byron genesis hash). Empty: not known, and what the first block follows is
+    /// not checked.
+    pub parents: Vec<Hash32>,
+    /// The first slot of the Shelley era; 0 for a chain that does not start in Byron. A
+    /// block from before it follows a hash, never the null hash.
+    pub byron_slots: u64,
+}
+
+/// Whose chain a first block starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartOf {
+    ThisNetwork,
+    /// Another one; the text says what the block follows and what it should.
+    Another(String),
+    /// The null hash is the same for every genesis, or no genesis hash is known.
+    Unknown,
+}
+
+impl GenesisStart {
+    /// A chain that starts from one of `parents`, or in a later era.
+    fn from_parents(parents: &[Hash32]) -> Self {
+        Self {
+            parents: parents.to_vec(),
+            byron_slots: 0,
+        }
+    }
+
+    pub(crate) fn judge(&self, prev: Option<Hash32>, slot: u64) -> StartOf {
+        let follows = match prev {
+            _ if self.parents.is_empty() => return StartOf::Unknown,
+            Some(prev) if self.parents.contains(&prev) => return StartOf::ThisNetwork,
+            Some(prev) => prev.to_string(),
+            None if slot < self.byron_slots => {
+                "no block, as in a chain that does not start in Byron,".into()
+            }
+            None => return StartOf::Unknown,
+        };
+        let genesis: Vec<_> = self.parents.iter().map(Hash32::to_string).collect();
+        StartOf::Another(format!(
+            "follows {follows} and not the genesis of the configured network, {}",
+            genesis.join(" or ")
+        ))
+    }
+}
+
+/// The first block of an ImmutableDB directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstBlock {
+    /// No block is stored.
+    NoBlock,
+    Block {
+        /// `None` is the null hash of a chain that starts in Shelley or later.
+        prev: Option<Hash32>,
+        slot: u64,
+        /// The network magic, which only a Byron header holds.
+        byron_magic: Option<u32>,
+    },
+    /// The first block is missing or damaged.
+    Unreadable,
+}
+
+/// Read the first block in `dir`. Writes nothing. `chunk_size` gives a Byron block its
+/// slot.
+pub fn first_block(dir: &Path, chunk_size: u64) -> Result<FirstBlock, ImmutableDBError> {
+    if !dir.exists() {
+        return Ok(FirstBlock::NoBlock);
+    }
+    let numbers = chunk_numbers(dir)?;
+    if numbers.first().is_some_and(|&n| n > 0) {
+        return Ok(FirstBlock::Unreadable);
+    }
+    let cannot_check = |chunk, path: PathBuf, source| ImmutableDBError::CannotCheck {
+        chunk,
+        file: path.display().to_string(),
+        source,
+    };
+    for &chunk in &numbers {
+        let path = chunk_file(dir, chunk, "chunk");
+        let data = std::fs::read(&path).map_err(|e| cannot_check(chunk, path, e))?;
+        if data.is_empty() {
+            let index = chunk_file(dir, chunk, "secondary");
+            let index_data = read_file(&index).map_err(|e| cannot_check(chunk, index, e))?;
+            if index_data.is_some_and(|i| !i.is_empty()) {
+                return Ok(FirstBlock::Unreadable);
+            }
+            continue;
+        }
+        let read = || {
+            let block = data.get(..skip_cbor_value(&data).ok()?)?;
+            let header = read_header(block, chunk_size)?;
+            Some(FirstBlock::Block {
+                prev: header.prev,
+                slot: header.slot,
+                byron_magic: byron_magic(block),
+            })
+        };
+        return Ok(read().unwrap_or(FirstBlock::Unreadable));
+    }
+    Ok(FirstBlock::NoBlock)
+}
+
+fn byron_magic(block: &[u8]) -> Option<u32> {
+    let mut d = minicbor::Decoder::new(block);
+    d.array().ok()?;
+    if d.u64().ok()? > 1 {
+        return None;
+    }
+    let (start, end) = dugite_serialization::block_header_span(block)?;
+    let mut d = minicbor::Decoder::new(block.get(start..end)?);
+    d.array().ok()?;
+    d.u32().ok()
+}
+
 /// What [`validate_excerpt`] found.
 #[derive(Debug)]
 pub struct Report {
@@ -668,7 +796,7 @@ pub fn validate_excerpt(
     chunk_size: u64,
     body_check: BodyCheck,
 ) -> Result<Report, ImmutableDBError> {
-    let found = check(dir, chunk_size, &[], body_check, true)?;
+    let found = check(dir, chunk_size, &GenesisStart::default(), body_check, true)?;
     Ok(Report {
         blocks: found.blocks,
         bytes: found.bytes,
@@ -682,7 +810,7 @@ pub fn validate_excerpt(
 fn check(
     dir: &Path,
     chunk_size: u64,
-    genesis_parents: &[Hash32],
+    genesis: &GenesisStart,
     body_check: BodyCheck,
     is_excerpt: bool,
 ) -> Result<Validation, ImmutableDBError> {
@@ -821,19 +949,18 @@ fn check(
                                 before.slot,
                             ));
                         }
-                        (None, _, Some(prev))
-                            if !genesis_parents.is_empty() && !genesis_parents.contains(&prev) =>
-                        {
-                            return Err(ImmutableDBError::NotThisChain {
-                                chunk: found.chunk,
-                                reason: format!(
-                                    "the first stored block, at slot {}, follows {prev} and not \
-                                     the genesis of the configured network. The likely cause is \
-                                     the genesis configuration or the database path of another \
-                                     network; nothing was changed",
-                                    first.slot
-                                ),
-                            });
+                        (None, _, prev) => {
+                            if let StartOf::Another(why) = genesis.judge(prev, first.slot) {
+                                return Err(ImmutableDBError::NotThisChain {
+                                    chunk: found.chunk,
+                                    reason: format!(
+                                        "the first stored block, at slot {}, {why}. The likely \
+                                         cause is the genesis configuration or the database path \
+                                         of another network; nothing was changed",
+                                        first.slot
+                                    ),
+                                });
+                            }
                         }
                         _ => {}
                     }
@@ -1098,6 +1225,11 @@ mod tests {
     }
 
     fn chain_at(slot_of: impl Fn(u64) -> u64) -> Vec<Stored> {
+        chain_from(Some(genesis()), slot_of)
+    }
+
+    /// `first`: what the first block follows, `None` for the null hash.
+    fn chain_from(first: Option<Hash32>, slot_of: impl Fn(u64) -> u64) -> Vec<Stored> {
         let base = praos_fixtures::base_cbor();
         let base_slot = dugite_serialization::decode_block_minimal(&base)
             .unwrap()
@@ -1109,11 +1241,16 @@ mod tests {
             b
         };
         let from = head(base_slot);
-        let mut parent = genesis();
+        let mut parent = first.unwrap_or_else(genesis);
         (0..LEN as u64)
             .map(|n| {
                 let slot = slot_of(n);
                 let mut cbor = praos_fixtures::variant(parent, 0, n as u8, 0).cbor;
+                if n == 0 && first.is_none() {
+                    let hash = [&[0x58, 0x20][..], parent.as_bytes()].concat();
+                    let at = cbor.windows(34).position(|w| w == hash).expect("parent");
+                    cbor.splice(at..at + 34, [0xf6]);
+                }
                 let at = cbor.windows(5).position(|w| w == from).expect("the slot");
                 cbor[at..at + 5].copy_from_slice(&head(slot));
                 let block = dugite_serialization::decode_block_minimal(&cbor).unwrap();
@@ -2569,7 +2706,7 @@ mod tests {
             dir.path(),
             &ImmutableConfig::default(),
             CHUNK,
-            &[Hash32::from_bytes([8; 32])],
+            &GenesisStart::from_parents(&[Hash32::from_bytes([8; 32])]),
             shelley_body_check,
         );
         assert!(opened.is_err());
@@ -2593,6 +2730,108 @@ mod tests {
         let error = opened.err().expect("refused").to_string();
         assert!(error.contains("genesis configuration"), "{error}");
         assert_eq!(files(&immutable), before);
+    }
+
+    /// After a clean stop nothing else compares the first block with genesis. A database
+    /// without a network marker is compared before it is opened, and nothing changes.
+    #[test]
+    fn a_database_without_a_marker_is_compared_with_genesis() {
+        use crate::chain_db::{check_network, write_db_marker};
+        let ours = GenesisStart::from_parents(&[genesis()]);
+        let other = GenesisStart::from_parents(&[Hash32::from_bytes([8; 32])]);
+        for clean in [true, false] {
+            let (stored, _) = stored(clean);
+            let db = tempfile::tempdir().unwrap();
+            let immutable = db.path().join("immutable");
+            let check = |genesis| check_network(db.path(), 5, genesis, CHUNK);
+            assert!(check(&ours).unwrap(), "a new database");
+            std::fs::create_dir(&immutable).unwrap();
+            assert!(check(&ours).unwrap(), "a new database");
+            for (name, data) in files(stored.path()) {
+                std::fs::write(immutable.join(name), data).unwrap();
+            }
+            let before = files(&immutable);
+
+            assert!(check(&ours).unwrap());
+            let no_genesis = GenesisStart::default();
+            assert!(!check(&no_genesis).unwrap(), "no genesis hash");
+            let error = check(&other).unwrap_err().to_string();
+            for named in [genesis(), other.parents[0]] {
+                assert!(error.contains(&named.to_string()), "{error}");
+            }
+            assert!(!db.path().join("protocolMagicId").exists());
+            assert_eq!(files(&immutable), before);
+
+            // A first block that cannot be read proves neither.
+            let first = chunk_file(&immutable, 0, "chunk");
+            let whole = std::fs::read(&first).unwrap();
+            for harmed in [&whole[..500], &b""[..]] {
+                std::fs::write(&first, harmed).unwrap();
+                assert!(!check(&other).unwrap());
+            }
+            std::fs::remove_file(&first).unwrap();
+            assert!(!check(&other).unwrap());
+            std::fs::write(&first, whole).unwrap();
+
+            // With the marker the first block is not looked at, as in cardano-node.
+            write_db_marker(db.path(), 5).unwrap();
+            assert!(check(&other).unwrap());
+            check_network(db.path(), 6, &ours, CHUNK).unwrap_err();
+        }
+    }
+
+    /// The null hash is the parent of the first block of every chain that starts in Shelley
+    /// or later. A chain that starts in Byron has none before its Shelley era: the check of
+    /// every block and the one without a marker both refuse it there.
+    #[test]
+    fn a_first_block_without_a_parent_is_not_a_byron_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let immutable = dir.path().join("immutable");
+        std::fs::create_dir(&immutable).unwrap();
+        let chain = chain_from(None, |n| n / 3 * CHUNK + 10 * (n % 3 + 1));
+        let mut db = open(&immutable).unwrap();
+        append(&mut db, &chain);
+        db.flush().unwrap();
+        drop(db);
+        std::fs::remove_file(immutable.join(CLEAN_MARKER)).unwrap();
+        let before = chunk_files(&immutable);
+        let first_slot = chain[0].slot;
+        for (byron_slots, refused) in [
+            (0, false),
+            // No block was made in the Byron era.
+            (first_slot, false),
+            (first_slot + 1, true),
+            (4_492_800, true),
+        ] {
+            let start = GenesisStart {
+                parents: vec![genesis()],
+                byron_slots,
+            };
+            let every = validate_from(&immutable, CHUNK, &start, shelley_body_check);
+            match every {
+                Err(ImmutableDBError::NotThisChain { chunk: 0, .. }) if refused => {}
+                Ok(found) if !refused => assert!(found.is_intact()),
+                other => panic!("{byron_slots}: {:?}", other.map(|v| v.cut)),
+            }
+            let unmarked = crate::chain_db::check_network(dir.path(), 5, &start, CHUNK);
+            match unmarked {
+                Err(e) => assert!(refused && e.to_string().contains("no block"), "{e}"),
+                Ok(known) => assert!(!refused && !known, "{byron_slots}: it cannot be told"),
+            }
+            // The ChainDB hands both on.
+            let opened = crate::chain_db::ChainDB::open_with_genesis(
+                dir.path(),
+                &ImmutableConfig::default(),
+                10,
+                CHUNK,
+                &start,
+                shelley_body_check,
+            );
+            assert_eq!(opened.is_err(), refused, "{byron_slots}");
+            drop(opened);
+            let _ = std::fs::remove_file(immutable.join(CLEAN_MARKER));
+        }
+        assert_eq!(chunk_files(&immutable), before);
     }
 
     /// Blocks that name each other but whose slots do not increase, inside a chunk

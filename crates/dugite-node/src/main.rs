@@ -629,6 +629,9 @@ struct DumpLedger {
     ledger: dugite_ledger::LedgerState,
     byron_epoch_length: u64,
     max_lovelace_supply: u64,
+    network_magic: u64,
+    genesis_start: dugite_storage::immutable_validation::GenesisStart,
+    chunk_size: u64,
 }
 
 /// Build the ledger a fresh node starts from: the same genesis files, the same
@@ -653,17 +656,19 @@ fn dump_snapshot_ledger(
     // returned to the reserves).
     let mut byron_genesis_utxos: Vec<(Vec<u8>, u64)> = Vec::new();
     let mut byron_genesis_loaded: Option<genesis::ByronGenesis> = None;
+    let mut byron_genesis_hash = None;
     if let Some(ref genesis_path) = node_config.byron_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
         // Fatal, as in `Node::new` and as for the Shelley genesis below.
         {
-            let (genesis, _hash) = genesis::ByronGenesis::load_with_hash(&genesis_path)
+            let (genesis, hash) = genesis::ByronGenesis::load_with_hash(&genesis_path)
                 .with_context(|| {
                     format!(
                         "failed to load the Byron genesis {}",
                         genesis_path.display()
                     )
                 })?;
+            byron_genesis_hash = Some(hash);
             let k = genesis.security_param();
             byron_epoch_length = 10 * k;
             byron_slot_duration_ms = genesis.slot_duration_ms();
@@ -814,6 +819,13 @@ fn dump_snapshot_ledger(
         conway_constitution,
     );
 
+    let chunk_size = dugite_storage::chain_db::immutable_chunk_size(
+        byron_genesis_loaded
+            .as_ref()
+            .map_or(dugite_storage::chain_db::DEFAULT_SECURITY_PARAM_K, |g| {
+                g.security_param() as usize
+            }),
+    );
     Ok(DumpLedger {
         ledger,
         byron_epoch_length,
@@ -821,6 +833,14 @@ fn dump_snapshot_ledger(
             .as_ref()
             .map(|sg| sg.max_lovelace_supply)
             .unwrap_or(45_000_000_000_000_000u64),
+        network_magic,
+        genesis_start: node::genesis_start(
+            node_config,
+            byron_genesis_hash,
+            chunk_size,
+            network_magic,
+        ),
+        chunk_size,
     })
 }
 
@@ -855,7 +875,16 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         mut ledger,
         byron_epoch_length,
         max_lovelace_supply,
+        network_magic,
+        genesis_start,
+        chunk_size,
     } = dump_snapshot_ledger(&node_config, &config_dir)?;
+    dugite_storage::chain_db::check_network(
+        &args.database_path,
+        network_magic,
+        &genesis_start,
+        chunk_size,
+    )?;
 
     let immutable_dir = args.database_path.join("immutable");
     if !immutable_dir.is_dir() {
@@ -2513,6 +2542,10 @@ async fn run_db_info(args: DbInfoArgs) -> Result<()> {
         .parse()
         .map_err(|e: String| anyhow::anyhow!(e))?;
 
+    // There is no configuration to compare with, so the network is only shown. A
+    // marker that cannot be read is an error.
+    let network_magic = dugite_storage::chain_db::read_db_marker(db_path)?;
+
     // Genuinely read-only: `open_with_config` enters WRITE mode, and this
     // command has no genesis file, so it would record a guessed slots-per-chunk
     // into the database and lock the real node out (#1081).
@@ -2561,6 +2594,10 @@ async fn run_db_info(args: DbInfoArgs) -> Result<()> {
     if !chain_db.is_locked() {
         println!("  Lock:               none taken (no lock file): start no node meanwhile");
     }
+    println!(
+        "  Network magic:      {}",
+        network_magic.map_or("not recorded".to_string(), |m| m.to_string())
+    );
     println!();
     println!("ImmutableDB:");
     println!(
