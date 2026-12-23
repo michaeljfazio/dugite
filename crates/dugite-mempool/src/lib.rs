@@ -286,8 +286,8 @@ struct MempoolEntry {
     tx_hash: TransactionHash,
     size_bytes: usize,
     /// The byte dimension of the tx's measure, `txInBlockSize` = `sizeTxF + 4`
-    /// ([`capacity::tx_in_block_size`]). `size_bytes` is the wire length, which is what
-    /// block building and the wire protocols use.
+    /// ([`capacity::tx_in_block_size`]). The mempool and a block are filled by it;
+    /// `size_bytes` is the wire length, which the wire protocols use.
     measure_bytes: usize,
     fee: Lovelace,
     ex_units_mem: u64,
@@ -2162,6 +2162,10 @@ impl Mempool {
     /// judges every candidate before the size and ExUnit budgets are checked, so a verdict that
     /// refuses a tx (an expired TTL included) lets the caller exclude its dependents.
     ///
+    /// `max_size` bounds the sum of the txs' byte measures (`txInBlockSize`, `sizeTxF + 4`), not
+    /// of their wire lengths: [`capacity::block_capacity`] leaves 1024 bytes for the block's own
+    /// framing, and the 4 are for that of each tx.
+    ///
     /// For a tx it takes, `accept` returns the bytes of reference scripts the tx is charged
     /// (`txMeasureRefScripts`, ouroboros-consensus `Shelley/Ledger/Mempool.hs` L755-778). Only
     /// the caller has the ledger state to measure them in; the running total is bounded by
@@ -2223,12 +2227,12 @@ impl Mempool {
                     left_out.insert(*tx_hash);
                     continue;
                 };
-                if total_size + entry.size_bytes > max_size {
+                if total_size + entry.measure_bytes > max_size {
                     // Block is full by size — stop (strict prefix, no skipping)
                     debug!(
                         target: "forge",
                         tx        = %tx_hash,
-                        tx_bytes  = entry.size_bytes,
+                        tx_bytes  = entry.measure_bytes,
                         used      = total_size,
                         max       = max_size,
                         "TraceForgeBlockFull: block body size limit reached, remaining txs not included",
@@ -2271,7 +2275,7 @@ impl Mempool {
 
                 result.push(entry.tx.clone());
                 total_ref_scripts = total_ref_scripts.saturating_add(ref_scripts);
-                total_size += entry.size_bytes;
+                total_size += entry.measure_bytes;
                 total_ex_mem = total_ex_mem.saturating_add(tx_mem);
                 total_ex_steps = total_ex_steps.saturating_add(tx_steps);
             }

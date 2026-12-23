@@ -17,6 +17,7 @@ use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
+use dugite_mempool::capacity::{block_capacity, TxMeasure};
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
 
@@ -433,8 +434,8 @@ impl BlockUtxoDelta {
 }
 
 /// The transactions the forger may put in a block at `forge_slot`: the FIFO prefix of the pool
-/// that fits `max_*`, restricted to those that still apply against the ledger ticked to
-/// `forge_slot` (`implGetSnapshotFor`). The pool is NOT modified: a tx dropped here stays for
+/// that fits [`block_capacity`] of the ledger ticked to `forge_slot` and has at most `max_count`
+/// txs, restricted to those that still apply against that ledger (`implGetSnapshotFor`). The pool is NOT modified: a tx dropped here stays for
 /// the next sweep to judge, as in Haskell.
 ///
 /// The ticked parameters are [`LedgerState::protocol_params_after_tick`] (a queued update that is
@@ -460,7 +461,6 @@ impl BlockUtxoDelta {
 /// modelled for the PARAMETER change only; a governance enactment other than a parameter
 /// update, a committee change, and the re-decode of pooled txs in a new era at a hard fork are
 /// not applied at the tick. The era sweep after the fork block handles the last.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn forge_snapshot(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
@@ -468,9 +468,6 @@ pub(crate) fn forge_snapshot(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
-    max_block_body_size: usize,
-    max_block_ex_mem: u64,
-    max_block_ex_steps: u64,
 ) -> Vec<Transaction> {
     if mempool.is_empty() {
         return Vec::new();
@@ -493,14 +490,10 @@ pub(crate) fn forge_snapshot(
         forge_slot,
         recorded_basis,
         max_count,
-        max_block_body_size,
-        max_block_ex_mem,
-        max_block_ex_steps,
     )
 }
 
 /// [`forge_snapshot`] without the rule for the first block of an epoch.
-#[allow(clippy::too_many_arguments)]
 fn snapshot_at(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
@@ -508,9 +501,6 @@ fn snapshot_at(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
-    max_block_body_size: usize,
-    max_block_ex_mem: u64,
-    max_block_ex_steps: u64,
 ) -> Vec<Transaction> {
     let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
@@ -523,12 +513,7 @@ fn snapshot_at(
         base,
         forge_slot,
         recorded_basis,
-        (
-            max_count,
-            max_block_body_size,
-            max_block_ex_mem,
-            max_block_ex_steps,
-        ),
+        max_count,
         |tx, params, rerun| {
             let ctx = sequence.context(tx);
             pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)?;
@@ -559,15 +544,16 @@ fn ticked_params_and_rerun(
 }
 
 /// [`forge_snapshot`] with the per-tx verdict injected (`tx`, the TICKED parameters, whether
-/// to re-run Phase-2; the bytes of reference scripts the tx is charged). The block's
-/// reference-script limit is the ticked era's and parameters' (`blockCapacityConwayMeasure`,
-/// ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Mempool.hs` L739-753); an era before Conway has none.
+/// to re-run Phase-2; the bytes of reference scripts the tx is charged). The limits of the block
+/// are those of the ticked era and parameters in every dimension (`getTransactionsToForge` takes
+/// what fits `blockCapacityTxMeasure` of the ticked state, ouroboros-consensus 5.5.0.0
+/// `NodeKernel/Forge.hs`).
 fn forge_snapshot_by(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
-    limits: (usize, usize, u64, u64),
+    max_count: usize,
     verdict: impl FnMut(
         &Transaction,
         &dugite_primitives::protocol_params::ProtocolParameters,
@@ -579,16 +565,14 @@ fn forge_snapshot_by(
     let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
     let on_chain = |i: &TransactionInput| base.contains(i);
-    let max_ref_scripts =
-        dugite_mempool::capacity::block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0))
-            .ref_scripts_bytes;
+    let capacity = block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0));
     let (txs, dropped) = select(
         mempool,
         forge_slot,
         &ticked,
         rerun_phase2,
-        limits,
-        max_ref_scripts,
+        max_count,
+        capacity,
         on_chain,
         verdict,
     );
@@ -616,8 +600,8 @@ fn forge_snapshot_by(
 }
 
 /// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
-/// fits `limits` (count, body bytes, ExUnits mem, steps) and `max_ref_scripts` (the bytes
-/// `verdict` returns for each tx it accepts), restricted to the txs whose inputs
+/// fits `max_count` and `capacity` (`verdict` returns the bytes of reference scripts of each tx
+/// it accepts), restricted to the txs whose inputs
 /// resolve against `on_chain` plus the txs accepted before them ([`BlockUtxoDelta`]) and that
 /// `verdict` accepts. A refused tx (a TTL expiry included: the verdict at the forging slot
 /// judges it) produces nothing, so every tx spending its outputs is left out too. Returns the
@@ -628,8 +612,8 @@ fn select(
     forge_slot: SlotNo,
     ticked: &dugite_primitives::protocol_params::ProtocolParameters,
     rerun_phase2: bool,
-    limits: (usize, usize, u64, u64),
-    max_ref_scripts: u64,
+    max_count: usize,
+    capacity: TxMeasure,
     on_chain: impl Fn(&TransactionInput) -> bool,
     mut verdict: impl FnMut(
         &Transaction,
@@ -639,7 +623,6 @@ fn select(
 ) -> (Vec<Transaction>, usize) {
     let mut block = BlockUtxoDelta::default();
     let mut dropped = 0usize;
-    let (count, bytes, mem, steps) = limits;
     let accept = |tx: &Transaction| {
         if let Some(input) = block.unresolved(tx, &on_chain) {
             tracing::warn!(
@@ -674,7 +657,14 @@ fn select(
             }
         }
     };
-    let txs = mempool.get_txs_for_block_filtered(count, bytes, mem, steps, max_ref_scripts, accept);
+    let txs = mempool.get_txs_for_block_filtered(
+        max_count,
+        usize::try_from(capacity.bytes).unwrap_or(usize::MAX),
+        capacity.ex_mem,
+        capacity.ex_steps,
+        capacity.ref_scripts_bytes,
+        accept,
+    );
     (txs, dropped)
 }
 
@@ -821,9 +811,6 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
-            90_000,
-            u64::MAX,
-            u64::MAX,
         )
         .iter()
         .map(|t| t.hash)
@@ -1029,9 +1016,6 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
-            90_000,
-            u64::MAX,
-            u64::MAX,
         );
         let hashes = forged.iter().map(|t| t.hash).collect();
         let verdict = ls.clone().apply_block(
@@ -2021,9 +2005,6 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
-            90_000,
-            u64::MAX,
-            u64::MAX,
         );
         let forged_hashes: Vec<Hash32> = forged.iter().map(|t| t.hash).collect();
 
@@ -2169,7 +2150,7 @@ pub(super) mod tests {
                 base,
                 SlotNo(slot),
                 Some(&basis),
-                (500, 90_000, u64::MAX, u64::MAX),
+                500,
                 |_, _, rerun| {
                     seen.push(rerun);
                     Ok(0)
@@ -2205,7 +2186,7 @@ pub(super) mod tests {
                 &LedgerView::tip(&ls),
                 SlotNo(slot),
                 recorded,
-                (500, 90_000, u64::MAX, u64::MAX),
+                500,
                 |_, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
                     Ok(0)
@@ -2324,7 +2305,7 @@ pub(super) mod tests {
             &LedgerView::tip(&ls),
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
-            (500, 90_000, u64::MAX, u64::MAX),
+            500,
             |_, _, _| Ok(0),
         )
         .iter()
@@ -2461,9 +2442,6 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
-                90_000,
-                u64::MAX,
-                u64::MAX,
             )
             .iter()
             .map(|t| t.hash)

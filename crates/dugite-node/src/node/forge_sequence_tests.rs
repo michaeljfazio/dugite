@@ -142,6 +142,11 @@ fn tx_bytes(i: u32, delta: i64, keys: &[Key], edit: impl FnOnce(&mut Transaction
     tx.era = Era::Conway;
     tx.body = body;
     tx.is_valid = true;
+    signed_bytes(tx, keys)
+}
+
+/// The wire bytes of `tx`, signed by `keys`.
+fn signed_bytes(mut tx: Transaction, keys: &[Key]) -> Vec<u8> {
     let id = dugite_serialization::decode_transaction(
         CONWAY,
         &dugite_serialization::encode_transaction(&tx),
@@ -156,6 +161,26 @@ fn tx_bytes(i: u32, delta: i64, keys: &[Key], edit: impl FnOnce(&mut Transaction
         })
         .collect();
     dugite_serialization::encode_transaction(&tx)
+}
+
+/// The payment of [`tx_bytes`] with a metadatum.
+fn metadata_tx_bytes(i: u32) -> Vec<u8> {
+    let decode = |bytes: &[u8]| dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
+    let mut tx = decode(&tx_bytes(i, 0, &[], |_| {}));
+    // Encoded from the fields from here on.
+    (tx.raw_cbor, tx.raw_body_cbor, tx.raw_witness_cbor) = (None, None, None);
+    tx.auxiliary_data = Some(AuxiliaryData {
+        metadata: [(1, TransactionMetadatum::Int(1))].into(),
+        native_scripts: vec![],
+        plutus_v1_scripts: vec![],
+        plutus_v2_scripts: vec![],
+        plutus_v3_scripts: vec![],
+        raw_cbor: None,
+    });
+    let on_wire = decode(&dugite_serialization::encode_transaction(&tx));
+    let metadata = on_wire.auxiliary_data.unwrap().raw_cbor.unwrap();
+    tx.body.auxiliary_data_hash = Some(dugite_primitives::hash::blake2b_256(&metadata));
+    signed_bytes(tx, &[sk()])
 }
 
 fn certs(cs: Vec<Certificate>) -> impl FnOnce(&mut TransactionBody) {
@@ -602,12 +627,17 @@ async fn a_hot_key_for_a_committee_member_an_earlier_tx_resigns() {
 /// A node that forges, its ledger holding two funding inputs and a rewarded account, and its
 /// pool `txs`. Returns it with its tip.
 async fn forging_node(txs: &[Vec<u8>]) -> (Harness, (u64, Hash32)) {
-    let mut h = Harness::new(10).await;
+    ready_to_forge(Harness::new(10).await, 2, txs).await
+}
+
+/// `h`, forging, its ledger holding `inputs` funding inputs and a rewarded account, and its pool
+/// `txs`. Returns it with its tip.
+async fn ready_to_forge(mut h: Harness, inputs: u32, txs: &[Vec<u8>]) -> (Harness, (u64, Hash32)) {
     let tip = h.bootstrap(Era::Conway, 10).await;
     h.enable_forging().await;
     {
         let mut ls = h.node.ledger_state.write().await;
-        for i in 0..2 {
+        for i in 0..inputs {
             let value = dugite_primitives::value::Value::lovelace(FUND);
             let funds = output(key_address(), value);
             ls.utxo.utxo_set.insert(txin(i, 0x10), funds);
@@ -655,6 +685,40 @@ async fn the_node_forges_and_adopts_one_of_two_conflicting_withdrawals() {
     let first = dugite_serialization::decode_transaction(CONWAY, &txs[0]).unwrap();
     let (_, _, forged) = forge_next(&mut h, tip.0 + 1..EPOCH_LENGTH - 1, tip).await;
     assert_eq!(forged, vec![first.hash]);
+}
+
+/// A block that is full of small txs is one the node adopts. The framing of the body counts too:
+/// the entry of a tx in the map of metadata has a key of 3 bytes from index 256 on, so the body
+/// is larger than the sum of the txs on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_full_of_txs_with_metadata_is_within_its_size() {
+    let txs: Vec<_> = (0..460).map(metadata_tx_bytes).collect();
+    // On the wire, 450 of them are exactly as large as a block body may be.
+    let limit: usize = txs[..450].iter().map(Vec::len).sum();
+    let mut h = Harness::new_with_genesis(10, 40, Default::default(), |genesis| {
+        let from = "\"maxBlockBodySize\": 90112";
+        assert!(genesis.contains(from));
+        genesis.replace(from, &format!("\"maxBlockBodySize\": {limit}"))
+    })
+    .await;
+    // The harness node's own pool holds 100 txs.
+    h.node.mempool = std::sync::Arc::new(dugite_mempool::Mempool::new(Default::default()));
+    let (mut h, tip) = ready_to_forge(h, 460, &txs).await;
+    let ids = h.node.mempool.tx_hashes_ordered();
+    assert_eq!(ids.len(), 460);
+
+    let (_, hash, forged) = forge_next(&mut h, tip.0 + 1..EPOCH_LENGTH - 1, tip).await;
+
+    let count = forged.len();
+    assert!(count > 300, "{count}");
+    assert_eq!(forged, ids[..count]);
+    // The measure of each is `sizeTxF` (without the `isValid` byte) + 4, that of the block 1024
+    // less than its limit. One more does not fit.
+    let measure = |n: usize| txs[..n].iter().map(|tx| tx.len() + 3).sum::<usize>();
+    assert!(measure(count) <= limit - 1024 && measure(count + 1) > limit - 1024);
+    let cbor = h.node.chain_db.read().await.get_block(&hash).unwrap();
+    let block = h.decode(&cbor.expect("stored")).unwrap();
+    assert!(block.header.body_size <= limit as u64);
 }
 
 /// The epoch change pays the fixture account.

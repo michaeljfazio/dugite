@@ -319,8 +319,8 @@ fn wrap_cbor(data: &[u8]) -> Vec<u8> {
 pub struct BlockProducerConfig {
     /// Protocol version to stamp on forged blocks
     pub protocol_version: ProtocolVersion,
-    /// Maximum block body size in bytes
-    pub _max_block_body_size: u64,
+    /// `maxBlockBodySize` of the ledger ticked to the slot. A larger block is not signed.
+    pub max_block_body_size: u64,
     /// Maximum number of transactions per block
     pub _max_txs_per_block: usize,
     /// Current era for the forged block
@@ -353,7 +353,7 @@ impl Default for BlockProducerConfig {
                 major: 11,
                 minor: 0,
             },
-            _max_block_body_size: 90112,
+            max_block_body_size: 90112,
             _max_txs_per_block: 500,
             era: Era::Conway,
             slots_per_kes_period: 129600,
@@ -389,6 +389,16 @@ pub fn forge_block(
     // Encode transaction bodies to compute body hash and size
     let body_hash = dugite_serialization::compute_block_body_hash(&transactions);
     let body_size = compute_body_size(&transactions);
+    // The selection leaves room for the framing of the block, so this never happens. If it did,
+    // every node would refuse the block, and its signature would have used up the slot.
+    if body_size > config.max_block_body_size {
+        anyhow::bail!(
+            "the block body has {body_size} bytes, more than maxBlockBodySize {} ({} transactions): \
+             not signed",
+            config.max_block_body_size,
+            transactions.len()
+        );
+    }
 
     // Compute the nonce VRF contribution stamped on the header for Praos
     // (Babbage/Conway/Dijkstra). On the wire this field carries:
@@ -751,6 +761,27 @@ mod tests {
 
         assert_eq!(block.transactions.len(), 1);
         assert!(block.header.body_size > 0);
+
+        // As large as a body may be, it is signed; one byte larger, it is not.
+        let forge_with_limit = |max_block_body_size| {
+            let config = BlockProducerConfig {
+                max_block_body_size,
+                ..Default::default()
+            };
+            forge_block(
+                &creds,
+                &config,
+                SlotNo(2000),
+                BlockNo(200),
+                Hash32::ZERO,
+                &epoch_nonce,
+                block.transactions.clone(),
+            )
+        };
+        let size = block.header.body_size;
+        assert!(forge_with_limit(size).is_ok());
+        let refused = forge_with_limit(size - 1).unwrap_err().to_string();
+        assert!(refused.contains("maxBlockBodySize"), "{refused}");
     }
 
     #[test]
