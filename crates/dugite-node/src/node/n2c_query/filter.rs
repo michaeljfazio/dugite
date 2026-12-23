@@ -240,6 +240,25 @@ pub fn filter_arg<T>(
     }
 }
 
+/// Refuses a set that names an element twice, as `decodeSet` does from version 9 on
+/// (`decodeSetEnforceNoDuplicates`, cardano-ledger 8af7a3a915 `Binary/Decoding/Decoder.hs`
+/// L942-965). For a query whose argument ouroboros-consensus reads with `fromEraCBOR @era`:
+/// that takes the lowest version of the era, which is 9 for Conway. Up to 8 repeats are merged.
+pub fn refuse_repeats<T: Eq + std::hash::Hash>(
+    query: &str,
+    items: &[T],
+) -> Result<(), Box<QueryResult>> {
+    let distinct = items.iter().collect::<std::collections::HashSet<_>>().len();
+    if distinct == items.len() {
+        return Ok(());
+    }
+    tracing::debug!("{query}: {} elements, {distinct} distinct", items.len());
+    Err(Box::new(QueryResult::Error(format!(
+        "{query}: the set has {} elements but only {distinct} distinct ones",
+        items.len()
+    ))))
+}
+
 /// Decode a `cardano-binary` `FromCBOR (Set a)` argument (`decodeSetSkel`, cardano-base
 /// `Cardano/Binary/FromCBOR.hs` L555-575), which is stricter than the era-aware sets
 /// [`filter_arg`] reads: the tag 258 is REQUIRED, the list is DEFINITE, and the elements must
