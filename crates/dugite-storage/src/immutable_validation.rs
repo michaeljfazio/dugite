@@ -2838,6 +2838,10 @@ mod tests {
         };
         mode(0o200);
         if std::fs::read(&file).is_ok() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI must not run this test as root: it would check nothing"
+            );
             eprintln!("not tested: this user (root?) reads files without permission");
             return;
         }
