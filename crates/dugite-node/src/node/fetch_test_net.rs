@@ -357,4 +357,9 @@ impl Net {
                 .unwrap();
         }
     }
+
+    /// Send this message of the BlockFetch server, unless the node has ended the connection.
+    pub(super) async fn answer_if_open(&mut self, msg: &blockfetch::BlockFetchMessage) {
+        let _ = self.blockfetch.send(blockfetch::encode_message(msg)).await;
+    }
 }

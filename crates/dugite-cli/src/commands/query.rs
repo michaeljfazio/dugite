@@ -5952,6 +5952,18 @@ mod tests {
         hex::decode(text.trim()).expect("fixture is hex")
     }
 
+    /// The tokens of the third output of `output_forms`, as cardano-cli 11.7.0.0 prints them: 24
+    /// assets under one policy, then one asset under each of 23 policies.
+    fn output_forms_tokens() -> String {
+        let one_policy = (0..24u32).map(|i| (100 + i, 0x10u8, format!("asset{i:02}")));
+        let one_asset = (0x11..=0x27u8).map(|p| (1, p, "asset00".to_string()));
+        one_policy
+            .chain(one_asset)
+            .map(|(n, p, name)| format!("{n} {}.{}", hex::encode([p; 28]), hex::encode(name)))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+
     /// `query utxo` reads every output form the node sends: the real preprod Babbage map
     /// with a native reference script (8ec13824#0), the Shelley `[address, coin]` and the
     /// Alonzo `[address, value, datum_hash]` whose 24-entry multi-asset maps are indefinite.
@@ -5974,9 +5986,10 @@ mod tests {
                     0
                 ),
                 format!(
-                    "{:<64} {:<4} 3000000 lovelace + TxOutDatumHash",
+                    "{:<64} {:<4} 3000000 lovelace + {} + TxOutDatumHash",
                     "a2".repeat(32),
-                    1
+                    1,
+                    output_forms_tokens()
                 ),
             ]
         );

@@ -1987,8 +1987,9 @@ pub(super) mod tests {
         let r = reader_of(0x23, outpoint(0xA5, 0), outpoint(0x21, 0), false);
         let s = reader_of(0x24, outpoint(0xA6, 0), outpoint(0x21, 0), true);
         let valid: Vec<Hash32> = [&a, &b, &d, &e, &c].iter().map(|t| t.hash).collect();
-        let dropped: Vec<Hash32> = [&p, &q, &r, &s].iter().map(|t| t.hash).collect();
-        let pool = Arc::new(pool(vec![a, p, b, q, d, r, e, s, c]));
+        let dropped: Vec<Hash32> = [&p, &r, &s, &q].iter().map(|t| t.hash).collect();
+        // Q and C come after the readers: the pool takes no reader of an output that is spent.
+        let pool = Arc::new(pool(vec![a, p, b, d, r, e, s, q, c]));
 
         // The pass removes the dropped parent and every tx that reads or spends its outputs.
         let removed = if by_sweep {

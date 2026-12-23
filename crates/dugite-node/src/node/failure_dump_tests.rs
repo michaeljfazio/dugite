@@ -182,8 +182,9 @@ async fn send_undecodable(net: &mut Net, bytes: Vec<u8>) {
     let tip = net.ours[OUR_LEN as usize - 1].clone();
     net.announce(&chain(Some(&tip), 1, US)[0]).await;
     assert!(net.asked_for(SOON).await.is_some());
-    net.answer(&[MsgStartBatch, MsgBlock(bytes), MsgBatchDone])
-        .await;
+    net.answer(&[MsgStartBatch, MsgBlock(bytes)]).await;
+    // The node may have ended the connection over the block already.
+    net.answer_if_open(&MsgBatchDone).await;
     let closed = async {
         while net.peer().await.0 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
