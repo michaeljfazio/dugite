@@ -64,7 +64,8 @@
 # straight through that zero-reward window rather than stopping at it.
 #
 # EPOCH TIMELINE (E_START = the epoch phase 2 begins, captured at runtime —
-# typically 3-4, since step 2 already waits for TARGET_EPOCH). All offsets
+# typically 4-5: step 2 already waits for TARGET_EPOCH, and phase 2 then waits
+# for the next epoch, so that its certificates fit into one). All offsets
 # below are ORACLE-VERIFIED against IntersectMBO/cardano-ledger master
 # (Snap.hs/Pool.hs/PoolReap.hs/Rewards.hs, cross-checked against
 # IntersectMBO/cardano-node-tests' own test_staking_rewards.py /
@@ -717,6 +718,8 @@ tracker_checkpoint() {
 # ═══════════════════════════════════════════════════════════════════════════
 step "8. submit all early certs (epoch E_START)"
 # ═══════════════════════════════════════════════════════════════════════════
+# From the start of an epoch, so that all of them fit into it.
+wait_until_epoch "$(( $(cur_epoch) + 1 ))"
 E_START=$(cur_epoch)
 seg_note setup epoch "phase-2 begins at epoch $E_START"
 R_POOL2=$(( E_START + 2 ))
