@@ -16,7 +16,7 @@ libc = { workspace = true }
 dugite-primitives = { workspace = true }
 dugite-serialization = { workspace = true }
 dugite-crypto = { workspace = true }
-dugite-consensus = { workspace = true }   # prefer_chain_with_headers (Bug D) + LoE types
+dugite-consensus = { workspace = true }   # SelectView (the chain order) + LoE types
 arc-swap = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }

@@ -7177,8 +7177,8 @@ impl Node {
                 //   • Duplicate filtering (`AlreadyKnown` on hash match)
                 //   • Storing fork / orphan blocks in VolatileDB
                 //   • Running chain selection on every add, so a
-                //     competing fork triggers `TriggeredFork` once its
-                //     density exceeds the selected chain's.
+                //     competing fork triggers `TriggeredFork` once it is
+                //     preferred over the selected chain (`SelectView`).
                 //   • Driving the ledger rollback + replay for that fork
                 //
                 // Previously this loop gated on `block_no > tip.block_no`
@@ -7187,8 +7187,8 @@ impl Node {
                 // unsound: the block_no guard silently dropped legitimate
                 // fork blocks whose number equalled our tip, and the
                 // hash gate prevented ChainSelQueue from ever seeing
-                // out-of-order fork blocks — so the fork's density
-                // could never be evaluated.  That combination produced
+                // out-of-order fork blocks — so the fork could never
+                // be compared with our chain.  That combination produced
                 // permanent live-tip stalls after any competing-fork
                 // announcement (BlockFetch cycles every peer for the
                 // same slot, no Chain extended fires).

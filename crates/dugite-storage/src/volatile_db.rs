@@ -2617,9 +2617,9 @@ impl VolatileDB {
     }
 
     /// Re-select the chain exactly as Haskell's initial chain selection does
-    /// (ouroboros-consensus 5.4.0.1, `Storage/ChainDB/Impl/ChainSel.hs`
-    /// `initialChainSelection`, L158-206, and `Paths.maximalCandidates`,
-    /// `Paths.hs` L85-98).
+    /// (ouroboros-consensus 5.5.0.0, `Storage/ChainDB/Impl/ChainSel.hs`
+    /// `initialChainSelection`, L130-181, `sortCandidates`, L1148, and
+    /// `Paths.maximalCandidates`, `Paths.hs` L85-98).
     ///
     /// Candidates are the maximal paths from the successors of the anchor
     /// ([`SelectionAnchor`]), enumerated depth-first with each block's successors
@@ -2630,7 +2630,13 @@ impl VolatileDB {
     /// is no arrival-order, depth or hash tiebreak beyond that enumeration.
     ///
     /// Scanning in enumeration order and replacing only for a strictly better
-    /// candidate is the head of that stable sort.
+    /// candidate is the head of that stable sort wherever the order is
+    /// transitive. It is not when a Byron tip is among candidates of one
+    /// height: Byron has no preference against a later era, while two later
+    /// tips are ordered by `comparePraos`. With three or more such candidates,
+    /// which only a volatile window across the Byron-to-Shelley boundary can
+    /// hold, the head of Haskell's `sortBy` can be another candidate than the
+    /// one this scan keeps. Not reproduced here.
     fn rebuild_selected_chain(&mut self) {
         let mut roots: Vec<Hash32> = self
             .blocks
