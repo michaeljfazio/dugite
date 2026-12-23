@@ -83,22 +83,26 @@ pub fn run_all(vectors: &[(String, ConformanceTestVector)]) -> Vec<ConformanceTe
 /// (witness checking) rather than the UTXO rule. Conformance test vectors
 /// for the UTXO rule intentionally omit witness sets, so these errors are
 /// filtered out when comparing against expected results.
-fn is_witness_error(e: &ValidationError) -> bool {
-    matches!(
-        e,
+///
+/// `has_redeemers` is the vector's own `signal.has_redeemers`. Such a vector gets
+/// one synthetic redeemer (to make the transaction Plutus-shaped and
+/// `is_valid = false`-capable) with no script and no script data hash, so
+/// `MissingScriptDataHash` and `ExtraRedeemer` are expected of it, and of it only:
+/// a vector without redeemers that draws either of them fails.
+fn is_witness_error(e: &ValidationError, has_redeemers: bool) -> bool {
+    match e {
         ValidationError::MissingInputWitness(_)
-            | ValidationError::MissingScriptWitness(_)
-            | ValidationError::MissingWithdrawalWitness(_)
-            | ValidationError::MissingWithdrawalScriptWitness(_)
-            | ValidationError::MissingWitness(_)
-            | ValidationError::InvalidWitnessSignature(_)
-            | ValidationError::NativeScriptFailed { .. }
-            // A vector has no script witnesses, so a redeemer it carries (to make the
-            // transaction Plutus-shaped and `is_valid = false`-capable) has no
-            // script and no script data hash. Both are UTXOW predicates.
-            | ValidationError::MissingScriptDataHash
-            | ValidationError::ExtraRedeemer { .. }
-    )
+        | ValidationError::MissingScriptWitness(_)
+        | ValidationError::MissingWithdrawalWitness(_)
+        | ValidationError::MissingWithdrawalScriptWitness(_)
+        | ValidationError::MissingWitness(_)
+        | ValidationError::InvalidWitnessSignature(_)
+        | ValidationError::NativeScriptFailed { .. } => true,
+        ValidationError::MissingScriptDataHash | ValidationError::ExtraRedeemer { .. } => {
+            has_redeemers
+        }
+        _ => false,
+    }
 }
 
 fn run_utxo_test(vector_path: &str, vector: &ConformanceTestVector) -> ConformanceTestResult {
@@ -196,7 +200,7 @@ fn run_utxo_test(vector_path: &str, vector: &ConformanceTestVector) -> Conforman
         Err(errors) => {
             let non_witness: Vec<_> = errors
                 .into_iter()
-                .filter(|e| !is_witness_error(e))
+                .filter(|e| !is_witness_error(e, test_tx.has_redeemers))
                 .collect();
             if non_witness.is_empty() {
                 Ok(())
@@ -1069,5 +1073,29 @@ mod tests {
             "{}/{} conformance tests passed",
             passed, total
         );
+    }
+
+    /// The two UTXOW errors of the synthetic redeemer are passed over for a vector
+    /// that has one, and count against every other vector.
+    #[test]
+    fn the_redeemer_errors_are_ignored_only_for_a_vector_with_redeemers() {
+        let of_the_redeemer = [
+            ValidationError::MissingScriptDataHash,
+            ValidationError::ExtraRedeemer {
+                tag: "Spend".to_string(),
+                index: 0,
+            },
+        ];
+        for e in &of_the_redeemer {
+            assert!(is_witness_error(e, true), "{e:?}");
+            assert!(!is_witness_error(e, false), "{e:?}");
+        }
+        // The witness errors of every vector do not depend on it.
+        for has_redeemers in [false, true] {
+            assert!(is_witness_error(
+                &ValidationError::NativeScriptFailed { hashes: Vec::new() },
+                has_redeemers
+            ));
+        }
     }
 }
