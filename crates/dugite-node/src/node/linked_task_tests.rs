@@ -13,7 +13,8 @@ use super::handshake_reply_tests::{
     ACCEPT, HANDSHAKE,
 };
 use super::linked_task::{joined, LinkedTasks};
-use super::{halt_node, start_point};
+use super::startup_probe::{Liveness, StartupProbe};
+use super::{halt_node, start_point, Node};
 
 fn tasks() -> (LinkedTasks, watch::Sender<Option<String>>) {
     let halt = watch::channel(None).0;
@@ -217,55 +218,152 @@ fn a_panic_in_a_connection_task_ends_only_the_connection() {
     });
 }
 
-/// What the node cannot run without is started as such. A new task belongs in
-/// this list, or its start says why not.
+/// Give `node` a metrics server that runs already, as `main` does.
+async fn hand_over_a_metrics_server(node: &mut Node, required: bool) -> StartupProbeEnds {
+    node.metrics_host = "127.0.0.1".into();
+    node.metrics_port = free_port();
+    node.require_metrics = required;
+    let liveness = Liveness {
+        threshold_secs: 0,
+        idle: || None,
+    };
+    let probe = StartupProbe::start("127.0.0.1", node.metrics_port, true, liveness)
+        .await
+        .unwrap();
+    let (panic, end) = probe.ends_for_test();
+    node.startup_probe = Some(probe);
+    StartupProbeEnds { panic, end }
+}
+
+struct StartupProbeEnds {
+    panic: std::sync::Arc<tokio::sync::Notify>,
+    end: tokio::task::AbortHandle,
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port()
+}
+
+/// The whole node, with the metrics server that `main` started: its panic stops
+/// the node, and with `--require-metrics` its early end does too.
 #[test]
-fn the_long_running_tasks_are_linked() {
-    with_hang_guard("linked_tasks", || async {
-        let (mut h, target) = node_without_peers(|_| {}).await;
-        h.node.metrics_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
-        let started = h.node.linked_tasks.started.clone();
-        let mut expected = vec![
-            "DNS re-resolution",
-            "GSM",
-            "apply watchdog",
-            "block runner",
-            "disk monitor",
-            "freeze watchdog",
-            "ledger peer discovery",
-            "ledger watchdog",
-            "metrics server",
-            "node-to-client server",
-            "node-to-node server",
-            "signal handler",
-            "snapshot worker",
-            "storage watchdog",
-            "sync status",
-        ];
-        if cfg!(unix) {
-            expected.push("SIGHUP handler");
-        }
-        expected.sort_unstable();
-        let all = async {
-            once_up(|| TcpStream::connect(target.n2n)).await;
-            let wait = tokio::time::timeout(Duration::from_secs(60), async {
-                while started.lock().unwrap().len() < expected.len() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+fn the_end_of_a_handed_over_metrics_server_stops_the_node() {
+    for (required, panics, cause) in [
+        (false, true, "panicked: test: the metrics server"),
+        (true, true, "panicked: test: the metrics server"),
+        (true, false, "ended while the node was running"),
+    ] {
+        with_hang_guard("handed_over_metrics_server_ends", move || async move {
+            let (mut h, target) = node_without_peers(|_| {}).await;
+            let server = hand_over_a_metrics_server(&mut h.node, required).await;
+            let run = async {
+                tokio::time::timeout(Duration::from_secs(60), h.node.run())
+                    .await
+                    .expect("the node runs on without its metrics server")
+            };
+            let (ended, ()) = tokio::join!(run, async {
+                // The node has taken the server over long before it listens.
+                once_up(|| UnixStream::connect(&target.socket)).await;
+                assert!(!server.end.is_finished(), "control: the server runs");
+                if panics {
+                    server.panic.notify_one();
+                } else {
+                    server.end.abort();
                 }
             });
-            let _ = wait.await;
-            let started: Vec<_> = started.lock().unwrap().iter().copied().collect();
-            assert_eq!(started, expected);
+            assert_eq!(
+                ended.unwrap_err().to_string(),
+                format!("the task 'metrics server' {cause}")
+            );
+        });
+    }
+}
+
+/// Without `--require-metrics` the node goes on when that server ends without a
+/// panic.
+#[test]
+fn a_node_that_does_not_require_metrics_outlives_a_handed_over_server() {
+    with_hang_guard("handed_over_metrics_server_optional", || async {
+        let (mut h, target) = node_without_peers(|_| {}).await;
+        let server = hand_over_a_metrics_server(&mut h.node, false).await;
+        let halt = h.node.ledger_halt.clone();
+        let magic = target.magic as u32;
+        let goes_on = async {
+            once_up(|| UnixStream::connect(&target.socket)).await;
+            server.end.abort();
+            while !server.end.is_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let hello = proposal(&[(23 | 0x8000, n2c_data(magic, false))]);
+            let mut client = once_up(|| UnixStream::connect(&target.socket)).await;
+            send(&mut client, HANDSHAKE, &hello).await;
+            assert_reply(receive(&mut client).await, ACCEPT);
+            assert!(halt.borrow().is_none());
         };
         tokio::select! {
             biased;
             r = h.node.run() => panic!("Node::run returned: {r:?}"),
-            () = all => {}
+            () = goes_on => {}
         }
     });
+}
+
+/// What the node cannot run without is started as such. A new task belongs in
+/// this list, or its start says why not.
+#[test]
+fn the_long_running_tasks_are_linked() {
+    // With the metrics server of the node's own, and with the one of `main`.
+    for handed_over in [false, true] {
+        with_hang_guard("linked_tasks", move || async move {
+            let (mut h, target) = node_without_peers(|_| {}).await;
+            h.node.metrics_port = free_port();
+            if handed_over {
+                hand_over_a_metrics_server(&mut h.node, false).await;
+            }
+            let started = h.node.linked_tasks.started.clone();
+            let mut expected = vec![
+                "DNS re-resolution",
+                "GSM",
+                "apply watchdog",
+                "block runner",
+                "disk monitor",
+                "freeze watchdog",
+                "ledger peer discovery",
+                "ledger watchdog",
+                "metrics server",
+                "node-to-client server",
+                "node-to-node server",
+                "signal handler",
+                "snapshot worker",
+                "storage watchdog",
+                "sync status",
+            ];
+            if cfg!(unix) {
+                expected.push("SIGHUP handler");
+            }
+            expected.sort_unstable();
+            let all = async {
+                once_up(|| TcpStream::connect(target.n2n)).await;
+                let wait = tokio::time::timeout(Duration::from_secs(60), async {
+                    while started.lock().unwrap().len() < expected.len() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                let _ = wait.await;
+                let started: Vec<_> = started.lock().unwrap().iter().copied().collect();
+                assert_eq!(started, expected);
+            };
+            tokio::select! {
+                biased;
+                r = h.node.run() => panic!("Node::run returned: {r:?}"),
+                () = all => {}
+            }
+        });
+    }
 }
 
 /// The node goes on without its UTxO RPC server, and counts it.

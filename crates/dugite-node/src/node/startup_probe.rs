@@ -17,6 +17,7 @@ use crate::metrics::{bind_metrics_listener, route_request, serve, NodeMetrics};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 
 /// When the start is alive.
 #[derive(Clone, Copy)]
@@ -60,6 +61,10 @@ pub(crate) struct StartupProbe {
     stop: watch::Sender<bool>,
     /// Resolves when the port is bound, with an error if it could not be.
     bound: oneshot::Receiver<()>,
+    server: JoinHandle<()>,
+    /// Makes the server panic.
+    #[cfg(test)]
+    panic_for_test: Arc<tokio::sync::Notify>,
 }
 
 impl StartupProbe {
@@ -84,9 +89,14 @@ impl StartupProbe {
         });
         let (stop, mut stopped) = watch::channel(false);
         let (is_bound, bound) = oneshot::channel();
-        let server = answers.clone();
+        let answering = answers.clone();
         let host = host.to_owned();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        let panic_for_test = Arc::new(tokio::sync::Notify::new());
+        #[cfg(test)]
+        let panics = panic_for_test.clone();
+        // Not linked to the node, which does not exist yet: see `hand_over`.
+        let server = tokio::spawn(async move {
             let listener = match listener {
                 Some(listener) => listener,
                 None => match bind_metrics_listener(&host, port).await {
@@ -99,32 +109,50 @@ impl StartupProbe {
             let stopped = async move {
                 let _ = stopped.changed().await;
             };
-            serve(listener, move |request| server.respond(request), stopped).await;
+            #[cfg(test)]
+            let stopped = async move {
+                tokio::select! {
+                    () = stopped => {}
+                    () = panics.notified() => panic!("test: the metrics server"),
+                }
+            };
+            serve(listener, move |request| answering.respond(request), stopped).await;
         });
         Ok(Self {
             answers,
             stop,
             bound,
+            server,
+            #[cfg(test)]
+            panic_for_test,
         })
     }
 
-    /// From now on answer with the node's metrics, until `shutdown`. `false`: the
-    /// port could not be bound, and there is no server.
+    /// From now on answer with the node's metrics, until `shutdown`. Returns the
+    /// server, for the node to watch. `None`: the port could not be bound, and
+    /// there is no server.
     pub(crate) async fn hand_over(
         self,
         metrics: Arc<NodeMetrics>,
         mut shutdown: watch::Receiver<bool>,
-    ) -> bool {
+    ) -> Option<JoinHandle<()>> {
         let _ = self.answers.metrics.set(metrics);
         if self.bound.await.is_err() {
-            return false;
+            return None;
         }
         let stop = self.stop;
+        // Not linked either: without it `stop` is dropped, which ends the server.
         tokio::spawn(async move {
             let _ = shutdown.changed().await;
             let _ = stop.send(true);
         });
-        true
+        Some(self.server)
+    }
+
+    /// What makes the server panic, and what ends it.
+    #[cfg(test)]
+    pub(crate) fn ends_for_test(&self) -> (Arc<tokio::sync::Notify>, tokio::task::AbortHandle) {
+        (self.panic_for_test.clone(), self.server.abort_handle())
     }
 }
 
@@ -198,13 +226,14 @@ mod tests {
             assert!(get(at, path).contains("503"), "{path}");
         }
         let (stop, stopped) = watch::channel(false);
-        assert!(probe.hand_over(Arc::new(NodeMetrics::new()), stopped).await);
+        let server = probe.hand_over(Arc::new(NodeMetrics::new()), stopped).await;
         assert!(get(at, "/health").contains("200"));
         assert!(get(at, "/metrics").contains("200"));
         stop.send(true).unwrap();
         while TcpStream::connect(at).is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        server.expect("the server").await.unwrap();
     }
 
     /// A start that does no work any more is not alive, and is again with the next
@@ -247,7 +276,10 @@ mod tests {
         assert!(!is_closed(&mut idle[1], still));
 
         let (_stop, stopped) = watch::channel(false);
-        assert!(probe.hand_over(Arc::new(NodeMetrics::new()), stopped).await);
+        assert!(probe
+            .hand_over(Arc::new(NodeMetrics::new()), stopped)
+            .await
+            .is_some());
         idle.push(connect());
         assert!(is_closed(&mut idle[1], soon), "counted with the new one");
         assert!(!is_closed(&mut idle[6], still));
@@ -269,6 +301,9 @@ mod tests {
             .await
             .unwrap();
         let (_stop, stopped) = watch::channel(false);
-        assert!(!probe.hand_over(Arc::new(NodeMetrics::new()), stopped).await);
+        assert!(probe
+            .hand_over(Arc::new(NodeMetrics::new()), stopped)
+            .await
+            .is_none());
     }
 }

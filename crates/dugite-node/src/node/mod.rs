@@ -4892,16 +4892,25 @@ impl Node {
 
             // The database is open: that is progress, whatever it took.
             metrics.record_progress();
-            let is_served = match self.startup_probe.take() {
+            let server = match self.startup_probe.take() {
                 Some(probe) => {
                     probe
                         .hand_over(metrics.clone(), metrics_shutdown_rx.clone())
                         .await
                 }
-                None => false,
+                None => None,
             };
-            if is_served {
-                // The server that `main` started now answers for the node.
+            if let Some(server) = server {
+                // The server that `main` started now answers for the node, which
+                // watches it like one of its own.
+                let watch = async move {
+                    linked_task::joined(server).await;
+                };
+                if require_metrics {
+                    tasks.spawn("metrics server", &shutdown_rx, watch);
+                } else {
+                    tasks.spawn_may_end("metrics server", watch);
+                }
             } else if require_metrics {
                 // --require-metrics: the bind phase must succeed before the node
                 // continues.  Bind synchronously (with retries); if it fails, bail
