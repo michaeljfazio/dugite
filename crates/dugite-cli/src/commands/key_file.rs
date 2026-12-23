@@ -215,8 +215,9 @@ pub(crate) const NODE_SIGNING_TYPES: &[&str] = &[VRF_SKEY, KES_SKEY];
 pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
 pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[BLS_SKEY];
 
-/// Keys of the `byron key` and `key convert-byron-key` commands. The first type is cardano-cli's,
-/// the others are dugite-cli's own: cardano-cli has no envelope for the files that it reads there.
+/// Text envelopes that the `byron key` and `key convert-byron-key` commands take besides the
+/// binary files (`byron.rs`). `cardano-cli key convert-byron-key` writes the first type, earlier
+/// versions of dugite-cli the others. cardano-cli takes no envelope there.
 pub(crate) const BYRON_SIGNING_TYPES: &[&str] = &[
     "PaymentSigningKeyByron_ed25519_bip32",
     "ByronSigningKey",
@@ -242,10 +243,19 @@ pub(crate) fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8
         .map_err(|problem| anyhow::anyhow!("not a key envelope: {problem}"))?;
     let kind = envelope.type_;
     if !accepted.contains(&kind.as_str()) {
-        let note = if kind.contains("SigningKey") && kind.ends_with("_bip32") {
-            " (dugite-cli cannot sign with an extended key)"
-        } else {
-            ""
+        let note = match kind.as_str() {
+            "PaymentExtendedSigningKeyShelley_ed25519_bip32" if accepted == BYRON_SIGNING_TYPES => {
+                " (if dugite-cli 2.8 or earlier converted this key from a Byron key, convert the \
+                 Byron key again, or change the type in this file to ByronSigningKey)"
+            }
+            GENESIS_UTXO_VKEY if accepted == GENESIS.types => {
+                " (if dugite-cli 2.8 or earlier converted this key from a Byron genesis key, \
+                 convert the Byron key again with `key convert-byron-genesis-vkey`)"
+            }
+            _ if kind.contains("SigningKey") && kind.ends_with("_bip32") => {
+                " (dugite-cli cannot sign with an extended key)"
+            }
+            _ => "",
         };
         bail!(
             "TextEnvelope type error: expected {}, found {kind}{note}",
@@ -264,6 +274,15 @@ pub(crate) fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8
         bail!("a {kind} has {lengths:?} bytes, this one has {}", key.len());
     }
     Ok((kind, key.to_vec()))
+}
+
+/// A text envelope, byte for byte as cardano-cli 11.7 writes it.
+pub(crate) fn envelope_text(kind: &str, description: &str, cbor: &[u8]) -> String {
+    let cbor_hex = hex::encode(cbor);
+    format!(
+        "{{\n    \"type\": \"{kind}\",\n    \"description\": \"{description}\",\n    \
+         \"cborHex\": \"{cbor_hex}\"\n}}\n"
+    )
 }
 
 fn key_lengths(kind: &str) -> &'static [usize] {
