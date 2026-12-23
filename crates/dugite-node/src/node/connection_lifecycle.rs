@@ -758,6 +758,7 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::SharedChainDb;
 
+use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay};
 use super::networking::{ConnectionDirection, NodePeerManager};
 use super::peer_connection::{
     catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
@@ -1280,7 +1281,6 @@ where
 pub(crate) fn select_fetch_runs<F>(
     pending: &[PendingHeader],
     is_settled: F,
-    fetched_hashes: &std::collections::HashSet<[u8; 32]>,
 ) -> Vec<Vec<PendingHeader>>
 where
     F: Fn(&PendingHeader) -> bool,
@@ -1288,7 +1288,7 @@ where
     let mut runs: Vec<Vec<PendingHeader>> = Vec::new();
     let mut gap = true; // start of a fresh run
     for h in pending {
-        if !is_settled(h) && !fetched_hashes.contains(&h.hash) {
+        if !is_settled(h) {
             // Chain-adjacency split: even without a filter gap, consecutive
             // pending entries may not be consecutive blocks on the peer's
             // chain (`pending_headers` is sparse — already-stored blocks are
@@ -1336,6 +1336,8 @@ pub struct FetchedBlock {
     pub tip_hash: [u8; 32],
     /// Tip block number reported by the peer at the time of fetch.
     pub tip_block_number: u64,
+    /// Tells the worker that fetched the block when we are done with it.
+    pub(crate) on_its_way: OnItsWay,
 }
 
 /// Why a background cold→warm connect attempt failed.
@@ -1583,6 +1585,9 @@ pub struct ConnectionLifecycleManager {
     /// result was a node that would have accepted the fork switch but never
     /// received the blocks to switch to.
     ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
+    /// Set while the disk is nearly full and the node drops every block it gets.
+    /// BlockFetch asks for none meanwhile. The disk monitor sets it.
+    ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
 
     /// Lock-free read view of stable ledger state (#651 P2 / #652 P0).
     /// Cloned into each chainsync task for forecast-horizon checks etc.
@@ -1880,6 +1885,7 @@ impl ConnectionLifecycleManager {
         block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
+        ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
         ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
         ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
         consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
@@ -1914,6 +1920,7 @@ impl ConnectionLifecycleManager {
             block_announcement_tx,
             chain_db,
             ledger_can_reach_origin,
+            ingestion_paused,
             ledger_view,
             ledger_tip_slot_tx,
             consensus_seed,
@@ -3533,6 +3540,7 @@ impl ConnectionLifecycleManager {
         // selection uses, so the two layers cannot gate one decision on two
         // different predicates — see `fetch_range_connects_via_chain_db`.
         let ledger_can_reach_origin = self.ledger_can_reach_origin.clone();
+        let ingestion_paused = self.ingestion_paused.clone();
         let bel = self.byron_epoch_length;
         // Shared flag: only ONE BlockFetch worker is active at a time.
         // Matches Haskell's bfcMaxConcurrencyBulkSync = 1.
@@ -3623,15 +3631,14 @@ impl ConnectionLifecycleManager {
                 use dugite_network::codec::Point as CodecPoint;
                 use dugite_network::protocol::blockfetch::client::BlockFetchClient;
 
-                // Per-worker dedup set: tracks block hashes successfully downloaded
-                // in this worker's lifetime.  We do NOT drain `pending_headers` from
+                // Per-worker dedup set: the blocks this worker downloaded that are
+                // still on their way to storage.  We do NOT drain `pending_headers` from
                 // `candidate_chains` because that would permanently lose headers if
                 // the connection drops mid-fetch (the ChainSync task will not
                 // re-populate already-streamed headers until a rollback, causing
                 // multi-minute sync stalls).  Instead we read headers in-place and
                 // skip any whose hash is already in this set.
-                let mut fetched_hashes: std::collections::HashSet<[u8; 32]> =
-                    std::collections::HashSet::new();
+                let mut fetched_hashes = FetchedHashes::default();
 
                 // Running average of recently-seen raw block CBOR sizes, used to
                 // size each fetch range against `BLOCKFETCH_RANGE_BYTE_BUDGET`.
@@ -3738,6 +3745,23 @@ impl ConnectionLifecycleManager {
                             break;
                         }
                         _ = poll_ticker.tick() => {
+                            // On every tick, not only when this worker may fetch:
+                            // a stored block can be gone again by then.
+                            let now = tokio::time::Instant::now();
+                            if fetched_hashes.any_arrived() {
+                                let cdb = chain_db.read().await;
+                                fetched_hashes.ask_store(now, |h| {
+                                    cdb.has_block(&dugite_primitives::hash::Hash32::from_bytes(*h))
+                                });
+                            }
+                            fetched_hashes.forget(now);
+                            // The node drops every block now. Nobody is late with
+                            // one: the clocks on the peer start anew afterwards.
+                            if ingestion_paused.load(std::sync::atomic::Ordering::Relaxed) {
+                                claim_start_ms = None;
+                                unproductive_since_ms = None;
+                                continue;
+                            }
                             // Only ONE worker fetches at a time to prevent duplicate
                             // downloads (matching Haskell's bfcMaxConcurrencyBulkSync=1).
                             let my_id: u64 = {
@@ -3811,10 +3835,10 @@ impl ConnectionLifecycleManager {
                             // KEY INVARIANT: we do NOT drain `pending_headers`.
                             // Headers remain in `candidate_chains` so they survive
                             // a mid-fetch connection drop.  Instead we skip any
-                            // header whose hash is already in `fetched_hashes`
-                            // (downloaded by this worker in an earlier iteration)
-                            // or whose hash is already in the ChainDB (already
-                            // stored, possibly on a divergent fork).
+                            // header whose block this worker has downloaded and
+                            // that is still on its way to storage or was refused a
+                            // moment ago (`fetched_hashes`), or whose block is in
+                            // the ChainDB (possibly on a divergent fork).
                             //
                             // FILTER BY HASH, NOT SLOT.
                             //
@@ -3837,11 +3861,10 @@ impl ConnectionLifecycleManager {
                             // Hash-based filtering (`!chain_db.has_block(h.hash)`)
                             // matches Haskell `BlockFetch.Decision`: it fetches
                             // every block on `theirFrag` not on `curChain`, regardless
-                            // of slot ordering.  Headers above the volatile-window
-                            // boundary are stored in VolatileDB on first fetch and
-                            // skipped afterwards by the per-worker `fetched_hashes`
-                            // set; headers that have already been flushed to
-                            // ImmutableDB are skipped by `has_block`.
+                            // of slot ordering.  `has_block` skips what is stored, in
+                            // the VolatileDB or the ImmutableDB, and the worker's
+                            // own `fetched_hashes` what is still on its way there or
+                            // was refused a moment ago.
                             //
                             // All this for a chain that is better than ours
                             // only. The headers of another one stay pending:
@@ -3860,8 +3883,10 @@ impl ConnectionLifecycleManager {
                                     let runs = if plausible {
                                         select_fetch_runs(
                                             &state.pending_headers,
-                                            |h| h.key().is_settled(&cdb),
-                                            &fetched_hashes,
+                                            |h| {
+                                                fetched_hashes.contains(&h.hash)
+                                                    || h.key().is_settled(&cdb)
+                                            },
                                         )
                                     } else {
                                         Vec::new()
@@ -4372,8 +4397,10 @@ impl ConnectionLifecycleManager {
                             // Track the hashes of blocks the peer actually delivered
                             // via `MsgBlock`.  Used below to update `fetched_hashes`
                             // selectively — see the comment near the loop end.
-                            let mut received_hashes: std::collections::HashSet<[u8; 32]> =
-                                std::collections::HashSet::new();
+                            let mut received_hashes: std::collections::HashMap<
+                                [u8; 32],
+                                Followed,
+                            > = std::collections::HashMap::new();
 
                             // Request pipelining: keep up to `pipeline_window`
                             // `MsgRequestRange` in flight at once so each range's
@@ -4500,6 +4527,7 @@ impl ConnectionLifecycleManager {
                                                     tip_slot: range_to_slot,
                                                     tip_hash: [0u8; 32],
                                                     tip_block_number: 0,
+                                                    on_its_way: OnItsWay::default(),
                                                 });
                                                 // Will be promoted to `received_hashes`
                                                 // below after we drain `decoded_blocks`
@@ -4698,8 +4726,12 @@ impl ConnectionLifecycleManager {
                                 // apply loop below. Keeps `pipeline_window` requests
                                 // outstanding at all times (until the tail).
                                 // Not once asked to stop: what is in flight
-                                // is the last to wait for.
-                                if next_req < ranges.len() && !clean_end.stop.is_cancelled() {
+                                // is the last to wait for. Nor while the node
+                                // drops every block for lack of disk space.
+                                if next_req < ranges.len()
+                                    && !clean_end.stop.is_cancelled()
+                                    && !ingestion_paused.load(std::sync::atomic::Ordering::Relaxed)
+                                {
                                     let (from, to, _est, _planned, _declared) = ranges[next_req].clone();
                                     let refill_req = BlockFetchClient::send_range_request(&mut channel, from, to);
                                     let refill_result = tokio::select! {
@@ -4740,8 +4772,10 @@ impl ConnectionLifecycleManager {
                                 // below for why this matters.
                                 for fetched in decoded_blocks {
                                     let slot = fetched.block.slot().0;
-                                    received_hashes
-                                        .insert(*fetched.block.header.header_hash.as_bytes());
+                                    received_hashes.insert(
+                                        *fetched.block.header.header_hash.as_bytes(),
+                                        fetched.on_its_way.follow(),
+                                    );
                                     // Per-peer chain tracking (issue #702): record each
                                     // delivered block as a successful delivery, resetting
                                     // the consecutive_failures counter and rehabilitating
@@ -4814,12 +4848,12 @@ impl ConnectionLifecycleManager {
                             // `headers_to_fetch` from `state.pending_headers` minus
                             // `fetched_hashes` and `has_block`, picking up exactly
                             // the missing blocks for re-request.
-                            for h in &received_hashes {
-                                fetched_hashes.insert(*h);
+                            for (hash, on_its_way) in &received_hashes {
+                                fetched_hashes.insert(*hash, on_its_way.clone());
                             }
-                            // Asked to stop, we did not ask for the rest ourselves.
+                            // Not if we did not ask for the rest ourselves.
                             if received_hashes.len() < headers_to_fetch.len()
-                                && !clean_end.stop.is_cancelled()
+                                && next_req == ranges.len()
                             {
                                 info!(
                                     %addr,
@@ -5488,6 +5522,7 @@ impl ConnectionLifecycleManager {
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
@@ -5569,6 +5604,7 @@ impl ConnectionLifecycleManager {
             Arc::new(SharedChainDb::new(chain_db2)),
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ledger_view,
             ledger_tip_slot_tx,
@@ -8210,6 +8246,19 @@ pub(crate) mod tests {
         ((c.tip_slot, c.tip_hash), c.pending_headers.len())
     }
 
+    /// The blocks that BlockFetch would ask the peer for.
+    pub(crate) async fn pending_blocks(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) -> Vec<[u8; 32]> {
+        let chains = lc.candidate_chains.read().await;
+        chains[&addr]
+            .pending_headers
+            .iter()
+            .map(|h| h.hash)
+            .collect()
+    }
+
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k`.
     pub(crate) fn lifecycle_on(
@@ -8244,6 +8293,75 @@ pub(crate) mod tests {
         tx: mpsc::Sender<FetchedBlock>,
     ) {
         lc.fetched_blocks_tx = tx;
+    }
+
+    pub(crate) type Candidates = Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>;
+
+    pub(crate) fn candidates_of(lc: &ConnectionLifecycleManager) -> Candidates {
+        lc.candidate_chains.clone()
+    }
+
+    /// The flag that says that the disk is full.
+    pub(crate) fn ingestion_of(
+        lc: &mut ConnectionLifecycleManager,
+    ) -> &mut Arc<std::sync::atomic::AtomicBool> {
+        &mut lc.ingestion_paused
+    }
+
+    /// The largest number of blocks that a worker asks for in one range.
+    pub(crate) fn set_max_range(lc: &mut ConnectionLifecycleManager, blocks: usize) {
+        lc.blockfetch_max_range = blocks;
+    }
+
+    /// The BlockFetch worker of a peer: what the peer sends to it, and gets from it.
+    pub(crate) fn spawn_blockfetch(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) -> (
+        mpsc::Sender<tokio_util::bytes::Bytes>,
+        mpsc::Receiver<(
+            u16,
+            dugite_network::mux::Direction,
+            tokio_util::bytes::Bytes,
+        )>,
+    ) {
+        let (channel, to_node, from_node) = make_mux_channel_pair();
+        let task = lc.make_blockfetch_task(addr, ConnectionNumber::NONE);
+        tokio::spawn(task(channel, tokio_util::sync::CancellationToken::new()));
+        (to_node, from_node)
+    }
+
+    /// The peer has announced a chain from `anchor` with these headers, given as
+    /// `(slot, hash, header)`. None of its blocks is stored. The node can start a
+    /// chain from genesis.
+    pub(crate) async fn has_headers(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+        anchor: crate::genesis_peer_state::FragAnchor,
+        headers: &[(u64, dugite_primitives::hash::Hash32, Vec<u8>)],
+    ) {
+        lc.ledger_can_reach_origin
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let peer = lc.peer_registry.register(addr, anchor);
+        let mut chains = lc.candidate_chains.write().await;
+        let pending = &mut chains.entry(addr).or_default().pending_headers;
+        for (block_no, (slot, hash, header)) in (0..).zip(headers) {
+            peer.on_roll_forward(crate::genesis_peer_state::FragEntry {
+                slot: *slot,
+                hash: *hash.as_bytes(),
+                block_no,
+            });
+            let (body_size, prev_hash) = super::super::sync::extract_header_fetch_info(header);
+            pending.push(PendingHeader {
+                slot: *slot,
+                hash: *hash.as_bytes(),
+                header_cbor: header.clone(),
+                body_size,
+                prev_hash,
+                block_no: None,
+                is_ebb: false,
+            });
+        }
     }
 
     /// Tell the ChainSync clients that the ledger has a new tip.
@@ -8567,6 +8685,8 @@ pub(crate) mod tests {
                         header_cbor: vec![],
                         body_size: None,
                         prev_hash: None,
+                        block_no: None,
+                        is_ebb: false,
                     }));
             }
             server
@@ -9237,7 +9357,7 @@ mod fix3_blockfetch_ingress_tests {
         fetched.insert(pending[3].hash);
         fetched.insert(pending[4].hash);
         fetched.insert(pending[7].hash);
-        let runs = select_fetch_runs(&pending, |_| false, &fetched);
+        let runs = select_fetch_runs(&pending, |h| fetched.contains(&h.hash));
         let run_slots: Vec<Vec<u64>> = runs
             .iter()
             .map(|r| r.iter().map(|h| h.slot).collect())
@@ -9253,7 +9373,7 @@ mod fix3_blockfetch_ingress_tests {
     #[test]
     fn fetch_runs_single_when_contiguous() {
         let pending = chained(&[0, 1, 2, 3, 4]);
-        let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
+        let runs = select_fetch_runs(&pending, |_| false);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 5);
     }
@@ -9292,7 +9412,7 @@ mod fix3_blockfetch_ingress_tests {
         let mut tail = chained(&[40, 41]);
         tail[0].prev_hash = Some([0xAAu8; 32]);
         pending.append(&mut tail);
-        let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
+        let runs = select_fetch_runs(&pending, |_| false);
         let run_slots: Vec<Vec<u64>> = runs
             .iter()
             .map(|r| r.iter().map(|h| h.slot).collect())
@@ -9308,7 +9428,7 @@ mod fix3_blockfetch_ingress_tests {
     #[test]
     fn fetch_runs_keep_chained_headers_together() {
         let pending = chained(&[1, 2, 3, 4, 5]);
-        let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
+        let runs = select_fetch_runs(&pending, |_| false);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 5);
     }
@@ -9320,7 +9440,7 @@ mod fix3_blockfetch_ingress_tests {
     fn fetch_runs_split_on_an_unknown_parent() {
         let mut pending = chained(&[0, 1, 2, 3, 4]);
         pending[2].prev_hash = None;
-        let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
+        let runs = select_fetch_runs(&pending, |_| false);
         let run_slots: Vec<Vec<u64>> = runs
             .iter()
             .map(|r| r.iter().map(|h| h.slot).collect())
@@ -9335,7 +9455,6 @@ mod fix3_blockfetch_ingress_tests {
         let runs = select_fetch_runs(
             &pending,
             |h| h.hash[0] == 2, // slot-2 header hash starts with 2 → "known"
-            &std::collections::HashSet::new(),
         );
         let run_slots: Vec<Vec<u64>> = runs
             .iter()

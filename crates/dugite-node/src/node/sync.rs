@@ -4552,14 +4552,21 @@ pub(crate) fn prune_already_known_pending_headers(
     headers.retain(|h| !chain_db.has_block(&Hash32::from_bytes(h.hash)));
 }
 
-/// Drop the headers after `point`, which is on the peer's chain. The slot alone does
-/// not tell: a Byron main block may have the slot of the EBB before it, its parent.
-fn roll_back_pending_headers(headers: &mut Vec<PendingHeader>, point: &CodecPoint) {
+/// Whether a header of the peer's chain comes after `point`, which is on that chain.
+/// The slot alone does not tell: a Byron main block may have the slot of the EBB before
+/// it, its parent.
+pub(super) fn comes_after(header: &PendingHeader, point: &CodecPoint) -> bool {
     match point {
-        CodecPoint::Origin => headers.clear(),
-        CodecPoint::Specific(slot, hash) => headers
-            .retain(|h| h.slot < *slot || (h.slot == *slot && h.prev_hash.as_ref() != Some(hash))),
+        CodecPoint::Origin => true,
+        CodecPoint::Specific(slot, hash) => {
+            header.slot > *slot || (header.slot == *slot && header.prev_hash.as_ref() == Some(hash))
+        }
     }
+}
+
+/// Drop the headers after `point`, which is on the peer's chain.
+fn roll_back_pending_headers(headers: &mut Vec<PendingHeader>, point: &CodecPoint) {
+    headers.retain(|h| !comes_after(h, point));
 }
 
 /// Pause refilling the ChainSync pipeline when this many unfetched headers
@@ -5053,6 +5060,8 @@ pub(crate) async fn chainsync_client_task(
         }
     }
     let mut our_chain = super::current_chain::CurrentChainCheck::new(
+        peer_addr,
+        candidate_chains.clone(),
         chain_db.clone(),
         peer_state.clone(),
         gsm_snapshot_rx.clone(),
@@ -5267,6 +5276,7 @@ pub(crate) async fn chainsync_client_task(
     // perspective.
     let mut refill_ticker = tokio::time::interval(std::time::Duration::from_millis(100));
     refill_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lost_blocks_ticker = super::current_chain::lost_blocks_ticker();
 
     // #910 gap tracking for `pipeline_target_depth`.
     //
@@ -5398,6 +5408,9 @@ pub(crate) async fn chainsync_client_task(
                 return Err(crate::leaky_bucket::empty_bucket(&peer_addr));
             }
 
+            // Also while the peer has nothing new for us.
+            _ = lost_blocks_ticker.tick() => our_chain.look_for_lost_blocks().await,
+
             // Periodic wakeup ONLY exists to break the deadlock when
             // `throttled=true` paused the pipeline, `outstanding` drained to
             // 0, and BlockFetch has been making progress (storing blocks)
@@ -5430,9 +5443,7 @@ pub(crate) async fn chainsync_client_task(
                     let mut chains = candidate_chains.write().await;
                     match chains.get_mut(&peer_addr) {
                         Some(entry) => {
-                            if !known.is_empty() {
-                                entry.pending_headers.retain(|h| !known.contains(&h.hash));
-                            }
+                            our_chain.take_stored(&mut entry.pending_headers, &known);
                             entry.pending_headers.len()
                         }
                         None => continue,
@@ -5972,20 +5983,24 @@ pub(crate) async fn chainsync_client_task(
                             is_ebb: facts.byron_ebb,
                         };
                         let already_have = key.is_settled(&*chain_db.read().await);
-                        let new_pending = if !already_have {
-                            // Header-declared body size (exact range byte-accounting)
-                            // + prev_hash (chain-adjacency run splitting), one decode.
-                            // Byron has no size, an undecodable header neither.
-                            let (body_size, prev_hash) = extract_header_fetch_info(&header);
-                            Some(PendingHeader {
-                                slot,
-                                hash,
-                                header_cbor: header,
-                                body_size,
-                                prev_hash, block_no: key.block_no, is_ebb: key.is_ebb,
-                            })
-                        } else {
+                        // Header-declared body size (exact range byte-accounting)
+                        // + prev_hash (chain-adjacency run splitting), one decode.
+                        // Byron has no size, an undecodable header neither.
+                        let (body_size, prev_hash) = extract_header_fetch_info(&header);
+                        let new_header = PendingHeader {
+                            slot,
+                            hash,
+                            header_cbor: header,
+                            body_size,
+                            prev_hash,
+                            block_no: key.block_no,
+                            is_ebb: key.is_ebb,
+                        };
+                        let new_pending = if already_have {
+                            our_chain.keep(new_header);
                             None
+                        } else {
+                            Some(new_header)
                         };
 
                         // Short write-lock: tip update + push + prune-due check.  O(1)
@@ -6033,7 +6048,7 @@ pub(crate) async fn chainsync_client_task(
                             if !known.is_empty() {
                                 let mut chains = candidate_chains.write().await;
                                 if let Some(entry) = chains.get_mut(&peer_addr) {
-                                    entry.pending_headers.retain(|h| !known.contains(&h.hash));
+                                    our_chain.take_stored(&mut entry.pending_headers, &known);
                                     pending_count = entry.pending_headers.len();
                                 }
                             }
@@ -6379,6 +6394,7 @@ pub(crate) async fn chainsync_client_task(
                         // Remove headers after the rollback point and read the
                         // post-trim length so refill can be hysteresis-gated.
                         metrics.record_advertised_peer_tip(tip_slot);
+                        our_chain.roll_back(&point);
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {
@@ -10377,7 +10393,7 @@ mod header_continuity_tests {
             })
             .collect();
         let lengths = |pending: &[PendingHeader]| -> Vec<usize> {
-            select_fetch_runs(pending, |_| false, &std::collections::HashSet::new())
+            select_fetch_runs(pending, |_| false)
                 .iter()
                 .map(Vec::len)
                 .collect()

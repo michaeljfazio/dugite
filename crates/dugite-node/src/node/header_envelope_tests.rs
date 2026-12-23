@@ -340,6 +340,7 @@ async fn a_block_whose_header_cannot_be_measured_is_refused() {
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,
+        on_its_way: Default::default(),
         block,
     };
     h.tx.send(fetched).await.expect("channel open");
@@ -538,6 +539,7 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,
+        on_its_way: Default::default(),
         block: block.clone(),
     };
     h.tx.send(fetched).await.expect("channel open");

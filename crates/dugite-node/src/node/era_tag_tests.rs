@@ -676,6 +676,7 @@ impl Harness {
             tip_slot: block.slot().0,
             tip_hash: *block.hash().as_bytes(),
             tip_block_number: block.block_number().0,
+            on_its_way: Default::default(),
         };
         self.tx.send(fetched).await.expect("channel open");
         let received = self

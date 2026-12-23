@@ -192,12 +192,11 @@ async fn a_block_the_immutable_tip_has_passed_is_ignored_without_blame() {
         ..headers[0].clone()
     });
     let db = h.node.chain_db.read().await;
-    let asked: Vec<[u8; 32]> =
-        select_fetch_runs(&headers, |h| h.key().is_settled(&db), &Default::default())
-            .into_iter()
-            .flatten()
-            .map(|h| h.hash)
-            .collect();
+    let asked: Vec<[u8; 32]> = select_fetch_runs(&headers, |h| h.key().is_settled(&db))
+        .into_iter()
+        .flatten()
+        .map(|h| h.hash)
+        .collect();
     assert_eq!(asked, [[0xC3; 32], [0xEB; 32], [0xD0; 32]]);
     let keys: Vec<_> = headers.iter().map(|h| h.key()).collect();
     assert_eq!(

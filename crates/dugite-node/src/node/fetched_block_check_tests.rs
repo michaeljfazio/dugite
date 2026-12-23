@@ -360,7 +360,7 @@ mod every_era {
             };
             assert_ne!(last.era, first.era);
             let case = format!("{:?} to {:?}", last.era, first.era);
-            let runs = select_fetch_runs(&headers, |_| false, &Default::default());
+            let runs = select_fetch_runs(&headers, |_| false);
             assert_eq!(runs.len(), 1, "{case}: one range");
             let mut expected = ExpectedBlocks::new(&runs[0]);
             for block in &blocks {

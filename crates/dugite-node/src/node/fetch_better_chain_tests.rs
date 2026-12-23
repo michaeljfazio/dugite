@@ -331,9 +331,8 @@ impl Net {
         }
     }
 
-    /// Answer the request with `blocks` and give them to chain selection, as the
-    /// node does.
-    async fn serve_and_select(&mut self, blocks: &[TestBlock]) {
+    /// Answer the request with `blocks`; what the node's run loop gets.
+    async fn serve(&mut self, blocks: &[TestBlock]) -> Vec<FetchedBlock> {
         use blockfetch::BlockFetchMessage::{MsgBatchDone, MsgBlock, MsgStartBatch};
         let mut out = vec![MsgStartBatch];
         out.extend(blocks.iter().map(|b| MsgBlock(b.cbor.clone())));
@@ -344,25 +343,55 @@ impl Net {
                 .await
                 .unwrap();
         }
+        let mut arrived = Vec::new();
         for b in blocks {
             let got = tokio::time::timeout(SOON, self.fetched.recv())
                 .await
                 .expect("the block arrives")
-                .unwrap()
-                .block;
-            assert_eq!(*got.hash(), b.hash());
+                .unwrap();
+            assert_eq!(*got.block.hash(), b.hash());
+            arrived.push(got);
+        }
+        arrived
+    }
+
+    /// Give a block to chain selection, as the node does.
+    async fn select(&self, b: &TestBlock) {
+        self.selection
+            .submit_block_with_view(
+                b.hash(),
+                b.header.slot,
+                b.header.block_number,
+                b.header.prev_hash,
+                b.cbor.clone(),
+                b.view(),
+            )
+            .await
+            .expect("chain selection answers");
+    }
+
+    async fn serve_and_select(&mut self, blocks: &[TestBlock]) {
+        for (b, got) in blocks.iter().zip(self.serve(blocks).await) {
             self.selection
                 .submit_block_with_view(
                     b.hash(),
-                    got.slot(),
-                    got.block_number(),
-                    *got.prev_hash(),
+                    got.block.slot(),
+                    got.block.block_number(),
+                    *got.block.prev_hash(),
                     b.cbor.clone(),
-                    SelectView::of_block(&got),
+                    SelectView::of_block(&got.block),
                 )
                 .await
                 .expect("chain selection answers");
         }
+    }
+
+    /// The block is no longer in our store.
+    async fn lose(&self, b: &TestBlock) {
+        let mut db = self.chain_db.write().await;
+        assert!(db.has_block(&b.hash()));
+        db.remove_volatile_block(&b.hash());
+        assert!(!db.has_block(&b.hash()));
     }
 
     async fn our_tip(&self) -> Hash32 {
@@ -541,4 +570,55 @@ async fn a_peer_that_goes_on_from_the_tip_we_left_is_followed() {
         net.serve_and_select(std::slice::from_ref(b)).await;
         assert_eq!(net.our_tip().await, b.hash());
     }
+}
+
+/// Loses every tiebreak against ours.
+const WORSE: Leader = Leader {
+    pool: 9,
+    opcert: 5,
+    vrf: OUR_VRF + 1,
+    salt: 0,
+};
+
+/// A block counts as fetched while it is stored or on its way to storage. One that was
+/// stored and is gone is fetched again. One that we refused is left alone for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetched_block_that_is_no_longer_stored_is_fetched_again() {
+    let mut net = Net::new(OUR_LEN - 2).await;
+    let fork = chain(Some(&net.ours[OUR_LEN as usize - 3].clone()), 3, WORSE);
+    for b in &fork {
+        net.announce(b).await;
+    }
+    let all = Some((fork[0].point(), fork[2].point()));
+    assert_eq!(net.asked_for(SOON).await, all);
+    let mut on_their_way = net.serve(&fork).await;
+    assert_eq!(net.asked_for(QUIET).await, None, "all on their way");
+    drop(on_their_way.remove(1));
+    assert_eq!(net.asked_for(QUIET).await, None, "one refused");
+
+    net.select(&fork[0]).await;
+    drop(on_their_way.remove(0));
+    assert_eq!(net.asked_for(QUIET).await, None, "one stored");
+    net.lose(&fork[0]).await;
+    let first = Some((fork[0].point(), fork[0].point()));
+    assert_eq!(net.asked_for(SOON).await, first);
+}
+
+/// The parent of the peer's next blocks was stored when it was announced, and is gone
+/// when they are to be fetched. All of them are fetched, and we adopt the peer's chain.
+/// The peer need not announce the parent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_that_is_no_longer_stored_is_fetched_with_its_children() {
+    let mut net = Net::new(OUR_LEN - 2).await;
+    let at = net.ours[OUR_LEN as usize - 3].clone();
+    let fork = chain(Some(&at), 3, WORSE);
+    net.select(&fork[0]).await;
+    net.announce(&fork[0]).await;
+    net.announce(&fork[1]).await;
+    net.lose(&fork[0]).await;
+    net.announce(&fork[2]).await;
+    let all = Some((fork[0].point(), fork[2].point()));
+    assert_eq!(net.asked_for(SOON).await, all);
+    net.serve_and_select(&fork).await;
+    assert_eq!(net.our_tip().await, fork[2].hash());
 }

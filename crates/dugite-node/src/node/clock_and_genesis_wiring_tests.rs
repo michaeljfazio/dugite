@@ -303,3 +303,19 @@ fn the_slot_arm_routes_a_dead_clock_task_to_a_stop() {
     );
     assert!(src.contains("clock_stop_exit(clock_fatal)"));
 }
+
+/// BlockFetch rests while the disk monitor's own flag is set: the run loop gives that
+/// one to the connection manager, no other. A source scan, as above.
+#[test]
+fn block_fetch_reads_the_flag_of_the_disk_monitor() {
+    let src = include_str!("mod.rs");
+    let marker = "ConnectionLifecycleManager::new(";
+    assert_eq!(src.matches(marker).count(), 1);
+    let at = src.find(marker).unwrap();
+    let end = src[at..]
+        .find("n2n_tx_validator,")
+        .expect("a later argument");
+    let flag = "self.ingestion_paused.clone(),";
+    assert_eq!(src[at..at + end].matches(flag).count(), 1);
+    assert!(src[..at].contains("let ingestion_paused = self.ingestion_paused.clone();"));
+}

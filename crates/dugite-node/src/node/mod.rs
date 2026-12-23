@@ -21,6 +21,7 @@
 pub(crate) mod connection_lifecycle;
 mod current_chain;
 pub(crate) mod epoch;
+mod fetched_hashes;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forging_control;
@@ -1637,6 +1638,7 @@ pub struct Node {
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
+    rejected_blocks: fetched_hashes::RejectedBlocks,
     /// Stored blocks every start would refuse, not yet removed from the store
     /// ([`Self::drop_refused_blocks`]).
     refused_blocks: parking_lot::Mutex<refused::Refused>,
@@ -4173,6 +4175,7 @@ impl Node {
             #[cfg(test)]
             panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
+            rejected_blocks: Default::default(),
             refused_blocks: parking_lot::Mutex::new(refused::Refused::default()),
             start_reselection: std::sync::atomic::AtomicBool::new(false),
             refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
@@ -6760,6 +6763,7 @@ impl Node {
                 .as_ref()
                 .map(|cs| cs.ledger_can_reach_origin_flag())
                 .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            self.ingestion_paused.clone(),
             self.ledger_view.clone(),
             self.ledger_tip_slot_tx.clone(),
             // Issue #654 P1.b — read-only seed Praos engine for the
@@ -10200,6 +10204,7 @@ impl Node {
                 slot = block_slot.0,
                 "Disk ingestion paused — dropping block (disk space critically low)"
             );
+            fetched.on_its_way.put_off();
             return;
         }
 
@@ -10561,13 +10566,18 @@ impl Node {
                     }
                 }
                 Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
-                    warn!(
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        reason,
-                        "Block rejected by ChainSelQueue"
-                    );
-                    false
+                    // The peer is asked for it again every minute.
+                    if self.rejected_blocks.is_new(source.peer, block_hash) {
+                        warn!(
+                            peer = %source.peer,
+                            slot = block_slot.0,
+                            block = block_number.0,
+                            hash = %block_hash.to_hex(),
+                            reason,
+                            "Fetched block is known to be invalid: not stored"
+                        );
+                    }
+                    return;
                 }
                 Some(dugite_storage::AddBlockResult::StorageFailed(_)) => {
                     self.halt_if_storage_stopped(&*self.chain_db.read().await);
@@ -10575,7 +10585,7 @@ impl Node {
                 }
                 None => {
                     error!("ChainSelQueue runner exited — block not stored");
-                    false
+                    return;
                 }
             }
         } else {
@@ -15486,6 +15496,8 @@ mod pool_metadata_hash_tests;
 mod pulser_wire_tests;
 #[cfg(test)]
 mod real_chain_header_tests;
+#[cfg(test)]
+mod refetch_tests;
 #[cfg(test)]
 mod refused_block_follower_tests;
 #[cfg(test)]
