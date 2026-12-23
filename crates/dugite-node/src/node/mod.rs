@@ -1147,7 +1147,8 @@ fn governance_snapshot_from_ledger(ls: &LedgerState) -> GovernanceSnapshot {
 /// that runs on the universal per-block path (`post_block_apply_updates`):
 /// [`governance_snapshot_from_ledger`] walks the governance maps, so this is
 /// reserved for the at-tip / era-transition branch of `apply_fetched_block`
-/// (and the forge path), where blocks are seconds apart. It must NOT run per
+/// (and the forge path), where blocks are seconds apart, and for the first block
+/// of an epoch while the node catches up. It must NOT run per
 /// block on the bulk-sync hot path — that is the whole point of the at-tip
 /// gate; doing so would reintroduce the per-block governance walk the catch-up
 /// branch deliberately skips. Without this call, `drep_count`, `proposal_count`,
@@ -10867,6 +10868,7 @@ impl Node {
             } else {
                 None
             };
+            let epoch_before = ls.epoch;
             // Issue #653 — wrap the CPU-bound apply in `block_in_place`
             // so the multi-thread tokio runtime spawns relief workers
             // for the duration. Without this, every block apply pins
@@ -10961,8 +10963,8 @@ impl Node {
                         self.metrics.set_utxo_count(ls.utxo.utxo_set.len() as u64);
                         // Keep the pots gauges live during catch-up too. These are
                         // O(1) atomic stores (the heavy governance snapshot — dreps,
-                        // proposals, delegations — stays on the at-tip /
-                        // era-transition `publish_ledger_view` path above). Without
+                        // proposals, delegations — is refreshed at the epoch
+                        // boundary only, below). Without
                         // them `dugite_reserves_lovelace` / `dugite_treasury_lovelace`
                         // froze at their startup values for the whole bulk sync,
                         // making the pots appear stuck (cosmetic, but misleading for
@@ -10973,6 +10975,12 @@ impl Node {
                         self.metrics
                             .treasury_lovelace
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
+                        // The governance gauges once per epoch, where the pulser, the
+                        // enactments and the expiries change them. A walk of the
+                        // governance state there costs nothing next to the epoch change.
+                        if ls.epoch != epoch_before {
+                            refresh_heavy_at_tip_gauges(&self.metrics, &ls);
+                        }
                         self.header_shadow.publish(&ls);
                         self.set_ledger_tip_watch(local_tip);
                     }
@@ -15358,6 +15366,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod catch_up_gauge_tests;
 #[cfg(test)]
 mod chain_sel_candidates_tests;
 #[cfg(test)]

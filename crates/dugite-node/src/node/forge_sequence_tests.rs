@@ -66,7 +66,7 @@ fn register_account(ls: &mut LedgerState, reward: u64) {
         .insert(c, DRep::Abstain);
 }
 
-fn register_drep(ls: &mut LedgerState) {
+pub(super) fn register_drep(ls: &mut LedgerState) {
     let credential = cred(&sk());
     std::sync::Arc::make_mut(&mut ls.gov.governance)
         .dreps
