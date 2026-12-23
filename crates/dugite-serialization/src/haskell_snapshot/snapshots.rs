@@ -37,7 +37,7 @@
 //! ## Pool snapshot layout (old and new)
 //!
 //! ```text
-//! SnapShotPool = array(9 | 10) [
+//! SnapShotPool = array(9) [
 //!   [0] pool_id:        bytes(28)           -- pool key hash (same as map key, skip)
 //!   [1] vrf_hash:       bytes(32)
 //!   [2] pledge:         uint
@@ -47,7 +47,6 @@
 //!   [6] owners:         tag(258)? array([bytes(28)])
 //!   [7] relays:         array([relay])
 //!   [8] metadata:       null | array(2)[url, bytes]
-//!   [9] (optional)      extra field — skipped
 //! ]
 //! ```
 
@@ -364,7 +363,7 @@ fn decode_snapshot_new(
 /// ## Legacy `StakePoolParams` (cardano-node ≤ 10.6.2)
 ///
 /// ```text
-/// array(9 | 10) [
+/// array(9) [
 ///   [0] pool_id:        bytes(28)       -- same as outer map key, skipped
 ///   [1] vrf_hash:       bytes(32)
 ///   [2] pledge:         uint
@@ -374,7 +373,6 @@ fn decode_snapshot_new(
 ///   [6] owners:         tag(258)? array([bytes(28)])
 ///   [7] relays:         array([relay])
 ///   [8] metadata:       null | array(2)[url, bytes]
-///   [9] (optional)      extra field — skipped
 /// ]
 /// ```
 ///
@@ -439,12 +437,19 @@ fn decode_snapshot_pool(data: &[u8]) -> Result<(HaskellSnapShotPool, usize), Ser
     }
 }
 
-/// Legacy `StakePoolParams` CBORGroup layout (cardano-node ≤ 10.6.2).
+/// Legacy `StakePoolParams` CBORGroup layout (cardano-node ≤ 10.6.2): nine fields. An
+/// entry with more is refused: the ledger would miss what the field says.
 fn decode_legacy_snapshot_pool(
     data: &[u8],
     mut off: usize,
     arr_len: usize,
 ) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
+    if arr_len != 9 {
+        return Err(SerializationError::CborDecode(format!(
+            "SnapShotPool: expected array(9), got array({arr_len})"
+        )));
+    }
+
     // [1] vrf_hash: bytes(32)
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
@@ -482,12 +487,6 @@ fn decode_legacy_snapshot_pool(
     // [8] metadata: null | array(2)[url, bytes]
     let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
     off += n;
-
-    // [9+] any extra fields — skip for forward compatibility
-    for _ in 9..arr_len {
-        let n = skip_cbor_value(&data[off..])?;
-        off += n;
-    }
 
     Ok((
         HaskellSnapShotPool {

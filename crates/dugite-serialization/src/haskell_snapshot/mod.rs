@@ -201,9 +201,9 @@ fn decode_ledger_telescope(
     // Dijkstra 7). The reference scripts of the snapshot's UTxO are decoded with that era's
     // grammar (Allegra's `Timelock` through Conway; Dijkstra's adds tag 6).
     let era = telescope_era(tele_len)?;
-    if era < Era::Conway {
+    if era != Era::Conway {
         return Err(SerializationError::CborDecode(format!(
-            "the snapshot is of the {era:?} era; only Conway and later can be imported"
+            "the snapshot is of the {era:?} era; only a Conway one can be imported"
         )));
     }
 

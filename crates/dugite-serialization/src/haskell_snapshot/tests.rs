@@ -1629,6 +1629,42 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
     }
 }
 
+/// A pool entry of the older layout (`StakePoolParams`, cardano-node up to 10.6.2) has nine
+/// fields. One with a tenth is refused, not taken without it.
+#[test]
+fn a_legacy_snapshot_pool_with_an_unknown_field_is_refused() {
+    let data = |fields: u8, extra: &[u8]| {
+        let mut snap: Vec<u8> = vec![0x83, 0xa0, 0xa0, 0xa1, 0x58, 0x1c]; // no stake, 1 pool
+        snap.extend([0x92u8; 28]);
+        snap.push(0x80 | fields);
+        snap.extend([0x58, 0x1c]); // [0] pool id
+        snap.extend([0x92u8; 28]);
+        snap.extend([0x58, 0x20]); // [1] vrf
+        snap.extend([0x83u8; 32]);
+        snap.extend([0x01, 0x02]); // [2] pledge, [3] cost
+        snap.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [4] margin 1/2
+        snap.extend([0x58, 0x1d]); // [5] reward account
+        snap.extend([0xe0u8; 29]);
+        snap.extend([0x80, 0x80, 0xf6]); // [6] owners, [7] relays, [8] metadata
+        snap.extend(extra);
+        let mut data: Vec<u8> = vec![0x84];
+        data.extend([&snap[..]; 3].concat());
+        data.push(0x00); // fee
+        data
+    };
+    let nine = data(9, &[]);
+    let (snaps, consumed) = decode_snapshots(&nine).expect("nine fields import");
+    assert_eq!((snaps.mark.pool_params.len(), consumed), (1, nine.len()));
+
+    let error = decode_snapshots(&data(10, &[0x07]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SnapShotPool: expected array(9), got array(10)"),
+        "{error}"
+    );
+}
+
 /// `StakePoolSnapShot` at cardano-node 11.2.x is `array(11)`: `spssBlsKey ::
 /// StrictMaybe BlsKeyState` sits between `spssVrf` and `spssPledge`
 /// (`State/SnapShots.hs` L280-294, cardano-ledger rev 95b369053fd3; the field came
@@ -1984,10 +2020,13 @@ fn the_conway_golden_of_ouroboros_consensus_decodes() {
     assert_eq!(state.era, dugite_primitives::era::Era::Conway);
 }
 
-/// An older era is refused by its name.
+/// Any other era, older or newer, is refused by its name.
 #[test]
-fn a_golden_of_an_era_before_conway_is_refused_by_name() {
-    for (era, data) in &golden_state_files()[..6] {
+fn a_golden_of_an_era_other_than_conway_is_refused_by_name() {
+    for (era, data) in golden_state_files()
+        .iter()
+        .filter(|(era, _)| *era != "Conway")
+    {
         let error = decode_state_file(data).unwrap_err().to_string();
         assert!(error.contains(&format!("the {era} era")), "{era}: {error}");
     }
@@ -2044,8 +2083,7 @@ fn a_peras_state_of_another_shape_is_refused() {
     }
 }
 
-/// A golden cut short at any byte is refused, and nothing panics. Whole, only Conway decodes:
-/// dugite does not know Dijkstra's 54 protocol parameters and refuses them.
+/// A golden cut short at any byte is refused, and nothing panics. Whole, only Conway decodes.
 #[test]
 fn no_golden_and_no_part_of_one_panics() {
     for (era, data) in golden_state_files() {
@@ -2054,9 +2092,5 @@ fn no_golden_and_no_part_of_one_panics() {
         }
         let whole = decode_state_file(&data).map(|state| state.era);
         assert_eq!(whole.is_ok(), era == "Conway", "{era}: {whole:?}");
-        if era == "Dijkstra" {
-            let error = whole.unwrap_err().to_string();
-            assert!(error.contains("PParams: expected array(31), got array(54)"));
-        }
     }
 }
