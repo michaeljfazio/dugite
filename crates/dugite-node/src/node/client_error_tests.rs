@@ -526,15 +526,15 @@ async fn a_report_read_late_counts_no_second_failure() {
 
 // ── Which end of a local connection is this node's ──────────────────────────────
 
-/// A query the node refuses (the whole UTxO set above its entry limit reaches the
+/// A query the node refuses (a by-address result above its entry limit reaches the
 /// LocalStateQuery server as this error) is the node's own end of the connection;
 /// a client that closed its socket is not.
 #[test]
 fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
-    use dugite_network::error::{MuxError, ProtocolError};
+    use dugite_network::error::{BearerError, MuxError, ProtocolError};
     let refused = ProtocolError::CborDecode {
         protocol: "LocalStateQuery",
-        reason: "query dispatch: GetUTxOWhole: UTxO set too large".to_string(),
+        reason: "query dispatch: GetUTxOByAddress: result too large".to_string(),
     };
     assert!(super::ended_by_this_node(&refused));
     assert!(super::ended_by_this_node(&ProtocolError::StateViolation {
@@ -556,10 +556,107 @@ fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
         assert!(super::ended_by_this_node(&ProtocolError::Mux(ours)));
     }
     // The transport went away.
-    for gone in [MuxError::BearerClosed, MuxError::ChannelClosed] {
+    for gone in [
+        MuxError::BearerClosed,
+        MuxError::ChannelClosed,
+        MuxError::Bearer(BearerError::ConnectionReset),
+    ] {
         assert!(super::transport_ended(&gone), "{gone}");
         assert!(!super::ended_by_this_node(&ProtocolError::Mux(gone)));
     }
+    // An I/O failure of our own bearer that is not a reset, and a timeout, are not the
+    // client leaving.
+    for ours in [
+        MuxError::Bearer(BearerError::Timeout),
+        MuxError::Bearer(BearerError::Io(std::io::Error::other("disk"))),
+    ] {
+        assert!(!super::transport_ended(&ours), "{ours}");
+        assert!(super::ended_by_this_node(&ProtocolError::Mux(ours)));
+    }
+}
+
+/// One warning a minute, and the next one says how many were not logged.
+#[test]
+fn the_local_close_warning_is_given_once_a_minute_with_a_count() {
+    use std::time::{Duration, Instant};
+    let mut gate = super::WarnGate::new();
+    let start = Instant::now();
+    assert_eq!(gate.admit(start), Some(0));
+    assert_eq!(gate.admit(start + Duration::from_secs(1)), None);
+    assert_eq!(gate.admit(start + Duration::from_secs(59)), None);
+    assert_eq!(gate.admit(start + Duration::from_secs(60)), Some(2));
+    assert_eq!(gate.admit(start + Duration::from_secs(61)), None);
+    assert_eq!(gate.admit(start + Duration::from_secs(120)), Some(1));
+    assert_eq!(gate.admit(start + Duration::from_secs(500)), Some(0));
+
+    // Each reason has its own minute: a flood of one does not hide another.
+    let mut gates = super::WarnGates::default();
+    assert_eq!(
+        gates.admit("LocalStateQuery", "state violation", start),
+        Some(0)
+    );
+    assert_eq!(
+        gates.admit("LocalStateQuery", "state violation", start),
+        None
+    );
+    assert_eq!(
+        gates.admit("LocalStateQuery", "invalid message", start),
+        Some(0)
+    );
+    assert_eq!(
+        gates.admit("LocalTxMonitor", "state violation", start),
+        Some(0)
+    );
+    assert_eq!(
+        gates.admit(
+            "LocalStateQuery",
+            "state violation",
+            start + Duration::from_secs(60)
+        ),
+        Some(1)
+    );
+}
+
+/// The kind of an error is its variant, whatever it carries: two refused queries with
+/// different texts share one gate, and a refusal does not share one with a state
+/// violation.
+#[test]
+fn the_kind_of_a_local_close_is_the_errors_variant() {
+    use dugite_network::error::{MuxError, ProtocolError};
+    let refused = |reason: &str| ProtocolError::CborDecode {
+        protocol: "LocalStateQuery",
+        reason: reason.to_string(),
+    };
+    assert_eq!(
+        super::protocol_error_kind(&refused("one")),
+        super::protocol_error_kind(&refused("another"))
+    );
+    let violation = ProtocolError::StateViolation {
+        protocol: "LocalStateQuery",
+        expected: "StAcquired".to_string(),
+        actual: "StIdle (not acquired)".to_string(),
+    };
+    assert_ne!(
+        super::protocol_error_kind(&refused("one")),
+        super::protocol_error_kind(&violation)
+    );
+    let overrun = |bytes| MuxError::IngressQueueOverrun {
+        protocol_id: 7,
+        bytes,
+        limit: 1,
+    };
+    assert_eq!(
+        super::mux_error_kind(&overrun(2)),
+        super::mux_error_kind(&overrun(3))
+    );
+    assert_ne!(
+        super::mux_error_kind(&overrun(2)),
+        super::mux_error_kind(&MuxError::SduReadTimeout)
+    );
+    assert_eq!(
+        super::protocol_error_kind(&ProtocolError::Mux(overrun(2))),
+        super::mux_error_kind(&overrun(2))
+    );
 }
 
 // ── A local query does not hold the shared handler's lock ───────────────────────

@@ -460,14 +460,20 @@ impl<B: Bearer> Mux<B> {
                 match result {
                     Ok(Ok(())) => (Ok(()), false),
                     Ok(Err(e)) => (Err(e), false),
-                    Err(_join_err) => (Err(MuxError::ChannelClosed), false),
+                    Err(join_err) => {
+                        warn_if_panicked("egress", &join_err);
+                        (Err(MuxError::ChannelClosed), false)
+                    }
                 }
             }
             result = &mut ingress_handle => {
                 match result {
                     Ok(Ok(())) => (Ok(()), true),
                     Ok(Err(e)) => (Err(e), false),
-                    Err(_join_err) => (Err(MuxError::ChannelClosed), false),
+                    Err(join_err) => {
+                        warn_if_panicked("ingress", &join_err);
+                        (Err(MuxError::ChannelClosed), false)
+                    }
                 }
             }
             // The write half lives in this task; if it exits (write error) the
@@ -513,6 +519,19 @@ impl<B: Bearer> Mux<B> {
     /// Whether we are the TCP connection initiator.
     pub fn is_initiator(&self) -> bool {
         self.is_initiator
+    }
+}
+
+/// A mux task that panicked ends the connection with [`MuxError::ChannelClosed`], the
+/// same error as a channel the other side of the connection's own tasks dropped. So the
+/// panic is said here, where it is still known; the result is unchanged.
+fn warn_if_panicked(task: &'static str, join_err: &tokio::task::JoinError) {
+    if join_err.is_panic() {
+        tracing::warn!(
+            task,
+            reason = %join_err,
+            "Connection closed by this node: a multiplexer task panicked"
+        );
     }
 }
 

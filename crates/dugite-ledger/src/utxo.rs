@@ -624,6 +624,13 @@ impl UtxoSet {
         out
     }
 
+    /// The set as it is now, to read while blocks are applied: `None` for the in-memory
+    /// backend, which has nothing to share. See [`UtxoStore::read_view`].
+    pub fn read_view(&self) -> Option<crate::utxo_store::UtxoReadView> {
+        self.assert_present();
+        self.store.as_ref().map(UtxoStore::read_view)
+    }
+
     /// Stream every live UTxO entry into a callback without materialising
     /// the full set in memory.
     ///

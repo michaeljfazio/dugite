@@ -328,6 +328,10 @@ impl LedgerUtxoProvider {
 ///
 /// Across deltas the iteration must be NEWEST FIRST. Oldest-first re-adds an
 /// output that a later block spent and never removes it again.
+///
+/// The queries apply the plan through [`net_effects`]; this is the definition the
+/// tests hold them to.
+#[cfg(test)]
 fn undo_into(
     live: &mut std::collections::HashMap<
         dugite_primitives::transaction::TransactionInput,
@@ -547,17 +551,255 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
     }
 
     fn utxos_all(&self, at: &UtxoViewPoint) -> Option<Vec<UtxoSnapshot>> {
-        self.with_pinned(at, |ledger, undo| {
-            let mut set: std::collections::HashMap<_, _> =
-                ledger.utxo.utxo_set.iter().into_iter().collect();
-            undo_into(&mut set, undo);
-            let results: Vec<_> = set
-                .into_iter()
-                .map(|(input, output)| utxo_to_snapshot(&input, &output))
-                .collect();
-            tracing::debug!(utxos_found = results.len(), "UTxO query: whole set");
-            results
+        let mut all = Vec::new();
+        self.utxos_all_in_order(at, &mut |utxo| {
+            all.push(utxo);
+            true
+        })?;
+        Some(all)
+    }
+
+    /// The whole set as of `at`, one entry at a time and in `TxIn` order.
+    ///
+    /// The ledger and the `LedgerSeq` are locked only to take the undo plan and a read
+    /// view of the store (`UtxoSet::read_view`, which copies nothing): no entry is read
+    /// under a lock, so a block that arrives meanwhile is applied without waiting for
+    /// the reply. The view is the store at that moment and the plan undoes the blocks
+    /// after the acquired point, so the answer is the acquired point's set, as before.
+    ///
+    /// The in-memory set (tests, no store) has no view: it is copied and sorted under
+    /// the lock.
+    fn utxos_all_in_order(
+        &self,
+        at: &UtxoViewPoint,
+        emit: &mut dyn FnMut(UtxoSnapshot) -> bool,
+    ) -> Option<()> {
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+        enum Source {
+            View(dugite_ledger::utxo_store::UtxoReadView),
+            Copied(Vec<(TransactionInput, TransactionOutput)>),
+        }
+        tokio::task::block_in_place(|| {
+            let (plan, source) = {
+                let ledger = self.ledger.blocking_read();
+                let seq = self.ledger_seq.blocking_read();
+                let undo = Self::undo_diffs(&seq, at)?;
+                let plan: std::collections::BTreeMap<_, _> =
+                    net_effects(undo_steps(&undo)).into_iter().collect();
+                let source = match ledger.utxo.utxo_set.read_view() {
+                    Some(view) => Source::View(view),
+                    None => {
+                        let mut all = ledger.utxo.utxo_set.iter();
+                        all.sort_by(|a, b| a.0.cmp(&b.0));
+                        Source::Copied(all)
+                    }
+                };
+                (plan, source)
+            };
+            // Both locks are released here.
+            let mut found = 0usize;
+            let mut walk = PinnedWalk::new(
+                plan,
+                |input: &TransactionInput, output: &TransactionOutput| {
+                    found += 1;
+                    emit(utxo_to_snapshot(input, output))
+                },
+            );
+            match source {
+                Source::View(view) => view.scan_while(|input, output| walk.live(input, output)),
+                Source::Copied(all) => {
+                    for (input, output) in all {
+                        if !walk.live(input, output) {
+                            break;
+                        }
+                    }
+                }
+            }
+            walk.finish();
+            tracing::debug!(utxos_found = found, "UTxO query: whole set");
+            Some(())
         })
+    }
+}
+
+/// A walk over live entries in ascending key order that gives out the entries of the
+/// pinned point, still ascending: the net effects of an undo plan ([`net_effects`]) are
+/// merged in as the walk passes their keys. A restored entry is given at its place, a
+/// removed one is left out, and a restore of a key that is live wins, as in `undo_into`.
+///
+/// `emit` answers whether it wants more. After its first `false` nothing more is given,
+/// and [`Self::live`] answers `false` so that the source of the live entries can stop.
+pub(crate) struct PinnedWalk<K, V, F> {
+    plan: std::iter::Peekable<std::collections::btree_map::IntoIter<K, UndoEffect<V>>>,
+    emit: F,
+    stopped: bool,
+}
+
+impl<K: Ord, V, F: FnMut(&K, &V) -> bool> PinnedWalk<K, V, F> {
+    pub(crate) fn new(plan: std::collections::BTreeMap<K, UndoEffect<V>>, emit: F) -> Self {
+        PinnedWalk {
+            plan: plan.into_iter().peekable(),
+            emit,
+            stopped: false,
+        }
+    }
+
+    fn give(&mut self, key: &K, value: &V) {
+        if !self.stopped && !(self.emit)(key, value) {
+            self.stopped = true;
+        }
+    }
+
+    /// The next live entry. Keys must come in ascending order. `false`: no more wanted.
+    pub(crate) fn live(&mut self, key: K, value: V) -> bool {
+        while !self.stopped {
+            let order = match self.plan.peek() {
+                Some((planned, _)) => planned.cmp(&key),
+                None => break,
+            };
+            if order == std::cmp::Ordering::Greater {
+                break;
+            }
+            let Some((planned, effect)) = self.plan.next() else {
+                break;
+            };
+            if let UndoEffect::Restore(restored) = &effect {
+                self.give(&planned, restored);
+            }
+            if order == std::cmp::Ordering::Equal {
+                // The plan decided this key: restored above, or removed.
+                return !self.stopped;
+            }
+        }
+        self.give(&key, &value);
+        !self.stopped
+    }
+
+    /// After the last live entry: the restores above every live key.
+    pub(crate) fn finish(mut self) {
+        while !self.stopped {
+            let Some((planned, effect)) = self.plan.next() else {
+                break;
+            };
+            if let UndoEffect::Restore(restored) = &effect {
+                self.give(&planned, restored);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pinned_walk_tests {
+    use super::{net_effects, PinnedWalk, UndoEffect};
+    use std::collections::BTreeMap;
+
+    /// The walk gives what `undo_into` leaves, in key order: restores below, between and
+    /// above the live keys appear at their place, removals of live and of absent keys
+    /// give nothing, and a restore of a live key replaces its value.
+    #[test]
+    fn the_walk_is_the_undone_set_in_key_order() {
+        let live = [(2u32, "live2"), (4, "live4"), (6, "live6"), (8, "live8")];
+        let steps = [
+            (1u32, UndoEffect::Restore("restored1")),
+            (3, UndoEffect::Remove),
+            (4, UndoEffect::Remove),
+            (5, UndoEffect::Restore("restored5")),
+            (6, UndoEffect::Restore("restored6")),
+            (9, UndoEffect::Restore("restored9")),
+            (10, UndoEffect::Remove),
+        ];
+
+        // The reference: the same plan applied to a map.
+        let mut expected: BTreeMap<u32, &str> = live.into_iter().collect();
+        for (key, effect) in steps.clone() {
+            match effect {
+                UndoEffect::Restore(value) => expected.insert(key, value),
+                UndoEffect::Remove => expected.remove(&key),
+            };
+        }
+
+        let plan: BTreeMap<_, _> = net_effects(steps).into_iter().collect();
+        let mut seen = Vec::new();
+        let mut walk = PinnedWalk::new(plan, |key: &u32, value: &&str| {
+            seen.push((*key, *value));
+            true
+        });
+        for (key, value) in live {
+            walk.live(key, value);
+        }
+        walk.finish();
+        assert_eq!(seen, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            seen,
+            vec![
+                (1, "restored1"),
+                (2, "live2"),
+                (5, "restored5"),
+                (6, "restored6"),
+                (8, "live8"),
+                (9, "restored9")
+            ]
+        );
+    }
+
+    /// No plan (the acquired point is the tip): the live entries, unchanged; and no live
+    /// entries: the restores alone.
+    #[test]
+    fn the_walk_without_a_plan_or_without_live_entries() {
+        let mut seen = Vec::new();
+        let mut walk =
+            PinnedWalk::new(BTreeMap::<u32, UndoEffect<u8>>::new(), |k: &u32, v: &u8| {
+                seen.push((*k, *v));
+                true
+            });
+        assert!(walk.live(1, 10));
+        assert!(walk.live(2, 20));
+        walk.finish();
+        assert_eq!(seen, vec![(1, 10), (2, 20)]);
+
+        let plan: BTreeMap<u32, UndoEffect<u8>> =
+            [(3, UndoEffect::Restore(30)), (4, UndoEffect::Remove)].into();
+        let mut seen = Vec::new();
+        PinnedWalk::new(plan, |k: &u32, v: &u8| {
+            seen.push((*k, *v));
+            true
+        })
+        .finish();
+        assert_eq!(seen, vec![(3, 30)]);
+    }
+
+    /// After `emit` says `false` nothing more is given: not the live entry that follows
+    /// a refused restore, not later live entries, not the restores of `finish`.
+    #[test]
+    fn the_walk_stops_when_no_more_is_wanted() {
+        let plan = || -> BTreeMap<u32, UndoEffect<u8>> {
+            [
+                (1, UndoEffect::Restore(10)),
+                (5, UndoEffect::Restore(50)),
+                (9, UndoEffect::Restore(90)),
+            ]
+            .into()
+        };
+        for stop_at in [1u32, 2, 5, 6] {
+            let mut seen = Vec::new();
+            let mut walk = PinnedWalk::new(plan(), |k: &u32, _: &u8| {
+                seen.push(*k);
+                *k != stop_at
+            });
+            let mut wanted = true;
+            for live in [2u32, 6, 7] {
+                assert!(wanted, "a live entry was read after the stop at {stop_at}");
+                wanted = walk.live(live, 0);
+                if !wanted {
+                    break;
+                }
+            }
+            assert!(!wanted, "stop at {stop_at}");
+            walk.finish();
+            let all = [1u32, 2, 5, 6, 7, 9];
+            let until = all.iter().position(|k| *k == stop_at).unwrap();
+            assert_eq!(seen, all[..=until], "stop at {stop_at}");
+        }
     }
 }
 
@@ -1957,6 +2199,158 @@ mod tests {
             )
             .unwrap();
         assert_eq!(names(found), [3u8].into_iter().collect(), "stopped after A");
+    }
+
+    /// The whole-set walk of the REAL provider over a REAL LSM store of `n` entries and a
+    /// `LedgerSeq` of one block, which created three of the store's entries and spent
+    /// four that the store no longer has. Returns how long the two walks took.
+    ///
+    /// Pinned at the block, the walk is the store as it is; pinned at the anchor, it is
+    /// the store without the block's three and with the four it spent. Both in `TxIn`
+    /// order, and both equal to `undo_into` on the whole set.
+    fn whole_set_walk_over_a_store(n: usize) -> std::time::Duration {
+        use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        use dugite_primitives::transaction::TransactionInput;
+
+        // The first byte spreads the entries over 251 of the store's 256 scan parts (the
+        // scan reads one part per first byte); the next eight make them distinct.
+        let input = |i: u64, index: u32| {
+            let mut hash = [0x5au8; 32];
+            hash[0] = (i % 251) as u8;
+            hash[1..9].copy_from_slice(&i.to_be_bytes());
+            TransactionInput {
+                transaction_id: Hash32::from_bytes(hash),
+                index,
+            }
+        };
+        let bare = |byte: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([byte; 32]),
+            index: 0,
+        };
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store =
+            dugite_ledger::utxo_store::UtxoStore::open(dir.path()).expect("the store opens");
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.utxo.utxo_set.attach_store(store);
+        // Inserted from the top down, so the order of the walk is not the order of arrival.
+        for i in (0..n as u64).rev() {
+            ledger
+                .utxo
+                .utxo_set
+                .insert(input(i, (i % 3) as u32), txout(1_000_000 + i));
+        }
+        assert_eq!(ledger.utxo.utxo_set.len(), n);
+        assert!(
+            ledger.utxo.utxo_set.read_view().is_some(),
+            "the walk must read the store's view, not a copy"
+        );
+
+        // The block: created three entries the store holds (first, middle, last) and spent
+        // four it does not hold.
+        let last = n as u64 - 1;
+        let created: Vec<_> = [0, last / 2, last]
+            .into_iter()
+            .map(|i| (input(i, (i % 3) as u32), txout(1_000_000 + i)))
+            .collect();
+        let spent = vec![
+            // Below every stored key, in the first scan part.
+            (bare(0x00), txout(9)),
+            // Between two stored keys: a stored id, an index the store has not.
+            (input(last / 2, 7), txout(8)),
+            // In scan parts that hold no stored entry (the stored ids begin 0x00..=0xfa),
+            // the last of them above every stored key.
+            (bare(0xfc), txout(6)),
+            (bare(0xff), txout(7)),
+        ];
+        let mut delta = LedgerDelta::new(SlotNo(10), Hash32::from_bytes([10u8; 32]), BlockNo(1));
+        delta.utxo_diff = dugite_ledger::UtxoDiff {
+            inserts: created.clone(),
+            deletes: spent.clone(),
+        };
+        let mut seq = LedgerSeq::with_defaults(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        seq.push(delta);
+
+        // The reference, before the ledger moves into the provider.
+        let mut at_block: std::collections::HashMap<_, _> =
+            ledger.utxo.utxo_set.iter().into_iter().collect();
+        let reference = |set: &std::collections::HashMap<
+            TransactionInput,
+            dugite_primitives::transaction::TransactionOutput,
+        >| {
+            let mut all: Vec<(Vec<u8>, u32, u64)> = set
+                .iter()
+                .map(|(i, o)| (i.transaction_id.as_ref().to_vec(), i.index, o.value.coin.0))
+                .collect();
+            all.sort();
+            all
+        };
+        let want_at_block = reference(&at_block);
+        undo_into(
+            &mut at_block,
+            &[dugite_ledger::UtxoDiff {
+                inserts: created,
+                deletes: spent,
+            }],
+        );
+        let want_at_anchor = reference(&at_block);
+        assert_eq!(want_at_block.len(), n);
+        assert_eq!(want_at_anchor.len(), n + 1);
+
+        let provider = LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+        };
+        let walk = |at: &UtxoViewPoint| {
+            let mut seen: Vec<(Vec<u8>, u32, u64)> = Vec::with_capacity(n);
+            provider
+                .utxos_all_in_order(at, &mut |u| {
+                    seen.push((u.tx_hash, u.output_index, u.lovelace));
+                    true
+                })
+                .expect("the point is in the window");
+            seen
+        };
+        let started = std::time::Instant::now();
+        let at_block = walk(&UtxoViewPoint::Specific {
+            slot: 10,
+            hash: [10u8; 32],
+        });
+        let at_anchor = walk(&UtxoViewPoint::Origin);
+        let took = started.elapsed();
+        assert!(at_block == want_at_block, "pinned at the block: the store");
+        assert!(at_anchor == want_at_anchor, "pinned at the anchor: undone");
+
+        // A point outside the window is refused, not answered from another point.
+        assert!(provider
+            .utxos_all_in_order(
+                &UtxoViewPoint::Specific {
+                    slot: 99,
+                    hash: [99u8; 32],
+                },
+                &mut |_| true,
+            )
+            .is_none());
+        took
+    }
+
+    /// The real provider's whole-set walk over a real store, small enough for every run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_real_provider_walks_the_whole_set_of_a_store_at_the_pinned_point() {
+        whole_set_walk_over_a_store(3_000);
+    }
+
+    /// The same above the 500,000 entries at which the whole-set query was refused. The
+    /// time of the two walks is printed (`--ignored --nocapture`); building the store is
+    /// not in it. Ignored until it has been timed: 600,001 inserts into an LSM store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "builds an LSM store of 600,001 entries; not timed yet"]
+    async fn the_real_provider_walks_a_store_above_500_000_entries() {
+        let took = whole_set_walk_over_a_store(600_001);
+        eprintln!("two whole-set walks over 600,001 stored entries: {took:?}");
     }
 
     /// An empty undo plan must be the identity — the overwhelmingly common
