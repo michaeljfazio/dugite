@@ -220,21 +220,31 @@ async fn ledger_at_a_mid_chain_ebb_applies_the_main_block_at_its_slot() {
     );
 }
 
-/// (c) A block missing from the chunk files: the next one does not apply,
-/// and the replay halts instead of warning and going on. No ledger snapshot
-/// is written, and the failed block is not counted.
+/// (c) A block that does not apply halts the replay instead of a warning and going
+/// on. The blocks before it stay applied and counted, no ledger snapshot is written,
+/// and it is no fault of the storage.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_that_does_not_apply_halts_the_replay() {
-    let mut raw = preprod_byron_era();
-    let removed = raw.remove(10);
+    let raw = preprod_byron_era();
     let h = byron_harness(preprod_ledger_at_genesis_ebb(&raw[0])).await;
     let chunks = tempfile::tempdir().unwrap();
     write_chunks(chunks.path(), &raw);
     let snapshots_before = ledger_snapshot_files(&h);
+    // Before block 10 the ledger gets into a later era: no Byron block applies to it.
+    let ledger = h.node.ledger_state.clone();
+    let handed_over = std::sync::atomic::AtomicUsize::new(0);
+    let step = move |_: &'static str| {
+        if handed_over.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 10 {
+            ledger.blocking_write().era = Era::Shelley;
+        }
+    };
 
-    let counts = replay(&h, chunks.path()).await;
+    let counts = super::sync::REPLAY_STEP_FOR_TEST
+        .scope(std::sync::Arc::new(step), replay(&h, chunks.path()))
+        .await;
 
     let halted = h.node.ledger_halted().expect("the replay must halt");
+    assert!(halted.contains("ledger halted: "), "{halted}");
     assert!(halted.contains("does not apply"), "{halted}");
     assert_eq!(
         counts,
@@ -246,11 +256,6 @@ async fn a_block_that_does_not_apply_halts_the_replay() {
     );
     let ninth = decode(&raw[9]);
     assert_eq!(
-        *decode(&removed).prev_hash(),
-        *ninth.hash(),
-        "the removed block is the successor of block 9"
-    );
-    assert_eq!(
         h.ledger_tip_point().await,
         Point::Specific(ninth.slot(), *ninth.hash())
     );
@@ -258,6 +263,116 @@ async fn a_block_that_does_not_apply_halts_the_replay() {
         ledger_snapshot_files(&h),
         snapshots_before,
         "no ledger snapshot after a failed block"
+    );
+    let noted = h.node.chain_db.read().await.storage_failure();
+    assert!(noted.borrow().is_none());
+}
+
+/// Two blocks of a ledger tip's chunk that do not follow each other are a gap also
+/// when the ledger is past them, and when it is at the block that is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_before_the_ledger_tip_is_one_of_the_storage() {
+    let all = preprod_byron_era();
+    // Blocks 0-10 are in the first chunk.
+    for ledger_at in [5, 8] {
+        let mut ledger = genesis_ledger("preprod", PREPROD_MAGIC);
+        for b in &all[..=ledger_at] {
+            ledger
+                .apply_block(&decode(b), dugite_ledger::BlockValidationMode::ApplyOnly)
+                .expect("applies");
+        }
+        let tip = ledger.tip.point.clone();
+        let h = byron_harness(ledger).await;
+        let mut raw = all.clone();
+        raw.remove(5);
+        let chunks = tempfile::tempdir().unwrap();
+        write_chunks(chunks.path(), &raw);
+
+        let counts = replay(&h, chunks.path()).await;
+
+        let halted = h.node.ledger_halted().expect("the replay must halt");
+        assert!(halted.contains("storage failure: "), "{halted}");
+        assert!(halted.contains("has a gap"), "{halted}");
+        assert_eq!(counts.applied, 0);
+        assert_eq!(h.ledger_tip_point().await, tip);
+    }
+}
+
+/// A lost Byron boundary block is a gap, and so is a lost main block with a boundary
+/// block after it. By the block numbers the two look the same: in both the next block
+/// has the next number, for which the ledger alone would apply it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_at_a_byron_boundary_halts_the_replay() {
+    let raw = mainnet_boundary();
+    let last = decode(&raw[0]);
+    let number = last.block_number().0;
+    let lost_main = Hash32::from_bytes([0x5a; 32]);
+    let ebb_after_lost_main = synthetic_ebb(1, &lost_main, number + 1);
+    for (what, next) in [
+        ("a lost boundary block", raw[2].clone()),
+        ("a lost main block", ebb_after_lost_main),
+    ] {
+        let block = decode(&next);
+        assert_eq!(block.block_number().0, number + 1, "control: {what}");
+        assert_eq!(block.is_byron_ebb(), what == "a lost main block");
+        let before = Point::Specific(last.slot(), *last.hash());
+        let h = byron_harness(mainnet_ledger_at(before.clone(), number)).await;
+        let chunks = tempfile::tempdir().unwrap();
+        write_chunks(chunks.path(), &[raw[0].clone(), next]);
+
+        let counts = replay(&h, chunks.path()).await;
+
+        let halted = h.node.ledger_halted().expect(what);
+        assert!(halted.contains("storage failure: "), "{what}: {halted}");
+        assert!(halted.contains("has a gap"), "{what}: {halted}");
+        assert_eq!(
+            counts,
+            ChunkReplayCounts {
+                applied: 0,
+                skipped: 1
+            },
+            "{what}"
+        );
+        assert_eq!(h.ledger_tip_point().await, before, "{what}");
+    }
+}
+
+/// A block missing from the chunk files: the replay stops at the block before it, the
+/// next one is not counted, and the ImmutableDB is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_after_a_gap_halts_the_replay() {
+    let mut raw = preprod_byron_era();
+    let removed = raw.remove(10);
+    let h = byron_harness(preprod_ledger_at_genesis_ebb(&raw[0])).await;
+    let chunks = tempfile::tempdir().unwrap();
+    write_chunks(chunks.path(), &raw);
+
+    let counts = replay(&h, chunks.path()).await;
+
+    let halted = h.node.ledger_halted().expect("the replay must halt");
+    assert!(halted.contains("storage failure: "), "{halted}");
+    assert!(halted.contains("has a gap"), "{halted}");
+    let noted = h.node.chain_db.read().await.storage_failure();
+    // Block 10 was the last one of the first chunk: the gap shows at block 11.
+    assert_eq!(decode(&raw[10]).slot(), SlotNo(BYRON_EPOCH_LENGTH));
+    assert_eq!(noted.borrow().as_ref().map(|f| f.chunk), Some(1));
+    assert_eq!(
+        counts,
+        ChunkReplayCounts {
+            applied: 9,
+            skipped: 1
+        },
+        "blocks 1-9 applied; the block after the gap is not counted"
+    );
+    let ninth = decode(&raw[9]);
+    assert_eq!(
+        *decode(&removed).prev_hash(),
+        *ninth.hash(),
+        "the removed block is the successor of block 9"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(ninth.slot(), *ninth.hash())
     );
 }
 
@@ -325,9 +440,10 @@ async fn a_ledger_tip_not_in_the_chunk_files_halts_the_replay() {
     assert_eq!(ledger_snapshot_files(&h), snapshots_before);
 }
 
-/// Benign: an ImmutableDB written before EBBs were kept through the flush
-/// lacks the EBB the ledger tip is at. The main block that names it as its
-/// parent starts the replay.
+/// The chunk files lack the EBB the ledger tip is at. The replay starts there all the
+/// same: the ledger already has that block, and the main block after it is the first one
+/// handed over, so it has nothing to be compared with. With the block before the EBB
+/// handed over as well, it would be a gap.
 #[tokio::test(flavor = "multi_thread")]
 async fn ledger_at_an_ebb_the_chunk_files_lack_starts_at_its_successor() {
     let raw = mainnet_boundary();

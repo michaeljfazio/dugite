@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use dugite_primitives::hash::Hash32;
 #[cfg(test)]
 use dugite_primitives::time::{BlockNo, SlotNo};
+#[cfg(test)]
 use memmap2::Mmap;
 use std::fs;
 use std::path::Path;
@@ -121,6 +122,48 @@ fn verify_block_checksum(block_data: &[u8], expected: u32) -> bool {
 #[error("{0}")]
 pub struct BlockDecodeFailed(pub String);
 
+/// What a replay callback returns for a block that does not follow the stored
+/// block before it. [`replay_from_chunk_files`] turns it into a
+/// [`ChunkCorruption::Gap`].
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BlockAfterGap(pub String);
+
+/// The stored block that a replay was handed last, to compare the next one with.
+///
+/// Blocks can be missing between two that are each intact: dugite v2.8.0 and older
+/// left the first ones after a Mithril import out of the ImmutableDB. The two stored
+/// blocks are compared with each other and not with the ledger: a ledger that a block
+/// does not apply to says nothing about the storage.
+#[derive(Debug, Default)]
+pub struct StoredBefore(Option<Hash32>);
+
+impl StoredBefore {
+    /// `block` is the next stored block. An error if it does not follow the last one;
+    /// the first one has nothing to be compared with.
+    ///
+    /// A lost Byron boundary block is a gap like any other. `LedgerState::apply_block`
+    /// passes over one by the block numbers, and they cannot tell it from a lost main
+    /// block with a boundary block after it, which has the same number.
+    pub fn check_next(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+    ) -> Result<(), BlockAfterGap> {
+        if let Some(before) = self.0.filter(|before| before != block.prev_hash()) {
+            return Err(BlockAfterGap(format!(
+                "block {} at slot {} names {} as the block before it, and the stored block \
+                 before it is {}",
+                block.block_number().0,
+                block.slot().0,
+                block.prev_hash().to_hex(),
+                before.to_hex()
+            )));
+        }
+        self.0 = Some(*block.hash());
+        Ok(())
+    }
+}
+
 /// Whether the bytes of a block still match the CRC32 its secondary index
 /// entry recorded for them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +207,14 @@ impl CrcCheck {
 /// `Impl/Validation.hs` `validateChunk` checks the first block of a chunk
 /// against the last block of the previous chunk, `ChunkFileDoesntFit`
 /// (L420-431), and truncates the chunk file at the last valid block on a
-/// parse error (L435-442). dugite does not repair chunk files, so it refuses
-/// to continue.
+/// parse error (L435-442).
+///
+/// The replay does not repair: it stops the node, and the next start checks every
+/// stored block and cuts the chain at the damage. cardano-node's replay stops the
+/// same way: it streams whole blocks (`streamAPI`, `ImmutableDB/Stream.hs`), each
+/// read compares the CRC (`readBlock`, `Impl/Iterator.hs` L681-686) and throws
+/// `UnexpectedFailure (ChecksumMismatchError ..)`, for which the node shuts down
+/// (`Node/RethrowPolicy.hs`; ouroboros-consensus 5.5.0.0).
 #[derive(Debug, thiserror::Error)]
 pub enum ChunkCorruption {
     /// The secondary index lists a block at `offset` and it does not decode.
@@ -180,6 +229,20 @@ pub enum ChunkCorruption {
         len: usize,
         crc: CrcCheck,
         detail: String,
+    },
+    /// The bytes of a block are not the ones its index entry was written for.
+    /// They may still decode, to another block than the one of the chain.
+    #[error(
+        "chunk {} is damaged: the block at byte offset {offset} ({len} bytes) has CRC32 {actual}, \
+         and the secondary index recorded {expected}",
+        chunk.display()
+    )]
+    ChecksumMismatch {
+        chunk: std::path::PathBuf,
+        offset: u64,
+        len: usize,
+        expected: u32,
+        actual: u32,
     },
     /// The secondary index lists a block whose bytes do not lie inside the
     /// chunk file (or are empty or out of order): the listed block cannot be
@@ -197,8 +260,7 @@ pub enum ChunkCorruption {
         end: u64,
         chunk_len: u64,
     },
-    /// No secondary index, and the bytes at `offset` are not the block that
-    /// follows the last one accepted.
+    /// What is at `offset` is not the block that follows the one before it.
     #[error("chunk {} has a gap at byte offset {offset}: {detail}", chunk.display())]
     Gap {
         chunk: std::path::PathBuf,
@@ -207,46 +269,83 @@ pub enum ChunkCorruption {
     },
 }
 
-impl ChunkCorruption {
-    /// What the operator should do about it. A block whose bytes still match
-    /// the CRC recorded for them is not damaged: the decoder refused a block
-    /// that is on the chain, and re-importing the same bytes cannot help.
-    pub fn remedy(&self) -> &'static str {
-        match self {
+/// What to do about a block whose bytes still match the CRC recorded for them and
+/// that does not decode. It is not damaged: the decoder refused a block that is on
+/// the chain, and re-importing the same bytes cannot help.
+pub const INTACT_BLOCK_REMEDY: &str =
+    "The stored block is intact (its CRC matches the secondary index) and the decoder rejected \
+     it: this dugite version cannot replay this chain. Do not re-import; report it.";
+
+/// A file of a chunk that could not be read. It says nothing about the blocks
+/// in the file, so it is not a [`ChunkCorruption`].
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {source}", file.display())]
+pub struct ChunkReadError {
+    file: std::path::PathBuf,
+    source: std::io::Error,
+}
+
+/// What the ImmutableDB has to know of an error of [`replay_from_chunk_files`]:
+/// the chunk that could not be read, why, and the file system's error number.
+///
+/// `None`: the error is not one of the storage. That includes a block that is
+/// intact by its CRC and that the decoder refuses: a check of the database finds
+/// nothing wrong with it, and it would come back from the peers as it is.
+pub fn unreadable_chunk(err: &anyhow::Error) -> Option<(u64, String, Option<i32>)> {
+    let (file, os_error) = if let Some(e) = err.downcast_ref::<ChunkReadError>() {
+        (&e.file, e.source.raw_os_error())
+    } else {
+        match err.downcast_ref::<ChunkCorruption>()? {
             ChunkCorruption::UndecodableIndexedBlock {
                 crc: CrcCheck::Matches,
                 ..
-            } => {
-                "The stored block is intact (its CRC matches the secondary index) and the \
-                 decoder rejected it: this dugite version cannot replay this chain. Do not \
-                 re-import; report it."
-            }
-            _ => {
-                "Re-import the snapshot with `dugite-node mithril-import`, or restore the \
-                 database from a good copy."
-            }
+            } => return None,
+            ChunkCorruption::UndecodableIndexedBlock { chunk, .. }
+            | ChunkCorruption::ChecksumMismatch { chunk, .. }
+            | ChunkCorruption::IndexOutOfRange { chunk, .. }
+            | ChunkCorruption::Gap { chunk, .. } => (chunk, None),
         }
-    }
+    };
+    let chunk = file.file_stem()?.to_str()?.parse().ok()?;
+    Some((chunk, err.to_string(), os_error))
 }
 
-/// Map a callback's [`BlockDecodeFailed`] to the chunk and offset it came from.
-fn locate_decode_failure(
+/// Read a whole chunk or index file. Not through a memory map: there, an I/O
+/// error is no error but a SIGBUS that ends the process without a word.
+fn read_chunk_file(path: &Path) -> Result<Vec<u8>, ChunkReadError> {
+    fs::read(path).map_err(|source| ChunkReadError {
+        file: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Map a callback's [`BlockDecodeFailed`] or [`BlockAfterGap`] to the chunk and
+/// offset it came from.
+fn locate_block_error(
     err: anyhow::Error,
     chunk: &Path,
     offset: u64,
     block: &[u8],
-    recorded_crc: u32,
+    crc: CrcCheck,
 ) -> anyhow::Error {
     match err.downcast::<BlockDecodeFailed>() {
         Ok(BlockDecodeFailed(detail)) => ChunkCorruption::UndecodableIndexedBlock {
             chunk: chunk.to_path_buf(),
             offset,
             len: block.len(),
-            crc: CrcCheck::of(recorded_crc, block),
+            crc,
             detail,
         }
         .into(),
-        Err(other) => other,
+        Err(other) => match other.downcast::<BlockAfterGap>() {
+            Ok(BlockAfterGap(detail)) => ChunkCorruption::Gap {
+                chunk: chunk.to_path_buf(),
+                offset,
+                detail,
+            }
+            .into(),
+            Err(other) => other,
+        },
     }
 }
 
@@ -704,9 +803,14 @@ where
         let secondary_path = immutable_dir.join(format!("{chunk_num:05}.secondary"));
 
         // Fast path: use secondary index for block boundaries (no full decode)
-        if secondary_path.exists() {
+        let secondary = match read_chunk_file(&secondary_path) {
+            Ok(data) => Some(data),
+            Err(e) if e.source.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(secondary) = secondary {
             let (count, indexed_last_hash) =
-                replay_chunk_with_index(&chunk_path, &secondary_path, &mut on_block)?;
+                replay_chunk_with_index(&chunk_path, &secondary, &mut on_block)?;
             if count > 0 {
                 total_blocks += count;
                 last_hash = indexed_last_hash;
@@ -820,16 +924,10 @@ fn read_chunk_first_block_slot(
     // Fallback (no secondary index): probe the chunk for the first CBOR item
     // and decode just enough to extract the slot. This path is only exercised
     // for partial / un-finalised chunks.
-    let chunk_file = match fs::File::open(&chunk_path) {
-        Ok(f) => f,
-        Err(_) => return Ok(None),
-    };
-    let chunk_len = chunk_file.metadata()?.len() as usize;
-    if chunk_len == 0 {
+    let Ok(chunk_data) = fs::read(&chunk_path) else {
         return Ok(None);
-    }
-    // SAFETY: File is opened read-only and not modified externally during the lifetime of this Mmap.
-    let chunk_data = unsafe { Mmap::map(&chunk_file).context("Failed to mmap chunk file")? };
+    };
+    let chunk_len = chunk_data.len();
     let (block_start, block_end) = probe_first_cbor_item(&chunk_data);
     if block_start >= chunk_len || block_end > chunk_len || block_start >= block_end {
         return Ok(None);
@@ -874,18 +972,16 @@ fn block_is_ebb_envelope(chunk_path: &Path, offset: u64) -> bool {
 
 /// Replay a single chunk file using secondary index for block boundaries.
 /// Returns raw CBOR slices without a full block decode (the caller decodes once).
+/// No block is handed over whose bytes differ from the CRC the index has for them.
 fn replay_chunk_with_index<F>(
     chunk_path: &Path,
-    secondary_path: &Path,
+    secondary_data: &[u8],
     on_block: &mut F,
 ) -> Result<(u64, Option<Hash32>)>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
-    let secondary_data = fs::read(secondary_path).context("Failed to read secondary index")?;
-    let chunk_file = fs::File::open(chunk_path).context("Failed to open chunk file")?;
-    // SAFETY: File is opened read-only and not modified externally during the lifetime of this Mmap.
-    let chunk_data = unsafe { Mmap::map(&chunk_file).context("Failed to mmap chunk file")? };
+    let chunk_data = read_chunk_file(chunk_path)?;
 
     let mut entries = Vec::new();
     let mut offset = 0;
@@ -894,6 +990,20 @@ where
             entries.push(entry);
         }
         offset += 56;
+    }
+
+    // Blocks before the first entry's: their entries are gone. (After it, the
+    // block before a lost entry reaches too far, and its CRC shows that.)
+    if let Some(first) = entries.first().filter(|e| e.block_offset != 0) {
+        return Err(ChunkCorruption::Gap {
+            chunk: chunk_path.to_path_buf(),
+            offset: 0,
+            detail: format!(
+                "the first block in the secondary index is at byte {}",
+                first.block_offset
+            ),
+        }
+        .into());
     }
 
     let mut count = 0u64;
@@ -924,9 +1034,19 @@ where
         // A block the index lists that does not decode is corruption, not a
         // slice to step over: the callback reports it and replay stops here.
         let block = &chunk_data[block_start..block_end];
-        on_block(block).map_err(|e| {
-            locate_decode_failure(e, chunk_path, block_start as u64, block, entry._checksum)
-        })?;
+        let crc = CrcCheck::of(entry._checksum, block);
+        if let CrcCheck::Mismatch { expected, actual } = crc {
+            return Err(ChunkCorruption::ChecksumMismatch {
+                chunk: chunk_path.to_path_buf(),
+                offset: block_start as u64,
+                len: block.len(),
+                expected,
+                actual,
+            }
+            .into());
+        }
+        on_block(block)
+            .map_err(|e| locate_block_error(e, chunk_path, block_start as u64, block, crc))?;
         count += 1;
     }
 
@@ -959,13 +1079,7 @@ fn replay_chunk_sequential<F>(
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
-    let chunk_file = fs::File::open(chunk_path).context("Failed to open chunk file")?;
-    let chunk_len = chunk_file.metadata()?.len() as usize;
-    if chunk_len == 0 {
-        return Ok(0);
-    }
-    // SAFETY: File is opened read-only and not modified externally during the lifetime of this Mmap.
-    let chunk_data = unsafe { Mmap::map(&chunk_file).context("Failed to mmap chunk file")? };
+    let chunk_data = read_chunk_file(chunk_path)?;
 
     let gap = |offset: usize, detail: String| -> anyhow::Error {
         ChunkCorruption::Gap {
@@ -1031,7 +1145,8 @@ where
             }
         }
         on_block(&remaining[..item_size]).map_err(|e| {
-            locate_decode_failure(e, chunk_path, offset as u64, &remaining[..item_size], 0)
+            let block = &remaining[..item_size];
+            locate_block_error(e, chunk_path, offset as u64, block, CrcCheck::NotRecorded)
         })?;
         *last_hash = Some(*block.hash());
         count += 1;
@@ -2268,10 +2383,10 @@ mod tests {
         ));
     }
 
-    /// A listed block that does not decode: the remedy depends on whether the
+    /// A listed block that does not decode is damage of the storage unless its
     /// bytes still match the CRC the index recorded for them.
     #[test]
-    fn the_remedy_depends_on_whether_the_stored_block_is_intact() {
+    fn an_undecodable_block_is_damage_unless_its_crc_matches() {
         let chain = linked_vector_chain();
         let bad = undecodable(&chain[1].1);
         let blocks = vec![chain[0].clone(), (chain[1].0, bad)];
@@ -2290,8 +2405,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(c.remedy().contains("report it"), "{}", c.remedy());
-        assert!(!c.remedy().contains("mithril-import"), "{}", c.remedy());
+        assert_eq!(unreadable_chunk(&err), None);
 
         // CRC of the original bytes: the chunk was damaged since.
         let dir = tempfile::tempdir().unwrap();
@@ -2305,14 +2419,12 @@ mod tests {
         let c = corruption(&err);
         assert!(matches!(
             c,
-            ChunkCorruption::UndecodableIndexedBlock {
-                crc: CrcCheck::Mismatch { .. },
-                ..
-            }
+            ChunkCorruption::ChecksumMismatch { offset, .. } if *offset == originals[0].len() as u64
         ));
-        assert!(c.remedy().contains("mithril-import"), "{}", c.remedy());
+        assert_eq!(seen.len(), 1, "the damaged block was not handed over");
+        assert_eq!(unreadable_chunk(&err), Some((0, err.to_string(), None)));
 
-        // No CRC recorded: no claim about the cause, offer the re-import.
+        // No CRC recorded: no claim that it is intact.
         let dir = tempfile::tempdir().unwrap();
         write_test_chunk(dir.path(), 0, &blocks, true);
         let mut seen = Vec::new();
@@ -2326,7 +2438,86 @@ mod tests {
                 ..
             }
         ));
-        assert!(c.remedy().contains("mithril-import"), "{}", c.remedy());
+        assert_eq!(unreadable_chunk(&err), Some((0, err.to_string(), None)));
+    }
+
+    /// Every changed bit of a stored block stops the replay at it, also where the
+    /// block still decodes. Without a recorded CRC the replay cannot tell.
+    #[test]
+    fn a_block_with_a_changed_byte_is_never_handed_over() {
+        let chain = linked_vector_chain();
+        let start = chain[0].1.len();
+        let len = chain[1].1.len();
+        let mut still_decodes = 0;
+        for at in (0..len).step_by(97) {
+            let mut changed = chain[1].1.clone();
+            changed[at] ^= 1;
+            still_decodes +=
+                usize::from(dugite_serialization::decode_block_minimal(&changed).is_ok());
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk_with_crc(dir.path(), 7, &chain, true, |_, b| crc32fast::hash(b));
+            let path = dir.path().join("00007.chunk");
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[start + at] ^= 1;
+            fs::write(&path, bytes).unwrap();
+            let mut seen = Vec::new();
+            let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .expect_err("damage");
+            assert!(
+                matches!(corruption(&err), ChunkCorruption::ChecksumMismatch { .. }),
+                "byte {at}: {err:#}"
+            );
+            assert_eq!(unreadable_chunk(&err).unwrap().0, 7);
+            assert_eq!(seen.len(), 1, "byte {at}");
+        }
+        assert!(still_decodes > 0, "control: some changes still decode");
+
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk_with_crc(dir.path(), 7, &chain, true, |_, b| crc32fast::hash(b));
+        let mut seen = Vec::new();
+        replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen)).unwrap();
+        assert_eq!(seen.len(), 3, "control: the right checksums");
+    }
+
+    /// The first index entry, or one after it, is lost: no block is left out.
+    #[test]
+    fn a_lost_index_entry_stops_the_replay() {
+        let chain = linked_vector_chain();
+        for lost in [0, 1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk_with_crc(dir.path(), 0, &chain, true, |_, b| crc32fast::hash(b));
+            let path = dir.path().join("00000.secondary");
+            let mut index = fs::read(&path).unwrap();
+            index.drain(lost * 56..(lost + 1) * 56);
+            fs::write(&path, index).unwrap();
+            let mut seen = Vec::new();
+            let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .expect_err("a lost entry");
+            assert!(unreadable_chunk(&err).is_some(), "entry {lost}: {err:#}");
+            assert_eq!(seen.len(), lost.saturating_sub(1), "entry {lost}");
+        }
+    }
+
+    /// A file that cannot be read is an error with the file system's number, not
+    /// damage, and not a missing index that the replay can do without.
+    #[test]
+    fn a_file_that_cannot_be_read_is_an_io_error() {
+        let chain = linked_vector_chain();
+        for extension in ["chunk", "secondary"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 3, &chain, true);
+            let path = dir.path().join(format!("00003.{extension}"));
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            let mut seen = Vec::new();
+            let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .expect_err("a directory cannot be read");
+            assert!(err.downcast_ref::<ChunkCorruption>().is_none(), "{err:#}");
+            let (chunk, reason, os_error) = unreadable_chunk(&err).expect("noted");
+            assert_eq!((chunk, os_error), (3, Some(libc::EISDIR)), "{reason}");
+            assert!(reason.contains(extension), "{reason}");
+            assert!(seen.is_empty());
+        }
     }
 
     // -----------------------------------------------------------------

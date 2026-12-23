@@ -203,6 +203,9 @@ impl ChunkReplayStart {
     }
 }
 
+/// The error of a chunk replay that a shutdown interrupts.
+const REPLAY_SHUTDOWN: &str = "shutdown requested";
+
 /// Why the startup chunk replay stops the node.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ChunkReplayHalt {
@@ -1977,6 +1980,8 @@ impl Node {
                 ls.epochs.needs_stake_rebuild = false;
             }
 
+            let mut stored_before = crate::mithril::StoredBefore::default();
+
             // The tip slot starts the chunk search (#502): when the gap is
             // small (typical after Mithril import), it binary-searches the
             // chunk list rather than iterating every entry from genesis just
@@ -1993,7 +1998,7 @@ impl Node {
                 let seen = counts.applied + counts.skipped;
                 if seen.is_multiple_of(1000) && *shutdown_rx.borrow() {
                     info!("Shutdown requested during chunk replay at block {seen}");
-                    return Err(anyhow::anyhow!("shutdown requested"));
+                    return Err(anyhow::anyhow!(REPLAY_SHUTDOWN));
                 }
 
                 // Minimal decode: chunk replay always uses ApplyOnly mode.
@@ -2005,6 +2010,10 @@ impl Node {
                     cbor, bel,
                 ) {
                     Ok(block) => {
+                        // First, so that a gap in the stored chain is not taken
+                        // for a ledger that is not on it.
+                        stored_before.check_next(&block)?;
+
                         // Skip the blocks up to and including the ledger tip.
                         if !start_at.admits(&block)? {
                             counts.skipped += 1;
@@ -2126,8 +2135,7 @@ impl Node {
                 Err(e) => {
                     // "shutdown requested" is not an error — it's a normal
                     // interruption when Ctrl+C is pressed during replay.
-                    let msg = e.to_string();
-                    if msg.contains("shutdown") {
+                    if e.to_string() == REPLAY_SHUTDOWN {
                         warn!("Chunk-file replay interrupted: {e}");
                     } else {
                         error!(
@@ -2217,22 +2225,33 @@ impl Node {
                     halt.remedy(),
                 );
             }
-            // A chunk that does not hold the blocks it should: the ledger
-            // stopped at the last block before it. Halt rather than let the
-            // later replay and the live sync run on a ledger missing a block
-            // of the chain (#1344).
+            // A chunk that does not hold the blocks it should, or cannot be
+            // read: the ledger stopped at the last block before it. Halt rather
+            // than let the later replay and the live sync run on a ledger
+            // missing a block of the chain (#1344). The ImmutableDB is told, so
+            // that it is not closed as clean and the next start checks it.
+            Ok(Err(e)) if crate::mithril::unreadable_chunk(&e).is_some() => {
+                let (chunk, reason, os_error) =
+                    crate::mithril::unreadable_chunk(&e).expect("checked by the guard");
+                let db = self.chain_db.read().await;
+                let failure = db.note_unreadable_chunk(chunk, reason, os_error);
+                super::halt_for_storage_failure(&self.ledger_halt, &failure);
+            }
+            // The stored block is the one of the chain, and this node cannot
+            // read it.
             Ok(Err(e))
                 if e.downcast_ref::<crate::mithril::ChunkCorruption>()
                     .is_some() =>
             {
-                let corruption = e
-                    .downcast_ref::<crate::mithril::ChunkCorruption>()
-                    .expect("checked by the guard");
                 self.halt_ledger(
                     &format!("The Mithril chunk files cannot be replayed: {e}."),
-                    corruption.remedy(),
+                    crate::mithril::INTACT_BLOCK_REMEDY,
                 );
             }
+            Ok(Err(e)) if e.to_string() != REPLAY_SHUTDOWN => self.halt_ledger(
+                &format!("The startup chunk replay stopped: {e}."),
+                "Restart the node.",
+            ),
             Ok(_) => {}
         }
 

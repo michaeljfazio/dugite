@@ -44,7 +44,10 @@ fn point(t: (u64, Hash32)) -> Point {
 /// The node configuration, with a Byron genesis whose `protocolConsts.k` is
 /// `byron_k` (`None`: no Byron genesis). The Shelley genesis carries k = `K`.
 /// Real networks have both, with the same k, and startup refuses any other pair.
-fn node_config_with(dir: &std::path::Path, byron_k: Option<u64>) -> crate::config::NodeConfig {
+pub(super) fn node_config_with(
+    dir: &std::path::Path,
+    byron_k: Option<u64>,
+) -> crate::config::NodeConfig {
     let mut config = crate::config::NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         network_magic: Some(42),
