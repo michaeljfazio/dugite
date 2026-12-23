@@ -1283,8 +1283,10 @@ pub(crate) fn build_committee_snapshot(
         threshold: gov
             .committee_threshold
             .as_ref()
-            .map(|r| (r.numerator, r.denominator))
-            .or(Some((2, 3))), // Fallback to 2/3 if not set
+            // `csThreshold = strictMaybeToMaybe $ (^. committeeThresholdL) <$> committee`
+            // (cardano-ledger 8af7a3a915, `Api/State/Query.hs` L393): no committee, as
+            // after `NoConfidence`, has no threshold.
+            .map(|r| (r.numerator, r.denominator)),
         current_epoch: ls.epoch.0,
     }
 }
@@ -2665,6 +2667,44 @@ mod tests {
             .committee_expiration
             .insert(cold.to_typed_hash32(), EpochNo(500));
         ls
+    }
+
+    /// After `NoConfidence` there is no committee (`ensCommitteeL .~ SNothing`,
+    /// `Conway/Rules/Enact.hs` L104-106), so `GetCommitteeMembersState` has no
+    /// threshold: an empty map, an empty Maybe and the epoch.
+    #[test]
+    fn committee_state_has_no_threshold_without_a_committee() {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        use crate::node::n2c_query::QueryResult;
+
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.epoch = EpochNo(5);
+        // What enacting `NoConfidence` leaves (`enact_gov_action_impl`).
+        let gov = Arc::make_mut(&mut ls.gov.governance);
+        gov.committee_threshold = None;
+        gov.no_confidence = true;
+
+        let encoded = encode_query_result(&QueryResult::CommitteeState(
+            build_committee_snapshot(&ls),
+            None,
+            Default::default(),
+        ));
+        assert_eq!(hex::encode(strip_wrappers_for_test(&encoded)), "83a08005");
+
+        // `GetGovState`: its committee, element [1] of `ConwayGovState`, is
+        // `SNothing` too.
+        let gov = crate::node::n2c_query::types::GovStateSnapshot {
+            committee: build_committee_snapshot(&ls),
+            ..Default::default()
+        };
+        let encoded = encode_query_result(&QueryResult::GovState(Box::new(gov)));
+        let inner = strip_wrappers_for_test(&encoded);
+        let mut dec = minicbor::Decoder::new(&inner);
+        assert_eq!(dec.array().unwrap(), Some(7));
+        dec.skip().unwrap(); // proposals
+        let start = dec.position();
+        dec.skip().unwrap();
+        assert_eq!(hex::encode(&inner[start..dec.position()]), "80");
     }
 
     /// A script hot credential must reach the wire as `[0, [1, h28]]`, not as a
