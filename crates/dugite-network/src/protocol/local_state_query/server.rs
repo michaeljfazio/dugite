@@ -256,14 +256,12 @@ impl LocalStateQueryServer {
                                 reason: format!("query dispatch: {e}"),
                             })?;
 
-                    // MsgResult = [4, result]
-                    let mut buf = Vec::new();
-                    {
-                        let mut enc = Encoder::new(&mut buf);
-                        enc.array(2).expect("infallible");
-                        enc.u64(TAG_RESULT).expect("infallible");
-                    }
-                    buf.extend_from_slice(&result_cbor);
+                    // MsgResult = [4, result]: `0x82`, the tag (one byte, below 24), then
+                    // the handler's bytes. The two bytes go in front of the handler's own
+                    // buffer, which is moved up in place, not copied into a second one: a
+                    // reply (the whole UTxO set) can be hundreds of MiB.
+                    let mut buf = result_cbor;
+                    buf.splice(0..0, [0x82, TAG_RESULT as u8]);
 
                     channel.send(buf).await.map_err(ProtocolError::from)?;
                 }

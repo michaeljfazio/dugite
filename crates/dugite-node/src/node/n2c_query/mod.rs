@@ -787,6 +787,8 @@ impl dugite_network::QueryHandler for QueryHandler {
         let result = shadow.dispatch_query_inner(&mut decoder);
         match result {
             QueryResult::Error(msg) => Err(msg),
+            // Already the payload, HFC wrapper included: handed on, not copied.
+            QueryResult::UtxoEncoded(payload) => Ok(payload),
             _ => Ok(encoding::encode_query_result_payload(&result)),
         }
     }

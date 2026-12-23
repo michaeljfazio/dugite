@@ -73,7 +73,7 @@ pub(crate) fn handle_utxo_by_address(
         else {
             return unpinnable("GetUTxOByAddress", &at);
         };
-        // The same bound as `GetUTxOWhole`. This is a known divergence from Haskell, which
+        // A bound `GetUTxOWhole` does not have. This is a known divergence from Haskell, which
         // has none. Hitting it yields `QueryResult::Error`, which the LocalStateQuery server
         // turns into a protocol error: the client sees the connection torn down, not an
         // error reply it can read.
@@ -172,58 +172,56 @@ fn unpinnable(query: &str, at: &UtxoViewPoint) -> QueryResult {
     ))
 }
 
-/// Hard cap on the number of UTxO entries returned by `GetUTxOWhole` (C2 fix).
-///
-/// `GetUTxOWhole` materializes the entire UTxO set under a blocking read lock.
-/// At mainnet scale (~10M entries × ~100 bytes) this can allocate ~1 GB per
-/// call and hold the ledger `RwLock` for seconds, stalling block validation and
-/// forging. The cap rejects queries that would exceed this limit, matching the
-/// defensive behaviour of Haskell cardano-node which gates access by permissions.
-///
-/// cardano-node has no such limit and answers the whole set, so this is a deliberate
-/// difference. LocalStateQuery has no message for a refusal: the error below ends the
-/// query server, the local connection closes, and the client (cardano-cli) reports only
-/// `BearerClosed`. The node logs the reason as a warning when it closes the connection.
-/// The count is known only after the whole set has been collected, so a refusal takes
-/// as long as the collection (seconds on a set of millions).
-///
-/// 500,000 entries × ~200 bytes CBOR ≈ 100 MB — large but bounded.
-/// Operators running indexers that need the full UTxO should use a dedicated
-/// db-sync instance or the Mithril snapshot protocol instead.
+/// The most entries a `GetUTxOByAddress` reply may have (see `handle_utxo_by_address`,
+/// which says why that query is bounded). `GetUTxOWhole` is not bounded by it.
 pub const MAX_UTXO_QUERY_ENTRIES: usize = 500_000;
 
-/// Handle GetUTxOWhole (tag 7).
+/// Handle GetUTxOWhole (tag 7): the entire UTxO set, as cardano-node answers it, whatever
+/// its size (`GetUTxOWhole`, ouroboros-consensus `Shelley/Ledger/Query.hs`: the ledger's
+/// whole `UTxO era`, no limit). The local socket is the operator's own.
 ///
-/// Returns the entire UTxO set as a CBOR map. Used by chain indexers
-/// (db-sync, Ogmios, Oura) to bootstrap their UTxO state.
-///
-/// C2: enforces `MAX_UTXO_QUERY_ENTRIES` to prevent a single N2C client from
-/// holding the ledger read lock for multiple seconds at mainnet scale.
+/// The set is never held as a list: each entry is read from the provider in `TxIn` order
+/// and written straight into the reply (`encoding::UtxoMapWriter`), so the reply's bytes
+/// are the only thing whose size grows with the set. The provider reads the acquired
+/// point without holding the ledger lock (`UtxoQueryProvider::utxos_all_in_order`).
 pub(crate) fn handle_utxo_whole(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
 ) -> QueryResult {
     debug!("Query: GetUTxOWhole");
+    let query = "GetUTxOWhole";
+    let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
+        return QueryResult::Error(format!("{query}: no Shelley-based era {}", state.era));
+    };
+    let mut reply = super::encoding::UtxoMapWriter::new(era);
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
-        let Some(entries) = provider.utxos_all(&at) else {
-            return unpinnable("GetUTxOWhole", &at);
-        };
-        if entries.len() > MAX_UTXO_QUERY_ENTRIES {
-            // Return an error result rather than materializing gigabytes of data.
-            // Clients that genuinely need the full UTxO set should use a dedicated
-            // indexer (db-sync, Mithril) rather than the N2C query protocol.
-            return QueryResult::Error(format!(
-                "GetUTxOWhole: UTxO set too large ({} entries, max {}); \
-                 use a dedicated indexer for full UTxO access",
-                entries.len(),
-                MAX_UTXO_QUERY_ENTRIES,
-            ));
+        // As `utxo_reply`: an output its era's `TxOut` cannot hold refuses the reply.
+        let mut refused: Option<String> = None;
+        // The walk ends at the first such output: nothing after it is read.
+        let walked =
+            provider.utxos_all_in_order(&at, &mut |utxo| match field_outside_era(era, &utxo) {
+                Some(field) => {
+                    refused = Some(format!(
+                        "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
+                        hex::encode(&utxo.tx_hash),
+                        utxo.output_index
+                    ));
+                    false
+                }
+                None => {
+                    reply.entry(&utxo);
+                    true
+                }
+            });
+        if walked.is_none() {
+            return unpinnable(query, &at);
         }
-        utxo_reply(state, entries, "GetUTxOWhole")
-    } else {
-        utxo_reply(state, vec![], "GetUTxOWhole")
+        if let Some(refused) = refused {
+            return QueryResult::Error(refused);
+        }
     }
+    QueryResult::UtxoEncoded(reply.finish())
 }
 
 /// Handle GetUTxOByTxIn (tag 15).
@@ -564,7 +562,7 @@ mod tests {
     /// The reply bound: a result over `MAX_UTXO_QUERY_ENTRIES` is refused with an error
     /// (which the server turns into a connection teardown), and exactly the bound is not.
     #[test]
-    fn get_utxo_by_address_is_bounded_like_get_utxo_whole() {
+    fn get_utxo_by_address_is_bounded() {
         let ask = |per_address: usize| {
             let provider: Option<Arc<dyn UtxoQueryProvider>> = Some(Arc::new(RecordingProvider {
                 asked_inputs: Default::default(),
@@ -646,31 +644,58 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_utxo_whole_no_provider() {
-        let result = handle_utxo_whole(&super::super::types::NodeStateSnapshot::default(), &None);
-        match result {
-            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
-            _ => panic!("Expected UtxoByAddress"),
+    /// The entries of a `GetUTxOWhole` reply: `0x81`, then the map, definite or not.
+    fn whole_entries(result: QueryResult) -> Vec<(Vec<u8>, u32)> {
+        let bytes = match result {
+            QueryResult::UtxoEncoded(bytes) => bytes,
+            other => panic!("expected an encoded UTxO map, got {other:?}"),
+        };
+        assert_eq!(bytes[0], 0x81, "the HFC wrapper");
+        let mut d = minicbor::Decoder::new(&bytes[1..]);
+        let len = d.map().expect("a map");
+        let mut entries = Vec::new();
+        loop {
+            match len {
+                Some(n) if entries.len() as u64 == n => break,
+                None if d.datatype().expect("an entry or the break")
+                    == minicbor::data::Type::Break =>
+                {
+                    d.set_position(d.position() + 1);
+                    break;
+                }
+                _ => {}
+            }
+            assert_eq!(d.array().expect("a TxIn"), Some(2));
+            let hash = d.bytes().expect("the tx id").to_vec();
+            let index = d.u32().expect("the index");
+            d.skip().expect("the TxOut");
+            entries.push((hash, index));
         }
+        assert_eq!(d.position(), bytes.len() - 1, "nothing after the map");
+        entries
     }
 
     #[test]
+    fn test_utxo_whole_no_provider() {
+        let result = handle_utxo_whole(&super::super::types::NodeStateSnapshot::default(), &None);
+        assert!(whole_entries(result).is_empty());
+    }
+
+    /// Whatever order the provider has them in, the reply has them in `TxIn` order.
+    #[test]
     fn test_utxo_whole_returns_all() {
         let provider = make_provider(vec![
-            make_utxo(vec![1u8; 32], 0, vec![0x61; 29], 5_000_000),
             make_utxo(vec![2u8; 32], 1, vec![0x62; 29], 3_000_000),
+            make_utxo(vec![1u8; 32], 0, vec![0x61; 29], 5_000_000),
         ]);
         let result = handle_utxo_whole(
             &super::super::types::NodeStateSnapshot::default(),
             &provider,
         );
-        match result {
-            QueryResult::UtxoByAddress(utxos, _) => {
-                assert_eq!(utxos.len(), 2);
-            }
-            _ => panic!("Expected UtxoByAddress"),
-        }
+        assert_eq!(
+            whole_entries(result),
+            vec![(vec![1u8; 32], 0), (vec![2u8; 32], 1)]
+        );
     }
 
     #[test]
@@ -680,69 +705,143 @@ mod tests {
             &super::super::types::NodeStateSnapshot::default(),
             &provider,
         );
-        match result {
-            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
-            _ => panic!("Expected UtxoByAddress"),
+        assert!(whole_entries(result).is_empty());
+    }
+
+    /// The streamed reply is byte for byte the reply of the list encoder, at every size
+    /// around the definite/indefinite threshold of `encodeMap` (23).
+    #[test]
+    fn the_whole_reply_is_the_list_encoders_bytes() {
+        let state = super::super::types::NodeStateSnapshot::default();
+        let era = ShelleyBasedEra::from_hfc_index(state.era).expect("a Shelley-based era");
+        for n in [0usize, 1, 22, 23, 24, 25, 300] {
+            let utxos: Vec<_> = (0..n)
+                .rev()
+                .map(|i| {
+                    let mut hash = vec![0u8; 32];
+                    hash[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    make_utxo(hash, (i % 3) as u32, vec![0x61; 29], 1_000_000 + i as u64)
+                })
+                .collect();
+            let listed = super::super::encoding::encode_query_result_payload(
+                &QueryResult::UtxoByAddress(utxos.clone(), era),
+            );
+            match handle_utxo_whole(&state, &make_provider(utxos)) {
+                QueryResult::UtxoEncoded(streamed) => assert_eq!(streamed, listed, "{n} entries"),
+                other => panic!("expected an encoded UTxO map, got {other:?}"),
+            }
         }
     }
 
-    // ── C2 tests: GetUTxOWhole entry cap ──────────────────────────────────────
+    /// An acquired point the provider cannot reconstruct is refused, not answered from
+    /// another point.
+    #[test]
+    fn test_utxo_whole_of_an_unreachable_point_is_refused() {
+        let provider = make_provider_at(vec![]);
+        match handle_utxo_whole(&snapshot_at(7, 7), &provider) {
+            QueryResult::Error(msg) => assert!(msg.contains("no longer available"), "{msg}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
 
-    /// C2: UTxO set at exactly the limit must succeed.
+    /// An output its era's `TxOut` cannot hold refuses the reply, and the walk is told
+    /// to stop there: the provider is asked for nothing after it.
+    #[test]
+    fn test_utxo_whole_stops_at_an_output_its_era_cannot_hold() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(Vec<super::super::types::UtxoSnapshot>, AtomicUsize);
+        impl UtxoQueryProvider for Counting {
+            fn utxos_at_address_bytes(
+                &self,
+                _addr_bytes: &[u8],
+                _at: &UtxoViewPoint,
+            ) -> Option<Vec<super::super::types::UtxoSnapshot>> {
+                Some(vec![])
+            }
+            fn utxos_all_in_order(
+                &self,
+                _at: &UtxoViewPoint,
+                emit: &mut dyn FnMut(super::super::types::UtxoSnapshot) -> bool,
+            ) -> Option<()> {
+                for utxo in self.0.clone() {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    if !emit(utxo) {
+                        break;
+                    }
+                }
+                Some(())
+            }
+        }
+        let mut with_asset = make_utxo(vec![2u8; 32], 0, vec![0x61; 29], 2_000_000);
+        with_asset.multi_asset = vec![(vec![7u8; 28], vec![(vec![1u8], 1)])];
+        let counting = Arc::new(Counting(
+            vec![
+                make_utxo(vec![1u8; 32], 0, vec![0x61; 29], 1_000_000),
+                with_asset,
+                make_utxo(vec![3u8; 32], 0, vec![0x61; 29], 3_000_000),
+                make_utxo(vec![4u8; 32], 0, vec![0x61; 29], 4_000_000),
+            ],
+            AtomicUsize::new(0),
+        ));
+        let provider: Option<Arc<dyn UtxoQueryProvider>> = Some(counting.clone());
+        // Shelley: a `TxOut` holds a coin, no multi-asset value.
+        let state = super::super::types::NodeStateSnapshot {
+            era: 1,
+            ..Default::default()
+        };
+        match handle_utxo_whole(&state, &provider) {
+            QueryResult::Error(msg) => {
+                assert!(msg.contains("a multi-asset value"), "{msg}");
+                assert!(msg.contains(&hex::encode([2u8; 32])), "{msg}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            counting.1.load(Ordering::SeqCst),
+            2,
+            "read past the refusal"
+        );
+    }
+
+    // ── GetUTxOWhole above the by-address limit ───────────────────────────────
+
+    fn small_utxos(n: usize) -> Vec<super::super::types::UtxoSnapshot> {
+        (0..n)
+            .map(|i| {
+                let mut hash = vec![0u8; 32];
+                hash[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                make_utxo(hash, 0, vec![0x61; 29], 1_000_000)
+            })
+            .collect()
+    }
+
+    /// A set of exactly `MAX_UTXO_QUERY_ENTRIES` is answered.
     #[test]
     fn c2_utxo_whole_at_limit_succeeds() {
-        let utxos: Vec<_> = (0..MAX_UTXO_QUERY_ENTRIES)
-            .map(|i| {
-                let mut hash = vec![0u8; 32];
-                hash[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-                make_utxo(hash, 0, vec![0x61; 29], 1_000_000)
-            })
-            .collect();
-        let provider = make_provider(utxos);
+        let provider = make_provider(small_utxos(MAX_UTXO_QUERY_ENTRIES));
         let result = handle_utxo_whole(
             &super::super::types::NodeStateSnapshot::default(),
             &provider,
         );
-        match result {
-            QueryResult::UtxoByAddress(entries, _) => {
-                assert_eq!(entries.len(), MAX_UTXO_QUERY_ENTRIES);
-            }
-            QueryResult::Error(msg) => panic!("Expected success at limit, got error: {msg}"),
-            _ => panic!("Expected UtxoByAddress"),
-        }
+        assert_eq!(whole_entries(result).len(), MAX_UTXO_QUERY_ENTRIES);
     }
 
-    /// C2: UTxO set one over the limit must return Error.
+    /// A set above 500,000 entries is answered whole and in order, as cardano-node
+    /// answers it; it was refused, which closed the client's connection. The time is
+    /// printed (`--nocapture`): the handler's share, over a provider that holds a list.
     #[test]
-    fn c2_utxo_whole_over_limit_returns_error() {
-        let utxos: Vec<_> = (0..=MAX_UTXO_QUERY_ENTRIES)
-            .map(|i| {
-                let mut hash = vec![0u8; 32];
-                hash[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-                make_utxo(hash, 0, vec![0x61; 29], 1_000_000)
-            })
-            .collect();
-        let provider = make_provider(utxos);
+    fn utxo_whole_above_the_by_address_limit_is_answered_whole() {
+        let n = MAX_UTXO_QUERY_ENTRIES + 100_001;
+        let provider = make_provider(small_utxos(n));
+        let started = std::time::Instant::now();
         let result = handle_utxo_whole(
             &super::super::types::NodeStateSnapshot::default(),
             &provider,
         );
-        match result {
-            QueryResult::Error(msg) => {
-                assert!(
-                    msg.contains("too large"),
-                    "Error message should mention size: {msg}"
-                );
-                assert!(
-                    !msg.contains('{') && !msg.contains('}'),
-                    "Error must not expose internal formatting: {msg}"
-                );
-            }
-            QueryResult::UtxoByAddress(_, _) => {
-                panic!("Expected Error for oversized UTxO set, got UtxoByAddress")
-            }
-            _ => panic!("Expected Error variant"),
-        }
+        eprintln!("GetUTxOWhole of {n} entries: {:?}", started.elapsed());
+        let entries = whole_entries(result);
+        assert_eq!(entries.len(), n);
+        assert!(entries.windows(2).all(|w| w[0] < w[1]), "ascending TxIn");
     }
 
     #[test]
