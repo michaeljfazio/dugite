@@ -72,40 +72,29 @@ impl BlockIndex {
         }
     }
 
-    pub fn lookup(&self, hash: &Hash32) -> Option<BlockLocation> {
+    /// Where the block is. An index that cannot be read is an error, not "not
+    /// found": the caller would tell a peer that a stored block does not exist.
+    pub fn lookup(&self, hash: &Hash32) -> std::io::Result<Option<BlockLocation>> {
         match self {
-            BlockIndex::InMemory(idx) => idx.lookup(hash),
-            BlockIndex::Mmap(idx) => match idx.lookup(hash) {
-                Ok(loc) => loc,
-                Err(e) => {
-                    // A corrupted or truncated mmap file returns an error.
-                    // Log the diagnostic and treat it as "not found" so the
-                    // caller can fall back to re-fetching from the network
-                    // rather than crashing the node process.
-                    warn!(
-                        hash = %hash,
-                        error = %e,
-                        "MmapBlockIndex::lookup failed (corrupted/truncated index); \
-                         treating as not-found — consider rebuilding the block index"
-                    );
-                    None
-                }
-            },
+            BlockIndex::InMemory(idx) => Ok(idx.lookup(hash)),
+            BlockIndex::Mmap(idx) => idx.lookup(hash),
         }
+    }
+
+    /// Give the memory-mapped index more slots than its file has, so that a lookup
+    /// reads past the end.
+    #[cfg(test)]
+    pub(crate) fn make_unreadable_for_test(&mut self) {
+        let BlockIndex::Mmap(idx) = self else {
+            panic!("only the memory-mapped index is read from a file");
+        };
+        idx.capacity = 1 << 40;
     }
 
     pub fn insert(&mut self, hash: Hash32, loc: BlockLocation) {
         match self {
             BlockIndex::InMemory(idx) => idx.insert(hash, loc),
             BlockIndex::Mmap(idx) => idx.insert(hash, loc),
-        }
-    }
-
-    pub fn contains(&self, hash: &Hash32) -> bool {
-        match self {
-            BlockIndex::InMemory(idx) => idx.contains(hash),
-            // MmapBlockIndex::contains already maps errors to false.
-            BlockIndex::Mmap(idx) => idx.contains(hash),
         }
     }
 
@@ -442,8 +431,7 @@ impl MmapBlockIndex {
     /// Look up a block by hash.
     ///
     /// Returns `Err` if the mmap is truncated or corrupted (out-of-bounds read
-    /// during linear probing). The caller should treat this as "not found" and
-    /// log the error for diagnostics.
+    /// during linear probing). That is not "not found".
     pub fn lookup(&self, hash: &Hash32) -> Result<Option<BlockLocation>, std::io::Error> {
         // Check overflow first
         if let Some(loc) = self.overflow.get(hash) {
@@ -770,9 +758,9 @@ mod tests {
         let mut idx = BlockIndex::new(&config, dir.path()).unwrap();
 
         idx.insert(make_hash(1), make_loc(0, 0, 100));
-        assert!(idx.contains(&make_hash(1)));
+        assert!(idx.lookup(&make_hash(1)).unwrap().is_some());
+        assert!(idx.lookup(&make_hash(2)).unwrap().is_none());
         assert_eq!(idx.len(), 1);
-        assert!(idx.lookup(&make_hash(1)).is_some());
     }
 
     #[test]
@@ -786,9 +774,9 @@ mod tests {
         let mut idx = BlockIndex::new(&config, dir.path()).unwrap();
 
         idx.insert(make_hash(1), make_loc(0, 0, 100));
-        assert!(idx.contains(&make_hash(1)));
+        assert!(idx.lookup(&make_hash(1)).unwrap().is_some());
+        assert!(idx.lookup(&make_hash(2)).unwrap().is_none());
         assert_eq!(idx.len(), 1);
-        assert!(idx.lookup(&make_hash(1)).is_some());
     }
 
     // -- Additional coverage tests --

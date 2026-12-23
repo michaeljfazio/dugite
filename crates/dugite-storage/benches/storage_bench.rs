@@ -551,7 +551,7 @@ fn bench_block_index_lookup(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("in_memory", size), &size, |b, _| {
             b.iter(|| {
                 for hash in &lookup_hashes {
-                    black_box(idx_inmem.lookup(hash));
+                    black_box(idx_inmem.lookup(hash).unwrap());
                 }
             });
         });
@@ -579,7 +579,7 @@ fn bench_block_index_lookup(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("mmap", size), &size, |b, _| {
             b.iter(|| {
                 for hash in &lookup_hashes {
-                    black_box(idx_mmap.lookup(hash));
+                    black_box(idx_mmap.lookup(hash).unwrap());
                 }
             });
         });
@@ -617,7 +617,7 @@ fn bench_block_index_contains_miss(c: &mut Criterion) {
     group.bench_function("in_memory", |b| {
         b.iter(|| {
             for hash in &miss_hashes {
-                black_box(idx.contains(hash));
+                black_box(idx.lookup(hash).unwrap());
             }
         });
     });
@@ -645,7 +645,7 @@ fn bench_block_index_contains_miss(c: &mut Criterion) {
     group.bench_function("mmap", |b| {
         b.iter(|| {
             for hash in &miss_hashes {
-                black_box(idx2.contains(hash));
+                black_box(idx2.lookup(hash).unwrap());
             }
         });
     });
@@ -950,7 +950,7 @@ fn bench_block_index_scaling_lookup(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("in_memory", size), &size, |b, _| {
             b.iter(|| {
                 for hash in &lookup_hashes {
-                    black_box(idx_inmem.lookup(hash));
+                    black_box(idx_inmem.lookup(hash).unwrap());
                 }
             });
         });
@@ -978,7 +978,7 @@ fn bench_block_index_scaling_lookup(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("mmap", size), &size, |b, _| {
             b.iter(|| {
                 for hash in &lookup_hashes {
-                    black_box(idx_mmap.lookup(hash));
+                    black_box(idx_mmap.lookup(hash).unwrap());
                 }
             });
         });

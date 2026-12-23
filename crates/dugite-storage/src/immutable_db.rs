@@ -1008,6 +1008,7 @@ impl ImmutableDB {
         // 1 and counts the Byron EBBs, which have no number of their own.
         let recovered = (total_blocks > 0)
             .then(|| block_index.lookup(&tip_hash))
+            .transpose()?
             .flatten()
             .and_then(|loc| {
                 Self::read_range_std(dir, loc.chunk_num, loc.block_offset, loc.block_end)
@@ -1663,10 +1664,24 @@ impl ImmutableDB {
         if let Some(cbor) = self.pending_block(hash) {
             return Ok(Some(cbor.clone()));
         }
-        match self.block_index.lookup(hash) {
+        match self.location(hash)? {
             Some(loc) => self.read_block_at(hash, &loc).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Where the block index has `hash`.
+    fn location(&self, hash: &Hash32) -> Result<Option<BlockLocation>, ImmutableDBError> {
+        self.block_index.lookup(hash).map_err(|e| {
+            // Not damage to one chunk: no block can be found by its hash.
+            ImmutableDBError::UnreadableChunk(StorageFailure {
+                chunk: self.chunks.last().map_or(0, |c| c.chunk_num),
+                first_slot: self.chunks.first().map_or(0, |c| c.first_slot),
+                last_slot: self.tip_slot,
+                reason: format!("the index of all blocks, hash_index.dat: {e}"),
+                os_error: e.raw_os_error(),
+            })
+        })
     }
 
     fn not_newer_than_tip(&self, slot: u64, hash: &Hash32) -> ImmutableDBError {
@@ -1731,9 +1746,11 @@ impl ImmutableDB {
         }
     }
 
-    /// Check if a block exists by header hash.
+    /// Check if a block exists by header hash. A block index that cannot be read
+    /// is a [`StorageFailure`].
     pub fn has_block(&self, hash: &Hash32) -> bool {
-        self.block_index.contains(hash)
+        self.noting_failure(self.location(hash))
+            .is_ok_and(|found| found.is_some())
     }
 
     /// Check that a block exists AND its bytes actually verify (issue #928).
@@ -1773,10 +1790,10 @@ impl ImmutableDB {
     /// A Byron EBB is a point like any other: its slot is the first of its epoch,
     /// though the secondary index holds the epoch number (see [`Self::entry_slot`]).
     pub fn slot_of(&self, hash: &Hash32) -> Result<Option<u64>, ImmutableDBError> {
-        let Some(loc) = self.block_index.lookup(hash) else {
-            return Ok(None);
-        };
-        self.noting_failure(self.indexed_slot(hash, &loc).map(Some))
+        self.noting_failure(
+            self.location(hash)
+                .and_then(|found| found.map(|loc| self.indexed_slot(hash, &loc)).transpose()),
+        )
     }
 
     /// The slot of the block that the block index has at `loc`.
@@ -5399,6 +5416,76 @@ mod tests {
                 }
                 assert!(db.storage_failure().borrow().is_none(), "{what}");
             }
+        }
+    }
+
+    /// An index of all blocks that cannot be read is a failed read, not an answer
+    /// that a stored block does not exist, and the next start builds it again.
+    #[test]
+    fn an_unreadable_block_index_is_not_an_answer() {
+        type Ask = fn(&ImmutableDB, &Hash32) -> bool;
+        let questions: [(&str, Ask); 4] = [
+            ("has_block", |db, h| db.has_block(h)),
+            ("get_block", |db, h| db.get_block(h).is_some()),
+            ("slot_of", |db, h| db.slot_of(h).is_ok_and(|s| s.is_some())),
+            ("has_verified_block", |db, h| {
+                db.has_verified_block(h).is_ok_and(|b| b)
+            }),
+        ];
+        let [_, mmap] = index_configs();
+        for (what, ask) in questions {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &mmap, 10).unwrap();
+            let mut db = open();
+            (1..=9).for_each(|n| append_numbered(&mut db, n).unwrap());
+            db.flush().unwrap();
+            drop(db);
+            let marker = dir.path().join(CLEAN_MARKER);
+            let mut db = open();
+            let hash = numbered_block(2).0;
+            assert!(ask(&db, &hash), "{what}: control");
+            assert!(marker.exists(), "{what}: control");
+
+            db.block_index.make_unreadable_for_test();
+            assert!(!ask(&db, &hash), "{what}");
+            let failure = db.storage_failure().borrow().clone().expect(what);
+            assert!(failure.reason.contains("hash_index.dat"), "{failure}");
+            assert_eq!((failure.first_slot, failure.last_slot), (5, 45), "{what}");
+            assert!(db.slot_of(&hash).is_err(), "{what}: an error, not None");
+            assert!(!marker.exists(), "{what}: the next start checks");
+            drop(db);
+
+            let db = open();
+            assert!(ask(&db, &hash), "{what}: after the next start");
+            assert!(db.storage_failure().borrow().is_none(), "{what}");
+        }
+    }
+
+    /// A block written before the database was opened again is found in the chunk
+    /// that is open, by its slot as by its hash, also once that chunk has grown.
+    #[test]
+    fn an_old_block_of_a_continued_chunk_is_found_by_its_slot() {
+        for config in index_configs() {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &config, 100);
+            let mut db = open().unwrap();
+            (1..=3).for_each(|n| append_numbered(&mut db, n).unwrap());
+            db.flush().unwrap();
+            drop(db);
+            let mut db = open().unwrap();
+            (4..=5).for_each(|n| append_numbered(&mut db, n).unwrap());
+            for n in 1..=5 {
+                let (hash, cbor) = numbered_block(n);
+                let block = Some((n * 5, hash, cbor));
+                assert_eq!(db.get_block_at_or_after_slot(n * 5).unwrap(), block, "{n}");
+                assert_eq!(
+                    db.get_next_block_after_slot(n * 5 - 1).unwrap(),
+                    block,
+                    "{n}"
+                );
+                assert_eq!(db.slot_of(&hash).unwrap(), Some(n * 5), "{n}");
+            }
+            assert!(db.storage_failure().borrow().is_none());
         }
     }
 
