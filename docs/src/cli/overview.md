@@ -57,7 +57,8 @@ Most commands that interact with a running node require `--socket-path` to speci
 dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
 ```
 
-The default socket path is `node.sock` in the current directory.
+Without the option, `transaction submit` and `transaction build` take the path from the environment
+variable `CARDANO_NODE_SOCKET_PATH`, as cardano-cli does; if it isn't set, `submit` fails.
 
 ### Testnet Magic
 

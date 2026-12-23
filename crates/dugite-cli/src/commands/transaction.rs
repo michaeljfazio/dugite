@@ -1,6 +1,6 @@
 use super::address_text::{payment_address, shelley_payment_address};
 use super::balance::{self, Unbalanced};
-use super::envelope::NodeNetwork;
+use super::envelope::{NodeNetwork, NodeSocket};
 use super::min_fee::{elements, entries, pairs, Measured, Parameters};
 use super::query::connect_and_acquire;
 use super::script_file::Script;
@@ -122,12 +122,10 @@ struct BuildArgs {
     #[arg(long)]
     out_file: PathBuf,
     // ── Node connection args (used for auto-balance) ──────────────────────────
-    /// Path to the node's Unix domain socket.
-    ///
-    /// When provided together with no explicit `--fee`, the command performs
-    /// automatic fee computation and change calculation (auto-balance mode).
-    #[arg(long)]
-    socket_path: Option<PathBuf>,
+    /// With a socket and without `--fee`, `build` calculates the fee and the change. `build-raw`
+    /// does not look at the environment variable.
+    #[command(flatten)]
+    socket: NodeSocket,
     #[command(flatten)]
     network: NodeNetwork,
     /// Not supported yet, refused before any file is written. The costs are computed by the
@@ -164,9 +162,8 @@ enum TxSubcommand {
         /// Signed transaction file
         #[arg(long)]
         tx_file: PathBuf,
-        /// Node socket path
-        #[arg(long, default_value = "node.sock")]
-        socket_path: PathBuf,
+        #[command(flatten)]
+        socket: NodeSocket,
         #[command(flatten)]
         network: NodeNetwork,
     },
@@ -1516,7 +1513,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         proposal_file,
         protocol_params_file,
         out_file,
-        socket_path,
+        socket,
         network,
         certificate,
         calculate_plutus_script_cost,
@@ -1540,6 +1537,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     // omit --tx-out entirely when all funds are being swept to --change-address.
     // `build-raw` writes a body without outputs, as cardano-cli does; the manual
     // mode of `build` requires one.
+    let socket_path = if raw { socket.option() } else { socket.known() };
     let auto_balance_mode = explicit_fee.is_none() && socket_path.is_some();
     if tx_outs.0.is_empty() && !auto_balance_mode && !raw {
         bail!("At least one --tx-out is required");
@@ -1749,7 +1747,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         println!("Estimated transaction fee: {fee} Lovelace");
         fee
     } else {
-        bail!("--fee is required, but for `build` with --socket-path, which calculates the fee")
+        bail!(
+            "--fee is required, but for `build` with --socket-path or CARDANO_NODE_SOCKET_PATH, \
+             which calculates the fee"
+        )
     };
 
     // ── Build the final tx body ─────────────────────────────────────────────
@@ -1796,7 +1797,7 @@ impl TransactionCmd {
             }
             TxSubcommand::Submit {
                 tx_file,
-                socket_path,
+                socket,
                 network,
             } => {
                 let file = Envelope::read(&tx_file)?;
@@ -1813,7 +1814,7 @@ impl TransactionCmd {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(async {
                     let magic = network.magic()?;
-                    let mut client = dugite_network::N2CClient::connect(&socket_path, magic)
+                    let mut client = dugite_network::N2CClient::connect(&socket.path()?, magic)
                         .await
                         .map_err(|e| anyhow::anyhow!("Cannot connect to node socket: {e}"))?;
 
