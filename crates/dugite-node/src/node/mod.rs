@@ -37,6 +37,7 @@ mod header_check;
 pub(crate) mod header_shadow;
 mod header_wait;
 mod historicity;
+mod invalid_block_punishment;
 mod invalid_blocks;
 pub(crate) mod ledger_view;
 pub(crate) mod linked_task;
@@ -71,6 +72,7 @@ use crate::node::connection_lifecycle::{
     CandidateChainState, ConnectError, ConnectResult, ConnectionLifecycleManager, FetchedBlock,
     LifecycleError, PeerFailureKind,
 };
+use crate::node::invalid_block_punishment::{sender_after, AddedBlock};
 use crate::node::peer_connection::{ConnectionNumber, PeerConnection, PeerConnectionError};
 
 use dugite_consensus::chain_fragment::ChainFragment;
@@ -1347,7 +1349,7 @@ pub(crate) enum WrongEraCulprit<'a> {
 }
 
 /// The peer that served a block, and the connection it came on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BlockSource {
     peer: SocketAddr,
     connection: ConnectionNumber,
@@ -1571,6 +1573,8 @@ pub struct Node {
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
+    /// The invalid blocks that each connection was forgiven.
+    trap_headers: parking_lot::Mutex<invalid_block_punishment::TrapHeaders>,
     rejected_blocks: fetched_hashes::RejectedBlocks,
     /// Stored blocks every start would refuse, not yet removed from the store
     /// ([`Self::drop_refused_blocks`]).
@@ -4159,6 +4163,7 @@ impl Node {
             #[cfg(test)]
             panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
+            trap_headers: Default::default(),
             rejected_blocks: Default::default(),
             refused_blocks: parking_lot::Mutex::new(refused::Refused::default()),
             start_reselection: std::sync::atomic::AtomicBool::new(false),
@@ -8234,7 +8239,7 @@ impl Node {
     /// `PeerSentAnInvalidBlockException` to that peer's client thread and so
     /// tears its connection down). The first two are
     /// [`Self::abandon_failed_fork`] with the parent as the intersection; the
-    /// third is a `ProtocolFault` report for `peer`.
+    /// third is the caller's, see [`invalid_block_punishment`].
     ///
     /// The ledger must already be at `parent` — for a ledger failure, the
     /// caller has run [`undo_failed_block_apply`] first.
@@ -8249,11 +8254,9 @@ impl Node {
     /// (a Byron boundary block, which has no body proof, or a body that failed
     /// the check), caching the hash would let a peer that serves a
     /// corrupted body for an honest header blacklist the honest block. Then
-    /// the chain is truncated and the peer punished, but the hash stays
-    /// adoptable from another peer.
+    /// the chain is truncated, but the hash stays adoptable from another peer.
     async fn reject_invalid_peer_block(
         &self,
-        source: BlockSource,
         (bad_slot, bad_hash): (
             dugite_primitives::time::SlotNo,
             dugite_primitives::hash::Hash32,
@@ -8277,26 +8280,13 @@ impl Node {
                  marked invalid"
             );
         }
-        if let Some(ref tx) = self.peer_failure_tx {
-            // `try_send`: this runs on the run loop, which is also the
-            // channel's only reader, so waiting for room could never end.
-            let kind = PeerFailureKind::ProtocolFault(source.connection);
-            if let Err(e) = tx.try_send((source.peer, kind)) {
-                warn!(
-                    peer = %source.peer,
-                    bad = %bad_hash.to_hex(),
-                    error = %e,
-                    "Could not report the peer that served an invalid block"
-                );
-            }
-        }
     }
 
     /// A block the deferred Phase-2 flush found block-fatal: treat it as the
     /// synchronous apply path treats a ledger failure (`reject_stored_block`:
     /// invalid cache when the body is bound to its header, chain truncated to
-    /// `parent`, stored copy discarded otherwise) and report the peer that served
-    /// those bytes. The ledger is already at `parent`.
+    /// `parent`, stored copy discarded otherwise), the peer that served those
+    /// bytes included. The ledger is already at `parent`.
     async fn reject_phase2_fatal_block(
         &self,
         block: &dugite_primitives::block::Block,
@@ -8312,18 +8302,32 @@ impl Node {
             "deferred phase-2: block-fatal collection error",
         )
         .await;
-        self.report_stored_block_peer(block, &cbor);
+        self.punish_the_server(block, &cbor, error).await;
     }
 
-    /// Report the peer that served these exact bytes, if still known.
-    fn report_stored_block_peer(&self, block: &dugite_primitives::block::Block, cbor: &[u8]) {
-        if let Some(peer) = self
-            .stored_block_peers
-            .lock()
-            .take(&block.header.header_hash, cbor)
-        {
-            self.report_peer_fault(peer);
+    /// Hold the peer that served these exact bytes, if still known, to the
+    /// ledger's refusal of the block.
+    async fn punish_the_server(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+        error: &dugite_ledger::state::LedgerError,
+    ) {
+        let peer = self.stored_block_peers.lock().take(block.hash(), cbor);
+        if let Some(peer) = peer {
+            self.punish_for_the_block(peer, block, error).await;
         }
+    }
+
+    /// Report the peer that served these exact bytes, if still known, and return it.
+    fn report_stored_block_peer(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+    ) -> Option<BlockSource> {
+        let peer = self.stored_block_peers.lock().take(block.hash(), cbor)?;
+        self.report_peer_fault(peer);
+        Some(peer)
     }
 
     /// Report a peer that served a provably bad block (the run loop demotes it
@@ -8331,8 +8335,16 @@ impl Node {
     /// `run()` has created the channel.
     fn report_peer_fault(&self, source: BlockSource) {
         if let Some(ref tx) = self.peer_failure_tx {
+            // `try_send`: this runs on the run loop, which is also the
+            // channel's only reader, so waiting for room could never end.
             let kind = PeerFailureKind::ProtocolFault(source.connection);
-            let _ = tx.try_send((source.peer, kind));
+            if let Err(e) = tx.try_send((source.peer, kind)) {
+                warn!(
+                    peer = %source.peer,
+                    error = %e,
+                    "Could not report the peer that served an invalid block"
+                );
+            }
         }
     }
 
@@ -9529,10 +9541,11 @@ impl Node {
     /// candidates shrink; the cap is a backstop (#1321).
     ///
     /// `trigger` is the block whose arrival started the selection, `None` for a
-    /// reprocess: it decides which stored chains are candidates (#1834).
+    /// reprocess: it decides which stored chains are candidates (#1834), and its
+    /// sender is held to the invalid blocks of the chain it made win.
     async fn apply_fork_switch_plan(
         &mut self,
-        trigger: Option<dugite_primitives::hash::Hash32>,
+        trigger: Option<AddedBlock>,
         intersection_hash: dugite_primitives::hash::Hash32,
         intersection_slot: dugite_primitives::time::SlotNo,
         rollback: Vec<dugite_primitives::hash::Hash32>,
@@ -9541,7 +9554,7 @@ impl Node {
         // `rollback` is newest first: its head is the tip selected before the
         // switch.
         let mut failed = dugite_storage::FailedSwitch {
-            trigger,
+            trigger: trigger.map(|added| added.hash),
             incumbent: rollback.first().copied(),
             tried: vec![apply.clone()],
         };
@@ -9555,6 +9568,7 @@ impl Node {
                 intersection_slot,
                 rollback,
                 apply,
+                trigger,
                 &mut replay,
             )
             .await;
@@ -9598,6 +9612,7 @@ impl Node {
                     intersection_slot,
                     rollback,
                     apply,
+                    trigger,
                     &mut replay,
                 )
                 .await;
@@ -9690,6 +9705,7 @@ impl Node {
         intersection_slot: dugite_primitives::time::SlotNo,
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
+        added: Option<AddedBlock>,
         replay: &mut Option<ForkReplay>,
     ) -> (ForkSwitchOutcome, bool) {
         // Set where a rejected block abandons the replay.
@@ -9973,14 +9989,16 @@ impl Node {
                                 // Report the peer that delivered these bytes. A node
                                 // checks a header before it offers it (Haskell's
                                 // ChainSync client, `checkValid`), so an honest one
-                                // never relays this.
-                                // The ledger arm below reports nobody yet (#1944). Haskell
-                                // disconnects the peer whose block made this fork win when a
-                                // block before that one proves invalid (`BlockPrefix`), and
-                                // forgives, with diffusion pipelining, only that block itself
-                                // (`BlockItself`): ouroboros-consensus 5.5.0.0, `BlockFetch/
-                                // ClientInterface.hs` L218-226.
-                                self.report_stored_block_peer(&fork_block, &cbor);
+                                // never relays this, nor a block on top of it.
+                                let server = self.report_stored_block_peer(&fork_block, &cbor);
+                                let sender = sender_after(added, &apply, fork_block.hash());
+                                if let Some(sender) = sender.filter(|s| Some(*s) != server) {
+                                    if invalid_blocks::cause_of_header(&reason)
+                                        == InvalidCause::Block
+                                    {
+                                        self.report_peer_fault(sender);
+                                    }
+                                }
                                 abandoned = true;
                                 break;
                             }
@@ -10054,6 +10072,17 @@ impl Node {
                                             "fork replay: ledger apply failed",
                                         )
                                         .await;
+                                        // A copy that is not the block its hash names
+                                        // was discarded, and its server reported.
+                                        if stored_body_bound_to_header(&fork_block, &cbor) {
+                                            self.punish_for_the_candidate(
+                                                added,
+                                                &apply,
+                                                &fork_block,
+                                                &e,
+                                            )
+                                            .await;
+                                        }
                                         return (ForkSwitchOutcome::Aborted, true);
                                     }
                                 }
@@ -10635,7 +10664,10 @@ impl Node {
                 }) => {
                     match self
                         .apply_fork_switch_plan(
-                            Some(block_hash),
+                            Some(AddedBlock {
+                                hash: block_hash,
+                                sender: Some(source),
+                            }),
                             intersection_hash,
                             intersection_slot,
                             rollback,
@@ -10651,7 +10683,9 @@ impl Node {
                     }
                 }
                 Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
-                    // The peer is asked for it again every minute.
+                    // The peer is asked for it again every minute, so it is not held to
+                    // this. Haskell does so (`ChainSel.hs` L437-448) and never asks for
+                    // a block again that is in the VolatileDB (`getIsFetched`).
                     if self.rejected_blocks.is_new(source.peer, block_hash) {
                         warn!(
                             peer = %source.peer,
@@ -10851,7 +10885,6 @@ impl Node {
             };
             // The header itself is invalid, whatever body came with it.
             self.reject_invalid_peer_block(
-                source,
                 (block_slot, block_hash),
                 "apply-time Praos header validation failed",
                 &parent_point,
@@ -10859,6 +10892,7 @@ impl Node {
                 invalid_blocks::cause_of_header(&reason),
             )
             .await;
+            self.report_peer_fault(source);
             return;
         }
 
@@ -11146,10 +11180,9 @@ impl Node {
                         prev = %block.prev_hash().to_hex(),
                         txs = block.transactions.len(),
                         "Fetched block failed ledger apply: {e} — block marked \
-                         invalid, chain kept at its parent, peer reported"
+                         invalid, chain kept at its parent"
                     );
                     self.reject_invalid_peer_block(
-                        source,
                         (block_slot, block_hash),
                         "ledger apply failed",
                         &parent_point,
@@ -11157,6 +11190,11 @@ impl Node {
                         invalid_blocks::cause_of_ledger(&e),
                     )
                     .await;
+                    if body_bound_to_header {
+                        self.punish_for_the_block(source, &block, &e).await;
+                    } else {
+                        self.report_peer_fault(source);
+                    }
                     return;
                 }
             }
@@ -11297,9 +11335,9 @@ impl Node {
     /// verdict in order. On a block-fatal collection error, do what the
     /// synchronous per-block `Err` path does, just deferred: roll the ledger back
     /// to the block's own parent (recorded in its [`PendingPhase2`] entry), cache
-    /// the block invalid, cut the selected chain back and report the peer (see
-    /// [`Self::reject_phase2_fatal_block`]), then stop. A no-op when the window is
-    /// empty.
+    /// the block invalid, cut the selected chain back and hold the peer that served
+    /// it to that (see [`Self::reject_phase2_fatal_block`]; a first one is forgiven),
+    /// then stop. A no-op when the window is empty.
     ///
     /// `fork_rollback` is `Some` when the flush runs ahead of a fork switch (the
     /// plan's rolled-back hashes): the selected chain is then already the new
@@ -11432,7 +11470,8 @@ impl Node {
                 }
                 // The synchronous path (`apply_fetched_block`) caches the block
                 // invalid, truncates the selected chain to its parent and
-                // punishes the peer; so does this one (ChainSel.hs:1318-1337).
+                // holds the peer to it, who is forgiven a first one; so does this
+                // one (ChainSel.hs L1318-1350).
                 // For a block at or below a switch's intersection it is on the
                 // new selected chain too: the plan is moot.
                 self.reject_phase2_fatal_block(&block, &e, &parent).await;
@@ -11462,7 +11501,7 @@ impl Node {
     /// chain is already the new fork and does not hold the block, so the chain
     /// is left alone. The hash is cached only for a body proven bound to its
     /// header (as [`Self::reject_stored_block`] does); the peer that served the
-    /// bytes is reported. The ledger is already at the block's parent.
+    /// bytes is held to it. The ledger is already at the block's parent.
     async fn refuse_deferred_block_off_chain(
         &self,
         block: &dugite_primitives::block::Block,
@@ -11481,7 +11520,7 @@ impl Node {
             )
             .await;
         }
-        self.report_stored_block_peer(block, &cbor);
+        self.punish_the_server(block, &cbor, error).await;
     }
 
     // ─── run_background_maintenance() ────────────────────────────────────────
@@ -14891,7 +14930,10 @@ impl Node {
                         "Forge: chain selection switched forks; replaying the switch",
                     );
                     self.apply_fork_switch_plan(
-                        Some(*block.hash()),
+                        Some(AddedBlock {
+                            hash: *block.hash(),
+                            sender: None,
+                        }),
                         intersection_hash,
                         intersection_slot,
                         rollback,

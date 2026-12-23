@@ -1144,13 +1144,7 @@ impl Node {
                 // punish whoever served these bytes, as Haskell's
                 // `InvalidBlockPunishment` does. The discard arms of
                 // `reject_stored_block` have already taken the peer.
-                if let Some(peer) = self
-                    .stored_block_peers
-                    .lock()
-                    .take(&block.header.header_hash, &cbor)
-                {
-                    self.report_peer_fault(peer);
-                }
+                self.punish_the_server(&block, &cbor, &error).await;
                 false
             }
         }

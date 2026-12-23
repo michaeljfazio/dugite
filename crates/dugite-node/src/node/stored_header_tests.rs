@@ -142,10 +142,9 @@ async fn harness() -> (Harness, (u64, Hash32)) {
     (h, tip)
 }
 
-/// What the bridge must leave after a stored block with a bad header: the
-/// ledger and chain stay at the parent, the hash is invalid, the peer that
-/// served it is reported, and nothing was applied.
-async fn assert_bridge_rejected(h: &mut Harness, tip: (u64, Hash32), bad: (u64, Hash32)) {
+/// What the bridge must leave after a stored block that is refused: the ledger
+/// and chain stay at the parent, the hash is invalid, and nothing was applied.
+async fn assert_bridge_refused(h: &mut Harness, tip: (u64, Hash32), bad: (u64, Hash32)) {
     let reached = h.node.handle_ledger_rollback(&point(bad)).await;
     assert!(!reached, "the rollback target was not reached");
     assert_eq!(
@@ -156,6 +155,11 @@ async fn assert_bridge_rejected(h: &mut Harness, tip: (u64, Hash32), bad: (u64, 
     assert_eq!(h.node.ledger_seq.read().await.tip_point(), point(tip));
     assert!(h.is_marked_invalid(&bad.1).await, "cached invalid");
     assert_eq!(h.chain_db_tip_point().await, point(tip), "chain truncated");
+}
+
+/// [`assert_bridge_refused`] for a bad header, whose server is reported.
+async fn assert_bridge_rejected(h: &mut Harness, tip: (u64, Hash32), bad: (u64, Hash32)) {
+    assert_bridge_refused(h, tip, bad).await;
     let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
     assert_eq!(
         (peer, kind),
@@ -760,8 +764,10 @@ async fn trusted_catchup_does_not_excuse_a_stored_block() {
     let honest = honest_on(&mut h, tip, 2).await;
     let slot = h.decode(&honest).unwrap().slot().0;
     let bad = super::body_binding_tests::forge_with(&mut h, slot, 2, tip.1, vec![spend()]).await;
+    let block = h.decode(&bad).expect("decodes");
     let bad = store_unapplied_bytes(&mut h, bad).await;
-    assert_bridge_rejected(&mut h, tip, bad).await;
+    assert_bridge_refused(&mut h, tip, bad).await;
+    super::deferred_phase2_tests::assert_forgiven_once(&mut h, server(), &block).await;
 }
 
 /// Nor is a stored block with an inflated number excused.
@@ -892,8 +898,8 @@ async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_t
 
 /// A block stored as a side fork is first judged when a later block makes its
 /// branch win. A bad header found there is reported to the peer that delivered
-/// it: not to the one that offered the same block again, nor to the one whose
-/// block started the switch.
+/// it and to the one whose block started the switch, not to the one that offered
+/// the same block again.
 async fn assert_fork_replay_reports_the_sender(spoil: fn(&[u8], &Harness) -> Vec<u8>) {
     let (mut h, tip) = harness().await;
     h.node.consensus.set_strict_verification(true);
@@ -962,6 +968,14 @@ async fn assert_fork_replay_reports_the_sender(spoil: fn(&[u8], &Harness) -> Vec
         )),
         "the peer that delivered the bad header is reported"
     );
+    assert_eq!(
+        h.peer_rx.try_recv().ok(),
+        Some((
+            extender,
+            PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+        )),
+        "and the peer whose block made that chain win"
+    );
     assert!(h.peer_rx.try_recv().is_err(), "and nobody else");
 }
 
@@ -977,7 +991,8 @@ async fn fork_replay_reports_the_sender_of_a_bad_vrf_proof() {
 
 /// A block whose header is good and whose body the ledger refuses is cached as
 /// invalid, but its sender is not reported: with diffusion pipelining an honest
-/// relay passes a block on before it has checked the body.
+/// relay passes a block on before it has checked the body. No block started this
+/// switch, so nobody else is either.
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_replay_does_not_report_the_sender_of_a_bad_body() {
     let (mut h, tip) = harness().await;

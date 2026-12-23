@@ -11,7 +11,6 @@
 use dugite_primitives::era::Era;
 
 use super::body_binding_tests::{forge_with, missing_input_spend, point};
-use super::connection_lifecycle::PeerFailureKind;
 use super::era_tag_tests::Harness;
 use super::startup_replay_tests::extend;
 
@@ -34,15 +33,6 @@ async fn assert_seq_usable(h: &Harness) {
             .failed_apply_is_undoable(&*h.node.ledger_seq.read().await),
         "the seq was re-anchored on the live ledger before the apply"
     );
-}
-
-fn assert_peer_reported_once(h: &mut Harness) {
-    let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(
-        kind,
-        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
-    );
-    assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
 }
 
 /// Live path: a seq that cannot reconstruct the ledger tip is no reason for
@@ -80,7 +70,10 @@ async fn invalid_peer_block_with_an_unusable_ledger_seq_is_rejected_and_the_node
         h.is_marked_invalid(bad.hash()).await,
         "a bound body that fails the ledger is cached as invalid"
     );
-    assert_peer_reported_once(&mut h);
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "a peer is forgiven one invalid body"
+    );
     assert_seq_usable(&h).await;
     assert_eq!(
         h.node
