@@ -10,10 +10,11 @@ use std::process::Command;
 
 /// The output of the binary, started with the given soft and hard limit.
 fn start(soft: libc::rlim_t, hard: libc::rlim_t) -> String {
-    start_with(soft, hard, &["--storage-profile", "none"])
+    start_with(soft, hard, "db", &["--storage-profile", "none"])
 }
 
-fn start_with(soft: libc::rlim_t, hard: libc::rlim_t, args: &[&str]) -> String {
+/// The binary has to end by itself: `args` or `db`, the database's path, must stop it.
+fn start_with(soft: libc::rlim_t, hard: libc::rlim_t, db: &str, args: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/preview/config.json");
     let topology = r#"{"localRoots": [], "publicRoots": []}"#;
@@ -40,7 +41,7 @@ fn start_with(soft: libc::rlim_t, hard: libc::rlim_t, args: &[&str]) -> String {
         .arg("--topology")
         .arg(dir.path().join("topology.json"))
         .arg("--database-path")
-        .arg(dir.path().join("db"))
+        .arg(dir.path().join(db))
         .env_remove("RUST_LOG")
         .env("NO_COLOR", "1")
         .current_dir(dir.path())
@@ -49,7 +50,7 @@ fn start_with(soft: libc::rlim_t, hard: libc::rlim_t, args: &[&str]) -> String {
     let text = [output.stdout, output.stderr].concat();
     let text = String::from_utf8_lossy(&text).into_owned();
     assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(!dir.path().join("db").exists(), "it went on: {text}");
+    assert!(!dir.path().join(db).exists(), "it went on: {text}");
     text
 }
 
@@ -82,18 +83,29 @@ fn the_node_raises_its_limit_at_startup() {
 
 /// The metrics port is bound before the database is opened, whose check can take
 /// long, and the limit is raised before both. A port that is taken ends the start
-/// between the two.
+/// between the two. The database's path cannot be created, so that a start that does
+/// not notice the port ends too, and does not become a running node.
 #[test]
 fn the_limit_is_raised_before_the_metrics_port_and_the_database_are_opened() {
-    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    // The very address the node binds: macOS lets it bind 127.0.0.1 next to 0.0.0.0.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
-    let text = start_with(300, 4000, &["--require-metrics", "--metrics-port", &port]);
+    let args = [
+        "--require-metrics",
+        "--metrics-host",
+        "127.0.0.1",
+        "--metrics-port",
+        &port,
+    ];
+    let text = start_with(300, 4000, "topology.json/db", &args);
     let at = |line: &str| {
         text.find(line)
             .unwrap_or_else(|| panic!("no {line:?}: {text}"))
     };
     assert!(at("Raised the limit on open files") < at("Metrics port in use"));
-    at("Metrics server failed to bind on port");
+    at(&format!(
+        "Metrics server failed to bind 127.0.0.1, port {port}"
+    ));
 }
 
 #[test]
