@@ -39,6 +39,14 @@ pub(crate) fn handle_filtered_delegations(
     match filter_creds {
         None => QueryResult::StakeAddressInfo(state.stake_addresses.clone()),
         Some(creds) => {
+            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L847.
+            if let Err(e) = super::filter::refuse_repeats(
+                state.era,
+                "GetFilteredDelegationsAndRewardAccounts",
+                &creds,
+            ) {
+                return *e;
+            }
             // `Map.restrictKeys` over `Credential`: the match is on the
             // discriminator AND the hash, so asking for a key credential does
             // not return the script account with the same 28 bytes.
@@ -280,11 +288,17 @@ pub(crate) fn handle_spo_stake_distr(
     };
     let entries: Vec<(Vec<u8>, u64)> = match filter_pools {
         None => state.spo_voting_stake.clone(),
-        Some(ids) => restrict_keys(
-            &state.spo_voting_stake,
-            ids.iter().map(|id| id.as_slice()),
-            |(pool, _)| pool.as_slice(),
-        ),
+        Some(ids) => {
+            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L871.
+            if let Err(e) = super::filter::refuse_repeats(state.era, "GetSPOStakeDistr", &ids) {
+                return *e;
+            }
+            restrict_keys(
+                &state.spo_voting_stake,
+                ids.iter().map(|id| id.as_slice()),
+                |(pool, _)| pool.as_slice(),
+            )
+        }
     };
     QueryResult::SPOStakeDistr(entries)
 }

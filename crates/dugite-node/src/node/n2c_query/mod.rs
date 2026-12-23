@@ -971,6 +971,59 @@ mod tests {
         }
     }
 
+    /// Every query whose set ouroboros-consensus reads with `fromEraCBOR` refuses a repeated
+    /// element from Conway on, and merges it before.
+    #[test]
+    fn a_repeated_element_of_an_era_set_is_refused_from_conway_on() {
+        let hash = |len: u8| [&[0x58, len][..], &vec![0xAA; usize::from(len)]].concat();
+        let credential = [&[0x82, 0x00][..], &hash(28)].concat();
+        let no_credentials = [0xd9, 0x01, 0x02, 0x80];
+        for (tag, before_the_set, element) in [
+            (6u8, vec![], hash(29)),
+            (10, vec![], credential.clone()),
+            (15, vec![], [&[0x82][..], &hash(32), &[0x00]].concat()),
+            (26, vec![], credential.clone()),
+            (27, no_credentials.repeat(2), vec![0x00]),
+            (28, vec![], credential.clone()),
+            (30, vec![], hash(28)),
+            (31, vec![], [&[0x82][..], &hash(32), &[0x00]].concat()),
+            (39, vec![], credential.clone()),
+        ] {
+            let answer = |era: u8, times: u8| {
+                let arity = if tag == 27 { 0x84 } else { 0x82 };
+                let query = [
+                    &[0x82, 0x00, 0x82, 0x00, 0x82, era, arity, 0x18, tag][..],
+                    &before_the_set,
+                    &[0x80 | times],
+                    &element.repeat(usize::from(times)),
+                ]
+                .concat();
+                let state = Arc::new(NodeStateSnapshot {
+                    era: u32::from(era),
+                    ..Default::default()
+                });
+                dugite_network::QueryHandler::handle_query(&QueryHandler::new(11), &state, &query)
+            };
+            let conway = 6;
+            assert!(
+                answer(conway, 1).is_ok(),
+                "tag {tag}: {:?}",
+                answer(conway, 1)
+            );
+            let refusal = answer(conway, 2).expect_err("a repeated element");
+            assert!(refusal.contains("only 1 distinct"), "tag {tag}: {refusal}");
+            // The governance queries begin with Conway.
+            if tag < 23 {
+                let babbage = 5;
+                assert!(
+                    answer(babbage, 2).is_ok(),
+                    "tag {tag}: {:?}",
+                    answer(babbage, 2)
+                );
+            }
+        }
+    }
+
     /// Regression for issue #463: tag 38 (`GetMaxMajorProtocolVersion`) must
     /// return the value plumbed in at construction, NOT a stale module-level
     /// constant. With `experimental_hard_forks_enabled = false` the node

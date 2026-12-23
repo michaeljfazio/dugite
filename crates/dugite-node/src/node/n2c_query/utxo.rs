@@ -25,7 +25,11 @@ pub(crate) fn handle_utxo_by_address(
     } else {
         // Try tag(258) Set<Address>
         decoder.set_position(pos);
-        let _ = decoder.tag(); // consume tag(258)
+        // `decodeSet` takes a set without the tag too: before version 9 there is none, from 9
+        // on it may be there. A failed read of the tag has moved the decoder.
+        if decoder.tag().is_err() {
+            decoder.set_position(pos);
+        }
         if let Ok(Some(n)) = decoder.array() {
             for _ in 0..n {
                 if let Ok(bytes) = decoder.bytes() {
@@ -42,9 +46,13 @@ pub(crate) fn handle_utxo_by_address(
             addresses.push(remaining.to_vec());
         }
     }
-    // The argument is a `Set Addr` (`GetUTxOByAddress :: Set Addr -> ..`): a repeated address
-    // is one element, not a request to return its UTxOs again. Without this a client could
-    // name one busy address 8,000 times and be handed 8,000 copies of its UTxO set.
+    // The argument is a `Set Addr` (`GetUTxOByAddress :: Set Addr -> ..`), read with
+    // `fromEraCBOR` (ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L843): a repeated
+    // address does not decode from Conway on, and is one element before. Without this a client
+    // could name one busy address 8,000 times and be handed 8,000 copies of its UTxO set.
+    if let Err(e) = super::filter::refuse_repeats(state.era, "GetUTxOByAddress", &addresses) {
+        return *e;
+    }
     {
         let mut seen = std::collections::HashSet::new();
         addresses.retain(|a| seen.insert(a.clone()));
@@ -259,7 +267,11 @@ pub(crate) fn handle_utxo_by_txin(
             }
         }
     }
-    // `GetUTxOByTxIn :: Set TxIn`: a repeated input is one element, not a duplicate map key.
+    // `GetUTxOByTxIn :: Set TxIn`, read with `fromEraCBOR` (same file, L852): a repeated input
+    // does not decode from Conway on, and is one element before, not a duplicate map key.
+    if let Err(e) = super::filter::refuse_repeats(state.era, "GetUTxOByTxIn", &inputs) {
+        return *e;
+    }
     {
         let mut seen = std::collections::HashSet::new();
         inputs.retain(|i: &(Vec<u8>, u32)| seen.insert(i.clone()));
@@ -508,11 +520,50 @@ mod tests {
         for _ in 0..8_000 {
             enc.bytes(&addr).ok();
         }
-        let state = super::super::types::NodeStateSnapshot::default();
-        let result = handle_utxo_by_address(&state, &provider, &mut minicbor::Decoder::new(&buf));
-        match result {
+        let state = |era| super::super::types::NodeStateSnapshot {
+            era,
+            ..Default::default()
+        };
+        let ask =
+            |era| handle_utxo_by_address(&state(era), &provider, &mut minicbor::Decoder::new(&buf));
+        // Babbage merges, Conway refuses.
+        match ask(5) {
             QueryResult::UtxoByAddress(utxos, _) => assert_eq!(utxos.len(), 2),
             _ => panic!("Expected UtxoByAddress"),
+        }
+        assert!(matches!(ask(6), QueryResult::Error(_)));
+    }
+
+    /// The set of addresses is read with the tag 258 and without it, as a client of a
+    /// Babbage node writes it. Without it the reply was an empty UTxO set.
+    #[test]
+    fn a_set_of_addresses_without_the_tag_is_read() {
+        let (one, two) = (vec![0x61; 29], vec![0x62; 29]);
+        let provider = make_provider(vec![
+            make_utxo(vec![1u8; 32], 0, one.clone(), 5_000_000),
+            make_utxo(vec![2u8; 32], 1, two.clone(), 6_000_000),
+        ]);
+        for era in [5, 6] {
+            for tagged in [true, false] {
+                let mut buf = Vec::new();
+                let mut enc = minicbor::Encoder::new(&mut buf);
+                if tagged {
+                    enc.tag(minicbor::data::Tag::new(258)).unwrap();
+                }
+                enc.array(2).unwrap();
+                enc.bytes(&one).unwrap().bytes(&two).unwrap();
+                let state = super::super::types::NodeStateSnapshot {
+                    era,
+                    ..Default::default()
+                };
+                let mut decoder = minicbor::Decoder::new(&buf);
+                match handle_utxo_by_address(&state, &provider, &mut decoder) {
+                    QueryResult::UtxoByAddress(utxos, _) => {
+                        assert_eq!(utxos.len(), 2, "era {era}, tagged {tagged}")
+                    }
+                    _ => panic!("era {era}, tagged {tagged}"),
+                }
+            }
         }
     }
 
@@ -570,8 +621,15 @@ mod tests {
         enc.array(2).ok();
         enc.bytes(&[8u8; 32]).ok();
         enc.u32(0).ok();
-        let state = super::super::types::NodeStateSnapshot::default();
-        handle_utxo_by_txin(&state, &as_dyn, &mut minicbor::Decoder::new(&buf));
+        let state = |era| super::super::types::NodeStateSnapshot {
+            era,
+            ..Default::default()
+        };
+        // Conway refuses, without asking the provider. Babbage merges.
+        let result = handle_utxo_by_txin(&state(6), &as_dyn, &mut minicbor::Decoder::new(&buf));
+        assert!(matches!(result, QueryResult::Error(_)));
+        assert!(provider.asked_inputs.lock().unwrap().is_empty());
+        handle_utxo_by_txin(&state(5), &as_dyn, &mut minicbor::Decoder::new(&buf));
         let asked = provider.asked_inputs.lock().unwrap().clone();
         assert_eq!(asked, vec![(vec![7u8; 32], 3), (vec![8u8; 32], 0)]);
     }
