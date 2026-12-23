@@ -1707,8 +1707,8 @@ impl Gen<'_> {
             }
 
             let n = self.collection_len(16);
+            // An `OSet`: unique, in the order drawn. The encoder must keep that order.
             guard_set = dedup_preserving_order((0..n).map(|_| self.credential()).collect());
-            guard_set.sort();
         }
 
         let body = TransactionBody {
@@ -2039,15 +2039,14 @@ fn canonicalise_set_order(tx: &mut Transaction) {
         tx.body.required_signers.sort_by_key(|h| h.0);
     }
 
-    // Either way the wire form is sorted, so the field mirroring it comes back
-    // sorted too.
-    tx.body.guards.sort();
-    if tx.era >= Era::Dijkstra {
-        // The Dijkstra arm alone also dedups before encoding — an OSet cannot
-        // hold duplicates, so a repeated guard is not representable on the
-        // wire and its loss is not an encoder defect.
-        tx.body.guards.dedup();
+    if tx.era < Era::Dijkstra {
+        // Before Dijkstra the wire form is the sorted set of key hashes, so the field
+        // mirroring it comes back sorted too.
+        tx.body.guards.sort();
     }
+    // From Dijkstra `guards` is an `OSet`, written in the order held
+    // (`Data/OSet/Strict.hs` L112-113): it is left as generated, unique and unsorted, so a
+    // reordering by the encoder stays visible.
 
     for sub in &mut tx.body.sub_transactions {
         sub.inputs.sort();
@@ -2059,8 +2058,8 @@ fn canonicalise_set_order(tx: &mut Transaction) {
         // equivalent step here: unlike `tx.body.guards` (which can also
         // arrive as the `required_signers` projection depending on era),
         // a sub-tx's `guards` is the only in-memory view of its own key 14
-        // and the generator already produces it pre-sorted/deduped in the
-        // exact form `encode_sub_tx_body`'s key-14 arm re-sorts to anyway.
+        // and the generator already produces it unique, in the order the
+        // encoder must keep.
         sub.witness_set
             .redeemers
             .sort_by_key(|r| (redeemer_tag_ord(&r.tag), r.index));
@@ -2290,9 +2289,9 @@ impl Gen<'_> {
             direct_deposits.insert(self.reward_account(), self.lovelace());
         }
 
-        let mut guard_set: Vec<Credential> =
+        // An `OSet`: unique, in the order drawn. The encoder must keep that order.
+        let guard_set: Vec<Credential> =
             dedup_preserving_order((0..guard_count).map(|_| self.credential()).collect());
-        guard_set.sort();
 
         SubTransaction {
             // Recomputed by the decoder from the sub-body's own bytes, so the
