@@ -73,6 +73,22 @@ const LATER: [(u64, &[u8]); 3] = [
     (1420, real!("1420/state")),
 ];
 
+/// How many blocks from slot 80 of the epoch on, the voting deadline, cardano-node had counted
+/// at each slot (`shelleyAfterVoting`, the last field of the ledger state). Slots 1080 and 1280
+/// themselves have a block.
+const AFTER_VOTING: [(u64, u32); 6] = [
+    (1030, 0),
+    (1084, 5),
+    (1167, 48),
+    (1210, 0),
+    (1290, 6),
+    (1420, 0),
+];
+fn after_voting(slot: u64) -> Option<u32> {
+    let known = AFTER_VOTING.iter().find(|(at, _)| *at == slot);
+    Some(known.unwrap().1)
+}
+
 const CONWAY: u64 = 6;
 /// In epoch 4: the devnet has 200 slots per epoch.
 const TIP_SLOT: u64 = 980;
@@ -288,6 +304,7 @@ async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
         let ledger = import(dir.path()).unwrap();
         assert_eq!(ledger.tip.point.slot().unwrap().0, slot);
         assert_eq!(ledger.tip.block_number.0, block);
+        assert_eq!(ledger.blocks_after_voting, after_voting(slot));
 
         let (byron, mut shelley): (Vec<_>, Vec<_>) = ledger
             .utxo
@@ -404,6 +421,7 @@ async fn an_imported_ledger_goes_on_as_cardano_node_does() {
             }
             let what = format!("from slot {from} to slot {to}");
             assert_eq!(ledger.tip.point.slot().unwrap().0, to, "{what}");
+            assert_eq!(ledger.blocks_after_voting, after_voting(to), "{what}");
 
             let want = new_epoch_state(later);
             let (treasury, reserves, rewards) = pots(want);
