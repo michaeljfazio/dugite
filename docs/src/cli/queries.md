@@ -491,14 +491,35 @@ dugite-cli query leadership-schedule \
 | `--mainnet` | No | Use the mainnet magic ID (mutually exclusive with `--testnet-magic`) |
 | `--testnet-magic` | No | Testnet magic ID |
 | `--genesis` | Yes | Shelley genesis file path |
-| `--stake-pool-id` | No | Stake pool ID (hex-encoded hash) |
-| `--cold-verification-key-file` | No | Path to the cold verification key file |
+| `--stake-pool-id` | One of the four | Stake pool ID (Bech32 or hex) |
+| `--stake-pool-verification-key` | One of the four | Stake pool verification key (Bech32 or hex) |
+| `--stake-pool-verification-extended-key` | One of the four | Stake pool extended verification key (Bech32 or hex) |
+| `--cold-verification-key-file` | One of the four | Path to the cold verification key file |
 | `--vrf-signing-key-file` | Yes | Path to the VRF signing key |
-| `--current` | No | Leadership schedule for the current epoch (mutually exclusive with `--next`) |
-| `--next` | No | Leadership schedule for the following epoch |
+| `--current` | One of the two | Leadership schedule for the current epoch |
+| `--next` | One of the two | Leadership schedule for the following epoch |
 | `--output-json` | No | Format output as JSON (default) |
 | `--output-text` | No | Format output as text |
+| `--output-yaml` | No | Format output as YAML |
 | `--out-file` | No | Optional output file. Default is stdout |
+
+The epoch's slots and their times come from the node's era history, so they are right on networks
+that start with Byron epochs. The query needs a node in Conway or later.
+
+`--next` has an answer only near the end of the epoch, when the next epoch's nonce and stake
+distribution are fixed. Before that the command exits with an error that says why, as
+`cardano-cli` does:
+
+- `Error while calculating the slot range`: the node's era history does not reach the next epoch
+  yet.
+- `The current stake distribution is currently unstable`: the tip is not yet within `4k/f` slots
+  of the end of the epoch (172,800 on mainnet and preprod). The message gives the slot to wait
+  for.
+- `Candidate nonce is still evolving`: the next epoch's nonce is not fixed yet.
+
+With either option, `The stake pool: "..." has no stake` means that the pool is not in that epoch's
+stake distribution, so it leads no slot. For `--next` the command also says this for a pool that has
+delegators who together hold nothing; `cardano-cli` prints an empty schedule for such a pool.
 
 ## Ledger State (Debug)
 
