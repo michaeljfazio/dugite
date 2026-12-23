@@ -2295,20 +2295,22 @@ fn parse_non_myopic_rewards(raw: &[u8]) -> Result<Vec<(String, Vec<(String, u64)
     Ok(entries)
 }
 
-/// A UTxO reply in the chosen form.
-fn render_utxo(raw: &[u8], output_era: u16, format: &UtxoFormat) -> Result<Vec<u8>> {
+/// A UTxO reply in the chosen form, from a node in the era with hard-fork index `era`.
+fn render_utxo(raw: &[u8], era: u32, format: &UtxoFormat) -> Result<Vec<u8>> {
+    let output_era = super::utxo_reply::reply_output_era(era);
     let entries = super::utxo_reply::decode_utxo_reply(raw, output_era)?;
+    utxo_output::check_era(&entries, era)?;
     if format.output_cbor_bin {
         return Ok(utxo_output::cbor(&entries));
     }
     let text = if format.output_text {
-        utxo_output::text(&entries)
+        utxo_output::text(&entries, era)
     } else if format.output_cbor_hex {
         hex::encode(utxo_output::cbor(&entries))
     } else if format.output_yaml {
-        json_yaml(&utxo_output::json(&entries)?)
+        json_yaml(&utxo_output::json(&entries, era)?)
     } else {
-        ledger_json::pretty(&utxo_output::json(&entries)?)
+        ledger_json::pretty(&utxo_output::json(&entries, era)?)
     };
     Ok(text.into_bytes())
 }
@@ -2471,7 +2473,10 @@ impl QueryCmd {
 
                 let mut client = acquire_tip(&socket_path, &network).await?;
                 // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
-                let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
+                let era = client
+                    .query_era()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query the current era: {e}"))?;
                 let raw = if !inputs.is_empty() {
                     client.query_utxo_by_txin(&inputs).await
                 } else if !addresses.is_empty() {
@@ -2482,7 +2487,7 @@ impl QueryCmd {
                 .map_err(|e| anyhow::anyhow!("Failed to query UTxOs: {e}"))?;
                 release_and_done(&mut client).await;
 
-                write_output(out_file.as_deref(), render_utxo(&raw, output_era, &format)?)
+                write_output(out_file.as_deref(), render_utxo(&raw, era, &format)?)
             }
             QuerySubcommand::ProtocolParameters {
                 socket_path,

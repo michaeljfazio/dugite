@@ -1,57 +1,86 @@
-//! `query utxo` in the forms of cardano-cli 11.7.0.0, for the outputs of a node from Babbage on.
+//! `query utxo` in the forms of cardano-cli 11.7.0.0.
+//!
+//! What is printed for an output depends on the era of the node, given as its hard-fork index
+//! (Shelley 1, Allegra 2, Mary 3, Alonzo 4, Babbage 5): no datum before Alonzo, and no inline datum
+//! or reference script before Babbage.
 
 use super::ledger_json::{object, or_null, string};
 use super::tx_metadata::{haskell_show_str, Json};
 use super::utxo_reply::UtxoEntry;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use dugite_primitives::address::Address;
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::transaction::{OutputDatum, PlutusData, ScriptRef, TransactionOutput};
 use dugite_primitives::value::Value;
 use std::fmt::Write as _;
 
+const MARY: u32 = 3;
+const ALONZO: u32 = 4;
+const BABBAGE: u32 = 5;
+
+/// An output that the era cannot have is an error, as in cardano-cli, and not printed without the
+/// part that has no place in the era's form.
+pub(super) fn check_era(entries: &[UtxoEntry], era: u32) -> Result<()> {
+    for UtxoEntry { input, output } in entries {
+        let foreign = if era < BABBAGE && !output.is_legacy {
+            "an output in the form of Babbage"
+        } else if era < ALONZO && !matches!(output.datum, OutputDatum::None) {
+            "a datum hash"
+        } else if era < MARY && !output.value.multi_asset.is_empty() {
+            "native tokens"
+        } else {
+            continue;
+        };
+        bail!("UTxO reply: {input} has {foreign}, which the era of the node does not have");
+    }
+    Ok(())
+}
+
 /// An object with a field for each output, `<transaction id>#<index>`. The keys are in the order of
 /// their text: `#10` before `#9`.
-pub(super) fn json(entries: &[UtxoEntry]) -> Result<Json> {
+pub(super) fn json(entries: &[UtxoEntry], era: u32) -> Result<Json> {
     let outputs = entries
         .iter()
-        .map(|entry| Ok((entry.input.to_string(), output_json(&entry.output)?)))
+        .map(|entry| Ok((entry.input.to_string(), output_json(&entry.output, era)?)))
         .collect::<Result<_>>()?;
     Ok(Json::Object(outputs))
 }
 
-fn output_json(output: &TransactionOutput) -> Result<Json> {
+fn output_json(output: &TransactionOutput, era: u32) -> Result<Json> {
     let inline = match &output.datum {
         OutputDatum::InlineDatum { data, raw_cbor } => Some((data, datum_bytes(data, raw_cbor))),
         OutputDatum::None | OutputDatum::DatumHash(_) => None,
     };
     let mut fields = vec![
         ("address", string(address_text(&output.address)?)),
-        // The datum of a hash, which a node does not have.
-        ("datum", Json::Null),
-        (
-            "referenceScript",
-            or_null(output.script_ref.as_ref().map(script_json)),
-        ),
         ("value", value_json(&output.value)),
     ];
+    if era >= ALONZO {
+        // The datum of a hash, which a node does not have.
+        fields.push(("datum", Json::Null));
+    }
+    if era >= BABBAGE {
+        let script = output.script_ref.as_ref().map(script_json);
+        fields.push(("referenceScript", or_null(script)));
+    }
     match inline {
         Some((data, bytes)) => fields.extend([
             ("inlineDatum", datum_json(data)),
             ("inlineDatumRaw", string(hex::encode(&bytes))),
             ("inlineDatumhash", string(blake2b_256(&bytes).to_hex())),
         ]),
-        None => fields.extend([
-            ("inlineDatum", Json::Null),
-            ("inlineDatumRaw", Json::Null),
-            (
-                "datumhash",
-                match &output.datum {
+        None => {
+            if era >= BABBAGE {
+                fields.extend([("inlineDatum", Json::Null), ("inlineDatumRaw", Json::Null)]);
+            }
+            if era >= ALONZO {
+                let hash = match &output.datum {
                     OutputDatum::DatumHash(hash) => string(hash.to_hex()),
                     _ => Json::Null,
-                },
-            ),
-        ]),
+                };
+                fields.push(("datumhash", hash));
+            }
+        }
     }
     Ok(Json::Object(
         fields
@@ -147,7 +176,7 @@ fn value_json(value: &Value) -> Json {
 }
 
 /// The table of `--output-text`, in the ledger's order.
-pub(super) fn text(entries: &[UtxoEntry]) -> String {
+pub(super) fn text(entries: &[UtxoEntry], era: u32) -> String {
     let mut out = format!(
         "{:27}TxHash{:33}TxIx        Amount\n{}\n",
         "",
@@ -170,15 +199,15 @@ pub(super) fn text(entries: &[UtxoEntry]) -> String {
                 }
             }
         }
-        row.push_str(" + ");
         match &output.datum {
-            OutputDatum::None => row.push_str("NoDatum"),
+            OutputDatum::None if era < ALONZO => {}
+            OutputDatum::None => row.push_str(" + NoDatum"),
             OutputDatum::DatumHash(hash) => {
-                let _ = write!(row, "DatumHash (SafeHash \"{}\")", hash.to_hex());
+                let _ = write!(row, " + DatumHash (SafeHash \"{}\")", hash.to_hex());
             }
             OutputDatum::InlineDatum { data, raw_cbor } => {
                 let bytes = datum_bytes(data, raw_cbor);
-                row.push_str("Datum ");
+                row.push_str(" + Datum ");
                 row.push_str(&haskell_show_str(bytes.into_iter().map(char::from)));
             }
         }
