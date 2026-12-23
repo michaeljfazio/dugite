@@ -410,6 +410,8 @@ pub(crate) async fn admit_n2n_tx(
         // overtook is run again (`serve::validate_then_admit`). A tx the pool has no room for
         // WAITS here, and the peer's whole exchange with it, until it fits: it is neither
         // dropped nor acknowledged unhandled (`serve::validate_then_admit`).
+        //
+        // A refusal is counted there too (`TxValidator::submission_refused`), not here.
         let canonical_hash = tx.hash;
         match super::serve::validate_then_admit(
             validator,
@@ -429,9 +431,6 @@ pub(crate) async fn admit_n2n_tx(
                     reason = ?e,
                     "N2N tx rejected by validator"
                 );
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TxAdmission::Rejected
             }
             Ok(Ok(_)) => {
@@ -442,9 +441,6 @@ pub(crate) async fn admit_n2n_tx(
             }
             // `ExnMempoolTimeout`: the tx is not admitted and the peer's connection ends.
             Ok(Err(dugite_network::AdmitError::TimedOut { elapsed })) => {
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TxAdmission::TimedOut { elapsed }
             }
             Ok(Err(e)) => {
@@ -456,9 +452,6 @@ pub(crate) async fn admit_n2n_tx(
                          — the peer may announce it again"
                     );
                 }
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TxAdmission::Rejected
             }
         }
