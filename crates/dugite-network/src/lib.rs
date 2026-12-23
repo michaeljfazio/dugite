@@ -28,6 +28,7 @@ pub mod connection;
 
 pub mod metrics;
 pub mod n2c_client;
+mod pparams_json;
 
 pub use error::*;
 
