@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use super::envelope::{NodeNetwork, MAINNET_MAGIC};
 use super::{
-    address_text, committee_state, credential, haskell_json, kes_period_info, key_file, leadership,
-    stake_address_info,
+    address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
+    leadership, ledger_json, pool_state, stake_address_info,
 };
 
 #[derive(Args, Debug)]
@@ -394,14 +394,14 @@ enum QuerySubcommand {
         #[command(flatten)]
         network: NodeNetwork,
         /// Return all proposals (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "governance_action_tx_id")]
         all_proposals: bool,
-        /// Filter by governance action tx ID
-        #[arg(long)]
+        /// The transaction id of one governance action
+        #[arg(long, value_name = "TXID", requires = "governance_action_index")]
         governance_action_tx_id: Option<String>,
-        /// Filter by governance action index (requires --governance-action-tx-id)
-        #[arg(long)]
-        governance_action_index: Option<u32>,
+        /// The index of the governance action in its transaction
+        #[arg(long, value_name = "WORD16", requires = "governance_action_tx_id")]
+        governance_action_index: Option<u16>,
         /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
@@ -796,15 +796,16 @@ pub(super) struct EraSummaryView {
 /// be a CBOR bignum (mainnet's Byron end time exceeds `u64`).
 fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
     let mut d = minicbor::Decoder::new(raw);
-    let _ = d.array();
-    let tag = d.u32().unwrap_or(999);
-    if tag != 4 {
-        anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-    }
     let bad = |what: &str| anyhow::anyhow!("malformed era history: {what}");
+    if (d.array()?, d.u32()?) != (Some(2), 4) {
+        return Err(bad("not a MsgResult"));
+    }
     let pico = |d: &mut minicbor::Decoder<'_>| -> Result<u128> {
         if d.datatype().map_err(|_| bad("time"))? == minicbor::data::Type::Tag {
-            d.tag().map_err(|_| bad("bignum tag"))?;
+            // Tag 2 is a positive bignum, tag 3 a negative one: no time of an era.
+            if d.tag().map_err(|_| bad("bignum tag"))?.as_u64() != 2 {
+                return Err(bad("the time is not a positive bignum"));
+            }
             let bytes = d.bytes().map_err(|_| bad("bignum"))?;
             if bytes.len() > 16 {
                 return Err(bad("bignum too large"));
@@ -851,9 +852,10 @@ fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
             Some(slot)
         };
         let params = d.array().map_err(|_| bad("params"))?;
+        let params = params.filter(|n| *n >= 2).ok_or_else(|| bad("params"))?;
         let epoch_size = d.u64().map_err(|_| bad("epoch size"))?;
         let slot_length_ms = d.u64().map_err(|_| bad("slot length"))?;
-        for _ in 2..params.unwrap_or(2) {
+        for _ in 2..params {
             d.skip().map_err(|_| bad("params"))?;
         }
         out.push(EraSummaryView {
@@ -876,7 +878,11 @@ fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
             while d.datatype().map_err(|_| bad("history"))? != minicbor::data::Type::Break {
                 read_one(&mut d)?;
             }
+            d.skip().map_err(|_| bad("history"))?;
         }
+    }
+    if d.position() != raw.len() {
+        return Err(bad("bytes after its end"));
     }
     Ok(out)
 }
@@ -1468,73 +1474,6 @@ fn enter_msg_result<'a>(raw: &'a [u8]) -> Result<minicbor::Decoder<'a>> {
     Ok(decoder)
 }
 
-/// Parse the `GetRatifyState` (tag 32) response into the ids of the enacted and
-/// expired proposals and the delayed flag.
-///
-/// Wire format (`RatifyState`, `Conway/Governance/Internal.hs`): `array(4)`
-/// `[EnactState, rsEnacted, rsExpired, rsDelayed]`.
-/// - `rsEnacted :: Seq (GovActionState era)` is written by `encodeSeq`
-///   (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L512-514):
-///   definite up to 23 elements, indefinite above. Each element is a
-///   `GovActionState` whose first field `gasId` is the id.
-/// - `rsExpired :: Set GovActionId` is written by `encodeSet` (L479-490):
-///   `tag(258)` then the same length rule.
-fn parse_ratify_state(raw: &[u8]) -> Result<(Vec<String>, Vec<String>, bool)> {
-    let mut decoder = enter_msg_result(raw)?;
-    match decoder.array() {
-        Ok(Some(4)) => {}
-        other => anyhow::bail!("RatifyState: expected array(4), got {other:?}"),
-    }
-    // [0] EnactState: not displayed.
-    decoder
-        .skip()
-        .map_err(|e| anyhow::anyhow!("RatifyState: EnactState: {e}"))?;
-
-    // [1] rsEnacted
-    let mut enacted = Vec::new();
-    if !read_seq(&mut decoder, |decoder| {
-        let start = decoder.position();
-        if decoder.skip().is_err() {
-            return;
-        }
-        let end = decoder.position();
-        decoder.set_position(start);
-        // GovActionState = array(7) [gasId, ..]; gasId = array(2) [txId, index]
-        if let (Ok(Some(7)), Ok(Some(2))) = (decoder.array(), decoder.array()) {
-            let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-            let index = decoder.u32().unwrap_or(0);
-            enacted.push(format!("{tx_hash}#{index}"));
-        }
-        decoder.set_position(end);
-    }) {
-        anyhow::bail!("RatifyState: rsEnacted is not an array");
-    }
-
-    // [2] rsExpired
-    let pos = decoder.position();
-    match decoder.tag() {
-        Ok(tag) if tag.as_u64() == 258 => {}
-        _ => decoder.set_position(pos),
-    }
-    let mut expired = Vec::new();
-    if !read_seq(&mut decoder, |decoder| {
-        // GovActionId = array(2) [txId, index]
-        if let Ok(Some(2)) = decoder.array() {
-            let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-            let index = decoder.u32().unwrap_or(0);
-            expired.push(format!("{tx_hash}#{index}"));
-        }
-    }) {
-        anyhow::bail!("RatifyState: rsExpired is not an array");
-    }
-
-    // [3] rsDelayed
-    let delayed = decoder
-        .bool()
-        .map_err(|e| anyhow::anyhow!("RatifyState: rsDelayed: {e}"))?;
-    Ok((enacted, expired, delayed))
-}
-
 /// Parse the `GetDRepState` (tag 25) response into a vec of [`DRepEntry`].
 ///
 /// Wire format: `Map<Credential, DRepState>` where:
@@ -1544,34 +1483,35 @@ fn parse_ratify_state(raw: &[u8]) -> Result<(Vec<String>, Vec<String>, bool)> {
 fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
     let mut decoder = enter_msg_result(raw)?;
     let mut out = Vec::new();
-    // `encodeMap`: indefinite above 23 entries.
-    read_map_items(&mut decoder, |decoder| {
-        let _ = decoder.array(); // Credential array(2)
-        let cred_type = decoder.u8().unwrap_or(0);
-        let hash = decoder.bytes().unwrap_or(&[]).to_vec();
-
-        let _ = decoder.array(); // DRepState array(4)
-        let expiry_epoch = decoder.u64().unwrap_or(0);
-        let anchor_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-        let anchor = if anchor_len == 1 {
-            let _ = decoder.array(); // Anchor [url, hash]
-            let url = decoder.str().map(|s| s.to_string()).unwrap_or_default();
-            let hash_bytes = decoder.bytes().unwrap_or(&[]).to_vec();
-            Some((url, hash_bytes))
-        } else {
-            None
+    decode_map_entries(&mut decoder, |d| {
+        let cred_type = match (d.array()?, d.u8()?) {
+            (Some(2), kind @ (0 | 1)) => kind,
+            other => anyhow::bail!("not a DRep credential: {other:?}"),
         };
-        let deposit = decoder.u64().unwrap_or(0);
-        decoder.skip().ok(); // delegators set
-
+        let hash = ledger_json::hash_bytes::<28>(d)?;
+        if d.array()? != Some(4) {
+            anyhow::bail!("not the state of a DRep");
+        }
+        let expiry_epoch = d.u64()?;
+        let anchor = match d.array()? {
+            Some(0) => None,
+            Some(1) if d.array()? == Some(2) => {
+                Some((d.str()?.to_string(), ledger_json::hash_bytes::<32>(d)?))
+            }
+            _ => anyhow::bail!("not the anchor of a DRep"),
+        };
+        let deposit = d.u64()?;
+        d.skip()?; // the delegators, which are not shown
         out.push(DRepEntry {
             cred_type,
-            hash,
+            hash: hash.clone(),
             deposit,
             expiry_epoch,
             anchor,
         });
-    });
+        Ok((cred_type, hash))
+    })
+    .map_err(|e| e.context("Unreadable DRep state"))?;
     Ok(out)
 }
 
@@ -1583,17 +1523,14 @@ fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
 /// - `DRep = array(1)[2|3]` for alwaysAbstain / alwaysNoConfidence
 fn parse_drep_stake_distr(raw: &[u8]) -> Result<std::collections::BTreeMap<(u8, Vec<u8>), u64>> {
     let mut decoder = enter_msg_result(raw)?;
-    let mut out = std::collections::BTreeMap::new();
-    decode_map_entries(&mut decoder, |decoder| {
+    ledger_json::map(&mut decoder, |decoder| {
         let drep = match (decoder.array()?, decoder.u8()?) {
-            (Some(2), kind @ (0 | 1)) => (kind, decoder.bytes()?.to_vec()),
+            (Some(2), kind @ (0 | 1)) => (kind, ledger_json::hash_bytes::<28>(decoder)?),
             (Some(1), kind @ (2 | 3)) => (kind, Vec::new()),
             other => anyhow::bail!("not a DRep: {other:?}"),
         };
-        out.insert(drep, decoder.u64()?);
-        Ok(())
-    })?;
-    Ok(out)
+        Ok((drep, decoder.u64()?))
+    })
 }
 
 /// `GetAccountState`: `[treasury, reserves]`.
@@ -1618,31 +1555,14 @@ fn stake_snapshot_json(raw: &[u8]) -> Result<serde_json::Value> {
     }
     let mut pools = serde_json::Map::new();
     decode_map_entries(&mut decoder, |decoder| {
-        let pool = hex::encode(decoder.bytes()?);
+        let pool = ledger_json::hash::<28>(decoder)?;
         if decoder.array()? != Some(3) {
             anyhow::bail!("the snapshot of pool {pool} is not [mark, set, go]");
         }
-        pools.insert(pool, stakes(decoder)?);
-        Ok(())
+        pools.insert(pool.clone(), stakes(decoder)?);
+        Ok(pool)
     })?;
     Ok(serde_json::json!({"pools": pools, "total": stakes(&mut decoder)?}))
-}
-
-/// `GetConstitution`: `[[url, hash], script hash or null]`, as cardano-cli 11.7 prints it: without
-/// `script` if there is none.
-fn constitution_json(raw: &[u8]) -> Result<serde_json::Value> {
-    let mut decoder = enter_msg_result(raw)?;
-    if (decoder.array()?, decoder.array()?) != (Some(2), Some(2)) {
-        anyhow::bail!("the reply is not a constitution");
-    }
-    let (url, hash) = (decoder.str()?, hex::encode(decoder.bytes()?));
-    let mut json = serde_json::json!({"anchor": {"url": url, "dataHash": hash}});
-    if decoder.datatype()? == minicbor::data::Type::Null {
-        decoder.null()?;
-    } else {
-        json["script"] = hex::encode(decoder.bytes()?).into();
-    }
-    Ok(json)
 }
 
 /// Parse the `GetStakePools` (tag 16) response into a vec of 28-byte pool hashes.
@@ -1651,46 +1571,13 @@ fn constitution_json(raw: &[u8]) -> Result<serde_json::Value> {
 /// may or may not be present depending on era encoding; both shapes are accepted.
 fn parse_stake_pools_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut decoder = enter_msg_result(raw)?;
-    Ok(decode_bytes_set(&mut decoder))
-}
-
-/// Read a Haskell `Set` of byte strings: an optional `tag(258)`, then a
-/// definite or an indefinite (`9f .. ff`) array. Both forms occur in replies:
-/// cardano-ledger-binary's `encodeSet` (rev 95b369053fd3, `Encoding/Encoder.hs`
-/// L458-490) goes indefinite above 23 elements, e.g. pool owners in
-/// `GetStakePoolParams`; cardano-binary's plain `ToCBOR (Set a)`
-/// (`encodeSetSkel`), used for the `GetStakePools` reply, stays definite at
-/// every size. A definite-only reader returned an empty owner set for 24 or
-/// more owners.
-fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
-    let pos = decoder.position();
-    match decoder.tag() {
-        Ok(tag) if tag.as_u64() == 258 => {}
-        _ => decoder.set_position(pos),
-    }
-    let mut out = Vec::new();
-    match decoder.array() {
-        Ok(Some(len)) => {
-            for _ in 0..len {
-                out.push(decoder.bytes().unwrap_or(&[]).to_vec());
-            }
+    ledger_json::set(&mut decoder, |d| {
+        let id = d.bytes()?;
+        if id.len() != 28 {
+            anyhow::bail!("a pool id of {} bytes", id.len());
         }
-        Ok(None) => loop {
-            match decoder.datatype() {
-                Ok(minicbor::data::Type::Break) => {
-                    decoder.set_position(decoder.position() + 1);
-                    break;
-                }
-                Ok(_) => match decoder.bytes() {
-                    Ok(b) => out.push(b.to_vec()),
-                    Err(_) => break,
-                },
-                Err(_) => break,
-            }
-        },
-        Err(_) => {}
-    }
-    out
+        Ok(id.to_vec())
+    })
 }
 
 /// Read a Haskell `Seq` / `StrictSeq` / `OMap` (no set tag) and hand each element
@@ -1837,7 +1724,7 @@ fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
     let mut d = enter_msg_result(raw)?;
 
     // Versioned wrapper: array(2)[0, payload]
-    let _ = d.array();
+    anyhow::ensure!(d.array()? == Some(2), "the protocol state has no version");
     let version = d.u8()?;
     if version != 0 {
         anyhow::bail!("Unexpected PraosState version: {version}");
@@ -2166,143 +2053,33 @@ pub(super) fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length_micros:
 /// returns `None` from `decoder.map()` for indefinite-length maps; callers that
 /// use `unwrap_or(0)` silently skip all entries.  This helper encapsulates the
 /// correct iteration pattern for both cases.
-fn decode_map_entries<F>(decoder: &mut minicbor::Decoder, mut f: F) -> Result<()>
-where
-    F: FnMut(&mut minicbor::Decoder) -> Result<()>,
-{
+fn decode_map_entries<K: Ord>(
+    decoder: &mut minicbor::Decoder,
+    mut f: impl FnMut(&mut minicbor::Decoder) -> Result<K>,
+) -> Result<()> {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut entry = |decoder: &mut minicbor::Decoder| -> Result<()> {
+        if !keys.insert(f(decoder)?) {
+            anyhow::bail!("a map with a key twice");
+        }
+        Ok(())
+    };
     match decoder.map()? {
         Some(n) => {
             // Definite-length map: iterate exactly n times.
             for _ in 0..n {
-                f(decoder)?;
+                entry(decoder)?;
             }
         }
         None => {
             // Indefinite-length map: up to the break. A reply that ends before it is an error.
             while decoder.datatype()? != minicbor::data::Type::Break {
-                f(decoder)?;
+                entry(decoder)?;
             }
             decoder.skip()?;
         }
     }
     Ok(())
-}
-
-/// Read a `StrictMaybe Port` as `StakePoolRelay` writes it (`encodeNullStrictMaybe`, cardano-ledger
-/// rev 95b369053fd3, `State/StakePool.hs` L426-441): a `null`, or the value.
-///
-/// The `null` must be consumed by looking at the type FIRST. A failed `decoder.u16()` on a
-/// `null` has already moved past the token, so the old "try `u16`, then `skip` on failure"
-/// consumed the `null` and then also the NEXT value (the DNS name, the next relay, ...), and
-/// every later read in the reply ran off the end of the input ("end of input bytes").
-fn read_null_or_u16(decoder: &mut minicbor::Decoder<'_>) -> Option<u16> {
-    if is_cbor_null(decoder) {
-        return None;
-    }
-    decoder.u16().ok()
-}
-
-/// As [`read_null_or_u16`], for the `StrictMaybe IPv4` / `IPv6` byte strings.
-fn read_null_or_bytes<'b>(decoder: &mut minicbor::Decoder<'b>) -> Option<&'b [u8]> {
-    if is_cbor_null(decoder) {
-        return None;
-    }
-    decoder.bytes().ok()
-}
-
-/// Consume a CBOR `null` if one is next. Anything else is left in place.
-fn is_cbor_null(decoder: &mut minicbor::Decoder<'_>) -> bool {
-    if matches!(decoder.datatype(), Ok(minicbor::data::Type::Null)) {
-        decoder.null().ok();
-        true
-    } else {
-        false
-    }
-}
-
-/// Decode one `PoolParams` value (`array(9)`) at the decoder's current
-/// position into a JSON object. Shares the field-by-field layout the
-/// existing `PoolParams`/`pool-params` command already decodes (pledge,
-/// cost, margin, reward account, owners, relays, metadata) — #1008's
-/// `pool-state` renders the SAME per-pool shape `GetPoolState` (tag 19)
-/// returns for its `poolParams` map, so duplicating that parse here (rather
-/// than reusing the un-refactored inline loop in the older command) keeps
-/// this a self-contained addition.
-fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value {
-    let _ = decoder.array(); // array(9)
-    let _operator = decoder.bytes().unwrap_or(&[]); // same as the map key
-    let vrf_keyhash = hex::encode(decoder.bytes().unwrap_or(&[]));
-    let pledge = decoder.u64().unwrap_or(0);
-    let cost = decoder.u64().unwrap_or(0);
-    let (margin_num, margin_den) = {
-        let _ = decoder.tag(); // tag(30)
-        let _ = decoder.array(); // [num, den]
-        let n = decoder.u64().unwrap_or(0);
-        let d = decoder.u64().unwrap_or(1);
-        (n, d)
-    };
-    let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
-    // owners: tag(258) Set, indefinite above 23 elements
-    let owners: Vec<String> = decode_bytes_set(decoder).iter().map(hex::encode).collect();
-    // relays: `StrictSeq StakePoolRelay`, indefinite above 23 elements
-    let mut relays: Vec<serde_json::Value> = Vec::new();
-    read_seq(decoder, |decoder| {
-        let _ = decoder.array();
-        let relay_tag = decoder.u32().unwrap_or(99);
-        match relay_tag {
-            0 => {
-                let port = read_null_or_u16(decoder);
-                let ipv4 = read_null_or_bytes(decoder).map(|b| {
-                    if b.len() == 4 {
-                        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
-                    } else {
-                        hex::encode(b)
-                    }
-                });
-                decoder.skip().ok(); // ipv6
-                relays.push(
-                    serde_json::json!({"type": "single-host-addr", "port": port, "ipv4": ipv4}),
-                );
-            }
-            1 => {
-                let port = read_null_or_u16(decoder);
-                let dns = decoder.str().unwrap_or("").to_string();
-                relays.push(
-                    serde_json::json!({"type": "single-host-name", "port": port, "dnsName": dns}),
-                );
-            }
-            2 => {
-                let dns = decoder.str().unwrap_or("").to_string();
-                relays.push(serde_json::json!({"type": "multi-host-name", "dnsName": dns}));
-            }
-            _ => {
-                decoder.skip().ok();
-            }
-        }
-    });
-    let metadata = {
-        let pos = decoder.position();
-        if let Ok(Some(2)) = decoder.array() {
-            let url = decoder.str().unwrap_or("").to_string();
-            let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-            serde_json::json!({"url": url, "hash": hash})
-        } else {
-            decoder.set_position(pos);
-            decoder.skip().ok(); // null
-            serde_json::Value::Null
-        }
-    };
-
-    serde_json::json!({
-        "vrfKeyHash": vrf_keyhash,
-        "pledge": pledge,
-        "cost": cost,
-        "margin": {"numerator": margin_num, "denominator": margin_den},
-        "rewardAccount": reward_account,
-        "owners": owners,
-        "relays": relays,
-        "metadata": metadata,
-    })
 }
 
 /// The total reference-script size of the outputs in a UTxO reply, as the ledger counts it
@@ -2332,50 +2109,67 @@ fn selected_pools(all: bool, ids: &[String]) -> Result<Option<Vec<Vec<u8>>>> {
         .map(Some)
 }
 
-/// Render a `GetPoolState` reply (`QueryPoolStateResult`) as `query pool-state` prints it.
-fn render_pool_state(raw: &[u8]) -> Result<String> {
+/// `query pool-state`, and `query pool-params`, which cardano-cli answers the same way.
+async fn query_pool_state(
+    socket_path: &std::path::Path,
+    network: &NodeNetwork,
+    pools: Option<&[Vec<u8>]>,
+    out_file: Option<&std::path::Path>,
+) -> Result<()> {
+    let mut client = connect_and_acquire(socket_path, network).await?;
+    let raw = client
+        .query_pool_state(pools)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
+    release_and_done(&mut client).await;
+    let state = ledger_json::whole(enter_msg_result(&raw)?, pool_state::pool_state)?;
+    write_output(out_file, &ledger_json::pretty(&state))
+}
+
+/// `text` as it is, to the file or to stdout.
+fn write_output(out_file: Option<&std::path::Path>, text: &str) -> Result<()> {
+    use std::io::Write;
+    match out_file {
+        Some(path) => std::fs::write(path, text)
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?,
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(text.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// `GetNonMyopicMemberRewards`: `Map (Either Coin (Credential Staking)) (Map pool reward)`, a key
+/// being `[0, coin]` (a stake that was asked for) or `[1, credential]`. The pools of a key are
+/// in descending order of their reward.
+#[allow(clippy::type_complexity)]
+fn parse_non_myopic_rewards(raw: &[u8]) -> Result<Vec<(String, Vec<(String, u64)>)>> {
     let mut decoder = enter_msg_result(raw)?;
-    // array(4)[poolParams, futurePoolParams, retiring, deposits]
-    let _ = decoder.array();
-
-    let mut pool_params = serde_json::Map::new();
-    decode_map_entries(&mut decoder, |dec| {
-        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-        let value = decode_pool_params_json(dec);
-        pool_params.insert(pool_id, value);
-        Ok(())
-    })?;
-
-    let mut future_pool_params = serde_json::Map::new();
-    decode_map_entries(&mut decoder, |dec| {
-        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-        let value = decode_pool_params_json(dec);
-        future_pool_params.insert(pool_id, value);
-        Ok(())
-    })?;
-
-    let mut retiring = serde_json::Map::new();
-    decode_map_entries(&mut decoder, |dec| {
-        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-        let epoch = dec.u64().unwrap_or(0);
-        retiring.insert(pool_id, serde_json::json!(epoch));
-        Ok(())
-    })?;
-
-    let mut deposits = serde_json::Map::new();
-    decode_map_entries(&mut decoder, |dec| {
-        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-        let deposit = dec.u64().unwrap_or(0);
-        deposits.insert(pool_id, serde_json::json!(deposit));
-        Ok(())
-    })?;
-
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
-        "poolParams": pool_params,
-        "futurePoolParams": future_pool_params,
-        "retiring": retiring,
-        "deposits": deposits,
-    }))?)
+    let mut entries = Vec::new();
+    decode_map_entries(&mut decoder, |d| {
+        let key = match (d.array()?, d.u8()?) {
+            (Some(2), 0) => d.u64()?.to_string(),
+            (Some(2), 1) => match (d.array()?, d.u8()?) {
+                (Some(2), 0) => ledger_json::hash::<28>(d)?,
+                (Some(2), 1) => format!("script-{}", ledger_json::hash::<28>(d)?),
+                other => anyhow::bail!("not a credential: {other:?}"),
+            },
+            other => anyhow::bail!("not a stake or a credential: {other:?}"),
+        };
+        let mut rewards = Vec::new();
+        decode_map_entries(d, |d| {
+            let pool = ledger_json::hash::<28>(d)?;
+            rewards.push((pool.clone(), d.u64()?));
+            Ok(pool)
+        })?;
+        rewards.sort_by_key(|p| std::cmp::Reverse(p.1));
+        entries.push((key.clone(), rewards));
+        Ok(key)
+    })
+    .map_err(|e| e.context("Unreadable non-myopic member rewards"))?;
+    Ok(entries)
 }
 
 fn print_utxo_result(raw: &[u8], output_era: u16) -> Result<()> {
@@ -2751,207 +2545,13 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [array(7)]] — ConwayGovState with HFC wrapper
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC success wrapper array(1)
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // HFC wrapper stripped
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                let mut proposals = Vec::new();
-                let mut committee_count = 0usize;
-                let mut constitution_url = String::new();
-
-                // ConwayGovState = array(7)
-                if let Ok(Some(7)) = decoder.array() {
-                    // [0] Proposals = array(2) [roots, values]
-                    if let Ok(Some(2)) = decoder.array() {
-                        // roots: array(4) of StrictMaybe
-                        decoder.skip().ok(); // skip roots
-
-                        // values: `OMap` = `encodeStrictSeq`, an array of
-                        // GovActionState that is indefinite above 23 elements
-                        read_seq(&mut decoder, |decoder| {
-                            // GovActionState = array(7)
-                            if let Ok(Some(7)) = decoder.array() {
-                                // [0] GovActionId = array(2) [tx_hash, index]
-                                let _ = decoder.array();
-                                let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                let action_idx = decoder.u32().unwrap_or(0);
-                                // [1] committeeVotes, [2] drepVotes, [3] spoVotes
-                                decoder.skip().ok();
-                                decoder.skip().ok();
-                                decoder.skip().ok();
-                                // [4] ProposalProcedure = array(4)
-                                let mut action_type = String::new();
-                                let mut deposit = 0u64;
-                                if let Ok(Some(4)) = decoder.array() {
-                                    deposit = decoder.u64().unwrap_or(0);
-                                    decoder.skip().ok(); // return_addr
-                                                         // gov_action = sum type
-                                    if let Ok(Some(_)) = decoder.array() {
-                                        let gov_tag = decoder.u32().unwrap_or(6);
-                                        action_type = match gov_tag {
-                                            0 => "ParameterChange",
-                                            1 => "HardForkInitiation",
-                                            2 => "TreasuryWithdrawals",
-                                            3 => "NoConfidence",
-                                            4 => "UpdateCommittee",
-                                            5 => "NewConstitution",
-                                            _ => "InfoAction",
-                                        }
-                                        .to_string();
-                                        // Skip remaining gov_action fields based on tag
-                                        let skip_count = match gov_tag {
-                                            0 => 3, // ParameterChange: prev, params, policy
-                                            1 => 2, // HardFork: prev, version
-                                            2 => 2, // Treasury: map, policy
-                                            3 => 1, // NoConfidence: prev
-                                            4 => 4, // UpdateCommittee: prev, remove, add, quorum
-                                            5 => 2, // NewConstitution: prev, constitution
-                                            _ => 0, // InfoAction: no fields
-                                        };
-                                        for _ in 0..skip_count {
-                                            decoder.skip().ok();
-                                        }
-                                    }
-                                    // anchor = array(2) [url, hash]
-                                    decoder.skip().ok();
-                                }
-                                // [5] proposedIn, [6] expiresAfter
-                                let proposed = decoder.u64().unwrap_or(0);
-                                let expires = decoder.u64().unwrap_or(0);
-                                proposals.push((
-                                    tx_id,
-                                    action_idx,
-                                    action_type,
-                                    deposit,
-                                    proposed,
-                                    expires,
-                                ));
-                            } else {
-                                decoder.skip().ok();
-                            }
-                        });
-                    } else {
-                        decoder.skip().ok();
-                    }
-
-                    // [1] Committee
-                    if let Ok(Some(len)) = decoder.array() {
-                        if len == 1 {
-                            // StrictMaybe Just — array(2) [Map<Cred,Epoch>, threshold]
-                            if let Ok(Some(2)) = decoder.array() {
-                                read_map_items(&mut decoder, |decoder| {
-                                    committee_count += 1;
-                                    decoder.skip().ok(); // credential
-                                    decoder.skip().ok(); // epoch
-                                });
-                                decoder.skip().ok(); // threshold
-                            }
-                        }
-                        // else: Nothing (0), no committee
-                    }
-
-                    // [2] Constitution = array(2) [Anchor, MaybeScriptHash]
-                    if let Ok(Some(2)) = decoder.array() {
-                        // Anchor = array(2) [url, hash]
-                        if let Ok(Some(2)) = decoder.array() {
-                            constitution_url = decoder.str().unwrap_or("").to_string();
-                            decoder.skip().ok(); // hash
-                        }
-                        decoder.skip().ok(); // script hash
-                    }
-
-                    // [3]-[6] curPParams, prevPParams, FuturePParams, DRepPulsingState
-                    // We don't display these, just note they exist
-                }
-
+                let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::gov_state)?;
                 let output = if output_text {
-                    // Human-readable text summary (legacy format)
-                    let mut lines = vec![
-                        "Governance State (Conway)".to_string(),
-                        "========================".to_string(),
-                        format!("Committee Members: {committee_count}"),
-                    ];
-                    if !constitution_url.is_empty() {
-                        lines.push(format!("Constitution:     {constitution_url}"));
-                    }
-                    lines.push(format!("Active Proposals: {}", proposals.len()));
-                    if !proposals.is_empty() {
-                        lines.push(String::new());
-                        lines.push("Proposals:".to_string());
-                        lines.push(format!(
-                            "{:<20} {:<14} {:>15} {:>8} {:>8}",
-                            "Type", "TxId", "Deposit (ADA)", "Proposed", "Expires"
-                        ));
-                        lines.push("-".repeat(68));
-                        for (tx_id, idx, action_type, deposit, proposed, expires) in &proposals {
-                            let short_tx = if tx_id.len() > 8 {
-                                format!("{}#{idx}", &tx_id[..8])
-                            } else {
-                                format!("{tx_id}#{idx}")
-                            };
-                            lines.push(format!(
-                                "{action_type:<20} {short_tx:<14} {:>15} {:>8} {:>8}",
-                                deposit / 1_000_000,
-                                proposed,
-                                expires
-                            ));
-                        }
-                    }
-                    lines.join("\n")
+                    gov_state::summary(&state)? + "\n"
                 } else {
-                    // JSON output matching cardano-cli `query gov-state --output-json`.
-                    // Emit a structured JSON object with proposals, committee, and constitution.
-                    let proposals_json: Vec<serde_json::Value> = proposals
-                        .iter()
-                        .map(|(tx_id, idx, action_type, deposit, proposed, expires)| {
-                            serde_json::json!({
-                                "actionId": {
-                                    "txId": tx_id,
-                                    "govActionIx": idx,
-                                },
-                                "actionType": action_type,
-                                "deposit": deposit,
-                                "proposedIn": proposed,
-                                "expiresAfter": expires,
-                                "committeeVotes": {},
-                                "dRepVotes": {},
-                                "stakePoolVotes": {},
-                            })
-                        })
-                        .collect();
-                    let gov_json = serde_json::json!({
-                        "proposals": proposals_json,
-                        "committeeSize": committee_count,
-                        "constitutionUrl": if constitution_url.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(constitution_url) },
-                        "currentEpochNo": serde_json::Value::Null,
-                    });
-                    serde_json::to_string_pretty(&gov_json)?
+                    ledger_json::pretty(&state)
                 };
-
-                if let Some(path) = out_file {
-                    std::fs::write(&path, &output)?;
-                } else {
-                    println!("{output}");
-                }
-
-                Ok(())
+                write_output(out_file.as_deref(), &output)
             }
             QuerySubcommand::DrepState {
                 all_dreps,
@@ -3292,53 +2892,7 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [...result...]] with HFC wrapper.
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-                // Strip HFC wrapper (array(1) [result] OR array(2) [1, result]).
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64();
-                } else {
-                    decoder.set_position(pos);
-                    let _ = decoder.array();
-                }
-
-                // Result layout: `Map (Either Coin (Credential Staking)) (Map pool reward)`.
-                // A key is `[0, coin]` (a requested stake amount) or `[1, [kind, hash]]`.
-                let mut json_entries = Vec::new();
-                let outer_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-                for _ in 0..outer_len {
-                    let stake_amount = {
-                        if decoder.array().ok().flatten() != Some(2) {
-                            anyhow::bail!("non-myopic reward key is not an Either");
-                        }
-                        match decoder.u8() {
-                            Ok(0) => decoder.u64().map(|c| c.to_string()),
-                            Ok(1) => {
-                                let _ = decoder.array();
-                                let kind = decoder.u8().unwrap_or(0);
-                                let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                Ok(format!("{}{hash}", if kind == 1 { "script-" } else { "" }))
-                            }
-                            other => anyhow::bail!("non-myopic reward key tag {other:?}"),
-                        }
-                        .map_err(|e| anyhow::anyhow!("non-myopic reward key: {e}"))?
-                    };
-                    let mut pool_rewards: Vec<(String, u64)> = Vec::new();
-                    let inner_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-                    for _ in 0..inner_len {
-                        let pool_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                        let reward = decoder.u64().unwrap_or(0);
-                        pool_rewards.push((pool_id, reward));
-                    }
-                    pool_rewards.sort_by_key(|p| std::cmp::Reverse(p.1));
-                    json_entries.push((stake_amount, pool_rewards));
-                }
+                let json_entries = parse_non_myopic_rewards(&raw)?;
 
                 // Emit JSON compatible with cardano-cli's output shape:
                 //   { "<stake_amount>": { "<pool_id>": <reward>, ... }, ... }
@@ -3395,172 +2949,8 @@ impl QueryCmd {
                 all_stake_pools,
                 stake_pool_id,
             } => {
-                // Asks for the selected pools only (a request for every pool is a set of every
-                // pool id, ~30 bytes each).
                 let wanted = selected_pools(all_stake_pools, &stake_pool_id)?;
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
-
-                let result = client
-                    .query_pool_params(wanted.as_deref())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query pool params: {e}"))?;
-
-                release_and_done(&mut client).await;
-
-                // Parse MsgResult [4, [Map<pool_hash(28), PoolParams_array(9)>]]
-                let mut decoder = minicbor::Decoder::new(&result);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-                // Strip HFC success wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // Consumed wrapper
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                struct PoolInfo {
-                    pool_id: String,
-                    vrf_keyhash: String,
-                    pledge: u64,
-                    cost: u64,
-                    margin_num: u64,
-                    margin_den: u64,
-                    relays: Vec<String>,
-                    reward_account: String,
-                    owners: Vec<String>,
-                    metadata_url: Option<String>,
-                    metadata_hash: Option<String>,
-                }
-
-                let mut pools: Vec<PoolInfo> = Vec::new();
-
-                // `encodeMap`: indefinite above 23 pools.
-                read_map_items(&mut decoder, |decoder| {
-                    // Key: pool hash
-                    let pool_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    // Value: array(9) PoolParams
-                    let _ = decoder.array(); // consume array(9)
-                    let operator = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    let _ = operator; // same as pool_id
-                    let vrf_keyhash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    let pledge = decoder.u64().unwrap_or(0);
-                    let cost = decoder.u64().unwrap_or(0);
-                    // margin: tagged rational tag(30)[num, den]
-                    let (margin_num, margin_den) = {
-                        let _ = decoder.tag(); // tag(30)
-                        let _ = decoder.array(); // [num, den]
-                        let n = decoder.u64().unwrap_or(0);
-                        let d = decoder.u64().unwrap_or(1);
-                        (n, d)
-                    };
-                    let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    // owners: tag(258) Set, indefinite above 23 elements
-                    let owners: Vec<String> =
-                        decode_bytes_set(decoder).iter().map(hex::encode).collect();
-                    // relays: `StrictSeq StakePoolRelay`, indefinite above 23 elements
-                    let mut relays = Vec::new();
-                    read_seq(decoder, |decoder| {
-                        let _ = decoder.array(); // relay array
-                        let relay_tag = decoder.u32().unwrap_or(99);
-                        match relay_tag {
-                            0 => {
-                                // SingleHostAddr: port, ipv4, ipv6
-                                let port = read_null_or_u16(decoder);
-                                let ipv4 = read_null_or_bytes(decoder).map(|b| {
-                                    if b.len() == 4 {
-                                        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
-                                    } else {
-                                        hex::encode(b)
-                                    }
-                                });
-                                decoder.skip().ok(); // skip ipv6
-                                let addr = ipv4.unwrap_or_default();
-                                relays.push(format!("{}:{}", addr, port.unwrap_or(0)));
-                            }
-                            1 => {
-                                // SingleHostName: port, dns_name
-                                let port = read_null_or_u16(decoder);
-                                let dns = decoder.str().unwrap_or("").to_string();
-                                relays.push(format!("{}:{}", dns, port.unwrap_or(0)));
-                            }
-                            2 => {
-                                // MultiHostName: dns_name
-                                relays.push(decoder.str().unwrap_or("").to_string());
-                            }
-                            _ => {
-                                // Skip unknown relay type fields
-                                decoder.skip().ok();
-                            }
-                        }
-                    });
-                    // metadata: nullable [url, hash]
-                    let (metadata_url, metadata_hash) = {
-                        let pos = decoder.position();
-                        if let Ok(Some(2)) = decoder.array() {
-                            let url = Some(decoder.str().unwrap_or("").to_string());
-                            let hash = decoder.bytes().ok().map(hex::encode);
-                            (url, hash)
-                        } else {
-                            decoder.set_position(pos);
-                            decoder.skip().ok(); // skip null
-                            (None, None)
-                        }
-                    };
-
-                    pools.push(PoolInfo {
-                        pool_id,
-                        vrf_keyhash,
-                        pledge,
-                        cost,
-                        margin_num,
-                        margin_den,
-                        relays,
-                        reward_account,
-                        owners,
-                        metadata_url,
-                        metadata_hash,
-                    });
-                });
-
-                println!("Pool Parameters");
-                println!("===============");
-                println!("Total Pools: {}", pools.len());
-
-                for pool in &pools {
-                    println!("\nPool ID:       {}", pool.pool_id);
-                    println!("VRF Key:       {}", pool.vrf_keyhash);
-                    println!("Pledge:        {} ADA", pool.pledge / 1_000_000);
-                    println!("Cost:          {} ADA", pool.cost / 1_000_000);
-                    if pool.margin_den > 0 {
-                        let margin_pct = (pool.margin_num as f64 / pool.margin_den as f64) * 100.0;
-                        println!("Margin:        {margin_pct:.2}%");
-                    }
-                    if !pool.reward_account.is_empty() {
-                        println!("Reward Acct:   {}", pool.reward_account);
-                    }
-                    if !pool.owners.is_empty() {
-                        println!("Owners:        {}", pool.owners.join(", "));
-                    }
-                    if !pool.relays.is_empty() {
-                        println!("Relays:        {}", pool.relays.join(", "));
-                    }
-                    if let Some(url) = &pool.metadata_url {
-                        println!("Metadata URL:  {url}");
-                    }
-                    if let Some(hash) = &pool.metadata_hash {
-                        println!("Metadata Hash: {hash}");
-                    }
-                }
-                Ok(())
+                query_pool_state(&socket_path, &network, wanted.as_deref(), None).await
             }
             QuerySubcommand::Treasury {
                 socket_path,
@@ -3615,11 +3005,9 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                print!(
-                    "{}",
-                    super::friendly::encode_json(&constitution_json(&raw)?)
-                );
-                Ok(())
+                let constitution =
+                    ledger_json::whole(enter_msg_result(&raw)?, gov_state::constitution)?;
+                write_output(None, &ledger_json::pretty(&constitution))
             }
             QuerySubcommand::RatifyState {
                 socket_path,
@@ -3634,23 +3022,8 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                let (enacted_ids, expired_ids, delayed) = parse_ratify_state(&raw)?;
-                let enacted_count = enacted_ids.len();
-                let expired_count = expired_ids.len();
-
-                println!("Ratification State");
-                println!("==================");
-                println!("Enacted proposals: {enacted_count}");
-                for id in &enacted_ids {
-                    println!("  {id}");
-                }
-                println!("Expired proposals: {expired_count}");
-                for id in &expired_ids {
-                    println!("  {id}");
-                }
-                println!("Delayed:           {delayed}");
-
-                Ok(())
+                let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::ratify_state)?;
+                write_output(None, &ledger_json::pretty(&state))
             }
             QuerySubcommand::LeadershipSchedule {
                 socket_path,
@@ -3950,154 +3323,21 @@ impl QueryCmd {
                 governance_action_index,
                 out_file,
             } => {
+                let tx_id = governance_action_tx_id
+                    .map(|id| {
+                        <[u8; 32]>::try_from(hex::decode(&id)?)
+                            .map_err(|_| anyhow::anyhow!("'{id}' is not a transaction id"))
+                    })
+                    .transpose()?;
                 let mut client = connect_and_acquire(&socket_path, &network).await?;
-
                 let raw = client
-                    .query_gov_state()
+                    .query_proposals_by_id(tx_id.as_ref().zip(governance_action_index))
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query governance state: {e}"))?;
-
+                    .map_err(|e| anyhow::anyhow!("Failed to query proposals: {e}"))?;
                 release_and_done(&mut client).await;
 
-                // Parse the ConwayGovState CBOR and extract proposals.
-                // Re-uses the same CBOR path as GovState handler.
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC success wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64();
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // Collect proposals from ConwayGovState array(7)[0] = Proposals
-                let mut proposals: Vec<serde_json::Value> = Vec::new();
-                if let Ok(Some(7)) = decoder.array() {
-                    if let Ok(Some(2)) = decoder.array() {
-                        decoder.skip().ok(); // skip roots
-                                             // values: `OMap` = `encodeStrictSeq`, indefinite above 23 elements
-                        read_seq(&mut decoder, |decoder| {
-                            if let Ok(Some(7)) = decoder.array() {
-                                // [0] GovActionId
-                                let _ = decoder.array();
-                                let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                let action_idx = decoder.u32().unwrap_or(0);
-                                // [1] committeeVotes, [2] drepVotes, [3] spoVotes
-                                decoder.skip().ok();
-                                decoder.skip().ok();
-                                decoder.skip().ok();
-                                // [4] ProposalProcedure
-                                let mut action_type = "InfoAction".to_string();
-                                let mut deposit = 0u64;
-                                let mut return_addr = String::new();
-                                let mut anchor_url = String::new();
-                                let mut anchor_data_hash = String::new();
-                                if let Ok(Some(4)) = decoder.array() {
-                                    deposit = decoder.u64().unwrap_or(0);
-                                    // return addr (bytes)
-                                    return_addr = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                    // gov_action
-                                    if let Ok(Some(_)) = decoder.array() {
-                                        let gov_tag = decoder.u32().unwrap_or(6);
-                                        action_type = match gov_tag {
-                                            0 => "ParameterChange",
-                                            1 => "HardForkInitiation",
-                                            2 => "TreasuryWithdrawals",
-                                            3 => "NoConfidence",
-                                            4 => "UpdateCommittee",
-                                            5 => "NewConstitution",
-                                            _ => "InfoAction",
-                                        }
-                                        .to_string();
-                                        let skip_count = match gov_tag {
-                                            0 => 3,
-                                            1 => 2,
-                                            2 => 2,
-                                            3 => 1,
-                                            4 => 4,
-                                            5 => 2,
-                                            _ => 0,
-                                        };
-                                        for _ in 0..skip_count {
-                                            decoder.skip().ok();
-                                        }
-                                    }
-                                    // anchor
-                                    if let Ok(Some(2)) = decoder.array() {
-                                        anchor_url = decoder.str().unwrap_or("").to_string();
-                                        anchor_data_hash =
-                                            hex::encode(decoder.bytes().unwrap_or(&[]));
-                                    }
-                                }
-                                let proposed = decoder.u64().unwrap_or(0);
-                                let expires = decoder.u64().unwrap_or(0);
-
-                                proposals.push(serde_json::json!({
-                                    "actionId": {
-                                        "txId": tx_id,
-                                        "govActionIx": action_idx,
-                                    },
-                                    "actionType": action_type,
-                                    "deposit": deposit,
-                                    "returnAddress": return_addr,
-                                    "anchor": {
-                                        "url": anchor_url,
-                                        "dataHash": anchor_data_hash,
-                                    },
-                                    "proposedIn": proposed,
-                                    "expiresAfter": expires,
-                                }));
-                            } else {
-                                decoder.skip().ok();
-                            }
-                        });
-                    }
-                }
-
-                // Apply filters if requested
-                let filtered: Vec<serde_json::Value> =
-                    if let Some(ref tx_id_filter) = governance_action_tx_id {
-                        proposals
-                            .into_iter()
-                            .filter(|p| {
-                                let id_matches = p["actionId"]["txId"]
-                                    .as_str()
-                                    .map(|t| t == tx_id_filter.as_str())
-                                    .unwrap_or(false);
-                                if let Some(idx_filter) = governance_action_index {
-                                    let idx_matches = p["actionId"]["govActionIx"]
-                                        .as_u64()
-                                        .map(|i| i == idx_filter as u64)
-                                        .unwrap_or(false);
-                                    id_matches && idx_matches
-                                } else {
-                                    id_matches
-                                }
-                            })
-                            .collect()
-                    } else {
-                        proposals
-                    };
-
-                let output = serde_json::to_string_pretty(&serde_json::Value::Array(filtered))?;
-
-                if let Some(path) = out_file {
-                    std::fs::write(&path, &output)?;
-                } else {
-                    println!("{output}");
-                }
-
-                Ok(())
+                let proposals = ledger_json::whole(enter_msg_result(&raw)?, gov_state::proposals)?;
+                write_output(out_file.as_deref(), &ledger_json::pretty(&proposals))
             }
             QuerySubcommand::DrepStakeDistribution {
                 all_dreps,
@@ -4203,12 +3443,12 @@ impl QueryCmd {
                 })?;
                 release_and_done(&mut client).await;
 
-                let rendered = result.unwrap_or_else(|| "null".to_string());
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
+                if result.is_none() {
+                    eprintln!(
+                        "No protocol parameter changes will be enacted at the next epoch boundary."
+                    );
                 }
-                Ok(())
+                write_output(out_file.as_deref(), result.as_deref().unwrap_or("null"))
             }
             QuerySubcommand::LedgerPeerSnapshot {
                 all_ledger_peers,
@@ -4263,20 +3503,13 @@ impl QueryCmd {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
                 let wanted = selected_pools(all_stake_pools, &ps_stake_pool_id)?;
-
-                let mut client = connect_and_acquire(&socket_path, &network).await?;
-                let raw = client
-                    .query_pool_state(wanted.as_deref())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
-                release_and_done(&mut client).await;
-
-                let rendered = render_pool_state(&raw)?;
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
-                }
-                Ok(())
+                query_pool_state(
+                    &socket_path,
+                    &network,
+                    wanted.as_deref(),
+                    out_file.as_deref(),
+                )
+                .await
             }
             QuerySubcommand::RefScriptSize {
                 tx_ins,
@@ -4364,10 +3597,10 @@ impl QueryCmd {
                 let mut decoder = enter_msg_result(&raw)?;
                 let mut entries = serde_json::Map::new();
                 decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes()?);
+                    let pool_id = ledger_json::hash::<28>(dec)?;
                     let stake = dec.u64()?;
-                    entries.insert(pool_id, serde_json::json!(stake));
-                    Ok(())
+                    entries.insert(pool_id.clone(), serde_json::json!(stake));
+                    Ok(pool_id)
                 })?;
 
                 let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(entries))?;
@@ -5010,9 +4243,10 @@ mod tests {
         let mut keys = Vec::new();
         let mut vals = Vec::new();
         decode_map_entries(&mut dec, |d| {
-            keys.push(d.u32().unwrap());
+            let key = d.u32().unwrap();
+            keys.push(key);
             vals.push(d.u64().unwrap());
-            Ok(())
+            Ok(key)
         })
         .unwrap();
 
@@ -5028,7 +4262,7 @@ mod tests {
         let mut count = 0usize;
         decode_map_entries(&mut dec, |_d| {
             count += 1;
-            Ok(())
+            Ok(count)
         })
         .unwrap();
         assert_eq!(count, 0);
@@ -5055,10 +4289,59 @@ mod tests {
             let k = d.u32()?;
             let v = d.u64()?;
             entries.push((k, v));
-            Ok(())
+            Ok(k)
         })
         .unwrap();
         assert_eq!(entries, vec![(1, 10), (2, 20)]);
+    }
+
+    /// cardano-cli 11.7.0.0: "Final number of elements: 1 does not match the total count that was
+    /// decoded: 2".
+    #[test]
+    fn a_map_with_a_key_twice_is_refused() {
+        for map in [&[0xa2u8, 1, 10, 1, 20][..], &[0xbf, 1, 10, 1, 20, 0xff]] {
+            let read = decode_map_entries(&mut minicbor::Decoder::new(map), |d| {
+                Ok((d.u32()?, d.u64()?).0)
+            });
+            assert!(read.is_err(), "{map:02x?}");
+            let read = ledger_json::map(&mut minicbor::Decoder::new(map), |d| {
+                Ok((d.u32()?, d.u64()?))
+            });
+            assert!(read.is_err(), "{map:02x?}");
+        }
+    }
+
+    /// `{[1, [type, credential]]: {pool: 5}}`, the hashes of a length to choose.
+    #[test]
+    fn non_myopic_rewards_have_hashes_of_28_bytes() {
+        for kind in [0u8, 1] {
+            let reply = |credential: usize, pool: usize| {
+                let mut raw = vec![0x82, 0x04, 0x81, 0xa1, 0x82, 0x01, 0x82, kind];
+                for (byte, len) in [(0x11, credential), (0x22, pool)] {
+                    raw.extend([0x58, len as u8]);
+                    raw.extend(vec![byte; len]);
+                    if byte == 0x11 {
+                        raw.push(0xa1);
+                    }
+                }
+                raw.push(0x05);
+                raw
+            };
+            let prefix = ["", "script-"][usize::from(kind)];
+            assert_eq!(
+                parse_non_myopic_rewards(&reply(28, 28)).unwrap(),
+                vec![(
+                    format!("{prefix}{}", "11".repeat(28)),
+                    vec![("22".repeat(28), 5)]
+                )]
+            );
+            for (credential, pool) in [(27, 28), (29, 28), (28, 27), (28, 32)] {
+                assert!(
+                    parse_non_myopic_rewards(&reply(credential, pool)).is_err(),
+                    "{credential} {pool}"
+                );
+            }
+        }
     }
 
     // ── Seq / Set readers above lengthThreshold ──────────────────────────────
@@ -5086,75 +4369,28 @@ mod tests {
 
     const SEQ_SIZES: [usize; 5] = [0, 1, 23, 24, 300];
 
-    fn tx_hash_n(i: usize) -> Vec<u8> {
-        let mut h = vec![0x42u8; 32];
-        h[0] = (i >> 8) as u8;
-        h[1] = i as u8;
-        h
-    }
-
-    /// `GovActionId` = `[bstr(32), uint]`.
-    fn gov_action_id_cbor(i: usize) -> Vec<u8> {
-        let mut v = vec![0x82, 0x58, 0x20];
-        v.extend(tx_hash_n(i));
-        v.push(0x00);
-        v
-    }
-
-    /// `GovActionState` = `array(7)` with the id first; the other six fields
-    /// are opaque to `query ratify-state`.
-    fn gov_action_state_cbor(i: usize) -> Vec<u8> {
-        let mut v = vec![0x87];
-        v.extend(gov_action_id_cbor(i));
-        v.extend([0xa0, 0xa0, 0xa0, 0x80, 0x00, 0x00]);
-        v
-    }
-
-    /// `MsgResult [4, [RatifyState]]` with `rsExpired` as `encodeSet` writes it.
-    fn ratify_reply(enacted: usize, expired: usize, delayed: bool) -> Vec<u8> {
-        let mut out = vec![0x82, 0x04, 0x81, 0x84];
-        out.push(0x80); // EnactState: opaque to the CLI
-        out.extend(framed(
-            &(0..enacted).map(gov_action_state_cbor).collect::<Vec<_>>(),
-        ));
-        out.extend([0xd9, 0x01, 0x02]);
-        out.extend(framed(
-            &(0..expired).map(gov_action_id_cbor).collect::<Vec<_>>(),
-        ));
-        out.push(if delayed { 0xf5 } else { 0xf4 });
-        out
-    }
-
+    /// Below protocol version 9 `encodeSet` writes no tag 258.
     #[test]
-    fn ratify_state_reply_parses_at_every_size() {
+    fn a_set_is_read_at_every_size_with_and_without_its_tag() {
         for n in SEQ_SIZES {
-            let reply = ratify_reply(n, n, true);
-            let (enacted, expired, delayed) = parse_ratify_state(&reply)
-                .unwrap_or_else(|e| panic!("RatifyState with {n} enacted/expired: {e}"));
-            let want = |i: usize| format!("{}#0", hex::encode(tx_hash_n(i)));
-            assert_eq!(enacted, (0..n).map(want).collect::<Vec<_>>(), "{n} enacted");
-            assert_eq!(expired, (0..n).map(want).collect::<Vec<_>>(), "{n} expired");
-            assert!(delayed, "{n}: delayed flag");
+            let members: Vec<u16> = (0..n as u16).map(|i| 1000 + i).collect();
+            let elements: Vec<Vec<u8>> = members
+                .iter()
+                .map(|i| [&[0x19][..], &i.to_be_bytes()].concat())
+                .collect();
+            let elements = framed(&elements);
+            for tag in [&[][..], &[0xd9, 0x01, 0x02]] {
+                let reply = [&[0x82, 0x04, 0x81][..], tag, &elements].concat();
+                let read = ledger_json::whole(enter_msg_result(&reply).unwrap(), |d| {
+                    ledger_json::set(d, |d| Ok(d.u16()?))
+                });
+                assert_eq!(read.unwrap(), members);
+            }
         }
-    }
-
-    #[test]
-    fn ratify_state_without_set_tag_and_with_delayed_false_parses() {
-        // `encodeSet` at 2 <= PV < 9 omits tag 258; keep reading it.
-        let mut reply = vec![0x82, 0x04, 0x81, 0x84, 0x80, 0x80];
-        reply.extend(framed(&[gov_action_id_cbor(7)]));
-        reply.push(0xf4);
-        let (enacted, expired, delayed) = parse_ratify_state(&reply).unwrap();
-        assert!(enacted.is_empty());
-        assert_eq!(expired.len(), 1);
-        assert!(!delayed);
-    }
-
-    #[test]
-    fn ratify_state_refuses_a_wrong_shape() {
-        // array(3), not array(4): an error, not an empty "Ratification State".
-        let reply = [0x82, 0x04, 0x81, 0x83, 0x80, 0x80, 0x80];
-        assert!(parse_ratify_state(&reply).is_err());
+        for twice in [&[0x82u8, 7, 7][..], &[0x9f, 7, 8, 7, 0xff]] {
+            let mut d = minicbor::Decoder::new(twice);
+            assert!(ledger_json::set(&mut d, |d| Ok(d.u64()?)).is_err());
+        }
     }
 
     /// `PoolParams` = `array(9)`, relays being a `StrictSeq` of `MultiHostName`.
@@ -5182,25 +4418,9 @@ mod tests {
         v
     }
 
-    #[test]
-    fn pool_params_relays_decode_at_every_size() {
-        for n in SEQ_SIZES {
-            let cbor = pool_params_cbor(n);
-            let mut dec = minicbor::Decoder::new(&cbor);
-            let json = decode_pool_params_json(&mut dec);
-            assert_eq!(
-                json["relays"].as_array().map(Vec::len),
-                Some(n),
-                "{n} relays"
-            );
-            assert_eq!(dec.position(), cbor.len(), "{n} relays: fully consumed");
-            assert_eq!(json["metadata"], serde_json::Value::Null, "{n} relays");
-        }
-    }
-
     /// `MsgResult` for `GetPoolState`: the HFC `array(1)` success wrapper around
     /// `QueryPoolStateResult = array(4)` of four `encodeMap` maps, each indefinite above 23.
-    fn pool_state_reply(pools: usize) -> Vec<u8> {
+    fn pool_state_reply(pools: usize, relays: usize) -> Vec<u8> {
         fn key(i: usize) -> Vec<u8> {
             let mut k = vec![0x58, 0x1c];
             k.extend([0u8; 26]);
@@ -5223,7 +4443,7 @@ mod tests {
         v.extend(map_open(pools));
         for i in 0..pools {
             v.extend(key(i));
-            v.extend(pool_params_cbor(1));
+            v.extend(pool_params_cbor(relays));
         }
         map_close(pools, &mut v);
         v.push(0xa0); // futurePoolParams: empty
@@ -5244,64 +4464,23 @@ mod tests {
     }
 
     #[test]
-    fn pool_state_reply_decodes_at_every_size() {
-        for n in SEQ_SIZES {
-            let json: serde_json::Value =
-                serde_json::from_str(&render_pool_state(&pool_state_reply(n)).unwrap()).unwrap();
-            for field in ["poolParams", "retiring", "deposits"] {
-                assert_eq!(
-                    json[field].as_object().map(|m| m.len()),
-                    Some(n),
-                    "{n} {field}"
-                );
-            }
-            assert_eq!(
-                json["futurePoolParams"].as_object().map(|m| m.len()),
-                Some(0)
-            );
-            for (_, p) in json["deposits"].as_object().unwrap() {
-                assert_eq!(*p, 500_000_000u64, "{n} deposit");
+    fn a_pool_state_reply_is_read_at_every_size() {
+        for (pools, relays) in SEQ_SIZES.into_iter().flat_map(|n| [(n, 1), (1, n)]) {
+            let raw = pool_state_reply(pools, relays);
+            let state = ledger_json::whole(enter_msg_result(&raw).unwrap(), pool_state::pool_state)
+                .unwrap_or_else(|e| panic!("{pools} pools, {relays} relays: {e}"));
+            let state: serde_json::Value =
+                serde_json::from_str(&ledger_json::pretty(&state)).unwrap();
+            let state = state.as_object().unwrap();
+            assert_eq!(state.len(), pools);
+            for (i, pool) in state.values().enumerate() {
+                let params = &pool["poolParams"];
+                assert_eq!(params["spsRelays"].as_array().unwrap().len(), relays);
+                assert_eq!(params["spsDeposit"], 500_000_000u64);
+                assert_eq!(pool["retiring"], 0x20 + i as u64 % 8);
+                assert_eq!(pool["futurePoolParams"], serde_json::Value::Null);
             }
         }
-    }
-
-    /// The bytes `dugite-node` answers `GetPoolState` (`Nothing`) with for two pools carrying every
-    /// relay form, `null` ports and addresses included (`dugite-node`'s
-    /// `test_pool_state_all_pools_reply_bytes` pins them). A relay with a `null` port used to make
-    /// the decoder swallow the DNS name after it and every later field, so the CLI failed on a
-    /// real preprod pool set with "end of input bytes".
-    const POOL_STATE_NODE_REPLY: &str = "82048184a2581c0101010101010101010101010101010101010101010101010101010189581c01010101010101010101010101010101010101010101010101010101582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f6500909090909090909090909090909090982781868747470733a2f2f782e6578616d706c652f6d2e6a736f6e58200303030303030303030303030303030303030303030303030303030303030303581c0202020202020202020202020202020202020202020202020202020289581c02020202020202020202020202020202020202020202020202020202582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f65009090909090909090909090909090909f6a0a0a2581c010101010101010101010101010101010101010101010101010101011a1dcd6500581c020202020202020202020202020202020202020202020202020202021a1dcd6500";
-
-    #[test]
-    fn pool_state_reply_from_the_node_decodes() {
-        let raw = hex::decode(POOL_STATE_NODE_REPLY).unwrap();
-        let json: serde_json::Value =
-            serde_json::from_str(&render_pool_state(&raw).unwrap()).unwrap();
-        let pools = json["poolParams"].as_object().unwrap();
-        assert_eq!(pools.len(), 2);
-        for (id, pool) in pools {
-            assert_eq!(
-                pool["relays"],
-                serde_json::json!([
-                    {"type": "single-host-addr", "port": 3001, "ipv4": "1.2.3.4"},
-                    {"type": "single-host-name", "port": null, "dnsName": "relay.example.com"},
-                    {"type": "multi-host-name", "dnsName": "m.example.com"},
-                    {"type": "single-host-addr", "port": null, "ipv4": null},
-                ]),
-                "{id}"
-            );
-            assert_eq!(pool["owners"].as_array().map(Vec::len), Some(1), "{id}");
-            assert_eq!(pool["pledge"], 1_000_000, "{id}");
-        }
-        assert_eq!(
-            pools[&"01".repeat(28)]["metadata"],
-            serde_json::json!({"url": "https://x.example/m.json", "hash": "03".repeat(32)})
-        );
-        assert_eq!(pools[&"02".repeat(28)]["metadata"], serde_json::Value::Null);
-        assert_eq!(json["futurePoolParams"], serde_json::json!({}));
-        assert_eq!(json["retiring"], serde_json::json!({}));
-        assert_eq!(json["deposits"].as_object().map(|m| m.len()), Some(2));
-        assert_eq!(json["deposits"][&"01".repeat(28)], 500_000_000u64);
     }
 
     // ── stake-distribution / slot-number helpers ─────────────────────────────
@@ -5352,6 +4531,20 @@ mod tests {
         assert_eq!((h[1].start_slot, h[1].end_slot), (1000, Some(1100)));
         assert_eq!((h[0].epoch_size, h[0].slot_length_ms), (100, 7000));
         assert_eq!(h[1].start_time_pico, 0x0018_de76_816d_8000);
+        assert!(parse_era_history(&[&raw[..], &[0x00]].concat()).is_err());
+
+        // The first start time as a bignum: tag 2 is positive, 3 negative, 24 no number.
+        assert_eq!(raw[2..7], [0x9f, 0x83, 0x84, 0x00, 0x00]);
+        for (tag, taken) in [
+            (&[0xc2][..], true),
+            (&[0xc3], false),
+            (&[0xd8, 0x18], false),
+        ] {
+            let history = [&raw[..5], tag, &[0x41, 0x09], &raw[6..]].concat();
+            let read = parse_era_history(&history);
+            assert_eq!(read.is_ok(), taken, "{tag:02x?}");
+            assert!(read.map_or(true, |h| h[0].start_time_pico == 9));
+        }
 
         // The legacy array(3) bounds (no trailing field), one era.
         let mut legacy = vec![0x82, 0x04];
