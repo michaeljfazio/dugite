@@ -532,9 +532,8 @@ async fn a_report_read_late_counts_no_second_failure() {
 #[test]
 fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
     use dugite_network::error::{BearerError, MuxError, ProtocolError};
-    let refused = ProtocolError::CborDecode {
-        protocol: "LocalStateQuery",
-        reason: "query dispatch: GetUTxOByAddress: result too large".to_string(),
+    let refused = ProtocolError::QueryRefused {
+        reason: "GetUTxOByAddress: result too large".to_string(),
     };
     assert!(super::ended_by_this_node(&refused));
     assert!(super::ended_by_this_node(&ProtocolError::StateViolation {
@@ -623,13 +622,20 @@ fn the_local_close_warning_is_given_once_a_minute_with_a_count() {
 #[test]
 fn the_kind_of_a_local_close_is_the_errors_variant() {
     use dugite_network::error::{MuxError, ProtocolError};
-    let refused = |reason: &str| ProtocolError::CborDecode {
-        protocol: "LocalStateQuery",
+    let refused = |reason: &str| ProtocolError::QueryRefused {
         reason: reason.to_string(),
     };
     assert_eq!(
         super::protocol_error_kind(&refused("one")),
         super::protocol_error_kind(&refused("another"))
+    );
+    // A query that did not decode is another kind than one that was refused.
+    assert_ne!(
+        super::protocol_error_kind(&refused("one")),
+        super::protocol_error_kind(&ProtocolError::CborDecode {
+            protocol: "LocalStateQuery",
+            reason: "one".to_string(),
+        })
     );
     let violation = ProtocolError::StateViolation {
         protocol: "LocalStateQuery",

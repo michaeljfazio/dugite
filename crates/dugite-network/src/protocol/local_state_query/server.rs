@@ -20,6 +20,38 @@ use super::{
     TAG_REACQUIRE_VOLATILE, TAG_RELEASE, TAG_RESULT,
 };
 
+/// How a [`QueryHandler`] says, in the `String` of its `Err`, that it understood the
+/// query and does not answer it: the reason starts with this. Any other `Err` is a query
+/// that could not be decoded. Use [`refused_query`] to make one.
+///
+/// A marker in the text and not a type of its own, because the handler's errors are
+/// strings from end to end; it is read in one place, [`query_failure`].
+pub const REFUSED_QUERY: &str = "refused: ";
+
+/// The `Err` of a [`QueryHandler`] for a query it understood and does not answer.
+/// `reason` names the query, why, and what the user can do.
+pub fn refused_query(reason: impl std::fmt::Display) -> String {
+    format!("{REFUSED_QUERY}{reason}")
+}
+
+/// The reason of a refusal made by [`refused_query`], or `None` for any other error.
+pub fn refusal_reason(error: &str) -> Option<&str> {
+    error.strip_prefix(REFUSED_QUERY)
+}
+
+/// The protocol error for a handler's `Err`: a refused query, or one that did not decode.
+fn query_failure(error: String) -> ProtocolError {
+    match refusal_reason(&error) {
+        Some(reason) => ProtocolError::QueryRefused {
+            reason: reason.to_string(),
+        },
+        None => ProtocolError::CborDecode {
+            protocol: "LocalStateQuery",
+            reason: format!("query dispatch: {error}"),
+        },
+    }
+}
+
 /// Trait for handling LocalStateQuery queries.
 ///
 /// Implemented by the node integration layer, which has access to the ledger state.
@@ -264,10 +296,7 @@ impl LocalStateQueryServer {
                     let result_cbor = handler
                         .run_query(acquired_handle, query_cbor)
                         .await
-                        .map_err(|e| ProtocolError::CborDecode {
-                            protocol: "LocalStateQuery",
-                            reason: format!("query dispatch: {e}"),
-                        })?;
+                        .map_err(query_failure)?;
 
                     // MsgResult = [4, result]: `0x82`, the tag (one byte, below 24), then
                     // the handler's bytes. The two bytes go in front of the handler's own
@@ -494,6 +523,32 @@ mod tests {
         }
     }
 
+    /// A handler's refusal ends the protocol as a refused query, with the handler's
+    /// reason and its number; an error without the marker stays a decode error.
+    #[test]
+    fn a_handlers_refusal_is_not_reported_as_a_decode_error() {
+        let refused = query_failure(refused_query(
+            "GetUTxOByAddress: result too large (more than 500000 entries)",
+        ));
+        assert!(
+            matches!(refused, ProtocolError::QueryRefused { .. }),
+            "{refused:?}"
+        );
+        // All of the text: the reason is there once, without the marker of the handler.
+        assert_eq!(
+            refused.to_string(),
+            "LocalStateQuery: query refused: GetUTxOByAddress: result too large (more than \
+             500000 entries)"
+        );
+
+        let undecodable = query_failure("Query: not an array: end of input".to_string());
+        assert!(
+            matches!(undecodable, ProtocolError::CborDecode { .. }),
+            "{undecodable:?}"
+        );
+        assert!(undecodable.to_string().contains("CBOR decode error"));
+    }
+
     fn make_test_channel() -> (
         MuxChannel,
         mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>,
@@ -628,6 +683,102 @@ mod tests {
             .unwrap();
         ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
         handle.await.unwrap().unwrap();
+    }
+
+    /// A handler whose every query fails: with a refusal, or with a query it cannot read.
+    struct FailingHandler {
+        refuses: bool,
+    }
+
+    impl QueryHandler for FailingHandler {
+        type Acquired = ();
+
+        fn acquire(&self, _target: &AcquireTarget) -> Result<(), AcquireFailure> {
+            Ok(())
+        }
+
+        fn handle_query(&self, _acquired: &(), _query_cbor: &[u8]) -> Result<Vec<u8>, String> {
+            if self.refuses {
+                Err(refused_query(
+                    "GetUTxOByAddress: result too large (more than 500000 entries); \
+                     narrow the set of addresses",
+                ))
+            } else {
+                Err("Query: tag is not a word8: unexpected type".to_string())
+            }
+        }
+
+        fn handle_block_query(
+            &self,
+            _acquired: &(),
+            _tag: u64,
+            _query_cbor: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            Err("not used".to_string())
+        }
+
+        fn handle_query_anytime(
+            &self,
+            _acquired: &(),
+            _query_cbor: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            Err("not used".to_string())
+        }
+
+        fn handle_query_hard_fork(
+            &self,
+            _acquired: &(),
+            _query_cbor: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            Err("not used".to_string())
+        }
+    }
+
+    /// The error the server ends with after an acquire and one query to `handler`.
+    async fn end_of_a_failed_query(handler: FailingHandler) -> ProtocolError {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let handle =
+            tokio::spawn(async move { LocalStateQueryServer::run(&mut channel, &handler).await });
+        ingress_tx
+            .send(Bytes::from(encode_acquire_volatile()))
+            .await
+            .unwrap();
+        let _ = egress_rx.recv().await.unwrap(); // MsgAcquired
+        ingress_tx
+            .send(Bytes::from(encode_block_query(6)))
+            .await
+            .unwrap();
+        handle
+            .await
+            .unwrap()
+            .expect_err("a query without an answer ends the protocol")
+    }
+
+    /// Through the server: a query its handler refuses ends the protocol as a refused
+    /// query, with the handler's reason and no word of decoding. One the handler cannot
+    /// read ends it as a decode error, as before.
+    #[tokio::test]
+    async fn a_refused_query_ends_the_protocol_as_refused_and_a_bad_one_as_undecodable() {
+        let refused = end_of_a_failed_query(FailingHandler { refuses: true }).await;
+        assert!(
+            matches!(refused, ProtocolError::QueryRefused { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "LocalStateQuery: query refused: GetUTxOByAddress: result too large \
+             (more than 500000 entries); narrow the set of addresses"
+        );
+
+        let undecodable = end_of_a_failed_query(FailingHandler { refuses: false }).await;
+        assert!(
+            matches!(undecodable, ProtocolError::CborDecode { .. }),
+            "{undecodable:?}"
+        );
+        assert!(
+            undecodable.to_string().contains("CBOR decode error"),
+            "{undecodable}"
+        );
     }
 
     /// Verify that MsgDone in StIdle (before acquire) causes a clean exit.

@@ -1854,6 +1854,18 @@ pub type MultiAssetSnapshot = Vec<(Vec<u8>, Vec<(Vec<u8>, u64)>)>;
 // These are the canonical definitions — no duplication.
 pub use dugite_network::{UtxoQueryProvider, UtxoSnapshot};
 
+impl QueryResult {
+    /// A query this node understood and does not answer. `reason` names the query, why,
+    /// and what the user can do. It is an [`QueryResult::Error`] whose text carries the
+    /// marker of `dugite_network`'s `refused_query`, so that the server reports a refused
+    /// query and not one that failed to decode.
+    pub(crate) fn refused(reason: impl std::fmt::Display) -> Self {
+        QueryResult::Error(
+            dugite_network::protocol::local_state_query::server::refused_query(reason),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13459,8 +13459,8 @@ fn protocol_error_kind(e: &dugite_network::error::ProtocolError) -> &'static str
     match e {
         ProtocolError::AgencyViolation { .. } => "agency violation",
         ProtocolError::InvalidMessage { .. } => "invalid message",
-        // Also how a query this node refuses reaches the LocalStateQuery server.
-        ProtocolError::CborDecode { .. } => "decode or refused query",
+        ProtocolError::CborDecode { .. } => "decode error",
+        ProtocolError::QueryRefused { .. } => "refused query",
         ProtocolError::StateViolation { .. } => "state violation",
         ProtocolError::Mux(mux) => mux_error_kind(mux),
         _ => "other",
