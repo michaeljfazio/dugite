@@ -1,7 +1,9 @@
+{{- $name := include "dugite-node.fullname" . }}
+{{- $metricsService := include "dugite-node.metricsServiceName" . }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "dugite-node.fullname" . }}
+  name: {{ $name }}
   labels:
     {{- include "dugite-node.labels" . | nindent 4 }}
   {{- with .Values.service.annotations }}
@@ -15,7 +17,7 @@ spec:
       port: {{ .Values.network.port }}
       targetPort: n2n
       protocol: TCP
-    {{- if .Values.metrics.enabled }}
+    {{- if and .Values.metrics.enabled (eq $metricsService $name) }}
     - name: metrics
       port: {{ .Values.metrics.port }}
       targetPort: metrics
@@ -29,3 +31,21 @@ spec:
     {{- end }}
   selector:
     {{- include "dugite-node.selectorLabels" . | nindent 4 }}
+{{- if and .Values.metrics.enabled (ne $metricsService $name) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $metricsService }}
+  labels:
+    {{- include "dugite-node.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "dugite-node.selectorLabels" . | nindent 4 }}
+{{- end }}

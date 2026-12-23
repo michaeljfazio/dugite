@@ -55,7 +55,13 @@ fn helm(network: &str, sets: &[&str], show_only: Option<&str>) -> Option<Result<
         cmd.args(["--show-only", t]);
     }
     for s in sets {
-        cmd.args(["--set", s]);
+        // `--set` has no form for an empty list.
+        let flag = if s.ends_with("=[]") {
+            "--set-json"
+        } else {
+            "--set"
+        };
+        cmd.args([flag, s]);
     }
     let out = cmd.output().unwrap_or_else(|e| {
         panic!("cannot run `helm` ({e}); install it or set DUGITE_SKIP_HELM_TESTS=1")
@@ -323,6 +329,124 @@ fn chart_values_are_written_only_when_set() {
     assert_eq!(c["MinSeverity"], json!("Debug"));
     // The rest of the release's Network section is still there.
     assert_eq!(c["Network"]["ExperimentalProtocolsEnabled"], json!(false));
+}
+
+/// The name, type and port names of every Service in the render.
+fn services(sets: &[&str]) -> Option<Vec<(String, String, Vec<String>)>> {
+    let text = helm("preview", sets, Some("templates/service.yaml"))?.unwrap();
+    let value = |document: &str, key: &str| -> Vec<String> {
+        let lines = document.lines().map(str::trim);
+        lines
+            .filter_map(|l| l.trim_start_matches("- ").strip_prefix(key))
+            .map(|v| v.trim().to_string())
+            .collect()
+    };
+    let documents = text.split("\n---").filter(|d| d.contains("kind: Service"));
+    Some(
+        documents
+            .map(|d| {
+                let mut names = value(d, "name:");
+                (names.remove(0), value(d, "type:").remove(0), names)
+            })
+            .collect(),
+    )
+}
+
+/// A Service that is reachable from outside carries the metrics port only when asked to.
+/// One Service in the cluster always has it, for Prometheus.
+#[test]
+fn a_public_service_does_not_publish_the_metrics_port_unless_asked() {
+    let service = |name: &str, kind: &str, ports: &[&str]| {
+        let ports = ports.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        (name.to_string(), kind.to_string(), ports)
+    };
+    let main = "t-dugite-node";
+    let both = ["n2n", "metrics"];
+    let Some(default) = services(&[]) else {
+        return;
+    };
+    assert_eq!(default, [service(main, "ClusterIP", &both)]);
+    for kind in ["LoadBalancer", "NodePort"] {
+        let set = format!("service.type={kind}");
+        assert_eq!(
+            services(&[&set]).unwrap(),
+            [
+                service(main, kind, &["n2n"]),
+                service("t-dugite-node-metrics", "ClusterIP", &["metrics"])
+            ]
+        );
+        assert_eq!(
+            services(&[&set, "metrics.public=true"]).unwrap(),
+            [service(main, kind, &both)]
+        );
+        assert_eq!(
+            services(&[&set, "metrics.enabled=false"]).unwrap(),
+            [service(main, kind, &["n2n"])]
+        );
+    }
+}
+
+/// The producer's NetworkPolicy names who may connect to the metrics port.
+#[test]
+fn the_producers_metrics_port_is_open_to_a_configurable_source() {
+    let policy = |sets: &[&str]| {
+        let sets = [&["role=producer"], sets].concat();
+        let text = helm("preview", &sets, Some("templates/networkpolicy.yaml"))?.unwrap();
+        // The rule with the metrics port, without white space.
+        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let rules = compact.split("- from:").map(|r| r.trim().to_string());
+        Some(rules.filter(|r| r.contains("12796")).collect::<Vec<_>>())
+    };
+    let ports = "ports: - port: 12796 protocol: TCP";
+    let Some(default) = policy(&[]) else {
+        return;
+    };
+    assert_eq!(default.len(), 1);
+    let expected = format!("- namespaceSelector: {{}} {ports}");
+    assert!(default[0].starts_with(&expected), "{default:?}");
+    let set = policy(&["networkPolicy.metricsFrom[0].ipBlock.cidr=10.1.0.0/16"]).unwrap();
+    let expected = format!("- ipBlock: cidr: 10.1.0.0/16 {ports}");
+    assert!(set.len() == 1 && set[0].starts_with(&expected), "{set:?}");
+    // Not a rule without a source, which would admit everyone.
+    let none = policy(&["networkPolicy.metricsFrom=[]"]).unwrap();
+    assert!(none.is_empty(), "{none:?}");
+    // As after `helm upgrade --reuse-values` from a chart that did not have the value.
+    assert_eq!(
+        policy(&["networkPolicy.metricsFrom=null"]).unwrap(),
+        default
+    );
+}
+
+/// The kubelet connects to the pod's address, so the node must not listen on loopback,
+/// its own default and the address in the release's config.
+#[test]
+fn the_metrics_server_listens_where_the_probes_reach_it() {
+    let deployment = |sets: &[&str]| {
+        let text = helm("preview", sets, Some("templates/deployment.yaml"))?;
+        Some(text.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")))
+    };
+    let Some(default) = deployment(&[]) else {
+        return;
+    };
+    let default = default.unwrap();
+    let host = "- name: DUGITE_METRICS_HOST value:";
+    assert!(
+        default.contains(&format!("{host} \"0.0.0.0\"")),
+        "{default}"
+    );
+    assert!(default.contains("livenessProbe: "), "{default}");
+    // As after `helm upgrade --reuse-values` from a chart that did not have the value.
+    let unset = deployment(&["metrics.host=null"]).unwrap();
+    assert_eq!(unset.unwrap(), default);
+
+    for loopback in ["127.0.0.1", "localhost", "::1"] {
+        let set = format!("metrics.host={loopback}");
+        let refused = deployment(&[&set]).unwrap().unwrap_err();
+        assert!(refused.contains("probes cannot reach"), "{refused}");
+        let no_probes = [&set, "livenessProbe=null", "readinessProbe=null"];
+        let text = deployment(&no_probes).unwrap().unwrap();
+        assert!(text.contains(&format!("{host} \"{loopback}\"")), "{text}");
+    }
 }
 
 /// The opt-out works on a developer machine and is refused under CI.

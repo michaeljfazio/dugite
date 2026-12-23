@@ -88,3 +88,15 @@ Topology file name for network
 {{- define "dugite-node.topologyFile" -}}
 {{- printf "%s-topology.json" .Values.network.name }}
 {{- end }}
+
+{{/*
+Name of the Service that carries the metrics port: the chart's own, unless that is
+reachable from outside of the cluster.
+*/}}
+{{- define "dugite-node.metricsServiceName" -}}
+{{- if or (eq .Values.service.type "ClusterIP") .Values.metrics.public }}
+{{- include "dugite-node.fullname" . }}
+{{- else }}
+{{- printf "%s-metrics" (include "dugite-node.fullname" . | trunc 55 | trimSuffix "-") }}
+{{- end }}
+{{- end }}

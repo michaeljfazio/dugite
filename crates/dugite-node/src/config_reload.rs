@@ -189,6 +189,10 @@ pub fn reload_partition(old: &NodeConfig, new: &NodeConfig) -> ReloadPlan {
     check_restart_required!(conway_genesis_hash);
     check_restart_required!(dijkstra_genesis_hash);
     check_restart_required!(metrics_port);
+    check_restart_required!(metrics_host);
+    if old.trace_options.prometheus_host() != new.trace_options.prometheus_host() {
+        plan.ignored.push("trace_options");
+    }
     check_restart_required!(turn_on_log_metrics);
     check_restart_required!(diffusion_mode);
     check_restart_required!(experimental_hard_forks_enabled);
@@ -396,6 +400,18 @@ mod tests {
             "applied = {:?}",
             plan.applied
         );
+    }
+
+    #[test]
+    fn a_changed_metrics_host_requires_a_restart() {
+        let old = default_config();
+        let mut new = default_config();
+        new.metrics_host = Some("0.0.0.0".into());
+        assert_eq!(reload_partition(&old, &new).ignored, ["metrics_host"]);
+        let mut new = default_config();
+        new.trace_options.root =
+            serde_json::json!({ "backends": ["PrometheusSimple 0.0.0.0 12798"] });
+        assert_eq!(reload_partition(&old, &new).ignored, ["trace_options"]);
     }
 
     #[test]

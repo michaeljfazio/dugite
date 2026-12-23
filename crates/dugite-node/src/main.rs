@@ -211,6 +211,15 @@ struct RunArgs {
     #[arg(long)]
     metrics_port: Option<u16>,
 
+    /// The address the metrics server listens on.
+    ///
+    /// 0.0.0.0 lets other hosts connect, for a Prometheus or a health probe that
+    /// runs elsewhere. Before the values in the config file (`MetricsHost`, or the
+    /// host of cardano-node's `PrometheusSimple` backend) comes the environment
+    /// variable DUGITE_METRICS_HOST. The default is 127.0.0.1.
+    #[arg(long, value_name = "ADDRESS")]
+    metrics_host: Option<String>,
+
     /// Disable the Prometheus metrics server entirely.
     ///
     /// Equivalent to `--metrics-port 0`. Takes precedence over `--metrics-port`
@@ -2712,6 +2721,11 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         node_config.turn_on_log_metrics,
         node_config.metrics_port,
     );
+    let metrics_host = config::resolve_metrics_host(
+        args.metrics_host.as_deref(),
+        std::env::var("DUGITE_METRICS_HOST").ok().as_deref(),
+        &node_config,
+    );
 
     // Resolve effective UTxO RPC config (#672 M1.A). See
     // config::resolve_rpc for the precedence table.
@@ -2755,7 +2769,17 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // `Network` key.
     info!(host = %args.host_addr, port = args.port, "Listen");
     if effective_metrics_port > 0 {
-        info!(port = effective_metrics_port, "Metrics");
+        let (host, port) = (&metrics_host, effective_metrics_port);
+        if config::is_loopback(host) {
+            info!(
+                %host,
+                port,
+                "Metrics, for this host only. A Prometheus or health probe on another host, or \
+                 outside of the container, needs another --metrics-host"
+            );
+        } else {
+            info!(%host, port, "Metrics");
+        }
     } else {
         info!("Metrics disabled");
     }
@@ -2844,6 +2868,7 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         shelley_operational_certificate: args.shelley_operational_certificate,
         _shelley_cold_key: args.shelley_cold_key,
         rpc_config,
+        metrics_host,
         metrics_port: effective_metrics_port,
         require_metrics: args.require_metrics,
         compat_metrics: args.compat_metrics,
