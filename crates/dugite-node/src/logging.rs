@@ -311,6 +311,8 @@ pub fn start_log_cleanup_task(log_dir: std::path::PathBuf, retention_days: u64) 
     if retention_days == 0 {
         return;
     }
+    // Not linked to the node: old log files that stay do not make it wrong, and
+    // a sweep that panics is one blocking task; the next one runs in 24 hours.
     tokio::spawn(async move {
         // 24h between sweeps; files are pruned by mtime, so the exact phase
         // does not matter.

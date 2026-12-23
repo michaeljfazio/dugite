@@ -252,6 +252,31 @@ running, re-import with `dugite-node mithril-import` or replay from genesis:
   `LSM flush failed during snapshot` (`dugite_utxo_flush_failed_total` above 0)
 - `Chunk-file replay task panicked`
 
+### A task of the node panicked or ended
+
+**Log:**
+
+```
+TASK HALT: the task 'block runner' panicked: ... The node cannot run without it. Shutting down.
+```
+
+One of the node's long-running tasks died. The node shuts down with exit code 1,
+which is also what cardano-node ends with on every such failure, so that systemd (`Restart=on-failure` in the
+units in `deploy/`) starts it again. Going on would mean, for this task, that it
+never follows the chain again.
+
+The node writes no ledger snapshot after this, and it does not flush a ChainDB that
+the task was changing when it panicked (`a task panicked while it changed the
+ChainDB`). The next start applies the blocks since the last periodic snapshot again.
+
+This is a defect in dugite. Please report it with the `PANIC` line and the log
+before it. If the node stops the same way after every start, re-create the
+database as for an inconsistent chunk, above.
+
+A panic in the task of one connection closes that connection only. If the
+[UTxO RPC server](../running/utxo-rpc.md) fails, the node goes on without it, logs
+an error and counts it in `dugite_rpc_server_failed_total`.
+
 ### Ledger tip is below the ImmutableDB tip
 
 **Log (WARN, at startup after replay):**

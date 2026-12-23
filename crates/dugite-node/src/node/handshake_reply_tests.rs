@@ -23,13 +23,13 @@ pub(super) const MAGIC: u32 = 764_824_073;
 
 /// The first bytes of a reply: `MsgAcceptVersion`, `MsgRefuse` with each of its
 /// three reasons, `MsgQueryReply`.
-const ACCEPT: &[u8] = &[0x83, 0x01];
+pub(super) const ACCEPT: &[u8] = &[0x83, 0x01];
 const REFUSE_VERSION_MISMATCH: &[u8] = &[0x82, 0x02, 0x82, 0x00];
 const REFUSE_DECODE_ERROR: &[u8] = &[0x82, 0x02, 0x83, 0x01];
 const REFUSE_REFUSED: &[u8] = &[0x82, 0x02, 0x83, 0x02];
 const QUERY_REPLY: &[u8] = &[0x82, 0x03];
 
-const HANDSHAKE: u16 = 0;
+pub(super) const HANDSHAKE: u16 = 0;
 const CHAINSYNC: u16 = 2;
 const LOCAL_TX_MONITOR: u16 = 9;
 
@@ -40,7 +40,7 @@ pub(super) fn n2n_data(magic: u32, query: bool) -> Vec<u8> {
     data
 }
 
-fn n2c_data(magic: u32, query: bool) -> Vec<u8> {
+pub(super) fn n2c_data(magic: u32, query: bool) -> Vec<u8> {
     let mut data = vec![0x82, 0x1a];
     data.extend(magic.to_be_bytes());
     data.push(if query { 0xf5 } else { 0xf4 });
@@ -68,7 +68,7 @@ pub(super) fn frame(protocol: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Send `message` as the initiator.
-async fn send<S: AsyncWrite + Unpin>(stream: &mut S, protocol: u16, message: &[u8]) {
+pub(super) async fn send<S: AsyncWrite + Unpin>(stream: &mut S, protocol: u16, message: &[u8]) {
     for payload in message.chunks(12_288) {
         let frame = frame(protocol, payload);
         stream.write_all(&frame).await.expect("an open connection");
@@ -76,7 +76,7 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, protocol: u16, message: &[u
 }
 
 /// The payload of the next frame, or the error that ended the connection.
-async fn receive<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
+pub(super) async fn receive<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
     let read = async {
         let mut header = [0; 8];
         stream.read_exact(&mut header).await?;
@@ -90,7 +90,7 @@ async fn receive<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8
 }
 
 #[track_caller]
-fn assert_reply(reply: std::io::Result<Vec<u8>>, expected: &[u8]) {
+pub(super) fn assert_reply(reply: std::io::Result<Vec<u8>>, expected: &[u8]) {
     let reply = reply.expect("a reply before the close");
     assert!(reply.starts_with(expected), "{reply:02x?}");
 }
@@ -287,6 +287,28 @@ fn free_addr() -> SocketAddr {
     }
 }
 
+/// A node with no configured peers, before `Node::run`.
+pub(super) async fn node_without_peers(
+    configure: impl FnOnce(&mut NodeConfig),
+) -> (Harness, Target) {
+    let mut h = Harness::new(PV).await;
+    let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+    let path = h.dir.path().join("topology.json");
+    std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).unwrap();
+    h.node.topology = Topology::load(&path).unwrap();
+    h.node.topology_path = path;
+    let (clock, _) = counted_clock(&h, tip + 1, 50).await;
+    h.node.slot_clock_now_for_test = Some(clock);
+    h.node.listen_addr = free_addr();
+    configure(&mut h.node.config);
+    let target = Target {
+        n2n: h.node.listen_addr,
+        magic: h.node.network_magic,
+        socket: h.node.socket_path.clone(),
+    };
+    (h, target)
+}
+
 /// Run a node with no configured peers, and `peers` against it.
 pub(super) fn with_node<F, Fut>(
     name: &'static str,
@@ -297,21 +319,7 @@ pub(super) fn with_node<F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     with_hang_guard(name, move || async move {
-        let mut h = Harness::new(PV).await;
-        let (tip, _) = h.bootstrap(Era::Conway, PV).await;
-        let path = h.dir.path().join("topology.json");
-        std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).unwrap();
-        h.node.topology = Topology::load(&path).unwrap();
-        h.node.topology_path = path;
-        let (clock, _) = counted_clock(&h, tip + 1, 50).await;
-        h.node.slot_clock_now_for_test = Some(clock);
-        h.node.listen_addr = free_addr();
-        configure(&mut h.node.config);
-        let target = Target {
-            n2n: h.node.listen_addr,
-            magic: h.node.network_magic,
-            socket: h.node.socket_path.clone(),
-        };
+        let (mut h, target) = node_without_peers(configure).await;
         tokio::select! {
             biased;
             r = h.node.run() => panic!("Node::run returned: {r:?}"),
@@ -321,7 +329,7 @@ pub(super) fn with_node<F, Fut>(
 }
 
 /// Repeat `connect` until the node listens.
-async fn once_up<S, Fut>(connect: impl Fn() -> Fut) -> S
+pub(super) async fn once_up<S, Fut>(connect: impl Fn() -> Fut) -> S
 where
     Fut: std::future::Future<Output = std::io::Result<S>>,
 {

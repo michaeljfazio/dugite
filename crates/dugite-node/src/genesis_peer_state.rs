@@ -353,7 +353,11 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut peers = self.registry.peers.write().expect("registry lock");
+        // Dropped as a client unwinds: a second panic would abort the process
+        // before the node can stop in order (see `is_poisoned`).
+        let Ok(mut peers) = self.registry.peers.write() else {
+            return;
+        };
         if peers
             .get(&self.addr)
             .is_some_and(|state| Arc::ptr_eq(state, &self.state))
@@ -390,6 +394,25 @@ impl PeerStateRegistry {
     /// Remove a disconnected peer.
     pub fn deregister(&self, addr: &SocketAddr) {
         self.peers.write().expect("registry lock").remove(addr);
+    }
+
+    /// Whether a client panicked while it changed the state all clients share.
+    /// Every use of it panics from then on, so the node has to stop.
+    pub fn is_poisoned(&self) -> bool {
+        self.peers.is_poisoned()
+    }
+
+    /// A client panics while it changes the shared state. It drops its
+    /// registration as it unwinds.
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(self: &Arc<Self>) {
+        let client = Registration::new(self, "127.0.0.1:1".parse().unwrap());
+        let ended = std::thread::spawn(move || {
+            let client = client;
+            let _peers = client.registry.peers.write();
+            panic!("test: a client");
+        });
+        assert!(ended.join().is_err());
     }
 
     /// Look up a peer's state.

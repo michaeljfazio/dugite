@@ -145,6 +145,14 @@ chart set the address themselves, but the chart no longer publishes the port on 
 [Who can reach it](../running/monitoring.md#who-can-reach-it) and
 [Metrics port exposure](../running/kubernetes.md#metrics-port-exposure).
 
+**A node that stops itself ends within a time limit.** When the node halts, after a
+storage failure for example, and is stuck so that it cannot shut down in order, the
+process now ends after 90 seconds with exit code 1. It already did so after a
+SIGTERM. `DUGITE_SHUTDOWN_DEADLINE_SECS` changes the limit for both. The node now
+also halts when one of its own long-running tasks fails, where it used to run on
+without it. Let your supervisor restart the node after exit code 1. See
+[Troubleshooting](./troubleshooting.md#a-task-of-the-node-panicked-or-ended).
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

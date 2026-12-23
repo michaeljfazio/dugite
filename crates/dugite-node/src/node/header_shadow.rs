@@ -384,6 +384,8 @@ impl HeaderShadow {
         let queue = self.queue.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
             let shared = Arc::clone(&self.shared);
+            // Not linked to the node: the check enforces nothing. Without its thread
+            // every check counts as dropped.
             let started = std::thread::Builder::new()
                 .name("header-check".into())
                 .spawn(move || shared.run(rx.into_iter()));

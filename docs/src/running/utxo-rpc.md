@@ -252,6 +252,13 @@ updated, or vice versa) are caught by code review against the diff.
   raw block CBOR); clients that only need tip metadata can ignore
   the payload.
 
+## When the server fails
+
+If the server stops while the node runs, the node goes on without it, as
+cardano-node does without its own. It logs an error (`the task 'gRPC server' ...
+The node goes on without it`) and counts it in `dugite_rpc_server_failed_total`.
+Restart the node to have UTxO RPC back.
+
 ## See also
 
 * [UTxO RPC spec](https://utxorpc.org)

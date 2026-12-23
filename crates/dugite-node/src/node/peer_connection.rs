@@ -141,15 +141,15 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wrap the handle immediately after `tokio::spawn` and call [`Self::disarm`]
 /// only once the connection is fully established and ownership moves into
 /// `PeerConnection`.
-struct MuxAbortGuard(Option<JoinHandle<Result<(), MuxError>>>);
+pub(crate) struct MuxAbortGuard(Option<JoinHandle<Result<(), MuxError>>>);
 
 impl MuxAbortGuard {
-    fn new(handle: JoinHandle<Result<(), MuxError>>) -> Self {
+    pub(crate) fn new(handle: JoinHandle<Result<(), MuxError>>) -> Self {
         Self(Some(handle))
     }
 
     /// Take the handle back, cancelling the abort-on-drop behaviour.
-    fn disarm(mut self) -> JoinHandle<Result<(), MuxError>> {
+    pub(crate) fn disarm(mut self) -> JoinHandle<Result<(), MuxError>> {
         self.0.take().expect("guard disarmed exactly once")
     }
 }
@@ -158,6 +158,23 @@ impl Drop for MuxAbortGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
+        }
+    }
+}
+
+/// Closes the connection when the task that holds it panics. A responder's
+/// supervisor that is gone would leave the peer with a protocol that never
+/// answers.
+struct CloseOnPanic {
+    cancel: CancellationToken,
+    mux_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CloseOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.cancel.cancel();
+            self.mux_abort.abort();
         }
     }
 }
@@ -1301,7 +1318,12 @@ impl PeerConnection {
         remote_use: Arc<watch::Sender<RemoteUse>>,
     ) -> JoinHandle<()> {
         let mut any_started = remote_use.subscribe();
+        let close_on_panic = CloseOnPanic {
+            cancel: conn_cancel.clone(),
+            mux_abort: mux_abort.clone(),
+        };
         tokio::spawn(async move {
+            let _close_on_panic = close_on_panic;
             let mut channel = initial_channel;
             let mut window_start = Instant::now();
             let mut restarts_in_window: u32 = 0;
@@ -2033,6 +2055,49 @@ mod tests {
             [1, 0, 0, 1, 0],
             "chainsync, blockfetch, txsubmission, keepalive, peersharing"
         );
+    }
+
+    /// A panic in the task of a responder closes the connection, for the peer too.
+    /// Its end does not.
+    #[tokio::test]
+    async fn a_responder_task_that_panics_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, conn) = tokio::join!(
+            PeerConnection::connect(addr, MAGIC, false, false, None, None),
+            async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                PeerConnection::accept(stream, peer, MAGIC, false, false).await
+            }
+        );
+        let (peer, mut conn) = (peer.unwrap(), conn.unwrap());
+        let ends: ServerProtocolTaskFn = Arc::new(|mut channel: MuxChannel, _| {
+            Box::pin(async move {
+                channel.recv().await.unwrap();
+                ServerProtocolOutcome::ClientDone
+            })
+        });
+        let panics: ServerProtocolTaskFn = Arc::new(|_, _| panic!("test: a responder's task"));
+        let waits = counting_responder(&Arc::default());
+        conn.start_server_protocols(ends, panics, waits.clone(), waits.clone(), waits)
+            .unwrap();
+
+        let chainsync = peer.chainsync_client_channel.as_ref().unwrap();
+        chainsync.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        settle().await;
+        assert!(conn.is_alive() && !conn.cancel.is_cancelled());
+
+        let blockfetch = peer.blockfetch_client_channel.as_ref().unwrap();
+        blockfetch.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while conn.is_alive() || peer.is_alive() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the connection stays open");
+        assert!(conn.cancel.is_cancelled());
     }
 
     /// #924: a failed inbound handshake must CLOSE the socket.
