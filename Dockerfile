@@ -15,6 +15,10 @@ WORKDIR /build
 
 COPY . .
 
+# The commit `--version` prints; the context has no .git directory.
+ARG DUGITE_GIT_REV=""
+ENV DUGITE_GIT_REV=$DUGITE_GIT_REV
+
 RUN cargo build --release \
     --bin dugite-node \
     --bin dugite-cli \
