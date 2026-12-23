@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{Checked, HeaderShadow, PeerShadow, WireHeader, HELD};
+use super::header_shadow::{
+    Finding, HeaderShadow, LeftOut, PeerShadow, Unfinished, WireHeader, HELD,
+};
 use super::header_wait::OWN_CHAIN_STALL;
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
@@ -40,22 +42,21 @@ pub(super) fn header_of(wrapped: &[u8]) -> BlockHeader {
     dugite_serialization::decode_wire_wrapped_block_header(wrapped).expect("a header")
 }
 
-/// The next header of a peer that stays. It is judged when this returns.
-pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader<'_>) {
-    let ended = peer
-        .roll_forward(arrived, &CancellationToken::new(), pending())
-        .await;
-    assert_eq!(ended, Checked::Done);
+/// The next header of a peer that stays, and what was found of it.
+pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader<'_>) -> Finding {
+    peer.roll_forward(arrived, &CancellationToken::new(), pending())
+        .await
+        .expect("the check ends")
 }
 
-pub(super) async fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
+pub(super) async fn send(peer: &mut PeerShadow, wrapped: &[u8]) -> Finding {
     let header = header_of(wrapped);
     let arrived = WireHeader {
         tip: HeaderTip::from(&header),
         prev_hash: Some(header.prev_hash),
         wrapped,
     };
-    send_wire(peer, &arrived).await;
+    send_wire(peer, &arrived).await
 }
 
 /// The same header with another signature, and so another hash.
@@ -137,6 +138,72 @@ fn alarms(m: &NodeMetrics) -> (u64, u64, u64) {
         read(&m.header_check_missed_total),
         read(&m.header_check_state_mismatches_total),
     )
+}
+
+/// A header that is followed is counted by what was found of it, each finding by itself.
+#[test]
+fn every_finding_of_a_followed_header_has_its_own_count() {
+    let metrics = NodeMetrics::new();
+    for (n, (finding, _)) in Finding::ALL.into_iter().enumerate() {
+        for _ in 0..=n {
+            metrics.record_chainsync_header_followed(finding);
+        }
+    }
+    let text = metrics.to_prometheus();
+    let labels = [
+        "passed",
+        "refused",
+        "out_of_place",
+        "no_state",
+        "wait",
+        "undecodable",
+        "byron",
+        "older_era",
+    ];
+    for (n, check) in labels.into_iter().enumerate() {
+        let line = format!(
+            "dugite_chainsync_headers_followed_total{{check=\"{check}\"}} {}\n",
+            n + 1
+        );
+        assert!(text.contains(&line), "{line}");
+    }
+}
+
+/// The session is told what was found, and what was not judged is not a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_that_is_not_judged_has_not_passed() {
+    let (h, tip, _) = node().await;
+    let blocks = chain(&h, tip, 2, 3).await;
+    let header = |i: usize| blocks[i].1.as_slice();
+    let not = Finding::LeftOut;
+
+    let mut peer = session(&h, &at(tip));
+    assert_eq!(send(&mut peer, header(0)).await, Finding::Passed);
+    assert_eq!(send(&mut peer, header(2)).await, not(LeftOut::OutOfPlace));
+    // Nothing is known after it.
+    assert_eq!(send(&mut peer, header(1)).await, not(LeftOut::NoState));
+
+    // Accepted before, and accepted again.
+    let mut peer = session(&h, &at(tip));
+    assert_eq!(send(&mut peer, header(0)).await, Finding::Passed);
+    peer.anchor(&at(tip));
+    let forged = sibling(header(0), 1);
+    assert_eq!(send(&mut peer, &forged).await, Finding::Refused);
+
+    let far = signed_block(&h, CONWAY, tip.0 + 1 + 6 * K, 2, tip.1, |_| {}).await;
+    peer.anchor(&at(tip));
+    let found = send(&mut peer, &conway_wire_header(&far)).await;
+    assert_eq!(found, not(LeftOut::Wait));
+
+    peer.anchor(&at(tip));
+    let first = header_of(header(0));
+    let arrived = WireHeader {
+        tip: HeaderTip::from(&first),
+        prev_hash: Some(first.prev_hash),
+        wrapped: &[0x82, 0x09, 0x80],
+    };
+    let found = send_wire(&mut peer, &arrived).await;
+    assert_eq!(found, not(LeftOut::Undecodable));
 }
 
 /// One session after another, with every way a header can go.
@@ -1221,7 +1288,7 @@ async fn a_check_that_does_not_end_is_not_a_pass() {
     let never = CancellationToken::new();
     let panics = || -> u8 { panic!("a defect of ours, wanted by the test") };
     let got = shadow.run(panics, &never, pending()).await;
-    assert_eq!(got, Err(Checked::Failed));
+    assert_eq!(got, Err(Unfinished::Failed));
     assert_eq!(shadow.run(|| 7, &never, pending()).await, Ok(7));
 
     let _held = shadow.permits().acquire_owned().await.unwrap();
@@ -1229,17 +1296,17 @@ async fn a_check_that_does_not_end_is_not_a_pass() {
     let got = shadow.run(|| 7, &never, pending()).await;
     assert_eq!(
         (got, start.elapsed()),
-        (Err(Checked::Stalled), OWN_CHAIN_STALL)
+        (Err(Unfinished::Stalled), OWN_CHAIN_STALL)
     );
     let got = shadow.run(|| 7, &never, async {}).await;
-    assert_eq!(got, Err(Checked::Closed));
+    assert_eq!(got, Err(Unfinished::Closed));
     let cancel = CancellationToken::new();
     let later = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         cancel.cancel();
     };
     let (got, ()) = tokio::join!(shadow.run(|| 7, &cancel, pending()), later);
-    assert_eq!(got, Err(Checked::Cancelled));
+    assert_eq!(got, Err(Unfinished::Cancelled));
 }
 
 /// What the checks cost with 1, 2 and 20 peers that all send the same chain, for
