@@ -22,6 +22,7 @@ mod utxo;
 
 use dugite_primitives::block::Point;
 use dugite_storage::SharedChainDb;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -62,7 +63,15 @@ pub struct QueryHandler {
     /// `ImmutableTip` always succeed and `SpecificPoint` always fails with
     /// `PointNotOnChain` — the safest default.
     chain_db: Option<Arc<SharedChainDb>>,
+    /// A permit for each query that may run at the same time, shared by every handler
+    /// made from this one. See [`Self::set_max_running_queries`].
+    running: Arc<tokio::sync::Semaphore>,
+    /// Set when nobody waits for the answer of this handler's query any more.
+    abandoned: Arc<AtomicBool>,
 }
+
+/// The default of `NodeConfig::max_n2c_connections`.
+const DEFAULT_MAX_RUNNING_QUERIES: usize = 16;
 
 impl QueryHandler {
     /// Construct a `QueryHandler` with the supplied max major protocol version.
@@ -76,7 +85,33 @@ impl QueryHandler {
             utxo_provider: None,
             max_major_prot_ver,
             chain_db: None,
+            running: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_RUNNING_QUERIES)),
+            abandoned: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// How many queries of local clients may run at the same time in the whole node.
+    ///
+    /// The node gives the number of local connections it accepts. A connection has one
+    /// query at a time, so a query only waits when queries are still running whose client
+    /// has left. Those cannot be stopped from outside, and without a bound a client that
+    /// asks, leaves and connects again would pile them up. The queries of
+    /// [`has_constant_cost`] take no permit.
+    ///
+    /// Must be called before the handler is exposed to N2C clients.
+    pub fn set_max_running_queries(&mut self, max: usize) {
+        self.running = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+    }
+
+    /// The permits of [`Self::set_max_running_queries`].
+    pub(crate) fn running(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.running)
+    }
+
+    /// This handler for one query, which may stop early once `abandoned` is set.
+    pub(crate) fn abandoned_by(mut self, abandoned: Arc<AtomicBool>) -> Self {
+        self.abandoned = abandoned;
+        self
     }
 
     /// Wire up the ChainDB reference for `validate_acquire` (C1 fix).
@@ -123,6 +158,8 @@ impl QueryHandler {
             utxo_provider: self.utxo_provider.clone(),
             max_major_prot_ver: self.max_major_prot_ver,
             chain_db: self.chain_db.clone(),
+            running: Arc::clone(&self.running),
+            abandoned: Arc::clone(&self.abandoned),
         }
     }
 
@@ -507,10 +544,14 @@ impl QueryHandler {
                 debug!("Query: GetEpochNo");
                 QueryResult::EpochNo(self.state.epoch.0)
             }
-            2 => protocol::handle_non_myopic_rewards(&self.state, decoder),
+            2 => protocol::handle_non_myopic_rewards_unless(&self.state, decoder, &|| {
+                self.abandoned.load(Ordering::Relaxed)
+            }),
             3 => protocol::handle_current_pparams(&self.state),
             6 => utxo::handle_utxo_by_address(&self.state, &self.utxo_provider, decoder),
-            7 => utxo::handle_utxo_whole(&self.state, &self.utxo_provider),
+            7 => utxo::handle_utxo_whole_unless(&self.state, &self.utxo_provider, &|| {
+                self.abandoned.load(Ordering::Relaxed)
+            }),
             8 => protocol::handle_debug_epoch_state(&self.state),
             9 => self.handle_get_cbor(decoder),
             10 => stake::handle_filtered_delegations(&self.state, decoder),
@@ -606,6 +647,35 @@ impl QueryHandler {
                 QueryResult::Error(format!("Unsupported query: tag {query_tag}"))
             }
         }
+    }
+}
+
+/// Whether the cost of answering this query depends neither on the ledger's size nor on
+/// the query's own: the system start, the tip's block number and point, the era history,
+/// the current era, an era's start, the ledger tip, the epoch and the protocol parameters.
+/// That is what `cardano-cli query tip` asks.
+///
+/// Such a query takes no permit (see [`QueryHandler::set_max_running_queries`]): it is done
+/// in microseconds, so abandoned ones cannot pile up, and it would otherwise wait for as
+/// long as the long queries before it run. Every other query answers `false`, and so does
+/// one that does not decode.
+pub(crate) fn has_constant_cost(query_cbor: &[u8]) -> bool {
+    let mut decoder = minicbor::Decoder::new(query_cbor);
+    // The head of every query level: a definite array's length and its first element.
+    let mut head = || Some((decoder.array().ok()??, decoder.u8().ok()?));
+    match head() {
+        Some((1, 1..=3)) => true,
+        // BlockQuery
+        Some((2, 0)) => match head() {
+            // QueryAnytime, QueryHardFork
+            Some((3, 1) | (2, 2)) => true,
+            // QueryIfCurrent: [era, query]
+            Some((2, 0)) => {
+                matches!(head(), Some((2, _))) && matches!(head(), Some((1, 0 | 1 | 3)))
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 
