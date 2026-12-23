@@ -182,6 +182,17 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 set +e
 zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
 trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
+# 04a and 05a exit 0 when their tx is not included, so the row they record decides.
+setup_cert() {
+    local csv="$ZOO_TMP/setup-cert.csv" row
+    rm -f "$csv"
+    ZOO_SOCKET="$LD_RELAY_SOCK" ZOO_RESULTS_CSV="$csv" bash "./tx-zoo/$1" 2>&1 | tail -2
+    row=$(tail -n 1 "$csv" 2>/dev/null)
+    case "$row" in
+        *,PASS,*|*,SKIP,*,already-registered) ;;
+        *) bad "setup certificate $1 failed: ${row:-no result row}" ;;
+    esac
+}
 
 if [ "$SKIP_SETUP" -eq 0 ]; then
     # ONLY 04a. Running the whole 04-stake category registers wallet-a's stake
@@ -189,13 +200,13 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
     # account non-existent — every proposal here is then rejected with
     # ProposalReturnAccountDoesNotExist, and the round silently measures
     # nothing but the ordinary RUPD.
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/04-stake/04a-stake-register.sh 2>&1 | tail -2
+    setup_cert 04-stake/04a-stake-register.sh
     # A DRep can only vote once REGISTERED on-chain (else VotersDoNotExist), and
     # a CC member can only vote once its hot key is AUTHORISED. Keygen creates
     # the keys; these two put them on the chain. 05h is deliberately NOT run —
     # it resigns cc-1, and the committee is needed for the CC vote.
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/05-governance-certs/05a-drep-register.sh 2>&1 | tail -1
-    ZOO_SOCKET="$LD_RELAY_SOCK" bash ./tx-zoo/05-governance-certs/05g-cc-hot-key-authorization.sh 2>&1 | tail -1
+    setup_cert 05-governance-certs/05a-drep-register.sh
+    setup_cert 05-governance-certs/05g-cc-hot-key-authorization.sh
 
     # ---- GIVE THE DRep ACTUAL VOTING POWER (oracle-verified) ----------------
     #
