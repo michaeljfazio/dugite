@@ -5949,6 +5949,23 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
+                        // Soon after the wait, but not at once: `our_chain.intersects()`
+                        // above takes the lock of the ChainDB. Our chain can change
+                        // meanwhile, and this then finds another one than the wait did.
+                        // It moves counters only; before it decides anything, both have
+                        // to go by the same view of our chain.
+                        shadow.roll_forward(&super::header_shadow::WireHeader {
+                            tip: dugite_ledger::state::header_state::HeaderTip {
+                                slot: dugite_primitives::time::SlotNo(slot),
+                                hash: dugite_primitives::hash::Hash32::from_bytes(hash),
+                                block_no: dugite_primitives::time::BlockNo(header_block_no),
+                            },
+                            prev_hash: Some(dugite_primitives::hash::Hash32::from_bytes(
+                                facts.prev_hash,
+                            )),
+                            wrapped: &header,
+                        });
+
                         // Issue #654 P1.b — eager per-peer header
                         // validation (everything but the VRF, opcert and
                         // KES proofs, see `eager_validate_header`). Defense in depth: this is purely
@@ -5987,18 +6004,6 @@ pub(crate) async fn chainsync_client_task(
                             }
                             drop(chains);
                         }
-
-                        shadow.roll_forward(&super::header_shadow::WireHeader {
-                            tip: dugite_ledger::state::header_state::HeaderTip {
-                                slot: dugite_primitives::time::SlotNo(slot),
-                                hash: dugite_primitives::hash::Hash32::from_bytes(hash),
-                                block_no: dugite_primitives::time::BlockNo(header_block_no),
-                            },
-                            prev_hash: Some(dugite_primitives::hash::Hash32::from_bytes(
-                                facts.prev_hash,
-                            )),
-                            wrapped: &header,
-                        });
 
                         // Update candidate chain state.
                         //
