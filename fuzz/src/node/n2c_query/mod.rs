@@ -12,8 +12,8 @@
 //! dependency broke the build of every target in this workspace, not just the
 //! new ones.
 //!
-//! These two files are self-contained: `types.rs` has no `crate::` references
-//! and `encoding.rs` refers only to `types` and to `crate::ledger_peers`, see there.
+//! These two files are self-contained: they refer only to each other and to the
+//! part of `crate::ledger_peers` that `lib.rs` compiles in.
 
 // Both files are `pub` in dugite-node; only the items a target actually calls
 // are reachable here, so dead_code fires on the rest. An artefact of the

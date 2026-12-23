@@ -32,7 +32,7 @@ use tracing::debug;
 pub use types::{
     CommitteeMemberSnapshot, CommitteeSnapshot, DRepDelegationGroup, DRepKey, DRepSnapshot,
     DRepStakeEntry, EraBound, EraSummary, GenesisConfigSnapshot, GovActionId, GovStateSnapshot,
-    LedgerAccountEntry, LedgerPeerEntry, LedgerStakePoolState, LedgerStateDetail,
+    LedgerAccountEntry, LedgerPeerSnapshotPools, LedgerStakePoolState, LedgerStateDetail,
     MultiAssetSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, PoolParamsSnapshot,
     PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry, ProposalSnapshot,
     ProtocolParamsSnapshot, QueryResult, RelaySnapshot, RewardParamsSnapshot, ShelleyBasedEra,
@@ -638,21 +638,14 @@ impl QueryHandler {
                 QueryResult::FuturePParamsResult(payload)
             }
             34 => {
-                // Tag 34: GetLedgerPeerSnapshot
-                //
-                // Wire shape varies by N2C version (issue #456):
-                //   V19-V22 request: `array(1)[34]`           → V2 response (tag 1)
-                //   V23+    request: `array(2)[34, peerKind]` → V23 response
-                //                    peerKind = 0 (All, tag 3) or 1 (Big, tag 2)
-                //
-                // We detect the V23 path by peeking for an extra `peerKind`
-                // byte left on the decoder by `dispatch_era_query`. If the
-                // decoder is empty, fall back to the legacy V2 response.
-                let peer_kind = decoder.u8().ok();
-                match peer_kind {
-                    Some(0) => stake::handle_ledger_peer_snapshot_v23(&self.state, false),
-                    Some(_) => stake::handle_ledger_peer_snapshot_v23(&self.state, true),
-                    None => stake::handle_ledger_peer_snapshot(&self.state),
+                // Tag 34: GetLedgerPeerSnapshot, `[34, kind]`: 0 for all pools, 1 for
+                // the big ones. `validate_era_query` has refused anything else, `[34]`
+                // too, as cardano-node does.
+                match decoder.u8() {
+                    Ok(kind @ (0 | 1)) => {
+                        stake::handle_ledger_peer_snapshot(&self.state, kind == 1)
+                    }
+                    other => QueryResult::Error(format!("invalid peer kind {other:?}")),
                 }
             }
             35 => {
@@ -944,33 +937,28 @@ mod tests {
         }
     }
 
-    /// Regression for issue #456: tag 34 dispatch must select V2 vs V23
-    /// based on whether the request carries a trailing `peerKind` byte.
-    /// V22 path: empty decoder → legacy `LedgerPeerSnapshot`.
-    /// V23 path: `peerKind=0` → All; `peerKind=1` (or any non-zero) → Big.
+    /// Tag 34 takes the kind of peers: 0 for all, 1 for the big ones. Nothing else is a
+    /// query, also not the tag without a kind.
     #[test]
     fn test_ledger_peer_snapshot_request_routing() {
         let handler = QueryHandler::new(11);
-        // V22 request: no extra byte left on the decoder
-        let empty = [0u8; 0];
-        let mut dec = minicbor::Decoder::new(&empty);
-        match handler.handle_shelley_query(34, &mut dec) {
-            QueryResult::LedgerPeerSnapshot(_) => {}
-            other => panic!("V22 path must return legacy LedgerPeerSnapshot, got {other:?}"),
-        }
-        // V23 request, peerKind=1 (Big)
-        let big_cbor = [0x01u8];
-        let mut dec = minicbor::Decoder::new(&big_cbor);
-        match handler.handle_shelley_query(34, &mut dec) {
-            QueryResult::LedgerPeerSnapshotV23 { big: true, .. } => {}
-            other => panic!("peerKind=1 must yield Big V23 variant, got {other:?}"),
-        }
-        // V23 request, peerKind=0 (All)
-        let all_cbor = [0x00u8];
-        let mut dec = minicbor::Decoder::new(&all_cbor);
-        match handler.handle_shelley_query(34, &mut dec) {
-            QueryResult::LedgerPeerSnapshotV23 { big: false, .. } => {}
-            other => panic!("peerKind=0 must yield All V23 variant, got {other:?}"),
+        let ask = |arg: &[u8]| handler.handle_shelley_query(34, &mut minicbor::Decoder::new(arg));
+        assert!(matches!(
+            ask(&[1]),
+            QueryResult::LedgerPeerSnapshot {
+                pools: LedgerPeerSnapshotPools::Big(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            ask(&[0]),
+            QueryResult::LedgerPeerSnapshot {
+                pools: LedgerPeerSnapshotPools::All(_),
+                ..
+            }
+        ));
+        for arg in [&[] as &[u8], &[2]] {
+            assert!(matches!(ask(arg), QueryResult::Error(_)), "{arg:?}");
         }
     }
 
@@ -2153,47 +2141,6 @@ mod tests {
                                                               // Also verify PointTooOld has a distinct value
         let too_old = AcquireFailure::PointTooOld;
         assert_ne!(failure, too_old);
-    }
-
-    /// `accumulateBigLedgerStake` answers this query and feeds the governor in
-    /// cardano-node. A pool is big while the pools BEFORE it have at most 90 %, so
-    /// at exactly 90 % the next one still is.
-    #[test]
-    fn the_big_ledger_peers_of_the_query_are_those_of_the_governor() {
-        use crate::ledger_peers::{accumulate_big_ledger_stake, LedgerPool};
-        use crate::node::n2c_query::types::LedgerPeerEntry;
-        let cases: [(&[u64], usize); 6] = [
-            (&[50, 40, 6, 4], 3),
-            (&[90, 10], 2),
-            (&[91, 9], 1),
-            (&[50, 39, 6, 5], 3),
-            // 90 % of 11 is 9.9: 9 is below it, and so not enough.
-            (&[9, 1, 1], 2),
-            (&[], 0),
-        ];
-        for (stakes, big) in cases {
-            let peers: Vec<_> = stakes
-                .iter()
-                .map(|&stake| LedgerPeerEntry {
-                    pool_id: vec![1; 28],
-                    stake,
-                    relays: vec![],
-                })
-                .collect();
-            let pools: Vec<_> = stakes
-                .iter()
-                .map(|&stake| LedgerPool {
-                    stake,
-                    relays: vec![],
-                })
-                .collect();
-            assert_eq!(
-                super::encoding::select_big_peers(&peers).0.len(),
-                big,
-                "{stakes:?}"
-            );
-            assert_eq!(accumulate_big_ledger_stake(&pools).len(), big, "{stakes:?}");
-        }
     }
 }
 

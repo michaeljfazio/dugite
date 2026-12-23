@@ -2,14 +2,17 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
 use tracing::debug;
 
 use super::filter::{
     filter_arg, read_credential, read_pool_id, restrict_keys, OnEmptySet, SetArgShape,
 };
+use crate::ledger_peers::accumulate_big_ledger_stake;
 use crate::node::n2c_query::types::{
-    LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, PoolStakeSnapshotEntry, QueryResult,
-    RewardParamsSnapshot, StakeSnapshotsResult,
+    LedgerPeerSnapshotPools, NodeStateSnapshot, PoolRewardInfo, PoolStakeSnapshotEntry,
+    QueryResult, RewardParamsSnapshot, StakeSnapshotsResult,
 };
 
 /// Handle GetFilteredDelegationsAndRewardAccounts (tag 10).
@@ -591,65 +594,42 @@ pub(crate) fn handle_pool_default_vote(
     QueryResult::StakePoolDefaultVote(default_vote)
 }
 
-/// Handle GetLedgerPeerSnapshot (tag 34) — relay peers from pool registrations.
+/// Handle GetLedgerPeerSnapshot (tag 34), for the big ledger peers or for all.
 ///
-/// Builds a snapshot of pool relay addresses weighted by stake for peer discovery.
-/// Returns: array(2) [version, peers_list]
-pub(crate) fn handle_ledger_peer_snapshot(state: &NodeStateSnapshot) -> QueryResult {
-    debug!("Query: GetLedgerPeerSnapshot");
-    // Build a stake lookup from stake_pools
-    let stake_map: std::collections::HashMap<&[u8], u64> = state
-        .stake_pools
-        .iter()
-        .map(|p| (p.pool_id.as_slice(), p.stake))
-        .collect();
-
-    let entries: Vec<LedgerPeerEntry> = state
-        .pool_params_entries
-        .iter()
-        .filter(|pp| !pp.relays.is_empty())
-        .map(|pp| LedgerPeerEntry {
-            pool_id: pp.pool_id.clone(),
-            stake: stake_map.get(pp.pool_id.as_slice()).copied().unwrap_or(0),
-            relays: pp.relays.clone(),
-        })
-        .collect();
-
-    QueryResult::LedgerPeerSnapshot(entries)
-}
-
-/// Handle GetLedgerPeerSnapshot (tag 34) for N2C V23+.
+/// ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L425-446:
 ///
-/// `big = true`  → `LedgerBigPeerSnapshotV23` (outer discriminator `uint(2)`);
-/// `big = false` → `LedgerAllPeerSnapshotV23` (outer discriminator `uint(3)`).
+/// ```haskell
+/// GetLedgerPeerSnapshot kind ->
+///   let allPools = second (fmap stakePoolRelayAccessPoint) <$> getPeers lst
+///       bigLedgerPools = accumulateBigLedgerStake allPools
+///       magic = getNetworkMagic cfg.getExtLedgerCfg.topLevelConfigBlock
+///       point = .. shelleyLedgerTipPoint lst ..
+/// ```
 ///
-/// Both variants prepend `Point RawBlockHash` and `NetworkMagic` to the pool
-/// list. The Big variant retains the per-pool `AccPoolStake`; the All variant
-/// omits it.
-pub(crate) fn handle_ledger_peer_snapshot_v23(state: &NodeStateSnapshot, big: bool) -> QueryResult {
-    debug!(big, "Query: GetLedgerPeerSnapshot (V23+)");
-    let stake_map: std::collections::HashMap<&[u8], u64> = state
-        .stake_pools
-        .iter()
-        .map(|p| (p.pool_id.as_slice(), p.stake))
-        .collect();
-
-    let peers: Vec<LedgerPeerEntry> = state
-        .pool_params_entries
-        .iter()
-        .filter(|pp| !pp.relays.is_empty())
-        .map(|pp| LedgerPeerEntry {
-            pool_id: pp.pool_id.clone(),
-            stake: stake_map.get(pp.pool_id.as_slice()).copied().unwrap_or(0),
-            relays: pp.relays.clone(),
-        })
-        .collect();
-
-    QueryResult::LedgerPeerSnapshotV23 {
-        big,
-        anchor: state.tip.point.clone(),
+/// The shares of all pools are `individualPoolStake`, of the whole active stake
+/// (cardano-ledger-api `queryStakePoolRelays`): they add up to less than 1 when a pool has
+/// no usable relay. Those of the big ones are of the stake of the pools listed.
+pub(crate) fn handle_ledger_peer_snapshot(state: &NodeStateSnapshot, big: bool) -> QueryResult {
+    debug!(big, "Query: GetLedgerPeerSnapshot");
+    let pools = if big {
+        LedgerPeerSnapshotPools::Big(accumulate_big_ledger_stake(&state.ledger_pools))
+    } else {
+        let total = BigInt::from(state.pool_distr_total_active_stake.max(1));
+        LedgerPeerSnapshotPools::All(
+            state
+                .ledger_pools
+                .iter()
+                .map(|p| {
+                    let share = BigRational::new(BigInt::from(p.stake), total.clone());
+                    (share, p.relays.clone())
+                })
+                .collect(),
+        )
+    };
+    QueryResult::LedgerPeerSnapshot {
+        point: state.tip.point.clone(),
         network_magic: state.network_magic,
-        peers,
+        pools,
     }
 }
 
@@ -939,78 +919,51 @@ mod tests {
         }
     }
 
+    /// The whole reply of `GetLedgerPeerSnapshot`, with the point, the shares and the order
+    /// of the pools. The bytes are written by hand from ouroboros-network 2.1.1.0
+    /// `LedgerPeers/Type.hs` L252-269, L309-316, L331-370; NOT a cardano-node capture.
     #[test]
-    fn test_ledger_peer_snapshot_with_relays() {
-        use crate::node::n2c_query::types::RelaySnapshot;
-        let mut state = make_state_with_pools();
-        state.pool_params_entries[0].relays = vec![RelaySnapshot::SingleHostName {
-            port: Some(3001),
-            dns_name: "relay1.example.com".to_string(),
-        }];
-        let result = handle_ledger_peer_snapshot(&state);
-        match result {
-            QueryResult::LedgerPeerSnapshot(peers) => {
-                // Only pool 1 has relays
-                assert_eq!(peers.len(), 1);
-                assert_eq!(peers[0].pool_id, vec![1u8; 28]);
-                assert_eq!(peers[0].stake, 600_000_000);
-                assert_eq!(peers[0].relays.len(), 1);
-            }
-            _ => panic!("Expected LedgerPeerSnapshot"),
-        }
-    }
-
-    #[test]
-    fn test_ledger_peer_snapshot_no_relays() {
-        let state = make_state_with_pools();
-        let result = handle_ledger_peer_snapshot(&state);
-        match result {
-            QueryResult::LedgerPeerSnapshot(peers) => {
-                // No pools have relays in the default fixture
-                assert!(peers.is_empty());
-            }
-            _ => panic!("Expected LedgerPeerSnapshot"),
-        }
-    }
-
-    #[test]
-    fn test_ledger_peer_snapshot_v23_big_carries_anchor_and_magic() {
-        use crate::node::n2c_query::types::RelaySnapshot;
-        use dugite_primitives::block::Point;
-        let mut state = make_state_with_pools();
-        state.network_magic = 2;
+    fn the_ledger_peer_snapshot_of_a_ledger_state() {
+        use crate::ledger_peers::{LedgerPool, RelayAccessPoint};
+        use dugite_primitives::{block::Point, hash::Hash32, time::SlotNo};
+        let pool = |stake, name: &str| LedgerPool {
+            stake,
+            relays: vec![RelayAccessPoint::SrvDomain { name: name.into() }],
+        };
+        let mut state = NodeStateSnapshot {
+            network_magic: 2,
+            // 100 of the active stake is with a pool that has no usable relay.
+            pool_distr_total_active_stake: 200,
+            ledger_pools: vec![pool(90, "a"), pool(10, "b"), pool(0, "c")],
+            ..NodeStateSnapshot::default()
+        };
+        state.tip.point = Point::Specific(SlotNo(5), Hash32::from_bytes([7; 32]));
+        let reply = |state: &NodeStateSnapshot, big| {
+            let r = handle_ledger_peer_snapshot(state, big);
+            hex::encode(crate::node::n2c_query::encoding::strip_wrappers_for_test(
+                &crate::node::n2c_query::encoding::encode_query_result(&r),
+            ))
+        };
+        let point = format!("8301055820{}", "07".repeat(32));
+        // 90/100 before "b" is not above 9/10, so "b" is big; "c" is not.
+        assert_eq!(
+            reply(&state, true),
+            format!("820283{point}029f8382090a82090a9f82034161ff838201018201 0a9f82034162ffff")
+                .replace(' ', "")
+        );
+        // Of the whole active stake: 9/20, 1/20, 0/1. A pool without stake is listed.
+        assert_eq!(
+            reply(&state, false),
+            format!(
+                "820383{point}029f82820914 9f82034161ff82820114 9f82034162ff82820001 9f82034163ffff"
+            )
+            .replace(' ', "")
+        );
+        // Before the first block and without pools.
         state.tip.point = Point::Origin;
-        state.pool_params_entries[0].relays = vec![RelaySnapshot::SingleHostName {
-            port: Some(3001),
-            dns_name: "relay1.example.com".to_string(),
-        }];
-        let result = handle_ledger_peer_snapshot_v23(&state, true);
-        match result {
-            QueryResult::LedgerPeerSnapshotV23 {
-                big,
-                anchor,
-                network_magic,
-                peers,
-            } => {
-                assert!(big);
-                assert_eq!(network_magic, 2);
-                assert!(matches!(anchor, Point::Origin));
-                assert_eq!(peers.len(), 1);
-            }
-            _ => panic!("Expected LedgerPeerSnapshotV23"),
-        }
-    }
-
-    #[test]
-    fn test_ledger_peer_snapshot_v23_all_variant() {
-        let state = make_state_with_pools();
-        let result = handle_ledger_peer_snapshot_v23(&state, false);
-        match result {
-            QueryResult::LedgerPeerSnapshotV23 { big, .. } => {
-                assert!(!big, "All variant must have big=false");
-            }
-            _ => panic!("Expected LedgerPeerSnapshotV23"),
-        }
+        state.ledger_pools.clear();
+        assert_eq!(reply(&state, true), "8202838100029fff");
+        assert_eq!(reply(&state, false), "8203838100029fff");
     }
 
     #[test]
