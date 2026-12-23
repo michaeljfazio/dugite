@@ -1,0 +1,67 @@
+{
+  "activeSlotsCoeff": 0.5,
+  "epochLength": 200,
+  "extraConfig": {
+    "initialFunds": {
+      "data": {}
+    },
+    "stakeCredentials": {
+      "data": {}
+    },
+    "stakePools": {
+      "data": {}
+    }
+  },
+  "genDelegs": {
+    "d9d1c56b9f4c84dbe3c0b3aaf6da3e34a9a0b28413886f2ee661b3cb": {
+      "delegate": "7c2fa55582c5679d4b6b2461c0e96792a28b42641c1334e89714241e",
+      "vrf": "1920455237e4cce29760084574d0ca890fd40e80e0a5845b3838430054b40db6"
+    },
+    "df2f511d95fd4701bb4b5d6982815a878bfcbd2d5427921154be610c": {
+      "delegate": "0f7ab3ce1c65ad5b4de436f10604de6773b7d0366f3b769f0a32b4db",
+      "vrf": "90a0eaea6f7930105db8939a496664005c2e248ebbd9afdc46d6fdbdab842974"
+    },
+    "e423c2f18ae1e6bce57627ca331ca328dd85975db90e53e911485f9a": {
+      "delegate": "032bbd02ce563c3ca70812e567f052de8f3d1956893680e5398fd75d",
+      "vrf": "bfdbf527ea6a4b6dfb912bb6cf62271152b0f00911d2909d49eb7c77be676753"
+    }
+  },
+  "initialFunds": {},
+  "maxKESEvolutions": 60,
+  "maxLovelaceSupply": 0,
+  "networkId": "Testnet",
+  "networkMagic": 42,
+  "protocolParams": {
+    "a0": 0.3,
+    "decentralisationParam": 1,
+    "eMax": 18,
+    "extraEntropy": {
+      "tag": "NeutralNonce"
+    },
+    "keyDeposit": 400000,
+    "maxBlockBodySize": 65536,
+    "maxBlockHeaderSize": 1100,
+    "maxTxSize": 16384,
+    "minFeeA": 44,
+    "minFeeB": 155381,
+    "minPoolCost": 340000000,
+    "minUTxOValue": 0,
+    "nOpt": 2,
+    "poolDeposit": 500000000,
+    "protocolVersion": {
+      "major": 10,
+      "minor": 0
+    },
+    "rho": 0.003,
+    "tau": 0.2
+  },
+  "securityParam": 10,
+  "slotLength": 1,
+  "slotsPerKESPeriod": 129600,
+  "staking": {
+    "pools": {},
+    "stake": {}
+  },
+  "systemStart": "2026-12-23T09:58:18.076636Z",
+  "updateQuorum": 5
+}
