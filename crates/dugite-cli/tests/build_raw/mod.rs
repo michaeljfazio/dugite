@@ -11,7 +11,11 @@ pub fn build_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let input = format!("{}#0", "33".repeat(32));
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
         .args(["transaction", "build-raw"])
-        .args(if args.contains(&"--tx-in") { vec![] } else { vec!["--tx-in", &input] })
+        .args(if args.contains(&"--tx-in") {
+            vec![]
+        } else {
+            vec!["--tx-in", &input]
+        })
         .args(args)
         .args(["--out-file", "tx"])
         .current_dir(dir)

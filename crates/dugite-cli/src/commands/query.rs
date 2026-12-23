@@ -2,7 +2,10 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::{credential, haskell_json, kes_period_info, key_file, leadership, stake_address_info};
+use super::{
+    address_text, credential, haskell_json, kes_period_info, key_file, leadership,
+    stake_address_info,
+};
 
 #[derive(Args, Debug)]
 pub struct QueryCmd {
@@ -2415,6 +2418,10 @@ impl QueryCmd {
                     );
                 }
 
+                let address = address
+                    .map(|text| address_text::payment_address("--address", &text))
+                    .transpose()?;
+
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
                 // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
@@ -2455,11 +2462,9 @@ impl QueryCmd {
                         .map_err(|e| anyhow::anyhow!("Failed to query UTxOs by tx-in: {e}"))?
                 } else {
                     // --address mode
-                    let addr = address.as_deref().unwrap();
-                    let (_, addr_bytes) = bech32::decode(addr)
-                        .map_err(|e| anyhow::anyhow!("Invalid bech32 address: {e}"))?;
+                    let addr = address.unwrap();
                     client
-                        .query_utxo_by_address(&addr_bytes)
+                        .query_utxo_by_address(&addr.to_bytes())
                         .await
                         .map_err(|e| anyhow::anyhow!("Failed to query UTxOs: {e}"))?
                 };

@@ -1,7 +1,9 @@
+use super::address_text::{payment_address, shelley_payment_address};
 use super::script_file::Script;
+use super::stake_address_info::StakeAddress;
 use super::tx_outs::{self, Datum};
 use super::{key_file, script_data, tx_ins};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
@@ -318,7 +320,9 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
     if parts.len() < 2 {
         bail!("Invalid tx output format: '{s}'. Expected address+amount[+tokens]");
     }
-    let address = parts[0].to_string();
+    // cardano-cli allows spaces after the address, not before it.
+    let address = parts[0].trim_end().to_string();
+    payment_address("--tx-out", &address)?;
     let lovelace: u64 = parts[1].trim().parse()?;
 
     let mut tokens = Vec::new();
@@ -681,8 +685,7 @@ fn build_tx_body_cbor(
     enc.u32(1)?;
     enc.array(outputs.len() as u64)?;
     for output in outputs {
-        let (_hrp, addr_bytes) = bech32::decode(&output.address)
-            .map_err(|e| anyhow::anyhow!("Invalid bech32 address '{}': {e}", output.address))?;
+        let addr_bytes = payment_address("--tx-out", &output.address)?.to_bytes();
 
         let needs_map_format = output.inline_datum_cbor.is_some() || output.script_ref.is_some();
 
@@ -1419,10 +1422,9 @@ fn parse_withdrawal(s: &str) -> Result<(Vec<u8>, u64)> {
     if parts.len() != 2 {
         bail!("Invalid withdrawal format: '{s}'. Expected stake_address+amount");
     }
-    let (_hrp, addr_bytes) = bech32::decode(parts[0])
-        .map_err(|e| anyhow::anyhow!("Invalid stake address '{}': {e}", parts[0]))?;
+    let address = StakeAddress::parse(parts[0]).context("--withdrawal")?;
     let amount: u64 = parts[1].trim().parse()?;
-    Ok((addr_bytes, amount))
+    Ok((address.to_bytes(), amount))
 }
 
 // ─── Fee estimation ────────────────────────────────────────────────────────
@@ -1811,6 +1813,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     let auto_balance_mode = explicit_fee.is_none() && socket_path.is_some();
     if tx_outs.0.is_empty() && !auto_balance_mode && !raw {
         bail!("At least one --tx-out is required");
+    }
+
+    if let Some(address) = &change_address {
+        payment_address("--change-address", address)?;
     }
 
     let inputs: Vec<(Hash32, u32)> = tx_ins
@@ -2450,6 +2456,8 @@ impl TransactionCmd {
                 // We reuse parse_tx_output() which handles both ADA-only and
                 // multi-asset formats.
                 let parsed = parse_tx_output(&tx_out)?;
+                // cardano-cli takes no Byron address here.
+                shelley_payment_address("--tx-out", &parsed.address)?;
 
                 // Compute minimum ADA using the Babbage/Conway formula via the
                 // shared helper function.
@@ -2846,6 +2854,8 @@ fn extract_tx_body(cbor: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    const ADDRESS: &str = "addr_test1vq3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygswahgq5";
+
     #[test]
     fn test_parse_tx_input_valid() {
         let hash_hex = "a".repeat(64);
@@ -2862,8 +2872,8 @@ mod tests {
 
     #[test]
     fn test_parse_tx_output_valid() {
-        let output = parse_tx_output("addr_test1abc+5000000").unwrap();
-        assert_eq!(output.address, "addr_test1abc");
+        let output = parse_tx_output(&format!("{ADDRESS}+5000000")).unwrap();
+        assert_eq!(output.address, ADDRESS);
         assert_eq!(output.lovelace, 5000000);
         assert!(output.tokens.is_empty());
     }
@@ -2871,9 +2881,9 @@ mod tests {
     #[test]
     fn test_parse_tx_output_with_tokens() {
         let policy = "a".repeat(56);
-        let s = format!("addr_test1abc+5000000+\"{policy}.deadbeef 100\"");
+        let s = format!("{ADDRESS}+5000000+\"{policy}.deadbeef 100\"");
         let output = parse_tx_output(&s).unwrap();
-        assert_eq!(output.address, "addr_test1abc");
+        assert_eq!(output.address, ADDRESS);
         assert_eq!(output.lovelace, 5000000);
         assert_eq!(output.tokens.len(), 1);
         assert_eq!(output.tokens[0].0, policy);
@@ -4867,7 +4877,7 @@ mod tests {
     fn test_parse_tx_output_short_policy_rejected() {
         // Policy ID must be exactly 56 hex chars (28 bytes)
         let short_policy = "aabb"; // only 4 chars
-        let s = format!("addr_test1abc+5000000+\"{short_policy}.deadbeef 100\"");
+        let s = format!("{ADDRESS}+5000000+\"{short_policy}.deadbeef 100\"");
         assert!(parse_tx_output(&s).is_err());
     }
 }

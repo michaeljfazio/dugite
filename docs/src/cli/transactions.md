@@ -23,8 +23,8 @@ transaction build-raw` work unchanged. It also writes a body without a
 | Argument | Description |
 |----------|-------------|
 | `--tx-in` | Transaction input in `tx_hash#index` format. Can be specified multiple times |
-| `--tx-out` | Transaction output in `address+lovelace` format. Can be specified multiple times |
-| `--change-address` | Address to receive change (required for auto-balance mode) |
+| `--tx-out` | Transaction output in `address+lovelace` format, with a payment or Byron address. Can be specified multiple times |
+| `--change-address` | Payment or Byron address to receive change (required for auto-balance mode) |
 | `--fee` | Fee in lovelace. If omitted and `--socket-path` is set, the fee is computed automatically (auto-balance mode, see below); if omitted without `--socket-path`, defaults to 200000 |
 | `--ttl` | Time-to-live slot number (optional) |
 | `--certificate-file` | Path to a certificate file to include (can be repeated) |

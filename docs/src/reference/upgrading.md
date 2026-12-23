@@ -192,6 +192,12 @@ nothing silently:
 - A key of another kind than the option takes is refused, and so is a file without `type` or
   `description`.
 
+**dugite-cli refuses addresses that it took before**, as cardano-cli does. `--tx-out`,
+`--change-address` and `query utxo --address` take payment addresses, `--withdrawal` takes stake
+addresses, and each must have its full length, a valid bech32 checksum and the prefix of its network.
+Before, `--tx-out` also took a stake address, a pool id or a cut-off address and built an output that
+nobody can spend. Byron addresses (base58) are now accepted where cardano-cli accepts them.
+
 **dugite-cli writes datums in the same bytes as cardano-cli.** An output that was
 locked with the hash of the old bytes (lists and fields with their length in
 front) can no longer be spent with `--tx-in-datum-file`; inline datums are not

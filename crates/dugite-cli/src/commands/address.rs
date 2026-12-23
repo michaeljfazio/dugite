@@ -1,4 +1,4 @@
-use super::key_file;
+use super::{address_text, key_file};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
@@ -59,7 +59,7 @@ enum AddressSubcommand {
     },
     /// Show address info
     Info {
-        /// Bech32 address
+        /// Payment or stake address (bech32), or Byron address (base58)
         #[arg(long)]
         address: String,
     },
@@ -200,41 +200,40 @@ impl AddressCmd {
 
                 Ok(())
             }
-            AddressSubcommand::Info { address } => {
-                println!("Address: {}", address);
-                // Decode bech32 and show info
-                let (hrp, data) = bech32::decode(&address)?;
-                println!("HRP: {}", hrp);
-                println!("Bytes: {} bytes", data.len());
+            AddressSubcommand::Info { address: text } => {
+                let address = address_text::any_address("--address", &text)?;
+                println!("Address: {text}");
+                if let (Some((prefix, _)), false) = (
+                    text.to_ascii_lowercase().rsplit_once('1'),
+                    matches!(address, Address::Byron(_)),
+                ) {
+                    println!("HRP: {prefix}");
+                }
+                println!("Bytes: {} bytes", address.to_bytes().len());
 
-                match Address::from_bytes(&data) {
-                    Ok(addr) => match &addr {
-                        Address::Base(a) => {
-                            println!("Type: Base");
-                            println!("Network: {:?}", a.network);
-                            println!("Payment: {:?}", a.payment);
-                            println!("Stake: {:?}", a.stake);
-                        }
-                        Address::Enterprise(a) => {
-                            println!("Type: Enterprise");
-                            println!("Network: {:?}", a.network);
-                            println!("Payment: {:?}", a.payment);
-                        }
-                        Address::Reward(a) => {
-                            println!("Type: Reward");
-                            println!("Network: {:?}", a.network);
-                            println!("Stake: {:?}", a.stake);
-                        }
-                        Address::Pointer(a) => {
-                            println!("Type: Pointer");
-                            println!("Network: {:?}", a.network);
-                        }
-                        Address::Byron(_) => {
-                            println!("Type: Byron (legacy)");
-                        }
-                    },
-                    Err(e) => {
-                        println!("Could not decode address: {}", e);
+                match &address {
+                    Address::Base(a) => {
+                        println!("Type: Base");
+                        println!("Network: {:?}", a.network);
+                        println!("Payment: {:?}", a.payment);
+                        println!("Stake: {:?}", a.stake);
+                    }
+                    Address::Enterprise(a) => {
+                        println!("Type: Enterprise");
+                        println!("Network: {:?}", a.network);
+                        println!("Payment: {:?}", a.payment);
+                    }
+                    Address::Reward(a) => {
+                        println!("Type: Reward");
+                        println!("Network: {:?}", a.network);
+                        println!("Stake: {:?}", a.stake);
+                    }
+                    Address::Pointer(a) => {
+                        println!("Type: Pointer");
+                        println!("Network: {:?}", a.network);
+                    }
+                    Address::Byron(_) => {
+                        println!("Type: Byron (legacy)");
                     }
                 }
 
