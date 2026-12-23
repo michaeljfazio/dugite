@@ -179,5 +179,6 @@ dugite-cli transaction sign \
 
 dugite-cli transaction submit \
   --tx-file tx.signed \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 ```

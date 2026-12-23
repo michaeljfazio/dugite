@@ -49,20 +49,20 @@ existing dugite scripts using the flat form keep working too.
 Most commands that interact with a running node require `--socket-path` to specify the Unix domain socket:
 
 ```bash
-dugite-cli query tip --socket-path ./node.sock
+dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
 ```
 
 The default socket path is `node.sock` in the current directory.
 
 ### Testnet Magic
 
-When querying a node on a testnet, pass the `--testnet-magic` flag:
+A command that talks to a node (`query`, `transaction submit`, and `transaction build` when it asks the node) needs the node's network:
 
 ```bash
 dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
 ```
 
-For mainnet, `--testnet-magic` is not needed (defaults to mainnet magic 764824073).
+Use `--mainnet` for mainnet. Without either option the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number) is used; if it isn't set, the command fails, as in cardano-cli.
 
 ### Text Envelope Format
 

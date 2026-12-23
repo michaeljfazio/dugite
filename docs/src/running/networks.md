@@ -211,7 +211,7 @@ These include the full genesis files (Byron, Shelley, Alonzo, Conway) required f
 
 ## Using the CLI with Different Networks
 
-When querying a node connected to a testnet, pass the `--testnet-magic` flag to the CLI:
+A command that talks to a node needs the node's network: `--mainnet`, `--testnet-magic`, or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number):
 
 ```bash
 # Preview
@@ -220,8 +220,8 @@ dugite-cli query tip --socket-path ./node-preview.sock --testnet-magic 2
 # Preprod
 dugite-cli query tip --socket-path ./node-preprod.sock --testnet-magic 1
 
-# Mainnet (default, --testnet-magic not needed)
-dugite-cli query tip --socket-path ./node-mainnet.sock
+# Mainnet
+dugite-cli query tip --socket-path ./node-mainnet.sock --mainnet
 ```
 
 ## Multiple Nodes

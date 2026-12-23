@@ -2,15 +2,11 @@
 
 Dugite CLI provides a comprehensive set of queries against a running node via the N2C (Node-to-Client) protocol over a Unix domain socket.
 
+Every query needs the network of the node: `--mainnet`, `--testnet-magic <N>` (the examples use 2, preview), or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number), which an option overrides. Without any of them the command fails, as in `cardano-cli`.
+
 ## Chain Tip
 
 Query the current chain tip:
-
-```bash
-dugite-cli query tip --socket-path ./node.sock
-```
-
-For testnets:
 
 ```bash
 dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
@@ -51,7 +47,7 @@ dugite-cli query utxo \
   --socket-path ./node.sock \
   --testnet-magic 2
 
-dugite-cli query utxo --whole --socket-path ./node.sock
+dugite-cli query utxo --whole --socket-path ./node.sock --testnet-magic 2
 ```
 
 Exactly one of `--address`, `--tx-in`, or `--whole` must be provided.
@@ -74,11 +70,13 @@ Query current protocol parameters:
 ```bash
 # Print to stdout
 dugite-cli query protocol-parameters \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 
 # Save to file
 dugite-cli query protocol-parameters \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --out-file protocol-params.json
 ```
 
@@ -92,7 +90,8 @@ Query the stake distribution across all registered pools:
 
 ```bash
 dugite-cli query stake-distribution \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 ```
 
 Output is JSON by default (matching cardano-cli), keyed by pool ID hex with
@@ -162,7 +161,8 @@ below for the pledge/cost/margin of a specific pool):
 
 ```bash
 dugite-cli query stake-pools \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 ```
 
 Output is a JSON array of bech32 pool IDs by default (matching cardano-cli),
@@ -188,6 +188,7 @@ can be repeated; `--all-stake-pools` asks for every pool. One of the two is requ
 ```bash
 dugite-cli query pool-params \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --stake-pool-id pool1abc...
 ```
 
@@ -203,6 +204,7 @@ tools. Each stake is sent as `Left coin` of the request's
 ```bash
 dugite-cli query non-myopic-member-rewards \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --stake 1000000000
 ```
 
@@ -216,11 +218,13 @@ Query the mark/set/go stake snapshots, with the same options for the pools:
 ```bash
 dugite-cli query stake-snapshot \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --all-stake-pools
 
 # One pool
 dugite-cli query stake-snapshot \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --stake-pool-id pool1abc...
 ```
 
@@ -232,7 +236,7 @@ pool under `pools` and for all stake under `total`.
 Query the overall governance state:
 
 ```bash
-dugite-cli query gov-state --socket-path ./node.sock
+dugite-cli query gov-state --socket-path ./node.sock --testnet-magic 2
 ```
 
 Output is JSON by default (matching cardano-cli); pass `--output-text` for
@@ -262,11 +266,12 @@ bare "all DReps" default:
 
 ```bash
 # All DReps
-dugite-cli query drep-state --all-dreps --socket-path ./node.sock
+dugite-cli query drep-state --all-dreps --socket-path ./node.sock --testnet-magic 2
 
 # Specific DRep by key hash
 dugite-cli query drep-state \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --drep-key-hash a1b2c3d4...
 ```
 
@@ -302,7 +307,7 @@ a1b2c3d4...                                                                500  
 Query the constitutional committee:
 
 ```bash
-dugite-cli query committee-state --socket-path ./node.sock
+dugite-cli query committee-state --socket-path ./node.sock --testnet-magic 2
 ```
 
 The output is the JSON cardano-cli prints (`--out-file` writes it to a file):
@@ -337,11 +342,12 @@ Query the node's transaction mempool:
 
 ```bash
 # Mempool info (size, capacity, tx count)
-dugite-cli query tx-mempool info --socket-path ./node.sock
+dugite-cli query tx-mempool info --socket-path ./node.sock --testnet-magic 2
 
 # Check if a specific transaction is in the mempool
 dugite-cli query tx-mempool has-tx \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --tx-id a1b2c3d4...
 ```
 
@@ -360,7 +366,7 @@ Query the treasury balance (matches `cardano-cli query treasury`, which
 reports treasury only — not reserves):
 
 ```bash
-dugite-cli query treasury --socket-path ./node.sock
+dugite-cli query treasury --socket-path ./node.sock --testnet-magic 2
 ```
 
 The default output is the bare lovelace integer (cardano-cli-compatible):
@@ -386,7 +392,7 @@ Reserves: 9876543210000000 lovelace (9876543 ADA)
 Query the current constitution:
 
 ```bash
-dugite-cli query constitution --socket-path ./node.sock
+dugite-cli query constitution --socket-path ./node.sock --testnet-magic 2
 ```
 
 Output:
@@ -408,7 +414,7 @@ Output:
 Query the ratification state (enacted/expired proposals from the most recent epoch transition):
 
 ```bash
-dugite-cli query ratify-state --socket-path ./node.sock
+dugite-cli query ratify-state --socket-path ./node.sock --testnet-magic 2
 ```
 
 Output:
@@ -431,11 +437,12 @@ proposals`:
 
 ```bash
 # All live proposals
-dugite-cli query proposals --socket-path ./node.sock
+dugite-cli query proposals --socket-path ./node.sock --testnet-magic 2
 
 # Filter to a specific proposal
 dugite-cli query proposals \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --governance-action-tx-id a1b2c3d4... \
   --governance-action-index 0
 ```
@@ -473,6 +480,7 @@ Query KES period information for an operational certificate:
 ```bash
 dugite-cli query kes-period-info \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --op-cert-file opcert.cert
 ```
 
@@ -525,8 +533,8 @@ dugite-cli query leadership-schedule \
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--socket-path` | No (default `node.sock`) | Path to the node socket. Overrides `CARDANO_NODE_SOCKET_PATH` |
-| `--mainnet` | No | Use the mainnet magic ID (mutually exclusive with `--testnet-magic`) |
-| `--testnet-magic` | No | Testnet magic ID |
+| `--mainnet` | One of the two, or `CARDANO_NODE_NETWORK_ID` | Use the mainnet magic ID |
+| `--testnet-magic` | See `--mainnet` | Testnet magic ID |
 | `--genesis` | Yes | Shelley genesis file path |
 | `--stake-pool-id` | One of the four | Stake pool ID (Bech32 or hex) |
 | `--stake-pool-verification-key` | One of the four | Stake pool verification key (Bech32 or hex) |
@@ -565,6 +573,7 @@ Dump the raw ledger state (debug endpoint):
 ```bash
 dugite-cli query ledger-state \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --out-file ledger-state.cbor
 ```
 
@@ -579,11 +588,12 @@ nonces, the last slot, and the highest operational certificate counter seen from
 
 ```bash
 # JSON (default)
-dugite-cli query protocol-state --socket-path ./node.sock
+dugite-cli query protocol-state --socket-path ./node.sock --testnet-magic 2
 
 # The state as the node encodes it
 dugite-cli query protocol-state \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --output-cbor-hex
 ```
 

@@ -62,7 +62,7 @@ mismatch — check both. Ensure you are connecting to an up-to-date cardano-node
 
 2. **Wrong socket path.** Verify the socket path matches what the node was started with:
    ```bash
-   dugite-cli query tip --socket-path /path/to/actual/node.sock
+   dugite-cli query tip --socket-path /path/to/actual/node.sock --testnet-magic 2
    ```
 
 3. **Permission denied.** Ensure the user running the CLI has read/write access to the socket file.

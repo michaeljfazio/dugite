@@ -2,6 +2,54 @@
 
 use anyhow::{bail, Result};
 
+/// The network magic of mainnet.
+const MAINNET_MAGIC: u64 = 764_824_073;
+
+/// The network of a command that talks to a node: cardano-cli's
+/// `(--mainnet | --testnet-magic NATURAL)`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct NodeNetwork {
+    /// Use the mainnet magic id. Overrides the CARDANO_NODE_NETWORK_ID environment variable
+    #[arg(long, conflicts_with = "testnet_magic")]
+    mainnet: bool,
+    /// Specify a testnet magic id. Overrides the CARDANO_NODE_NETWORK_ID environment variable
+    #[arg(long, value_name = "NATURAL")]
+    testnet_magic: Option<u64>,
+}
+
+impl NodeNetwork {
+    /// The testnet magic of the options, else of `CARDANO_NODE_NETWORK_ID` (`mainnet` or a
+    /// number); `None` is mainnet. With neither it is an error, as in cardano-cli 11.7: a silent
+    /// mainnet would be the wrong network for every testnet command.
+    pub fn testnet_magic(&self) -> Result<Option<u64>> {
+        if self.mainnet {
+            return Ok(None);
+        }
+        if self.testnet_magic.is_some() {
+            return Ok(self.testnet_magic);
+        }
+        match std::env::var("CARDANO_NODE_NETWORK_ID") {
+            Ok(v) if v == "mainnet" => Ok(None),
+            Ok(v) => v.trim().parse().map(Some).map_err(|_| {
+                anyhow::anyhow!(
+                    "The network id specified in CARDANO_NODE_NETWORK_ID is invalid: {v}\n\
+                     It should be either 'mainnet' or a number."
+                )
+            }),
+            Err(std::env::VarError::NotPresent) => bail!(
+                "Missing: (--mainnet | --testnet-magic NATURAL), or the environment variable \
+                 CARDANO_NODE_NETWORK_ID"
+            ),
+            Err(error) => bail!("CARDANO_NODE_NETWORK_ID: {error}"),
+        }
+    }
+
+    /// The magic for the handshake with the node.
+    pub fn magic(&self) -> Result<u64> {
+        Ok(self.testnet_magic()?.unwrap_or(MAINNET_MAGIC))
+    }
+}
+
 /// Resolve the target network the way cardano-cli does (#935 item 1).
 ///
 /// cardano-cli takes `--mainnet | --testnet-magic NATURAL` (mutually
