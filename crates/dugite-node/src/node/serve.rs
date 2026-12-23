@@ -236,6 +236,10 @@ pub(crate) struct LedgerUtxoProvider {
     ///
     /// **Lock ordering**: `ledger` before `ledger_seq`, per `Node`'s docs.
     pub ledger_seq: Arc<RwLock<dugite_ledger::ledger_seq::LedgerSeq>>,
+    /// Set when nobody waits for the answer of this provider's query any more (the
+    /// client has left, or the node stops). Never set on the provider the node holds:
+    /// each query gets its own through `for_query`.
+    pub abandoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LedgerUtxoProvider {
@@ -298,46 +302,83 @@ impl LedgerUtxoProvider {
         Some(after)
     }
 
-    /// How often the two locks are taken again while the ledger and the `LedgerSeq` are
-    /// not at the same block, and how long is waited in between: 100 ms in all.
-    const COHERENCE_TRIES: usize = 50;
-    const COHERENCE_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+    /// How long a query waits for the ledger and the `LedgerSeq` to be at the same block
+    /// before it is refused.
+    ///
+    /// The gap of a block apply, a forged block or a fork switch is the time it takes to
+    /// get the `LedgerSeq`'s lock: far below a millisecond. One path is long. A rollback
+    /// below the in-memory window restores a ledger snapshot and re-applies stored
+    /// blocks up to the target (`bridge_ledger_to_point`); the blocks it does not
+    /// validate push no delta and the ledger lock is released between them, so the
+    /// ledger runs ahead of the deltas until the window is re-anchored at the end.
+    /// That can take seconds. cardano-node answers a local client through it, so the
+    /// query waits rather than close the client's connection.
+    const COHERENCE_WAIT: std::time::Duration = if cfg!(test) {
+        std::time::Duration::from_millis(150)
+    } else {
+        std::time::Duration::from_secs(30)
+    };
 
     /// Run `f` under both read locks (ledger, then `LedgerSeq`: the documented order) at
     /// a moment where the two are at the same block.
     ///
     /// They are not always. Block apply changes the ledger, releases its write lock, and
-    /// only then pushes the block's delta to the `LedgerSeq`; a rollback and a fork
-    /// switch have the same gap. A query that reads both in the gap has a ledger one
-    /// block ahead of (or behind) the deltas it undoes with: for a point acquired at
-    /// block N it would undo nothing and answer with the set of N+1. So the two tips are
+    /// only then pushes the block's delta to the `LedgerSeq`; a fork switch and a deep
+    /// rollback have such gaps too. A query that reads both in the gap has a ledger
+    /// ahead of (or behind) the deltas it undoes with: for a point acquired at block N
+    /// it would undo nothing and answer with the set of N+1. So the two tips are
     /// compared under the locks, and if they differ the locks are released and taken
-    /// again. `None`, a refusal, if they still differ after [`Self::COHERENCE_TRIES`]:
-    /// never an answer from a ledger and deltas that do not belong together.
+    /// again: every 2 ms at first, every 50 ms after 100 ms. `None`, a refusal, if they
+    /// still differ after [`Self::COHERENCE_WAIT`]: never an answer from a ledger and
+    /// deltas that do not belong together.
+    /// `None` at once, too, when the query is abandoned while it waits.
     ///
     /// Call inside `block_in_place`: it blocks and it sleeps.
     fn with_coherent<T>(
         &self,
         f: impl FnOnce(&LedgerState, &dugite_ledger::ledger_seq::LedgerSeq) -> T,
     ) -> Option<T> {
-        for attempt in 0..Self::COHERENCE_TRIES {
+        let started = std::time::Instant::now();
+        let mut said = false;
+        loop {
             {
                 let ledger = self.ledger.blocking_read();
                 let seq = self.ledger_seq.blocking_read();
                 if same_block(&ledger.tip.point, &seq.tip_point()) {
-                    if attempt > 0 {
-                        tracing::debug!(
-                            attempt,
-                            "UTxO query: waited for the ledger and its deltas to agree"
+                    if said {
+                        tracing::info!(
+                            waited_ms = started.elapsed().as_millis() as u64,
+                            "UTxO query: the ledger and its volatile deltas agree again"
                         );
                     }
                     return Some(f(&ledger, &seq));
                 }
             }
-            std::thread::sleep(Self::COHERENCE_PAUSE);
+            // A blocking thread cannot be stopped from outside, and the node's stop
+            // waits for it: a query nobody waits for does not wait either.
+            if self.abandoned.load(std::sync::atomic::Ordering::Relaxed) {
+                tracing::debug!("UTxO query: given up, nobody waits for the answer");
+                return None;
+            }
+            let waited = started.elapsed();
+            if waited >= Self::COHERENCE_WAIT {
+                break;
+            }
+            if !said && waited >= std::time::Duration::from_secs(1) {
+                said = true;
+                tracing::warn!(
+                    "UTxO query: waiting, the ledger is being moved to another block \
+                     and its volatile deltas do not end there yet"
+                );
+            }
+            std::thread::sleep(if waited < std::time::Duration::from_millis(100) {
+                std::time::Duration::from_millis(2)
+            } else {
+                std::time::Duration::from_millis(50)
+            });
         }
         tracing::warn!(
-            tries = Self::COHERENCE_TRIES,
+            waited_s = Self::COHERENCE_WAIT.as_secs(),
             "UTxO query: the ledger and its volatile deltas stayed at different blocks; \
              refusing to answer from a state that is not one block's"
         );
@@ -479,6 +520,17 @@ impl<A: Eq + std::hash::Hash, K: Eq + std::hash::Hash + Clone, V> UndoIndex<A, K
 }
 
 impl UtxoQueryProvider for LedgerUtxoProvider {
+    fn for_query(
+        &self,
+        abandoned: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Arc<dyn UtxoQueryProvider>> {
+        Some(Arc::new(LedgerUtxoProvider {
+            ledger: Arc::clone(&self.ledger),
+            ledger_seq: Arc::clone(&self.ledger_seq),
+            abandoned: Arc::clone(abandoned),
+        }))
+    }
+
     fn utxos_at_address_bytes(
         &self,
         addr_bytes: &[u8],
@@ -2248,6 +2300,7 @@ mod tests {
         let provider = LedgerUtxoProvider {
             ledger: Arc::new(RwLock::new(ledger)),
             ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
         };
 
         let names = |found: Vec<UtxoSnapshot>| -> std::collections::BTreeSet<u8> {
@@ -2431,6 +2484,7 @@ mod tests {
         let provider = LedgerUtxoProvider {
             ledger: Arc::new(RwLock::new(ledger)),
             ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
         };
         let walk = |at: &UtxoViewPoint| {
             let mut seen: Vec<(Vec<u8>, u32, u64)> = Vec::with_capacity(n);
@@ -2525,6 +2579,57 @@ mod tests {
         eprintln!("two whole-set walks over 600,001 stored entries: {took:?}");
     }
 
+    /// A query that waits for the ledger and the deltas to agree gives up as soon as
+    /// nobody waits for its answer: it holds a blocking thread, which the node's stop
+    /// waits for. The provider of one query (`for_query`) reads that query's flag; the
+    /// node's own provider is not touched by it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_query_does_not_wait_for_the_deltas() {
+        use dugite_ledger::ledger_seq::LedgerSeq;
+        use dugite_primitives::block::Point;
+        use dugite_primitives::time::SlotNo;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The gap: the ledger is at a block the deltas do not end at.
+        let seq = LedgerSeq::with_defaults(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.tip.point = Point::Specific(SlotNo(20), Hash32::from_bytes([20u8; 32]));
+        let shared = LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
+        };
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let of_the_query = shared
+            .for_query(&abandoned)
+            .expect("the ledger's provider makes one for each query");
+        let timed = |provider: &dyn UtxoQueryProvider| {
+            let started = std::time::Instant::now();
+            let answer = provider.utxos_all(&UtxoViewPoint::Origin);
+            (answer.is_none(), started.elapsed())
+        };
+
+        // Somebody waits: the query waits the whole time, then is refused.
+        let (refused, took) = timed(of_the_query.as_ref());
+        assert!(refused);
+        assert!(took >= LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+
+        // Nobody waits: refused without waiting. (A timing assertion: only a stall of
+        // the whole wait on this thread could fail it without a defect.)
+        abandoned.store(true, Ordering::Relaxed);
+        let (refused, took) = timed(of_the_query.as_ref());
+        assert!(refused);
+        assert!(took < LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+
+        // The flag is that query's: the provider it was made from still waits.
+        let (refused, took) = timed(&shared);
+        assert!(refused);
+        assert!(took >= LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+    }
+
     /// Block apply changes the ledger and pushes the block's delta to the `LedgerSeq`
     /// afterwards, the ledger's lock released in between. In that gap the ledger is at
     /// block 2 and the deltas end at block 1. A query for a point acquired at block 1
@@ -2570,6 +2675,7 @@ mod tests {
         let provider = Arc::new(LedgerUtxoProvider {
             ledger: Arc::new(RwLock::new(ledger)),
             ledger_seq: Arc::new(RwLock::new(seq)),
+            abandoned: Arc::default(),
         });
 
         let at_block_1 = UtxoViewPoint::Specific {
