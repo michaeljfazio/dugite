@@ -51,13 +51,12 @@ fn started(slots: i64) -> impl FnOnce(String) -> String {
     move |genesis| genesis.replace("2020-01-01T00:00:00Z", &start)
 }
 
-/// Give `h` the producer's topology and the Genesis-mode GSM (the harness
-/// builds a Praos node), with or without the marker. Returns the marker's path.
+/// Give `h` the producer's topology and Genesis mode (the harness builds a
+/// Praos node), with or without the marker. Returns the marker's path.
 fn genesis_producer(h: &mut Harness, marker: bool) -> std::path::PathBuf {
     h.node.has_forging_credentials = true;
     h.node.consensus_mode = "genesis".into();
-    let parts = h.node.gsm_actor_parts.as_mut().expect("the GSM parts");
-    parts.enabled = true;
+    let parts = h.node.gsm_actor_parts.as_ref().expect("the GSM parts");
     let marker_path = parts.config.marker_path.clone();
     if marker {
         std::fs::write(&marker_path, "caught_up").expect("write the marker");

@@ -711,6 +711,7 @@ mod tests {
         let (states, state) = watch::channel(GsmSnapshot {
             state: GenesisSyncState::PreSyncing,
             loe_slot: None,
+            genesis_mode: true,
         });
         let (action_tx, _actions) = mpsc::channel(16);
         let gsm = tokio::spawn(crate::gsm::run_gsm_actor(

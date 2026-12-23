@@ -228,9 +228,10 @@ async fn a_block_far_behind_the_wall_clock_applies_in_catch_up_mode() {
     );
 }
 
-/// Ledger snapshots wait out a random delay once the node has been caught up: with the
-/// wall clock at its tip and the sync state machine in `CaughtUp`, and still after it
-/// has fallen behind again.
+/// Ledger snapshots wait out a random delay once the node has been caught up, and still
+/// after it has fallen behind again. The sync state machine alone says when that is, in
+/// both modes, and not the wall clock (`delaySnapshotsOnceCaughtUp`, ouroboros-consensus
+/// 5.5.0.0 `Node.hs` L885-907): a Praos relay without bootstrap peers is never caught up.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshots_are_delayed_once_the_node_has_been_caught_up() {
     use crate::gsm::{GenesisSyncState, GsmSnapshot};
@@ -238,9 +239,9 @@ async fn snapshots_are_delayed_once_the_node_has_been_caught_up() {
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let behind = STABILITY_WINDOW + 1;
     for (n, state, wall_clock_after, delayed) in [
-        (2, GenesisSyncState::CaughtUp, behind, false),
+        (2, GenesisSyncState::PreSyncing, 1, false),
         (3, GenesisSyncState::Syncing, 1, false),
-        (4, GenesisSyncState::CaughtUp, 1, true),
+        (4, GenesisSyncState::CaughtUp, behind, true),
         (5, GenesisSyncState::Syncing, behind, true),
     ] {
         let (slot, cbor) = h
@@ -249,6 +250,7 @@ async fn snapshots_are_delayed_once_the_node_has_been_caught_up() {
         h.node.gsm_snapshot_rx = tokio::sync::watch::channel(GsmSnapshot {
             state,
             loe_slot: None,
+            genesis_mode: false,
         })
         .1;
         h.node.wall_clock_slot_for_test = Some(slot + wall_clock_after);

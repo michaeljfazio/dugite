@@ -342,6 +342,7 @@ async fn start_governor(h: &Harness, lc: &mut ConnectionLifecycleManager) -> Gen
     let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(GsmSnapshot {
         state: GenesisSyncState::PreSyncing,
         loe_slot: Some(0),
+        genesis_mode: true,
     });
     let (action_tx, actions) = mpsc::channel(8);
     let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));
@@ -833,6 +834,7 @@ async fn the_jumpers_jump_while_the_header_of_the_dynamo_waits() {
     let (_state, state_rx) = tokio::sync::watch::channel(GsmSnapshot {
         state: GenesisSyncState::Syncing,
         loe_slot: Some(0),
+        genesis_mode: true,
     });
     lc.gsm_snapshot_rx = state_rx;
     let dynamo: SocketAddr = "127.0.0.1:39821".parse().unwrap();

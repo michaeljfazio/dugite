@@ -890,13 +890,13 @@ fn a_genesis_relay_discards_its_bootstrap_peers_and_requests_big_ledger_peers_un
         let mut h = prepared_with(String::new(), Some(closed_loopback_addr())).await;
         let path = h.dir.path().join("peer-snapshot.json");
         std::fs::write(path, peer_snapshot(h.node.network_magic)).unwrap();
-        // The harness node was built in Praos mode, so its GSM starts
-        // CaughtUp: publish PreSyncing (a restart too old to be caught up)
-        // in its place, as the Genesis GSM would.
+        // No GSM actor: the state stays PreSyncing (a restart too old to be
+        // caught up).
         let parts = h.node.gsm_actor_parts.take().expect("the GSM actor parts");
         parts.snapshot_tx.send_replace(crate::gsm::GsmSnapshot {
             state: GenesisSyncState::PreSyncing,
             loe_slot: Some(0),
+            genesis_mode: true,
         });
         drop(parts);
         assert!(!h.node.topology.local_roots.is_empty());

@@ -250,6 +250,7 @@ async fn a_ledger_held_back_by_the_loe_is_not_halted() {
     let (_gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
         state: crate::gsm::GenesisSyncState::Syncing,
         loe_slot: Some(5),
+        genesis_mode: true,
     });
     h.node.gsm_snapshot_rx = gsm_rx;
     let _tx = start(&h);
@@ -273,6 +274,7 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
     let (gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
         state: crate::gsm::GenesisSyncState::Syncing,
         loe_slot: Some(5),
+        genesis_mode: true,
     });
     h.node.gsm_snapshot_rx = gsm_rx;
     let _tx = start(&h);
@@ -281,6 +283,7 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
     gsm_tx.send_replace(crate::gsm::GsmSnapshot {
         state: crate::gsm::GenesisSyncState::CaughtUp,
         loe_slot: None,
+        genesis_mode: true,
     });
     assert!(
         !halted_within(&h, TIMEOUT / 2).await,
