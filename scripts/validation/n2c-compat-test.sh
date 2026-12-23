@@ -44,8 +44,9 @@
 #     report.json                machine-readable report (one record per query)
 #
 # EXIT CODES
-#   0 — every query matched (and both sides succeeded)
-#   1 — at least one query diverged, errored, or timed out
+#   0 — every query that ran matched (and both sides succeeded)
+#   1 — at least one query diverged, errored, timed out or gave an empty reply;
+#       or no query was compared; or, with --require-all, one was skipped
 #
 # FILING FAILURES AS ISSUES
 #   report.md lists each failing query with a link to its .diff file. The
@@ -73,6 +74,7 @@ QUERY_TIMEOUT="${QUERY_TIMEOUT:-60}"
 
 ONLY_QUERY=""
 SKIP_QUERIES=""  # space-separated list
+REQUIRE_ALL=0
 
 # ── Usage ────────────────────────────────────────────────────────────────────
 usage() {
@@ -98,6 +100,7 @@ FLAGS
     --only           <name>   Run only this query (repeatable is not supported;
                               pass comma-separated names if multiple)
     --skip           <name>   Skip this query (may be repeated)
+    --require-all             A skipped query is a failure
     --timeout        <secs>   Per-query timeout                 [default: 60]
     -h, --help                Show this help and exit
 
@@ -118,8 +121,9 @@ EXAMPLES
     scripts/validation/n2c-compat-test.sh --skip ledger-state --skip utxo-whole
 
 EXIT CODES
-    0  all queries matched
-    1  any query diverged, errored, or timed out
+    0  every query that ran matched
+    1  any query diverged, errored, timed out or gave an empty reply; or no
+       query was compared; or, with --require-all, one was skipped
 EOF
 }
 
@@ -136,6 +140,7 @@ while [[ $# -gt 0 ]]; do
         --address)        ADDRESS="$2"; shift 2 ;;
         --only)           ONLY_QUERY="$2"; shift 2 ;;
         --skip)           SKIP_QUERIES="$SKIP_QUERIES $2"; shift 2 ;;
+        --require-all)    REQUIRE_ALL=1; shift ;;
         --timeout)        QUERY_TIMEOUT="$2"; shift 2 ;;
         -h|--help)        usage; exit 0 ;;
         *)
@@ -567,6 +572,16 @@ drive_query() {
         return 1
     fi
 
+    # Two empty replies are equal and compare nothing.
+    local side
+    for side in dugite haskell; do
+        if ! grep -q '[^[:space:]]' "$OUT_DIR/$side/${name}.json"; then
+            log "      ERROR (empty reply from $side)"
+            RESULT_STATUS[idx]="error"
+            return 1
+        fi
+    done
+
     if normalize_and_diff "$name"; then
         log "      PASS"
         RESULT_STATUS[idx]="pass"
@@ -580,6 +595,8 @@ drive_query() {
 }
 
 # ── Report writers ───────────────────────────────────────────────────────────
+# Also sets RESULT_LINE, the last line of the output, which names the skips.
+RESULT_LINE=""
 write_reports() {
     local report_md="$OUT_DIR/report.md"
     local report_json="$OUT_DIR/report.json"
@@ -690,7 +707,17 @@ write_reports() {
     log "Wrote $report_json"
     log "Summary: total=$total pass=$pass diff=$fail error=$errored skipped=$skipped"
 
+    RESULT_LINE="$pass passed, $((fail + errored)) failed, $skipped of $total skipped"
     if (( fail > 0 || errored > 0 )); then
+        RESULT_LINE="$RESULT_LINE — see $OUT_DIR/report.md"
+        return 1
+    fi
+    if (( pass == 0 )); then
+        RESULT_LINE="$RESULT_LINE — nothing was compared"
+        return 1
+    fi
+    if (( REQUIRE_ALL == 1 && skipped > 0 )); then
+        RESULT_LINE="$RESULT_LINE — --require-all allows none"
         return 1
     fi
     return 0
@@ -718,10 +745,10 @@ main() {
     done
 
     if write_reports; then
-        log "RESULT: all queries passed or skipped"
+        log "RESULT: PASS: $RESULT_LINE"
         exit 0
     else
-        log "RESULT: divergences or errors detected — see $OUT_DIR/report.md"
+        log "RESULT: FAIL: $RESULT_LINE"
         exit 1
     fi
 }
