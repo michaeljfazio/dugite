@@ -8097,6 +8097,19 @@ pub(crate) mod tests {
         ((c.tip_slot, c.tip_hash), c.pending_headers.len())
     }
 
+    /// The blocks that BlockFetch would ask the peer for.
+    pub(crate) async fn pending_blocks(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) -> Vec<[u8; 32]> {
+        let chains = lc.candidate_chains.read().await;
+        chains[&addr]
+            .pending_headers
+            .iter()
+            .map(|h| h.hash)
+            .collect()
+    }
+
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k`.
     pub(crate) fn lifecycle_on(
