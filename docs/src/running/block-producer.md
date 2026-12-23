@@ -147,6 +147,8 @@ Only the start makes this check. A `SIGHUP` that re-reads the credential files d
 >
 > **A `SIGHUP` during startup does not change forging.** As in cardano-node, the topology is read at once and used when startup ends; config changes wait until then; forging is not reconfigured at all. So a producer whose key files you moved away during its startup **still forges** when startup ends, and if you have promoted another node meanwhile, two producers forge for one pool. Send `SIGHUP` again once the node has started and wait for `block forging is disabled` in the log, or stop the node, before you promote another.
 
+> **The role of a node is fixed when it starts.** As in cardano-node, a node started with the three credential options is a block producer for the `PeerSharing` default (off) and for the topology notices, whether or not it forges, and a `SIGHUP` that starts or stops forging changes neither. A node started without them is a relay: no `SIGHUP` makes it forge, and it shares its peers by default. So start a node that is to be a producer with its key files, or restart it once with them.
+
 As in cardano-node, every `SIGHUP` re-reads the three credential files from the paths given on the command line:
 
 | Credential files at the SIGHUP | Result |

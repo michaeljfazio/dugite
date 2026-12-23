@@ -1710,6 +1710,24 @@ pub struct Node {
     /// forges (`StartAsNonProducingNode`). The peer-sharing default keys off
     /// this, as cardano-node's keys off `hasProtocolFile` (`POM.hs` L949-953),
     /// so a standby producer does not start sharing peers.
+    ///
+    /// This is the node's role and it is the start's: no SIGHUP changes it,
+    /// whatever it does to forging. cardano-node 11.2.4 has no other. Its role
+    /// is `hasProtocolFile (ncProtocolFiles nc)`, whether a credential file was
+    /// named, not whether the node forges, and `nc` is the configuration of the
+    /// start in both of its uses:
+    ///
+    /// - `POM.hs` L949-955, `ncPeerSharing`, handed to the diffusion once
+    ///   (`Run.hs` L429 `rnPeerSharing = ncPeerSharing nc`);
+    /// - `Configuration/TopologyP2P.hs` L143, `isBlockProducer =
+    ///   hasProtocolFile ncProtocolFiles`, for the topology notices, read at
+    ///   each SIGHUP from the same `nc` (`Run.hs` L628-629:
+    ///   `updateBlockForging .. nodeKernel nc` then
+    ///   `updateTopologyConfiguration startupTracer nc ..`).
+    ///
+    /// `updateBlockForging` reads the files that `nc` names too, so a node
+    /// started without them cannot be made to forge by a signal, and one that
+    /// can forge has been a block producer here since its start.
     pub(crate) has_forging_credentials: bool,
     /// Broadcast sender for announcing forged blocks to connected peers
     pub(crate) block_announcement_tx:
@@ -5718,6 +5736,7 @@ impl Node {
 
         // Initialize peer manager
         {
+            // The role is the start's, see `has_forging_credentials`.
             let pm_config =
                 peer_manager_config(&self.config, &self.topology, self.has_forging_credentials);
             let mut pm = NodePeerManager::new(pm_config);
@@ -6073,6 +6092,10 @@ impl Node {
             let log_handle = self.log_handle.clone();
             let pm_for_sighup = peer_manager.clone();
             let genesis_for_sighup = self.consensus_mode == "genesis";
+            // The role the notices of a reloaded topology are written for is the
+            // start's, not what the reload below makes of forging: cardano-node's
+            // `isBlockProducer = hasProtocolFile ncProtocolFiles`
+            // (`TopologyP2P.hs` L143) over the `nc` of the start (`Run.hs` L629).
             let producer_for_sighup = self.has_forging_credentials;
             let metrics_for_sighup = self.metrics.clone();
             let runtime_config_tx_for_sighup = runtime_config_tx;
@@ -6440,6 +6463,7 @@ impl Node {
             let n2n_listen_addr = self.listen_addr;
             let n2n_shutdown_rx = shutdown_rx.clone();
             let n2n_network_magic = self.network_magic;
+            // The role is the start's, see `has_forging_credentials`.
             let n2n_peer_sharing = self
                 .config
                 .effective_peer_sharing(self.has_forging_credentials);
@@ -6731,6 +6755,7 @@ impl Node {
                 .unwrap_or(true);
         let mut lifecycle = ConnectionLifecycleManager::new(
             self.network_magic,
+            // The role is the start's, see `has_forging_credentials`.
             self.config
                 .effective_peer_sharing(self.has_forging_credentials),
             connect_timeout,
