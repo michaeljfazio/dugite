@@ -134,6 +134,56 @@ fn the_socket_comes_from_an_option_or_the_variable() {
     assert!(error.contains("--fee is required"), "{error}");
 }
 
+/// The queries took `node.sock` in the current folder. cardano-cli 11.7.0.0 says
+/// `Missing:  --socket-path SOCKET_PATH`. One query for each way to the node: at the chosen tip, at
+/// the immutable tip, and without a choice.
+#[test]
+fn a_query_takes_the_socket_from_an_option_or_the_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let queries: [&[&str]; 5] = [
+        &["tip"],
+        &["tip", "--immutable-tip"],
+        &["pool-state", "--all-stake-pools"],
+        &["protocol-parameters"],
+        &["tx-mempool", "info"],
+    ];
+    for query in queries {
+        let run = |options: &[&str], variable: Option<&str>| {
+            let mut cli = Command::new(env!("CARGO_BIN_EXE_dugite-cli"));
+            cli.arg("query").args(query).args(options);
+            cli.current_dir(dir.path());
+            cli.env_remove("CARDANO_NODE_NETWORK_ID");
+            cli.env_remove("CARDANO_NODE_SOCKET_PATH");
+            if let Some(value) = variable {
+                cli.env("CARDANO_NODE_SOCKET_PATH", value);
+            }
+            let output = cli.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{query:?}");
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let network = ["--testnet-magic", "1"];
+        let error = run(&network, None);
+        assert!(
+            error.contains("Missing: --socket-path"),
+            "{query:?}: {error}"
+        );
+        let error = run(&network, Some("of-the-variable"));
+        assert!(
+            error.contains(NOT_CONNECTED) && error.contains("of-the-variable"),
+            "{query:?}: {error}"
+        );
+        let both = [&network[..], &["--socket-path", "of-the-option"]].concat();
+        let error = run(&both, Some("of-the-variable"));
+        assert!(
+            error.contains(NOT_CONNECTED) && error.contains("of-the-option"),
+            "{query:?}: {error}"
+        );
+        // Without a network and a socket the network is named, as before.
+        let error = run(&[], None);
+        assert!(error.contains(MISSING), "{query:?}: {error}");
+    }
+}
+
 /// Something listens at the path of the variable, and nothing connects to it.
 #[test]
 fn the_socket_option_overrides_the_variable() {

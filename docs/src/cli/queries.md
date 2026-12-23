@@ -601,7 +601,7 @@ dugite-cli query leadership-schedule \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--socket-path` | No (default `node.sock`) | Path to the node socket. Overrides `CARDANO_NODE_SOCKET_PATH` |
+| `--socket-path` | Yes, or `CARDANO_NODE_SOCKET_PATH` | Path to the node socket. Overrides the variable |
 | `--mainnet` | One of the two, or `CARDANO_NODE_NETWORK_ID` | Use the mainnet magic ID |
 | `--testnet-magic` | See `--mainnet` | Testnet magic ID |
 | `--genesis` | Yes | Shelley genesis file path |
