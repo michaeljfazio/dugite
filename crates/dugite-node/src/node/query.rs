@@ -196,13 +196,13 @@ fn sort_reward_wire_credentials(
 /// ```
 ///
 /// This is a reporting-only adjustment: it must NOT be written back into the
-/// ledger state, or the refund would be applied twice.
+/// ledger state, or the refund would be applied twice. Only `GetDRepState` makes
+/// it; the replies that carry the ledger state itself have the stored expiry.
 pub(crate) fn query_drep_expiry(
-    drep: &dugite_ledger::state::DRepRegistration,
+    stored: u64,
     num_dormant_epochs: u64,
     current_epoch: dugite_primitives::EpochNo,
 ) -> u64 {
-    let stored = drep.drep_expiry.0;
     let actual = stored.saturating_add(num_dormant_epochs);
     if actual < current_epoch.0 {
         stored
@@ -403,9 +403,8 @@ pub(crate) fn build_drep_snapshots(
         .dreps
         .iter()
         .map(|(hash, drep)| {
-            let expiry = query_drep_expiry(drep, ls.gov.governance.num_dormant_epochs, ls.epoch);
             let delegators = delegators_by_drep.remove(hash).unwrap_or_default();
-            drep_snapshot(hash, drep, expiry, delegators)
+            drep_snapshot(hash, drep, delegators)
         })
         .collect()
 }
@@ -424,7 +423,7 @@ fn build_pulser_drep_state(
         .flat_map(|snap| snap.drep_state.iter())
         .map(|(hash, drep)| {
             let delegators = drep.delegs.iter().map(typed_hash32_to_credential).collect();
-            drep_snapshot(hash, drep, drep.drep_expiry.0, delegators)
+            drep_snapshot(hash, drep, delegators)
         })
         .collect()
 }
@@ -432,7 +431,6 @@ fn build_pulser_drep_state(
 fn drep_snapshot(
     hash: &dugite_primitives::hash::Hash32,
     drep: &dugite_ledger::state::DRepRegistration,
-    expiry_epoch: u64,
     delegators: Vec<(u8, Vec<u8>)>,
 ) -> crate::node::n2c_query::DRepSnapshot {
     crate::node::n2c_query::DRepSnapshot {
@@ -444,7 +442,7 @@ fn drep_snapshot(
         deposit: drep.deposit.0,
         anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
         anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
-        expiry_epoch,
+        expiry_epoch: drep.drep_expiry.0,
         delegators,
     }
 }
@@ -4496,7 +4494,7 @@ mod tests {
         // => stored expiry 22.  The old code answered 1 + 20 = 21.
         let drep = drep_with(1, 22);
         assert_eq!(
-            query_drep_expiry(&drep, 0, EpochNo(3)),
+            query_drep_expiry(drep.drep_expiry.0, 0, EpochNo(3)),
             22,
             "UpdateDRep/vote must move the reported expiry"
         );
@@ -4508,8 +4506,8 @@ mod tests {
         // the VState, so quiet-governance epochs are refunded for reporting
         // even though the ledger has not refunded them yet.
         let drep = drep_with(1, 21);
-        assert_eq!(query_drep_expiry(&drep, 1, EpochNo(3)), 22);
-        assert_eq!(query_drep_expiry(&drep, 4, EpochNo(3)), 25);
+        assert_eq!(query_drep_expiry(drep.drep_expiry.0, 1, EpochNo(3)), 22);
+        assert_eq!(query_drep_expiry(drep.drep_expiry.0, 4, EpochNo(3)), 25);
     }
 
     #[test]
@@ -4517,9 +4515,9 @@ mod tests {
         // Haskell: `if actualExpiry < currentEpoch then currentExpiry else actualExpiry`.
         // 5 + 2 = 7 < 20 => the refund is discarded, not applied.
         let drep = drep_with(1, 5);
-        assert_eq!(query_drep_expiry(&drep, 2, EpochNo(20)), 5);
+        assert_eq!(query_drep_expiry(drep.drep_expiry.0, 2, EpochNo(20)), 5);
         // Boundary: `actual == current_epoch` is NOT "less than", so it applies.
-        assert_eq!(query_drep_expiry(&drep, 2, EpochNo(7)), 7);
+        assert_eq!(query_drep_expiry(drep.drep_expiry.0, 2, EpochNo(7)), 7);
     }
 
     #[test]
@@ -4528,13 +4526,16 @@ mod tests {
         // stores 0, but it does carry `drepExpiry` verbatim.  The old formula
         // answered `0 + drep_activity` for every DRep on such a database.
         let drep = drep_with(0, 431);
-        assert_eq!(query_drep_expiry(&drep, 0, EpochNo(400)), 431);
+        assert_eq!(query_drep_expiry(drep.drep_expiry.0, 0, EpochNo(400)), 431);
     }
 
     #[test]
     fn query_drep_expiry_saturates_instead_of_overflowing() {
         let drep = drep_with(0, u64::MAX);
-        assert_eq!(query_drep_expiry(&drep, 3, EpochNo(1)), u64::MAX);
+        assert_eq!(
+            query_drep_expiry(drep.drep_expiry.0, 3, EpochNo(1)),
+            u64::MAX
+        );
     }
 
     // ─── credential_to_bytes ─────────────────────────────────────────────────
