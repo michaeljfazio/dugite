@@ -212,18 +212,86 @@ fn an_empty_map_and_a_double_null_interval_are_refused() {
 // and `e0 33..` (testnet, key). Key 26 is a map from the 29 account address bytes; `>=1` is
 // `[1, null]`, `<9` is `[null, 9]`, `>=1,<9` is `[1, 9]`.
 //
-// Also recorded, and NOT read by dugite yet (the exact form and body key 27 are a separate
-// issue, so these are kept here as text and tested by nothing):
+// `=5` is the exact balance and is written as the coin alone, `... 181a a1 581d e0aa.. 05`
+// (`CARDANO_CLI_EXACT`).
 //
-// * `--account-balance-interval <e0 aa..>=5` writes the bare coin, `... 181a a1 581d e0aa.. 05`:
-//   `83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05a0f6`
-//   txid `6146f17c6d0b33b14b9f0a8dfaff79dc5893e46e5a7583bf80cbe20e243f60f7`
+// Also recorded, and NOT read by dugite yet (body key 27 is not decoded, so this is kept here
+// as text and tested by nothing):
+//
 // * `--starting-account-balance-interval <e0 aa..>>=1,<9` writes body key 27, the same map:
 //   `83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181ba1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa820109a0f6`
 //   txid `d9a240e61974058ea4b27faa971d49a57274bffcb7622d65df011b09c317c8f8`
-// * the same account twice is refused by cardano-cli before it writes anything: "Duplicate
-//   accounts in --account-balance-interval"; and `>=9,<1` by its option parser: "The lower
-//   bound must be strictly less than the upper bound".
+//
+// cardano-cli refuses the same account twice before it writes anything ("Duplicate accounts in
+// --account-balance-interval"), and `>=9,<1` in its option parser ("The lower bound must be
+// strictly less than the upper bound").
+
+/// `--account-balance-interval <e0 aa..>=5`: transaction bytes and id.
+const CARDANO_CLI_EXACT: (&str, &str) = (
+    "83a400d901028182582011111111111111111111111111111111111111111111111111111111111111110001800200181aa1581de0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05a0f6",
+    "6146f17c6d0b33b14b9f0a8dfaff79dc5893e46e5a7583bf80cbe20e243f60f7",
+);
+
+/// An exact balance is the coin alone: it decodes as that, keeps cardano-cli's id and is
+/// written back as the coin alone, not as `[5, 6]`.
+#[test]
+fn cardano_cli_exact_balance_decodes_and_encodes_as_the_coin_alone() {
+    let (cbor_hex, id) = CARDANO_CLI_EXACT;
+    let bytes = hex::decode(cbor_hex).unwrap();
+    let mut tx = decode_transaction(7, &bytes)
+        .unwrap_or_else(|e| panic!("cardano-cli's exact balance is refused: {e}"));
+    assert_eq!(tx.hash.to_hex(), id);
+    assert_eq!(
+        tx.body.account_balance_intervals,
+        vec![(
+            account(0xE0, 0xAA),
+            AccountBalanceInterval::exactly(Lovelace(5))
+        )]
+    );
+    tx.raw_cbor = None;
+    tx.raw_body_cbor = None;
+    tx.raw_witness_cbor = None;
+    assert_eq!(hex::encode(encode_transaction(&tx)), cbor_hex);
+}
+
+/// `TypeUInt` and `TypeUInt64` are both the exact balance (`Dijkstra/Scripts.hs` L687-688):
+/// every width of an unsigned integer, zero included. A negative integer is neither form.
+#[test]
+fn an_exact_balance_of_any_width_decodes() {
+    for (coin_bytes, coin) in [
+        (vec![0x00], 0u64),
+        (vec![0x17], 23),
+        (vec![0x18, 0x18], 24),
+        (vec![0x19, 0x01, 0x00], 256),
+        (vec![0x1a, 0x00, 0x01, 0x00, 0x00], 65_536),
+        (
+            vec![0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            u64::MAX,
+        ),
+    ] {
+        let m = map_of(&[(account(0xE0, 0xA0), coin_bytes.clone())]);
+        let tx = decode(&m).unwrap_or_else(|e| panic!("exact {coin}: {e}"));
+        assert_eq!(
+            tx.body.account_balance_intervals,
+            vec![(
+                account(0xE0, 0xA0),
+                AccountBalanceInterval::exactly(Lovelace(coin))
+            )]
+        );
+        // The encoder writes the same coin, in the shortest form.
+        let mut tx = tx;
+        tx.raw_cbor = None;
+        tx.raw_body_cbor = None;
+        tx.raw_witness_cbor = None;
+        assert_eq!(
+            hex::encode(encode_transaction(&tx)),
+            hex::encode(tx_with_key26(&m)),
+            "exact {coin}"
+        );
+    }
+    let negative = map_of(&[(account(0xE0, 0xA0), vec![0x20])]);
+    assert!(decode(&negative).is_err(), "-1 is not a balance");
+}
 
 /// (transaction bytes, transaction id), both as cardano-cli gave them.
 const CARDANO_CLI_KEY_26: [(&str, &str); 7] = [

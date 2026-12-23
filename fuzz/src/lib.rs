@@ -1854,7 +1854,11 @@ impl Gen<'_> {
                 };
                 balance_intervals.push((
                     self.reward_account(),
-                    AccountBalanceInterval { lower, upper },
+                    AccountBalanceInterval {
+                        lower,
+                        upper,
+                        exact: None,
+                    },
                 ));
             }
             // A Haskell `Map AccountAddress _`: unique keys, ledger order.
@@ -2437,7 +2441,11 @@ impl Gen<'_> {
             };
             balance_intervals.push((
                 self.reward_account(),
-                AccountBalanceInterval { lower, upper },
+                AccountBalanceInterval {
+                    lower,
+                    upper,
+                    exact: None,
+                },
             ));
         }
         // A Haskell `Map AccountAddress _`: unique keys, ledger order.

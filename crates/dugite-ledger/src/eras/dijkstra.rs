@@ -2309,14 +2309,20 @@ fn check_account_balance_intervals(
     if !outside.is_empty() {
         let each = outside
             .iter()
-            .map(|(acct, balance, interval)| {
-                format!(
+            .map(|(acct, balance, interval)| match interval.exact {
+                Some(exact) => format!(
+                    "account {} balance {} is not exactly {}",
+                    hex_encode(acct),
+                    balance,
+                    exact.0,
+                ),
+                None => format!(
                     "account {} balance {} not in interval [{:?}, {:?})",
                     hex_encode(acct),
                     balance,
                     interval.lower.map(|c| c.0),
                     interval.upper.map(|c| c.0),
-                )
+                ),
             })
             .collect::<Vec<_>>()
             .join(", ");

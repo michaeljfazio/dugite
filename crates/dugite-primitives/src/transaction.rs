@@ -1111,21 +1111,33 @@ impl Default for TransactionBody {
 ///
 /// Wire shape (matches upstream `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`):
 /// a 2-element CBOR array `[lower, upper]` where each element is either a
-/// `Coin` (uint) or CBOR `null`. The Haskell decoder rejects `[null, null]`.
+/// `Coin` (uint) or CBOR `null`, or a bare `Coin` for an exact balance. The Haskell decoder
+/// rejects `[null, null]`.
 ///
 /// Semantics:
 /// - `lower` is **inclusive** (`Inclusive Coin` in Haskell)
 /// - `upper` is **exclusive** (`Exclusive Coin` in Haskell)
+/// - `exact` is the whole predicate when it is set, and then both bounds are `None`
 ///
 /// The UTXO predicate is `lower <= balance && balance < upper` (with each
 /// half skipped when its bound is `None`). A balance that falls outside the
 /// declared interval triggers `AccountBalanceOutOfRange` at apply time.
+///
+/// Haskell has four constructors (cardano-ledger `8af7a3a915`, `Dijkstra/Scripts.hs`
+/// L670-674): `AccountBalanceLowerBound`, `AccountBalanceUpperBound`,
+/// `AccountBalanceBothBounds` and `AccountBalanceExact !Coin`. The last is written as the coin
+/// alone (L682) and holds when the balance equals it (`Rules/Entities.hs` L460). It is not the
+/// same value as `[n, n + 1]`: the two are written differently, so it has a field of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub struct AccountBalanceInterval {
     /// Inclusive lower bound. `None` encodes as CBOR `null` (no floor).
     pub lower: Option<Lovelace>,
     /// Exclusive upper bound. `None` encodes as CBOR `null` (no ceiling).
     pub upper: Option<Lovelace>,
+    /// `AccountBalanceExact`: the balance must be this. When set, `lower` and `upper` are
+    /// `None` and the value is written as the coin alone.
+    #[serde(default)]
+    pub exact: Option<Lovelace>,
 }
 
 impl AccountBalanceInterval {
@@ -1134,6 +1146,7 @@ impl AccountBalanceInterval {
         AccountBalanceInterval {
             lower: Some(lower),
             upper: Some(upper),
+            exact: None,
         }
     }
 
@@ -1142,6 +1155,7 @@ impl AccountBalanceInterval {
         AccountBalanceInterval {
             lower: Some(lower),
             upper: None,
+            exact: None,
         }
     }
 
@@ -1150,6 +1164,16 @@ impl AccountBalanceInterval {
         AccountBalanceInterval {
             lower: None,
             upper: Some(upper),
+            exact: None,
+        }
+    }
+
+    /// `AccountBalanceExact`: the balance must be exactly `coin`.
+    pub fn exactly(coin: Lovelace) -> Self {
+        AccountBalanceInterval {
+            lower: None,
+            upper: None,
+            exact: Some(coin),
         }
     }
 
@@ -1161,7 +1185,13 @@ impl AccountBalanceInterval {
     ///
     /// Mirrors the UTXO predicate in
     /// `Cardano.Ledger.Dijkstra.Rules.Utxo` (Phase 3.3 of issue #475).
+    ///
+    /// An exact balance holds iff the balance equals it (`accountBalanceIntervalContains`,
+    /// `Rules/Entities.hs` L455-460: `AccountBalanceExact n -> bal == n`).
     pub fn contains(&self, balance: Lovelace) -> bool {
+        if let Some(exact) = self.exact {
+            return balance == exact;
+        }
         if let Some(lo) = self.lower {
             if balance < lo {
                 return false;
@@ -1175,12 +1205,12 @@ impl AccountBalanceInterval {
         true
     }
 
-    /// Whether the interval is degenerate (both bounds `None`).
+    /// Whether the interval is degenerate (both bounds `None`, and no exact balance).
     ///
     /// The Haskell decoder rejects this case; provided here so callers
     /// constructing intervals in-memory can validate before serialising.
     pub fn is_degenerate(&self) -> bool {
-        self.lower.is_none() && self.upper.is_none()
+        self.lower.is_none() && self.upper.is_none() && self.exact.is_none()
     }
 }
 
@@ -1936,8 +1966,27 @@ mod tests {
         let degenerate = AccountBalanceInterval {
             lower: None,
             upper: None,
+            exact: None,
         };
         assert!(degenerate.is_degenerate());
+        assert!(!AccountBalanceInterval::exactly(Lovelace(0)).is_degenerate());
+    }
+
+    /// `AccountBalanceExact n -> bal == n`: only that balance, and zero is a balance.
+    #[test]
+    fn an_exact_account_balance_holds_for_that_balance_only() {
+        let five = AccountBalanceInterval::exactly(Lovelace(5));
+        assert!(five.contains(Lovelace(5)));
+        assert!(!five.contains(Lovelace(4)));
+        assert!(!five.contains(Lovelace(6)));
+        let zero = AccountBalanceInterval::exactly(Lovelace(0));
+        assert!(zero.contains(Lovelace(0)));
+        assert!(!zero.contains(Lovelace(1)));
+        // Not the same value as the interval that holds for the same balance.
+        assert_ne!(
+            five,
+            AccountBalanceInterval::closed_open(Lovelace(5), Lovelace(6))
+        );
         assert!(!AccountBalanceInterval::at_least(Lovelace(1)).is_degenerate());
         assert!(!AccountBalanceInterval::below(Lovelace(1)).is_degenerate());
         assert!(!AccountBalanceInterval::closed_open(Lovelace(1), Lovelace(2)).is_degenerate());
