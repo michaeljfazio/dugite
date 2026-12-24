@@ -298,7 +298,7 @@ pub(super) type Configuration = (
 
 fn import_of(dir: &Path, (genesis, params, config): Configuration) -> anyhow::Result<LedgerState> {
     let native = dir.join("ledger-snapshot.bin");
-    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config, None)?;
+    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config, None, &|_| Ok(()))?;
     let mut ledger = LedgerState::load_snapshot(&native)?;
     Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
     Ok(ledger)
@@ -371,12 +371,14 @@ fn an_import_in_another_epoch_than_the_configuration_gives_is_refused() {
 }
 
 /// The ledger state of a Mithril import comes from the database of a running node, so it can
-/// be newer than the last block that came with it. The start imports it and passes it over,
-/// as cardano-node does (`InitFailureTooRecent`, ouroboros-consensus 5.5.0.0
-/// `LedgerDB/API.hs`): the ledger is never ahead of the ChainDB. With its block stored it is
-/// the start point.
+/// be newer than the last block that came with it. The start refuses to import it. With its
+/// block stored it is the start point.
+///
+/// An earlier version left it as a ledger snapshot. The start passes that over, as cardano-node
+/// does (`InitFailureTooRecent`, ouroboros-consensus 5.5.0.0 `LedgerDB/API.hs`): the ledger is
+/// never ahead of the ChainDB.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_imported_state_newer_than_the_stored_blocks_is_passed_over() {
+async fn an_imported_state_newer_than_the_stored_blocks_is_not_used() {
     use dugite_primitives::block::Point;
     let mut blocks = Vec::new();
     let mut d = Decoder::new(BLOCKS);
@@ -420,6 +422,37 @@ async fn an_imported_state_newer_than_the_stored_blocks_is_passed_over() {
 
             let mut storage = super::startup_replay_tests::lsm_storage();
             storage.utxo.backend = backend;
+            if !used {
+                let error = super::era_tag_tests::try_build_node(dir.path(), storage.clone());
+                let error = error.err().expect("refused").to_string();
+                for part in [
+                    files.display().to_string(),
+                    hash.to_hex(),
+                    format!("the stored blocks end at {end}"),
+                    super::start_point::NEWER_THAN_THE_CHAIN.to_string(),
+                    "Import a later Mithril snapshot".to_string(),
+                ] {
+                    assert!(error.contains(&part), "no {part} in {error}");
+                }
+                assert!(files.join("tables").exists(), "the files stay");
+                let db = dir.path().join("db");
+                assert!(super::start_point::ledger_snapshot_files(&db).is_empty());
+
+                let (_, params, config) = configuration(super::era_tag_tests::triggers_up_to(
+                    dugite_primitives::era::Era::Conway,
+                ));
+                let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+                Node::import_haskell_ledger_snapshot(
+                    &files,
+                    &latest,
+                    &params,
+                    &config,
+                    None,
+                    &|_| Ok(()),
+                )
+                .unwrap();
+                std::fs::remove_dir_all(&import).unwrap();
+            }
             let before = logs.lines_with("LATER Mithril snapshot").len();
             let node = super::era_tag_tests::build_node(dir.path(), storage);
             assert!(!import.exists(), "control: the state was imported");

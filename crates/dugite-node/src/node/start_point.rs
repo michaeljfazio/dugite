@@ -33,6 +33,16 @@ const FILE_PREFIX: &str = "ledger-snapshot-epoch";
 /// `ledger-snapshot.bin`: a hard link to the newest ledger snapshot.
 pub(crate) const LATEST_SNAPSHOT: &str = "ledger-snapshot.bin";
 
+/// The folder with the ledger state of a Mithril import, which the next start turns into a
+/// ledger snapshot.
+pub(crate) const MITHRIL_STATE: &str = "haskell-ledger";
+
+/// What [`MITHRIL_STATE`] is called for a moment, to see whether it can be renamed.
+pub(crate) const MITHRIL_STATE_TRIED: &str = "haskell-ledger.renaming";
+
+/// What [`MITHRIL_STATE`] is called once it is imported, until it is deleted.
+pub(crate) const MITHRIL_STATE_DONE: &str = "haskell-ledger.imported";
+
 /// The file a ledger snapshot with this epoch and tip slot is written to.
 pub(crate) fn ledger_snapshot_path(database_path: &Path, epoch: u64, slot: u64) -> PathBuf {
     database_path.join(format!("{FILE_PREFIX}{epoch}-slot{slot}.bin"))
@@ -389,6 +399,39 @@ fn on_chain_at(
         })
 }
 
+/// How deep the block `hash` at `slot` is on the selected chain, or why a ledger there
+/// cannot be placed on it. An error is a failed read.
+pub(crate) fn place_on_chain(
+    database_path: &Path,
+    chain_db: &dugite_storage::ChainDB,
+    k: u64,
+    slot: u64,
+    hash: &Hash32,
+) -> Result<Result<Depth, &'static str>, UnreadableStoreSnapshot> {
+    if on_chain_at(database_path, chain_db, hash)? != Some(SlotNo(slot)) {
+        let end = chain_db.get_tip().point.slot().map_or(0, |s| s.0);
+        return Ok(Err(if follows_the_selected_chain(chain_db, hash) {
+            AFTER_THE_CHAIN
+        } else if slot > end {
+            NEWER_THAN_THE_CHAIN
+        } else {
+            "its tip is not on the selected chain"
+        }));
+    }
+    let tip_block_no = chain_db.get_tip().block_number.0;
+    let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
+    let has_immutable = chain_db.get_immutable_tip_point().is_some();
+    Ok(Ok(match chain_db.get_volatile_block_meta(hash) {
+        Some((_, block_no)) if tip_block_no.saturating_sub(block_no.0) >= k => Depth::KDeep,
+        Some(_) => Depth::Shallow,
+        // On the immutable chain, at or below its tip.
+        None if has_immutable && tip_block_no.saturating_sub(immutable_tip_block_no) >= k => {
+            Depth::KDeep
+        }
+        None => Depth::Immutable,
+    }))
+}
+
 /// [`candidates`], also recording in `passed_over` every snapshot file left
 /// out, and why.
 pub(crate) fn candidates_and_passed_over(
@@ -399,9 +442,6 @@ pub(crate) fn candidates_and_passed_over(
     load: &mut dyn FnMut(&Path) -> Option<Loaded>,
     passed_over: &mut Vec<PassedOver>,
 ) -> Vec<Candidate> {
-    let tip_block_no = chain_db.get_tip().block_number.0;
-    let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
-    let has_immutable = chain_db.get_immutable_tip_point().is_some();
     let mut out = Vec::new();
     let files = match list_ledger_snapshots(database_path) {
         Ok(files) => files,
@@ -486,8 +526,16 @@ pub(crate) fn candidates_and_passed_over(
             pass(&file.path, slot, NO_PAIR);
             continue;
         }
-        let on_chain = match on_chain_at(database_path, chain_db, &hash) {
-            Ok(at) => at == Some(SlotNo(slot)),
+        let depth = match place_on_chain(database_path, chain_db, k, slot, &hash) {
+            Ok(Ok(depth)) => depth,
+            Ok(Err(reason)) => {
+                debug!(
+                    snapshot = %file.path.display(),
+                    "ledger snapshot tip is not on the selected chain"
+                );
+                pass(&file.path, slot, reason);
+                continue;
+            }
             // Every snapshot at or below the immutable tip is looked up there.
             // The ChainDB has noted the failure: the next start checks the chunks.
             Err(e) => {
@@ -500,31 +548,6 @@ pub(crate) fn candidates_and_passed_over(
                 });
                 continue;
             }
-        };
-        if !on_chain {
-            debug!(
-                snapshot = %file.path.display(),
-                "ledger snapshot tip is not on the selected chain"
-            );
-            let end = chain_db.get_tip().point.slot().map_or(0, |s| s.0);
-            let reason = if follows_the_selected_chain(chain_db, &hash) {
-                AFTER_THE_CHAIN
-            } else if slot > end {
-                NEWER_THAN_THE_CHAIN
-            } else {
-                "its tip is not on the selected chain"
-            };
-            pass(&file.path, slot, reason);
-            continue;
-        }
-        let depth = match chain_db.get_volatile_block_meta(&hash) {
-            Some((_, block_no)) if tip_block_no.saturating_sub(block_no.0) >= k => Depth::KDeep,
-            Some(_) => Depth::Shallow,
-            // On the immutable chain, at or below its tip.
-            None if has_immutable && tip_block_no.saturating_sub(immutable_tip_block_no) >= k => {
-                Depth::KDeep
-            }
-            None => Depth::Immutable,
         };
         out.push(Candidate {
             path: file.path,
@@ -928,6 +951,96 @@ pub(crate) fn same_file(a: &Path, _b: &Path, b_meta: &std::fs::Metadata) -> bool
 #[cfg(not(unix))]
 pub(crate) fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool {
     std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
+/// The slot of the newest ledger snapshot in the folder, and its file. Also one that is only
+/// `ledger-snapshot.bin` so far (see [`adopt_standalone_latest`]).
+pub(crate) fn newest_ledger_snapshot(
+    database_path: &Path,
+) -> Result<Option<(u64, PathBuf)>, UnreadableStoreSnapshot> {
+    let named = list_ledger_snapshots(database_path)
+        .map_err(|e| UnreadableStoreSnapshot::new(database_path, &e))?
+        .into_iter()
+        .filter_map(|file| Some((file.slot?, file.path)))
+        .max_by_key(|(slot, _)| *slot);
+    let latest = database_path.join(LATEST_SNAPSHOT);
+    if !latest
+        .try_exists()
+        .map_err(|e| UnreadableStoreSnapshot::new(&latest, &e))?
+    {
+        return Ok(named);
+    }
+    let latest = match dugite_ledger::SnapshotMeta::read_own(&latest)? {
+        Some(meta) => Some((meta.slot, latest)),
+        // Which one it is takes a load, and beside others it is a link to the newest.
+        None if named.is_some() => None,
+        None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
+            Ok(state) => state.tip.point.slot().map(|slot| (slot.0, latest)),
+            Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => return Err(e),
+            Err(_) => None,
+        },
+    };
+    Ok(named
+        .into_iter()
+        .chain(latest)
+        .max_by_key(|(slot, _)| *slot))
+}
+
+/// Rename a folder in the database folder, durably.
+fn rename_folder(database_path: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let (from, to) = (database_path.join(from), database_path.join(to));
+    let rename = || {
+        #[cfg(test)]
+        tests_failed_read::check(&to)?;
+        std::fs::rename(&from, &to)?;
+        sync_dir(database_path)
+    };
+    rename().map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot rename {} to {}: {e}", from.display(), to.display()),
+        )
+    })
+}
+
+/// Before anything looks for [`MITHRIL_STATE`]: give it back its name if a start was killed
+/// in [`try_to_rename_mithril_state`], and delete one that is imported.
+pub(crate) fn tidy_mithril_state(database_path: &Path) -> std::io::Result<()> {
+    let done = database_path.join(MITHRIL_STATE_DONE);
+    if let Err(e) = remove_path_if_exists(&done) {
+        warn!(
+            path = %done.display(),
+            "Failed to delete the imported Mithril ledger state, which is not needed any more: \
+             {e}. The next start tries again"
+        );
+    }
+    if database_path.join(MITHRIL_STATE_TRIED).try_exists()?
+        && !database_path.join(MITHRIL_STATE).try_exists()?
+    {
+        rename_folder(database_path, MITHRIL_STATE_TRIED, MITHRIL_STATE)?;
+    }
+    Ok(())
+}
+
+/// Whether [`finish_mithril_state`] will be able to rename the folder, found out by renaming
+/// it and back: permissions alone do not tell (a mount point, for one, cannot be renamed).
+pub(crate) fn try_to_rename_mithril_state(database_path: &Path) -> std::io::Result<()> {
+    let done = database_path.join(MITHRIL_STATE_DONE);
+    if done.try_exists()? {
+        return Err(std::io::Error::other(format!(
+            "{} is in the way and cannot be deleted",
+            done.display()
+        )));
+    }
+    rename_folder(database_path, MITHRIL_STATE, MITHRIL_STATE_TRIED)?;
+    rename_folder(database_path, MITHRIL_STATE_TRIED, MITHRIL_STATE)
+}
+
+/// [`MITHRIL_STATE`] is imported: no later start may import it again. It is renamed, which
+/// is one step, and then deleted. Only a failed rename is an error.
+pub(crate) fn finish_mithril_state(database_path: &Path) -> std::io::Result<()> {
+    rename_folder(database_path, MITHRIL_STATE, MITHRIL_STATE_DONE)?;
+    tidy_mithril_state(database_path)
 }
 
 /// What a stale UTxO store is renamed to while it is deleted.

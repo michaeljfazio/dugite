@@ -21,24 +21,31 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-const OLD: Snapshot = REAL[0];
-const NEW: Snapshot = REAL[1];
+/// Not `REAL[0]`: its block is the parent of the first recorded one, so it is not stored, and
+/// a state whose block is not on the stored chain is refused.
+const OLD: Snapshot = REAL[1];
+const NEW: Snapshot = REAL[2];
 
 type Utxos = Vec<(TransactionInput, TransactionOutput)>;
 
 /// A database with the chain up to the block of [`NEW`], and nothing else.
 fn database() -> tempfile::TempDir {
+    database_up_to(NEW.0)
+}
+
+/// As [`database`], with the blocks up to the one at `last`.
+fn database_up_to(last: u64) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shelley-genesis.json"), GENESIS).unwrap();
     std::fs::create_dir_all(dir.path().join("db/immutable")).unwrap();
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     let mut d = minicbor::Decoder::new(BLOCKS);
-    while blocks.last().is_none_or(|b| slot_of(b) < NEW.0) {
+    while blocks.last().is_none_or(|b| slot_of(b) < last) {
         let start = d.position();
         d.skip().unwrap();
         blocks.push(BLOCKS[start..d.position()].to_vec());
     }
-    assert_eq!(slot_of(blocks.last().unwrap()), NEW.0);
+    assert_eq!(slot_of(blocks.last().unwrap()), last);
     super::start_sequence_tests::append_to_the_immutable_db(dir.path(), &blocks);
     dir
 }
@@ -82,10 +89,19 @@ async fn start_of(dir: &Path) -> (u64, Utxos) {
     (slot.map_or(0, |s| s.0), utxos)
 }
 
+/// The slot of the newest ledger snapshot.
+fn newest_snapshot(dir: &Path) -> Option<u64> {
+    let newest = super::start_point::newest_ledger_snapshot(&dir.join("db")).unwrap();
+    newest.map(|(slot, _)| slot)
+}
+
 /// A database whose node has started from [`OLD`], with those outputs. There are more than
 /// the chain has, so that no start from another state has the same.
 async fn old_database() -> (tempfile::TempDir, Utxos) {
-    let dir = database();
+    started_from_old(database()).await
+}
+
+async fn started_from_old(dir: tempfile::TempDir) -> (tempfile::TempDir, Utxos) {
     let (tables, entries) = tables_with_the_stake_of(OLD.3, 2);
     assert!(entries > 300, "{entries}");
     write_snapshot(&files_at(dir.path(), OLD.0), OLD.2, &tables);
@@ -111,19 +127,26 @@ fn assert_step_was_met() {
 /// snapshot and moved to the store by the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
-    for tables in [NEW.3.to_vec(), tables_with_the_stake_of(NEW.3, 1).0] {
+    // With the reward update being computed, and complete.
+    for (state, copies) in [(OLD, 0), (OLD, 1), (NEW, 0), (NEW, 1)] {
+        let tables = match copies {
+            0 => state.3.to_vec(),
+            copies => tables_with_the_stake_of(state.3, copies).0,
+        };
         let direct = database();
-        to_import(direct.path(), &tables);
+        write_snapshot(&files_at(direct.path(), state.0), state.2, &tables);
         let direct_node = start(direct.path()).unwrap();
 
         let by_memory = database();
-        let files = to_import(by_memory.path(), &tables);
+        let files = files_at(by_memory.path(), state.0);
+        write_snapshot(&files, state.2, &tables);
         let db = by_memory.path().join("db");
         let (_, params, config) = configuration(super::era_tag_tests::triggers_up_to(
             dugite_primitives::era::Era::Conway,
         ));
         let latest = db.join(super::start_point::LATEST_SNAPSHOT);
-        Node::import_haskell_ledger_snapshot(&files, &latest, &params, &config, None).unwrap();
+        Node::import_haskell_ledger_snapshot(&files, &latest, &params, &config, None, &|_| Ok(()))
+            .unwrap();
         assert!(!store_of(by_memory.path()).exists(), "control");
         std::fs::remove_dir_all(db.join("haskell-ledger")).unwrap();
         let memory_node = start(by_memory.path()).unwrap();
@@ -142,7 +165,7 @@ async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
             let a = direct_node.ledger_state.read().await;
             let b = memory_node.ledger_state.read().await;
             assert_eq!(a.tip, b.tip);
-            assert_eq!(a.tip.point.slot().unwrap().0, NEW.0);
+            assert_eq!(a.tip.point.slot().unwrap().0, state.0);
             let stake = |l: &dugite_ledger::LedgerState| {
                 let mut stake: Vec<_> = l
                     .certs
@@ -196,7 +219,7 @@ async fn a_state_with_another_stake_than_its_outputs_stops_every_start() {
             assert!(files.join("tables").exists(), "the files stay");
         }
     }
-    assert!(!new.path().join("db/ledger-snapshot.bin").exists());
+    assert_eq!(newest_snapshot(new.path()), None);
     std::fs::remove_dir_all(old.path().join("db/haskell-ledger")).unwrap();
     let (slot, utxos) = start_of(old.path()).await;
     assert!(slot == OLD.0 && utxos == old_utxos, "slot {slot}");
@@ -234,6 +257,14 @@ async fn a_killed_import_leaves_no_store_that_a_start_would_use() {
 
         let half_filled = store_of(store.path());
         assert_eq!(half_filled.exists(), step != ImportStep::Wiped, "{step:?}");
+        // The snapshot of the store is saved before the ledger snapshot, never after it.
+        let pair = dugite_ledger::state::utxo_store_snapshot_tip(&half_filled, NEW.0).unwrap();
+        assert_eq!(
+            pair.is_some(),
+            step == ImportStep::BeforeLedgerSnapshot,
+            "{step:?}"
+        );
+        assert_eq!(newest_snapshot(store.path()), Some(OLD.0), "{step:?}");
         if matches!(step, ImportStep::Entry(_) | ImportStep::BeforeStoreSnapshot) {
             assert!(
                 UtxoStore::open(&half_filled).unwrap().holds_entries(),
@@ -337,6 +368,105 @@ async fn a_held_store_is_not_wiped_by_the_import() {
         let (slot, utxos) = start_of(kept.path()).await;
         assert!(slot == OLD.0 && utxos == old_utxos, "slot {slot}");
         assert_eq!(start_of(dir.path()).await.0, NEW.0);
+    }
+}
+
+/// A state older than a ledger snapshot of the node is not imported: it would cost the node
+/// what it has done since. The files stay. When no snapshot of the node can be used, the start
+/// stops rather than replay from genesis, and without those snapshots the import is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_never_replaces_a_newer_ledger_snapshot() {
+    let dir = database();
+    to_import(dir.path(), NEW.3);
+    let imported = start_of(dir.path()).await;
+    assert_eq!(imported.0, NEW.0, "control");
+
+    let (tables, entries) = tables_with_the_stake_of(OLD.3, 2);
+    let files = files_at(dir.path(), OLD.0);
+    write_snapshot(&files, OLD.2, &tables);
+    for _ in 0..2 {
+        assert!(start_of(dir.path()).await == imported);
+        assert!(files.join("tables").exists());
+    }
+
+    // Its pair is gone. The start sets the snapshot aside, so that the next one has none.
+    std::fs::remove_dir_all(store_of(dir.path())).unwrap();
+    let error = start(dir.path()).err().expect("refused").to_string();
+    assert!(error.contains("would replay from genesis"), "{error}");
+    let folder = files.parent().unwrap().display().to_string();
+    assert!(error.contains(&folder), "{error}");
+    let (slot, utxos) = start_of(dir.path()).await;
+    assert_eq!((slot, utxos.len()), (OLD.0, entries));
+}
+
+/// A state whose block is not among the stored ones is refused before the store is wiped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_newer_than_the_stored_blocks_leaves_the_old_store() {
+    let (dir, old_utxos) = started_from_old(database_up_to(OLD.0)).await;
+    let files = to_import(dir.path(), NEW.3);
+    for _ in 0..2 {
+        let error = start(dir.path()).err().expect("refused").to_string();
+        assert!(error.contains(&files.display().to_string()), "{error}");
+        assert!(error.contains("The node cannot start from it"), "{error}");
+    }
+    std::fs::remove_dir_all(dir.path().join("db/haskell-ledger")).unwrap();
+    let (slot, utxos) = start_of(dir.path()).await;
+    assert!(slot == OLD.0 && utxos == old_utxos, "slot {slot}");
+}
+
+/// The folder cannot be renamed. Where the start sees it before the import, nothing is
+/// imported or wiped; where only after it, the start stops all the same, and the imported
+/// state is there once the folder is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_cannot_be_renamed_stops_the_start() {
+    use super::start_point::{tests_failed_read, MITHRIL_STATE_DONE, MITHRIL_STATE_TRIED};
+    let (old, old_utxos) = old_database().await;
+    to_import(old.path(), NEW.3);
+    for (name, says, without) in [
+        (MITHRIL_STATE_TRIED, "Nothing was imported", OLD.0),
+        (MITHRIL_STATE_DONE, "Delete the folder", NEW.0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_image(old.path(), dir.path());
+        let db = dir.path().join("db");
+        let folder = db.join("haskell-ledger");
+        tests_failed_read::arm(&db.join(name), libc::EBUSY, 0);
+        let error = start(dir.path()).err().expect("refused").to_string();
+        assert!(!tests_failed_read::disarm(), "control: {name}");
+        assert!(error.contains(says), "{error}");
+        assert!(error.contains(&folder.display().to_string()), "{error}");
+        assert!(folder.exists(), "{name}");
+        assert_eq!(newest_snapshot(dir.path()), Some(without), "{name}");
+
+        // Once it can be renamed, the import is made, for the second time or not.
+        let again = tempfile::tempdir().unwrap();
+        copy_image(dir.path(), again.path());
+        assert_eq!(start_of(again.path()).await.0, NEW.0, "{name}");
+        assert!(!again.path().join("db/haskell-ledger").exists(), "{name}");
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        let (slot, utxos) = start_of(dir.path()).await;
+        assert_eq!(slot, without, "{name}");
+        assert_eq!(utxos == old_utxos, without == OLD.0, "{name}");
+    }
+}
+
+/// The names the folder has besides its own: a start gives it back its name where one was
+/// killed while it tried to rename it, and never imports one that is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_left_under_another_name_is_restored_or_deleted() {
+    use super::start_point::{MITHRIL_STATE_DONE, MITHRIL_STATE_TRIED};
+    let (old, _) = old_database().await;
+    to_import(old.path(), NEW.3);
+    for (name, slot) in [(MITHRIL_STATE_TRIED, NEW.0), (MITHRIL_STATE_DONE, OLD.0)] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_image(old.path(), dir.path());
+        let db = dir.path().join("db");
+        std::fs::rename(db.join("haskell-ledger"), db.join(name)).unwrap();
+        assert_eq!(start_of(dir.path()).await.0, slot, "{name}");
+        for name in ["haskell-ledger", MITHRIL_STATE_TRIED, MITHRIL_STATE_DONE] {
+            assert!(!db.join(name).exists(), "{name}");
+        }
     }
 }
 
