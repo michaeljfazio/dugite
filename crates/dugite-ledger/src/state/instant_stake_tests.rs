@@ -672,7 +672,8 @@ fn a_start_finds_the_stored_stake_equal_in_every_era() {
 fn a_start_from_a_converted_state_reports_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("ledger.bin");
-    let mut converted = LedgerState::try_from_haskell_snapshot(&base_hs()).unwrap();
+    let mut converted =
+        LedgerState::try_from_haskell_snapshot(&base_hs(), NetworkId::Testnet).unwrap();
     converted.utxo.utxo_set.insert(txin(0, 0), base(A, 1_000));
     let stake = &mut converted.certs.stake_distribution.stake_map;
     stake.insert(credential_to_hash(&cred(A)), Lovelace(999));

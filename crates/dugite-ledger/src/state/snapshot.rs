@@ -831,7 +831,8 @@ impl LedgerState {
     //     version 53 or older imported from a cardano-node snapshot holds the pool
     //     owners registered at the import in its mark, set and go snapshots, not those
     //     of the snapshots, and after a boundary perhaps wrong reward balances. Nothing
-    //     in it tells that. It is not used, and the ledger is rebuilt by replaying the
+    //     in it tells that. On mainnet its pools also have reward addresses of a test
+    //     network (#2220). It is not used, and the ledger is rebuilt by replaying the
     //     node's own blocks. No release has written version 53.
     pub(crate) const SNAPSHOT_VERSION: u8 = 54;
 

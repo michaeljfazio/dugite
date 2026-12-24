@@ -14,7 +14,7 @@
 //!
 //! The import is right when dugite then answers with the bytes that cardano-node wrote.
 
-use super::pulser_wire_tests::{ask, at, DEBUG_NEW_EPOCH_STATE};
+use super::pulser_wire_tests::{ask, ask_with, at, DEBUG_NEW_EPOCH_STATE};
 use super::Node;
 use crate::genesis::ShelleyGenesis;
 use dugite_ledger::LedgerState;
@@ -216,7 +216,16 @@ fn import_with(
     dir: &Path,
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> anyhow::Result<LedgerState> {
-    let (genesis, params, config) = configuration(triggers);
+    import_of(dir, configuration(triggers))
+}
+
+type Configuration = (
+    ShelleyGenesis,
+    ProtocolParameters,
+    dugite_ledger::state::GenesisConfig,
+);
+
+fn import_of(dir: &Path, (genesis, params, config): Configuration) -> anyhow::Result<LedgerState> {
     let native = dir.join("ledger-snapshot.bin");
     Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
     let mut ledger = LedgerState::load_snapshot(&native)?;
@@ -242,12 +251,15 @@ fn restarted(
 
 fn configuration(
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
-) -> (
-    ShelleyGenesis,
-    ProtocolParameters,
-    dugite_ledger::state::GenesisConfig,
-) {
-    let genesis: ShelleyGenesis = serde_json::from_slice(GENESIS).unwrap();
+) -> Configuration {
+    configuration_of(GENESIS, triggers)
+}
+
+fn configuration_of(
+    genesis: &[u8],
+    triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> Configuration {
+    let genesis: ShelleyGenesis = serde_json::from_slice(genesis).unwrap();
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
     let config = Node::build_genesis_config(
@@ -479,6 +491,56 @@ async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
         let reply = ask(import(dir.path()).unwrap(), DEBUG_CHAIN_DEP_STATE).await;
         let praos = praos_state(state);
         assert_same(&format!("protocol state, slot {slot}"), &reply, praos);
+    }
+}
+
+/// A registered pool's reward account has no network in the state file. The import takes the one
+/// of the Shelley genesis, as cardano-node does (`stakePoolStateToStakePoolParams`,
+/// cardano-ledger 8af7a3a915 `State/StakePool.hs` L310-324): `GetPoolState` answers with it. The
+/// genesis of the chain is changed to say "Mainnet", and its magic stays 42, so the network
+/// comes from there and not from the magic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imported_pool_has_the_network_of_the_genesis_in_its_reward_address() {
+    let testnet = String::from_utf8(GENESIS.to_vec()).unwrap();
+    let mainnet = testnet.replace(r#""networkId": "Testnet""#, r#""networkId": "Mainnet""#);
+    assert_ne!(mainnet, testnet);
+    for (genesis, header) in [(testnet, 0xe0), (mainnet, 0xe1)] {
+        let dir = real_snapshot(REAL[0]);
+        let triggers = super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway);
+        let configuration = configuration_of(genesis.as_bytes(), triggers);
+        let ledger = import_of(dir.path(), configuration).unwrap();
+
+        let snapshots = &ledger.epochs.snapshots;
+        let stored = [
+            &ledger.certs.pool_params,
+            &snapshots.mark.as_ref().unwrap().pool_params,
+            &snapshots.set.as_ref().unwrap().pool_params,
+            &snapshots.go.as_ref().unwrap().pool_params,
+        ];
+        for pools in stored {
+            assert!(!pools.is_empty(), "control: there is a pool");
+            for pool in pools.values() {
+                assert_eq!(pool.reward_account[0], header);
+            }
+        }
+        let accounts: Vec<Vec<u8>> = ledger
+            .certs
+            .pool_params
+            .values()
+            .map(|pool| pool.reward_account.clone())
+            .collect();
+
+        // `[19, SNothing]`: `GetPoolState` of every pool.
+        let reply = ask_with(ledger, &[0x82, 0x13, 0x80]).await;
+        for account in accounts {
+            let wire = [&[0x58, 0x1d][..], &account].concat();
+            assert!(
+                reply.windows(wire.len()).any(|part| part == wire),
+                "{} is not in {}",
+                hex::encode(wire),
+                hex::encode(&reply)
+            );
+        }
     }
 }
 

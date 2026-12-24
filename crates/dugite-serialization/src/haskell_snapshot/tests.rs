@@ -1762,7 +1762,11 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
             assert_eq!((p.pledge, p.cost), (1000, 340_000), "{name}");
             assert_eq!((p.margin_num, p.margin_den), (3, 20), "{name}");
             assert_eq!(p.num_delegators, Some(7), "{name}");
-            assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
+            let account = super::HaskellRewardAccount::Id {
+                script: false,
+                hash: dugite_primitives::hash::Hash28::from_bytes([0xBB; 28]),
+            };
+            assert_eq!(p.reward_account, account, "{name}");
         }
     }
 
@@ -1869,7 +1873,10 @@ fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots
         assert_eq!(p.num_delegators, Some(20), "{name}");
         assert_eq!((p.pledge, p.cost), (0, 0), "{name}");
         assert_eq!((p.margin_num, p.margin_den), (0, 1), "{name}");
-        assert_eq!(p.reward_account.len(), 29, "{name}");
+        assert!(
+            matches!(p.reward_account, super::HaskellRewardAccount::Id { .. }),
+            "{name}"
+        );
     }
     assert_eq!(nes.snapshots.fee, 0);
 }

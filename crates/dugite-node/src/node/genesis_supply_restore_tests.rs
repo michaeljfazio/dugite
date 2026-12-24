@@ -148,7 +148,9 @@ fn a_haskell_import_runs_on_the_genesis_max_lovelace_supply() {
         pp.clone(),
         pp.clone(),
     );
-    let decoded = LedgerState::try_from_haskell_snapshot(&hs).unwrap();
+    let decoded =
+        LedgerState::try_from_haskell_snapshot(&hs, dugite_primitives::network::NetworkId::Testnet)
+            .unwrap();
 
     let imported = import(&hs, &pp, &g);
 

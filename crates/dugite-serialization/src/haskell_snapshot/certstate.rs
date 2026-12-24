@@ -21,7 +21,8 @@ use crate::haskell_snapshot::cbor_utils::{
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
-    HaskellDState, HaskellPState, HaskellRelay, HaskellStakePoolState, HaskellVState,
+    HaskellDState, HaskellPState, HaskellRelay, HaskellRewardAccount, HaskellStakePoolState,
+    HaskellVState,
 };
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
@@ -288,6 +289,33 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
     ))
 }
 
+/// Decode the reward account of a pool: `bytes(29)`, an address, or `array(2)[0 | 1, bytes(28)]`,
+/// a credential without a network. `field` names it in an error.
+pub(super) fn decode_reward_account(
+    data: &[u8],
+    field: &str,
+) -> Result<(HaskellRewardAccount, usize), SerializationError> {
+    match data.first() {
+        Some(byte) if byte >> 5 == 2 => {
+            let (address, n) = decode_bytes(data)?;
+            Ok((HaskellRewardAccount::Address(address.to_vec()), n))
+        }
+        Some(byte) if byte >> 5 == 4 => {
+            let ((tag, hash), n) = decode_credential(data)?;
+            let script = tag != 0;
+            Ok((HaskellRewardAccount::Id { script, hash }, n))
+        }
+        Some(byte) => Err(SerializationError::CborDecode(format!(
+            "{field} reward_account: expected bytes(29) or array(2), got major type {} at byte \
+             {byte:#04x}",
+            byte >> 5
+        ))),
+        None => Err(SerializationError::CborDecode(format!(
+            "{field} reward_account: unexpected EOF"
+        ))),
+    }
+}
+
 /// Decode a `StakePoolState` (array of 9, 10 or 11 fields).
 ///
 /// If 10 fields are present, the last field (delegators set) is skipped. The
@@ -339,41 +367,9 @@ fn decode_stake_pool_state(
     // cardano-ledger commit 71b57dd6 2026-02-19): the network ID is dropped and
     // the value is encoded as `array(2)[uint(0|1), bytes(28)]`.
     //
-    // We dispatch on the next byte's CBOR major type and synthesise the legacy
-    // 29-byte representation so downstream consumers (which take bytes [1..29]
-    // as the credential hash) keep working.  The synthesised header byte uses
-    // `0xE0`/`0xF0` with network id 0 — the network nibble is discarded by the
-    // consumer anyway, so this is information-equivalent.
-    let reward_account = match data.get(off).map(|b| b >> 5) {
-        Some(2) => {
-            // Legacy bytes(29).
-            let (reward_bytes, n) = decode_bytes(&data[off..])?;
-            off += n;
-            reward_bytes.to_vec()
-        }
-        Some(4) => {
-            // 11.0.1+ `AccountId = Credential Staking` = array(2)[tag, hash28].
-            let ((cred_tag, hash), n) = decode_credential(&data[off..])?;
-            off += n;
-            let mut buf = Vec::with_capacity(29);
-            // Synthesise the legacy header byte: 0xE0 for KeyHash, 0xF0 for ScriptHash.
-            buf.push(if cred_tag == 0 { 0xE0 } else { 0xF0 });
-            buf.extend_from_slice(hash.as_bytes());
-            buf
-        }
-        Some(major) => {
-            return Err(SerializationError::CborDecode(format!(
-                "StakePoolState[4] reward_account: expected bytes(29) or array(2), \
-                 got major type {major} at byte {:#04x}",
-                data.get(off).copied().unwrap_or(0)
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "StakePoolState[4] reward_account: unexpected EOF".into(),
-            ));
-        }
-    };
+    // `decode_reward_account` takes both.
+    let (reward_account, n) = decode_reward_account(&data[off..], "StakePoolState[4]")?;
+    off += n;
 
     // [5] owners: set (tag 258) or plain array of bytes(28)
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
@@ -509,31 +505,8 @@ fn decode_legacy_pool_state_array9(
     let ((margin_num, margin_den), n) = decode_rational(&data[off..])?;
     off += n;
 
-    let reward_account = match data.get(off).map(|b| b >> 5) {
-        Some(2) => {
-            let (bytes, n) = decode_bytes(&data[off..])?;
-            off += n;
-            bytes.to_vec()
-        }
-        Some(4) => {
-            let ((cred_tag, hash), n) = decode_credential(&data[off..])?;
-            off += n;
-            let mut buf = Vec::with_capacity(29);
-            buf.push(if cred_tag == 0 { 0xE0 } else { 0xF0 });
-            buf.extend_from_slice(hash.as_bytes());
-            buf
-        }
-        Some(major) => {
-            return Err(SerializationError::CborDecode(format!(
-                "legacy PoolState[4] reward_account: expected bytes or array, got major {major}"
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "legacy PoolState[4] reward_account: unexpected EOF".into(),
-            ));
-        }
-    };
+    let (reward_account, n) = decode_reward_account(&data[off..], "legacy PoolState[4]")?;
+    off += n;
 
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
     let (owners, n) = decode_hash28_set(&data[off..])?;
@@ -599,32 +572,8 @@ fn decode_pool_params_array9(
     // [5] reward_account — same dual encoding as StakePoolState[4]:
     //   - legacy bytes(29) = header byte + bytes(28)
     //   - 11.0.1+         = array(2)[uint(0|1), bytes(28)] (AccountId = Credential)
-    let reward_account = match data.get(off).map(|b| b >> 5) {
-        Some(2) => {
-            let (bytes, n) = decode_bytes(&data[off..])?;
-            off += n;
-            bytes.to_vec()
-        }
-        Some(4) => {
-            let ((cred_tag, hash), n) = decode_credential(&data[off..])?;
-            off += n;
-            let mut buf = Vec::with_capacity(29);
-            buf.push(if cred_tag == 0 { 0xE0 } else { 0xF0 });
-            buf.extend_from_slice(hash.as_bytes());
-            buf
-        }
-        Some(major) => {
-            return Err(SerializationError::CborDecode(format!(
-                "PoolParams[5] reward_account: expected bytes(29) or array(2), \
-                 got major type {major}"
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "PoolParams[5] reward_account: unexpected EOF".into(),
-            ));
-        }
-    };
+    let (reward_account, n) = decode_reward_account(&data[off..], "PoolParams[5]")?;
+    off += n;
 
     // [6] owners: set (tag 258) or plain array of bytes(28)
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
@@ -1103,8 +1052,10 @@ fn decode_credential_coin_map(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_dstate, decode_stake_pool_state};
+    use super::{decode_dstate, decode_reward_account, decode_stake_pool_state};
+    use crate::haskell_snapshot::types::HaskellRewardAccount;
     use dugite_primitives::hash::{Hash28, Hash32};
+    use dugite_primitives::network::NetworkId;
     use std::collections::HashMap;
 
     /// `StrictMaybe BlsKeyState`, `SJust`: `array(1)[BlsKeyState]`,
@@ -1190,9 +1141,41 @@ mod tests {
             assert_eq!(p.vrf_hash.as_bytes(), &[0x83u8; 32], "{name}");
             assert_eq!((p.pledge, p.cost), (1000, 340_000), "{name}");
             assert_eq!((p.margin_num, p.margin_den), (3, 20), "{name}");
-            assert_eq!(p.reward_account[0], 0xE0, "{name}");
-            assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
+            let account = HaskellRewardAccount::Id {
+                script: false,
+                hash: Hash28::from_bytes([0xBB; 28]),
+            };
+            assert_eq!(p.reward_account, account, "{name}");
             assert_eq!(p.deposit, 500_000, "{name}");
+        }
+    }
+
+    /// The network of a credential is that of the node. An address keeps its own.
+    #[test]
+    fn a_reward_account_without_a_network_gets_that_of_the_node() {
+        let hash = [0xBB; 28];
+        for (tag, testnet, mainnet) in [(0, 0xe0, 0xe1), (1, 0xf0, 0xf1)] {
+            let id = [&[0x82, tag, 0x58, 0x1c][..], &hash].concat();
+            let (account, n) = decode_reward_account(&id, "test").unwrap();
+            assert_eq!(n, id.len());
+            for (network, header) in [(NetworkId::Testnet, testnet), (NetworkId::Mainnet, mainnet)]
+            {
+                let address = [&[header][..], &hash].concat();
+                assert_eq!(account.to_address(network), address);
+
+                let wire = [&[0x58, 0x1d][..], &address].concat();
+                let (account, n) = decode_reward_account(&wire, "test").unwrap();
+                assert_eq!(n, wire.len());
+                assert_eq!(account.to_address(NetworkId::Testnet), address);
+                assert_eq!(account.to_address(NetworkId::Mainnet), address);
+            }
+        }
+        for wire in [&[][..], &[0x00], &[0xf6]] {
+            let e = decode_reward_account(wire, "PoolParams[5]").unwrap_err();
+            assert!(
+                e.to_string().contains("PoolParams[5] reward_account"),
+                "{e}"
+            );
         }
     }
 

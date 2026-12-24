@@ -1864,12 +1864,14 @@ impl LedgerState {
     /// The UTxO set is NOT populated here — the caller must load UTxOs from the
     /// tvar file separately (they are too large to carry in the state struct).
     ///
-    /// Panics if the snapshot's governance terms do not decode; production
-    /// callers use [`Self::try_from_haskell_snapshot`] and refuse the import.
+    /// For tests and tools: the network is a test network, and it panics if the
+    /// snapshot's governance terms do not decode. The node uses
+    /// [`Self::try_from_haskell_snapshot`] with its own network and refuses the
+    /// import.
     pub fn from_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::types::HaskellLedgerState,
     ) -> Self {
-        Self::try_from_haskell_snapshot(hs)
+        Self::try_from_haskell_snapshot(hs, dugite_primitives::network::NetworkId::Testnet)
             .unwrap_or_else(|e| panic!("Haskell snapshot import refused: {e}"))
     }
 
@@ -1877,8 +1879,12 @@ impl LedgerState {
     /// the committee or the proposals do not decode. There is no partial state:
     /// a node that carried on without them would ratify against the wrong
     /// committee or an empty proposal set.
+    ///
+    /// `network` is that of the node, from its Shelley genesis. The snapshot has
+    /// the reward account of a registered pool without one.
     pub fn try_from_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::types::HaskellLedgerState,
+        network: dugite_primitives::network::NetworkId,
     ) -> Result<Self, String> {
         use dugite_serialization::haskell_snapshot::types::*;
 
@@ -1941,7 +1947,7 @@ impl LedgerState {
         let mut pool_params_map = HashMap::new();
         let mut pool_deposits = HashMap::new();
         for (pool_id, pool) in &hs.new_epoch_state.cert_state.pstate.stake_pools {
-            pool_params_map.insert(*pool_id, convert_pool_registration(*pool_id, pool));
+            pool_params_map.insert(*pool_id, convert_pool_registration(*pool_id, pool, network));
             // Every registered pool gets an entry, a zero deposit included:
             // `spsDeposit` lives in the pool's state in Haskell, and POOLREAP
             // refunds that stored amount. A skipped zero would leave the
@@ -1952,7 +1958,7 @@ impl LedgerState {
         // ── Future pool params ───────────────────────────────────────────
         let mut future_pool_params = HashMap::new();
         for (pool_id, pool) in &hs.new_epoch_state.cert_state.pstate.future_pool_params {
-            future_pool_params.insert(*pool_id, convert_pool_registration(*pool_id, pool));
+            future_pool_params.insert(*pool_id, convert_pool_registration(*pool_id, pool, network));
         }
 
         // ── Pending retirements ──────────────────────────────────────────
@@ -1981,6 +1987,7 @@ impl LedgerState {
             &hs.new_epoch_state.snapshots.mark,
             hs.epoch,
             &pool_params_map,
+            network,
         )
         .map_err(|e| format!("mark snapshot: {e}"))?;
         let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
@@ -1988,12 +1995,14 @@ impl LedgerState {
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
             &pool_params_map,
+            network,
         )
         .map_err(|e| format!("set snapshot: {e}"))?;
         let go_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.go,
             EpochNo(hs.epoch.0.saturating_sub(2)),
             &pool_params_map,
+            network,
         )
         .map_err(|e| format!("go snapshot: {e}"))?;
 
@@ -4397,6 +4406,7 @@ fn haskell_credential_to_hash32(tag: u8, hash: &Hash28) -> Hash32 {
 fn convert_pool_registration(
     pool_id: Hash28,
     pool: &dugite_serialization::haskell_snapshot::types::HaskellStakePoolState,
+    network: dugite_primitives::network::NetworkId,
 ) -> PoolRegistration {
     use dugite_primitives::transaction::Relay;
     use dugite_serialization::haskell_snapshot::types::HaskellRelay;
@@ -4432,7 +4442,7 @@ fn convert_pool_registration(
         cost: Lovelace(pool.cost),
         margin_numerator: pool.margin_num,
         margin_denominator: pool.margin_den,
-        reward_account: pool.reward_account.clone(),
+        reward_account: pool.reward_account.to_address(network),
         owners: pool.owners.clone(),
         relays,
         metadata_url,
@@ -4471,6 +4481,7 @@ fn convert_stake_snapshot(
     snap: &dugite_serialization::haskell_snapshot::types::HaskellSnapShot,
     epoch: EpochNo,
     live_pool_params: &HashMap<Hash28, PoolRegistration>,
+    network: dugite_primitives::network::NetworkId,
 ) -> Result<StakeSnapshot, String> {
     let mut delegations = HashMap::new();
     let mut stake_distribution = HashMap::new();
@@ -4494,7 +4505,7 @@ fn convert_stake_snapshot(
     // Convert pool params within the snapshot.
     let mut snapshot_pool_params = HashMap::new();
     for (pool_id, pool) in &snap.pool_params {
-        let mut reg = convert_snapshot_pool_registration(*pool_id, pool);
+        let mut reg = convert_snapshot_pool_registration(*pool_id, pool, network);
         if let Some(recorded) = pool.self_delegated_owners_stake {
             let held: u128 = pool
                 .self_delegated_owners
@@ -4564,6 +4575,7 @@ fn convert_stake_snapshot(
 fn convert_snapshot_pool_registration(
     pool_id: Hash28,
     pool: &dugite_serialization::haskell_snapshot::types::HaskellSnapShotPool,
+    network: dugite_primitives::network::NetworkId,
 ) -> PoolRegistration {
     use dugite_primitives::transaction::Relay;
     use dugite_serialization::haskell_snapshot::types::HaskellRelay;
@@ -4599,7 +4611,7 @@ fn convert_snapshot_pool_registration(
         cost: Lovelace(pool.cost),
         margin_numerator: pool.margin_num,
         margin_denominator: pool.margin_den,
-        reward_account: pool.reward_account.clone(),
+        reward_account: pool.reward_account.to_address(network),
         owners: pool.owners.clone(),
         relays,
         metadata_url,

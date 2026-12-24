@@ -5,6 +5,7 @@
 
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{EpochNo, SlotNo};
 use std::collections::HashMap;
@@ -175,6 +176,35 @@ pub struct HaskellPState {
     pub retirements: HashMap<Hash28, EpochNo>,
 }
 
+/// The reward account of a pool, as a snapshot has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaskellRewardAccount {
+    /// `AccountAddress`: the raw reward address, 29 bytes with the network in the first. Future
+    /// pool parameters have it (`sppAccountAddress`), and cardano-node up to 10.6.2 wrote it
+    /// everywhere.
+    Address(Vec<u8>),
+    /// `AccountId`: a credential and no network. A registered pool (`spsAccountId`) and a pool of
+    /// a stake snapshot (`spssAccountId`) have it from cardano-node 11.0.1 on.
+    Id { script: bool, hash: Hash28 },
+}
+
+impl HaskellRewardAccount {
+    /// The raw reward address. `network` is that of the node (`Globals.networkId`), which
+    /// cardano-node puts beside an `AccountId` when it needs the address
+    /// (`stakePoolStateToStakePoolParams`, cardano-ledger 8af7a3a915
+    /// `libs/cardano-ledger-core/src/Cardano/Ledger/State/StakePool.hs` L310-324). An address
+    /// keeps its own.
+    pub fn to_address(&self, network: NetworkId) -> Vec<u8> {
+        match self {
+            Self::Address(address) => address.clone(),
+            Self::Id { script, hash } => {
+                let kind = if *script { 0xf0 } else { 0xe0 };
+                [&[kind | network.to_u8()][..], hash.as_bytes()].concat()
+            }
+        }
+    }
+}
+
 /// StakePoolState (9 or 10 fields from PState).
 #[derive(Debug)]
 pub struct HaskellStakePoolState {
@@ -183,8 +213,7 @@ pub struct HaskellStakePoolState {
     pub cost: u64,
     pub margin_num: u64,
     pub margin_den: u64,
-    /// Raw 29-byte reward address bytes.
-    pub reward_account: Vec<u8>,
+    pub reward_account: HaskellRewardAccount,
     pub owners: Vec<Hash28>,
     pub relays: Vec<HaskellRelay>,
     /// URL and hash; the hash is `pmHash :: ByteArray`, so of any length.
@@ -271,7 +300,7 @@ pub struct HaskellSnapShotPool {
     pub cost: u64,
     pub margin_num: u64,
     pub margin_den: u64,
-    pub reward_account: Vec<u8>,
+    pub reward_account: HaskellRewardAccount,
     pub owners: Vec<Hash28>,
     pub relays: Vec<HaskellRelay>,
     /// URL and hash; the hash is `pmHash :: ByteArray`, so of any length.
