@@ -101,6 +101,11 @@ mithril:
 
 Set `mithril.includeAncillary: false` to fall back to chunk-by-chunk replay. Trust model is documented in [Mithril Ancillary](./mithril-ancillary.md).
 
+The init container downloads to `/tmp/mithril`, in the `emptyDir` volume `tmp`, not on the
+volume of the database. So the import always copies the files: the node's disk for `emptyDir`
+needs room for the whole unpacked snapshot too, and the first start checks every stored
+block. See [Disk Space Requirements](./mithril.md#disk-space-requirements).
+
 ### Storage profile
 
 ```yaml
