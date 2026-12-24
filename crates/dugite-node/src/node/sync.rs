@@ -4474,8 +4474,20 @@ pub(crate) async fn chainsync_client_task(
                     anyhow::anyhow!("ChainSync recv failed: {e}")
                 })?;
 
+                // A header that does not decode is a codec error in cardano-node too, and
+                // ends the session.
+                let unreadable = |len: usize, e: super::wire_header::Unreadable| {
+                    metrics.record_header_refused(Reason::Malformed);
+                    anyhow::anyhow!(
+                        "ChainSync: {peer_addr} sent a header that does not decode \
+                         ({len} bytes): {e}; disconnecting"
+                    )
+                };
                 let msg = cs_decode(&data).map_err(|e| {
-                    anyhow::anyhow!("ChainSync decode failed: {e}")
+                    match super::wire_header::unreadable_header_in(&data, byron_epoch_length) {
+                        Some((len, why)) => unreadable(len, why),
+                        None => anyhow::anyhow!("ChainSync decode failed: {e}"),
+                    }
                 })?;
 
                 match msg {
@@ -4515,19 +4527,10 @@ pub(crate) async fn chainsync_client_task(
                             ));
                         }
 
-                        // Read once: every step below goes by what is read here. A header
-                        // that does not decode is a codec error in cardano-node too, and
-                        // ends the session. Nothing the peer says of its tip stands in for
-                        // it.
+                        // Read once: every step below goes by what is read here. Nothing the
+                        // peer says of its tip stands in for a header that does not decode.
                         let read = super::wire_header::WireHeader::read(&header, byron_epoch_length)
-                            .map_err(|e| {
-                                metrics.record_header_refused(Reason::Malformed);
-                                anyhow::anyhow!(
-                                    "ChainSync: {peer_addr} sent a header that does not decode \
-                                     ({} bytes): {e}; disconnecting",
-                                    header.len()
-                                )
-                            })?;
+                            .map_err(|e| unreadable(header.len(), e))?;
                         let facts = read.facts;
                         let (slot, hash, header_block_no) = (facts.slot, facts.hash, facts.block_no);
                         // #910: the header's own block number is the authoritative

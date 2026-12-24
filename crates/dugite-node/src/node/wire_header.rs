@@ -104,6 +104,28 @@ impl WireHeader {
     }
 }
 
+/// Why the header in `message` cannot be read, and its length, when `message` is a
+/// `MsgRollForward` that the ChainSync codec refused. `None` when something else is wrong
+/// with the message.
+///
+/// The codec looks at the envelope of a header first and says less about it than
+/// [`WireHeader::read`] does.
+pub(crate) fn unreadable_header_in(
+    message: &[u8],
+    byron_epoch_length: u64,
+) -> Option<(usize, Unreadable)> {
+    const ROLL_FORWARD: u64 = 2;
+    let mut dec = minicbor::Decoder::new(message);
+    if dec.array().ok()? != Some(3) || dec.u64().ok()? != ROLL_FORWARD {
+        return None;
+    }
+    let start = dec.position();
+    dec.skip().ok()?;
+    let header = message.get(start..dec.position())?;
+    let why = WireHeader::read(header, byron_epoch_length).err()?;
+    Some((header.len(), why))
+}
+
 fn byron_facts(kind: u8, header: &[u8], epoch_length: u64) -> Option<HeaderFacts> {
     let fields = dugite_serialization::decode_byron_header(header, kind == 0).ok()?;
     let epoch_length = match epoch_length {
@@ -231,6 +253,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The codec refuses each of these messages. Only a header at fault is named, by the
+    /// reader's own words.
+    #[test]
+    fn a_header_the_codec_refuses_is_named() {
+        use dugite_network::protocol::chainsync::{decode_message, encode_message};
+        let message = |header: Vec<u8>| {
+            encode_message(
+                &dugite_network::protocol::chainsync::ChainSyncMessage::MsgRollForward {
+                    header,
+                    tip_slot: 1,
+                    tip_hash: [1; 32],
+                    tip_block_number: 1,
+                },
+            )
+        };
+        let header = header_of("babbage");
+        let named = |message: &[u8]| {
+            assert!(decode_message(message).is_err(), "control: the codec");
+            unreadable_header_in(message, 0)
+        };
+
+        let old = wrap(0, &header);
+        let found = named(&message(old.clone()));
+        assert!(
+            matches!(found, Some((len, Unreadable::OldByronForm)) if len == old.len()),
+            "{found:?}"
+        );
+        // A byte string without an envelope.
+        assert!(named(&message(vec![0x41, 0x00])).is_some());
+
+        // The header is right and the tip is not, or the message ends in it.
+        let right = message(wrap(5, &header));
+        assert!(decode_message(&right).is_ok(), "control");
+        let mut bad_tip = right.clone();
+        let tip = 2 + wrap(5, &header).len();
+        bad_tip[tip] = 0x00;
+        assert!(named(&bad_tip).is_none());
+        assert!(named(&right[..tip - 1]).is_none());
+        // Another message.
+        assert!(named(&[0x82, 0x00, 0x00]).is_none());
     }
 
     /// `decodeShelleyHeader` refuses the bytes, or `dispatchDecoder` the envelope.
