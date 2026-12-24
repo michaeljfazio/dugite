@@ -44,6 +44,7 @@
 //! because the two disagreed. This raises reachability; Haskell-derived
 //! fixtures remain the oracle.
 
+pub mod handshake;
 /// Node modules compiled directly into this crate — see `node::n2c_query`.
 pub mod node;
 

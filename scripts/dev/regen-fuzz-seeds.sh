@@ -226,11 +226,11 @@ seed_cli_text "bech32-pool-id.txt" \
     "pool1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8a7a2d"
 
 # ---------------------------------------------------------------------------
-# Handshake messages. The input is the message itself.
+# Handshake messages. The input is the message itself for both targets.
 # ---------------------------------------------------------------------------
 seed_handshake() {
     local name="$1" hex="$2"
-    for target in propose_versions; do
+    for target in propose_versions handshake; do
         declared "$target" || continue
         mkdir -p "$SEEDS/$target"
         printf '%s' "$hex" | xxd -r -p > "$SEEDS/$target/$name"
