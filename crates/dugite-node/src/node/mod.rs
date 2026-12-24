@@ -18827,22 +18827,22 @@ mod tests {
             LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail, NodeStateSnapshot,
             PoolParamsSnapshot,
         };
-        let pool_id = vec![0x44u8; 28];
+        let pool_id = [0x44u8; 28];
         let mut reward_account = vec![0xe0u8];
         reward_account.extend_from_slice(&[0x55u8; 28]);
         let detail = LedgerStateDetail {
             accounts: vec![
                 LedgerAccountEntry {
                     credential_type: 0,
-                    credential_hash: vec![0x11; 28],
+                    credential_hash: [0x11; 28],
                     balance: 7,
                     deposit: 2_000_000,
-                    pool: Some(pool_id.clone()),
+                    pool: Some(pool_id),
                     drep: Some((2, None)),
                 },
                 LedgerAccountEntry {
                     credential_type: 1,
-                    credential_hash: vec![0x10; 28],
+                    credential_hash: [0x10; 28],
                     balance: 0,
                     deposit: 2_000_000,
                     pool: None,
@@ -18851,7 +18851,7 @@ mod tests {
             ],
             stake_pools: vec![LedgerStakePoolState {
                 params: PoolParamsSnapshot {
-                    pool_id: pool_id.clone(),
+                    pool_id: pool_id.to_vec(),
                     vrf_keyhash: vec![0x66; 32],
                     pledge: 100,
                     cost: 340_000_000,
@@ -18864,11 +18864,11 @@ mod tests {
                     metadata_hash: None,
                 },
                 deposit: 500_000_000,
-                delegators: vec![(0, vec![0x11; 28])],
+                delegators: vec![(0, [0x11; 28])],
             }],
             vrf_key_hashes: vec![(vec![0x66; 32], 1)],
             future_pool_params: vec![],
-            instant_stake: vec![(0, vec![0x11; 28], 123_456)],
+            instant_stake: vec![(0, [0x11; 28], 123_456)],
             deposited: 1_040_000_000,
             fees: 777,
             donation: 5,

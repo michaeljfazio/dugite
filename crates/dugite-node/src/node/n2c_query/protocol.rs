@@ -1364,9 +1364,9 @@ mod tests {
         state
             .stake_addresses
             .push(crate::node::n2c_query::types::StakeAddressSnapshot {
-                credential_hash: vec![0x77; 28],
+                credential_hash: [0x77; 28],
                 credential_type: 1,
-                delegated_pool: Some(vec![0xAA; 28]),
+                delegated_pool: Some([0xAA; 28]),
                 reward_balance: 0,
                 active_stake: 30_000_000_000,
             });

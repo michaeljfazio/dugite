@@ -1421,7 +1421,7 @@ mod tests {
         match query(&handler, 25) {
             QueryResult::DRepState(dreps) => {
                 assert_eq!(dreps.len(), 1);
-                assert_eq!(dreps[0].credential_hash, vec![0xdd; 28]);
+                assert_eq!(dreps[0].credential_hash, [0xdd; 28]);
                 assert_eq!(dreps[0].deposit, 500_000_000);
                 assert_eq!(
                     dreps[0].anchor_url,
@@ -1484,14 +1484,14 @@ mod tests {
         handler.update_state(NodeStateSnapshot {
             stake_addresses: vec![
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xaa; 28],
+                    credential_hash: [0xaa; 28],
                     credential_type: 0,
-                    delegated_pool: Some(vec![0xbb; 28]),
+                    delegated_pool: Some([0xbb; 28]),
                     reward_balance: 5_000_000,
                     active_stake: 0,
                 },
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xcc; 28],
+                    credential_hash: [0xcc; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
@@ -1504,8 +1504,8 @@ mod tests {
         match query(&handler, 10) {
             QueryResult::StakeAddressInfo(addrs) => {
                 assert_eq!(addrs.len(), 2);
-                assert_eq!(addrs[0].credential_hash, vec![0xaa; 28]);
-                assert_eq!(addrs[0].delegated_pool, Some(vec![0xbb; 28]));
+                assert_eq!(addrs[0].credential_hash, [0xaa; 28]);
+                assert_eq!(addrs[0].delegated_pool, Some([0xbb; 28]));
                 assert_eq!(addrs[0].reward_balance, 5_000_000);
                 assert_eq!(addrs[1].delegated_pool, None);
             }
@@ -1727,12 +1727,12 @@ mod tests {
         handler.update_state(NodeStateSnapshot {
             stake_deleg_deposits: vec![
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xaa; 28],
+                    credential_hash: [0xaa; 28],
                     credential_type: 0,
                     deposit: 2_000_000,
                 },
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xbb; 28],
+                    credential_hash: [0xbb; 28],
                     credential_type: 0,
                     deposit: 2_000_000,
                 },
@@ -1785,13 +1785,13 @@ mod tests {
         handler.update_state(NodeStateSnapshot {
             vote_delegatees: vec![
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xaa; 28],
+                    credential_hash: [0xaa; 28],
                     credential_type: 0,
                     drep_type: 0,
-                    drep_hash: Some(vec![0xdd; 28]),
+                    drep_hash: Some([0xdd; 28]),
                 },
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xbb; 28],
+                    credential_hash: [0xbb; 28],
                     credential_type: 0,
                     drep_type: 2,
                     drep_hash: None,
