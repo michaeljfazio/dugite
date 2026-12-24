@@ -22,7 +22,7 @@ use crate::error::BearerError;
 #[async_trait::async_trait]
 pub trait Bearer: Send + 'static {
     /// Read exactly `buf.len()` bytes from the transport.
-    /// Returns `BearerError::ConnectionReset` on EOF.
+    /// Returns `BearerError::EndOfStream` on EOF.
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), BearerError>;
 
     /// Write all bytes to the transport.
@@ -104,7 +104,7 @@ impl MockBearer {
 impl Bearer for MockBearer {
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), BearerError> {
         if self.read_data.len() < buf.len() {
-            return Err(BearerError::ConnectionReset);
+            return Err(BearerError::EndOfStream);
         }
         for byte in buf.iter_mut() {
             *byte = self.read_data.pop_front().expect("checked length above");
@@ -154,7 +154,7 @@ impl BearerReader for MockBearerReader {
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), BearerError> {
         let mut data = self.data.lock().unwrap();
         if data.len() < buf.len() {
-            return Err(BearerError::ConnectionReset);
+            return Err(BearerError::EndOfStream);
         }
         for byte in buf.iter_mut() {
             *byte = data.pop_front().expect("checked length");

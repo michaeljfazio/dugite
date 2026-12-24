@@ -25,8 +25,9 @@ pub mod segment;
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -34,7 +35,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::bearer::Bearer;
-use crate::error::MuxError;
+use crate::error::{BearerError, MuxError};
 use crate::mux::ingress::SwappableSender;
 
 pub use channel::MuxChannel;
@@ -133,6 +134,52 @@ const END_OF_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(
 /// before the connection ends without them (the peer may not be reading).
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How a bearer ended that this node did not close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerEnd {
+    /// The peer closed its sending side.
+    EndOfStream,
+    /// A read found the connection reset.
+    Reset,
+    /// A write failed before a read showed an end.
+    FailedWrite,
+}
+
+impl fmt::Display for BearerEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EndOfStream => "end of stream",
+            Self::Reset => "reset",
+            Self::FailedWrite => "failed write",
+        })
+    }
+}
+
+/// What [`Mux::run`] leaves behind about the end of its bearer, for the log. Its result
+/// does not tell: it is `Ok` whether the peer or this node ended the connection.
+#[derive(Clone, Default)]
+pub struct MuxEnd {
+    first: Arc<OnceLock<BearerEnd>>,
+    close: CancellationToken,
+}
+
+impl MuxEnd {
+    /// The end of the bearer that was seen first, if any was.
+    pub fn of_bearer(&self) -> Option<BearerEnd> {
+        self.first.get().copied()
+    }
+
+    /// Whether [`Mux::close_token`] has been cancelled.
+    pub fn close_was_asked_for(&self) -> bool {
+        self.close.is_cancelled()
+    }
+
+    fn note(&self, end: BearerEnd) {
+        // An end that follows from the first one is not the reason.
+        let _ = self.first.set(end);
+    }
+}
+
 /// Ouroboros multiplexer. Owns the bearer and coordinates ingress/egress tasks.
 ///
 /// Subscribe protocol channels before calling `run()`. Once running, the mux
@@ -158,6 +205,8 @@ pub struct Mux<B: Bearer> {
     /// See [`Mux::first_write`].
     first_write: CancellationToken,
     close: CancellationToken,
+    /// See [`Mux::end`].
+    bearer_end: Arc<OnceLock<BearerEnd>>,
 }
 
 impl<B: Bearer> Mux<B> {
@@ -177,6 +226,7 @@ impl<B: Bearer> Mux<B> {
             handle_senders: HashMap::new(),
             first_write: CancellationToken::new(),
             close: CancellationToken::new(),
+            bearer_end: Arc::default(),
         }
     }
 
@@ -194,6 +244,14 @@ impl<B: Bearer> Mux<B> {
     /// is then dropped.
     pub fn close_token(&self) -> CancellationToken {
         self.close.clone()
+    }
+
+    /// How the bearer ended, once [`Self::run`] has returned.
+    pub fn end(&self) -> MuxEnd {
+        MuxEnd {
+            first: Arc::clone(&self.bearer_end),
+            close: self.close.clone(),
+        }
     }
 
     /// Take the re-subscription handle for use by the lifecycle manager.
@@ -334,6 +392,7 @@ impl<B: Bearer> Mux<B> {
         let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let first_write = self.first_write.clone();
         let written = self.first_write.clone();
+        let end = self.end();
         let writer_handle = tokio::spawn(async move {
             while let Some(data) = write_rx.recv().await {
                 tracing::debug!(
@@ -343,10 +402,12 @@ impl<B: Bearer> Mux<B> {
                 );
                 if let Err(e) = writer.write_all(&data).await {
                     tracing::debug!("mux: bearer write error: {e}");
+                    end.note(BearerEnd::FailedWrite);
                     return;
                 }
                 if let Err(e) = writer.flush().await {
                     tracing::debug!("mux: bearer flush error: {e}");
+                    end.note(BearerEnd::FailedWrite);
                     return;
                 }
                 first_write.cancel();
@@ -358,6 +419,7 @@ impl<B: Bearer> Mux<B> {
             usize,
             tokio::sync::oneshot::Sender<Result<Vec<u8>, crate::error::BearerError>>,
         )>(64);
+        let end = self.end();
         let reader_handle = tokio::spawn(async move {
             while let Some((n, reply)) = read_rx.recv().await {
                 let mut buf = vec![0u8; n];
@@ -372,6 +434,12 @@ impl<B: Bearer> Mux<B> {
                     }
                     Err(e) => {
                         tracing::debug!("mux: bearer read error: {e}");
+                        match e {
+                            BearerError::EndOfStream => end.note(BearerEnd::EndOfStream),
+                            BearerError::ConnectionReset => end.note(BearerEnd::Reset),
+                            // `run` returns these as errors.
+                            BearerError::Io(_) | BearerError::Timeout => {}
+                        }
                         let _ = reply.send(Err(e));
                         return;
                     }

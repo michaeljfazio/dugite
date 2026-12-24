@@ -13879,7 +13879,7 @@ fn transport_ended(e: &dugite_network::error::MuxError) -> bool {
         e,
         MuxError::BearerClosed
             | MuxError::ChannelClosed
-            | MuxError::Bearer(BearerError::ConnectionReset)
+            | MuxError::Bearer(BearerError::EndOfStream | BearerError::ConnectionReset)
     )
 }
 
@@ -15409,6 +15409,8 @@ mod client_error_tests;
 mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
 mod config_envelope_startup_tests;
+#[cfg(test)]
+mod connection_end_tests;
 #[cfg(test)]
 mod current_chain_tests;
 #[cfg(test)]

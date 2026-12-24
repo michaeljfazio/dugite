@@ -567,6 +567,7 @@ fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
     for gone in [
         MuxError::BearerClosed,
         MuxError::ChannelClosed,
+        MuxError::Bearer(BearerError::EndOfStream),
         MuxError::Bearer(BearerError::ConnectionReset),
     ] {
         assert!(super::transport_ended(&gone), "{gone}");
