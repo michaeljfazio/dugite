@@ -6,7 +6,7 @@
 //! `ConnectionManager/Core.hs` L1267-1372).
 
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
-use super::idle_inbound_tests::connection;
+use super::idle_inbound_tests::{answer_pings, connection, given_up};
 use super::networking::{ConnectionDirection, NodePeerManager, PeerManagerConfig};
 use dugite_network::peer::governor::{Governor, GovernorAction, GovernorConfig};
 use dugite_network::peer::manager::{PeerSource, PeerState};
@@ -170,6 +170,7 @@ impl Dialled {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_peer_that_dialled_us_is_promoted_over_its_connection() {
     let mut net = Dialled::by_known_peer(false).await;
+    answer_pings(&mut net.remote);
     assert_eq!(net.known_as(), Some((PeerState::Cold, 0)));
     for _ in 0..2 {
         net.act(GovernorAction::PromoteToWarm).await;
@@ -178,6 +179,7 @@ async fn a_known_peer_that_dialled_us_is_promoted_over_its_connection() {
         assert_eq!(net.pm.outbound_peer_count(), 1);
 
         net.act(GovernorAction::DemoteToCold).await;
+        given_up(&mut net.lc, &mut net.pm, net.peer).await;
         assert_eq!(net.known_as(), Some((PeerState::Cold, 0)));
         assert_eq!(net.connections(), (1, 1), "it is the peer's");
         assert_eq!(net.pm.outbound_peer_count(), 0);
@@ -352,6 +354,7 @@ async fn a_duplex_connection_beside_an_initiator_only_one_makes_the_peer_ours() 
 async fn a_peer_that_dialled_us_is_given_up_before_only_bootstrap_peers_are_used() {
     use super::bootstrap_peers::{BootstrapPeersOnly, Change};
     let mut net = Dialled::by_known_peer(false).await;
+    answer_pings(&mut net.remote);
     let mut rule = BootstrapPeersOnly::default();
     let quiet = |net: &Dialled| net.pm.established_but_bootstrap_peers().is_empty();
     assert!(quiet(&net), "only connected");
@@ -364,6 +367,7 @@ async fn a_peer_that_dialled_us_is_given_up_before_only_bootstrap_peers_are_used
     assert_eq!(rule.step(true, quiet(&net), now), Change::None, "it waits");
 
     net.act(GovernorAction::DemoteToCold).await;
+    given_up(&mut net.lc, &mut net.pm, net.peer).await;
     assert_eq!(net.known_as(), Some((PeerState::Cold, 0)));
     assert_eq!(net.connections(), (1, 1));
     assert_eq!(rule.step(true, quiet(&net), now), Change::Clean);

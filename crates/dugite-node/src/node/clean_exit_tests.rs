@@ -1404,6 +1404,7 @@ async fn a_relay_that_the_clamp_refuses_goes_on_following_us() {
             us.make_untrusted_root(addr);
         }
         let mut remote = us.promote(addr, conn).await;
+        super::idle_inbound_tests::answer_pings(&mut remote.conn);
         let mut sync = remote.conn.chainsync_client_channel.take().unwrap();
         let find = ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]);
         sync.send(encode_message(&find)).await.unwrap();

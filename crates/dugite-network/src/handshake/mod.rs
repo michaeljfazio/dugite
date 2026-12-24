@@ -63,11 +63,11 @@ pub struct HandshakeResult {
     /// carries a version table for enumeration, not an accepted connection —
     /// nothing was actually negotiated).
     ///
-    /// This is what an ACCEPTED (inbound) N2N connection's caller must
-    /// consult before running its own Initiator-role protocols (KeepAlive
-    /// client, ...) on that connection — see
-    /// `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`
-    /// and `#1102`/`#1105`.
+    /// It says whether the caller of an ACCEPTED (inbound) N2N connection may
+    /// run its own Initiator-role protocols (KeepAlive client, ...) there at
+    /// all, not when: a cardano-node that only dials out negotiates `false`
+    /// too, so they wait until our governor promotes the peer — see
+    /// `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`.
     pub negotiated_initiator_only: Option<bool>,
     /// Whether peer sharing was agreed on: it is on at both ends
     /// (`acceptableVersion`). If not, the connection has no PeerSharing.

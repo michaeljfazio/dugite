@@ -1444,6 +1444,10 @@ impl std::fmt::Display for ConnectionId {
     }
 }
 
+/// How long our warm clients have to end when our governor gives a connection up:
+/// `closeConnectionTimeout` (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L41-42).
+const CLOSE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// How long the hot protocols have to stop once asked: `deactivateTimeout`
 /// (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L31-32). TxSubmission2
 /// can end only in answer to a blocking request.
@@ -2140,9 +2144,7 @@ impl ConnectionLifecycleManager {
         let rtt_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
         self.metrics.record_handshake_rtt(rtt_ms);
 
-        // Start warm protocols (KeepAlive).
-        let keepalive_fn = self.make_keepalive_task(addr);
-        conn.start_warm_protocols(keepalive_fn)?;
+        let requests = self.start_warm_clients(addr, &mut conn)?;
         self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
         // Update peer manager state. Only call peer_connected on the FIRST
@@ -2158,12 +2160,9 @@ impl ConnectionLifecycleManager {
         }
         peer_manager.inner.peer_reached(&addr);
 
-        // Start the PeerSharing client task for this warm connection.
-        // The channel is taken from `conn` here; subsequent requests arrive
-        // via `peersharing_request_txs[cid]` in `dispatch_peersharing_request`.
-        let cancel = conn.cancel_token().clone();
-        if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(cid, ps_tx);
+        // Requests arrive via `dispatch_peersharing_request`.
+        if let Some(requests) = requests {
+            self.peersharing_request_txs.insert(cid, requests);
             peer_manager.inner.peer_shares(&addr);
         }
 
@@ -2330,8 +2329,7 @@ impl ConnectionLifecycleManager {
             }
         }
 
-        let keepalive_fn = self.make_keepalive_task(addr);
-        conn.start_warm_protocols(keepalive_fn)?;
+        let requests = self.start_warm_clients(addr, &mut conn)?;
         self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
         if !self.has_any_to(addr) {
@@ -2342,10 +2340,8 @@ impl ConnectionLifecycleManager {
         }
         peer_manager.inner.peer_reached(&addr);
 
-        // Start the PeerSharing client task.
-        let cancel = conn.cancel_token().clone();
-        if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(cid, ps_tx);
+        if let Some(requests) = requests {
+            self.peersharing_request_txs.insert(cid, requests);
             peer_manager.inner.peer_shares(&addr);
         }
 
@@ -2411,6 +2407,12 @@ impl ConnectionLifecycleManager {
             .max_by_key(|(_, conn)| conn.direction == PeerConnectionDirection::Outbound)
             .map(|(cid, _)| *cid)
             .ok_or(LifecycleError::NotConnected(addr))?;
+
+        if self.connections[&cid].releasing_since().is_some() {
+            // `inProgressDemoteWarm`. Decided before the governor knew.
+            debug!(%cid, "not promoted: our governor is giving the connection up");
+            return Ok(());
+        }
 
         // One run of the hot protocols per peer: its candidate chain, its state
         // in the registry and its CSJ role are kept by address. The governor
@@ -2603,6 +2605,13 @@ impl ConnectionLifecycleManager {
     /// connection is unidirectional that is a `ForbiddenConnection`, a failed promotion;
     /// the peer is not dialled then either. It can also be one that we dialled, and had left
     /// to the peer ([`Self::release_outbound`]).
+    ///
+    /// Our KeepAlive and PeerSharing clients start here, as `establishPeerConnection` starts
+    /// the established protocols on a new connection and on one of the peer alike
+    /// (`PeerStateActions.hs` L783-831), and so before the hot ones: KeepAlive has to run
+    /// when the first hot client does. The peer's KeepAlive responder starts with any
+    /// other (`StartOnDemandAny`, cardano-diffusion 1.4.1.0 `NodeToNode.hs` L319-320), and
+    /// gives us 97 s for the first ping.
     fn acquire_connection(
         &mut self,
         addr: SocketAddr,
@@ -2625,13 +2634,21 @@ impl ConnectionLifecycleManager {
             .find(|(_, conn)| conn.negotiated_duplex && conn.is_alive())
             .map(|(cid, _)| *cid)
             .ok_or(LifecycleError::Unidirectional(addr))?;
-        let Some(conn) = self.connections.get_mut(&cid) else {
+        let Some(mut conn) = self.connections.remove(&cid) else {
             return Err(LifecycleError::NotConnected(addr));
         };
-        conn.take_into_use();
+        let started = self.start_warm_clients(addr, &mut conn);
+        if started.is_ok() {
+            conn.take_into_use();
+        }
+        let (number, direction) = (conn.number(), conn.direction);
+        self.connections.insert(cid, conn);
+        if let Some(requests) = started? {
+            self.peersharing_request_txs.insert(cid, requests);
+        }
         // A run before our governor gave the peer up counts no more.
-        self.run_results.remove(&conn.number());
-        if conn.direction == PeerConnectionDirection::Inbound {
+        self.run_results.remove(&number);
+        if direction == PeerConnectionDirection::Inbound {
             peer_manager.connection_acquired(&addr);
         } else {
             peer_manager.peer_established(&addr);
@@ -2664,6 +2681,12 @@ impl ConnectionLifecycleManager {
     /// they have, the peer counts as established, and this has to be called again;
     /// the governor does so at each tick while the clamp holds, and otherwise when it
     /// picks the peer again.
+    ///
+    /// Then our PeerSharing client is asked to end with `MsgDone`, and when that has left,
+    /// our KeepAlive client ([`PeerConnection::begin_release`] says why). That
+    /// can take until the peer has answered both, so this only begins it, and
+    /// [`Self::settle_releases`] completes it. Until then the peer is established, and is
+    /// neither promoted nor demoted (`inProgressDemoteWarm`).
     ///
     /// # Errors
     ///
@@ -2700,30 +2723,83 @@ impl ConnectionLifecycleManager {
         }
 
         self.demote_to_warm(addr, peer_manager).await?;
-        let idle_timeout = self.idle_timeout;
-        let mut left = self
-            .connections
-            .iter_mut()
-            .filter(|(cid, _)| cid.remote == addr)
-            .map(|(_, conn)| conn)
-            .peekable();
         // Closed, if the hot protocols did not stop cleanly.
-        if left.peek().is_none() {
+        if !self.has_any_to(addr) {
             return Ok(());
         }
-        let mut stopping = false;
-        for conn in left {
-            if conn.has_hot_protocols() {
-                stopping = true;
-            } else {
-                conn.release_from_use(idle_timeout);
+        for (cid, conn) in self.connections.iter_mut() {
+            if cid.remote == addr && conn.is_in_our_use() && !conn.has_hot_protocols() {
+                self.peersharing_request_txs.remove(cid);
+                conn.begin_release();
+                peer_manager.inner.begin_release(&addr);
             }
         }
-        if !stopping {
+        self.settle_release(addr, peer_manager).await;
+        Ok(())
+    }
+
+    /// Complete the releases whose clients have ended, see [`Self::release_outbound`].
+    /// Nothing calls this when a client ends: the next sweep does.
+    async fn settle_releases(&mut self, peer_manager: &mut NodePeerManager) {
+        let peers: std::collections::HashSet<SocketAddr> = self
+            .connections
+            .iter()
+            .filter(|(_, conn)| conn.releasing_since().is_some())
+            .map(|(cid, _)| cid.remote)
+            .collect();
+        for addr in peers {
+            self.settle_release(addr, peer_manager).await;
+        }
+    }
+
+    /// The end of `closePeerConnection` (ouroboros-network 2.1.1.0 `PeerStateActions.hs`
+    /// L1060-1111): once every client of ours has ended, the connection is the peer's. If
+    /// one has not after [`CLOSE_CONNECTION_TIMEOUT`], the connection is closed, and that is
+    /// no failure of the peer. If one fails, that closes it, as at any other time.
+    async fn settle_release(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
+        let (mut waiting, mut stuck) = (false, false);
+        let ours = self
+            .connections
+            .iter_mut()
+            .filter(|(cid, conn)| cid.remote == addr && conn.is_in_our_use());
+        for (_, conn) in ours {
+            let ended = conn.warm_protocols_ended();
+            match conn.releasing_since() {
+                // One that has died is the sweep's.
+                Some(_) if conn.is_alive() && ended => {
+                    if conn.recover_warm_channels() {
+                        conn.release_from_use(self.idle_timeout);
+                    } else {
+                        stuck = true;
+                    }
+                }
+                Some(since) if conn.is_alive() && since.elapsed() >= CLOSE_CONNECTION_TIMEOUT => {
+                    stuck = true;
+                }
+                // Its hot protocols are stopping, or its clients are ending.
+                _ => waiting = true,
+            }
+        }
+        if stuck {
+            warn!(%addr, "our clients did not end in time, closing the connection");
+            self.end_peer(addr, true, peer_manager).await;
+        } else if !waiting {
             peer_manager.outbound_released(&addr);
             info!(%addr, "gave up our half of the connection, the peer keeps its own");
         }
-        Ok(())
+    }
+
+    /// Whether our governor is demoting this peer. A failure meanwhile is none of the
+    /// peer: the handlers of `jobDemoteActivePeer` and `jobDemoteEstablishedPeer` count
+    /// none, and `asynchronousDemotions` leaves such a peer out (ouroboros-network 2.1.1.0
+    /// `Governor/ActivePeers.hs`, `Governor/EstablishedPeers.hs` L911-969,
+    /// `Governor/Monitor.hs`).
+    fn is_being_demoted(&self, addr: SocketAddr) -> bool {
+        self.clean_ends.get(&addr).is_some_and(|e| e.by_governor)
+            || self
+                .connections
+                .iter()
+                .any(|(cid, conn)| cid.remote == addr && conn.releasing_since().is_some())
     }
 
     /// Close every connection to a peer that failed. As [`Self::demote_to_cold`],
@@ -2916,9 +2992,10 @@ impl ConnectionLifecycleManager {
     /// `releaseInboundConnection` in `ConnectionManager/Core.hs`). It is not a
     /// failure of the peer.
     ///
-    /// We ping an accepted duplex peer, which Haskell does only once its governor
-    /// promotes the peer; that alone is not a use of ours. A local root is no
-    /// exception: its connection is in our use once our governor has promoted it.
+    /// A local root is no exception: its connection is in our use once our governor
+    /// has promoted it. Our clients run on it from then on only, so a dead peer that we
+    /// do not use is noticed as in cardano-node: by this limit if it runs nothing, else by
+    /// the time limits of our responders, 97 s for KeepAlive, which runs with any other.
     pub async fn close_idle_connections(&mut self, peer_manager: &mut NodePeerManager) {
         let idle: Vec<ConnectionId> = self
             .connections
@@ -2987,7 +3064,7 @@ impl ConnectionLifecycleManager {
             debug!(%addr, "a report about a connection that is gone");
             return false;
         }
-        let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
+        let by_governor = self.is_being_demoted(addr);
         self.end_peer(addr, by_governor, peer_manager).await;
         true
     }
@@ -3137,6 +3214,7 @@ impl ConnectionLifecycleManager {
             self.clean_ends.remove(&addr);
             self.end_peer(addr, by_governor, peer_manager).await;
         }
+        self.settle_releases(peer_manager).await;
     }
 
     /// Tell the operator when for minutes every peer that we asked has had none of our
@@ -3286,6 +3364,7 @@ impl ConnectionLifecycleManager {
         // Before anything of the peer changes.
         let established = peer_manager.is_established(&addr);
         let last_run = self.delay_of_the_last_run(addr);
+        let by_governor = self.is_being_demoted(addr);
         let mut was_hot = false;
         let mut was_ours = false;
         let mut pruned_inbound = false;
@@ -3307,8 +3386,8 @@ impl ConnectionLifecycleManager {
                 let mut chains = self.candidate_chains.write().await;
                 chains.remove(&addr);
             }
-            let end = self.clean_ends.remove(&addr);
-            if end.is_some_and(|end| end.by_governor) {
+            self.clean_ends.remove(&addr);
+            if by_governor {
                 peer_manager.peer_disconnected(&addr);
                 info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
                 return;
@@ -3358,7 +3437,6 @@ impl ConnectionLifecycleManager {
                 .iter()
                 .any(|(c, conn)| c.remote == addr && conn.is_in_our_use());
             if was_ours && !another_is_ours {
-                let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
                 self.our_connection_ended(addr, by_governor, last_run, peer_manager)
                     .await;
             } else if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
@@ -3443,6 +3521,25 @@ impl ConnectionLifecycleManager {
             .filter(|(cid, _)| cid.remote == addr)
             .map(|(_, conn)| conn.number())
             .collect()
+    }
+
+    /// The clients that run on the peer's connections while our governor has them, in the
+    /// order in which they started.
+    #[cfg(test)]
+    pub(crate) fn warm_clients_of(&self, addr: &SocketAddr) -> Vec<&'static str> {
+        self.connections
+            .iter()
+            .filter(|(cid, _)| cid.remote == *addr)
+            .flat_map(|(_, conn)| conn.warm_task_names_for_test())
+            .collect()
+    }
+
+    /// Whether hot clients of ours run on a connection to the peer.
+    #[cfg(test)]
+    pub(crate) fn hot_clients_run_on(&self, addr: &SocketAddr) -> bool {
+        self.connections
+            .iter()
+            .any(|(cid, conn)| cid.remote == *addr && conn.has_hot_protocols())
     }
 
     /// How many responders run for the peer, and how many it has started.
@@ -3550,29 +3647,34 @@ impl ConnectionLifecycleManager {
     // that captures the shared state it needs. The `PeerConnection` spawns
     // these closures as tokio tasks when protocols are started.
 
+    /// Start what runs for as long as our governor has the connection: the KeepAlive
+    /// client, and the PeerSharing client if that was agreed on. Returns where the
+    /// requests of the second go.
+    fn start_warm_clients(
+        &self,
+        addr: SocketAddr,
+        conn: &mut PeerConnection,
+    ) -> Result<Option<mpsc::Sender<PeerShareRequest>>, PeerConnectionError> {
+        let end = CancellationToken::new();
+        conn.start_warm_protocols(self.make_keepalive_task(addr, end.clone()), end.clone())?;
+        Ok(self.start_peersharing_client(addr, conn, end))
+    }
+
     /// Create the KeepAlive protocol task closure.
     ///
     /// The KeepAlive protocol sends periodic pings to detect dead connections.
     /// Runs for the entire Warm lifetime of the connection.
     ///
     /// A ping every 10 s; one that is not answered within 60 s ends the
-    /// connection, as in cardano-node.
-    fn make_keepalive_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
+    /// connection, as in cardano-node. `end` ends it with `MsgDone`.
+    fn make_keepalive_task(&self, addr: SocketAddr, end: CancellationToken) -> ProtocolTaskFn {
         let keepalive_rtt_tx = self.keepalive_rtt_tx.clone();
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
-                // CRITICAL: Delay the first KeepAlive ping until AFTER Hot protocols
-                // have started and sent their first messages. The Haskell peer uses
-                // StartOnDemandAny for the KeepAlive responder — it only starts when
-                // ANY on-demand protocol receives data. If we send KeepAlive before
-                // ChainSync/TxSubmission2 send their first messages, the peer has no
-                // responder registered and RSTs the connection.
-                //
-                // In Haskell, this works because KeepAlive is in the Established
-                // bundle and Hot protocols start at the same time with StartEagerly,
-                // so ChainSync/TxSubmission data arrives before the first KeepAlive.
-                //
-                // We delay 2 seconds to ensure Hot protocols are active first.
+                // The first ping waits 2 s. That is ours: cardano-node pings at once. It
+                // is not needed for the peer's responder, which starts with our first
+                // ping if nothing else has started it (`EventStartOnDemandAny`,
+                // network-mux 1.2.0.0 `Mux.hs` L598-604, L767-771).
                 //
                 // CANCELLATION: The sleep must be guarded so that warm→cold demotion
                 // (stop_warm_protocols / shutdown) completes within spsDeactivateTimeout
@@ -3583,6 +3685,8 @@ impl ConnectionLifecycleManager {
                         debug!(%addr, "keepalive task cancelled during startup delay");
                         return ClientProtocolOutcome::Ended;
                     }
+                    // The client then sends `MsgDone` as its first message.
+                    _ = end.cancelled() => {}
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                 }
 
@@ -3606,6 +3710,7 @@ impl ConnectionLifecycleManager {
                     dugite_network::DEFAULT_KEEPALIVE_INTERVAL,
                     cancel,
                 )
+                .ended_by(end)
                 .with_rtt_sender(rtt_tx);
                 match client.run(&mut channel).await {
                     Ok(_rtt) => {
@@ -3643,7 +3748,9 @@ impl ConnectionLifecycleManager {
     ///
     /// Takes the `peersharing_client_channel` from `conn` (if present) and
     /// spawns a long-lived task that loops waiting for requests on the
-    /// returned `mpsc::Sender`.  The governor calls
+    /// returned `mpsc::Sender`.  Dropping that ends the client with `MsgDone`, after
+    /// the requests it holds; `end_keepalive` is cancelled when `MsgDone` has left
+    /// for the wire.  The governor calls
     /// [`dispatch_peersharing_request`] to enqueue work; the task executes the
     /// `MsgShareRequest → MsgSharePeers` exchange and hands the answer to the
     /// task of the request.
@@ -3663,7 +3770,7 @@ impl ConnectionLifecycleManager {
         &self,
         addr: SocketAddr,
         conn: &mut super::peer_connection::PeerConnection,
-        cancel: tokio_util::sync::CancellationToken,
+        end_keepalive: CancellationToken,
     ) -> Option<mpsc::Sender<PeerShareRequest>> {
         // A peer that only dials out runs no responders.
         if !(conn.peer_sharing && conn.negotiated_duplex) {
@@ -3683,12 +3790,28 @@ impl ConnectionLifecycleManager {
                     // the channel is closed (connection teardown) or cancelled.
                     let next = tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => None,
+                        _ = cancel.cancelled() => {
+                            debug!(%addr, "peersharing client task cancelled");
+                            return ClientProtocolOutcome::Ended;
+                        }
                         next = requests.recv() => next,
                     };
                     let Some(PeerShareRequest { amount, answer }) = next else {
-                        debug!(%addr, "peersharing client task exited");
-                        return ClientProtocolOutcome::Ended;
+                        // `peerSharingClient` answers `Terminate` with `SendMsgDone`,
+                        // also if it has never asked for anything.
+                        debug!(%addr, "peersharing client task ends");
+                        let done = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Ok(()),
+                            done = PeerSharingClient::done(&mut channel) => done,
+                        };
+                        return match done {
+                            Ok(()) => {
+                                end_keepalive.cancel();
+                                ClientProtocolOutcome::Ended
+                            }
+                            Err(e) => ClientProtocolOutcome::Failed(e.to_string()),
+                        };
                     };
 
                     if answer.is_closed() {
@@ -3721,7 +3844,7 @@ impl ConnectionLifecycleManager {
                 }
             })
         });
-        conn.spawn_client("peersharing", run, channel, cancel);
+        conn.start_warm_client("peersharing", run, channel);
 
         Some(req_tx)
     }
@@ -5541,54 +5664,23 @@ impl ConnectionLifecycleManager {
     ///
     /// This is the entry point for connections accepted by the TCP listener.
     /// The listener performs the handshake and creates a `PeerConnection`, then
-    /// passes it here for lifecycle management. We always start server
-    /// protocols, and — since #1105 — start our own KeepAlive-client (warm)
-    /// protocol too, but ONLY when the connection negotiated `DataFlow::Duplex`
-    /// (`conn.negotiated_duplex`).
+    /// passes it here for lifecycle management.
     ///
-    /// ## Why gate on negotiated DataFlow, not direction (#1102 -> #1105)
+    /// Only our responders start. No client of ours does, so nothing is sent in our
+    /// initiator direction, until our governor takes the connection
+    /// ([`Self::acquire_connection`]), as in cardano-node: its inbound governor runs
+    /// responders, and clients run after `acquireOutboundConnection` (ouroboros-network
+    /// 2.1.1.0 `PeerStateActions.hs` L783-831, `ConnectionManager/Core.hs` L1335, L1358).
     ///
-    /// #1102 found that dugite started a KeepAlive-client on EVERY accepted
-    /// connection, unconditionally — including toward `cardano-cli ping`,
-    /// whose minimal client only sends `MsgKeepAlive`/reads
-    /// `MsgKeepAliveResponse` and has no responder logic. `cardano-ping`
-    /// hardcodes `InitiatorOnly` (`cardano-ping/src/Cardano/Network/Ping.hs`),
-    /// so its connection negotiates `DataFlow::Unidirectional`
-    /// (`Cardano.Network.NodeToNode.ntnDataFlow`) — real cardano-node never
-    /// runs a KeepAlive-client toward such a peer, because `Unidirectional`
-    /// inbound connections are never added to `InboundGovernor`'s
-    /// `freshDuplexPeers`/`matureDuplexPeers` tracking
-    /// (`Ouroboros.Network.InboundGovernor`) and so never become eligible for
-    /// the "Awake" reuse transition that runs our own Initiator-role
-    /// protocols on an accepted socket
-    /// (`Ouroboros.Network.ConnectionManager.Core`,
-    /// `InboundIdleState _ _ _ Duplex -> OutboundState Duplex`).
+    /// The negotiated data flow does not tell whether the peer could answer a client: a
+    /// cardano-node with `DiffusionMode: InitiatorOnly` offers the mode of its peer
+    /// (`Governor/EstablishedPeers.hs` L185-193, L297-301), so the connection is duplex,
+    /// but its mux runs initiators only, and the first message to a responder ends the
+    /// connection (network-mux 1.2.0.0 `Mux/Ingress.hs` L124-132).
     ///
-    /// #1102's first fix removed the KeepAlive-client unconditionally instead
-    /// of gating it on that negotiated value — direction (inbound vs
-    /// outbound) is NOT what Haskell keys this on. That broke the CORRECT
-    /// case: two genuinely duplex peers (dugite-relay accepting a connection
-    /// FROM cardano-bp, or dugite<->dugite) negotiate `Duplex`
-    /// (`InitiatorAndResponderDiffusionMode` on both sides, the default), and
-    /// a real cardano-node peer on the other end runs a KeepAlive-SERVER that
-    /// expects reciprocal pings on the SAME accepted connection — with none
-    /// ever sent, its server-side timeout fires
-    /// (`ExceededTimeLimit (KeepAlive) ClientHasAgency (SingClient)`) and
-    /// tears down the WHOLE mux (Haskell policy: any mini-protocol failure is
-    /// fatal to the whole connection), producing continuous ~90-112s
-    /// reconnect churn and false peer-failure backoff penalties against a
-    /// perfectly healthy peer. See
-    /// `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`.
-    ///
-    /// `conn.negotiated_duplex` is derived at handshake completion from the
-    /// ACCEPTED (`min(local, remote)`) version data, not from either side's
-    /// raw local declaration — see `PeerConnection::accept()`. This is
-    /// Haskell's "Awake" transition modelled without a second dial: dugite
-    /// reuses the SAME accepted socket for its own KeepAlive-client instead
-    /// of relying on a separate outbound connection to the same peer, which
-    /// mirrors the fresh/mature-duplex tracking above (an inbound-only
-    /// duplex relationship, e.g. a firewalled BP dialing its relay, is
-    /// exactly the case that reuse exists for).
+    /// Nor does a duplex peer wait for a ping: its KeepAlive responder starts on demand
+    /// (cardano-diffusion 1.4.1.0 `NodeToNode.hs` L319-320), and its 97 s count from there.
+    /// They end a connection on which we run another client without KeepAlive.
     ///
     /// Inbound and outbound to the same remote may coexist as long as their
     /// `(local, remote)` tuples differ — matching Haskell's
@@ -5609,7 +5701,7 @@ impl ConnectionLifecycleManager {
     /// # Errors
     ///
     /// Returns `LifecycleError::Connection` if the inbound's server protocols
-    /// (or, on a Duplex connection, its KeepAlive-client) fail to start.
+    /// fail to start.
     pub async fn register_inbound_connection(
         &mut self,
         addr: SocketAddr,
@@ -5634,39 +5726,12 @@ impl ConnectionLifecycleManager {
 
         self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
-        // #1105: start our own KeepAlive-client on this ACCEPTED connection
-        // ONLY when it negotiated Duplex DataFlow — see the doc comment
-        // above. `Unidirectional` (e.g. `cardano-cli ping`, which hardcodes
-        // `InitiatorOnly`) must NEVER receive an unsolicited `MsgKeepAlive` —
-        // that peer's minimal client has no responder logic and #1102's
-        // reproduction showed it resets the connection.
-        let duplex = conn.negotiated_duplex;
-        if duplex {
-            let keepalive_fn = self.make_keepalive_task(addr);
-            conn.start_warm_protocols(keepalive_fn)?;
-        } else {
-            debug!(
-                %cid,
-                "accepted connection negotiated Unidirectional DataFlow \
-                 (peer declared InitiatorOnly) — not starting KeepAlive-client"
-            );
-        }
-
         let existing_to_peer = self.has_any_to(addr);
         if existing_to_peer {
             // `connections_changed` below counts it.
             debug!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
-        }
-
-        // Start the PeerSharing client task for inbound duplex connections.
-        // Inbound connections subscribed with initiator_only=false have a
-        // peersharing_client_channel; purely responder-only connections return None
-        // from `take_peersharing_client_channel` and are silently skipped.
-        let cancel = conn.cancel_token().clone();
-        if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
         self.watch_connection(&conn);
@@ -6879,119 +6944,25 @@ pub(crate) mod tests {
         assert_eq!(lc.connection_count(), 1);
     }
 
-    /// #1102/#1105: an ACCEPTED (inbound) connection that negotiated
-    /// `Unidirectional` DataFlow must never spawn its own KeepAlive-client
-    /// (warm) task, even when a real keepalive client channel is present on
-    /// the connection object (as production's `PeerConnection::accept()`
-    /// subscribes it regardless of negotiation — see the doc comment on
-    /// `PeerConnection::negotiated_duplex`).
-    ///
-    /// Root cause reproduced live: dugite sent an unsolicited `MsgKeepAlive`
-    /// toward `cardano-cli ping` ~2s after accept (the startup delay in
-    /// `make_keepalive_task`), which only implements the KeepAlive CLIENT
-    /// role and has no responder — the connection reset, and
-    /// `cardano-cli ping --count 3` failed with
-    /// `PingClientKeepAliveProtocolFailure` on every run (`--count 2`
-    /// finishes inside the 2s window and never triggers it).
-    /// `cardano-ping` hardcodes `InitiatorOnly`
-    /// (`cardano-ping/src/Cardano/Network/Ping.hs`), which negotiates
-    /// `Unidirectional` — this is the case this test drives.
-    ///
-    /// #1102's ORIGINAL fix deleted the `start_warm_protocols` call
-    /// unconditionally, for every accepted connection; #1105 replaced that
-    /// with the DataFlow gate this test now proves — see
-    /// `register_inbound_connection_duplex_starts_keepalive_client` below
-    /// for the case #1102's fix wrongly also disabled.
-    ///
-    /// `fake_with_hot_channels` gives a WORKING `keepalive_client_channel`
-    /// (its `.direction` field says `Outbound`, but `register_inbound_connection`
-    /// never reads `conn.direction` — only whether client channels are
-    /// present, and now also `conn.negotiated_duplex`, decide whether a warm
-    /// task can be started), so with `negotiated_duplex` forced to `false`
-    /// this test would go RED under the pre-#1105 unconditional-start code
-    /// path: `start_warm_protocols` would succeed and push `"keepalive"`
-    /// onto `warm_tasks` regardless of the flag.
+    /// No client of ours runs on an accepted connection before our governor takes it,
+    /// whatever was negotiated. A cardano-node with `DiffusionMode: InitiatorOnly`
+    /// negotiates duplex and cannot answer one; `cardano-cli ping` negotiates
+    /// unidirectional.
     #[tokio::test]
-    async fn register_inbound_connection_unidirectional_never_starts_keepalive_client() {
-        let mut lc = ConnectionLifecycleManager::new_for_test();
-        let mut pm = NodePeerManager::new(crate::node::networking::PeerManagerConfig::default());
-
-        let addr: SocketAddr = "10.0.0.12:3001".parse().unwrap();
-        let mut conn = PeerConnection::fake_with_hot_channels(addr);
-        conn.set_negotiated_duplex_for_test(false);
-        let cid = ConnectionId {
-            local: conn.local_addr,
-            remote: addr,
-        };
-
-        let result = lc
-            .register_inbound_connection(addr, conn, 1.0, &mut pm)
-            .await;
-        assert!(result.is_ok(), "inbound registration failed: {result:?}");
-
-        let registered = lc
-            .connections
-            .get(&cid)
-            .expect("registered connection must be present");
-        assert!(
-            registered.warm_task_names_for_test().is_empty(),
-            "a Unidirectional accepted connection must not run a KeepAlive-client \
-             warm task; found: {:?}",
-            registered.warm_task_names_for_test()
-        );
-    }
-
-    /// #1105: an ACCEPTED (inbound) connection that negotiated `Duplex`
-    /// DataFlow MUST start its own KeepAlive-client (warm) task, reusing the
-    /// SAME accepted connection — Haskell's "Awake" transition
-    /// (`Ouroboros.Network.ConnectionManager.Core`,
-    /// `InboundIdleState _ _ _ Duplex -> OutboundState Duplex`).
-    ///
-    /// This is the case #1102's original (too-broad) fix wrongly also
-    /// disabled: a genuinely duplex peer (dugite-relay accepting a connection
-    /// FROM cardano-bp, or dugite<->dugite) expects reciprocal `MsgKeepAlive`
-    /// traffic on the accepted connection, and never receiving it makes the
-    /// PEER's own KeepAlive-server time out
-    /// (`ExceededTimeLimit (KeepAlive) ClientHasAgency (SingClient)`) and
-    /// tear down the whole mux — reproduced live as ~90-112s reconnect churn
-    /// against cardano-bp in a devnet-validate gate run (see
-    /// `.claude/agent-memory/cardano-node-validator/project_1102_duplex_accept_keepalive_gap_2026_08_21.md`).
-    ///
-    /// Would have gone RED under #1102's shipped fix, which removed
-    /// `start_warm_protocols` unconditionally regardless of
-    /// `negotiated_duplex`.
-    #[tokio::test]
-    async fn register_inbound_connection_duplex_starts_keepalive_client() {
-        let mut lc = ConnectionLifecycleManager::new_for_test();
-        let mut pm = NodePeerManager::new(crate::node::networking::PeerManagerConfig::default());
-
-        let addr: SocketAddr = "10.0.0.13:3001".parse().unwrap();
-        let conn = PeerConnection::fake_with_hot_channels(addr);
-        assert!(
-            conn.negotiated_duplex,
-            "fake_with_hot_channels must default to Duplex for this test to mean anything"
-        );
-        let cid = ConnectionId {
-            local: conn.local_addr,
-            remote: addr,
-        };
-
-        let result = lc
-            .register_inbound_connection(addr, conn, 1.0, &mut pm)
-            .await;
-        assert!(result.is_ok(), "inbound registration failed: {result:?}");
-
-        let registered = lc
-            .connections
-            .get(&cid)
-            .expect("registered connection must be present");
-        assert_eq!(
-            registered.warm_task_names_for_test(),
-            vec!["keepalive"],
-            "a Duplex accepted connection must run a KeepAlive-client warm task \
-             on the SAME accepted connection; found: {:?}",
-            registered.warm_task_names_for_test()
-        );
+    async fn register_inbound_connection_starts_no_client_of_ours() {
+        for duplex in [false, true] {
+            let mut lc = ConnectionLifecycleManager::new_for_test();
+            let mut pm =
+                NodePeerManager::new(crate::node::networking::PeerManagerConfig::default());
+            let addr: SocketAddr = "10.0.0.12:3001".parse().unwrap();
+            let mut conn = PeerConnection::fake_with_hot_channels(addr);
+            conn.set_negotiated_duplex_for_test(duplex);
+            lc.register_inbound_connection(addr, conn, 1.0, &mut pm)
+                .await
+                .unwrap();
+            assert_eq!(lc.warm_clients_of(&addr), [""; 0], "duplex: {duplex}");
+            assert!(lc.peersharing_request_txs.is_empty(), "duplex: {duplex}");
+        }
     }
 
     /// connected_addrs deduplicates — one entry per remote even with duplex pair.
@@ -8651,7 +8622,7 @@ pub(crate) mod tests {
         let (channel, _ingress_tx, _egress_rx) = make_mux_channel_pair();
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_keepalive_task(addr);
+        let task_fn = lc.make_keepalive_task(addr, CancellationToken::new());
 
         // Spawn the task — it will start sleeping for 2 seconds immediately.
         let cancel_clone = cancel.clone();
@@ -12234,7 +12205,8 @@ mod redial_tests {
         let (conn, accepted) = tokio::join!(dial, accept(&remote));
         let mut conn = conn.unwrap();
         if stubborn {
-            conn.start_warm_protocols(Box::new(|_ch, _stop| Box::pin(std::future::pending())))
+            let end = CancellationToken::new();
+            conn.start_warm_protocols(Box::new(|_ch, _stop| Box::pin(std::future::pending())), end)
                 .unwrap();
         }
         let cid = ConnectionId {

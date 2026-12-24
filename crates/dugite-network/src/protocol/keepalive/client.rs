@@ -34,6 +34,8 @@ pub struct KeepAliveClient {
     interval: Duration,
     /// Cancellation token for graceful shutdown.
     cancel: CancellationToken,
+    /// See [`Self::ended_by`].
+    end: CancellationToken,
     /// Optional sender for reporting each RTT measurement (in milliseconds).
     /// Fires on every successful pong so the caller can track current peer latency.
     rtt_tx: Option<tokio::sync::mpsc::Sender<f64>>,
@@ -45,8 +47,18 @@ impl KeepAliveClient {
         Self {
             interval,
             cancel,
+            end: CancellationToken::new(),
             rtt_tx: None,
         }
+    }
+
+    /// `end` ends the client as `Terminate` does in `keepAliveClient` (ouroboros-network
+    /// 2.1.1.0 `KeepAlive.hs` L61-103): with `MsgDone` when it is the client's turn, so
+    /// after the answer to a ping under way. The connection can then be used for another
+    /// run. The other token is for a connection that is closed: it waits for nothing.
+    pub fn ended_by(mut self, end: CancellationToken) -> Self {
+        self.end = end;
+        self
     }
 
     /// Attach an RTT reporting channel. Each successful pong will send the
@@ -72,7 +84,7 @@ impl KeepAliveClient {
 
         loop {
             // Check for cancellation before sending
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || self.end.is_cancelled() {
                 // Send MsgDone for graceful shutdown
                 let msg = encode_message(&KeepAliveMessage::MsgDone);
                 channel.send(msg).await.map_err(ProtocolError::from)?;
@@ -154,6 +166,8 @@ impl KeepAliveClient {
                     let _ = channel.send(msg).await;
                     return Ok(last_rtt);
                 }
+                // `MsgDone` is sent above.
+                _ = self.end.cancelled() => {}
             }
         }
     }
@@ -291,5 +305,53 @@ mod tests {
         assert!(!counted_up, "{cookies:?}");
         cancel.cancel();
         assert!(client.await.unwrap().is_ok());
+    }
+
+    /// Asked to end while a ping is under way, the client takes the answer first: a
+    /// `MsgDone` in the server's turn is a protocol error, and the answer would be left
+    /// for the next run, with a cookie that this one did not send.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_asked_to_end_waits_for_the_answer_under_way() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let end = CancellationToken::new();
+        let client = KeepAliveClient::new(DEFAULT_KEEPALIVE_INTERVAL, CancellationToken::new())
+            .ended_by(end.clone());
+        let client = tokio::spawn(async move {
+            let result = client.run(&mut channel).await;
+            (result, channel.has_unread())
+        });
+        let cookie = ping(&mut egress_rx).await;
+        end.cancel();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert!(egress_rx.try_recv().is_err(), "it is the server's turn");
+        assert!(!client.is_finished());
+
+        let answer = encode_message(&KeepAliveMessage::MsgKeepAliveResponse(cookie));
+        ingress_tx.send(Bytes::from(answer)).await.unwrap();
+        let (_, _, last) = egress_rx.recv().await.unwrap();
+        assert_eq!(decode_message(&last).unwrap(), KeepAliveMessage::MsgDone);
+        let (result, unread) = client.await.unwrap();
+        assert!(result.unwrap().is_some());
+        assert!(!unread, "nothing is left for the next run");
+    }
+
+    /// Between two pings it is the client's turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_asked_to_end_between_two_pings_ends_at_once() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let end = CancellationToken::new();
+        let client = KeepAliveClient::new(DEFAULT_KEEPALIVE_INTERVAL, CancellationToken::new())
+            .ended_by(end.clone());
+        let client = tokio::spawn(async move { client.run(&mut channel).await });
+        let cookie = ping(&mut egress_rx).await;
+        let answer = encode_message(&KeepAliveMessage::MsgKeepAliveResponse(cookie));
+        ingress_tx.send(Bytes::from(answer)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = tokio::time::Instant::now();
+        end.cancel();
+        let (_, _, last) = egress_rx.recv().await.unwrap();
+        assert_eq!(decode_message(&last).unwrap(), KeepAliveMessage::MsgDone);
+        assert!(client.await.unwrap().is_ok());
+        assert_eq!(asked.elapsed(), Duration::ZERO);
     }
 }

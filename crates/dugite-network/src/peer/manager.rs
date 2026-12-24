@@ -174,6 +174,9 @@ pub struct PeerInfo {
     /// The peer counts as warm and its hot protocols are still stopping. Until
     /// they have, it is neither promoted nor demoted further.
     pub deactivating: bool,
+    /// Our governor is giving the warm peer up, and its connection is still ours
+    /// (`inProgressDemoteWarm`). `deactivating` holds then too.
+    releasing: bool,
     /// `knownPeerTepid`: our governor demoted the peer from hot, and it has not
     /// been cold since. Such a peer is less likely to be promoted to hot and more
     /// likely to be demoted to cold.
@@ -212,8 +215,14 @@ impl PeerInfo {
             next_activate_after: None,
             next_peer_share: None,
             deactivating: false,
+            releasing: false,
             tepid: false,
         }
+    }
+
+    /// See [`PeerManager::begin_release`].
+    pub fn is_releasing(&self) -> bool {
+        self.releasing
     }
 
     /// See [`PeerManager::set_tepid`].
@@ -239,6 +248,7 @@ impl PeerInfo {
         self.next_activate_after = None;
         self.next_peer_share = None;
         self.deactivating = false;
+        self.releasing = false;
     }
 
     /// Update latency with a new RTT measurement (EWMA).
@@ -449,6 +459,18 @@ impl PeerManager {
         }
     }
 
+    /// Our governor gives a warm peer up. Until the peer is cold it counts as
+    /// established, is neither promoted nor demoted, and counts against the peers that
+    /// are still to be demoted.
+    pub fn begin_release(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            if peer.state == PeerState::Warm {
+                peer.deactivating = true;
+                peer.releasing = true;
+            }
+        }
+    }
+
     /// A peer's hot protocols have stopped and its connection is idle.
     /// `next_activate_after` is when it may be promoted again, if it has to
     /// wait.
@@ -456,7 +478,7 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_mut(addr) {
             if matches!(peer.state, PeerState::Hot | PeerState::Warm) {
                 peer.state = PeerState::Warm;
-                peer.deactivating = false;
+                peer.deactivating = peer.releasing;
                 peer.next_activate_after = next_activate_after;
             }
         }

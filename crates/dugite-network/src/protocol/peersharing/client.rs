@@ -63,10 +63,14 @@ impl PeerSharingClient {
         }
     }
 
-    /// Send MsgDone to terminate the PeerSharing protocol.
+    /// Send MsgDone to terminate the PeerSharing protocol, and wait until it has left
+    /// for the wire ([`MuxChannel::send_and_wait`]).
     pub async fn done(channel: &mut MuxChannel) -> Result<(), ProtocolError> {
         let msg = encode_message(&PeerSharingMessage::MsgDone);
-        channel.send(msg).await.map_err(ProtocolError::from)
+        channel
+            .send_and_wait(msg)
+            .await
+            .map_err(ProtocolError::from)
     }
 }
 
@@ -217,11 +221,75 @@ mod tests {
     async fn done_sends_msg_done() {
         let (mut channel, mut egress_rx, _ingress_tx) = make_test_channel();
 
-        PeerSharingClient::done(&mut channel).await.unwrap();
+        let done = tokio::spawn(async move { PeerSharingClient::done(&mut channel).await });
 
         let (_, _, bytes) = egress_rx.recv().await.unwrap();
         let msg = decode_message(&bytes).unwrap();
         assert_eq!(msg, PeerSharingMessage::MsgDone);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!done.is_finished(), "the egress task still holds it");
+        drop(bytes);
+        done.await.unwrap().unwrap();
+    }
+
+    /// What another protocol sends once `done` has returned is behind `MsgDone` on the
+    /// wire, also when the peer has not been reading and both had to wait. The egress task
+    /// goes round its queues in an order that each one draws for itself, so there are 20.
+    #[tokio::test]
+    async fn nothing_sent_after_done_overtakes_it() {
+        use crate::mux::egress::EgressTask;
+        use crate::mux::Direction::InitiatorDir;
+        use tokio::sync::Semaphore;
+
+        for n in 0..20 {
+            let (tx, rx) = mpsc::channel(64);
+            let reads = Arc::new(Semaphore::new(0));
+            let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (peer_reads, on_wire) = (reads.clone(), wire.clone());
+            let egress =
+                tokio::spawn(EgressTask::new(rx, 100, 1_000).run(move |bytes: &[u8]| {
+                    let (bytes, reads, wire) =
+                        (bytes.to_vec(), peer_reads.clone(), on_wire.clone());
+                    Box::pin(async move {
+                        reads.acquire().await.unwrap().forget();
+                        wire.lock().unwrap().extend(bytes);
+                        Ok(())
+                    })
+                }));
+            let settle = || async {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The egress task is held up with a message of BlockFetch.
+            let first = Bytes::from_static(&[0x80]);
+            tx.send((3, InitiatorDir, first)).await.unwrap();
+            settle().await;
+
+            let (_ingress, ingress_rx) = mpsc::channel(1);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let mut peersharing =
+                MuxChannel::new(10, InitiatorDir, tx.clone(), ingress_rx, 1_000, queued);
+            let clients = tokio::spawn(async move {
+                PeerSharingClient::done(&mut peersharing).await.unwrap();
+                let done = Bytes::from_static(&[0x81, 0x02]);
+                tx.send((8, InitiatorDir, done)).await.unwrap();
+            });
+            settle().await;
+            reads.add_permits(10);
+            clients.await.unwrap();
+            egress.await.unwrap().unwrap();
+
+            let wire = wire.lock().unwrap();
+            let (mut rest, mut protocols) = (&wire[..], Vec::new());
+            while !rest.is_empty() {
+                protocols.push(u16::from_be_bytes([rest[4], rest[5]]));
+                rest = &rest[8 + usize::from(u16::from_be_bytes([rest[6], rest[7]]))..];
+            }
+            assert_eq!(protocols, [3, 10, 8], "{n}: KeepAlive is last");
+        }
     }
 
     /// B10: Client MUST filter non-routable addresses returned by a malicious peer.
