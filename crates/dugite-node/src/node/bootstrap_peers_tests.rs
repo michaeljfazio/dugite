@@ -313,7 +313,7 @@ async fn a_connected_bootstrap_peer_stays_trusted_when_its_name_resolves_elsewhe
     let ends: [End; 4] = [
         |pm| pm.peer_disconnected(&addr(1)),
         |pm| pm.peer_failed(&addr(1)),
-        |pm| pm.established_peer_failed(&addr(1)),
+        |pm| pm.established_peer_failed(&addr(1), std::time::Duration::ZERO),
         // The peer keeps the connection that it opened.
         |pm| pm.outbound_released(&addr(1)),
     ];

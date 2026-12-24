@@ -1456,11 +1456,15 @@ impl NodePeerManager {
 
     /// The connection that our governor had with this peer has failed, and the peer has
     /// another one with us, which stays the peer's.
-    pub fn established_peer_lost(&mut self, addr: &SocketAddr) {
-        self.fail_but_stay_connected(addr, Self::established_peer_failed);
+    pub fn established_peer_lost(&mut self, addr: &SocketAddr, last_run: std::time::Duration) {
+        self.fail_but_stay_connected(addr, |pm, a| pm.established_peer_failed(a, last_run));
     }
 
-    fn fail_but_stay_connected(&mut self, addr: &SocketAddr, fail: fn(&mut Self, &SocketAddr)) {
+    fn fail_but_stay_connected(
+        &mut self,
+        addr: &SocketAddr,
+        fail: impl FnOnce(&mut Self, &SocketAddr),
+    ) {
         let state = self.conn_states.get(addr).copied();
         fail(self, addr);
         if let Some(state) = state {
@@ -1470,12 +1474,13 @@ impl NodePeerManager {
 
     /// The connection of an established peer has failed. That counts like a failed
     /// dial, but the delay before the next one does not grow: 10 s
-    /// (`repromoteErrorDelay`) plus 0.1 to 4 s, however often it has happened
+    /// (`repromoteErrorDelay`), or `last_run` if that is more, the delay that a protocol
+    /// which had ended asks for, plus 0.1 to 4 s, however often it has happened
     /// (ouroboros-network 2.1.1.0 `Governor/Monitor.hs` L146-201; the delay that
     /// doubles is `Governor/EstablishedPeers.hs` L525-530, for a dial).
-    pub fn established_peer_failed(&mut self, addr: &SocketAddr) {
+    pub fn established_peer_failed(&mut self, addr: &SocketAddr, last_run: std::time::Duration) {
         let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..4.0);
-        let delay = REPROMOTE_ERROR_DELAY + std::time::Duration::from_secs_f64(fuzz);
+        let delay = REPROMOTE_ERROR_DELAY.max(last_run) + std::time::Duration::from_secs_f64(fuzz);
         self.record_end(addr, Some(delay));
     }
 
@@ -2434,7 +2439,7 @@ mod tests {
         for n in 1..=8 {
             pm.last_failure_at.clear();
             pm.inner.promote_to_warm(&addr);
-            pm.established_peer_failed(&addr);
+            pm.established_peer_failed(&addr, std::time::Duration::ZERO);
             let waits = delay(&pm);
             assert!((10.0..=14.0).contains(&waits), "failure {n}: {waits}");
             assert_eq!(pm.inner.get_peer(&addr).unwrap().failure_count, n);
@@ -4053,7 +4058,7 @@ mod tests {
                     pm.peer_disconnected(addr);
                     if i % 2 == 0 {
                         // It died: the failure of a peer that is not known.
-                        pm.established_peer_failed(addr);
+                        pm.established_peer_failed(addr, std::time::Duration::ZERO);
                     }
                 }
                 assert_eq!(pm.inner.total_peers(), 150);
