@@ -1371,18 +1371,23 @@ async fn a_peer_cannot_flood_the_log_with_wrong_intersections() {
     assert!(warned <= 1, "{warned} warnings");
 }
 
-/// Strangers come and go: only the loss of a local root's connection is a warning.
+/// Peers that dial us come and go, local roots too: only the loss of a peer that our
+/// governor has is a warning.
 #[tokio::test]
 async fn the_end_of_a_strangers_connection_is_no_warning() {
     let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
-    for local_root in [false, true] {
+    for (local_root, taken) in [(false, false), (true, false), (true, true)] {
         let (log, _guard) = super::forge_clock_tests::capture_logs();
-        let (remote, peer, mut conn) = connection(true).await;
+        // Only a duplex one can be taken.
+        let (remote, peer, mut conn) = connection(!taken).await;
         if local_root {
             conn.comes_from_local_root();
         }
         let ended = conn.mux_ended();
         let mut net = registered((), peer, conn).await;
+        if taken {
+            net.lc.promote_to_warm(peer, &mut net.pm).await.unwrap();
+        }
         drop(remote);
         tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
             .await
@@ -1391,7 +1396,7 @@ async fn the_end_of_a_strangers_connection_is_no_warning() {
         assert!(!net.lc.has_connection(&peer));
         let removed = log.lines_with("removed dead");
         assert_eq!(removed.len(), 1, "{removed:?}");
-        assert_eq!(removed[0].contains("WARN"), local_root, "{removed:?}");
+        assert_eq!(removed[0].contains("WARN"), taken, "{removed:?}");
     }
 }
 

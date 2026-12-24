@@ -1246,6 +1246,8 @@ async fn a_peer_with_two_connections_is_forgotten_after_too_many_failures() {
             tokio::time::sleep(Duration::from_millis(20)).await;
             us.sweep().await;
         }
+        // The Honest Availability Assumption and the limit on eagerness do not count it.
+        assert_eq!(us.pm.active_big_ledger_peer_count(), 0);
         let known = us.pm.inner.get_peer(&addr).is_some();
         assert_eq!(known, !forgotten, "{source:?} after {failures} failures");
         assert_eq!(us.lc.connection_count(), 1);
@@ -1388,10 +1390,14 @@ impl Us {
 /// Duplex`). It is no established peer of ours then, until it is promoted again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_that_the_clamp_refuses_goes_on_following_us() {
-    for opened in [Opened::ByThem, Opened::ByUs] {
+    let both = [Opened::ByThem, Opened::ByUs];
+    // Nor does it matter whether it is a local root.
+    for (opened, root) in both.into_iter().flat_map(|o| [(o, true), (o, false)]) {
         let mut us = Us::new();
         let (addr, conn) = us.warm_peer(opened).await;
-        us.make_untrusted_root(addr);
+        if root {
+            us.make_untrusted_root(addr);
+        }
         let mut remote = us.promote(addr, conn).await;
         let mut sync = remote.conn.chainsync_client_channel.take().unwrap();
         let find = ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]);
@@ -1536,9 +1542,10 @@ async fn a_fetched_block_names_its_connection() {
             &mut us.pm,
         )
         .await;
+    let left = us.lc.connection_numbers(addr);
     assert!(
-        !us.lc.has_connection(&addr),
-        "the report is about a live one"
+        left.len() == 1 && left[0] != number,
+        "the report is about a live one, and closes that one"
     );
     assert_eq!(us.failures_of(addr), 1);
 }
@@ -1886,9 +1893,8 @@ async fn a_peer_that_loses_the_idle_connection_of_two_stays_hot() {
     assert_eq!(remote.count_requests().await, 1);
 }
 
-/// A bad block ends every connection with the peer and counts one failure, on
-/// whichever of them it came. The peer is not hot, and nothing of the client is
-/// left. A report about a connection that is gone changes nothing: the peer
+/// A bad block ends the connection on which it came and counts one failure. The peer
+/// keeps the one that only it uses. It is not hot, and nothing of the client is left. A report about a connection that is gone changes nothing: the peer
 /// keeps the other one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
@@ -1917,12 +1923,13 @@ async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
             assert_eq!(us.failures_of(addr), 1, "the death, not the report");
             continue;
         }
-        assert!(!us.lc.has_connection(&addr));
+        assert!(other.is_alive() && us.lc.connection_count() == 1);
+        assert!(!us.lc.connection_numbers(addr).contains(&hot));
         assert_eq!(us.pm.hot_peer_count(), 0);
-        assert!(!matches!(us.state(addr), PeerState::Warm | PeerState::Hot));
+        us.assert_cold(addr, 10);
         assert_eq!(us.failures_of(addr), 1);
         assert!(!has_candidate(&us.lc, addr).await);
-        // The connections of a failed peer shut down in the background.
+        // The connection of a failed peer shuts down in the background.
         let start = Instant::now();
         while us.registry.get(&addr).is_some() {
             assert!(start.elapsed() < Duration::from_secs(5), "still registered");
@@ -2053,5 +2060,56 @@ async fn a_dugite_node_far_behind_us_keeps_its_connection() {
         assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 0);
         assert!(!us.promotes_after(addr, Duration::from_secs(115)));
         assert!(us.promotes_after(addr, Duration::from_secs(131)));
+    }
+}
+
+/// An address that a bootstrap peer's name no longer resolves to is trusted only while our
+/// connection to it lives. It does not get the trust back, or keep it, by dialling us from
+/// the same port, neither after our connection has ended nor before we have noticed that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_bootstrap_peer_that_dials_us_is_not_trusted() {
+    for before_we_notice in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut conn) = us.warm_peer(Opened::ByUs).await;
+        us.pm.add_bootstrap_peer(addr);
+        let resolve_elsewhere = |pm: &mut NodePeerManager| {
+            pm.retain_bootstrap_peers(
+                &Default::default(),
+                &[addr].into_iter().collect(),
+                &Default::default(),
+            );
+        };
+        resolve_elsewhere(&mut us.pm);
+        assert!(us.pm.is_bootstrap_peer(&addr), "while we are connected");
+
+        let ((_, _theirs), (_, ours)) = Us::connect().await;
+        let mut ours = Some(ours);
+        if before_we_notice {
+            let ours = ours.take().unwrap();
+            us.lc
+                .register_inbound_connection(addr, ours, 1.0, &mut us.pm)
+                .await
+                .unwrap();
+        }
+        let left = us.lc.connection_count() - 1;
+        conn.shutdown().await;
+        let start = Instant::now();
+        while us.lc.connection_count() > left {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            us.sweep().await;
+        }
+        if let Some(ours) = ours {
+            us.lc
+                .register_inbound_connection(addr, ours, 1.0, &mut us.pm)
+                .await
+                .unwrap();
+        }
+        assert!(!us.pm.is_bootstrap_peer(&addr), "{before_we_notice}");
+
+        us.lc.promote_to_warm(addr, &mut us.pm).await.unwrap();
+        resolve_elsewhere(&mut us.pm);
+        assert!(!us.pm.is_bootstrap_peer(&addr), "{before_we_notice}");
+        assert_eq!(us.pm.untrusted_established_outbound(), [addr]);
     }
 }

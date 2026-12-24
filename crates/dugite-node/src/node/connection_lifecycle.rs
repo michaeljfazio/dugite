@@ -2585,9 +2585,13 @@ impl ConnectionLifecycleManager {
         if to_peer().any(|(_, conn)| conn.is_in_our_use()) {
             return Err(LifecycleError::AlreadyConnected(addr));
         }
+        // One that has just died is about to leave the table. It is no failure of a
+        // peer that our governor does not have.
+        if !to_peer().any(|(_, conn)| conn.is_alive()) {
+            return Err(LifecycleError::NotConnected(addr));
+        }
         let cid = to_peer()
-            .filter(|(_, conn)| conn.negotiated_duplex)
-            .max_by_key(|(_, conn)| conn.is_alive())
+            .find(|(_, conn)| conn.negotiated_duplex && conn.is_alive())
             .map(|(cid, _)| *cid)
             .ok_or(LifecycleError::Unidirectional(addr))?;
         let Some(conn) = self.connections.get_mut(&cid) else {
@@ -2795,7 +2799,8 @@ impl ConnectionLifecycleManager {
                     // Our own rule, or nothing to do: no failure of the peer.
                     Err(
                         e @ (LifecycleError::TrustedOnlyClamp(_)
-                        | LifecycleError::AlreadyConnected(_)),
+                        | LifecycleError::AlreadyConnected(_)
+                        | LifecycleError::NotConnected(_)),
                     ) => debug!("{e}"),
                     // What the operator said may happen; tried again after the delay of a
                     // failed dial, as in cardano-node.
@@ -2820,7 +2825,7 @@ impl ConnectionLifecycleManager {
                     Err(e) => {
                         // The connection may be in a bad state.
                         warn!(%addr, error = %e, "failed to promote warm -> hot");
-                        self.fail_peer(addr, peer_manager).await;
+                        self.end_peer(addr, false, peer_manager).await;
                     }
                 }
             }
@@ -2913,8 +2918,7 @@ impl ConnectionLifecycleManager {
     /// A report about a peer, see [`PeerFailureKind`].
     ///
     /// `Ended` is no failure: see [`Self::settle_clean_ends`]. A `ProtocolFault`
-    /// is recorded and closes the peer's connections, if the one that it is about
-    /// is still there.
+    /// is recorded and closes the connection that it is about, if that is still there.
     pub(crate) async fn peer_reported(
         &mut self,
         addr: SocketAddr,
@@ -2926,12 +2930,12 @@ impl ConnectionLifecycleManager {
             return;
         };
         if self.fail_connection(addr, number, peer_manager).await {
-            warn!(%addr, "the peer served a bad block, its connections are closed");
+            warn!(%addr, "the peer served a bad block, its connection is closed");
         }
     }
 
     /// What was found on this connection of a peer is a failure of the peer, and
-    /// closes its connections (Haskell throws to the thread of that connection).
+    /// closes the connection (Haskell throws to the thread of that connection).
     /// Returns false if that connection is gone: then nothing is done, its end was
     /// accounted for and the peer may have connected again.
     pub(crate) async fn fail_connection(
@@ -2953,16 +2957,55 @@ impl ConnectionLifecycleManager {
         true
     }
 
-    /// Close the connections of a peer whose protocols failed: a failure of the
+    /// Our governor has lost the connection that it had with a peer, and the peer has
+    /// another one, which stays the peer's.
+    async fn our_connection_ended(
+        &mut self,
+        addr: SocketAddr,
+        by_governor: bool,
+        last_run: Duration,
+        peer_manager: &mut NodePeerManager,
+    ) {
+        self.clean_ends.remove(&addr);
+        self.candidate_chains.write().await.remove(&addr);
+        if by_governor {
+            info!(%addr, "lost the connection while the governor demoted the peer");
+        } else {
+            peer_manager.established_peer_lost(&addr, last_run);
+        }
+        peer_manager.outbound_released(&addr);
+    }
+
+    /// Close the connection of a peer whose protocols failed: a failure of the
     /// peer, unless it came while the governor demoted it
     /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`: its handler counts none,
     /// whatever failed, an invalid block among it).
+    ///
+    /// A connection that only the peer uses stays: an exception ends the connection on
+    /// whose thread it was thrown (ouroboros-network 2.1.1.0 `ConnectionHandler.hs`,
+    /// `makeConnectionHandler`), and none of our clients runs on that one.
     async fn end_peer(
         &mut self,
         addr: SocketAddr,
         by_governor: bool,
         peer_manager: &mut NodePeerManager,
     ) {
+        let (ours, theirs): (Vec<_>, Vec<_>) = self
+            .connections
+            .iter()
+            .filter(|(cid, _)| cid.remote == addr)
+            .partition(|(_, conn)| conn.is_in_our_use());
+        if !ours.is_empty() && !theirs.is_empty() {
+            let ours: Vec<ConnectionId> = ours.into_iter().map(|(cid, _)| *cid).collect();
+            let last_run = self.delay_of_the_last_run(addr);
+            let closing = ours.iter().filter_map(|cid| self.take_connection(cid));
+            let closing: Vec<_> = closing.collect();
+            self.spawn_shutdown(closing, Duration::ZERO);
+            self.our_connection_ended(addr, by_governor, last_run, peer_manager)
+                .await;
+            self.connections_changed(addr, peer_manager);
+            return;
+        }
         if !by_governor {
             self.fail_peer(addr, peer_manager).await;
             return;
@@ -3198,12 +3241,10 @@ impl ConnectionLifecycleManager {
         let mut was_hot = false;
         let mut was_ours = false;
         let mut pruned_inbound = false;
-        let mut stranger = false;
         if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
             was_ours = conn.is_in_our_use();
             pruned_inbound = conn.is_pruned() && !was_ours;
-            stranger = conn.is_by_stranger();
             // The mux is dead; its tasks are stopped off the held peer-manager
             // lock, as in `demote_to_cold`.
             self.spawn_shutdown(vec![conn], Duration::ZERO);
@@ -3230,11 +3271,9 @@ impl ConnectionLifecycleManager {
                 peer_manager.peer_disconnected(&addr);
                 if pruned_inbound {
                     debug!(%cid, "closed an inbound connection to make room");
-                } else if stranger {
-                    // Why it died is logged where it did; strangers come and go.
-                    debug!(%cid, "removed dead inbound connection (last to peer)");
                 } else {
-                    warn!(%cid, "removed dead inbound connection (last to peer)");
+                    // Why it died is logged where it did. Peers that dial us come and go.
+                    debug!(%cid, "removed dead inbound connection (last to peer)");
                 }
                 return;
             }
@@ -3251,7 +3290,7 @@ impl ConnectionLifecycleManager {
         } else {
             if pruned_inbound {
                 debug!(%cid, "closed an inbound connection to make room (peer still has another)");
-            } else if stranger {
+            } else if !was_ours {
                 debug!(%cid, "removed dead inbound connection (peer still has another)");
             } else {
                 warn!(%cid, was_hot, "removed dead connection (peer still has another)");
@@ -3267,14 +3306,9 @@ impl ConnectionLifecycleManager {
                 .iter()
                 .any(|(c, conn)| c.remote == addr && conn.is_in_our_use());
             if was_ours && !another_is_ours {
-                let end = self.clean_ends.remove(&addr);
-                self.candidate_chains.write().await.remove(&addr);
-                if end.is_some_and(|end| end.by_governor) {
-                    info!(%cid, "lost the connection while the governor demoted the peer");
-                } else {
-                    peer_manager.established_peer_lost(&addr, last_run);
-                }
-                peer_manager.outbound_released(&addr);
+                let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
+                self.our_connection_ended(addr, by_governor, last_run, peer_manager)
+                    .await;
             } else if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
                 // `settle_clean_ends` makes the peer warm on the one that we have too.
                 end.died = true;

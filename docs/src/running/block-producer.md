@@ -196,6 +196,20 @@ Key points:
 - **Each relay lists the producer** as a local root too, with an address and port at which the relay can reach it; see [Relay Topology](./relay.md#relay-topology).
 - **Peer sharing is off** by default on a node with forging keys. Leave it off.
 
+#### After a restart of the producer
+
+A relay pulls blocks from the producer only over a connection that its own peer governor
+uses. When the producer goes down, the relay tries again after 10 to 14 s and then at
+growing intervals, up to 160 s, as cardano-node does. A producer that comes back connects to
+its relays at once and gets their blocks, but each relay takes blocks from it only at its
+own next try. If all relays are waiting, a block forged in that time reaches nobody.
+
+- Do not restart the producer in the minutes before a scheduled block.
+- Keep it down for a short time. After a restart of a few seconds the relays are back
+  within about 20 s; after a long stop it can take up to 160 s.
+- Before the next scheduled block, look into the log of a relay for `cold -> warm complete`
+  with the producer's address after the restart.
+
 ## Leader Schedule
 
 You can compute your pool's leader schedule against a running node:
