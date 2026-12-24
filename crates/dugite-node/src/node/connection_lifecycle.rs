@@ -5500,6 +5500,9 @@ impl ConnectionLifecycleManager {
             debug!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
+            if duplex {
+                peer_manager.inbound_is_duplex(&addr);
+            }
             // It listens where the topology says it does, and serves us.
             if duplex && peer_manager.is_local_root(&addr) {
                 peer_manager.inner.peer_reached(&addr);

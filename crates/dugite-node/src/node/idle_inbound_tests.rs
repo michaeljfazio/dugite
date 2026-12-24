@@ -760,7 +760,7 @@ async fn a_connection_given_up_while_the_peer_was_idle_counts_once_the_peer_uses
 }
 
 /// Our connection comes to count at the limit. The one that only the peer uses is closed,
-/// and that is no failure of that peer.
+/// and is forgotten, as we never knew it otherwise.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_comes_into_use_at_the_limit_takes_the_place_of_another() {
     let inbound = InboundConnections::new(1);
@@ -785,8 +785,8 @@ async fn a_connection_that_comes_into_use_at_the_limit_takes_the_place_of_anothe
         .expect("no room was made");
     net.lc.cleanup_dead_connections(&mut net.pm).await;
     assert!(!net.lc.has_connection(&other));
-    let failures = net.pm.inner.get_peer(&other).map_or(0, |p| p.failure_count);
-    assert_eq!(failures, 0, "we have closed it");
+    let known = net.pm.inner.get_peer(&other).is_some();
+    assert!(!known, "it was known only for its connection");
     assert!(net.lc.has_connection(&addr) && remote.is_alive());
     assert_eq!(net.lc.inbound_tally(), [1; 3]);
 }

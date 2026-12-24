@@ -325,6 +325,13 @@ pub struct NodePeerManager {
     /// Peers that are known only for having been bootstrap peers. They are forgotten when
     /// they have no connection any more, unless something else names them before.
     forget_when_closed: std::collections::HashSet<SocketAddr>,
+    /// Peers in the table only for a connection that they opened, and whether that is
+    /// duplex. cardano-node's governor does not know them. They leave the table with
+    /// their last connection, unless something names them or
+    /// [`Self::adopt_inbound_peers`] takes them before.
+    inbound_only: HashMap<SocketAddr, bool>,
+    /// When [`Self::adopt_inbound_peers`] may take the next ones.
+    next_adoption: Option<std::time::Instant>,
     /// Whether the topology's bootstrap peers are peers now. See
     /// [`Self::use_bootstrap_peers`].
     bootstrap_peers_in_use: bool,
@@ -425,6 +432,12 @@ pub(super) const PEER_FAILURE_COLLAPSE_WINDOW: std::time::Duration =
 /// (#703 fix B).
 pub const INBOUND_MATURE_PEER_DELAY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// `inboundPeersRetryDelay` (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L69-70).
+const ADOPTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `maxInboundPeers` (L75-76).
+const MAX_ADOPTED_AT_ONCE: usize = 10;
+
 impl NodePeerManager {
     /// Create a new node peer manager with the given configuration.
     pub fn new(config: PeerManagerConfig) -> Self {
@@ -448,6 +461,8 @@ impl NodePeerManager {
             bootstrap_peer_addrs: std::collections::HashSet::new(),
             former_bootstrap_peers: std::collections::HashSet::new(),
             forget_when_closed: std::collections::HashSet::new(),
+            inbound_only: HashMap::new(),
+            next_adoption: None,
             bootstrap_peers_in_use: true,
             bootstrap_peers_changes: 0,
             fresh_inbound: HashMap::new(),
@@ -613,6 +628,7 @@ impl NodePeerManager {
             return;
         }
         self.big_ledger_peers.remove(&addr);
+        self.inbound_only.remove(&addr);
         self.inner.add_peer(addr, PeerSource::Topology);
         if let Some(p) = self.inner.get_peer_mut(&addr) {
             if matches!(p.source, PeerSource::Ledger | PeerSource::PeerSharing) {
@@ -831,6 +847,11 @@ impl NodePeerManager {
             return false;
         }
         self.inner.add_peer(addr, PeerSource::Ledger);
+        if self.inbound_only.remove(&addr).is_some() {
+            if let Some(p) = self.inner.get_peer_mut(&addr) {
+                p.source = PeerSource::Ledger;
+            }
+        }
         true
     }
 
@@ -857,6 +878,7 @@ impl NodePeerManager {
             return;
         }
         self.inner.add_peer(addr, PeerSource::PeerSharing);
+        self.inbound_only.remove(&addr);
         self.named_by(&addr, PeerSource::PeerSharing);
     }
 
@@ -1236,9 +1258,51 @@ impl NodePeerManager {
         self.conn_states.remove(addr);
         self.promoted_inbound.remove(addr);
         self.forget_former_bootstrap_peer(addr);
-        if self.forget_when_closed.contains(addr) {
+        if self.forget_when_closed.contains(addr) || self.inbound_only.contains_key(addr) {
             self.forget_failed(addr);
         }
+    }
+
+    /// The connection that this peer opened is duplex: it may be adopted.
+    pub fn inbound_is_duplex(&mut self, addr: &SocketAddr) {
+        if let Some(duplex) = self.inbound_only.get_mut(addr) {
+            *duplex = true;
+        }
+    }
+
+    /// Keep some of the peers that dialled us, also once their connection has ended.
+    /// Returns how many.
+    ///
+    /// As cardano-node ("light peer sharing", ouroboros-network 2.1.1.0
+    /// `Governor/KnownPeers.hs` L96-143): with peer sharing on, and while fewer than
+    /// `target` peers are known, every 60 s up to 10 of those whose duplex connection is
+    /// 15 minutes old. So they never take another peer's place. It tosses a coin between
+    /// this and asking peers for addresses, and tosses again at its next step; here both
+    /// go on side by side.
+    pub fn adopt_inbound_peers(&mut self, now: std::time::Instant, target: usize) -> usize {
+        use rand::seq::IteratorRandom as _;
+        if !self.config.peer_sharing_enabled || self.next_adoption.is_some_and(|at| now < at) {
+            return 0;
+        }
+        let known = self
+            .inner
+            .total_peers()
+            .saturating_sub(self.inbound_only.len() + self.big_ledger_peers.len());
+        let room = target.saturating_sub(known).min(MAX_ADOPTED_AT_ONCE);
+        let fresh = self.fresh_inbound_set(now);
+        let adopted = self
+            .inbound_only
+            .iter()
+            .filter(|(addr, duplex)| **duplex && !fresh.contains(*addr))
+            .map(|(addr, _)| *addr)
+            .choose_multiple(&mut rand::rng(), room);
+        for addr in &adopted {
+            self.inbound_only.remove(addr);
+        }
+        if !adopted.is_empty() {
+            self.next_adoption = Some(now + ADOPTION_INTERVAL);
+        }
+        adopted.len()
     }
 
     /// The state of a peer's connection as cardano-node counts it.
@@ -1284,6 +1348,9 @@ impl NodePeerManager {
         if self.inner.get_peer(addr).is_none() {
             // Not a root: those stay known. One that we dialled was forgotten since.
             self.inner.add_peer(*addr, PeerSource::PeerSharing);
+            if direction == ConnectionDirection::Inbound {
+                self.inbound_only.insert(*addr, false);
+            }
         }
         self.inner.promote_to_warm(addr);
         let state = match direction {
@@ -1421,6 +1488,7 @@ impl NodePeerManager {
         self.bootstrap_peer_addrs.remove(addr);
         self.former_bootstrap_peers.remove(addr);
         self.forget_when_closed.remove(addr);
+        self.inbound_only.remove(addr);
         self.last_failure_at.remove(addr);
         self.clear_fail_count_at.remove(addr);
     }
@@ -1467,6 +1535,7 @@ impl NodePeerManager {
         }
         // As a peer that we dialled first.
         if ours {
+            self.inbound_only.remove(addr);
             self.fresh_inbound.remove(addr);
         } else {
             self.forget_former_bootstrap_peer(addr);
@@ -3911,6 +3980,105 @@ mod tests {
             0,
             "local-root inbound must skip maturation gate"
         );
+    }
+
+    /// Strangers come and go, from one address and from many. The table holds them only
+    /// while they are connected, so the peers we know keep their places.
+    #[test]
+    fn inbound_connections_leave_nothing_in_the_table() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let known: Vec<SocketAddr> = (0..150)
+            .map(|i| format!("8.8.4.{i}:3001").parse().unwrap())
+            .collect();
+        for addr in &known {
+            assert!(pm.add_ledger_peer(*addr));
+        }
+        let one = |i: u32| SocketAddr::new("203.0.113.5".parse().unwrap(), 10_000 + i as u16);
+        let many = |i: u32| SocketAddr::new(IpAddr::V4((0xCB00_0000 + i).into()), 3001);
+        for stranger in [&one as &dyn Fn(u32) -> SocketAddr, &many] {
+            for round in 0..10 {
+                let connected: Vec<_> = (0..300).map(|i| stranger(round * 300 + i)).collect();
+                for addr in &connected {
+                    pm.peer_connected(addr, ConnectionDirection::Inbound);
+                    pm.inbound_is_duplex(addr);
+                }
+                assert_eq!(pm.inner.total_peers(), 450);
+                for (i, addr) in connected.iter().enumerate() {
+                    pm.peer_disconnected(addr);
+                    if i % 2 == 0 {
+                        // It died: the failure of a peer that is not known.
+                        pm.established_peer_failed(addr);
+                    }
+                }
+                assert_eq!(pm.inner.total_peers(), 150);
+            }
+        }
+        assert!(known.iter().all(|a| pm.inner.get_peer(a).is_some()));
+        assert!(pm.inbound_only.is_empty());
+    }
+
+    /// A peer that something else names stays known without its connection.
+    #[test]
+    fn an_inbound_peer_that_is_named_stays_known() {
+        let addr: SocketAddr = "8.8.8.8:3001".parse().unwrap();
+        type Name = fn(&mut NodePeerManager, SocketAddr);
+        let names: [(Name, PeerSource); 3] = [
+            (|pm, a| pm.add_config_peer(a), PeerSource::Topology),
+            (|pm, a| assert!(pm.add_ledger_peer(a)), PeerSource::Ledger),
+            (|pm, a| pm.add_shared_peer(a), PeerSource::PeerSharing),
+        ];
+        for (name, source) in names {
+            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            pm.peer_connected(&addr, ConnectionDirection::Inbound);
+            name(&mut pm, addr);
+            pm.peer_disconnected(&addr);
+            assert_eq!(pm.inner.get_peer(&addr).map(|p| p.source), Some(source));
+        }
+    }
+
+    /// Those that stay connected for 15 minutes are kept, 10 a minute and only up to the
+    /// target.
+    #[test]
+    fn mature_inbound_peers_are_kept_up_to_the_target() {
+        let start = std::time::Instant::now();
+        let after = |secs| start + std::time::Duration::from_secs(secs);
+        let peers = |sharing: bool, duplex: bool| {
+            let mut pm = NodePeerManager::new(PeerManagerConfig {
+                peer_sharing_enabled: sharing,
+                ..Default::default()
+            });
+            assert!(pm.add_ledger_peer("8.8.4.4:3001".parse().unwrap()));
+            for i in 0..30 {
+                let addr = format!("203.0.113.{i}:3001").parse().unwrap();
+                pm.peer_connected(&addr, ConnectionDirection::Inbound);
+                if duplex {
+                    pm.inbound_is_duplex(&addr);
+                }
+            }
+            pm
+        };
+        for (sharing, duplex) in [(false, true), (true, false)] {
+            assert_eq!(
+                peers(sharing, duplex).adopt_inbound_peers(after(1000), 100),
+                0
+            );
+        }
+
+        let mut pm = peers(true, true);
+        assert_eq!(pm.adopt_inbound_peers(after(890), 16), 0, "fresh");
+        assert_eq!(pm.adopt_inbound_peers(after(1000), 1), 0, "at the target");
+        assert_eq!(pm.adopt_inbound_peers(after(1000), 16), 10);
+        assert_eq!(pm.adopt_inbound_peers(after(1059), 16), 0, "too soon");
+        assert_eq!(
+            pm.adopt_inbound_peers(after(1060), 16),
+            5,
+            "up to the target"
+        );
+        assert_eq!(pm.adopt_inbound_peers(after(1120), 16), 0);
+        for i in 0..30 {
+            pm.peer_disconnected(&format!("203.0.113.{i}:3001").parse().unwrap());
+        }
+        assert_eq!(pm.inner.total_peers(), 16);
     }
 
     /// `peer_disconnected` cleans up the fresh-inbound entry so a reconnect
