@@ -905,6 +905,9 @@ dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
 everything first. Then it deletes `immutable/`, every `ledger-snapshot*` and `utxo-store/`.
 Into a new, empty directory it deletes nothing, and the old node can run on meanwhile.
 
+**If the first start after it stops**, the message says what to do, and unless the disk
+failed no UTxO store was wiped. See [If the first start stops](../running/mithril.md#if-the-first-start-stops).
+
 Network magic: mainnet `764824073`, preview `2`, preprod `1`. See
 [Mithril Snapshot Import](../running/mithril.md).
 
