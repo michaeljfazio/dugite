@@ -165,7 +165,7 @@ pub(super) struct Net {
 }
 
 /// The node dials a new peer and makes it hot.
-async fn dial(
+pub(super) async fn dial(
     lc: &mut ConnectionLifecycleManager,
     pm: &mut NodePeerManager,
 ) -> (SocketAddr, PeerConnection) {
