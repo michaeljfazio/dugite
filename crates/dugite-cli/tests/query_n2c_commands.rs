@@ -994,7 +994,7 @@ fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
 #[test]
 fn utxo_output_is_that_of_the_era_of_the_node() {
     let eras = include_str!("fixtures/n2c_utxo_eras.json");
-    assert_eq!(prints_what_cardano_cli_prints(eras), (20, 13));
+    assert_eq!(prints_what_cardano_cli_prints(eras), (22, 15));
 }
 
 /// `fixtures/n2c_chained_replies.json`: commands that ask again with the first reply. A pool in the

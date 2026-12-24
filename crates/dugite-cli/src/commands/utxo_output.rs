@@ -15,20 +15,17 @@ use dugite_primitives::transaction::{OutputDatum, PlutusData, ScriptRef, Transac
 use dugite_primitives::value::Value;
 use std::fmt::Write as _;
 
-const MARY: u32 = 3;
 const ALONZO: u32 = 4;
 const BABBAGE: u32 = 5;
 
 /// An output that the era cannot have is an error, as in cardano-cli, and not printed without the
-/// part that has no place in the era's form.
+/// part that has no place in the era's form. `decode_utxo_reply` has refused tokens before Mary.
 pub(super) fn check_era(entries: &[UtxoEntry], era: u32) -> Result<()> {
     for UtxoEntry { input, output } in entries {
         let foreign = if era < BABBAGE && !output.is_legacy {
             "an output in the form of Babbage"
         } else if era < ALONZO && !matches!(output.datum, OutputDatum::None) {
             "a datum hash"
-        } else if era < MARY && !output.value.multi_asset.is_empty() {
-            "native tokens"
         } else {
             continue;
         };
