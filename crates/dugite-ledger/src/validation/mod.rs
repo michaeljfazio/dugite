@@ -1159,8 +1159,6 @@ pub enum ValidationError {
         input_side: i128,
         output_side: i128,
     },
-    #[error("Negative minting without policy script")]
-    InvalidMint,
     /// Haskell `ExUnitsTooBigUTxO (Mismatch RelLTEQ OrdExUnits)`: the transaction's
     /// summed redeemer budget is above `maxTxExUnits` in memory or in steps.
     #[error("Max execution units exceeded: total ({total_mem}, {total_steps}) > max ({max_mem}, {max_steps})")]
@@ -1329,7 +1327,7 @@ pub enum ValidationError {
     #[error("Missing VKey witness of a genesis delegate for a protocol parameter update: {0}")]
     MissingGenesisDelegateWitness(String),
     /// A needed script that the transaction does not provide, for any purpose: a spent
-    /// input, a certificate, a vote or a proposal's guardrail. Haskell's
+    /// input, a minting policy, a certificate, a vote or a proposal's guardrail. Haskell's
     /// `MissingScriptWitnessesUTXOW (Set ScriptHash)` names the script hashes only.
     #[error("Missing script witness: no script with hash {0} is provided for the script-locked input, certificate, vote or proposal that needs it")]
     MissingScriptWitness(String),
@@ -2927,7 +2925,6 @@ impl ValidationError {
             | Self::ReferenceInputOverlapsInput(..)
             | Self::ReferenceInputsNotDisjointFromInputs(..)
             | Self::MultiAssetNotConserved { .. }
-            | Self::InvalidMint
             | Self::ExUnitsExceeded { .. }
             | Self::ScriptDataHashMismatch { .. }
             | Self::UnexpectedScriptDataHash

@@ -207,10 +207,10 @@ fn dijkstra_tx_with_a_tag6_script_validates() {
 #[test]
 fn dijkstra_reference_script_hash_uses_the_original_bytes_in_mint_and_extraneous_checks() {
     // Mint: the policy is the original-bytes hash of the reference script, so no
-    // `InvalidMint` (other errors, e.g. value balance, are not what is asserted).
+    // missing script (other errors, e.g. value balance, are not what is asserted).
     let errors = validation_errors(Era::Dijkstra, Site::Mint);
     assert!(
-        !errors.iter().any(|e| e.contains("Negative minting")),
+        !errors.iter().any(|e| e.contains("Missing script witness")),
         "mint: {errors:?}"
     );
     // Extraneous: the witness is the same script the reference input provides, so it is

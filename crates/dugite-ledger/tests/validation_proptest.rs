@@ -1465,7 +1465,7 @@ proptest! {
 // ---------------------------------------------------------------------------
 //
 // A transaction that mints tokens but provides no matching script in the
-// witness set must be rejected with `InvalidMint`, regardless of whether
+// witness set must be rejected with the policy as a missing script, regardless of whether
 // ADA and token quantities balance.
 
 #[test]
@@ -1537,7 +1537,7 @@ fn minting_without_policy_script_rejected() {
         },
         witness_set: TransactionWitnessSet {
             vkey_witnesses: vec![],
-            native_scripts: vec![], // no policy script — triggers InvalidMint
+            native_scripts: vec![], // no policy script
             bootstrap_witnesses: vec![],
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
@@ -1559,7 +1559,10 @@ fn minting_without_policy_script_rejected() {
     assert!(result.is_err(), "Should reject: no minting policy script");
     let errors = result.unwrap_err();
     assert!(
-        has_error(&errors, |e| matches!(e, ValidationError::InvalidMint)),
-        "Should contain InvalidMint, got: {errors:?}"
+        has_error(
+            &errors,
+            |e| matches!(e, ValidationError::MissingScriptWitness(h) if *h == policy.to_hex())
+        ),
+        "Should name the policy as a missing script, got: {errors:?}"
     );
 }
