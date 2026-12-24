@@ -16,21 +16,11 @@ use dugite_network::protocol::blockfetch::BlockFetchMessage::{
 use dugite_network::protocol::chainsync::ChainSyncMessage;
 use std::time::Duration;
 
-/// How the log begins the cause, and how many headers the metrics call malformed: the header
-/// is refused, or already the message it comes in.
-type Cause = (&'static str, u64);
-const UNREADABLE: Cause = ("sent a header that does not decode", 1);
-const NO_MESSAGE: Cause = ("ChainSync decode failed", 0);
-
 /// A peer whose first header is followed and its block fetched sends the next one as
 /// `spoil` makes it. That ends the connection for `why` with one failure of the peer. The
 /// header is in no candidate and no block is asked for. The node has to run on this thread,
 /// whose log names the cause.
-async fn ends_the_session(
-    (cause, malformed): Cause,
-    why: &str,
-    spoil: impl FnOnce(&TestBlock) -> Vec<u8>,
-) {
+async fn ends_the_session(why: &str, spoil: impl FnOnce(&TestBlock) -> Vec<u8>) {
     let (log, _guard) = Log::capture();
     let mut net = Net::new(OUR_LEN).await;
     let (candidates, metrics, peer) = (net.candidates(), net.metrics(), net.peer_state());
@@ -84,12 +74,11 @@ async fn ends_the_session(
     assert_eq!(net.peer().await, (false, 1), "one failure of the peer");
     let causes = log.lines_with("client protocol failed");
     assert_eq!(causes.len(), 1, "{causes:?}");
-    for part in ["chainsync", cause, why] {
+    for part in ["chainsync", "sent a header that does not decode", why] {
         assert!(causes[0].contains(part), "{part}: {}", causes[0]);
     }
-    let counted =
-        format!("dugite_chainsync_headers_refused_total{{reason=\"malformed\"}} {malformed}\n");
-    assert!(metrics.to_prometheus().contains(&counted), "not {counted}");
+    let counted = "dugite_chainsync_headers_refused_total{reason=\"malformed\"} 1\n";
+    assert!(metrics.to_prometheus().contains(counted), "not {counted}");
 
     // These two keep what was there while the session ran.
     assert_eq!(
@@ -118,7 +107,7 @@ fn wrapped(block: &TestBlock, tag: u64, after: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn a_header_with_a_trailing_byte_ends_the_session() {
     let why = "block header: 1 trailing byte(s)";
-    ends_the_session(UNREADABLE, why, |block| wrapped(block, 5, &[0])).await;
+    ends_the_session(why, |block| wrapped(block, 5, &[0])).await;
 }
 
 /// Alonzo's header has two VRF results and another shape. (Conway's has the shape of
@@ -126,21 +115,23 @@ async fn a_header_with_a_trailing_byte_ends_the_session() {
 #[tokio::test]
 async fn a_header_tagged_alonzo_ends_the_session() {
     let why = "shelley header_body: expected array(15), got array(10)";
-    ends_the_session(UNREADABLE, why, |block| wrapped(block, 4, &[])).await;
+    ends_the_session(why, |block| wrapped(block, 4, &[])).await;
 }
 
-/// Byron's envelope is another one, `[0, [[kind, size], #6.24(header)]]`, so the tag alone
-/// is refused with the message that carries the header.
+/// Byron's envelope is another one, `[0, [[kind, size], #6.24(header)]]`. A dugite up to
+/// 2.8.0 sends its Byron headers as `[0, #6.24(header)]`, which the codec refuses before the
+/// header is read. The log tells the operator all the same what to do.
 #[tokio::test]
-async fn a_header_tagged_byron_ends_the_session() {
-    let why = "Byron: expected array(2)";
-    ends_the_session(NO_MESSAGE, why, |block| wrapped(block, 0, &[])).await;
+async fn a_byron_header_of_an_older_dugite_ends_the_session_and_is_explained() {
+    let why = "a Byron header without the kind and size of its block, as dugite up to 2.8.0 \
+               serves it. Sync this part of the chain from another node";
+    ends_the_session(why, |block| wrapped(block, 0, &[])).await;
 }
 
 /// The same header in Byron's envelope, as a main block's.
 #[tokio::test]
 async fn a_header_in_the_envelope_of_byron_ends_the_session() {
-    ends_the_session(UNREADABLE, "a malformed Byron header", |block| {
+    ends_the_session("a malformed Byron header", |block| {
         let (_, header) = dugite_serialization::unwrap_wire_header(&block.wire_header).unwrap();
         let mut e = minicbor::Encoder::new(Vec::new());
         e.array(2).unwrap().u64(0).unwrap();
