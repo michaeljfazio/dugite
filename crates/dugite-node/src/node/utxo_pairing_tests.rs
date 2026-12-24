@@ -1210,16 +1210,18 @@ async fn an_unreadable_haskell_ledger_folder_refuses_the_start() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
     let db = c.image.path().join("db");
     let import = db.join("haskell-ledger");
-    std::fs::create_dir_all(import.join("5")).expect("mkdir");
+    // Later than the node's own ledger snapshots, or it would not be looked at.
+    let files = import.join(u64::MAX.to_string());
+    std::fs::create_dir_all(&files).expect("mkdir");
     let before = all_but_the_volatile_log(&db);
     super::start_point::tests_failed_read::arm(&import, libc::EIO, 0);
     let msg = refused(&c);
     assert!(msg.contains(&import.display().to_string()), "{msg}");
     // A file of it that cannot be read.
-    std::fs::create_dir(import.join("5").join("state")).expect("mkdir");
+    std::fs::create_dir(files.join("state")).expect("mkdir");
     let msg = refused(&c);
     assert!(msg.contains("reading state file"), "{msg}");
-    std::fs::remove_dir(import.join("5").join("state")).expect("rmdir");
+    std::fs::remove_dir(files.join("state")).expect("rmdir");
     assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
     // One that is not there is no reason to stop.
     let o = restart_and_replay(&c).await;

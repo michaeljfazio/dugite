@@ -20,6 +20,13 @@ On disk the handoff is a two-stage one:
    files change while they are read, the node stops, and the next start begins the
    import again.
 
+   The node also stops, before it imports or deletes anything, when it could not
+   start from the state (its block is not among the stored ones: import a later
+   Mithril snapshot) and when the folder cannot be renamed. It does not import a
+   state that is older than one of its own ledger snapshots. The folder is called
+   `haskell-ledger.renaming` for a moment before the import, and
+   `haskell-ledger.imported` after it, until it is deleted.
+
 One part of the state is not imported: a reward update that cardano-node had already begun
 for the epoch. dugite computes it again at the epoch boundary, with the same result. Until
 then `query ledger-state` (`DebugNewEpochState`) shows no reward update where cardano-node

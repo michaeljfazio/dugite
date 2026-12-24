@@ -620,7 +620,20 @@ pub async fn import_snapshot(
     if include_ancillary {
         let src_ledger = target_dir.join("ledger");
         if src_ledger.is_dir() {
-            let haskell_ledger_dir = database_path.join("haskell-ledger");
+            use crate::node::start_point;
+            // Left by a start that was killed while it renamed the folder: the next one
+            // would find it in the way.
+            for old in [
+                start_point::MITHRIL_STATE_TRIED,
+                start_point::MITHRIL_STATE_DONE,
+            ] {
+                let old = database_path.join(old);
+                if old.exists() {
+                    fs::remove_dir_all(&old)
+                        .with_context(|| format!("removing {}", old.display()))?;
+                }
+            }
+            let haskell_ledger_dir = database_path.join(start_point::MITHRIL_STATE);
             if haskell_ledger_dir.exists() {
                 if let Err(e) = fs::remove_dir_all(&haskell_ledger_dir) {
                     warn!(error = %e, "Failed to remove old haskell-ledger directory");

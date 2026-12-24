@@ -2889,7 +2889,7 @@ impl Node {
         // `ledger-snapshot.bin`. This replaces the chain-from-genesis replay
         // (~10 hours for preview) with a ~15-minute gap replay.
         let snapshot_path = args.database_path.join(start_point::LATEST_SNAPSHOT);
-        let haskell_ledger_dir = args.database_path.join("haskell-ledger");
+        let haskell_ledger_dir = args.database_path.join(start_point::MITHRIL_STATE);
         let refuse_import = |what: String| {
             anyhow::anyhow!(
                 "The start stops: {what}. This is the ledger state of a Mithril import; without \
@@ -2897,32 +2897,111 @@ impl Node {
                  limit on open files, `ulimit -n`) and restart. The UTxO store was not wiped."
             )
         };
+        start_point::tidy_mithril_state(&args.database_path)
+            .map_err(|e| refuse_import(e.to_string()))?;
         let newest = newest_haskell_ledger_dir(&haskell_ledger_dir).map_err(|e| {
             refuse_import(format!("cannot read {}: {e}", haskell_ledger_dir.display()))
         })?;
-        if haskell_ledger_dir.exists() {
+        // The files of an import that is not done, as the node has a newer ledger snapshot.
+        let mut import_left = None;
+        if let Some((import_slot, snapshot_dir)) = newest {
             info!("Found Haskell ledger state from Mithril ancillary import");
-            if let Some(snapshot_dir) = newest {
+            let own = start_point::newest_ledger_snapshot(&args.database_path)
+                .map_err(|e| Self::unreadable_store_snapshot_error(&e, false))?;
+            // The import wipes the store, and with it the pair of every ledger snapshot.
+            if let Some((own_slot, own)) = own.filter(|(slot, _)| *slot > import_slot) {
+                warn!(
+                    import = %snapshot_dir.display(),
+                    import_slot,
+                    snapshot = %own.display(),
+                    snapshot_slot = own_slot,
+                    "The ledger state of a Mithril import is not used: the node has a newer ledger \
+                     snapshot. Delete the folder {}. To go back to the import instead, stop the \
+                     node, move every `ledger-snapshot*` file out of the database folder and \
+                     restart",
+                    haskell_ledger_dir.display()
+                );
+                import_left = Some(own);
+            } else {
+                // Not after an import of hours: a folder that stays would be imported again at
+                // every start, over what the node has done since.
+                start_point::try_to_rename_mithril_state(&args.database_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "The start stops before the import of the Mithril ledger state in {}: {e}. \
+                         The folder has to be renamed and deleted after the import, as every \
+                         later start would import it again. Give the node the right to rename it \
+                         (it must not be a mount point either) and restart. Nothing was imported \
+                         and the UTxO store was not wiped.",
+                        haskell_ledger_dir.display()
+                    )
+                })?;
                 let store_dir = args.database_path.join("utxo-store");
                 let utxo = &args.storage_config.utxo;
                 let store = (utxo.backend == dugite_storage::UtxoBackend::Lsm)
                     .then_some((store_dir.as_path(), utxo));
+                // The start-point choice below would pass over a state that is not on the
+                // chain, with the store already wiped. (cardano-node passes over a snapshot
+                // later than its immutable tip: `InitFailureTooRecent`, ouroboros-consensus
+                // 5.5.0.0 `LedgerDB/API.hs`.)
+                let can_start_from = |tip: &Point| -> Result<()> {
+                    let (Some(slot), Some(hash)) = (tip.slot(), tip.hash()) else {
+                        return Ok(());
+                    };
+                    let db = chain_db
+                        .try_read()
+                        .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?;
+                    let placed = start_point::place_on_chain(
+                        &args.database_path,
+                        &db,
+                        chain_db_k,
+                        slot.0,
+                        hash,
+                    )
+                    .map_err(|e| {
+                        let e = Self::unreadable_store_snapshot_error(&e, false);
+                        ImportStopped(e.to_string())
+                    })?;
+                    let reason = match placed {
+                        Ok(depth) => start_point::not_a_start_point(depth, immutable_db_is_empty),
+                        Err(reason) => Some(reason),
+                    };
+                    let Some(reason) = reason else {
+                        return Ok(());
+                    };
+                    Err(ImportStopped(format!(
+                        "The start stops: the ledger state of the Mithril import in {} is that of \
+                         {tip}, and the stored blocks end at {}. The node cannot start from it: \
+                         {reason}. Nothing was imported and the UTxO store was not wiped. Import a \
+                         later Mithril snapshot (`dugite-node mithril-import`). Or delete the \
+                         folder {} and restart: the node then starts from its own newest ledger \
+                         snapshot or, without one, replays the stored blocks from genesis, which \
+                         can take days on mainnet.",
+                        snapshot_dir.display(),
+                        db.get_tip().point,
+                        haskell_ledger_dir.display()
+                    ))
+                    .into())
+                };
                 match Self::import_haskell_ledger_snapshot(
                     &snapshot_dir,
                     &snapshot_path,
                     &protocol_params,
                     &genesis_config,
                     store,
+                    &can_start_from,
                 ) {
                     Ok(()) => {
                         info!("Haskell ledger import complete; native snapshot saved");
                         dugite_storage::progress::mark();
-                        // Clean up the consumed directory
-                        if let Err(e) = std::fs::remove_dir_all(&haskell_ledger_dir) {
-                            warn!("Failed to remove consumed haskell-ledger directory: {e}");
-                        } else {
-                            info!("Removed consumed haskell-ledger directory");
-                        }
+                        start_point::finish_mithril_state(&args.database_path).map_err(|e| {
+                            anyhow::anyhow!(
+                                "The start stops: {e}. The Mithril ledger state in {} is imported \
+                                 and saved, but with this folder there the next start would import \
+                                 it again. Delete the folder and restart: the node then starts \
+                                 from the imported state.",
+                                haskell_ledger_dir.display()
+                            )
+                        })?;
                     }
                     Err(e) if is_failed_read(&e) => {
                         return Err(refuse_import(format!("{e:#}")));
@@ -3300,6 +3379,18 @@ impl Node {
         let mut ledger = match started {
             Some(state) => state,
             None => {
+                if let Some(own) = &import_left {
+                    return Err(anyhow::anyhow!(
+                        "The start stops: the ledger state of the Mithril import in {} was not \
+                         used, as the ledger snapshot {} is newer, but the node cannot start from \
+                         that one or any other of its own, and would replay from genesis.{} To use \
+                         the import, move every `ledger-snapshot*` file out of the database folder \
+                         and restart. To replay the stored blocks from genesis, delete the folder.",
+                        haskell_ledger_dir.display(),
+                        own.display(),
+                        start_point::list_passed_over(&passed_over)
+                    ));
+                }
                 if any_snapshot_file || !chain_is_empty {
                     let reason = if !any_snapshot_file {
                         "there is no ledger snapshot that this version can use"
@@ -12505,18 +12596,21 @@ impl Node {
     /// at every other save of a node with that backend. Without it they are collected in
     /// memory and saved in the ledger snapshot.
     ///
+    /// `can_start_from` is asked for the tip of the state; its error ends the import.
+    ///
     /// The old store is wiped only when the files have the checksum in `meta`, the state is
-    /// decoded, and every output is decoded and their stake is the one in the state. From
-    /// then on until the new store's snapshot is saved, the store has none that a ledger
-    /// snapshot could be paired with, so a start after a crash in between does not use what
-    /// is in it. The files in `haskell-ledger` are deleted last, so that start does the import
-    /// again.
+    /// decoded, a start from it is possible, and every output is decoded and their stake is
+    /// the one in the state. From then on until the new store's snapshot is saved, the store
+    /// has none that a ledger snapshot could be paired with, so a start after a crash in
+    /// between does not use what is in it. The caller renames `haskell-ledger` last, so that
+    /// start does the import again.
     fn import_haskell_ledger_snapshot(
         snapshot_dir: &std::path::Path,
         native_snapshot_path: &std::path::Path,
         protocol_params: &ProtocolParameters,
         genesis_config: &dugite_ledger::GenesisConfig,
         store: Option<(&std::path::Path, &dugite_storage::config::UtxoConfig)>,
+        can_start_from: &dyn Fn(&Point) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         use anyhow::Context;
         use std::io::Read;
@@ -12610,6 +12704,7 @@ impl Node {
             }
             .into());
         }
+        can_start_from(&state.tip.point)?;
         let era = hs.era;
         drop(hs);
         dugite_storage::progress::mark();
@@ -19895,8 +19990,10 @@ fn crc_of_file(path: &std::path::Path) -> std::io::Result<(u32, u64)> {
     }
 }
 
-/// The newest `<slot>` folder in `haskell-ledger`, if there is one.
-fn newest_haskell_ledger_dir(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+/// The newest `<slot>` folder in `haskell-ledger`, if there is one, with its slot.
+fn newest_haskell_ledger_dir(
+    dir: &std::path::Path,
+) -> std::io::Result<Option<(u64, std::path::PathBuf)>> {
     #[cfg(test)]
     start_point::tests_failed_read::check(dir)?;
     let entries = match std::fs::read_dir(dir) {
@@ -19914,7 +20011,7 @@ fn newest_haskell_ledger_dir(dir: &std::path::Path) -> std::io::Result<Option<st
             newest = Some((slot, entry.path()));
         }
     }
-    Ok(newest.map(|(_, path)| path))
+    Ok(newest)
 }
 
 /// Why no paired store snapshot could repair a damaged store.

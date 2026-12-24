@@ -181,7 +181,8 @@ fn check_target(source_db: &Path, target_db: &Path) -> Result<()> {
         let entry = entry.map_err(unreadable)?;
         let name = entry.file_name();
         anyhow::ensure!(
-            name != "haskell-ledger",
+            // The second is what the first is called for a moment while a node starts.
+            name != "haskell-ledger" && name != "haskell-ledger.renaming",
             "the target database has the ledger state of a Mithril import, {}, which the \
              next start of a node would use instead of the converted one. Nothing was \
              changed. Give a new directory as --target-db, or move that directory out of \
@@ -694,9 +695,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         mem_db(&src, 2, 20);
-        let target = tmp.path().join("target");
-        std::fs::create_dir_all(target.join("haskell-ledger").join("99")).unwrap();
-        assert_refused(&src, &target, "the ledger state of a Mithril import");
+        for name in ["haskell-ledger", "haskell-ledger.renaming"] {
+            let target = tmp.path().join(format!("target of {name}"));
+            std::fs::create_dir_all(target.join(name).join("99")).unwrap();
+            assert_refused(&src, &target, "the ledger state of a Mithril import");
+        }
     }
 
     /// What does not mix with the result does not stop it: an empty directory, an
