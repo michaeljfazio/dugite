@@ -39,8 +39,17 @@ impl BloomFilter {
 
     /// Add a key to the filter.
     pub fn insert(&mut self, key: &Key) {
-        let (h1, h2) = double_hash(key.as_ref());
+        self.insert_hash(Self::hash(key));
+    }
 
+    /// All of a key that [`BloomFilter::insert_hash`] needs, whatever the size of
+    /// the filter: for a writer that learns the number of keys at the end.
+    pub fn hash(key: &Key) -> (u64, u64) {
+        double_hash(key.as_ref())
+    }
+
+    /// Add the key with this [`BloomFilter::hash`] to the filter.
+    pub fn insert_hash(&mut self, (h1, h2): (u64, u64)) {
         for i in 0..self.num_hashes {
             let bit_pos = (h1.wrapping_add((i as u64).wrapping_mul(h2))) % self.num_bits as u64;
             let byte_idx = (bit_pos / 8) as usize;

@@ -2275,6 +2275,102 @@ mod tests {
         );
     }
 
+    /// Four flushes of 40 entries of 100 bytes each, on 256-byte pages; the last
+    /// one, which sets off the compaction, is left to the caller.
+    fn about_to_merge_many_pages(db: &Path) -> (LsmTree, Contents) {
+        let config = LsmConfig {
+            page_size: 256,
+            fsync: false,
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(db, config).unwrap();
+        for run in 0..4u8 {
+            for i in 0..40 {
+                tree.insert(&Key::from([i, run]), &Value::from([run; 100]))
+                    .unwrap();
+            }
+            if run < 3 {
+                tree.flush().unwrap();
+            }
+        }
+        let all = contents(&tree);
+        (tree, all)
+    }
+
+    /// The flush went through and the compaction after it failed: the tree and
+    /// the store on disk go on with the four runs, and nothing is left of the
+    /// output.
+    fn assert_the_inputs_are_in_use(tree: &LsmTree, label: &str) {
+        assert_eq!(tree.levels[0].run_ids, [0, 1, 2, 3], "{label}");
+        let manifest = fs::read(tree.db_path.join(MANIFEST_FILE)).unwrap();
+        let named = SnapshotMetadata::from_bytes(&manifest).unwrap().runs;
+        assert_eq!(named, [(0, 0), (0, 1), (0, 2), (0, 3)], "{label}");
+        assert_no_stray_run(tree, label);
+    }
+
+    /// A read that fails when the output is partly written leaves the inputs in
+    /// use, wherever it happens, and the merge can be repeated.
+    #[test]
+    fn test_a_read_error_in_the_middle_of_a_merge_leaves_its_inputs_in_use() {
+        let mut failures = 0;
+        for skip in 0.. {
+            let label = format!("after {skip} reads");
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tree, all) = about_to_merge_many_pages(dir.path());
+            crate::fault::arm(Step::CompactionRead, skip);
+            let result = tree.flush();
+            if crate::fault::disarm() == 0 {
+                result.unwrap();
+                assert_eq!(tree.levels[0].num_runs(), 0);
+                break;
+            }
+            failures += 1;
+            assert!(result.is_err(), "{label}");
+            assert_the_inputs_are_in_use(&tree, &label);
+            assert_eq!(contents(&tree), all, "{label}");
+
+            tree.insert(&Key::from([99]), &Value::from([1])).unwrap();
+            tree.flush().unwrap();
+            assert_eq!(tree.levels[0].num_runs(), 0, "{label}: merged after all");
+            assert_eq!(contents(&tree).len(), all.len() + 1, "{label}");
+        }
+        // Two entries to a page: 20 pages of each run, and the end of each.
+        assert!(failures >= 80, "{failures} reads failed");
+    }
+
+    /// Nor does an input that is damaged after some good pages, or shorter than
+    /// it was, get into a merge.
+    #[test]
+    fn test_a_damaged_input_leaves_the_inputs_of_a_merge_in_use() {
+        for cut in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tree, _) = about_to_merge_many_pages(dir.path());
+            let path = crate::run::run_data_path(&tree.active_dir, 1);
+            let page = tree.config.page_size;
+            let whole = fs::read(&path).unwrap();
+            assert!(whole.len() > 12 * page);
+            if cut {
+                truncate(&path, 10 * page as u64);
+            } else {
+                // In place: the tree holds the file open.
+                let mut bad = whole.clone();
+                bad[10 * page + 20] ^= 1;
+                fs::write(&path, bad).unwrap();
+            }
+            let error = tree.flush().unwrap_err();
+            match error {
+                Error::ChecksumMismatch { .. } if !cut => {}
+                Error::Io(e) if cut => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+                    let file = path.display().to_string();
+                    assert!(e.to_string().starts_with(&file), "names the file: {e}");
+                }
+                other => panic!("cut {cut}: {other:?}"),
+            }
+            assert_the_inputs_are_in_use(&tree, &format!("cut {cut}"));
+        }
+    }
+
     /// Each completed flush and each completed compaction is counted once, with
     /// its duration, on the tree and for the process; an empty flush is none.
     /// With a size ratio of 4 the fourth flush sets off the first compaction.
