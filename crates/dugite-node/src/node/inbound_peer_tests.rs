@@ -5,7 +5,7 @@
 //! knows (ouroboros-network 2.1.1.0 `Governor/EstablishedPeers.hs` L241-333,
 //! `ConnectionManager/Core.hs` L1267-1372).
 
-use super::connection_lifecycle::ConnectionLifecycleManager;
+use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::idle_inbound_tests::connection;
 use super::networking::{ConnectionDirection, NodePeerManager, PeerManagerConfig};
 use dugite_network::peer::governor::{Governor, GovernorAction, GovernorConfig};
@@ -236,6 +236,45 @@ async fn a_lost_inbound_connection_is_a_failure_only_if_we_had_taken_it() {
         net.hang_up().await;
         assert_eq!(net.known_as(), Some((PeerState::Cold, u32::from(taken))));
         assert_eq!(net.connections(), (0, 0));
+    }
+}
+
+/// A protocol fault closes the connection whoever has it, and is a failure only of a peer
+/// that our governor has: `Governor/Monitor.hs` L146-201 looks at the established peers.
+/// The fault is a message that our responder cannot read, or one that the node reports
+/// about the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_protocol_fault_is_a_failure_only_if_we_had_taken_the_connection() {
+    for (taken, reported) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("taken: {taken}, reported: {reported}");
+        let mut net = Dialled::by_known_peer(false).await;
+        if taken {
+            net.act(GovernorAction::PromoteToWarm).await;
+        }
+        assert_eq!(net.connections(), (1, 1), "{case}");
+        if reported {
+            let number = net.lc.connection_numbers(net.peer)[0];
+            let fault = PeerFailureKind::ProtocolFault(number);
+            net.lc.peer_reported(net.peer, fault, &mut net.pm).await;
+        } else {
+            // BlockFetch has no message 99.
+            let blockfetch = net.remote.blockfetch_client_channel.take().unwrap();
+            let sent = Instant::now();
+            blockfetch.send(vec![0x81, 0x18, 0x63]).await.unwrap();
+            net.wait_for_connections(0).await;
+            // The message ended it, not a limit on idle connections (5 s).
+            assert!(sent.elapsed() < Duration::from_secs(3), "{case}");
+        }
+        assert_eq!(net.connections(), (0, 0), "{case}");
+        let expected = Some((PeerState::Cold, u32::from(taken)));
+        assert_eq!(net.known_as(), expected, "{case}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while net.remote.is_alive() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the peer sees the connection close");
     }
 }
 
