@@ -2293,7 +2293,7 @@ fn parse_non_myopic_rewards(raw: &[u8]) -> Result<Vec<(String, Vec<(String, u64)
 
 /// A UTxO reply in the chosen form, from a node in the era with hard-fork index `era`.
 fn render_utxo(raw: &[u8], era: u32, format: &UtxoFormat) -> Result<Vec<u8>> {
-    let output_era = super::utxo_reply::reply_output_era(era);
+    let output_era = super::utxo_reply::reply_output_era(era)?;
     let entries = super::utxo_reply::decode_utxo_reply(raw, output_era)?;
     utxo_output::check_era(&entries, era)?;
     if format.output_cbor_bin {
