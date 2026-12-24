@@ -18822,8 +18822,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ledger_state_reply_carries_accounts_pools_and_scalars_over_the_real_server() {
         use crate::node::n2c_query::types::{
-            InstantaneousRewardsSnapshot, LedgerAccountEntry, LedgerStakePoolState,
-            LedgerStateDetail, NodeStateSnapshot, PoolParamsSnapshot,
+            FutureGenDelegSnapshot, InstantaneousRewardsSnapshot, LedgerAccountEntry,
+            LedgerStakePoolState, LedgerStateDetail, NodeStateSnapshot, PoolParamsSnapshot,
         };
         let pool_id = [0x44u8; 28];
         let mut reward_account = vec![0xe0u8];
@@ -18871,6 +18871,15 @@ mod tests {
             fees: 777,
             donation: 5,
             num_dormant_epochs: 2,
+            // The answer has them by slot, then by genesis key.
+            future_gen_delegs: [(300, 0x21), (24, 0x23), (24, 0x22)]
+                .map(|(slot, byte)| FutureGenDelegSnapshot {
+                    slot,
+                    genesis_key_hash: [byte; 28],
+                    delegate_key_hash: [byte + 0x10; 28],
+                    vrf_key_hash: [byte + 0x20; 32],
+                })
+                .to_vec(),
             instantaneous_rewards: InstantaneousRewardsSnapshot {
                 reserves: vec![(0, [0x11; 28], 300), (1, [0x12; 28], 1 << 70)],
                 treasury: vec![(0, [0x13; 28], 200)],
@@ -18959,7 +18968,22 @@ mod tests {
         );
         assert_eq!(d.array().unwrap(), Some(1), "DRepAlwaysAbstain");
         assert_eq!(d.u8().unwrap(), 2);
-        d.skip().unwrap(); // dsFutureGenDelegs
+
+        // `dsFutureGenDelegs`, by hand from `State/CertState.hs` L116-118.
+        let start = d.position();
+        d.skip().unwrap();
+        let future = |slot: &str, byte: u8| {
+            let [genesis, delegate] = [byte, byte + 0x10].map(|b| hex::encode([b; 28]));
+            let vrf = hex::encode([byte + 0x20; 32]);
+            format!("82{slot}581c{genesis}82581c{delegate}5820{vrf}")
+        };
+        let expected = [
+            "a3".to_string(),
+            future("1818", 0x22),
+            future("1818", 0x23),
+            future("19012c", 0x21),
+        ];
+        assert_eq!(hex::encode(&reply[start..d.position()]), expected.concat());
         d.skip().unwrap(); // dsGenDelegs
 
         // `dsIRewards`, written out by hand from `State/CertState.hs` L409-411. Script

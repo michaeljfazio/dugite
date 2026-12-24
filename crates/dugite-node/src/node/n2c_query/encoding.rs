@@ -3212,11 +3212,12 @@ fn encode_ledger_state(
     // DState = array(4)[dsAccounts, dsFutureGenDelegs, dsGenDelegs, dsIRewards]
     enc.array(4).ok();
     encode_accounts(enc, &detail.accounts); // dsAccounts (ConwayAccounts)
-    enc.map(0).ok(); // dsFutureGenDelegs — pending GenesisKeyDelegations; always empty on Conway (the cert is gone, #1023)
-                     // dsGenDelegs — REAL data: Map<genesis_key_hash(28) -> GenDelegPair>,
-                     // where `GenDelegPair = array(2)[delegate_key_hash(28), vrf_key_hash(32)]`.
-                     // A real cardano-node answers with the full map (7 entries on preview);
-                     // this was previously hardcoded `map(0)`.
+    encode_future_gen_delegs(enc, &detail.future_gen_delegs); // dsFutureGenDelegs
+
+    // dsGenDelegs — REAL data: Map<genesis_key_hash(28) -> GenDelegPair>,
+    // where `GenDelegPair = array(2)[delegate_key_hash(28), vrf_key_hash(32)]`.
+    // A real cardano-node answers with the full map (7 entries on preview);
+    // this was previously hardcoded `map(0)`.
     encode_gen_delegs(enc, gen_delegs);
     encode_instantaneous_rewards(enc, &detail.instantaneous_rewards); // dsIRewards
 
@@ -3434,6 +3435,28 @@ fn encode_gen_delegs(
             enc.array(2).ok();
             enc.bytes(delegate_hash).ok();
             enc.bytes(vrf_hash).ok();
+        },
+    );
+}
+
+/// `Map FutureGenDeleg GenDelegPair`, ascending by slot, then genesis key hash
+/// (`State/CertState.hs` L106-118, cardano-ledger 8af7a3a915). Conway has no certificate that
+/// adds one, but the fork keeps those of the last Babbage slots until their slot comes.
+fn encode_future_gen_delegs(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    future_gen_delegs: &[crate::node::n2c_query::types::FutureGenDelegSnapshot],
+) {
+    write_ledger_map(
+        enc,
+        future_gen_delegs,
+        |a, b| (a.slot, &a.genesis_key_hash).cmp(&(b.slot, &b.genesis_key_hash)),
+        |enc, waiting| {
+            enc.array(2).ok();
+            enc.u64(waiting.slot).ok();
+            enc.bytes(&waiting.genesis_key_hash).ok();
+            enc.array(2).ok();
+            enc.bytes(&waiting.delegate_key_hash).ok();
+            enc.bytes(&waiting.vrf_key_hash).ok();
         },
     );
 }
