@@ -1977,3 +1977,96 @@ async fn a_conway_header_is_accepted_whatever_extra_entropy_the_ledger_holds() {
     h.node.skip_block_no_check_for_test = true;
     h.validate_strict(&block).await.expect("a valid header");
 }
+
+// ─── The same rule for a header that a ChainSync session brings ──────────────
+//
+// `validateHeader` runs on the ticked chain-dependent state of the header's slot
+// (ouroboros-consensus 5.5.0.0 `MiniProtocol/ChainSync/Client.hs` `checkValid`,
+// L1914-1932), whose ledger view across the epoch boundary is the pool distribution of
+// the NEXT epoch: `mark` here. The tests above hold that for a block; these hold it for
+// the header check of a session, which reads the snapshots on a path of its own
+// (`dugite_ledger::state::header_state`).
+
+/// The verdict of the header check on `cbor`'s header, the first that a peer sends after
+/// `parent`, by the ledger as it is now.
+async fn verdict_of_the_header_check(
+    h: &Harness,
+    parent: (u64, Hash32),
+    cbor: &[u8],
+) -> super::header_shadow::Verdict {
+    {
+        let ls = h.node.ledger_state.read().await;
+        // The snapshots were changed in place.
+        h.node.header_shadow.publish_recomputed(&ls);
+    }
+    let at = Point::Specific(SlotNo(parent.0), parent.1);
+    let mut peer = super::header_shadow_tests::session(h, &at);
+    let header = super::vrf_output_tests::conway_wire_header(cbor);
+    let arrived = super::wire_header::WireHeader::read(&header, 0).expect("a header");
+    let never = tokio_util::sync::CancellationToken::new();
+    peer.roll_forward(&arrived, &never, std::future::pending())
+        .await
+        .expect("the check ends")
+}
+
+/// A peer's first header of the next epoch, from a pool that `mark` has and `set` has
+/// not, passes; from a pool that `set` has and `mark` has not, it is refused as from an
+/// unknown pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peers_first_header_of_the_next_epoch_is_from_a_pool_of_mark() {
+    use super::header_shadow::Verdict;
+    let (_, real) = pool_credentials();
+
+    let (mut h, parent) = boundary_harness(Some(None), Some(Some(real)), None).await;
+    let cbor = first_block_of_next_epoch(&mut h, parent).await;
+    assert!(h.decode(&cbor).expect("decodes").slot().0 >= EPOCH_LENGTH);
+    let found = verdict_of_the_header_check(&h, parent, &cbor).await;
+    assert!(matches!(found, Verdict::Passed), "in mark only: {found:?}");
+
+    let (mut h, parent) = boundary_harness(Some(Some(real)), Some(None), Some(real)).await;
+    let cbor = first_block_of_next_epoch(&mut h, parent).await;
+    let found = verdict_of_the_header_check(&h, parent, &cbor).await;
+    assert!(
+        matches!(
+            &found,
+            Verdict::Refused(refusal) if matches!(
+                refusal.error,
+                dugite_consensus::ConsensusError::UnregisteredPool { .. }
+            )
+        ),
+        "in set only: {found:?}"
+    );
+    let line = "dugite_chainsync_headers_refused_total{reason=\"unknown_pool\"} 1\n";
+    assert!(h.node.metrics.to_prometheus().contains(line), "{line}");
+}
+
+/// And its leader threshold is that of the stake in `mark`: a header elected by the
+/// stake of `mark` and not by that of `set` passes, and the same header is refused for
+/// its leader value when the stakes are the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peers_first_header_of_the_next_epoch_is_elected_by_the_stake_of_mark() {
+    use super::header_shadow::Verdict;
+    for (set, mark, passes) in [
+        (TINY_STAKE, BIG_STAKE, true),
+        (BIG_STAKE, TINY_STAKE, false),
+    ] {
+        let (mut h, parent) = stake_harness(set, mark).await;
+        let cbor = elected_block(
+            &mut h,
+            parent,
+            EPOCH_LENGTH,
+            2 * EPOCH_LENGTH,
+            BIG_STAKE,
+            Some(TINY_STAKE),
+        )
+        .await;
+        let found = verdict_of_the_header_check(&h, parent, &cbor).await;
+        match &found {
+            Verdict::Passed if passes => {}
+            Verdict::Refused(refusal) if !passes => {
+                assert!(is_leader_value_refusal(&refusal.error), "{found:?}");
+            }
+            _ => panic!("set {set}, mark {mark}: {found:?}"),
+        }
+    }
+}

@@ -338,3 +338,57 @@ async fn an_import_without_opcert_counters_takes_the_first_two_certificates_only
         format!("dugite_chainsync_headers_refused_total{{reason=\"opcert_counter\"}} {refused}\n");
     assert!(metrics.to_prometheus().contains(&line), "{line}");
 }
+
+/// A ledger state in which the pool has stake in the snapshots and no registration in
+/// them. A right state never has that shape (a pool's delegations go with it when it is
+/// reaped), so this is a damaged or wrongly imported one. The pool is then left out of
+/// the distribution, its honest header is refused as from an unknown pool, as
+/// cardano-node refuses one by its own distribution (`VRFKeyUnknown`, ouroboros-consensus
+/// 5.5.0.0 `Protocol/Praos.hs`, `doValidateVRFSignature`), and every honest peer that
+/// brings it is cut off. The operator is told by the third address that our own state
+/// is the likely cause. With the registration there the same header passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_with_stake_and_no_registration_in_the_snapshots_is_told_to_the_operator() {
+    let (h, tip, _) = node().await;
+    let pool = h.creds.pool_id;
+    let honest = chain(&h, tip, 2, 1).await.remove(0).1;
+    let (log, _guard) = Log::start();
+    for registered in [true, false] {
+        let mut imported = restarted_ledger(&h).await;
+        let snapshots = &mut imported.epochs.snapshots;
+        for snapshot in [&mut snapshots.set, &mut snapshots.mark] {
+            let snapshot = snapshot.as_mut().expect("the harness has both");
+            assert!(
+                snapshot.pool_stake.contains_key(&pool) && snapshot.pool_params.contains_key(&pool),
+                "control: the pool has stake and is registered"
+            );
+            if !registered {
+                Arc::make_mut(&mut snapshot.pool_params).remove(&pool);
+            }
+        }
+        let metrics = Arc::new(NodeMetrics::new());
+        let shadow = Arc::new(HeaderShadow::new(metrics.clone()));
+        shadow.publish(&imported);
+        log.take();
+        for n in 1..=3 {
+            let addr = format!("192.0.2.{n}:1").parse().unwrap();
+            let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+            peer.anchor(&at(tip));
+            if registered {
+                assert_eq!(send(&mut peer, &honest).await, Finding::Passed);
+                continue;
+            }
+            assert!(blames(&mut peer, &honest).await, "peer {n}");
+            let logged = log.take();
+            let errors = logged.lines().filter(|l| l.contains(" ERROR ")).count();
+            assert_eq!(errors, usize::from(n == 3), "{logged}");
+            if n == 3 {
+                assert!(logged.contains("own ledger state may be wrong"), "{logged}");
+            }
+        }
+        if !registered {
+            let line = "dugite_chainsync_headers_refused_total{reason=\"unknown_pool\"} 3\n";
+            assert!(metrics.to_prometheus().contains(line), "{line}");
+        }
+    }
+}
