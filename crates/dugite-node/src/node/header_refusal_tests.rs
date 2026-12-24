@@ -1,5 +1,5 @@
-//! Who answers for a refused header while our own state is unproven
-//! ([`super::header_refusal`]), and that no honest peer does.
+//! Who answers for a refused header ([`super::header_refusal`]), that no honest peer does
+//! by a right state, and what the operator is told when the state is wrong.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -43,56 +43,39 @@ async fn second(
     conway_wire_header(&signed_block(h, CONWAY, slot, 2, tip.1, edit).await)
 }
 
-/// A node that starts from a good state proves it with the first block on it. That block's
-/// header is judged by the start state and passes while nothing is proven, so the proof
-/// waits for nothing. Before it, a refusal by the state blames nobody, and one that needs
-/// no state blames the peer; after it both do.
+/// A node that has just started, and has applied no block since, holds a refusal against the
+/// peer, by its state or without one. The honest header passes.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_block_on_a_good_state_proves_its_epoch() {
-    let (mut h, tip, slot) = node().await;
-    let (block, honest) = chain(&h, tip, 2, 1).await.remove(0);
+async fn a_refusal_blames_the_peer_from_the_first_header_on() {
+    let (h, tip, slot) = node().await;
+    let honest = chain(&h, tip, 2, 1).await.remove(0).1;
     let other_key = second(&h, tip, slot, |hd| hd.vrf_vkey[0] ^= 1).await;
     let bad_cert = second(&h, tip, slot, |hd| hd.operational_cert.sigma[0] ^= 1).await;
-    let shadow = h.node.header_shadow.clone();
-    shadow.starts_from(&*h.node.ledger_state.read().await);
-
-    for proven in [false, true] {
-        assert_eq!(shadow.is_proven(0), proven);
-        assert_eq!(
-            blames(&mut session(&h, &at(tip)), &other_key).await,
-            proven,
-            "the pool distribution"
-        );
-        assert!(
-            blames(&mut session(&h, &at(tip)), &bad_cert).await,
-            "the opcert's own signature"
-        );
-        if !proven {
-            let found = send(&mut session(&h, &at(tip)), &honest).await;
-            assert_eq!(found, Finding::Passed);
-            assert!(!shadow.is_proven(0), "a header alone proves nothing");
-            h.deliver(&block).await;
-            let ours = header_of(&honest);
-            assert_eq!(
-                h.ledger_tip_point().await,
-                at((ours.slot.0, ours.header_hash)),
-                "control: the block applies"
-            );
-        }
-    }
-    assert!(!shadow.is_proven(1), "each epoch by its own block");
-    let text = h.node.metrics.to_prometheus();
+    let restarted = restarted_ledger(&h).await;
+    let metrics = Arc::new(NodeMetrics::new());
+    let shadow = Arc::new(HeaderShadow::new(metrics.clone()));
+    shadow.publish(&restarted);
+    let fresh = || {
+        let addr = "192.0.2.1:1".parse().unwrap();
+        let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+        peer.anchor(&at(tip));
+        peer
+    };
+    assert!(blames(&mut fresh(), &other_key).await, "the pool's VRF key");
+    assert!(blames(&mut fresh(), &bad_cert).await, "the opcert itself");
+    assert_eq!(send(&mut fresh(), &honest).await, Finding::Passed);
+    let text = metrics.to_prometheus();
     for reason in ["vrf_key", "opcert_signature"] {
-        let line = format!("dugite_chainsync_headers_refused_total{{reason=\"{reason}\"}} 2\n");
+        let line = format!("dugite_chainsync_headers_refused_total{{reason=\"{reason}\"}} 1\n");
         assert!(text.contains(&line), "{line}");
     }
 }
 
-/// The imported state has a wrong epoch nonce: every honest peer is refused and none is
-/// blamed. The third address makes it an error that names our state as the cause. With the
-/// right nonce the same header passes.
+/// The imported state has a wrong epoch nonce: every honest peer is refused and blamed, as
+/// by cardano-node. The third address makes it an error that names our state as the cause
+/// and says what to do. With the right nonce the same header passes.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_wrong_nonce_in_an_import_blames_nobody_and_tells_the_operator() {
+async fn a_wrong_nonce_in_an_import_is_told_to_the_operator() {
     let (h, tip, _) = node().await;
     let honest = chain(&h, tip, 2, 1).await.remove(0).1;
     let (log, _guard) = Log::start();
@@ -102,7 +85,6 @@ async fn a_wrong_nonce_in_an_import_blames_nobody_and_tells_the_operator() {
             imported.consensus.epoch_nonce = Hash32::from_bytes([0xee; 32]);
         }
         let shadow = Arc::new(HeaderShadow::new(Arc::new(NodeMetrics::new())));
-        shadow.starts_from(&imported);
         shadow.publish(&imported);
         log.take();
         for n in 1..=4 {
@@ -114,17 +96,21 @@ async fn a_wrong_nonce_in_an_import_blames_nobody_and_tells_the_operator() {
                 assert_eq!(log.take(), "");
                 continue;
             }
-            assert!(!blames(&mut peer, &honest).await, "peer {n}");
+            assert!(blames(&mut peer, &honest).await, "peer {n}");
             let logged = log.take();
             let lines = |level: &str| logged.lines().filter(|l| l.contains(level)).count();
             assert_eq!(lines(" WARN "), 1, "{logged}");
             assert_eq!(lines(" ERROR "), usize::from(n == 3), "{logged}");
-            assert!(logged.contains("held_against_peer=false"), "{logged}");
             if n == 3 {
-                assert!(logged.contains("import the ledger state again"), "{logged}");
+                for part in [
+                    "own ledger state may be wrong",
+                    "import the ledger state again",
+                    "made again from the stored blocks",
+                ] {
+                    assert!(logged.contains(part), "no {part} in {logged}");
+                }
             }
         }
-        assert!(!shadow.is_proven(0));
     }
 }
 
@@ -168,13 +154,14 @@ async fn an_honest_peer_passes_over_forks_and_rollbacks() {
 }
 
 /// A producer whose state has a wrong nonce forges by it, and its block passes its own check.
-/// That proves nothing, also when the block is read back from the store: the honest peer is
-/// refused and not blamed. The same block from a peer does prove the state, or this test
-/// would say nothing.
+/// That says nothing for the state, also when the block is read back from the store: the
+/// third refused address still raises the alarm. The same block from a peer does speak for
+/// the state, or this test would say nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_block_of_our_own_does_not_prove_the_state_it_was_made_by() {
+async fn a_block_of_our_own_does_not_speak_for_the_state_it_was_made_by() {
     let peer: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
-    for (origin, enabled, stored, proves) in [
+    let (log, _guard) = Log::start();
+    for (origin, enabled, stored, speaks) in [
         (BlockOrigin::Own, true, false, false),
         // Credentials can be taken away between the forging and the check.
         (BlockOrigin::Own, false, false, false),
@@ -190,10 +177,16 @@ async fn a_block_of_our_own_does_not_prove_the_state_it_was_made_by() {
         let nonce = Hash32::from_bytes([0xee; 32]);
         h.node.ledger_state.write().await.consensus.epoch_nonce = nonce;
         let shadow = h.node.header_shadow.clone();
-        {
-            let ledger = h.node.ledger_state.read().await;
-            shadow.starts_from(&ledger);
-            shadow.publish_recomputed(&ledger);
+        shadow.publish_recomputed(&*h.node.ledger_state.read().await);
+        let from = |n: u8| {
+            let addr = format!("192.0.2.{n}:1").parse().unwrap();
+            let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+            peer.anchor(&at(tip));
+            peer
+        };
+        let mut third = from(3);
+        for n in [1, 2] {
+            assert!(blames(&mut from(n), &honest).await, "{case}");
         }
 
         let forged = h.decode(&chain(&h, tip, 2, 1).await.remove(0).0).unwrap();
@@ -207,9 +200,10 @@ async fn a_block_of_our_own_does_not_prove_the_state_it_was_made_by() {
             matches!(outcome, BlockOutcome::Adopted { .. }),
             "{case}: {outcome:?}"
         );
-        assert_eq!(shadow.is_proven(0), proves, "{case}");
-        let mut session = session(&h, &at(tip));
-        assert_eq!(blames(&mut session, &honest).await, proves, "{case}");
+        log.take();
+        assert!(blames(&mut third, &honest).await, "{case}");
+        let logged = log.take();
+        assert_eq!(logged.contains(" ERROR "), !speaks, "{case}: {logged}");
     }
 }
 

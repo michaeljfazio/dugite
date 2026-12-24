@@ -3088,15 +3088,11 @@ pub(crate) enum ChainSyncClientResult {
     /// supply, and our own chain did not move for
     /// [`super::header_wait::OWN_CHAIN_STALL`], or we could not check it.
     OwnChainStalled,
-    /// Not one of Haskell's: a header was refused by what our ledger state says, and no
-    /// block of ours has confirmed that part of it since we started
-    /// ([`super::header_refusal`]).
-    RefusedUnproven,
 }
 
 impl ChainSyncClientResult {
     /// Each of them, in the order of the variants, with its `reason` in the metrics.
-    pub(crate) const ALL: [(Self, &'static str); 6] = [
+    pub(crate) const ALL: [(Self, &'static str); 5] = [
         (Self::AskedToTerminate, "asked_to_terminate"),
         (Self::ForkTooDeep, "fork_too_deep"),
         (Self::NoMoreIntersection, "no_more_intersection"),
@@ -3105,17 +3101,13 @@ impl ChainSyncClientResult {
             "rolled_back_past_intersection",
         ),
         (Self::OwnChainStalled, "own_chain_stalled"),
-        (Self::RefusedUnproven, "refused_unproven"),
     ];
 
     /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
     /// `Node/ExitPolicy.hs` L25-37.
     pub(crate) fn repromote_delay(self) -> std::time::Duration {
         std::time::Duration::from_secs(match self {
-            Self::ForkTooDeep
-            | Self::NoMoreIntersection
-            | Self::OwnChainStalled
-            | Self::RefusedUnproven => 120,
+            Self::ForkTooDeep | Self::NoMoreIntersection | Self::OwnChainStalled => 120,
             Self::RolledBackPastIntersection => 180,
             Self::AskedToTerminate => 10,
         })
@@ -4831,9 +4823,10 @@ pub(crate) async fn chainsync_client_task(
                                     refusal.error
                                 ));
                             }
-                            // Reported with the refusal.
+                            // Our clock or our record of its chain is wrong. Reported with
+                            // the refusal.
                             Ok(Verdict::Refused(_)) => {
-                                return Ok(ChainSyncClientResult::RefusedUnproven
+                                return Ok(ChainSyncClientResult::OwnChainStalled
                                     .with_outstanding(outstanding, limit));
                             }
                             // Our own chain has nothing to judge it by, although the wait

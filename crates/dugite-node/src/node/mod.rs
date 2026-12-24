@@ -5217,7 +5217,6 @@ impl Node {
             // → OutsideForecastRange → parks on tip_rx.changed() → nobody
             // ever calls send → deadlock (Haskell: tip watch is refreshed by
             // the chain-apply loop, not just the live-block path).
-            self.header_shadow.starts_from(&ls);
             self.publish_ledger_view(&ls);
         }
 
@@ -8980,7 +8979,7 @@ impl Node {
                     .header_full_validations_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if from_peer {
-                    self.header_passed(&ls, block);
+                    self.header_passed(block);
                 }
                 Ok(())
             }
@@ -8988,16 +8987,13 @@ impl Node {
         }
     }
 
-    /// The header of this block passed against `ls`, the state at its parent: once the block
-    /// is applied, that says that the state is right. Not so for a block of our own pool, also
-    /// one read back after a restart: we made it with the nonce and the stake of that state.
-    fn header_passed(&self, ls: &LedgerState, block: &dugite_primitives::block::Block) {
+    /// The header of this block passed against the state at its parent: once the block is
+    /// applied, that speaks for the state. Not so for a block of our own pool, also one read
+    /// back after a restart: we made it with the nonce and the stake of that state.
+    fn header_passed(&self, block: &dugite_primitives::block::Block) {
         let pool = dugite_primitives::hash::blake2b_224(&block.header.issuer_vkey);
         if !self.forging.may_be_ours(&pool) {
-            self.header_shadow.passed_by_ledger(
-                *block.hash(),
-                dugite_primitives::time::EpochNo(ls.epoch_of_slot(block.slot().0)),
-            );
+            self.header_shadow.passed_by_ledger(*block.hash());
         }
     }
 
@@ -9036,7 +9032,7 @@ impl Node {
         self.metrics
             .header_full_validations_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.header_passed(ls, block);
+        self.header_passed(block);
         Ok(())
     }
 

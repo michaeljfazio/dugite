@@ -71,7 +71,7 @@ use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, KnownProofs,
     Prepared, Wait,
 };
-use super::header_refusal::{class_of, ProvenEpochs, Refusal, RefusedPeers};
+use super::header_refusal::{class_of, Blame, Refusal, RefusedPeers};
 use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
 use super::wire_header::WireHeader;
@@ -282,18 +282,16 @@ struct Shared {
     /// The blocks after the voting deadline up to a block ([`HeaderShadow::count_votes`]).
     votes: parking_lot::Mutex<HashMap<Hash32, u64>>,
     proofs: KnownProofs,
-    trust: parking_lot::Mutex<Trust>,
+    suspicion: parking_lot::Mutex<Suspicion>,
     metrics: Arc<NodeMetrics>,
 }
 
-/// What our own blocks have proven of the state we judge headers by.
+/// Whether the state we judge headers by may be wrong.
 #[derive(Default)]
-struct Trust {
-    /// `None` until the first ledger state is shown.
-    proven: Option<ProvenEpochs>,
-    /// The last block whose header the ledger found right. It proves its epoch once it is
-    /// applied.
-    judged: Option<(Hash32, EpochNo)>,
+struct Suspicion {
+    /// The last block whose header the ledger found right. Once it is applied, it speaks
+    /// for our state.
+    judged: Option<Hash32>,
     refused: RefusedPeers,
 }
 
@@ -443,7 +441,7 @@ impl HeaderShadow {
                 refused_lately: parking_lot::Mutex::default(),
                 votes: parking_lot::Mutex::default(),
                 proofs: KnownProofs::default(),
-                trust: parking_lot::Mutex::default(),
+                suspicion: parking_lot::Mutex::default(),
                 metrics,
             }),
             permits: Arc::new(Semaphore::new(checks_at_once())),
@@ -601,36 +599,9 @@ impl HeaderShadow {
         }
     }
 
-    /// The node starts from this ledger state. Until our own blocks have proven it, a
-    /// refusal that rests on it is not held against a peer ([`ProvenEpochs`]).
-    pub(crate) fn starts_from(&self, ls: &LedgerState) {
-        *self.shared.trust.lock() = Trust {
-            proven: Some(ProvenEpochs::starting_in(ls.epoch)),
-            ..Trust::default()
-        };
-    }
-
     /// The ledger, at the parent of this block, found its header right.
-    pub(crate) fn passed_by_ledger(&self, hash: Hash32, epoch: EpochNo) {
-        self.shared.trust.lock().judged = Some((hash, epoch));
-    }
-
-    /// Every epoch is proven, as after three epochs of blocks.
-    #[cfg(test)]
-    pub(crate) fn prove(&self) {
-        let mut proven = ProvenEpochs::starting_in(EpochNo(0));
-        (0..3).for_each(|e| proven.applied(EpochNo(e)));
-        self.shared.trust.lock().proven = Some(proven);
-    }
-
-    /// Whether a refusal that rests on our state blames the peer in this epoch.
-    #[cfg(test)]
-    pub(super) fn is_proven(&self, epoch: u64) -> bool {
-        use super::header_refusal::Blame;
-        let trust = self.shared.trust.lock();
-        trust
-            .proven
-            .is_some_and(|p| p.may_blame(EpochNo(epoch), Blame::PeerOnceProven))
+    pub(crate) fn passed_by_ledger(&self, hash: Hash32) {
+        self.shared.suspicion.lock().judged = Some(hash);
     }
 
     /// Count and report a refused header, and find who answers for it.
@@ -641,21 +612,14 @@ impl HeaderShadow {
         tip: HeaderTip,
         error: ConsensusError,
     ) -> Refusal {
-        use super::header_refusal::Blame;
         let (reason, blame) = class_of(&error);
         self.shared.metrics.record_header_refused(reason);
-        let own = self.shared.own.load_full();
-        let epoch = own.map(|own| own.clock.epoch_of_slot(tip.slot));
-        let (blames, suspect) = {
-            let mut trust = self.shared.trust.lock();
-            let blames = match (trust.proven, epoch) {
-                (Some(proven), Some(epoch)) => proven.may_blame(epoch, blame),
-                _ => blame == Blame::Peer,
-            };
-            let suspect = (blame == Blame::PeerOnceProven)
-                .then(|| trust.refused.add(peer.ip(), tokio::time::Instant::now()))
-                .flatten();
-            (blames, suspect)
+        let blames = blame != Blame::Nobody;
+        let suspect = if blame == Blame::PeerByOurState {
+            let now = tokio::time::Instant::now();
+            self.shared.suspicion.lock().refused.add(peer.ip(), now)
+        } else {
+            None
         };
         warn!(
             %peer,
@@ -668,10 +632,12 @@ impl HeaderShadow {
         if let Some(addresses) = suspect {
             error!(
                 addresses,
-                "Headers from several peers were refused by what our own ledger state says, \
-                 and no block has confirmed that state since. The likely cause is our state, \
-                 not the peers: if this goes on, stop the node, and import the ledger state \
-                 again or start from an earlier snapshot"
+                "This node's own ledger state may be wrong: by it, headers from several peers \
+                 were refused, and no block of another pool has been applied since. Those \
+                 peers are disconnected. If this goes on, the node cannot follow the chain: \
+                 stop it, and import the ledger state again (`mithril-import`), or move \
+                 `utxo-store` and every `ledger-snapshot*` out of the database directory, so \
+                 that the state is made again from the stored blocks"
             );
         }
         Refusal { error, blames }
@@ -708,17 +674,13 @@ impl HeaderShadow {
         });
         self.shared.own.store(Some(Arc::clone(&own)));
         {
-            let mut trust = self.shared.trust.lock();
-            let judged = trust.judged;
-            let proven = trust
-                .proven
-                .get_or_insert(ProvenEpochs::starting_in(ls.epoch));
-            if let Some((_, epoch)) =
-                judged.filter(|(hash, _)| applied.iter().any(|tip| tip.hash == *hash))
+            let mut suspicion = self.shared.suspicion.lock();
+            if suspicion
+                .judged
+                .is_some_and(|hash| applied.iter().any(|tip| tip.hash == hash))
             {
-                proven.applied(epoch);
-                trust.judged = None;
-                trust.refused.proven();
+                suspicion.judged = None;
+                suspicion.refused.block_applied();
             }
         }
         self.changed.send_replace(());
