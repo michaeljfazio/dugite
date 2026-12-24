@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::accept_limit::{InboundConnections, InboundSlot};
+use crate::accept_limit::{Counts, InboundConnections, InboundSlot};
 use dugite_network::handshake::n2n::N2NVersionData;
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
 use dugite_network::mux::channel::MuxChannel;
@@ -431,6 +431,8 @@ struct InUse {
     /// The governor gave it up when the peer had not used it for the idle timeout, and
     /// the peer has not since (`OutboundIdleState`).
     outbound_idle: bool,
+    /// The governor gave it up, but it counts as if it had not.
+    given_up_for_room: bool,
     /// How many responders run for the peer, as the inbound governor counts them
     /// (ouroboros-network 2.1.1.0 `InboundGovernor.hs` `inboundGovernorMuxTracer`):
     /// one runs from its start, on the first bytes the peer sends, to its clean end.
@@ -442,6 +444,8 @@ struct InUse {
     /// The place of the connection among those that count as inbound. `None` before it
     /// has one and once it is being closed.
     slot: Option<InboundSlot>,
+    /// [`InboundSlot::pruned`], also after that.
+    pruned: Option<CancellationToken>,
 }
 
 impl InUse {
@@ -449,28 +453,37 @@ impl InUse {
         Arc::new(watch::Sender::new(Self {
             ours,
             outbound_idle: false,
+            given_up_for_room: false,
             running: 0,
             starts: 0,
             idle_since: tokio::time::Instant::now(),
             slot: None,
+            pruned: None,
         }))
     }
 
-    fn counts_as_inbound(&self) -> bool {
-        self.running > 0 || !(self.ours || self.outbound_idle)
+    fn counts(&self) -> Counts {
+        let ours = self.ours || self.given_up_for_room;
+        match self.running {
+            0 if ours || self.outbound_idle => Counts::No,
+            1.. if ours => Counts::Duplex,
+            _ => Counts::Inbound,
+        }
     }
 
     /// Make a change, and count the connection as inbound or not as it then is. See
-    /// `crate::accept_limit`.
-    fn change(in_use: &watch::Sender<Self>, change: impl FnOnce(&mut Self)) {
+    /// `crate::accept_limit`. Returns whether others are closed for it.
+    fn change(in_use: &watch::Sender<Self>, change: impl FnOnce(&mut Self)) -> bool {
+        let mut made_room = false;
         in_use.send_modify(|now| {
             change(now);
             now.outbound_idle &= !now.ours && now.running == 0;
-            let counts = now.counts_as_inbound();
+            let counts = now.counts();
             if let Some(slot) = &mut now.slot {
-                slot.set_counts(counts);
+                made_room = slot.set_counts(counts);
             }
         });
+        made_room
     }
 }
 
@@ -1610,15 +1623,37 @@ impl PeerConnection {
     }
 
     /// The place of this connection, which the peer has opened, among the inbound ones.
+    /// If it is chosen to be closed, the mux ends at once, and with it the connection.
     pub fn count_as_inbound(&mut self, slot: InboundSlot) {
-        InUse::change(&self.in_use, |now| now.slot = Some(slot));
+        let pruned = slot.pruned();
+        let mux = self.mux_handle.abort_handle();
+        let closed = self.cancel.clone();
+        tokio::spawn({
+            let pruned = pruned.clone();
+            async move {
+                tokio::select! {
+                    () = pruned.cancelled() => mux.abort(),
+                    () = closed.cancelled() => {}
+                }
+            }
+        });
+        InUse::change(&self.in_use, |now| {
+            now.slot = Some(slot);
+            now.pruned = Some(pruned);
+        });
+    }
+
+    /// Whether this connection was closed to make room for another.
+    pub fn is_pruned(&self) -> bool {
+        let in_use = self.in_use.borrow();
+        in_use.pruned.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// If we have opened this connection, count it as inbound while the peer uses it or
     /// we do not.
-    pub fn count_if_used_by_peer(&mut self, inbound: &InboundConnections) {
+    pub fn count_if_used_by_peer(&mut self, inbound: &InboundConnections, local_root: bool) {
         if self.direction == PeerConnectionDirection::Outbound {
-            self.count_as_inbound(inbound.free_slot(self.addr.ip()));
+            self.count_as_inbound(inbound.free_slot(self.addr, local_root));
         }
     }
 
@@ -1629,18 +1664,25 @@ impl PeerConnection {
 
     /// Our governor takes this connection.
     pub fn take_into_use(&mut self) {
-        InUse::change(&self.in_use, |now| now.ours = true);
+        InUse::change(&self.in_use, |now| {
+            now.ours = true;
+            now.given_up_for_room = false;
+        });
     }
 
     /// Our governor gives this connection up. If the peer has not used it for
     /// `idle_timeout`, it does not count as inbound until the peer does: `OutboundDupState`
     /// is `Expired` then and becomes `OutboundIdleState`, not `InboundIdleState`
-    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1889-1903).
+    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1889-1903). If others are
+    /// closed for it, it goes on counting as before (L1903-1935).
     pub fn release_from_use(&mut self, idle_timeout: Duration) {
-        InUse::change(&self.in_use, |now| {
+        let made_room = InUse::change(&self.in_use, |now| {
             now.ours = false;
             now.outbound_idle = now.idle_since.elapsed() >= idle_timeout;
         });
+        if made_room {
+            InUse::change(&self.in_use, |now| now.given_up_for_room = true);
+        }
     }
 
     /// Whether our governor has this connection.
@@ -1650,7 +1692,7 @@ impl PeerConnection {
 
     /// Whether this connection counts as inbound, by its use and not by its place.
     pub fn counts_as_inbound(&self) -> bool {
-        self.in_use.borrow().counts_as_inbound()
+        self.in_use.borrow().counts() != Counts::No
     }
 
     /// Whether the peer runs a mini-protocol on this connection.

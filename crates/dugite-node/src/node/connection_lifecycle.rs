@@ -2112,7 +2112,7 @@ impl ConnectionLifecycleManager {
         // Start warm protocols (KeepAlive).
         let keepalive_fn = self.make_keepalive_task(addr);
         conn.start_warm_protocols(keepalive_fn)?;
-        self.start_server_protocols_on(addr, &mut conn)?;
+        self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
         // Update peer manager state. Only call peer_connected on the FIRST
         // physical connection to this remote so the logical OutboundIdle
@@ -2294,7 +2294,7 @@ impl ConnectionLifecycleManager {
 
         let keepalive_fn = self.make_keepalive_task(addr);
         conn.start_warm_protocols(keepalive_fn)?;
-        self.start_server_protocols_on(addr, &mut conn)?;
+        self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
@@ -3137,8 +3137,10 @@ impl ConnectionLifecycleManager {
         let addr = cid.remote;
 
         let mut was_hot = false;
+        let mut pruned_inbound = false;
         if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
+            pruned_inbound = conn.is_pruned() && !conn.is_in_our_use();
             // The mux is dead; its tasks are stopped off the held peer-manager
             // lock, as in `demote_to_cold`.
             self.spawn_shutdown(vec![conn], Duration::ZERO);
@@ -3159,6 +3161,13 @@ impl ConnectionLifecycleManager {
                 info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
                 return;
             }
+            if pruned_inbound {
+                // We closed it, and our governor did not have it: no failure. One that it
+                // had is lost to it like any other, as in cardano-node.
+                peer_manager.peer_disconnected(&addr);
+                debug!(%cid, "closed an inbound connection to make room");
+                return;
+            }
             // #908: an unexpected death IS a failed connection attempt —
             // apply backoff + forget accounting, not a bare disconnect.
             // `peer_failed` performs the Cold transition itself (and the
@@ -3170,7 +3179,11 @@ impl ConnectionLifecycleManager {
             peer_manager.established_peer_failed(&addr);
             warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
         } else {
-            warn!(%cid, was_hot, "removed dead connection (peer still has another)");
+            if pruned_inbound {
+                debug!(%cid, "closed an inbound connection to make room (peer still has another)");
+            } else {
+                warn!(%cid, was_hot, "removed dead connection (peer still has another)");
+            }
             // Its hot protocols have ended with it, asked to or not:
             // `settle_clean_ends` makes the peer warm on the other one.
             // cardano-node can hold two connections with a peer as well, but
@@ -5321,9 +5334,10 @@ impl ConnectionLifecycleManager {
     fn start_server_protocols_on(
         &self,
         addr: SocketAddr,
+        local_root: bool,
         conn: &mut PeerConnection,
     ) -> Result<(), PeerConnectionError> {
-        conn.count_if_used_by_peer(&self.inbound);
+        conn.count_if_used_by_peer(&self.inbound, local_root);
         // Defensive check: all connections should have server channels now.
         // Previously InitiatorOnly connections skipped server channels, but
         // that prevented BPs from serving blocks to relays.
@@ -5437,7 +5451,7 @@ impl ConnectionLifecycleManager {
         // Record handshake RTT for Prometheus metrics.
         self.metrics.record_handshake_rtt(rtt_ms);
 
-        self.start_server_protocols_on(addr, &mut conn)?;
+        self.start_server_protocols_on(addr, peer_manager.is_local_root(&addr), &mut conn)?;
 
         // #1105: start our own KeepAlive-client on this ACCEPTED connection
         // ONLY when it negotiated Duplex DataFlow — see the doc comment

@@ -239,7 +239,7 @@ the upstream defaults.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `AcceptedConnectionsLimit.hardLimit` | integer | 512 | Accept no new inbound connection while this many are open; new peers wait in the listen queue. As in cardano-node, a connection that this node has opened counts while the peer uses it too, and one that a peer has opened does not count while only this node uses it |
+| `AcceptedConnectionsLimit.hardLimit` | integer | 512 | Accept no new inbound connection while this many are open; new peers wait in the listen queue. As in cardano-node, a connection that this node has opened counts while the peer uses it too, and one that a peer has opened does not count while only this node uses it. When such a connection starts to count at the limit, another one is closed to make room: first, by chance, one that only its peer uses. So a peer this node dials can cost other peers their connections by starting and stopping to use the node; cardano-node has the same weakness |
 | `AcceptedConnectionsLimit.softLimit` | integer | 384 | Start delaying new inbound connections when this many are open |
 | `AcceptedConnectionsLimit.delay` | float | 5.0 | Maximum delay in seconds applied above the soft limit |
 | `PerIpRateLimitN2n` | integer | 5 | dugite only. How many inbound connections one IPv4 address, or one IPv6 /64 network, may open within 60 seconds. The 4096 addresses that connected last are remembered. Local roots are exempt. `0` is no limit |
@@ -258,6 +258,18 @@ connections than `AcceptedConnectionsLimit` says, but not fewer than 16, and log
 a warning with the numbers. cardano-node does not do this. A reload (SIGHUP) that
 raises the peer targets is not compared again. See
 [Too many open files](../reference/troubleshooting.md#too-many-open-files).
+
+At the hard limit, any connection that only its peer uses can be the one that is closed
+to make room, whoever the peer is. On a relay with 512 inbound connections, the one from
+your own block producer is one of the equal candidates. Two things help:
+
+- Let the relay dial the producer too, as a local root. A connection that both sides use
+  is closed last.
+- Keep the relay below its limit. `dugite_n2n_inbound_places` shows how many count.
+
+When the connection of a local root is closed for this reason, the node logs a warning
+with its address; for other peers it logs one line a minute. cardano-node has the same
+exposure.
 
 `AcceptedConnectionsLimit` also accepts the older long key names
 (`acceptedConnectionsHardLimit`, `acceptedConnectionsSoftLimit`,
