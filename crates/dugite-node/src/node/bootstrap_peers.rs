@@ -17,12 +17,18 @@
 //!
 //! What we give up is our half of a connection. A peer that follows us keeps its own.
 //!
-//! Three differences. With all targets at 0 cardano-node gives up connections to bootstrap
+//! Four differences. With all targets at 0 cardano-node gives up connections to bootstrap
 //! peers as well, though the clean state does not need that; we keep them. Other known peers
 //! that are not trusted stay known, where cardano-node waits until they are forgotten: we can
 //! only be clean earlier for it, and none is dialled or activated. And a connected bootstrap
 //! peer that a SIGHUP takes out of the topology is one no longer at once, where cardano-node
 //! gets rid of it by way of the targets ([`NodePeerManager::retain_bootstrap_peers`]).
+//! Last, cardano-node waits for a peer's hot protocols to stop before it closes. ChainSync
+//! stops only with the peer's next header, so the wait lasts until then and at most 300 s
+//! (`deactivateTimeout`); with no new block it runs to that limit. A connection that the
+//! peer does not use we close at once. Our close is a clean one, and the peer is not dialled
+//! again for the 60 s time wait; cardano-node skips that wait, and dials at once, if it
+//! stopped the connection at its limit.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
