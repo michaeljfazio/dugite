@@ -248,12 +248,10 @@ async fn a_big_ledger_peer_that_dials_us_and_hangs_up_is_not_charged() {
     net.pm.add_big_ledger_peer(net.peer);
     let peer = net.pm.inner.get_peer_mut(&net.peer).unwrap();
     peer.failure_count = 5;
-    let reputation = peer.reputation;
     net.hang_up().await;
     assert_eq!(net.known_as(), Some((PeerState::Cold, 5)));
     assert!(net.pm.big_ledger_peers().contains(&net.peer));
     let peer = net.pm.inner.get_peer(&net.peer).unwrap();
-    assert_eq!(peer.reputation, reputation);
     assert!(peer.next_connect_after.is_none());
 }
 

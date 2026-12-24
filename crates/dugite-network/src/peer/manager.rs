@@ -1,9 +1,8 @@
-//! PeerManager — tracks peer state, latency, reputation, and failure counts.
+//! PeerManager — tracks peer state, latency, and failure counts.
 //!
 //! Each known peer has a [`PeerInfo`] record that tracks:
 //! - Cold/warm/hot classification
 //! - EWMA (exponentially weighted moving average) latency from KeepAlive
-//! - Reputation score (decays toward neutral, boosted/penalized on events)
 //! - Failure count (cardano-node's `knownPeerFailCount`: not decayed over
 //!   time; the node clears it 120 s after the peer is made hot)
 //!
@@ -65,9 +64,6 @@ const EWMA_ALPHA: f64 = 0.3;
 /// has since degraded (or missing a peer that has since become faster).
 const STALE_FETCH_SAMPLE: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Failure count decay interval — halves every 5 minutes.
-const FAILURE_DECAY_INTERVAL: Duration = Duration::from_secs(300);
-
 /// Rolling window over which BlockFetch byte deliveries count towards a peer's
 /// "fetchyness" (#909).
 ///
@@ -81,9 +77,6 @@ pub const FETCHYNESS_WINDOW: Duration = Duration::from_secs(3600);
 /// Maximum number of retained fetch samples per peer. Matches Haskell's
 /// `maxEntriesToTrack = 180`.
 pub const FETCHYNESS_MAX_ENTRIES: usize = 180;
-
-/// Initial reputation score for new peers.
-const INITIAL_REPUTATION: f64 = 0.5;
 
 /// Base retry delay (seconds) for cold→warm connection failures.
 ///
@@ -150,12 +143,10 @@ pub struct PeerInfo {
     /// peers periodically re-measure and the gate can never latch onto a peer
     /// that has since degraded. `None` until the first sample.
     pub fetch_sample_at: Option<Instant>,
-    /// Reputation score (0.0 = worst, 1.0 = best).
-    pub reputation: f64,
-    /// Number of failures since last decay.
+    /// cardano-node's `knownPeerFailCount` (ouroboros-network 2.1.1.0
+    /// `State/KnownPeers.hs`): time alone never lowers it, only the clear 120 s after
+    /// a hot promotion.
     pub failure_count: u32,
-    /// When the failure count was last decayed.
-    pub last_failure_decay: Instant,
     /// When this peer was first discovered.
     pub discovered_at: Instant,
     /// Whether this address ever took a connection that serves us
@@ -212,9 +203,7 @@ impl PeerInfo {
             fetch_bandwidth_bps: None,
             fetched_bytes: std::collections::VecDeque::new(),
             fetch_sample_at: None,
-            reputation: INITIAL_REPUTATION,
             failure_count: 0,
-            last_failure_decay: now,
             discovered_at: now,
             reached: false,
             peer_sharing: false,
@@ -314,7 +303,7 @@ impl PeerInfo {
             .sum()
     }
 
-    /// Record a failure — increments failure count, reduces reputation, and
+    /// Record a failure — increments failure count and
     /// schedules an exponential backoff delay before the next connect attempt.
     ///
     /// Matches Haskell `jobPromoteColdPeer` backoff:
@@ -323,34 +312,12 @@ impl PeerInfo {
     pub fn record_failure(&mut self) {
         use rand::Rng;
         self.failure_count += 1;
-        // Reputation penalty: 0.1 per failure, clamped to [0, 1]
-        self.reputation = (self.reputation - 0.1).max(0.0);
         // Exponential backoff: 5s, 10s, 20s, 40s, 80s, 160s (cap), ±2s fuzz.
         let exp = (self.failure_count - 1).min(COLD_RETRY_MAX_EXP);
         let base = COLD_RETRY_BASE_SECS * 2f64.powi(exp as i32);
         let fuzz: f64 = rand::rng().random_range(-2.0..2.0);
         let delay_secs = (base + fuzz).max(1.0);
         self.next_connect_after = Some(Instant::now() + Duration::from_secs_f64(delay_secs));
-    }
-
-    /// Record a success — slightly boosts reputation.
-    pub fn record_success(&mut self) {
-        self.reputation = (self.reputation + 0.01).min(1.0);
-    }
-
-    /// Let reputation recover, +0.05 per 5 minutes. The failure count is
-    /// not decayed: it is cardano-node's `knownPeerFailCount`
-    /// (ouroboros-network 2.1.1.0 `State/KnownPeers.hs`), which only a clear
-    /// 120 s after a hot promotion resets.
-    pub fn decay_failures(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_failure_decay);
-        if elapsed >= FAILURE_DECAY_INTERVAL {
-            let decay_periods = elapsed.as_secs() / FAILURE_DECAY_INTERVAL.as_secs();
-            self.last_failure_decay = now;
-            // Reputation slowly recovers during decay
-            self.reputation = (self.reputation + 0.05 * decay_periods as f64).min(1.0);
-        }
     }
 }
 
@@ -616,13 +583,6 @@ impl PeerManager {
         self.peers.len()
     }
 
-    /// Decay failure counts for all peers (called periodically).
-    pub fn decay_all_failures(&mut self) {
-        for peer in self.peers.values_mut() {
-            peer.decay_failures();
-        }
-    }
-
     /// Return the EWMA latency (ms) for a peer, or `None` if no RTT sample
     /// has been recorded yet.
     ///
@@ -876,19 +836,12 @@ mod tests {
     }
 
     #[test]
-    fn failure_and_reputation() {
+    fn a_failure_is_counted_and_delays_the_next_dial() {
         let mut peer = PeerInfo::new(PeerSource::Topology);
-        assert_eq!(peer.reputation, INITIAL_REPUTATION);
-
         peer.record_failure();
-        assert!(peer.reputation < INITIAL_REPUTATION);
         assert_eq!(peer.failure_count, 1);
         // Backoff window should be set after a failure.
         assert!(peer.next_connect_after.is_some());
-
-        peer.record_success();
-        let rep_after_success = peer.reputation;
-        assert!(rep_after_success > peer.reputation - 0.01); // slight boost
     }
 
     #[test]
@@ -965,21 +918,5 @@ mod tests {
         assert_eq!(cold.len(), 1);
         let warm = pm.peers_in_state(PeerState::Warm);
         assert_eq!(warm.len(), 2);
-    }
-
-    /// The failure count is cardano-node's `knownPeerFailCount`: time alone
-    /// never lowers it (only the node's clear 120 s after a hot promotion
-    /// does); reputation still recovers.
-    #[test]
-    fn the_failure_count_does_not_decay_with_time() {
-        let mut peer = PeerInfo::new(PeerSource::Ledger);
-        for _ in 0..4 {
-            peer.record_failure();
-        }
-        let reputation = peer.reputation;
-        peer.last_failure_decay = Instant::now() - Duration::from_secs(20 * 60);
-        peer.decay_failures();
-        assert_eq!(peer.failure_count, 4);
-        assert!(peer.reputation > reputation, "reputation recovers");
     }
 }

@@ -51,7 +51,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// is half-open or the remote node stalls mid-batch, this timeout fires, the
 /// blockfetch task exits, and the active fetcher flag is released so another peer
 /// can take over. The peer is also reported as failed to the peer manager for
-/// reputation scoring and exponential backoff.
+/// the count of its failures and exponential backoff.
 const FETCH_RANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // BlockFetch range sizing.
@@ -815,7 +815,7 @@ use crate::metrics::NodeMetrics;
 ///
 /// The threshold (3 failures / 30 s) is a Dugite operational constant.  Haskell
 /// does not expose a single numerical threshold — it relies on the governor's
-/// exponential back-off + peer reputation to demote peers — but the observable
+/// exponential back-off + failure counts to demote peers — but the observable
 /// effect is the same: a peer that consistently fails to deliver blocks stops
 /// receiving fetch requests until it recovers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1131,7 +1131,7 @@ const _: () = assert!(
 /// backstop still bounds them. For declared ranges, exceeding this limit
 /// means the peer is lying about block sizes: the range is aborted as a
 /// `ProtocolError` so the overrun is attributed to the peer
-/// (reputation/backoff) instead of dying generically at the ingress limit.
+/// (failure count/backoff) instead of dying generically at the ingress limit.
 pub(crate) fn range_byte_abort_limit(estimated_bytes: usize) -> usize {
     estimated_bytes
         .saturating_mul(RANGE_BYTE_ABORT_FACTOR)
@@ -5057,7 +5057,7 @@ impl ConnectionLifecycleManager {
                                         // Fetch deadline exceeded — peer is stalled or
                                         // TCP connection is half-open. Release active
                                         // fetcher so another peer can take over, and
-                                        // report the failure for reputation scoring.
+                                        // report the failure, to be counted.
                                         warn!(
                                             %addr,
                                             timeout_secs = FETCH_RANGE_TIMEOUT.as_secs(),
@@ -10562,7 +10562,7 @@ mod fix3_blockfetch_ingress_tests {
 // A peer that under-declares `block_body_size` (a SIGNED header field) can
 // pack far more actual bytes into a nominal range than budgeted. The mux
 // ingress backstop (48 MB) kills the connection generically; the #751 abort
-// attributes the overrun to the peer as a ProtocolError (reputation/backoff)
+// attributes the overrun to the peer as a ProtocolError (failure count/backoff)
 // long before the backstop. Adversarial contract:
 //   • honest variance must NEVER trip the abort (declared sizes are exact,
 //     the WARN threshold at 1.5×+256 KiB fires strictly first)

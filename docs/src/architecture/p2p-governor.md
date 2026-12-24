@@ -20,7 +20,6 @@ address, with `PeerInfo.state` holding each peer's temperature.
 | `PeerSource` | `Topology` (topology-file config), `Dns` (SRV/A/AAAA resolution), `Ledger` (SPO relays from `pool_params`), `PeerSharing` (gossip) |
 | Big-ledger-peer / local-root tracking | Tracked as separate `HashSet<SocketAddr>` / group lists passed into the governor, not as a per-peer category enum |
 | Fetch bandwidth ("GSV"/"fetchyness") | EWMA bytes/sec per peer from completed BlockFetch ranges, used to rank peers for the single bulk-sync fetch slot (see [Sync Pipeline](./sync-pipeline.md)) |
-| Reputation scoring | `0.4×reputation + 0.4×latency_score + 0.2×failure_score`; +0.01 per success, -0.1 per failure |
 | Exponential backoff | 5s → 10s → 20s → 40s → 80s → 160s (capped) ± 2s fuzz after a failed dial |
 | Fixed delay | 10 s plus 0.1 to 4 s after an established connection has failed |
 | Inbound connection limit | Configurable max inbound connections |
@@ -235,7 +234,7 @@ hold the lock), keeping the write-lock window minimal.
 | File | Purpose |
 |---|---|
 | `crates/dugite-network/src/peer/governor.rs` | Policy decisions and target enforcement |
-| `crates/dugite-network/src/peer/manager.rs` | Peer state tracking and reputation |
+| `crates/dugite-network/src/peer/manager.rs` | Peer state, latency and failure tracking |
 | `crates/dugite-network/src/peer/selection.rs` | Which peer a decision takes |
 | `crates/dugite-network/src/peer/metrics.rs` | Who delivers headers and blocks first |
 | `crates/dugite-network/src/peer/discovery.rs` | Peer discovery (topology, DNS, ledger, peer-sharing) |
