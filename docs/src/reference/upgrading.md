@@ -550,10 +550,10 @@ builds a **different transaction**:
   the number 42 and is now a map with the key "int" (CBOR `a143696e74182a`). Write `42`, or use
   `--tx-out-inline-datum-file`, which still takes `{"int":42}` as the number.
 - `--tx-out-inline-datum-value`, `--tx-out-inline-datum-file` and `--tx-out-reference-script-file`
-  belong to the `--tx-out` before them. Without `INDEX:` they went to the first output, wherever
-  they stood. For the two `-file` options, command lines with `INDEX:`, or with one output and
-  the option after it, mean the same as before. `--tx-out-inline-datum-value` changes in every
-  case, also with `INDEX:`.
+  belong to the `--tx-out` before them, as in cardano-cli. If there is none, or it has a datum or a
+  script already, they belong to the next one. Without `INDEX:` they went to the first output, wherever
+  they stood. For the two `-file` options, command lines with `INDEX:`, or with one output, mean the
+  same as before. `--tx-out-inline-datum-value` changes in every case, also with `INDEX:`.
 - `--tx-in-script-file`, `--tx-in-datum-file`, `--tx-in-redeemer-file` and `--tx-in-execution-units`
   belong to the `--tx-in` before them, as in cardano-cli. The first ones went to the first `--tx-in`,
   wherever they stood. With `--tx-in A --tx-in B --tx-in-script-file ...` the script now locks B and

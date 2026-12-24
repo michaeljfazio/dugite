@@ -1,9 +1,8 @@
 //! `--tx-out` and the options that belong to one output.
 //!
 //! As in cardano-cli the place on the command line says which output is meant: the datum and the
-//! script belong to the `--tx-out` before them. A script output that lost its datum to another one
-//! can never be spent, so what is not clear is refused. `INDEX:VALUE` names the output instead,
-//! counted from 0.
+//! script belong to the `--tx-out` before them. If there is none, or it has one already, they belong
+//! to the next one. `INDEX:VALUE` names the output instead, counted from 0.
 
 use super::script_options::Data;
 use clap::builder::ArgAction;
@@ -187,6 +186,26 @@ pub(super) fn take(matches: &mut ArgMatches, id: &str) -> Vec<Placed> {
     places.into_iter().zip(texts).collect()
 }
 
+impl TxOut {
+    fn has(&self, option: &OutOption) -> bool {
+        match option.kind {
+            Kind::Datum(_) => self.datum.is_some(),
+            Kind::ReferenceScript => self.reference_script_file.is_some(),
+        }
+    }
+
+    fn set(&mut self, option: &OutOption, text: String) {
+        match option.kind {
+            Kind::Datum(datum) => self.datum = Some(datum(text)),
+            Kind::ReferenceScript => self.reference_script_file = Some(text.into()),
+        }
+    }
+}
+
+/// Gives the options to the outputs as cardano-cli does. Its parser is `many` of an output with a
+/// datum and a script, in any order, and goes on to the next output at the first option that the
+/// output has already (`searchParser` for `BindP`, optparse-applicative 0.19.0.0
+/// `Options/Applicative/Common.hs`).
 fn group(
     tx_outs: Vec<Placed>,
     options: Vec<(&OutOption, Vec<Placed>)>,
@@ -201,44 +220,47 @@ fn group(
             (place, out)
         })
         .unzip();
-    for (option, arguments) in options {
+    let mut options: Vec<(&OutOption, Placed)> = options
+        .into_iter()
+        .flat_map(|(option, arguments)| arguments.into_iter().map(move |placed| (option, placed)))
+        .collect();
+    options.sort_by_key(|(_, (place, _))| *place);
+    let has_already = |option: &OutOption, index: usize| {
+        let noun = match option.kind {
+            Kind::Datum(_) => "datum",
+            Kind::ReferenceScript => "script",
+        };
+        format!("--{}: output {index} has a {noun} already", option.name)
+    };
+    let mut named = Vec::new();
+    // The output that the options go to. It can be the next one on the command line.
+    let mut open = 0;
+    for (option, (place, text)) in options {
         let name = format!("--{}", option.name);
-        for argument in arguments {
-            let (index, text) = owner(&name, argument, ("--tx-out", "output"), &places)?;
-            let out = &mut outs[index];
-            let (taken, noun) = match &option.kind {
-                Kind::Datum(datum) => (out.datum.replace(datum(text)).is_some(), "datum"),
-                Kind::ReferenceScript => {
-                    let file = Some(text.into());
-                    (
-                        std::mem::replace(&mut out.reference_script_file, file).is_some(),
-                        "script",
-                    )
-                }
-            };
-            if taken {
-                return Err(format!("{name}: output {index} has a {noun} already"));
-            }
+        if let Some((index, text)) = named_owner(&name, &text, "output", outs.len())? {
+            named.push((option, index, text));
+            continue;
         }
+        let given = places.partition_point(|output| *output < place);
+        open = open.max(given.saturating_sub(1));
+        let mut no_output = format!("{name} has no --tx-out");
+        if open < given && outs[open].has(option) {
+            no_output = has_already(option, open) + ", and no --tx-out follows";
+            open = given;
+        }
+        let out = outs.get_mut(open).ok_or(no_output)?;
+        if out.has(option) {
+            return Err(has_already(option, open));
+        }
+        out.set(option, text);
+    }
+    for (option, index, text) in named {
+        if outs[index].has(option) {
+            return Err(has_already(option, index));
+        }
+        outs[index].set(option, text);
     }
     Ok(outs)
-}
-
-/// The index of the owner that the argument belongs to, and the argument without its `INDEX:`.
-/// `owners` has the places of the option `owner_option`, `noun` names one of them.
-fn owner(
-    option: &str,
-    (place, text): Placed,
-    (owner_option, noun): (&str, &str),
-    owners: &[usize],
-) -> Result<(usize, String), String> {
-    if let Some(named) = named_owner(option, &text, noun, owners.len())? {
-        return Ok(named);
-    }
-    match owners.iter().rposition(|owner| *owner < place) {
-        Some(index) => Ok((index, text)),
-        None => Err(format!("{option} has no {owner_option} before it")),
-    }
 }
 
 /// The `INDEX` of an argument `INDEX:VALUE`, and the value. None for an argument without one.
@@ -335,6 +357,24 @@ mod tests {
     }
 
     #[test]
+    fn what_the_output_before_has_already_is_of_the_next_one() {
+        for (line, expected) in [
+            ("-d 1 -o a", vec!["a d=1"]),
+            ("-f x -o a -o b", vec!["a f=x", "b"]),
+            ("-s x -d 1 -o a", vec!["a d=1 s=x"]),
+            ("-d 1 -o a -s x -o b", vec!["a d=1 s=x", "b"]),
+            ("-o a -d 1 -d 2 -o b", vec!["a d=1", "b d=2"]),
+            ("-o a -d 1 -d 2 -s x -o b", vec!["a d=1", "b d=2 s=x"]),
+            ("-o a -d 1 -d 2 -o b -s x", vec!["a d=1", "b d=2 s=x"]),
+            ("-o a -o b -s x -s y -o c", vec!["a", "b s=x", "c s=y"]),
+            ("-d 1 -o a -d 2 -o b -o c", vec!["a d=1", "b d=2", "c"]),
+            ("-d 1 -s 1:x -o a -o b", vec!["a d=1", "b s=x"]),
+        ] {
+            assert_eq!(parse(line).unwrap(), expected, "{line}");
+        }
+    }
+
+    #[test]
     fn an_index_names_the_output() {
         for (line, expected) in [
             ("-o a -o b -d 0:1", vec!["a d=1", "b"]),
@@ -346,13 +386,15 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_clear_is_refused() {
+    fn what_has_no_output_is_refused() {
         for (line, message) in [
-            ("-d 1 -o a", "no --tx-out before it"),
-            ("-f x -o a", "no --tx-out before it"),
-            ("-s x -o a", "no --tx-out before it"),
-            ("-d 1", "no --tx-out before it"),
-            ("-o a -d 1 -d 2 -o b", "output 0 has a datum already"),
+            ("-d 1", "--tx-out-inline-datum-value has no --tx-out"),
+            ("-d 1 -f x -o a", "output 0 has a datum already"),
+            (
+                "-d 1 -o a -d 2",
+                "output 0 has a datum already, and no --tx-out follows",
+            ),
+            ("-o a -d 1 -d 2 -d 3 -o b", "output 1 has a datum already"),
             ("-o a -d 1 -f x", "output 0 has a datum already"),
             ("-o a -o b -d 1 -f 1:x", "output 1 has a datum already"),
             (
