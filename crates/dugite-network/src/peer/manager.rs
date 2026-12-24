@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use super::metrics::PeerMetrics;
+
 /// Peer temperature state (Ouroboros peer lifecycle).
 ///
 /// Mirrors Haskell's `PeerStatus` from
@@ -181,6 +183,10 @@ pub struct PeerInfo {
     /// The peer counts as warm and its hot protocols are still stopping. Until
     /// they have, it is neither promoted nor demoted further.
     pub deactivating: bool,
+    /// `knownPeerTepid`: our governor demoted the peer from hot, and it has not
+    /// been cold since. Such a peer is less likely to be promoted to hot and more
+    /// likely to be demoted to cold.
+    tepid: bool,
 }
 
 /// How a peer was discovered.
@@ -217,7 +223,13 @@ impl PeerInfo {
             next_activate_after: None,
             next_peer_share: None,
             deactivating: false,
+            tepid: false,
         }
+    }
+
+    /// See [`PeerManager::set_tepid`].
+    pub fn is_tepid(&self) -> bool {
+        self.tepid
     }
 
     /// Whether an established peer may be asked for addresses now
@@ -346,6 +358,8 @@ impl PeerInfo {
 pub struct PeerManager {
     /// Map of peer address → peer info.
     peers: HashMap<SocketAddr, PeerInfo>,
+    /// Who delivered headers and blocks first.
+    metrics: PeerMetrics,
 }
 
 impl PeerManager {
@@ -353,6 +367,21 @@ impl PeerManager {
     pub fn new() -> Self {
         Self {
             peers: HashMap::new(),
+            metrics: PeerMetrics::default(),
+        }
+    }
+
+    /// Who delivered headers and blocks first. A clone writes to the same boards.
+    pub fn metrics(&self) -> &PeerMetrics {
+        &self.metrics
+    }
+
+    /// Our governor demotes this peer from hot (`setTepidFlag`,
+    /// `Governor/ActivePeers.hs` L1018, L1058). A peer that leaves hot by itself is
+    /// not marked.
+    pub fn set_tepid(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            peer.tepid = true;
         }
     }
 
@@ -385,6 +414,8 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_mut(addr) {
             if peer.state == PeerState::Cold {
                 peer.state = PeerState::Warm;
+                // `clearTepidFlag` (`Governor/EstablishedPeers.hs` L608).
+                peer.tepid = false;
                 peer.next_peer_share = Some(Instant::now() + PEER_SHARE_ACTIVATION_DELAY);
                 return true;
             }

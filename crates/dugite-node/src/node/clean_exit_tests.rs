@@ -537,6 +537,8 @@ async fn a_peer_that_shares_only_genesis_with_us_is_left_warm() {
     remote.expect_the_others_done().await;
     us.settle(addr).await;
     us.assert_warm_on_the_same_connection(addr, &remote);
+    // It is not our governor that demoted it.
+    assert!(!us.pm.inner.get_peer(&addr).unwrap().is_tepid());
     assert!(!us.promotes_after(addr, Duration::from_secs(115)));
     assert!(
         !has_candidate(&us.lc, addr).await,
@@ -909,6 +911,7 @@ async fn a_governor_demotion_waits_for_the_peer_at_the_tip() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         us.sweep().await;
         us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(us.pm.inner.get_peer(&addr).unwrap().is_tepid());
         assert!(!has_candidate(&us.lc, addr).await);
         // Nothing may be started on it yet, and trying does no harm.
         assert!(!us.promotes_after(addr, Duration::from_secs(1000)));
@@ -1535,6 +1538,12 @@ async fn a_fetched_block_names_its_connection() {
         .unwrap();
     assert_eq!(delivered.block.hash(), block.hash());
     assert_eq!(delivered.connection, number);
+    let scores = {
+        let peers = us.lc.peer_manager_for_servers();
+        let peers = peers.read().await;
+        peers.inner.metrics().deadline_scores()
+    };
+    assert_eq!(scores[&addr].0, 1, "the peer had this block first");
     us.lc
         .peer_reported(
             addr,

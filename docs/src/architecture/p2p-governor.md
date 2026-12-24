@@ -40,8 +40,8 @@ every tick.
 | Big-ledger-peer promotion priority | BLPs promoted first during sync |
 | Active (hot) peer target enforcement | Promotes/demotes to meet active target |
 | Established (warm+hot) target enforcement | Maintains established peer count |
-| Surplus reduction | Demote/disconnect lowest reputation, local-root protected |
-| Three independent churn timers | Hot churn (rotate one hot peer), cold churn (forget lowest-reputation cold peers once the pool exceeds 150% of `max_cold`), warm churn (quality-based rotation) |
+| Surplus reduction | Demotes as described under [Which peer is taken](#which-peer-is-taken), local-root protected |
+| Three independent churn timers | Hot churn (rotate one hot peer), cold churn (forget cold peers once the pool exceeds 150% of `max_cold`), warm churn (rotate one warm peer) |
 | Default targets | active=20, established=30, known=150 (matching cardano-node) |
 
 ---
@@ -102,7 +102,41 @@ The governor maintains six independent target counts:
 | Active big-ledger peers | 5 |
 
 When any target is not met, the governor attempts to satisfy the deficit.
-When any target is exceeded, surplus peers are demoted by lowest reputation.
+When any target is exceeded, surplus peers are demoted.
+
+### Which peer is taken
+
+The choice follows cardano-node's policies (`simplePeerSelectionPolicy` in
+ouroboros-network, `simpleChurnModePeerSelectionPolicy` in cardano-diffusion):
+
+| Decision | Peer taken |
+|---|---|
+| Hot to warm, at the tip | The one that was first to deliver the fewest headers and blocks over the last 180 slots with one. Between equals, one that never delivered any goes first, then the one that has delivered for longest |
+| Hot to warm, while syncing | The one that the fewest bytes were fetched from |
+| Cold to warm | At random |
+| Warm to hot | At random; one that the governor demoted from hot before is less likely |
+| Warm to cold | At random; one that the governor demoted from hot before is more likely |
+| Forgetting a cold peer | At random; the more often it has failed, the more likely |
+
+Latency does not count: a peer that is near and delivers nothing useful has no
+advantage. A header counts only once it has passed the full check, signatures
+included, and a block only if it is the one that was asked for. dugite does not
+verify the signatures of headers from before Babbage when they arrive, so those
+do not count; they are met only while syncing, where the bytes decide.
+
+A second difference from cardano-node, which counts every header it has
+validated: the full check follows the chain of each ChainSync session. When a
+header has to be left out (it came before the ledger could judge it, it does
+not connect to the header before it, or its check did not finish), the check
+has no state for the later headers of that session either, until the peer and
+the node agree on a new intersection. An honest peer earns nothing for its
+headers in the meantime, and ranks as one that delivers none; its blocks still
+count.
+
+Every demotion of a hot peer by these rules writes a debug line with the rule,
+the score, the slot since which the peer has been delivering (it decides
+between equal scores) and the peer that holds the BlockFetch slot. The churn
+and the active target never take that peer.
 
 The known, established and active targets count only peers that are not big
 ledger peers, and their rules never promote a big ledger peer; big ledger
@@ -157,8 +191,8 @@ it forgets cold ones, those with more failures first. Warm and hot big ledger
 peers are never forgotten for being above target, and the set is never
 cleared. Above the established and active big-ledger-peer targets (for
 example when the sync targets give way to the caught-up ones), warm big
-ledger peers are demoted to cold, at random, and hot ones to warm, worst
-first. While the worker has no source yet (no usable snapshot and a ledger
+ledger peers are demoted to cold and hot ones to warm, as described
+under [Which peer is taken](#which-peer-is-taken). While the worker has no source yet (no usable snapshot and a ledger
 before `useLedgerAfterSlot`), a request returns the topology's public roots
 instead, and any new one becomes a public root; a request that fails backs
 off `2^min(n, 8)` s for `n` failures in a row. The requests stop only while
@@ -202,7 +236,8 @@ hold the lock), keeping the write-lock window minimal.
 |---|---|
 | `crates/dugite-network/src/peer/governor.rs` | Policy decisions and target enforcement |
 | `crates/dugite-network/src/peer/manager.rs` | Peer state tracking and reputation |
-| `crates/dugite-network/src/peer/selection.rs` | Composite scoring formula |
+| `crates/dugite-network/src/peer/selection.rs` | Which peer a decision takes |
+| `crates/dugite-network/src/peer/metrics.rs` | Who delivers headers and blocks first |
 | `crates/dugite-network/src/peer/discovery.rs` | Peer discovery (topology, DNS, ledger, peer-sharing) |
 | `crates/dugite-node/src/node/mod.rs` | Governor tick wiring (inline in the main `select!` loop) |
 | `crates/dugite-node/src/config.rs` | Topology parsing, target defaults |

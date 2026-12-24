@@ -313,20 +313,14 @@ Peers enter the Cold pool from four sources:
 | **Ledger** | SPO relay addresses from pool registration certificates (after `useLedgerAfterSlot`) |
 | **PeerSharing** | Addresses received via the gossip protocol from connected peers |
 
-### Peer Selection & Scoring
+### Peer Selection
 
-Peers are ranked using a composite score:
+Which peer is promoted, demoted or forgotten follows cardano-node's policies: at the tip a hot
+peer keeps its place by delivering headers and blocks first, while syncing by the bytes fetched
+from it, and every other choice is a weighted draw. Latency plays no part. See
+[P2P Governor](./p2p-governor.md#which-peer-is-taken).
 
-```
-score = 0.4 × reputation + 0.4 × latency_score + 0.2 × failure_score
-```
-
-Where:
-- **Reputation** — 0.0 (worst) to 1.0 (best), adjusted +0.01 per success, -0.1 per failure
-- **Latency score** — `1 / (1 + ms/200)`, based on EWMA latency (smoothing α=0.3)
-- **Failure score** — `max(1.0 - failures×0.1, 0.0)`, failure counts decay (halve every 5 minutes)
-
-Separately from this connection-quality score, `PeerManager` also tracks a per-peer EWMA
+`PeerManager` also tracks a per-peer EWMA
 **fetch bandwidth** ("GSV"/"fetchyness", bytes/sec from completed BlockFetch ranges). This is
 what the single-fetcher BlockFetch worker uses to pick the fastest peer during bulk sync — see
 [Sync Pipeline](./sync-pipeline.md).
@@ -335,7 +329,8 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 
 - **Exponential backoff** after a failed dial: 5s → 10s → 20s → 40s → 80s → 160s (capped), with ±2s random fuzz
 - **Fixed delay** after an established connection has failed: 10 s plus 0.1 to 4 s
-- **Max cold failures**: 5 consecutive failures before a peer is evicted from the peer table
+- **Forgotten peers**: at the sixth failure with no clearing of the count in between a peer is removed from the
+  peer table, except local and public roots
 - **Failure decay**: Failure counts halve every 5 minutes, allowing peers to recover reputation over time
 
 ### The Source Address of a Dial
@@ -388,7 +383,7 @@ During Genesis-mode sync (`PreSyncing`/`Syncing`), a separate, smaller set of `s
 values applies instead (active=5, established=10, known=150), concentrating the peer set on
 big-ledger peers until the node catches up.
 
-When any target is not met, the governor promotes peers to fill the deficit. When any target is exceeded, the governor demotes the lowest-scoring surplus peers. Local root peers are never demoted.
+When any target is not met, the governor promotes peers to fill the deficit. When any target is exceeded, the governor demotes the surplus. Local root peers are never demoted.
 
 ### Sync-State-Aware Targeting
 

@@ -2497,6 +2497,7 @@ impl ConnectionLifecycleManager {
         }
         let end = self.clean_ends.entry(addr).or_default();
         if !end.stop.is_cancelled() {
+            peer_manager.inner.set_tepid(&addr);
             end.by_governor = true;
             end.stop.cancel();
         }
@@ -2888,10 +2889,10 @@ impl ConnectionLifecycleManager {
                 debug!("governor requested peer discovery (handled externally)");
             }
             GovernorAction::ForgetPeer(addr) => {
-                // Cold churn evicts lowest-reputation non-topology peers. A cold peer may
+                // Cold churn evicts non-topology peers. A cold peer may
                 // have a connection of its own with us, which is not ours to close:
                 // `KnownPeers.delete` does not reach the connection manager.
-                debug!(%addr, "governor forgetting low-reputation cold peer");
+                debug!(%addr, "governor forgetting cold peer");
                 peer_manager.inner.remove_peer(&addr);
             }
             GovernorAction::PeerShareRequest(addr) => {
@@ -3848,7 +3849,11 @@ impl ConnectionLifecycleManager {
                         }
                         chains.entry(addr).or_default();
                     }
-                    let trustable = peer_manager.read().await.is_trustable_local_root(&addr);
+                    let (trustable, peer_metrics) = {
+                        let peers = peer_manager.read().await;
+                        let trustable = peers.is_trustable_local_root(&addr);
+                        (trustable, peers.inner.metrics().clone())
+                    };
                     let end = super::sync::chainsync_client_task(
                         &mut channel,
                         addr,
@@ -3870,6 +3875,7 @@ impl ConnectionLifecycleManager {
                         csj,
                         trustable,
                         connection,
+                        peer_metrics,
                     )
                     .await;
                     // Before the drain, which can last until the peer's next
@@ -3980,6 +3986,11 @@ impl ConnectionLifecycleManager {
 
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
+                let peer_metrics = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return ClientProtocolOutcome::Ended,
+                    peers = peer_manager_for_fetch.read() => peers.inner.metrics().clone(),
+                };
                 // RAII release for the single-fetcher slot.  The post-batch
                 // release (and the empty/no-headers releases) clear
                 // `active_fetcher` on the normal code paths, and the
@@ -4841,6 +4852,7 @@ impl ConnectionLifecycleManager {
                                 let recv_batch_future = BlockFetchClient::recv_batch(
                                     &mut channel,
                                     |block_cbor| {
+                                        let arrived = std::time::Instant::now();
                                         // #751: abort the range as a PEER FAULT the
                                         // moment actual delivery exceeds the hard
                                         // limit — checked BEFORE decoding so a
@@ -4860,6 +4872,8 @@ impl ConnectionLifecycleManager {
                                                 // An error drops the whole range and
                                                 // ends the connection.
                                                 expected.check(&block)?;
+                                                // `fetchedMetricTracer`: who has it first.
+                                                peer_metrics.block_delivered(peer, slot, arrived);
                                                 debug!(%addr, slot, block_no = block.block_number().0, "BlockFetch: block decoded");
                                                 decoded_blocks.push(FetchedBlock {
                                                     peer,
