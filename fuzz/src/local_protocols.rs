@@ -108,7 +108,7 @@ pub fn check_state_query(data: &[u8]) {
         match answer[..] {
             // `MsgAcquired`, `MsgFailure`, `MsgResult`.
             [0x81, 0x01] => acquired = true,
-            [0x82, 0x02, 0x81, 0x00 | 0x01] => {}
+            [0x82, 0x02, 0x00 | 0x01] => {}
             [0x82, 0x04, 0x80] => assert!(acquired, "{result:?}"),
             _ => panic!("{answer:02x?}"),
         }
