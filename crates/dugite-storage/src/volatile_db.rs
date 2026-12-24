@@ -77,7 +77,7 @@ const WAL_FILENAME: &str = "volatile-wal.bin";
 /// This is NOT an absolute size cap.  `compact_wal()` rewrites the WAL to
 /// contain exactly the current in-memory volatile blocks, so the WAL can never
 /// shrink below the serialized live set.  With a large volatile retention
-/// (`DUGITE_VOLATILE_RETAIN`, default 10 000 blocks) that live set can itself
+/// (`DUGITE_VOLATILE_RETAIN`, k blocks by default) that live set can itself
 /// exceed any fixed cap as block sizes grow — e.g. ~10 000 deep-Byron blocks
 /// serialize to >400 MiB.  An absolute `WAL > cap` trigger would then fire on
 /// EVERY append (compaction rewrites to ~live-set size, still > cap, so the
@@ -1562,7 +1562,7 @@ impl VolatileDB {
     ///
     /// The volatile→immutable flush calls this after every ~50-block batch.
     /// The previous behaviour re-serialised + fsynced the *entire* retain
-    /// window (default 10 000 blocks, hundreds of MiB) under the ChainDB write
+    /// window (k blocks, hundreds of MiB at the largest blocks) under the ChainDB write
     /// lock on every batch — an O(retain-window) tax that dominated the
     /// main-thread profile during bulk sync (≈26 % of samples) and parked the
     /// block-fetch/serve readers across the fsync.

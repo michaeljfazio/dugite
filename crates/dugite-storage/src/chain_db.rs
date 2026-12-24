@@ -2094,13 +2094,7 @@ impl ChainDB {
     ///
     /// `retain_blocks` MUST be `>= k` so the in-memory volatile window always
     /// covers the full k-block Ouroboros rollback window; values larger than `k`
-    /// simply keep extra already-finalised blocks resident.  The live-sync
-    /// background maintenance uses a window well above `k` so the ImmutableDB tip
-    /// trails the active sync tip by a wide margin — newly-connecting peers
-    /// intersect near our tip, far above the immutable tip, so advancing the
-    /// immutable tip during catch-up never collides with a peer's initial
-    /// intersection point (which would otherwise force a re-intersection storm
-    /// and stall the BlockFetch pipeline on already-known headers).
+    /// simply keep extra already-finalised blocks resident.
     pub fn flush_to_immutable_batch_retain(
         &mut self,
         retain_blocks: u64,
@@ -2111,12 +2105,12 @@ impl ChainDB {
             None => return Ok(0),
         };
 
-        let tip_block_no = vol_tip.2;
-        if tip_block_no <= retain_blocks {
+        // Block numbers start at 0: with k = 3 and the tip at number 3, block 0 is due.
+        let Some(up_to) = vol_tip.2.checked_sub(retain_blocks) else {
             return Ok(0);
-        }
+        };
 
-        let to_finalize = self.next_to_copy(tip_block_no - retain_blocks, max_blocks)?;
+        let to_finalize = self.next_to_copy(up_to, max_blocks)?;
         if to_finalize.is_empty() {
             return Ok(0);
         }
@@ -5040,6 +5034,30 @@ mod tests {
             .unwrap();
         let healed = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
         assert!(healed.len() < after.len(), "the rewrite goes through");
+    }
+
+    /// The first block of a chain has number 0. With the tip at number k it is more than k
+    /// deep, k blocks follow it, and it is copied. Not before.
+    #[test]
+    fn block_zero_is_copied_when_k_blocks_follow_it() {
+        const K: u64 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), K as usize).unwrap();
+        let mut prev = Hash32::ZERO;
+        for number in 0..=K {
+            assert_eq!(db.flush_to_immutable().unwrap(), 0, "before block {number}");
+            let hash = crash_hash(number + 1);
+            let cbor = format!("block-{hash}").into_bytes();
+            db.add_block(hash, SlotNo(number * 10 + 1), BlockNo(number), prev, cbor)
+                .unwrap();
+            prev = hash;
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 1);
+        let tip = db.get_immutable_tip_point();
+        assert_eq!(tip, Some(Point::Specific(SlotNo(1), crash_hash(1))));
+        assert_eq!(db.volatile_selected_chain_count(), K as usize);
+        assert_eq!(db.flush_to_immutable().unwrap(), 0, "no more");
     }
 
     /// A block that was never selected, here one with an unknown parent, stays
