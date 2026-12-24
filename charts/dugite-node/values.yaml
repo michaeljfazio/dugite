@@ -208,8 +208,11 @@ persistence:
   existingClaim: ""
 
 # -- Resource requests and limits.
-# Soak-test RSS on preview testnet: ~2.6 GiB.  Mainnet steady-state: ~8-10 GiB.
-# Increase requests/limits accordingly when deploying to mainnet.
+# Soak-test RSS on preview testnet: ~2.6 GiB.  Mainnet steady-state: ~8-10 GiB, a figure
+# older than this release.  Measured since then: the import of mainnet's ledger state peaks at
+# 10.24 GiB, without the chain's blocks and the network.  For mainnet increase the
+# memory request to at least 12 GiB and the limit to 24-32 GiB: see "Resources" in
+# docs/src/running/kubernetes.md.
 resources:
   requests:
     cpu: "1"
