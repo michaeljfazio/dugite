@@ -211,6 +211,32 @@ v2.4.0 additionally introduced two new files inside the database directory —
 `lock` and `immutable/clean`. Both are created automatically; no operator action
 is required.
 
+## Memory
+
+The first start turns the imported ledger state into the node's own snapshot and UTxO store, and
+then starts from them, in one process. Measured on mainnet's ledger state of slot
+206409592 (epoch 675, December 2026) with 10,731,155 unspent outputs:
+
+| Step | Highest memory | Time |
+|---|---|---|
+| Import of the ledger state and the start from it (the first start) | 10.24 GiB | 87 s |
+| A later start from the imported state | 9.19 GiB | 43 s |
+
+What these figures are:
+
+- One run each, with a development build after v2.8.0 and the UTxO store settings of the default
+  `high-memory` profile, on macOS on Apple silicon. The figure is the memory footprint that macOS
+  reports for the process. Linux has not been measured.
+- They cover the ledger state and the UTxO store only. The chain's blocks, the connections to
+  peers and the sync were not part of the run. **A full node on mainnet needs more, and how much
+  has not been measured.**
+- The download and the unpacking by `mithril-import` were not part of it either.
+- The UTxO set grows and shrinks with the chain, and the memory with it.
+
+The other storage profiles and the in-memory UTxO backend have not been measured with this
+import. The release notes of cardano-node 11.2.4 name 8 GB of RAM for a node with its `OnDisk`
+backend ("pending confirmation"). Dugite does not reach that yet: both steps above need more.
+
 ## Disk Space Requirements
 
 Mithril snapshots are large. Approximate sizes (which grow over time):

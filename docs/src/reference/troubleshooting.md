@@ -699,7 +699,9 @@ Dugite's memory usage depends on:
 - Number of connected peers
 - VolatileDB (the newest 10 000 blocks in memory by default, `DUGITE_VOLATILE_RETAIN`, and the blocks of forks from the same slots)
 
-For mainnet, expect memory usage of 8-16 GB depending on sync progress.
+The memory of a full node on mainnet has not been measured with this release. The first start after
+a Mithril import has, without the chain's blocks and the network: 10.24 GiB at its highest. See
+[Memory](../running/mithril.md#memory) for the conditions.
 
 If running on a memory-constrained system, ensure adequate swap space is configured.
 

@@ -91,6 +91,11 @@ resources:
 
 Soak-test RSS on preview is ~2.6 GiB; mainnet steady state is 8–10 GiB. Raise `requests.memory` to 4–6 GiB and `limits.memory` to 24–32 GiB for mainnet bulk sync.
 
+These mainnet figures are older than this release. Measured since then is the import of a Mithril
+ledger state with the start from it, without the chain's blocks and the network: 10.24 GiB at its
+highest. It happens in the node's container, at its first start, and not in the init container. See
+[Memory](./mithril.md#memory).
+
 ### Mithril import
 
 ```yaml

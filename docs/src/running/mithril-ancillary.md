@@ -58,7 +58,7 @@ Without ancillary, after `mithril-import` returns the node still has to replay e
 - Stake distribution + mark/set/go snapshots
 - Pending reward updates and MIR deltas
 
-On mainnet that is a replay of the whole chain. With the ancillary, the first start decodes the ledger state and loads the UTxO set instead. Neither has been timed on mainnet with this release.
+On mainnet that is a replay of the whole chain. With the ancillary, the first start decodes the ledger state and loads the UTxO set instead. The replay has not been timed on mainnet with this release. For the import see [Memory](./mithril.md#memory), which has its time as well.
 
 ## Trust model
 
