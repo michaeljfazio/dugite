@@ -3188,6 +3188,87 @@ pub(crate) mod tests {
         );
     }
 
+    /// A ratified change can enact more parameters than plutus knows, and languages that the
+    /// ledger does not know: cardano-ledger keeps both (`mkCostModelsLenientLazy`,
+    /// `CostModels.hs` L511-521, rev 8af7a3a915), and plutus ignores the parameters after the
+    /// last one that it knows. Scripts go on with the same costs.
+    #[test]
+    fn scripts_run_after_a_cost_model_with_too_many_parameters_and_languages_is_enacted() {
+        use dugite_primitives::protocol_params::ProtocolParameters;
+        use dugite_primitives::transaction::{CostModels, ProtocolParamUpdate};
+
+        // The parameters of PlutusV2 that plutus knows.
+        let known = dugite_uplc::cost_apply::V2_PARAM_COUNT_VANROSSEM;
+        let mut costs =
+            dugite_uplc::cost_models::decode_cost_models_cbor(&vasil_v2_cost_models_cbor())
+                .unwrap()
+                .plutus_v2
+                .unwrap();
+        costs.resize(known, i64::MAX);
+
+        let enacted = |parameters: usize, languages: u8| {
+            let mut costs = costs.clone();
+            costs.resize(parameters, 1);
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.cost_models = CostModels::default();
+            let update = ProtocolParamUpdate {
+                cost_models: Some(CostModels {
+                    plutus_v2: Some(costs.clone()),
+                    unknown_cost_models: (4..languages).map(|l| (l, vec![1, 2])).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            crate::state::governance::apply_protocol_param_update_impl(&mut params, &update)
+                .unwrap();
+            assert_eq!(params.cost_models.plutus_v2, Some(costs));
+            assert_eq!(
+                params.cost_models.unknown_cost_models.len(),
+                usize::from(languages) - 4
+            );
+            params.cost_models.to_cbor().unwrap()
+        };
+
+        let script_cbor =
+            build_script_cbor("(program 1.0.0 (lam _ (lam _ (lam _ (con unit ())))))");
+        let script_hash = script_hash_v2(&script_cbor);
+        let tx_input_hash = [0x14u8; 32];
+        let (utxo_set, input) = build_script_utxo_set(&tx_input_hash, &script_hash);
+        let run = |cost_models: &[u8]| {
+            let limit = (14_000_000, 2_000_000);
+            let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+            tx.raw_cbor = Some(build_conway_tx_cbor(
+                &tx_input_hash,
+                &script_cbor,
+                limit.0,
+                limit.1,
+            ));
+            tx.body.inputs = vec![input.clone()];
+            tx.witness_set.plutus_v2_scripts = vec![script_cbor.clone()];
+            let slots = SlotConfig::preview();
+            let reports = evaluate_plutus_scripts_with_reports(
+                &tx,
+                &utxo_set,
+                Some(cost_models),
+                limit,
+                &slots,
+                10,
+            );
+            format!("{:?}", reports.expect("the script runs"))
+        };
+
+        let expected = run(&enacted(known, 4));
+        // PlutusV2 and the unknown languages: 17 with `20`, 18 with `21`, 252 with `255`.
+        for (parameters, languages) in [(1024, 4), (1025, 4), (known, 20), (1025, 21), (5000, 255)]
+        {
+            let got = run(&enacted(parameters, languages));
+            assert_eq!(
+                got, expected,
+                "{parameters} parameters, languages below {languages}"
+            );
+        }
+    }
+
     #[test]
     fn test_cost_models_cbor_roundtrip_all_versions() {
         use dugite_primitives::transaction::CostModels;

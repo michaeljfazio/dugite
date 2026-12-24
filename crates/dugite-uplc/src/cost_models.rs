@@ -19,21 +19,20 @@
 //!
 //! ## Sizing
 //!
-//! Canonical Plutus parameter counts (V1=166, V2=185, V3=297 as of
-//! PV11) are documented for reference but **not enforced** at the
-//! decode boundary. cardano-node accepts on-chain ParameterChange
-//! actions that grow or shrink the array as new builtins land (see
-//! e.g. CIP-0121 / CIP-0123) — the decoder must tolerate arrays of
-//! arbitrary size up to a defensive cap so adversarial cost models
-//! cannot trigger an unbounded `Vec::with_capacity`. V4 (Dijkstra)
-//! ships at the same 297-entry length as V3 (no new builtins in
-//! PV1.2.0 vs PV1.1.0 per upstream `IntersectMBO/plutus` master).
+//! Neither the number of parameters nor the number of languages has a limit, because
+//! cardano-ledger has none (`decodeCostModelsLenientLazy`, `CostModels.hs` L374-375, from
+//! protocol version 9, rev 8af7a3a915): the value is a `Map Word8 [Int64]`, a language that the
+//! node does not know is kept, and plutus ignores the parameters after the last one that it
+//! knows (`tagWithParamNames`, `Common/ParamName.hs` L86-112, plutus 1.71.0.0) and only warns.
+//! A limit here would refuse every script after a ratified change that cardano-node takes. The
+//! transaction that proposes the change bounds the size. [`crate::cost_apply`] cuts or fills
+//! the list to the parameters of the language.
 //!
 //! ## Adversarial-input contract
 //!
 //! Every public entry in this module returns `Result` and never
-//! panics on malformed CBOR (per `lib.rs` §1). Length headers are
-//! sanity-clamped before any `Vec::with_capacity` (per §2). Recursion
+//! panics on malformed CBOR (per `lib.rs` §1). A declared length above the
+//! bytes that are left is refused before any `Vec::with_capacity` (per §2). Recursion
 //! is bounded: we descend at most one level (top-level map → array
 //! per language). Unknown map keys are skipped rather than rejected,
 //! mirroring cardano-node's "future-language" tolerance.
@@ -41,20 +40,6 @@
 use crate::phase_two::PhaseTwoError;
 use minicbor::data::Type;
 use minicbor::Decoder;
-
-/// Defensive upper bound on the number of cost-model parameters per
-/// Plutus language version. The Haskell reference currently tops out
-/// at 297 (PlutusV3 at PV11); we pick a comfortable headroom so
-/// future builtins land without code changes, but small enough that
-/// an attacker cannot trick the decoder into an unbounded allocation.
-const MAX_PARAMS_PER_VERSION: usize = 1024;
-
-/// Defensive upper bound on the number of top-level map keys. The
-/// canonical encoding has at most three entries (V1/V2/V3). We allow
-/// a bit more to tolerate forward-compat ParameterChange actions
-/// that introduce a new language version, but reject any encoding
-/// that names hundreds of versions.
-const MAX_VERSIONS: usize = 16;
 
 /// CBOR map key for the V1 language. Matches `to_cbor` in
 /// `dugite_primitives::transaction::CostModels`.
@@ -92,7 +77,7 @@ impl CostModels {
 /// Decode a cost-models CBOR blob into [`CostModels`].
 ///
 /// Returns [`PhaseTwoError::CostModelDecode`] for any malformed CBOR
-/// (non-map top level, oversize length headers, non-integer entries,
+/// (non-map top level, a length above the input, non-integer entries,
 /// truncated input, etc.) so the caller can fail the tx cleanly
 /// without panicking.
 pub fn decode_cost_models_cbor(cbor: &[u8]) -> Result<CostModels, PhaseTwoError> {
@@ -102,44 +87,23 @@ pub fn decode_cost_models_cbor(cbor: &[u8]) -> Result<CostModels, PhaseTwoError>
         .map_err(|e| PhaseTwoError::CostModelDecode(format!("expected top-level map: {e}")))?;
     let mut out = CostModels::default();
 
-    // Strict caps: definite-length maps are checked against MAX_VERSIONS up
-    // front. Indefinite-length maps are walked entry-by-entry with the same
-    // cap enforced as we go.
     match map_len {
+        // A false count ends at the end of the input: each entry reads at least two bytes.
         Some(n) => {
-            let n_usize: usize = n.try_into().map_err(|_| {
-                PhaseTwoError::CostModelDecode(format!("map length {n} exceeds platform usize"))
-            })?;
-            if n_usize > MAX_VERSIONS {
-                return Err(PhaseTwoError::CostModelDecode(format!(
-                    "map length {n_usize} exceeds defensive cap {MAX_VERSIONS}"
-                )));
-            }
-            for _ in 0..n_usize {
+            for _ in 0..n {
                 consume_one_entry(&mut d, &mut out)?;
             }
         }
         None => {
-            // Indefinite-length map: read until the break code.
-            let mut seen: usize = 0;
-            loop {
-                if d.datatype()
-                    .map_err(|e| PhaseTwoError::CostModelDecode(format!("peek datatype: {e}")))?
-                    == Type::Break
-                {
-                    d.skip().map_err(|e| {
-                        PhaseTwoError::CostModelDecode(format!("consume break: {e}"))
-                    })?;
-                    break;
-                }
-                if seen >= MAX_VERSIONS {
-                    return Err(PhaseTwoError::CostModelDecode(format!(
-                        "indefinite map exceeded defensive cap {MAX_VERSIONS}"
-                    )));
-                }
+            while d
+                .datatype()
+                .map_err(|e| PhaseTwoError::CostModelDecode(format!("peek datatype: {e}")))?
+                != Type::Break
+            {
                 consume_one_entry(&mut d, &mut out)?;
-                seen += 1;
             }
+            d.skip()
+                .map_err(|e| PhaseTwoError::CostModelDecode(format!("consume break: {e}")))?;
         }
     }
 
@@ -199,27 +163,25 @@ fn consume_one_entry(d: &mut Decoder<'_>, out: &mut CostModels) -> Result<(), Ph
     Ok(())
 }
 
-/// Read a `[* int]` array, clamping the declared length against
-/// [`MAX_PARAMS_PER_VERSION`] before any allocation.
+/// Read a `[* int]` array of any length. A declared length above the bytes that are left (an
+/// integer has at least one) is refused before the allocation.
 fn read_int_array(d: &mut Decoder<'_>, label: &'static str) -> Result<Vec<i64>, PhaseTwoError> {
     let arr_len = d
         .array()
         .map_err(|e| PhaseTwoError::CostModelDecode(format!("{label}: expected array: {e}")))?;
     match arr_len {
         Some(n) => {
-            let n_usize: usize = n.try_into().map_err(|_| {
-                PhaseTwoError::CostModelDecode(format!(
-                    "{label}: array length {n} exceeds platform usize"
-                ))
-            })?;
-            if n_usize > MAX_PARAMS_PER_VERSION {
-                return Err(PhaseTwoError::CostModelDecode(format!(
-                    "{label}: array length {n_usize} exceeds defensive cap \
-                     {MAX_PARAMS_PER_VERSION}"
-                )));
-            }
-            let mut out = Vec::with_capacity(n_usize);
-            for i in 0..n_usize {
+            let left = d.input().len() - d.position();
+            let n = usize::try_from(n)
+                .ok()
+                .filter(|n| *n <= left)
+                .ok_or_else(|| {
+                    PhaseTwoError::CostModelDecode(format!(
+                        "{label}: array length {n} is more than the {left} bytes left"
+                    ))
+                })?;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
                 let v = d.i64().map_err(|e| {
                     PhaseTwoError::CostModelDecode(format!(
                         "{label}[{i}]: not a signed integer: {e}"
@@ -230,7 +192,7 @@ fn read_int_array(d: &mut Decoder<'_>, label: &'static str) -> Result<Vec<i64>, 
             Ok(out)
         }
         None => {
-            // Indefinite array — walk to the break code, clamping as we go.
+            // Indefinite array — walk to the break code.
             let mut out: Vec<i64> = Vec::new();
             loop {
                 let ty = d
@@ -241,12 +203,6 @@ fn read_int_array(d: &mut Decoder<'_>, label: &'static str) -> Result<Vec<i64>, 
                         PhaseTwoError::CostModelDecode(format!("{label}: consume break: {e}"))
                     })?;
                     return Ok(out);
-                }
-                if out.len() >= MAX_PARAMS_PER_VERSION {
-                    return Err(PhaseTwoError::CostModelDecode(format!(
-                        "{label}: indefinite array exceeded defensive cap \
-                         {MAX_PARAMS_PER_VERSION}"
-                    )));
                 }
                 let v = d.i64().map_err(|e| {
                     PhaseTwoError::CostModelDecode(format!(
@@ -427,13 +383,23 @@ mod tests {
     #[test]
     fn rejects_truncated_value_array() {
         // Map(1) with key 0 → array(3) but only one int follows.
-        let cbor = vec![0xa1, 0x00, 0x83, 0x01];
-        let err = decode_cost_models_cbor(&cbor).unwrap_err();
+        let err = decode_cost_models_cbor(&[0xa1, 0x00, 0x83, 0x01]).unwrap_err();
         let msg = err.to_string();
-        assert!(
-            msg.contains("V1["),
-            "expected per-element error, got: {msg}"
-        );
+        assert!(msg.contains("V1: array length 3"), "{msg}");
+    }
+
+    /// The bytes suffice for the declared length, but the second element is text, or the last
+    /// one has not all its bytes. The error names the element.
+    #[test]
+    fn an_element_that_is_no_integer_is_named() {
+        for (cbor, element) in [
+            (&[0xa1, 0x00, 0x83, 0x01, 0x61, b'x', 0x03][..], "V1[1]"),
+            (&[0xa1, 0x00, 0x82, 0x01, 0x19, 0x01], "V1[1]"),
+            (&[0xa1, 0x00, 0x9f, 0x61, b'x', 0xff], "V1[0]"),
+        ] {
+            let msg = decode_cost_models_cbor(cbor).unwrap_err().to_string();
+            assert!(msg.contains(element), "{cbor:02x?}: {msg}");
+        }
     }
 
     #[test]
@@ -445,33 +411,67 @@ mod tests {
         assert!(matches!(err, PhaseTwoError::CostModelDecode(_)));
     }
 
+    /// cardano-ledger has no limit on the parameters of a language, or on the languages.
     #[test]
-    fn rejects_oversize_version_count() {
-        // Map(MAX_VERSIONS + 1) — declared length alone trips the cap.
-        use minicbor::Encoder;
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.map((MAX_VERSIONS + 1) as u64).unwrap();
-        // We don't even bother encoding entries — the cap fires first.
-        let err = decode_cost_models_cbor(&buf).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("defensive cap"), "got: {msg}");
+    fn any_number_of_parameters_and_languages_is_read() {
+        for n in [1023usize, 1024, 1025, 16_384] {
+            let costs: Vec<i64> = (0..n as i64).collect();
+            for key in [KEY_V1, KEY_V2, KEY_V3, KEY_V4] {
+                let definite = build_map_cbor(&[(key, &costs)]);
+                let mut indefinite = vec![0xa1, key as u8, 0x9f];
+                for c in &costs {
+                    minicbor::Encoder::new(&mut indefinite).i64(*c).unwrap();
+                }
+                indefinite.push(0xff);
+                for cbor in [definite, indefinite] {
+                    let cm = decode_cost_models_cbor(&cbor).unwrap();
+                    let read = [cm.plutus_v1, cm.plutus_v2, cm.plutus_v3, cm.plutus_v4];
+                    assert_eq!(
+                        read[key as usize].as_deref(),
+                        Some(&costs[..]),
+                        "{n}, {key}"
+                    );
+                }
+            }
+        }
+        // The language is a `Word8`.
+        for languages in [16u32, 17, 256] {
+            // The known languages last, so that a reader that stops early misses them.
+            let entries: Vec<(u32, &[i64])> =
+                (0..languages).rev().map(|key| (key, &[7i64][..])).collect();
+            let definite = build_map_cbor(&entries);
+            let head = if languages < 24 {
+                1
+            } else if languages < 256 {
+                2
+            } else {
+                3
+            };
+            let indefinite = [&[0xbf][..], &definite[head..], &[0xff]].concat();
+            for cbor in [definite, indefinite] {
+                let cm = decode_cost_models_cbor(&cbor).unwrap();
+                for read in [cm.plutus_v1, cm.plutus_v2, cm.plutus_v3, cm.plutus_v4] {
+                    assert_eq!(read, Some(vec![7]), "{languages}");
+                }
+            }
+        }
     }
 
+    /// A count that the input cannot hold is refused, and reserves nothing.
     #[test]
-    fn rejects_oversize_param_array() {
-        use minicbor::Encoder;
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.map(1).unwrap();
-        enc.u32(KEY_V3).unwrap();
-        enc.array((MAX_PARAMS_PER_VERSION + 1) as u64).unwrap();
-        let err = decode_cost_models_cbor(&buf).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("V3") && msg.contains("defensive cap"),
-            "got: {msg}"
-        );
+    fn a_length_above_the_input_is_refused() {
+        for n in [2u64, 1 << 32, u64::MAX] {
+            let mut array = vec![0xa1, KEY_V3 as u8];
+            minicbor::Encoder::new(&mut array).array(n).unwrap();
+            array.push(1);
+            let err = decode_cost_models_cbor(&array).unwrap_err().to_string();
+            assert!(err.contains("V3") && err.contains("bytes left"), "{err}");
+
+            let mut map = Vec::new();
+            minicbor::Encoder::new(&mut map).map(n).unwrap();
+            map.extend([KEY_V3 as u8, 0x81, 1]);
+            assert!(decode_cost_models_cbor(&map).is_err(), "{n}");
+        }
     }
 
     #[test]

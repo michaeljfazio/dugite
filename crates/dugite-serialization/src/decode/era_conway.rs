@@ -6182,6 +6182,20 @@ mod tests {
         assert_eq!(cm.unknown_cost_models.len(), 1);
     }
 
+    /// The transaction reader has no limit on parameters or languages, as `decCBOR` of a
+    /// `Map Word8 [Int64]` has none.
+    #[test]
+    fn cost_models_of_any_size_are_read() {
+        let sent = CostModels {
+            plutus_v1: Some(vec![1; 1025]),
+            plutus_v3: Some((0..5000).collect()),
+            unknown_cost_models: (4..=255u8).map(|l| (l, vec![i64::from(l)])).collect(),
+            ..Default::default()
+        };
+        let wire = sent.to_cbor().unwrap();
+        assert_eq!(read_cost_models(&mut Reader::new(&wire)).unwrap(), sent);
+    }
+
     /// #770: a language key > 255 is not a valid `Word8` (Haskell decodes the
     /// key as `Word8`) → malformed, hard reject rather than silent truncation.
     #[test]
