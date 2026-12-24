@@ -9,8 +9,11 @@ detail here: `db info` (database size and block count), `dump-snapshot`
 (replay the chain and dump ledger state at epoch boundaries, for
 cross-validation), `verify-ledger-snapshot` (byte-exact comparison of two
 ledger snapshots), and `snapshot-convert` (convert a ledger snapshot between
-the in-memory and LSM UTxO backends without a chain replay). Run
-`dugite-node <subcommand> --help` for their flags.
+the in-memory and LSM UTxO backends without a chain replay). The target
+directory of `snapshot-convert` must be outside of the source and new, or at
+least have no `utxo-store`, no `haskell-ledger` and no `ledger-snapshot*` file:
+any other target is refused, and nothing in it is changed. No node may run on
+the target meanwhile. Run `dugite-node <subcommand> --help` for their flags.
 
 ## run
 
