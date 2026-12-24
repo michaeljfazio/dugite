@@ -3008,6 +3008,15 @@ impl Node {
                         info!("Haskell ledger import complete; native snapshot saved");
                         dugite_storage::progress::mark();
                         start_point::finish_mithril_state(&args.database_path).map_err(|e| {
+                            if matches!(haskell_ledger_dir.try_exists(), Ok(false)) {
+                                return anyhow::anyhow!(
+                                    "The start stops: {e}. The Mithril ledger state is imported \
+                                     and saved, and its folder {} is gone already. Check the disk \
+                                     and permissions and restart: the node then starts from the \
+                                     imported state.",
+                                    haskell_ledger_dir.display()
+                                );
+                            }
                             anyhow::anyhow!(
                                 "The start stops: {e}. The Mithril ledger state in {} is imported \
                                  and saved, but with this folder there the next start would import \
