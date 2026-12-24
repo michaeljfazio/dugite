@@ -6522,15 +6522,7 @@ impl Node {
                 );
             }
 
-            // Shared ConnectionManager for per-IP rate limiting.
-            let n2n_conn_mgr = std::sync::Arc::new(dugite_network::ConnectionManager::new(
-                dugite_network::ConnectionManagerConfig {
-                    max_outbound: 20,
-                    per_ip_rate_limit: n2n_per_ip_limit,
-                    network_magic: n2n_network_magic,
-                    peer_sharing: n2n_peer_sharing,
-                },
-            ));
+            let mut n2n_new_connections = dugite_network::NewConnectionLimit::new(n2n_per_ip_limit);
 
             let n2n_inbound_tx = inbound_accept_tx.clone();
             #[cfg(test)]
@@ -6575,7 +6567,7 @@ impl Node {
                                         && n2n_inbound.held_by(ip) >= n2n_max_per_ip
                                     {
                                         Some("MaxInboundPerIp")
-                                    } else if !n2n_conn_mgr.check_and_record_inbound_ip(ip).await {
+                                    } else if !n2n_new_connections.admits(ip) {
                                         Some("PerIpRateLimitN2n")
                                     } else {
                                         None

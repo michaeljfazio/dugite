@@ -2199,8 +2199,7 @@ pub use protocol::txsubmission::{TxAdmission, TxIdAndSize};
 pub use peer::manager::{PeerInfo, PeerManager, PeerSource, PeerState, PEER_LATENCY_DEFAULT_MS};
 pub use peer::{Governor, GovernorConfig, PeerTargets};
 
-pub use connection::manager::ConnectionManagerConfig;
-pub use connection::{ConnectionHandler, ConnectionManager, ConnectionState};
+pub use connection::{ConnectionState, NewConnectionLimit};
 
 pub use mux::channel::MuxChannel;
 pub use mux::{Direction, Mux};

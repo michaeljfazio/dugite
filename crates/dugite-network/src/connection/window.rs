@@ -17,9 +17,30 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// this many addresses keep all others out.
 const MAX_ADDRESSES: usize = 4096;
 
+/// How many connections one address may open within a minute.
+pub struct NewConnectionLimit {
+    /// 0 is no limit.
+    limit: usize,
+    window: Window,
+}
+
+impl NewConnectionLimit {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            window: Window::default(),
+        }
+    }
+
+    /// Whether a connection from `ip` is within the limit. It is then counted.
+    pub fn admits(&mut self, ip: IpAddr) -> bool {
+        self.window.admit(ip, self.limit)
+    }
+}
+
 /// The connections of each address, by its [`limit_key`].
 #[derive(Default)]
-pub(super) struct Window {
+struct Window {
     addresses: HashMap<IpAddr, Recent>,
     /// The addresses by their [`Recent::number`]: the last connection of the first
     /// one is the oldest.
@@ -36,13 +57,12 @@ struct Recent {
 }
 
 impl Window {
-    /// Count a connection from `ip`, unless `limit` are counted already. The caller
-    /// takes 0 as no limit and does not ask.
-    pub(super) fn admit(&mut self, ip: IpAddr, limit: usize) -> bool {
-        debug_assert!(
-            limit > 0,
-            "a new address would be left without a connection"
-        );
+    /// Count a connection from `ip`, unless `limit` are counted already. 0 is no limit,
+    /// and nothing is counted.
+    fn admit(&mut self, ip: IpAddr, limit: usize) -> bool {
+        if limit == 0 {
+            return true;
+        }
         let now = Instant::now();
         let is_past = |at: &Instant| now.duration_since(*at) >= WINDOW;
         while let Some(first) = self.by_age.first_entry() {
@@ -92,6 +112,18 @@ mod tests {
 
     fn ip(n: usize) -> IpAddr {
         Ipv4Addr::from_bits(0x0a00_0000 + n as u32).into()
+    }
+
+    #[test]
+    fn the_limit_is_per_address_and_0_is_none() {
+        let mut two = NewConnectionLimit::new(2);
+        assert!(two.admits(ip(1)) && two.admits(ip(1)));
+        assert!(!two.admits(ip(1)));
+        assert!(two.admits(ip(2)), "another address");
+
+        let mut none = NewConnectionLimit::new(0);
+        assert!((0..100).all(|_| none.admits(ip(1))));
+        assert_eq!(none.window.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
