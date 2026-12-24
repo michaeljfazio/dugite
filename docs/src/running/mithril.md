@@ -92,8 +92,8 @@ everything. There is no partial-download resume.
 
 Importing into a directory that is in use before **replaces the database there**. After the
 download is complete and checked, `mithril-import` deletes `immutable/`, every
-`ledger-snapshot*` file and `utxo-store/`. To keep the old database, give a new directory with
-`--database-path`.
+`ledger-snapshot*` file, `utxo-store/` and an older `haskell-ledger/`. To keep the old
+database, give a new directory with `--database-path`.
 
 It is refused while a node runs on the directory (both take the lock `<db>/lock`), and for
 the database of another network. Stop the node with SIGTERM first.
@@ -114,6 +114,28 @@ dugite-node run \
   --host-addr 0.0.0.0 \
   --port 3001
 ```
+
+The first start turns the imported ledger state, `haskell-ledger/` in the database
+directory, into the node's own ledger snapshot and UTxO store, and deletes that folder. It
+has to be an ordinary folder: the node cannot rename a mount point.
+
+### If the first start stops
+
+The message names the cause and says what to do. No UTxO store was wiped, unless the disk
+failed during the import.
+
+| The message says | What to do |
+|---|---|
+| the state is that of a block, and `the stored blocks end at` another | Import a later Mithril snapshot. Without one, delete `haskell-ledger/`: the node then starts from its own snapshot or replays from genesis |
+| `the stake is not that of the UTxO set` | Import another Mithril snapshot, and report the message. A restart changes nothing |
+| the folder cannot be renamed | Make it an ordinary folder that the node may rename, and restart |
+| the state `is imported and saved`, but its folder is still there | Delete `haskell-ledger/` and restart. The node starts from the imported state |
+| a file or the store cannot be read or written | Repair the disk or the permissions and restart. The import begins again |
+
+Two cases do not stop the node. If it has a newer ledger snapshot of its own, it uses that
+one and logs `The ledger state of a Mithril import is not used`. If the files are damaged or
+cannot be decoded, it logs `Failed to import Haskell ledger snapshot` and replays from
+genesis: stop it and import again.
 
 Stop the node with **SIGTERM**, never `kill -9` — a hard kill risks the active
 ImmutableDB chunk's index. See
