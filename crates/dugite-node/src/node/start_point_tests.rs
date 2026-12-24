@@ -104,7 +104,11 @@ async fn start(dir: &std::path::Path, storage: &dugite_storage::StorageConfig) -
         .utxo_set
         .store()
         .is_some_and(|store| store.holds_entries());
-    (ls.tip.point.clone(), store_holds)
+    let tip = ls.tip.point.clone();
+    drop(ls);
+    // The caller may start on `dir` again.
+    close_node(node).await;
+    (tip, store_holds)
 }
 
 fn db(dir: &std::path::Path) -> std::path::PathBuf {
