@@ -195,13 +195,18 @@ fn run_utxo_test(vector_path: &str, vector: &ConformanceTestVector) -> Conforman
 
     // Filter out witness-related errors: UTXO conformance tests exercise the UTXO
     // ledger rule which does not include witness checking (that is the UTXOW rule).
-    // The test vectors intentionally omit witness sets.
+    // The test vectors intentionally omit witness sets. A minting policy without a script is
+    // kept: a vector that mints has to provide the script or expect the failure.
     let validation_result = match validation_result {
         Ok(()) => Ok(()),
         Err(errors) => {
             let non_witness: Vec<_> = errors
                 .into_iter()
-                .filter(|e| !is_witness_error(e, test_tx.has_redeemers))
+                .filter(|e| {
+                    let minted = matches!(e, ValidationError::MissingScriptWitness(h)
+                        if tx.body.mint.keys().any(|policy| policy.to_hex() == *h));
+                    minted || !is_witness_error(e, test_tx.has_redeemers)
+                })
                 .collect();
             if non_witness.is_empty() {
                 Ok(())
@@ -360,7 +365,6 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::CollateralHasTokens(_) => "CollateralHasTokens".to_string(),
         ValidationError::CollateralMismatch { .. } => "CollateralMismatch".to_string(),
         ValidationError::MultiAssetNotConserved { .. } => "MultiAssetNotConserved".to_string(),
-        ValidationError::InvalidMint => "InvalidMint".to_string(),
         ValidationError::DuplicateInput(_) => "DuplicateInput".to_string(),
         ValidationError::OutputValueTooLarge { .. } => "OutputValueTooLarge".to_string(),
         ValidationError::WrongNetworkInTxBody { .. } => "WrongNetworkInTxBody".to_string(),

@@ -2584,6 +2584,13 @@ pub(super) fn run_phase1_rules(
         // scripts of spending and reference inputs, and in Dijkstra the native
         // reference scripts on sub-transaction inputs): one definition, so the
         // two rules cannot drift.
+        //
+        // Every policy without a script is named, as Haskell's one set of missing
+        // scripts holds it with those of the other purposes: a policy ID is a needed
+        // script hash (cardano-ledger 8af7a3a915: `Mary/UTxO.hs:102-111`,
+        // `Alonzo/UTxO.hs:403-410`, `Conway/UTxO.hs:62-73`, `Dijkstra/UTxO.hs:187-197`),
+        // reported by `validateMissingScripts` (`Shelley/Rules/Utxow.hs:389-399`) and,
+        // from Babbage on, `babbageMissingScripts` (`Babbage/Rules/Utxow.hs:208-223`).
         let available_script_hashes = collect_available_script_hashes(tx, utxo_set);
 
         for policy in body.mint.keys() {
@@ -2592,8 +2599,7 @@ pub(super) fn run_phase1_rules(
                     policy = %policy.to_hex(),
                     "Minting policy without matching script in witness set, spending inputs, or reference inputs"
                 );
-                errors.push(ValidationError::InvalidMint);
-                break;
+                errors.push(ValidationError::MissingScriptWitness(policy.to_hex()));
             }
         }
     }
@@ -3781,11 +3787,10 @@ mod tests {
         // The validation should fail with a script-related error.
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
         assert!(
-            errors.iter().any(|e| matches!(
-                e,
-                ValidationError::InvalidMint | ValidationError::MissingScriptWitness(_)
-            )),
-            "expected a script-related minting error, got {errors:?}"
+            errors.iter().any(
+                |e| matches!(e, ValidationError::MissingScriptWitness(h) if *h == policy.to_hex())
+            ),
+            "expected the policy as a missing script, got {errors:?}"
         );
     }
 

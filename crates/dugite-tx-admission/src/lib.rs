@@ -572,7 +572,7 @@ pub fn enrich_validation_errors(
     // `babbageMissingScripts` ONE `MissingScriptWitnessesUTXOW`
     // (`Babbage/Rules/Utxow.hs:200-208`). dugite finds each missing hash while
     // walking one source of need at a time (inputs, collateral, withdrawals,
-    // certificates, votes, required signers; for scripts also proposals), so the
+    // certificates, votes, required signers; for scripts also mint and proposals), so the
     // hashes are gathered back into the one set here. If ANY hash does not parse
     // as 28 bytes (the Byron-root "unparseable" marker), the whole group is left
     // to the per-error arm: a set missing a member would be a wrong report.
@@ -626,6 +626,9 @@ pub fn enrich_validation_errors(
             }
         }
         if !script_idx.is_empty() && script_ok {
+            // `NonEmptySet ScriptHash`: ascending, a hash needed for two purposes once.
+            script_hashes.sort_unstable();
+            script_hashes.dedup();
             mapped.push(TxValidationError::MissingScriptWitnessesUTXOW { script_hashes });
             for i in script_idx {
                 consumed[i] = true;
@@ -1156,7 +1159,6 @@ pub fn convert_validation_error(
             input_side,
             output_side,
         },
-        VE::InvalidMint => TxValidationError::InvalidMint,
         VE::ExUnitsExceeded {
             total_mem,
             total_steps,
@@ -2404,6 +2406,80 @@ mod tests {
             "81820682820182008201d9010281825820{}0082018202d9010281581c{}",
             "66".repeat(32),
             "11".repeat(28),
+        );
+        assert_eq!(hex::encode(bytes), expected, "{rejection:?}");
+    }
+
+    /// Minting policies without a script reach the wire as members of the one
+    /// `MissingScriptWitnessesUTXOW`, with the script of a spent input: ascending, and the
+    /// policy that also locks the input once (`babbageMissingScripts`, cardano-ledger
+    /// 8af7a3a915 `Babbage/Rules/Utxow.hs:208-223`). Nothing else is refused.
+    ///
+    /// Expected bytes are derived from the encoder rules, not captured from a Haskell node.
+    #[test]
+    fn minting_policies_without_a_script_reach_the_wire_as_one_set() {
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        use dugite_primitives::value::{AssetName, Value};
+        let hash = |b: u8| Hash28::from_bytes([b; 28]);
+        let output = |payment, lovelace| TransactionOutput {
+            address: dugite_primitives::address::Address::Enterprise(
+                dugite_primitives::address::EnterpriseAddress {
+                    network: dugite_primitives::network::NetworkId::Testnet,
+                    payment,
+                },
+            ),
+            value: Value::lovelace(lovelace),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([0x01; 32]),
+            index: 0,
+        };
+        let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+        utxo.insert(
+            input.clone(),
+            output(Credential::Script(hash(0x33)), 10_000_000),
+        );
+        let mut body = dugite_primitives::transaction::TransactionBody {
+            inputs: vec![input],
+            outputs: vec![output(Credential::VerificationKey(hash(0x11)), 9_800_000)],
+            fee: dugite_primitives::value::Lovelace(200_000),
+            ..Default::default()
+        };
+        for policy in [hash(0xcc), hash(0x22), hash(0x33)] {
+            let asset = AssetName(b"T".to_vec());
+            body.mint
+                .entry(policy)
+                .or_default()
+                .insert(asset.clone(), 1);
+            body.outputs[0]
+                .value
+                .multi_asset
+                .entry(policy)
+                .or_default()
+                .insert(asset, 1);
+        }
+        let tx = minimal_tx(body);
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+
+        let errors =
+            dugite_ledger::validation::validate_transaction(&tx, &utxo, &params, 100, 300, None)
+                .expect_err("no script is provided");
+        let rejection = rejection_from_validation_errors(errors, &tx, &utxo, 10);
+        let bytes = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+            &rejection, 6,
+        );
+        // [[6, [[1, [3, {0x22.., 0x33.., 0xcc..}]]]]]
+        let expected = format!(
+            "8182068182018203d9010283581c{}581c{}581c{}",
+            "22".repeat(28),
+            "33".repeat(28),
+            "cc".repeat(28),
         );
         assert_eq!(hex::encode(bytes), expected, "{rejection:?}");
     }
@@ -3696,10 +3772,10 @@ mod tests {
         ];
         let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
         assert_eq!(mapped.len(), 1, "{mapped:?}");
-        assert!(matches!(
-            &mapped[0],
-            TxValidationError::MissingScriptWitnessesUTXOW { script_hashes } if script_hashes.len() == 3
-        ));
+        let TxValidationError::MissingScriptWitnessesUTXOW { script_hashes } = &mapped[0] else {
+            panic!("expected MissingScriptWitnessesUTXOW, got {:?}", mapped[0]);
+        };
+        assert_eq!(*script_hashes, ["aa", "bb"].map(|h| h.repeat(28)));
     }
 
     /// `getConwayScriptsNeeded` lists spending, withdrawing, certifying, minting, voting,

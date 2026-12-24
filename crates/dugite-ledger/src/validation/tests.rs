@@ -791,9 +791,9 @@ mod tests {
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::InvalidMint)));
+        assert!(errors.iter().any(
+            |e| matches!(e, ValidationError::MissingScriptWitness(h) if *h == policy.to_hex())
+        ));
     }
 
     // ---------------------------------------------------------------------------
@@ -1735,7 +1735,7 @@ mod tests {
             .insert(asset, 10);
         let params = ProtocolParameters::mainnet_defaults();
         // The reference script SATISFIES the policy-presence check (no
-        // `InvalidMint` / missing-script error), but it is a native script that
+        // missing-script error), but it is a native script that
         // must still be EVALUATED: `ScriptPubkey` of a key that never signed
         // fails, so Haskell answers `ScriptWitnessNotValidatingUTXOW {h}`. This
         // test used to assert `is_ok()`, which pinned a false accept.
@@ -1753,7 +1753,7 @@ mod tests {
     //
     // Haskell's `scriptsProvided` collects script_refs from BOTH spending inputs
     // and reference inputs.  Our original Rule 3c and collect_available_script_hashes
-    // only scanned reference_inputs, causing false InvalidMint rejections.
+    // only scanned reference_inputs, causing false missing-script rejections.
     // ---------------------------------------------------------------------------
 
     #[test]
@@ -1812,7 +1812,7 @@ mod tests {
     #[test]
     fn test_minting_policy_spending_input_script_ref_wrong_hash_fails() {
         // Script_ref on the spending input does NOT match the minting policy hash.
-        // Should still fail with InvalidMint.
+        // The policy is still a missing script.
         let native_script = NativeScript::ScriptAll(vec![]);
         let wrong_policy = Hash28::from_bytes([0xde; 28]); // not the script's hash
 
@@ -1855,10 +1855,10 @@ mod tests {
         assert!(result.is_err());
         let errors = result.unwrap_err();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidMint)),
-            "Wrong script_ref hash should still produce InvalidMint: {errors:?}"
+            errors.iter().any(
+                |e| matches!(e, ValidationError::MissingScriptWitness(h) if *h == wrong_policy.to_hex())
+            ),
+            "a script_ref with another hash does not provide the policy: {errors:?}"
         );
     }
 
@@ -4361,9 +4361,9 @@ mod tests {
 
     /// Mirror of `test_within_block_ref_script_for_minting_resolution` but for
     /// the failure case: the minting policy is NOT available (script_ref not found
-    /// in any witness or reference input) → `InvalidMint` must be returned.
+    /// in any witness or reference input) → the policy is named as a missing script.
     #[test]
-    fn test_minting_without_available_script_fails_with_invalid_mint() {
+    fn test_minting_without_available_script_names_the_policy() {
         let mut utxo_set = UtxoSet::new();
 
         // Spending input — no script_ref.
@@ -4406,17 +4406,85 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
 
-        assert!(
-            result
-                .as_ref()
-                .err()
-                .map(|errs| errs
-                    .iter()
-                    .any(|e| matches!(e, ValidationError::InvalidMint)))
-                .unwrap_or(false),
-            "Minting without any matching script must produce InvalidMint; result: {:?}",
-            result
+        let errors = result.expect_err("no script for the policy");
+        assert_eq!(missing_scripts(&errors), [phantom_policy], "{errors:?}");
+    }
+
+    /// The script hashes reported as missing, in report order.
+    fn missing_scripts(errors: &[ValidationError]) -> Vec<Hash28> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::MissingScriptWitness(h) => Some(Hash28::from_hex(h).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every minting policy without a script is reported, not only the first, next to a
+    /// script-locked input's; a policy whose script the transaction provides (from Babbage on by
+    /// a reference input, before that in the witness set) is not. The same in each era with
+    /// minting: `getMaryScriptsNeeded`, `getMintingScriptsNeeded`.
+    #[test]
+    fn every_minting_policy_without_a_script_is_named() {
+        use dugite_primitives::address::EnterpriseAddress;
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::era::Era;
+        let script = NativeScript::ScriptAll(vec![]);
+        let provided = compute_script_ref_hash(&ScriptRef::native(script.clone()));
+        let (first, second, lock) = (
+            Hash28::from_bytes([0x01; 28]),
+            Hash28::from_bytes([0xFE; 28]),
+            Hash28::from_bytes([0x7A; 28]),
         );
+        for era in [
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+            Era::Dijkstra,
+        ] {
+            let (mut utxo_set, input) = make_simple_utxo_set();
+            let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+            tx.era = era;
+            for policy in [first, provided, second] {
+                tx.body
+                    .mint
+                    .entry(policy)
+                    .or_default()
+                    .insert(AssetName(b"T".to_vec()), 1);
+            }
+            let locked = TransactionInput {
+                transaction_id: Hash32::from_bytes([0x02; 32]),
+                index: 0,
+            };
+            let mut output = tx.body.outputs[0].clone();
+            output.address = Address::Enterprise(EnterpriseAddress {
+                network: dugite_primitives::network::NetworkId::Mainnet,
+                payment: Credential::Script(lock),
+            });
+            utxo_set.insert(locked.clone(), output);
+            tx.body.inputs.push(locked);
+            if era >= Era::Babbage {
+                let holder = TransactionInput {
+                    transaction_id: Hash32::from_bytes([0x03; 32]),
+                    index: 0,
+                };
+                let mut output = tx.body.outputs[0].clone();
+                output.script_ref = Some(ScriptRef::native(script.clone()));
+                utxo_set.insert(holder.clone(), output);
+                tx.body.reference_inputs.push(holder);
+            } else {
+                tx.witness_set.native_scripts.push(script.clone());
+            }
+
+            let params = ProtocolParameters::mainnet_defaults();
+            let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .expect_err("three scripts are missing");
+            let mut missing = missing_scripts(&errors);
+            missing.sort();
+            assert_eq!(missing, [first, lock, second], "{era:?}: {errors:?}");
+        }
     }
 
     /// Verify that `calculate_ref_script_size` correctly handles the non-distinct
@@ -20478,6 +20546,43 @@ mod tests {
                         "a needed sub-tx script is not extraneous: {ctx}"
                     );
                 }
+            }
+        }
+
+        /// A policy the top level mints under and a sub-transaction too is missing once; one
+        /// only the sub-transaction mints under is missing beside it. A sub-transaction's
+        /// native script provides the top level's policy as well
+        /// (`Dijkstra/Rules/Utxow.hs:241-277`, cardano-ledger 8af7a3a915).
+        #[test]
+        fn dijkstra_missing_minting_policies_are_one_set_over_all_levels() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let shared = hash_of(&script);
+            let sub_only = Hash28::from_bytes([0x5B; 28]);
+            for supplied in [false, true] {
+                let utxo = utxo_with_ref(&pubkey_script());
+                let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+                tx.era = dugite_primitives::era::Era::Dijkstra;
+                let mut sub = SubTransaction {
+                    tx_id: Hash32::from_bytes([0x6D; 32]),
+                    ..Default::default()
+                };
+                let one = BTreeMap::from([(AssetName(b"T".to_vec()), 1)]);
+                tx.body.mint.insert(shared, one.clone());
+                sub.mint.insert(shared, one.clone());
+                sub.mint.insert(sub_only, one);
+                if supplied {
+                    sub.witness_set.native_scripts.push(script.clone());
+                }
+                tx.body.sub_transactions.push(sub);
+                let errors = validate(&tx, &utxo);
+                let mut missing = missing_scripts(&errors);
+                missing.sort();
+                let mut want = vec![sub_only];
+                if !supplied {
+                    want.push(shared);
+                }
+                want.sort();
+                assert_eq!(missing, want, "supplied={supplied}: {errors:?}");
             }
         }
 

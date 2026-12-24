@@ -1181,7 +1181,6 @@ pub enum TxValidationError {
         input_side: i128,
         output_side: i128,
     },
-    InvalidMint,
     /// `ExUnitsTooBigUTxO` (Conway UTXO tag 14): the summed redeemer budget
     /// against `maxTxExUnits`.
     ExUnitsExceeded {

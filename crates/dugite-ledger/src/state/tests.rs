@@ -13082,7 +13082,7 @@ fn test_recompute_does_not_produce_mark_eq_set_eq_go_on_load() {
 //
 // These tests verify the sequential apply order in `apply_block` is
 // correct and that the Rule 9 (ReferenceInputNotFound) and Rule 3c
-// (InvalidMint / minting policy script check) both see within-block
+// (minting policy script check) both see within-block
 // UTxO outputs as they should.
 
 /// tx1 creates an output; tx2 spends it in the same block.
@@ -13311,7 +13311,7 @@ fn test_within_block_reference_input_visible() {
 ///
 /// In `ApplyOnly` mode the block applies successfully.
 /// In `ValidateAll` mode the Phase-1 check must NOT raise
-/// `ReferenceInputNotFound` or `InvalidMint` for the within-block reference
+/// `BadInputsUTxO` or a missing script witness for the within-block reference
 /// input (other validation failures are acceptable because the test tx is
 /// intentionally simplified — no proper witnesses, fees, etc.).
 #[test]
@@ -13469,7 +13469,7 @@ fn test_within_block_ref_script_minting_policy_visible() {
             "within-block reference input must be found during ValidateAll; got: {errors}"
         );
         assert!(
-            !errors.contains("InvalidMint"),
+            !errors.contains("Missing script witness"),
             "minting policy must be resolved from within-block reference input; got: {errors}"
         );
     }
