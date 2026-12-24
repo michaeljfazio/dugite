@@ -21,7 +21,7 @@ flowchart TD
 Key design decisions:
 
 - **Arc-wrapped collections** — Large mutable fields (`delegations`, `pool_params`, `reward_accounts`, `governance`) are wrapped in `Arc` for copy-on-write semantics. Cloning `LedgerState` bumps reference counts; mutations via `Arc::make_mut()` only copy when shared.
-- **On-disk UTxO** — The UTxO set lives in an LSM tree (`dugite-lsm`) rather than in memory, matching Haskell's UTxO-HD architecture. At mainnet scale (~20M UTxOs), this avoids multi-gigabyte memory pressure.
+- **On-disk UTxO** — The UTxO set lives in an LSM tree (`dugite-lsm`) rather than in memory, matching Haskell's UTxO-HD architecture. At mainnet scale (10.7 million unspent outputs in December 2026), this avoids multi-gigabyte memory pressure.
 - **Exact rational arithmetic** — Reward calculations use `Rat` (backed by `num_bigint::BigInt`) for lossless intermediate computation, with a single floor operation at the end matching Haskell's `rationalToCoinViaFloor`.
 
 ## Block Application Pipeline

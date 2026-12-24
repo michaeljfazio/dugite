@@ -63,7 +63,7 @@ dugite-node run [OPTIONS]
 | `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain), every snapshot newer than it, two at the ImmutableDB tip for a chain switch at the start, and two a chunk (10k slots) below that tip for a start that finds damage in the last chunk. This is a minimum, not a cap: the count follows k (about 15 ledger snapshots on mainnet at nominal density; restarts, epoch-boundary and shutdown snapshots and low density add to it), not this flag |
 | `--storage-profile` | `high-memory` | Storage profile: `ultra-memory` (32GB), `high-memory` (16GB), `low-memory` (8GB), or `minimal` (4GB) |
 | `--immutable-index-type` | | Override block index type: `in-memory` or `mmap` |
-| `--utxo-backend` | | Override UTxO backend: `in-memory` or `lsm` |
+| `--utxo-backend` | | Override UTxO backend: `in-memory` or `lsm` (the default of every profile). `in-memory` holds the whole UTxO set in memory and is not for mainnet, see [Memory](../running/mithril.md#memory) |
 | `--utxo-memtable-size-mb` | | Override LSM memtable size in MB |
 | `--utxo-block-cache-size-mb` | | Override LSM block cache size in MB |
 | `--utxo-bloom-filter-bits` | | Override LSM bloom filter bits per key |

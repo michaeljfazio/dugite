@@ -695,7 +695,8 @@ Monitor disk usage and ensure adequate free space.
 ### Out of memory
 
 Dugite's memory usage depends on:
-- UTxO set size (the largest memory consumer)
+- UTxO store: its memtable and block cache, set by the [storage profile](../architecture/storage.md#storage-profiles). With `--utxo-backend in-memory` it is the whole UTxO set
+- Ledger state (accounts, pools, DReps and the stake snapshots), which grows with the network
 - Number of connected peers
 - VolatileDB (the newest k blocks in memory, 2,160 on mainnet, or more with `DUGITE_VOLATILE_RETAIN`, and the blocks of forks from the same slots)
 

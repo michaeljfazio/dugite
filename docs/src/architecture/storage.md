@@ -144,6 +144,9 @@ dugite-lsm is configured via storage profiles that maximize available system mem
 | `low-memory` | 8GB | 512MB | 4GB | ~7GB |
 | `minimal` | 4GB | 256MB | 1.5GB | ~3GB |
 
+The expected RSS is an estimate. For what has been measured, and for mainnet, see
+[Memory](../running/mithril.md#memory).
+
 All profiles use 10 bits per key bloom filters and hybrid compaction (tiered L0, leveled L1+).
 
 ### DiffSeq (Rollback Support)

@@ -233,9 +233,41 @@ What these figures are:
 - The download and the unpacking by `mithril-import` were not part of it either.
 - The UTxO set grows and shrinks with the chain, and the memory with it.
 
-The other storage profiles and the in-memory UTxO backend have not been measured with this
-import. The release notes of cardano-node 11.2.4 name 8 GB of RAM for a node with its `OnDisk`
-backend ("pending confirmation"). Dugite does not reach that yet: both steps above need more.
+A full node has been measured on preprod: the first start from a Mithril snapshot with 4,645,739
+unspent outputs and 5.5 million blocks, on to the tip of the network, and two later starts.
+
+| Start | Highest footprint | Highest resident memory | Duration of the run |
+|---|---|---|---|
+| Import of the ledger state, start and sync to the tip | 4.21 GiB | 7.91 GiB | 32 minutes |
+| A later start, after a clean stop | 3.87 GiB | 5.37 GiB | 11 minutes |
+| A later start, after `kill -9` | 3.94 GiB | 6.10 GiB | 11 minutes |
+
+One run each, on the same system and with the default profile, and with debug logging for three
+modules. The resident memory includes the pages of files that the system keeps in memory for the
+process. The footprint does not. The highest footprint came in the first minute. Longer runs have
+not been measured, and the block cache of the UTxO store can grow up to the size that the profile
+gives it (8 GB by default).
+
+**The in-memory UTxO backend** (`--utxo-backend in-memory`) keeps the whole UTxO set in the memory of
+the process, so the memory grows with the set. The default store has the set on disk, and holds only
+its memtable and its block cache in memory. The in-memory backend also writes the UTxO set into every
+ledger snapshot, and reads it from there at each start. It has not been measured with this import.
+The node warns at each start with it, and advises against it for mainnet.
+
+What follows for the choice of a machine:
+
+- **Mainnet:** 8 GB are not enough with the default profile: the ledger state and the UTxO store
+  alone needed 9.19 GiB. The default profile is made for 16 GB of free memory, and whether that is
+  enough for a full mainnet node has not been measured. Plan for 24 to 32 GiB, the limit that
+  [Kubernetes Deployment](./kubernetes.md#resources) names for the bulk sync.
+- **Preprod:** the runs above stayed well below the 16 GB that the default profile is made for.
+- **A smaller [storage profile](../architecture/storage.md#storage-profiles)** makes only the
+  memtable and the block cache smaller, not the ledger state. The smaller profiles have not been
+  measured with this import.
+
+The release notes of cardano-node 11.2.4 name 8 GB of RAM for a node with its `OnDisk` backend
+("pending confirmation"). Dugite does not reach that yet on mainnet: both steps of the first table
+need more.
 
 ## Disk Space Requirements
 
