@@ -71,7 +71,7 @@ pub use rewards::Rat;
 pub(crate) use rewards::{apply_negative_rewards, apply_reserves_delta};
 pub use snapshot::{
     check_snapshot_backend_match, infer_backend_from_snapshot, save_progress, BackendCheckResult,
-    SnapshotBackend, SnapshotMeta,
+    Sidecar, SnapshotBackend, SnapshotMeta,
 };
 pub use snapshot_format::LedgerStateSnapshot;
 pub use substates::{CertSubState, ConsensusSubState, EpochSubState, GovSubState, UtxoSubState};
@@ -4776,6 +4776,12 @@ pub enum LedgerError {
     /// content.
     #[error(transparent)]
     UnreadableSnapshot(#[from] UnreadableStoreSnapshot),
+    /// A ledger snapshot file is not what a node wrote.
+    #[error("the ledger snapshot {} is damaged: {what}", path.display())]
+    DamagedSnapshot {
+        path: std::path::PathBuf,
+        what: String,
+    },
     #[error("Invalid protocol parameter: {0}")]
     InvalidProtocolParam(String),
     /// The `is_valid` tag of a block transaction contradicts the Plutus

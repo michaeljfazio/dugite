@@ -199,51 +199,306 @@ async fn the_newest_k_deep_snapshot_is_the_start_point_in_memory() {
     newest_k_deep_snapshot_is_the_start_point(in_memory()).await;
 }
 
-/// Beside the sidecar of another file, which names another tip and the other backend, a
-/// snapshot is still the start point: its own content says what it is. The pruner loads
-/// nothing. With a store it knows the tip from the store snapshot; without one it does
-/// not, and keeps the older snapshot as well.
-async fn a_snapshot_beside_a_foreign_sidecar_is_used(storage: dugite_storage::StorageConfig) {
-    use dugite_ledger::{SnapshotBackend, SnapshotMeta};
+/// The ledger file of the snapshot at `slot`.
+fn ledger_file_at(dir: &std::path::Path, slot: u64) -> std::path::PathBuf {
+    ledger_files_at(dir, slot)
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "bin"))
+        .expect("the ledger file")
+}
+
+/// Whether anything of the snapshot at `slot` is left: its ledger file, the sidecar, or its
+/// UTxO store snapshot.
+fn anything_left_of(dir: &std::path::Path, slot: u64) -> bool {
+    !ledger_files_at(dir, slot).is_empty() || store_snapshot_dir(dir, slot).exists()
+}
+
+/// Beside the sidecar of another file a snapshot is damaged. The start deletes it and goes
+/// on from the older one, and the pruner, which deletes nothing for damage, does not count
+/// on it. (cardano-node: the checksum in `meta` is not that of the state,
+/// `ReadSnapshotDataCorruption`, ouroboros-consensus 5.5.0.0 `LedgerDB/V2/LSM.hs` L584-588,
+/// and `LedgerDB/API.hs` L636-639 deletes the snapshot.)
+async fn a_snapshot_beside_a_foreign_sidecar_is_deleted(storage: dugite_storage::StorageConfig) {
+    use dugite_ledger::SnapshotMeta;
     let (c, a, b) = two_deep_snapshots(&storage).await;
     assert_eq!(c.h.node.snapshots_to_keep().await.unwrap().floor, b.0);
     let folder = db(c.h.dir.path());
-    let file = super::start_point::ledger_snapshot_files(&folder)
-        .into_iter()
-        .find(|f| f.slot == Some(b.0))
-        .expect("control");
-    let lsm = storage.utxo.backend == dugite_storage::UtxoBackend::Lsm;
-    let other = if lsm {
-        SnapshotBackend::DugiteMem
-    } else {
-        SnapshotBackend::DugiteLsm
-    };
-    let mut foreign = SnapshotMeta::load(&file.path).expect("sidecar");
-    assert_ne!(foreign.backend, other.as_tag(), "control");
-    foreign.backend = other.as_tag().into();
-    foreign.tip_hash = Some("00".repeat(32));
+    let file = ledger_file_at(c.h.dir.path(), b.0);
+    let mut foreign = SnapshotMeta::load(&file).expect("sidecar");
     foreign.state_checksum = "a5".repeat(32);
-    foreign.write_atomic(&file.path).expect("write");
+    foreign.write_atomic(&file).expect("write");
 
     let keep = c.h.node.snapshots_to_keep().await.expect("a start point");
-    assert_eq!(keep.floor, if lsm { b.0 } else { a.0 });
+    assert_eq!(keep.floor, a.0);
     super::start_point::prune_snapshots(&folder, Some(&keep), 0);
-    assert!(file.path.exists());
+    assert!(file.exists());
     let crash = c.crash().await;
+    relink_latest(crash.path(), b.0);
     let (tip, _) = start(crash.path(), &storage).await;
-    assert_eq!(tip, point(b));
-    // The start has not made that sidecar look right.
-    let left = SnapshotMeta::load(&db(crash.path()).join(file.path.file_name().unwrap()));
-    assert_eq!(left.expect("sidecar").tip_hash, foreign.tip_hash);
+    assert_eq!(tip, point(a));
+    assert!(!anything_left_of(crash.path(), b.0));
+    assert!(!db(crash.path())
+        .join(super::start_point::LATEST_SNAPSHOT)
+        .exists());
+    assert!(anything_left_of(crash.path(), a.0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_snapshot_beside_a_foreign_sidecar_is_used_lsm() {
-    a_snapshot_beside_a_foreign_sidecar_is_used(lsm_storage()).await;
+async fn a_snapshot_beside_a_foreign_sidecar_is_deleted_lsm() {
+    a_snapshot_beside_a_foreign_sidecar_is_deleted(lsm_storage()).await;
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn a_snapshot_beside_a_foreign_sidecar_is_used_in_memory() {
-    a_snapshot_beside_a_foreign_sidecar_is_used(in_memory()).await;
+async fn a_snapshot_beside_a_foreign_sidecar_is_deleted_in_memory() {
+    a_snapshot_beside_a_foreign_sidecar_is_deleted(in_memory()).await;
+}
+
+/// Whatever the damage to the newest ledger state or its sidecar, the start deletes that
+/// snapshot, and its state is the one of a start that never had it. A second start is the
+/// same.
+async fn a_damaged_newest_snapshot_is_deleted(storage: dugite_storage::StorageConfig) {
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let whole = c.crash().await;
+    let copy = || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        copy_crash_image(whole.path(), dir.path());
+        // The copy has broken the link.
+        relink_latest(dir.path(), b.0);
+        dir
+    };
+    let state = |dir: std::path::PathBuf| {
+        let storage = storage.clone();
+        async move {
+            let node = build_node(&dir, storage);
+            let state = {
+                let ls = node.ledger_state.read().await;
+                let saved = tempfile::tempdir().expect("tempdir");
+                let file = saved.path().join("state.bin");
+                ls.save_snapshot(&file).expect("save");
+                (ls.tip.point.clone(), std::fs::read(file).expect("read"))
+            };
+            close_node(node).await;
+            state
+        }
+    };
+    let without = copy();
+    for file in ledger_files_at(without.path(), b.0) {
+        std::fs::remove_file(file).expect("remove");
+    }
+    let latest = db(without.path()).join(super::start_point::LATEST_SNAPSHOT);
+    std::fs::remove_file(&latest).expect("remove");
+    let expected = state(without.path().to_path_buf()).await;
+    assert_eq!(expected.0, point(a), "control");
+
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 8] = [
+        ("bin", |f| f.truncate(f.len() / 2)),
+        ("bin", |f| f.truncate(20)),
+        ("bin", |f| f.clear()),
+        ("bin", |f| f.fill(0)),
+        ("bin", |f| *f.last_mut().expect("not empty") ^= 1),
+        ("bin", |f| f[5] ^= 1),
+        ("json", |f| f.truncate(f.len() / 2)),
+        ("json", |f| f.fill(0)),
+    ];
+    for (n, (kind, damage)) in damages.into_iter().enumerate() {
+        let dir = copy();
+        let file = ledger_files_at(dir.path(), b.0)
+            .into_iter()
+            .find(|p| p.extension().is_some_and(|e| e == kind))
+            .expect("the file");
+        let mut bytes = std::fs::read(&file).expect("read");
+        damage(&mut bytes);
+        // In place: `ledger-snapshot.bin` is the same file.
+        std::fs::write(&file, bytes).expect("write");
+        for start in 1..=2 {
+            let found = state(dir.path().to_path_buf()).await;
+            assert_eq!(found.0, expected.0, "damage {n}, start {start}");
+            assert!(
+                found.1 == expected.1,
+                "damage {n}, start {start}: the state"
+            );
+            assert!(!anything_left_of(dir.path(), b.0), "damage {n}");
+            assert!(anything_left_of(dir.path(), a.0), "damage {n}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_newest_snapshot_is_deleted_lsm() {
+    a_damaged_newest_snapshot_is_deleted(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_newest_snapshot_is_deleted_in_memory() {
+    a_damaged_newest_snapshot_is_deleted(in_memory()).await;
+}
+
+/// A snapshot in the format of another version is never damaged, whatever its sidecar: it is
+/// kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_of_another_version_is_not_damaged() {
+    let storage = lsm_storage();
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let whole = c.crash().await;
+    for step in [-1i8, 1] {
+        for (n, damage) in ["cut", "foreign"].into_iter().enumerate() {
+            let crash = tempfile::tempdir().expect("tempdir");
+            copy_crash_image(whole.path(), crash.path());
+            let file = ledger_file_at(crash.path(), b.0);
+            let mut sidecar = dugite_ledger::SnapshotMeta::load(&file).expect("sidecar");
+            sidecar.state_checksum = "a5".repeat(32);
+            sidecar.write_atomic(&file).expect("write");
+            if n == 0 {
+                let path = dugite_ledger::SnapshotMeta::sidecar_path(&file);
+                std::fs::write(path, "{").expect("write");
+            }
+            let mut bytes = std::fs::read(&file).expect("read");
+            bytes[4] = bytes[4].wrapping_add_signed(step);
+            std::fs::write(&file, &bytes).expect("write");
+            let (tip, _) = start(crash.path(), &storage).await;
+            assert_eq!(tip, point(a), "{damage}");
+            assert!(std::fs::read(&file).expect("kept") == bytes, "{damage}");
+        }
+    }
+}
+
+/// A damaged snapshot older than the one the start uses is not looked at, and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_older_snapshot_stays() {
+    let storage = lsm_storage();
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&ledger_file_at(crash.path(), a.0));
+    std::fs::write(&sidecar, "{").expect("write");
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(b));
+    assert_eq!(ledger_files_at(crash.path(), a.0).len(), 2);
+    assert!(store_snapshot_dir(crash.path(), a.0).exists());
+}
+
+/// A snapshot without a sidecar was not saved to the end: passed over, and kept.
+/// (cardano-node: `MetadataFileDoesNotExist`, ouroboros-consensus 5.5.0.0
+/// `LedgerDB/API.hs` L618-620.)
+async fn a_snapshot_without_a_sidecar_is_passed_over_and_kept(
+    storage: dugite_storage::StorageConfig,
+) {
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    let file = ledger_file_at(crash.path(), b.0);
+    // As a save that was not finished leaves it: `ledger-snapshot.bin` is linked last.
+    let latest = db(crash.path()).join(super::start_point::LATEST_SNAPSHOT);
+    for gone in [&file, &latest] {
+        std::fs::remove_file(dugite_ledger::SnapshotMeta::sidecar_path(gone)).expect("remove");
+    }
+    std::fs::remove_file(&latest).expect("remove");
+    let before = std::fs::read(&file).expect("read");
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(a));
+    assert!(std::fs::read(&file).expect("still there") == before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_without_a_sidecar_is_passed_over_and_kept_lsm() {
+    a_snapshot_without_a_sidecar_is_passed_over_and_kept(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_without_a_sidecar_is_passed_over_and_kept_in_memory() {
+    a_snapshot_without_a_sidecar_is_passed_over_and_kept(in_memory()).await;
+}
+
+/// Damaged metadata of a UTxO store snapshot stops each start that would use it, deletes
+/// nothing, and the message says how to go on from the older snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_store_snapshot_of_the_start_point_stops_every_start() {
+    let storage = lsm_storage();
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    relink_latest(crash.path(), b.0);
+    let meta = store_snapshot_dir(crash.path(), b.0).join("metadata.bin");
+    let mut bytes = std::fs::read(&meta).expect("read");
+    bytes[3] ^= 1;
+    std::fs::write(&meta, bytes).expect("write");
+    for _ in 0..2 {
+        let msg = super::era_tag_tests::try_build_node(crash.path(), storage.clone())
+            .err()
+            .expect("the start stops")
+            .to_string();
+        assert!(msg.contains(&meta.display().to_string()), "{msg}");
+        assert!(msg.contains("checksum mismatch"), "{msg}");
+        assert!(msg.contains("`ledger-snapshot.bin`"), "{msg}");
+        assert_eq!(ledger_files_at(crash.path(), b.0).len(), 2);
+        assert!(meta.exists());
+    }
+    // What the message says.
+    let latest = db(crash.path()).join(super::start_point::LATEST_SNAPSHOT);
+    let mut move_away = ledger_files_at(crash.path(), b.0);
+    move_away.push(dugite_ledger::SnapshotMeta::sidecar_path(&latest));
+    move_away.push(latest);
+    for file in move_away {
+        std::fs::remove_file(file).expect("move away");
+    }
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(a));
+}
+
+/// With a state that does not decode either, the snapshot is deleted as any other damaged
+/// one: cardano-node decodes the state before it opens the tables. One that decodes and
+/// only fails its checksum stops the start: there the tables come before the checksum
+/// (ouroboros-consensus 5.5.0.0 `LedgerDB/V2/LSM.hs` L567-588).
+#[tokio::test(flavor = "multi_thread")]
+async fn with_damaged_store_metadata_the_state_decides() {
+    let storage = lsm_storage();
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let whole = c.crash().await;
+    for (decodes, foreign) in [(false, false), (true, false), (true, true)] {
+        let crash = tempfile::tempdir().expect("tempdir");
+        copy_crash_image(whole.path(), crash.path());
+        let meta = store_snapshot_dir(crash.path(), b.0).join("metadata.bin");
+        std::fs::write(&meta, "").expect("write");
+        let file = ledger_file_at(crash.path(), b.0);
+        let mut bytes = std::fs::read(&file).expect("read");
+        if foreign {
+            let mut sidecar = dugite_ledger::SnapshotMeta::load(&file).expect("sidecar");
+            sidecar.state_checksum = "a5".repeat(32);
+            sidecar.write_atomic(&file).expect("write");
+        } else if decodes {
+            // The checksum in the header, and with it the one in the sidecar.
+            bytes[5] ^= 1;
+            let mut sidecar = dugite_ledger::SnapshotMeta::load(&file).expect("sidecar");
+            let digit = u8::from_str_radix(&sidecar.state_checksum[..2], 16).expect("hex") ^ 1;
+            sidecar
+                .state_checksum
+                .replace_range(..2, &format!("{digit:02x}"));
+            sidecar.write_atomic(&file).expect("write");
+        } else {
+            bytes.truncate(bytes.len() / 2);
+        }
+        std::fs::write(&file, bytes).expect("write");
+        relink_latest(crash.path(), b.0);
+        if decodes {
+            let stopped = super::era_tag_tests::try_build_node(crash.path(), storage.clone());
+            assert!(stopped.is_err());
+            assert_eq!(ledger_files_at(crash.path(), b.0).len(), 2);
+            assert!(meta.exists());
+        } else {
+            let (tip, _) = start(crash.path(), &storage).await;
+            assert_eq!(tip, point(a));
+            assert!(!anything_left_of(crash.path(), b.0));
+        }
+    }
+}
+
+/// Of a snapshot that is not deep enough to start from it stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_store_snapshot_above_the_start_point_stops_nothing() {
+    let storage = lsm_storage();
+    let (mut c, _a, b) = two_deep_snapshots(&storage).await;
+    let shallow = c.snapshot().await;
+    let crash = c.crash().await;
+    let meta = store_snapshot_dir(crash.path(), shallow.0).join("metadata.bin");
+    std::fs::write(&meta, "").expect("write");
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(b));
+    assert_eq!(ledger_files_at(crash.path(), shallow.0).len(), 2);
 }
 
 /// An older snapshot, or an unlinked `ledger-snapshot.bin`, that cannot be read does not

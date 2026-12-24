@@ -89,7 +89,7 @@ impl SnapshotBackend {
 /// Written atomically (tmp + rename) after every successful `.bin` write, and
 /// one that was there is removed before it. So a crash between the two leaves a
 /// `.bin` without a sidecar, never with that of another file, and the next start
-/// falls through to [`infer_backend_from_snapshot`].
+/// passes it over ([`SnapshotMeta::examine`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     /// Backend tag — must match the running node's configured backend.
@@ -111,7 +111,90 @@ pub struct SnapshotMeta {
     pub tip_hash: Option<String>,
 }
 
+/// What a start finds beside a ledger snapshot ([`SnapshotMeta::examine`]).
+#[derive(Debug, Clone)]
+pub enum Sidecar {
+    /// There is none.
+    Missing,
+    /// It was written for the snapshot.
+    Own(SnapshotMeta),
+    /// The two do not belong together, or the sidecar does not parse: one of them is
+    /// not what was written. The reason.
+    Damaged(String),
+    /// Whole, but it names another checksum than the snapshot's header. The reason.
+    Foreign(String),
+    /// Not this snapshot's or not whole, and the snapshot has the format of another
+    /// version: that is never damage.
+    OtherVersion,
+}
+
 impl SnapshotMeta {
+    /// The sidecar of `bin_path` as cardano-node judges the `meta` of a snapshot
+    /// (ouroboros-consensus 5.5.0.0, `LedgerDB/Snapshots.hs` L357-371 and
+    /// `LedgerDB/V2/LSM.hs` L584-588): no sidecar is one case, a bad one or another
+    /// checksum the other. The snapshot's own bytes are compared with its header by
+    /// [`LedgerState::load_snapshot`]. An error is a failed read of the sidecar. When the
+    /// header cannot be read the sidecar counts, and whoever loads the file meets the
+    /// error.
+    pub fn examine(bin_path: &Path) -> Result<Sidecar, UnreadableStoreSnapshot> {
+        let meta_path = Self::sidecar_path(bin_path);
+        let raw = match std::fs::read(&meta_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Sidecar::Missing),
+            Err(e) => return Err(UnreadableStoreSnapshot::new(&meta_path, &e)),
+        };
+        let meta: SnapshotMeta = match serde_json::from_slice(&raw) {
+            Ok(meta) => meta,
+            // Before anything counts as damage.
+            Err(_) if has_other_version(bin_path)? => return Ok(Sidecar::OtherVersion),
+            Err(e) => {
+                return Ok(Sidecar::Damaged(format!(
+                    "its sidecar {} does not parse: {e}",
+                    meta_path.display()
+                )))
+            }
+        };
+        Ok(match header_checksum(bin_path) {
+            Ok(Some(found)) if found != meta.state_checksum && has_other_version(bin_path)? => {
+                Sidecar::OtherVersion
+            }
+            Ok(Some(found)) if found != meta.state_checksum => Sidecar::Foreign(format!(
+                "its sidecar {} names another checksum: expected {}, found {found}",
+                meta_path.display(),
+                meta.state_checksum
+            )),
+            Ok(None) => Sidecar::Damaged("it is too short, or has no DUGT header".into()),
+            Ok(Some(_)) | Err(_) => Sidecar::Own(meta),
+        })
+    }
+
+    /// The sidecar for the snapshot at `bin_path`, which `state` was loaded from. One that
+    /// holds no UTxOs is taken for one that keeps them in the store, as a node with
+    /// UTxOs in memory must not start without any.
+    pub fn of_loaded(
+        bin_path: &Path,
+        state: &LedgerState,
+    ) -> Result<SnapshotMeta, UnreadableStoreSnapshot> {
+        let state_checksum = header_checksum(bin_path)?.ok_or_else(|| {
+            let e = std::io::Error::other("the file changed while it was read");
+            UnreadableStoreSnapshot::new(bin_path, &e)
+        })?;
+        let backend = if state.utxo.utxo_set.is_empty() {
+            SnapshotBackend::DugiteLsm
+        } else {
+            SnapshotBackend::DugiteMem
+        };
+        Ok(SnapshotMeta {
+            backend: backend.as_tag().to_string(),
+            snapshot_version: LedgerState::SNAPSHOT_VERSION,
+            slot: state.tip.point.slot().map(|s| s.0).unwrap_or(0),
+            epoch: state.epoch.0,
+            utxo_count: state.utxo.utxo_set.len() as u64,
+            state_checksum,
+            tip_hash: state.tip.point.hash().map(|h| h.to_hex()),
+        })
+    }
+
     /// Derive the sidecar path for a given snapshot `.bin` path.
     ///
     /// `ledger-snapshot-epoch5-slot12345.bin` → `ledger-snapshot-epoch5-slot12345.meta.json`
@@ -124,7 +207,8 @@ impl SnapshotMeta {
     /// Write `self` atomically as the sidecar next to `bin_path`.
     ///
     /// Uses a `.meta.json.tmp` staging file + rename for crash-safety.  A
-    /// partial write never replaces an existing consistent sidecar.
+    /// partial write never replaces an existing consistent sidecar, not even after a
+    /// power loss: a start deletes a snapshot whose sidecar does not parse.
     pub fn write_atomic(&self, bin_path: &Path) -> std::io::Result<()> {
         let meta_path = Self::sidecar_path(bin_path);
         let tmp_path = {
@@ -135,14 +219,19 @@ impl SnapshotMeta {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(&tmp_path, json.as_bytes())?;
-        std::fs::rename(&tmp_path, &meta_path)
+        durable::rename(&tmp_path, &meta_path)
     }
 
     /// Remove the sidecar of `bin_path`, if there is one.
     pub fn remove(bin_path: &Path) -> std::io::Result<()> {
-        match std::fs::remove_file(Self::sidecar_path(bin_path)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        let sidecar = Self::sidecar_path(bin_path);
+        match std::fs::remove_file(&sidecar) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(()) => {
+                durable::note("remove", &sidecar);
+                Ok(())
+            }
         }
     }
 
@@ -150,18 +239,7 @@ impl SnapshotMeta {
     /// the checksum in the file's header is the one it names. Reads the header only.
     /// A file without the `DUGT` header is described by none.
     pub fn describes(&self, bin_path: &Path) -> Result<bool, UnreadableStoreSnapshot> {
-        let mut header = [0u8; 37];
-        let read = std::fs::File::open(bin_path)
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
-        match read {
-            Ok(()) if &header[..4] == b"DUGT" => {}
-            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
-                return Err(UnreadableStoreSnapshot::new(bin_path, &e));
-            }
-            _ => return Ok(false),
-        }
-        let checksum: String = header[5..].iter().map(|b| format!("{b:02x}")).collect();
-        Ok(self.state_checksum == checksum)
+        Ok(header_checksum(bin_path)?.is_some_and(|checksum| self.state_checksum == checksum))
     }
 
     /// [`Self::read`], where a sidecar written for another file is `None`: nothing in
@@ -211,6 +289,37 @@ impl SnapshotMeta {
     }
 }
 
+/// The checksum in the header of the snapshot at `bin_path`; `None` without a whole
+/// header.
+fn header_checksum(bin_path: &Path) -> Result<Option<String>, UnreadableStoreSnapshot> {
+    let mut header = [0u8; 37];
+    let read = std::fs::File::open(bin_path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
+    match read {
+        Ok(()) if &header[..4] == b"DUGT" => Ok(Some(hex(&header[5..]))),
+        Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+            Err(UnreadableStoreSnapshot::new(bin_path, &e))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether the file at `bin_path` is a snapshot in the format of another version.
+fn has_other_version(bin_path: &Path) -> Result<bool, UnreadableStoreSnapshot> {
+    let mut start = [0u8; 5];
+    match std::fs::File::open(bin_path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+    {
+        Ok(()) => Ok(&start[..4] == b"DUGT" && start[4] != LedgerState::SNAPSHOT_VERSION),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(UnreadableStoreSnapshot::new(bin_path, &e)),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // ─── Infer backend from snapshot bytes (back-compat) ─────────────────────────
 
 /// Infer the backend from a loaded `LedgerState` and the adjacent filesystem.
@@ -234,6 +343,101 @@ pub fn infer_backend_from_snapshot(state: &LedgerState, db_path: &Path) -> Optio
     }
     // Empty utxo_set and no utxo-store: fresh ledger or unknown — cannot infer.
     None
+}
+
+/// Renames that a power loss cannot undo or leave with an empty file.
+mod durable {
+    use std::fs::File;
+    use std::path::Path;
+
+    #[cfg(test)]
+    thread_local! {
+        /// What was synced, removed or renamed on this thread, in order.
+        pub(super) static STEPS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// The error code every sync of a folder fails with on this thread.
+        pub(super) static FOLDER_SYNCS_FAIL: std::cell::Cell<Option<i32>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn note(_what: &str, _path: &Path) {
+        #[cfg(test)]
+        STEPS.with_borrow_mut(|steps| {
+            let name = _path.file_name().unwrap_or_default().to_string_lossy();
+            steps.push(format!("{_what} {name}"));
+        });
+    }
+
+    /// Sync `from`, rename it to `to`, and sync the folder.
+    pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+        let file = std::fs::OpenOptions::new().write(true).open(from)?;
+        dugite_lsm::fsync::sync_file(&file)?;
+        note("sync", from);
+        std::fs::rename(from, to)?;
+        note("rename to", to);
+        sync_parent(to)
+    }
+
+    /// Sync the folder `path` is in, if the file system can.
+    pub(super) fn sync_parent(path: &Path) -> std::io::Result<()> {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        dugite_lsm::fsync::sync_dir_by(dir, |dir, way| {
+            #[cfg(test)]
+            if let Some(code) = FOLDER_SYNCS_FAIL.get() {
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+            way.sync(dir)
+        })?;
+        note("sync the folder of", path);
+        Ok(())
+    }
+
+    /// A file that is synced each time another `piece` bytes are written to it.
+    ///
+    /// A stop gives the save up when no byte of it was written for some time
+    /// ([`super::save_progress`]). One sync of the whole file, 1.5 GB on mainnet, could
+    /// take longer than that on a slow disk, and every stop would lose its save.
+    pub(super) struct InPieces {
+        pub(super) file: File,
+        pub(super) piece: usize,
+        pub(super) not_synced: usize,
+    }
+
+    impl InPieces {
+        pub(super) fn new(file: File) -> Self {
+            Self {
+                file,
+                piece: 64 << 20,
+                not_synced: 0,
+            }
+        }
+    }
+
+    impl std::io::Write for InPieces {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.not_synced >= self.piece {
+                dugite_lsm::fsync::sync_file(&self.file)?;
+                note("sync", Path::new("a piece"));
+                self.not_synced = 0;
+            }
+            let n = self.file.write(bytes)?;
+            self.not_synced += n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl std::io::Seek for InPieces {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
 }
 
 // ─── Backend mismatch guard ───────────────────────────────────────────────────
@@ -940,6 +1144,7 @@ impl LedgerState {
 
         let file = std::fs::File::create(&tmp_path)
             .map_err(|e| LedgerError::EpochTransition(format!("Failed to create snapshot: {e}")))?;
+        let file = durable::InPieces::new(file);
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
 
         // Header: "DUGT" (4) + version (1) + blake2b placeholder (32).
@@ -994,17 +1199,23 @@ impl LedgerState {
         // A sidecar that is there describes another file: an older snapshot at this
         // slot, or one whose pruning was cut short. Gone first, it cannot be taken for
         // the new file's if we stop before that one is written.
-        SnapshotMeta::remove(path).map_err(|e| {
-            LedgerError::EpochTransition(format!("Failed to remove the old sidecar: {e}"))
-        })?;
-        std::fs::rename(&tmp_path, path)
+        // On the disk too, before the file it does not describe. Synced also when there
+        // is none now: its removal, by a pruning, may not have reached the disk.
+        SnapshotMeta::remove(path)
+            .and_then(|()| durable::sync_parent(path))
+            .map_err(|e| {
+                LedgerError::EpochTransition(format!("Failed to remove the old sidecar: {e}"))
+            })?;
+        // Synced before the sidecar is written, so that one always has its whole file.
+        // (cardano-node syncs neither: `LedgerDB/Snapshots.hs` L546-549, L401-412.)
+        durable::rename(&tmp_path, path)
             .map_err(|e| LedgerError::EpochTransition(format!("Failed to rename snapshot: {e}")))?;
 
         // Write the backend meta sidecar (mirrors Haskell's per-snapshot
         // `SnapshotMetadata` with its backend tag). Emitted AFTER the atomic
-        // `.bin` rename so a crash between the two leaves a consistent `.bin`
-        // that `load_snapshot` can still read — a missing sidecar is handled
-        // by the back-compat inference path in `check_snapshot_backend_match`.
+        // `.bin` rename: a crash between the two leaves a snapshot that is not
+        // complete, and the next start passes it over. (cardano-node writes `meta`
+        // last too: `LedgerDB/V2/LSM.hs` L463-473.)
         let state_checksum: String = checksum
             .as_bytes()
             .iter()
@@ -1019,15 +1230,9 @@ impl LedgerState {
             state_checksum,
             tip_hash: snapshot.tip.point.hash().map(|h| h.to_hex()),
         };
-        if let Err(e) = meta.write_atomic(path) {
-            // Non-fatal: the `.bin` is consistent on disk; a missing sidecar
-            // falls through to backend inference on load. Log loudly so the
-            // operator notices a half-written snapshot dir.
-            warn!(
-                path = %path.display(),
-                "Failed to write snapshot meta sidecar: {e}"
-            );
-        }
+        meta.write_atomic(path).map_err(|e| {
+            LedgerError::EpochTransition(format!("Failed to write the snapshot's sidecar: {e}"))
+        })?;
         Ok(total_bytes)
     }
 
@@ -1055,9 +1260,15 @@ impl LedgerState {
     /// Rejects snapshots larger than [`MAX_SNAPSHOT_SIZE`] to prevent OOM.
     ///
     /// The one format it reads is `DUGT` + version byte + 32-byte checksum + data, at the
-    /// current `SNAPSHOT_VERSION`. A file of another version is quarantined; one without that
-    /// header is left in place. Either way the result is an error.
+    /// current `SNAPSHOT_VERSION`. A file of another version is quarantined, which is an error.
+    /// One without that header, one that fails its checksum and one that does not decode
+    /// are [`LedgerError::DamagedSnapshot`]. This function leaves them in place; a start
+    /// deletes them.
     pub fn load_snapshot(path: &Path) -> Result<Self, LedgerError> {
+        let damaged = |what: String| LedgerError::DamagedSnapshot {
+            path: path.to_path_buf(),
+            what,
+        };
         let raw = std::fs::read(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 LedgerError::EpochTransition(format!("Failed to read snapshot: {e}"))
@@ -1079,11 +1290,7 @@ impl LedgerState {
         // No back-compat: any other shape or mismatched version is rejected
         // and quarantined so the caller can rebuild from ImmutableDB chunks.
         if raw.len() < 37 || &raw[..4] != b"DUGT" {
-            return Err(LedgerError::EpochTransition(
-                "Snapshot is missing the DUGT framing header — delete the \
-                 snapshot to re-sync from chain"
-                    .to_string(),
-            ));
+            return Err(damaged("it is too short, or has no DUGT header".into()));
         }
         let version = raw[4];
         if version != Self::SNAPSHOT_VERSION {
@@ -1103,9 +1310,11 @@ impl LedgerState {
         let payload = &raw[37..];
         let computed = dugite_primitives::hash::blake2b_256(payload);
         if computed.as_bytes() != stored_checksum {
-            return Err(LedgerError::EpochTransition(
-                "Snapshot checksum mismatch — file may be corrupted".to_string(),
-            ));
+            return Err(damaged(format!(
+                "checksum mismatch: expected {}, found {}",
+                hex(stored_checksum),
+                hex(computed.as_bytes())
+            )));
         }
         debug!(version, "Loading versioned snapshot");
         let data = payload;
@@ -1113,11 +1322,10 @@ impl LedgerState {
         // Defense-in-depth against malicious payloads that encode enormous
         // internal allocations: a byte-count limit plus clamped collection
         // pre-allocation (see `snapshot_format::decode_snapshot_payload`).
-        let snapshot = super::snapshot_format::decode_snapshot_payload(data).map_err(|e| {
-            LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
-        })?;
+        let snapshot = super::snapshot_format::decode_snapshot_payload(data)
+            .map_err(|e| damaged(format!("Failed to deserialize ledger state: {e}")))?;
         let mut state = LedgerState::from(snapshot);
-        check_active_slot_coefficients(&state)?;
+        check_active_slot_coefficients(&state).map_err(|e| damaged(e.to_string()))?;
         // A registered stake credential must hold a deposit entry; the refund
         // checks fail closed without one (see
         // `CertSubState::accounts_without_deposit`). Snapshots written after a
@@ -1179,6 +1387,31 @@ impl LedgerState {
             state.epoch.0,
         );
         Ok(state)
+    }
+
+    /// Why the ledger state at `path` does not decode, whatever its checksum. `None` if it
+    /// does, or if it is one [`Self::load_snapshot`] refuses unread (another version, or
+    /// too large). An error is a failed read. Changes nothing.
+    pub fn why_undecodable(path: &Path) -> Result<Option<String>, UnreadableStoreSnapshot> {
+        let raw = std::fs::read(path).map_err(|e| UnreadableStoreSnapshot::new(path, &e))?;
+        if raw.len() > MAX_SNAPSHOT_SIZE {
+            return Ok(None);
+        }
+        if raw.len() < 37 || &raw[..4] != b"DUGT" {
+            return Ok(Some("it is too short, or has no DUGT header".into()));
+        }
+        if raw[4] != Self::SNAPSHOT_VERSION {
+            return Ok(None);
+        }
+        let (stored, payload) = (&raw[5..37], &raw[37..]);
+        let Err(e) = super::snapshot_format::decode_snapshot_payload(payload) else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "Failed to deserialize ledger state: {e} (checksum: expected {}, found {})",
+            hex(stored),
+            hex(dugite_primitives::hash::blake2b_256(payload).as_bytes())
+        )))
     }
 
     /// Save the attached UTxO store's LSM snapshot.
@@ -1543,6 +1776,75 @@ mod tests {
         assert_eq!(SnapshotBackend::from_tag("not-a-backend"), None);
     }
 
+    /// A start deletes a snapshot whose sidecar is damaged and passes over one without
+    /// any, so neither may be what a power loss leaves of a save: the state is on the disk
+    /// before its sidecar is, and an old sidecar is gone before the new state is there.
+    #[test]
+    fn a_save_is_on_the_disk_step_by_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.bin");
+        let state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let steps = |state: &LedgerState| {
+            durable::STEPS.with_borrow_mut(Vec::clear);
+            state.save_snapshot(&path).unwrap();
+            durable::STEPS.with_borrow(Vec::clone)
+        };
+        let save = [
+            "sync the folder of s.bin",
+            "sync s.tmp",
+            "rename to s.bin",
+            "sync the folder of s.bin",
+            "sync s.bin.meta.json.tmp",
+            "rename to s.bin.meta.json",
+            "sync the folder of s.bin.meta.json",
+        ];
+        assert_eq!(steps(&state), save);
+        let mut again = vec!["remove s.bin.meta.json"];
+        again.extend(save);
+        assert_eq!(steps(&state), again);
+    }
+
+    /// Where the file system cannot sync a folder, a save succeeds. One whose folder sync
+    /// fails is an error, and leaves no sidecar.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_succeeds_where_a_folder_cannot_be_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.bin");
+        let state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        // EINVAL has this number on every system.
+        durable::FOLDER_SYNCS_FAIL.set(Some(22));
+        state.save_snapshot(&path).unwrap();
+        state.save_snapshot(&path).unwrap();
+        assert!(SnapshotMeta::read_own(&path).unwrap().is_some());
+
+        // EIO, the same.
+        durable::FOLDER_SYNCS_FAIL.set(Some(5));
+        assert!(state.save_snapshot(&path).is_err());
+        assert!(SnapshotMeta::read_own(&path).unwrap().is_none());
+        durable::FOLDER_SYNCS_FAIL.set(None);
+        state.save_snapshot(&path).unwrap();
+    }
+
+    /// No sync is of more than a piece and one write, however long the file is.
+    #[test]
+    fn a_long_file_is_synced_in_pieces() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("f")).unwrap();
+        let mut file = durable::InPieces::new(file);
+        file.piece = 10;
+        durable::STEPS.with_borrow_mut(Vec::clear);
+        for i in 0..7u8 {
+            file.write_all(&[i; 4]).unwrap();
+        }
+        // Before the 4th and the 7th write, of 12 bytes each.
+        durable::STEPS.with_borrow(|s| assert_eq!(*s, ["sync a piece", "sync a piece"]));
+        assert_eq!(file.not_synced, 4);
+        let written = std::fs::read(dir.path().join("f")).unwrap();
+        assert_eq!(written, (0..7u8).flat_map(|i| [i; 4]).collect::<Vec<_>>());
+    }
+
     #[test]
     fn test_meta_sidecar_written_and_roundtrips() {
         let dir = tempfile::tempdir().unwrap();
@@ -1582,7 +1884,9 @@ mod tests {
             .join("ledger-snapshot-epoch5-slot999.bin.meta.json.tmp");
         std::fs::create_dir(&staging).unwrap();
         state.epoch = EpochNo(5);
-        write(&state);
+        let view = LedgerStateSnapshot::from(&state);
+        LedgerState::write_snapshot_view_to_path(&view, &path, SnapshotBackend::DugiteLsm)
+            .expect_err("a save without its sidecar is no save");
         assert!(!old.describes(&path).unwrap(), "control: another file");
         assert!(SnapshotMeta::load(&path).is_none());
         // One an earlier build left there is not read as this file's.
@@ -1894,8 +2198,8 @@ mod tests {
 
         let err = LedgerState::load_snapshot(&path).unwrap_err();
         assert!(
-            matches!(err, LedgerError::EpochTransition(_)),
-            "expected EpochTransition error, got {err:?}",
+            matches!(err, LedgerError::DamagedSnapshot { .. }),
+            "expected DamagedSnapshot error, got {err:?}",
         );
     }
 
@@ -2277,6 +2581,8 @@ pub struct UnreadableStoreSnapshot {
     pub error: String,
     /// No file handle was left.
     pub out_of_file_handles: bool,
+    /// It was read, and is not what was written: a restart does not change that.
+    pub damaged: bool,
 }
 
 impl UnreadableStoreSnapshot {
@@ -2285,6 +2591,7 @@ impl UnreadableStoreSnapshot {
             path: path.to_path_buf(),
             error: e.to_string(),
             out_of_file_handles: dugite_lsm::is_out_of_file_handles(e),
+            damaged: false,
         }
     }
 }
@@ -2305,13 +2612,18 @@ pub fn utxo_store_snapshot_tip(
 
 /// The label of the store snapshot `name`, read from its metadata on disk
 /// without opening the store. `None` when there is no such complete
-/// snapshot. `store_dir` is the store's directory (`utxo-store`).
+/// snapshot; one whose metadata is damaged is an error that says so.
+/// `store_dir` is the store's directory (`utxo-store`).
 pub fn utxo_store_snapshot_label(
     store_dir: &std::path::Path,
     name: &str,
 ) -> Result<Option<String>, UnreadableStoreSnapshot> {
     dugite_lsm::find_snapshot_label(store_dir, name).map_err(|e| {
-        UnreadableStoreSnapshot::new(&dugite_lsm::snapshot_metadata_path(store_dir, name), &e)
+        let path = dugite_lsm::snapshot_metadata_path(store_dir, name);
+        UnreadableStoreSnapshot {
+            damaged: e.kind() == std::io::ErrorKind::InvalidData,
+            ..UnreadableStoreSnapshot::new(&path, &e)
+        }
     })
 }
 
@@ -2349,8 +2661,13 @@ pub fn migrate_legacy_utxo_store_snapshots(
     let mut renames = Vec::new();
     // The older one first, so the newer one wins if both name one slot.
     for legacy in [LEGACY_UTXO_SNAPSHOT_PREV, LEGACY_UTXO_SNAPSHOT] {
-        let Some(label) = utxo_store_snapshot_label(store_dir, legacy)? else {
-            continue;
+        let label = match utxo_store_snapshot_label(store_dir, legacy) {
+            Ok(Some(label)) => label,
+            // The build that used these names wrote no checksum: the store is of an
+            // older schema, which is judged after this.
+            Ok(None) => continue,
+            Err(e) if e.damaged => continue,
+            Err(e) => return Err(e.into()),
         };
         let Some(Some((slot, _))) = parse_utxo_snapshot_label(&label) else {
             continue;

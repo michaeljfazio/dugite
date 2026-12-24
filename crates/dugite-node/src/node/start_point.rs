@@ -23,6 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use dugite_ledger::state::UnreadableStoreSnapshot;
+use dugite_ledger::Sidecar;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use tracing::{debug, info, warn};
@@ -220,8 +221,9 @@ pub(crate) mod tests_failed_read {
 ///
 /// The tip hash comes from the sidecar, then from the paired store
 /// snapshot's label, and only then from `load` (a full load; pass one
-/// that returns `None` where that is too costly). A file whose hash is
-/// unknown, whose tip is not the selected chain's block at its slot, or that
+/// that returns `None` where that is too costly). A file without a sidecar
+/// of its own, whose hash is unknown, whose tip is not the selected chain's
+/// block at its slot, or that
 /// lacks its store snapshot under [`StorePairing::Required`] is left out.
 pub(crate) fn candidates(
     database_path: &Path,
@@ -250,6 +252,108 @@ pub(crate) struct PassedOver {
     /// has its pair is then unknown: a start must not go on to an older one or
     /// to genesis, which would delete the pair with the store.
     pub unreadable: Option<UnreadableStoreSnapshot>,
+    /// Something of it was read and is not what was written: see [`settle_damaged`].
+    pub damage: Option<Damage>,
+}
+
+/// What of a ledger snapshot is damaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Damage {
+    /// The ledger state, or its sidecar: how it shows.
+    Ledger(String),
+    /// The metadata of the UTxO store snapshot saved with it.
+    Store(UnreadableStoreSnapshot),
+}
+
+/// The reason of a snapshot without a sidecar. That is written last, so the save was not
+/// finished.
+pub(crate) const NO_SIDECAR: &str = "it has no `.meta.json` file, which is written last";
+
+/// The reason of a [`Damage::Ledger`].
+pub(crate) const DAMAGED: &str = "it is damaged";
+
+/// Judge the damaged snapshots newer than the one the node starts from (`None`: from
+/// genesis), newest first, as cardano-node does with each snapshot it tries before the
+/// one it uses (ouroboros-consensus 5.5.0.0):
+///
+/// - One whose ledger state is damaged is deleted (`LedgerDB/API.hs` L636-639: "If we fail
+///   to use this snapshot for any other reason, delete it and try an older one").
+/// - One whose UTxO store snapshot is damaged ends the start, and stays
+///   (`LedgerDB/V2/LSM.hs` L574-581: the exception of `openTableFromSnapshotWith` is not
+///   one of the failures that `initialize` handles). But the state is decoded before
+///   that (L567-569), so one whose state does not decode either is deleted.
+///
+/// cardano-node does not delete a snapshot whose name has a suffix
+/// (`deleteSnapshotIfTemporary`). dugite has no such names: a file with one is not listed
+/// ([`list_ledger_snapshots`]), so it is neither used nor deleted.
+///
+/// Whether any was deleted. With an error, which ends the start, none was.
+pub(crate) fn settle_damaged(
+    database_path: &Path,
+    passed_over: &[PassedOver],
+    start_slot: Option<u64>,
+) -> Result<bool, UnreadableStoreSnapshot> {
+    let mut newer: Vec<&PassedOver> = passed_over
+        .iter()
+        .filter(|p| start_slot.is_none_or(|start| p.slot > start))
+        .collect();
+    newer.sort_by_key(|p| std::cmp::Reverse(p.slot));
+    let mut damaged = Vec::new();
+    for p in newer {
+        let what = match &p.damage {
+            Some(Damage::Ledger(what)) => what.clone(),
+            Some(Damage::Store(e)) => match dugite_ledger::LedgerState::why_undecodable(&p.path)? {
+                Some(what) => format!("{what}; and its UTxO store snapshot: {e}"),
+                None => return Err(e.clone()),
+            },
+            None => continue,
+        };
+        damaged.push((p, what));
+    }
+    for (p, what) in &damaged {
+        warn!(
+            snapshot = %p.path.display(),
+            "This ledger snapshot is damaged, and is deleted: {what}"
+        );
+        delete_snapshot(database_path, &p.path, p.slot);
+    }
+    Ok(!damaged.is_empty())
+}
+
+/// Delete the ledger snapshot at `path`, `ledger-snapshot.bin` if that is the same file, and
+/// the UTxO store snapshot saved with it. What cannot be deleted is logged, and is judged
+/// again at the next start.
+fn delete_snapshot(database_path: &Path, path: &Path, slot: u64) {
+    let latest = database_path.join(LATEST_SNAPSHOT);
+    // Or the next start would give it its name again.
+    let is_latest = std::fs::metadata(&latest).is_ok_and(|meta| same_file(path, &latest, &meta));
+    let mut files = vec![path];
+    if is_latest {
+        files.push(&latest);
+    }
+    for file in files {
+        // The ledger file first: a sidecar without one is removed by the pruner.
+        for part in [
+            file.to_path_buf(),
+            dugite_ledger::SnapshotMeta::sidecar_path(file),
+        ] {
+            if let Err(e) = remove_path_if_exists(&part) {
+                warn!(path = %part.display(), "Failed to delete a damaged ledger snapshot: {e}");
+                return;
+            }
+        }
+    }
+    let store = dugite_ledger::state::utxo_store_snapshot_name(slot);
+    let store = database_path
+        .join("utxo-store")
+        .join("snapshots")
+        .join(store);
+    if let Err(e) = remove_path_if_exists(&store) {
+        warn!(
+            path = %store.display(),
+            "Failed to delete the UTxO store snapshot of a damaged ledger snapshot: {e}"
+        );
+    }
 }
 
 /// The reason of a [`PassedOver`] snapshot that keeps its UTxOs in a store
@@ -396,6 +500,7 @@ fn on_chain_at(
                     if f.out_of_file_descriptors()
             ),
             error: e.to_string(),
+            damaged: false,
         })
 }
 
@@ -451,15 +556,59 @@ pub(crate) fn candidates_and_passed_over(
                 slot: 0,
                 reason: "the database folder cannot be read",
                 unreadable: Some(UnreadableStoreSnapshot::new(database_path, &e)),
+                damage: None,
             });
             return out;
         }
     };
     for file in files {
         let Some(slot) = file.slot else { continue };
-        // A sidecar of another file is none: the file's own content says what it is.
-        let meta = match dugite_ledger::SnapshotMeta::read_own(&file.path) {
-            Ok(meta) => meta,
+        let not_whole = |reason: &'static str, damage: Option<Damage>| PassedOver {
+            path: file.path.clone(),
+            slot,
+            reason,
+            unreadable: None,
+            damage,
+        };
+        let meta = match dugite_ledger::SnapshotMeta::examine(&file.path) {
+            Ok(Sidecar::Own(meta)) => Some(meta),
+            // An Origin snapshot: starting from genesis is the same thing.
+            Ok(_) if slot == 0 => continue,
+            Ok(Sidecar::Missing) => {
+                passed_over.push(not_whole(NO_SIDECAR, None));
+                continue;
+            }
+            Ok(Sidecar::OtherVersion) => {
+                passed_over.push(not_whole("it has the format of another version", None));
+                continue;
+            }
+            Ok(Sidecar::Damaged(what)) => {
+                passed_over.push(not_whole(DAMAGED, Some(Damage::Ledger(what))));
+                continue;
+            }
+            // cardano-node opens the tables before it compares the checksum
+            // (ouroboros-consensus 5.5.0.0 `LedgerDB/V2/LSM.hs` L574-588), so damaged
+            // ones decide.
+            Ok(Sidecar::Foreign(what)) => {
+                let store = match pairing {
+                    StorePairing::Required { store_dir } => {
+                        dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot).err()
+                    }
+                    StorePairing::NotNeeded => None,
+                };
+                passed_over.push(match store {
+                    None => not_whole(DAMAGED, Some(Damage::Ledger(what))),
+                    Some(e) if e.damaged => not_whole(DAMAGED, Some(Damage::Store(e))),
+                    Some(e) => PassedOver {
+                        path: file.path.clone(),
+                        slot,
+                        reason: "its UTxO store snapshot cannot be read",
+                        unreadable: Some(e),
+                        damage: None,
+                    },
+                });
+                continue;
+            }
             Err(e) => {
                 warn!(snapshot = %file.path.display(), "Ledger snapshot passed over: {e}");
                 passed_over.push(PassedOver {
@@ -467,6 +616,7 @@ pub(crate) fn candidates_and_passed_over(
                     slot,
                     reason: "its sidecar cannot be read",
                     unreadable: Some(e),
+                    damage: None,
                 });
                 continue;
             }
@@ -476,10 +626,18 @@ pub(crate) fn candidates_and_passed_over(
             // An Origin snapshot: starting from genesis is the same thing.
             continue;
         }
+        let mut store_damage = None;
         let store_tip = match pairing {
             StorePairing::Required { store_dir } => {
                 match dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot) {
                     Ok(tip) => tip.map(|(_, h)| h),
+                    // One that holds its UTxOs itself has no use for it.
+                    Err(e) if e.damaged && holds_its_utxos(meta.as_ref()) => None,
+                    Err(e) if e.damaged => {
+                        warn!(snapshot = %file.path.display(), "Its UTxO store snapshot is damaged: {e}");
+                        store_damage = Some(e);
+                        None
+                    }
                     // Whatever its sidecar says: that can be wrong, and then the
                     // store would be wiped with the pair in it.
                     Err(e) => {
@@ -489,6 +647,7 @@ pub(crate) fn candidates_and_passed_over(
                             slot,
                             reason: "its UTxO store snapshot cannot be read",
                             unreadable: Some(e),
+                            damage: None,
                         });
                         continue;
                     }
@@ -502,6 +661,7 @@ pub(crate) fn candidates_and_passed_over(
                 slot,
                 reason,
                 unreadable: None,
+                damage: None,
             });
         };
         let mut loaded = None;
@@ -516,6 +676,7 @@ pub(crate) fn candidates_and_passed_over(
         let unpaired = matches!(pairing, StorePairing::Required { .. }) && store_tip != Some(hash);
         // A file without a sidecar was loaded for its hash: its content says.
         if unpaired
+            && store_damage.is_none()
             && !holds_its_utxos(meta.as_ref())
             && !loaded.is_some_and(|l: Loaded| l.carries_utxos)
         {
@@ -545,10 +706,23 @@ pub(crate) fn candidates_and_passed_over(
                     slot,
                     reason: "whether its tip is on the selected chain cannot be read",
                     unreadable: Some(e),
+                    damage: None,
                 });
                 continue;
             }
         };
+        if let Some(e) = store_damage {
+            // Not one that this start would try: only the rollback target is lost.
+            let tried = depth != Depth::Shallow;
+            passed_over.push(PassedOver {
+                path: file.path,
+                slot,
+                reason: "its UTxO store snapshot is damaged",
+                unreadable: None,
+                damage: tried.then_some(Damage::Store(e)),
+            });
+            continue;
+        }
         out.push(Candidate {
             path: file.path,
             slot,
@@ -859,6 +1033,11 @@ pub(crate) enum AdoptFailure {
         named: PathBuf,
         error: std::io::Error,
     },
+    /// The snapshot `named` has no sidecar, and it could not be given one.
+    NoSidecar {
+        named: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl From<UnreadableStoreSnapshot> for AdoptFailure {
@@ -871,8 +1050,12 @@ impl From<UnreadableStoreSnapshot> for AdoptFailure {
 /// file (one written by `mithril-import`, `snapshot-convert` or an earlier
 /// build) the epoch file name of its tip, so it is a candidate and the
 /// pruner sees it. Reads the tip from the sidecar, or by loading the file
-/// when there is none. A failure is an error: without its name the snapshot is
+/// when there is none of its own. A failure is an error: without its name the snapshot is
 /// no candidate, and the start would begin at genesis.
+///
+/// The named file gets its sidecar first, as one without is passed over. So does a named
+/// file that holds the same state and has none: `ledger-snapshot.bin` is made only of a
+/// snapshot that was saved to the end.
 ///
 /// Returns whether the file was set aside: its load does that with a snapshot of
 /// another version.
@@ -883,21 +1066,27 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(UnreadableStoreSnapshot::new(&latest, &e).into()),
     };
-    if list_ledger_snapshots(database_path)
+    let has_sidecar = |named: &Path| {
+        let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(named);
+        sidecar
+            .try_exists()
+            .map_err(|e| UnreadableStoreSnapshot::new(&sidecar, &e))
+    };
+    let twin = list_ledger_snapshots(database_path)
         .map_err(|e| UnreadableStoreSnapshot::new(database_path, &e))?
-        .iter()
-        .any(|f| same_file(&f.path, &latest, &latest_meta))
-    {
-        return Ok(false);
+        .into_iter()
+        .map(|f| f.path)
+        .find(|path| same_file(path, &latest, &latest_meta));
+    if let Some(twin) = &twin {
+        // Of another version it is dealt with as every named one.
+        if has_sidecar(twin)? || !dugite_ledger::LedgerState::has_loadable_format(twin)? {
+            return Ok(false);
+        }
     }
-    let own = dugite_ledger::SnapshotMeta::read_own(&latest)?;
-    let (epoch, slot) = match &own {
-        Some(m) => (m.epoch, m.slot),
+    let meta = match dugite_ledger::SnapshotMeta::read_own(&latest)? {
+        Some(own) => own,
         None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
-            Ok(state) => (
-                state.epoch.0,
-                state.tip.point.slot().map(|s| s.0).unwrap_or(0),
-            ),
+            Ok(state) => dugite_ledger::SnapshotMeta::of_loaded(&latest, &state)?,
             Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => return Err(e.into()),
             Err(e) => {
                 warn!(snapshot = %latest.display(), "Cannot use the ledger snapshot: {e}");
@@ -905,24 +1094,27 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
             }
         },
     };
-    let named = ledger_snapshot_path(database_path, epoch, slot);
+    let named = twin.unwrap_or_else(|| ledger_snapshot_path(database_path, meta.epoch, meta.slot));
     if named.exists() {
-        // A copy of the database (a copy breaks hard links), or a latest
+        // The same file, a copy of the database (a copy breaks hard links), or a latest
         // file rewritten at the same tip. The named file is a candidate in
         // its own right; the latest file is only its convenience alias.
-        debug!(
-            latest = %latest.display(),
-            existing = %named.display(),
-            "ledger-snapshot.bin is not linked to the file of the same tip; using that file"
-        );
+        if !has_sidecar(&named)? && meta.describes(&named)? {
+            if let Err(error) = meta.write_atomic(&named) {
+                return Err(AdoptFailure::NoSidecar { named, error });
+            }
+            info!(snapshot = %named.display(), "Wrote the missing sidecar of a ledger snapshot");
+        }
         return Ok(false);
     }
     let link = || {
-        // Of a file that was pruned: it would be taken for this one's.
-        dugite_ledger::SnapshotMeta::remove(&named)?;
         #[cfg(test)]
         tests_failed_read::check(&named)?;
-        std::fs::hard_link(&latest, &named)
+        // In place of one that a pruned file has left. It is on the disk before the name
+        // is, so the name is never there without it.
+        meta.write_atomic(&named)?;
+        std::fs::hard_link(&latest, &named)?;
+        dugite_lsm::fsync::sync_dir(database_path)
     };
     if let Err(error) = link() {
         return Err(AdoptFailure::NotNamed {
@@ -930,13 +1122,6 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) -> Result<bool, Adop
             named,
             error,
         });
-    }
-    let meta = dugite_ledger::SnapshotMeta::sidecar_path(&latest);
-    if own.is_some() {
-        if let Err(e) = std::fs::hard_link(&meta, dugite_ledger::SnapshotMeta::sidecar_path(&named))
-        {
-            warn!(sidecar = %meta.display(), "Failed to link the snapshot sidecar: {e}");
-        }
     }
     info!(snapshot = %named.display(), "Named ledger-snapshot.bin by its tip");
     Ok(false)
@@ -1006,7 +1191,7 @@ fn rename_folder(database_path: &Path, from: &str, to: &str) -> std::io::Result<
     };
     rename()
         .map_err(|e| std::io::Error::new(e.kind(), format!("cannot rename {old} to {new}: {e}")))?;
-    sync_dir(database_path).map_err(|e| {
+    dugite_lsm::fsync::sync_dir(database_path).map_err(|e| {
         let what = format!("{old} is renamed to {new}, but the disk did not confirm it: {e}");
         std::io::Error::new(e.kind(), what)
     })
@@ -1118,7 +1303,7 @@ fn wipe_utxo_store_with(
     })?;
     match rename(store, &tombstone) {
         Ok(()) => {
-            sync_dir(parent)?;
+            dugite_lsm::fsync::sync_dir(parent)?;
             if let Err(e) = remove_path_if_exists(&tombstone) {
                 // The store is gone under its own name; this only leaks disk
                 // until the next start deletes the tombstone.
@@ -1186,18 +1371,6 @@ fn empty_dir_with(
         remove(&entry.path())?;
     }
     Ok(())
-}
-
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -79,16 +79,20 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
     let slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
     let slot_name = dugite_ledger::state::utxo_store_snapshot_name(slot);
     let tip_label = dugite_ledger::state::utxo_snapshot_label(&state.tip.point);
-    let name = match dugite_ledger::state::utxo_store_snapshot_label(&store_path, &slot_name)? {
-        Some(label) if label == tip_label => slot_name,
-        Some(label) => {
+    let name = match dugite_ledger::state::utxo_store_snapshot_label(&store_path, &slot_name) {
+        // The open below refuses it, and says so if the store is only of an older schema,
+        // whose metadata has no checksum.
+        Err(e) if e.damaged => slot_name,
+        Err(e) => return Err(e.into()),
+        Ok(Some(label)) if label == tip_label => slot_name,
+        Ok(Some(label)) => {
             return Err(anyhow!(
                 "the UTxO store snapshot `{slot_name}` in {} is at another tip \
                  ({label}) than the ledger snapshot ({tip_label})",
                 store_path.display(),
             ))
         }
-        None => dugite_ledger::state::LEGACY_UTXO_SNAPSHOT.to_string(),
+        Ok(None) => dugite_ledger::state::LEGACY_UTXO_SNAPSHOT.to_string(),
     };
     let store = UtxoStore::open_from_snapshot_read_only(&store_path, &name).map_err(|e| {
         anyhow!(

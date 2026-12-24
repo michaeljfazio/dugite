@@ -232,7 +232,13 @@ pub fn load_snapshot_metadata(snapshots_dir: &Path, name: &str) -> Result<Snapsh
 /// See [`crate::find_snapshot_label`].
 pub fn find_snapshot_label(snapshots_dir: &Path, name: &str) -> std::io::Result<Option<String>> {
     match fs::read(metadata_path(snapshots_dir, name)) {
-        Ok(bytes) => Ok(SnapshotMetadata::from_bytes(&bytes).ok().map(|m| m.label)),
+        Ok(bytes) => match SnapshotMetadata::from_bytes(&bytes) {
+            Ok(metadata) => Ok(Some(metadata.label)),
+            Err(e) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e.to_string(),
+            )),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -512,7 +518,8 @@ mod tests {
         fs::write(meta("whole"), &whole).unwrap();
         assert_eq!(find("whole").unwrap().as_deref(), Some("a label"));
         fs::write(meta("short"), &whole[..5]).unwrap();
-        assert_eq!(find("short").unwrap(), None);
+        let damaged = find("short").expect_err("damage is not a missing snapshot");
+        assert_eq!(damaged.kind(), std::io::ErrorKind::InvalidData);
         // A directory in place of the file: the read fails for every user.
         fs::create_dir(meta("unreadable")).unwrap();
         find("unreadable").expect_err("a failed read is not a missing snapshot");

@@ -823,19 +823,26 @@ async fn an_unreadable_label_under_a_sidecar_that_says_in_memory_refuses_the_sta
     assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
 }
 
-/// A label that can be read but not decoded is no pair: the ledger is computed
-/// again, the start is not refused.
+/// A label that can be read but not decoded stops the start, which changes nothing: the
+/// snapshot is damaged, not missing. (cardano-node: the exception of
+/// `openTableFromSnapshotWith` is lifted past the failures that `initialize` handles,
+/// ouroboros-consensus 5.5.0.0 `LedgerDB/V2/LSM.hs` L574-581.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_corrupt_store_snapshot_label_is_no_pair_and_starts_from_genesis() {
+async fn a_corrupt_store_snapshot_label_stops_the_start() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
-    let store = c.image.path().join("db").join("utxo-store");
+    let db = c.image.path().join("db");
+    let store = db.join("utxo-store");
     let name = dugite_lsm::list_snapshots(&store).remove(0);
     let meta = dugite_lsm::snapshot_metadata_path(&store, &name);
     let whole = std::fs::read(&meta).expect("read");
     std::fs::write(&meta, &whole[..5]).expect("write");
-    let (tip, lsm_left, _) = start_over(c.image.path(), &c.storage).await;
-    assert_eq!(tip, Point::Origin);
-    assert!(lsm_left.is_empty(), "the snapshot is set aside");
+    let before = store_and_snapshots(&db);
+    let msg = refused(&c);
+    assert!(msg.contains(&meta.display().to_string()), "{msg}");
+    assert_untouched(&before, &store_and_snapshots(&db), "store and snapshots");
+    std::fs::write(&meta, &whole).expect("write");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
 }
 
 /// One failed listing of the database folder, whichever it is, never costs the
@@ -987,19 +994,33 @@ async fn an_older_latest_file_without_a_twin_is_a_snapshot_of_its_own() {
     assert!(db.join(super::start_point::LATEST_SNAPSHOT).exists());
 }
 
-/// The only snapshot, beside the sidecar of another file: the start uses it. From genesis
-/// it would wipe the store, with the pair in it.
+/// The only snapshot, beside the sidecar of another file, is deleted as any other: the
+/// ledger is replayed from genesis, as cardano-node does with no snapshot left
+/// (ouroboros-consensus 5.5.0.0, `LedgerDB/API.hs` L636-639).
 #[tokio::test(flavor = "multi_thread")]
-async fn the_only_snapshot_is_used_whatever_sidecar_is_beside_it() {
+async fn the_only_snapshot_is_deleted_beside_a_foreign_sidecar() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
     let db = c.image.path().join("db");
     let file = super::start_point::ledger_snapshot_files(&db).remove(0);
     let mut foreign = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
     foreign.state_checksum = "a5".repeat(32);
-    foreign.tip_hash = Some("00".repeat(32));
     foreign.write_atomic(&file.path).expect("write");
-    let o = restart_and_replay(&c).await;
-    assert_recovered(&c, &o);
+    let (logs, guard) = super::forge_clock_tests::capture_logs();
+    let node = build_node(c.image.path(), c.storage.clone());
+    drop(guard);
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    assert!(!file.path.exists());
+    let warned = logs.lines_with("THE WHOLE CHAIN IS NOW REPLAYED FROM GENESIS");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    for part in ["WARN", "very long", "`dugite-node mithril-import`"] {
+        assert!(warned[0].contains(part), "{warned:?}");
+    }
+    let name = file.path.file_name().unwrap().to_string_lossy().to_string();
+    let deleted = logs.lines_with("is damaged, and is deleted");
+    assert!(
+        deleted.len() == 1 && deleted[0].contains(&name) && deleted[0].contains("expected a5a5"),
+        "{deleted:?}"
+    );
 }
 
 /// Its name may be that of a snapshot that is gone and has left its sidecar: the file
@@ -1017,6 +1038,81 @@ async fn a_latest_file_without_a_twin_does_not_get_a_foreign_sidecar() {
     assert_recovered(&c, &o);
     let sidecar = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
     assert!(sidecar.describes(&file.path).expect("read"));
+}
+
+/// Remove `ledger-snapshot.bin` and its sidecar.
+fn remove_latest(db: &std::path::Path) {
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    for gone in [dugite_ledger::SnapshotMeta::sidecar_path(&latest), latest] {
+        std::fs::remove_file(gone).expect("remove");
+    }
+}
+
+/// `ledger-snapshot.bin` alone and without a sidecar: the named file gets one made of its
+/// content, and the start uses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_latest_file_without_a_sidecar_is_named_with_one() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&file.path);
+    let saved = std::fs::read(&sidecar).expect("read");
+    keep_only_as_latest(&db, &file.path);
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    std::fs::remove_file(dugite_ledger::SnapshotMeta::sidecar_path(&latest)).expect("remove");
+    super::start_point::adopt_standalone_latest(&db).expect("adopt");
+    assert!(file.path.exists());
+    assert!(std::fs::read(&sidecar).expect("read") == saved);
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// `ledger-snapshot.bin` is the named file already, which has no sidecar: it gets one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_named_latest_file_gets_its_sidecar() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    remove_latest(&db);
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    std::fs::hard_link(&file.path, &latest).expect("link");
+    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&file.path);
+    std::fs::remove_file(&sidecar).expect("remove");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(dugite_ledger::SnapshotMeta::load(&file.path).is_some());
+}
+
+/// A sidecar that cannot be written stops the start, whichever of the two needs it. Nothing
+/// is wiped, and the next start goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_that_cannot_be_written_stops_the_start() {
+    for named_already in [false, true] {
+        let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+        let db = c.image.path().join("db");
+        let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+        let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&file.path);
+        if named_already {
+            remove_latest(&db);
+            let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+            std::fs::hard_link(&file.path, latest).expect("link");
+            std::fs::remove_file(&sidecar).expect("remove");
+        } else {
+            keep_only_as_latest(&db, &file.path);
+        }
+        // A folder where its temporary file goes: no user can write that.
+        let mut staging = sidecar.into_os_string();
+        staging.push(".tmp");
+        let staging = std::path::PathBuf::from(staging);
+        std::fs::create_dir(&staging).expect("mkdir");
+        let before = store_and_snapshots(&db);
+        let msg = refused(&c);
+        assert!(msg.contains(&file.path.display().to_string()), "{msg}");
+        assert_untouched(&before, &store_and_snapshots(&db), "store and snapshots");
+        std::fs::remove_dir(&staging).expect("rmdir");
+        let o = restart_and_replay(&c).await;
+        assert_recovered(&c, &o);
+    }
 }
 
 /// And one that keeps its UTxOs in the store and has no pair is set aside as
@@ -1081,18 +1177,20 @@ async fn an_unreadable_ledger_snapshot_or_sidecar_refuses_the_start() {
     assert_recovered(&c, &o);
 }
 
-/// Without a sidecar and a store snapshot the tip is read from the ledger
-/// snapshot itself. When that read fails the start is refused as well.
+/// Without a tip in the sidecar (v2.8.0 wrote none) and without a store snapshot the tip is
+/// read from the ledger snapshot itself. When that read fails the start is refused as well.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_ledger_snapshot_without_a_sidecar_refuses_the_start() {
+async fn an_unreadable_ledger_snapshot_without_a_recorded_tip_refuses_the_start() {
     let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
     let db = c.image.path().join("db");
     let file = super::start_point::ledger_snapshot_files(&db).remove(0);
     let latest = db.join(super::start_point::LATEST_SNAPSHOT);
-    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path;
-    for gone in [sidecar(&file.path), sidecar(&latest), latest] {
+    for gone in [dugite_ledger::SnapshotMeta::sidecar_path(&latest), latest] {
         std::fs::remove_file(gone).expect("remove");
     }
+    let mut sidecar = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    sidecar.tip_hash = None;
+    sidecar.write_atomic(&file.path).expect("write");
     assert_unreadable_refuses(&c, &file.path);
 }
 
@@ -1277,6 +1375,7 @@ fn an_unreadable_label_for_want_of_a_file_handle_names_the_limit() {
         path: "snapshots/slot-1/metadata.bin".into(),
         error: "Too many open files".to_string(),
         out_of_file_handles: true,
+        damaged: false,
     };
     let msg = super::Node::unreadable_store_snapshot_error(&e, false).to_string();
     assert!(msg.contains("ulimit -n"), "{msg}");
@@ -1290,18 +1389,25 @@ fn refused(c: &Crash) -> String {
         .to_string()
 }
 
-/// An in-memory snapshot without a sidecar is known by its content. It needs
-/// no store snapshot, so a store without labels does not send it to genesis.
+/// A snapshot without a sidecar was not saved to the end, whatever its form: it is passed
+/// over and kept. (cardano-node: `MetadataFileDoesNotExist`, ouroboros-consensus 5.5.0.0
+/// `LedgerDB/API.hs` L618-620.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_mem_snapshot_without_a_sidecar_is_used_over_an_unlabelled_store() {
+async fn a_mem_snapshot_without_a_sidecar_is_passed_over_and_kept() {
     let s = switch_image(4, 0, StoreAt::Tip).await;
     let db = s.image.path().join("db");
-    for file in super::start_point::ledger_snapshot_files(&db) {
+    let files = super::start_point::ledger_snapshot_files(&db);
+    assert!(!files.is_empty(), "control");
+    for file in &files {
         std::fs::remove_file(dugite_ledger::SnapshotMeta::sidecar_path(&file.path))
             .expect("remove sidecar");
     }
-    let (tip, _, _) = start_over(s.image.path(), &s.storage).await;
-    assert_eq!(tip, s.snapshot_tip, "the mem snapshot, not genesis");
+    remove_latest(&db);
+    let node = build_node(s.image.path(), s.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    for file in &files {
+        assert!(file.path.exists(), "{}", file.path.display());
+    }
 }
 
 // ── Every regular way to a save has a paired store ──────────────────────────
