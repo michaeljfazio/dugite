@@ -953,20 +953,29 @@ pub(crate) fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool
     std::fs::read(a).ok() == std::fs::read(b).ok()
 }
 
-/// The slot of the newest ledger snapshot in the folder, and its file. Also one that is only
-/// `ledger-snapshot.bin` so far (see [`adopt_standalone_latest`]).
+/// The slot of the newest ledger snapshot in the folder that this version can load, and its
+/// file. Also one that is only `ledger-snapshot.bin` so far (see [`adopt_standalone_latest`]).
+/// One in the format of another version is no progress of this node: it starts from none.
 pub(crate) fn newest_ledger_snapshot(
     database_path: &Path,
 ) -> Result<Option<(u64, PathBuf)>, UnreadableStoreSnapshot> {
-    let named = list_ledger_snapshots(database_path)
+    use dugite_ledger::LedgerState;
+    let mut named = None;
+    // The newest first, and those without a slot last.
+    for file in list_ledger_snapshots(database_path)
         .map_err(|e| UnreadableStoreSnapshot::new(database_path, &e))?
-        .into_iter()
-        .filter_map(|file| Some((file.slot?, file.path)))
-        .max_by_key(|(slot, _)| *slot);
+    {
+        let Some(slot) = file.slot else { break };
+        if LedgerState::has_loadable_format(&file.path)? {
+            named = Some((slot, file.path));
+            break;
+        }
+    }
     let latest = database_path.join(LATEST_SNAPSHOT);
     if !latest
         .try_exists()
         .map_err(|e| UnreadableStoreSnapshot::new(&latest, &e))?
+        || !LedgerState::has_loadable_format(&latest)?
     {
         return Ok(named);
     }
@@ -974,7 +983,7 @@ pub(crate) fn newest_ledger_snapshot(
         Some(meta) => Some((meta.slot, latest)),
         // Which one it is takes a load, and beside others it is a link to the newest.
         None if named.is_some() => None,
-        None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
+        None => match LedgerState::load_snapshot(&latest) {
             Ok(state) => state.tip.point.slot().map(|slot| (slot.0, latest)),
             Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => return Err(e),
             Err(_) => None,

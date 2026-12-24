@@ -2928,10 +2928,12 @@ impl Node {
                 start_point::try_to_rename_mithril_state(&args.database_path).map_err(|e| {
                     anyhow::anyhow!(
                         "The start stops before the import of the Mithril ledger state in {}: {e}. \
-                         The folder has to be renamed and deleted after the import, as every \
-                         later start would import it again. Give the node the right to rename it \
-                         (it must not be a mount point either) and restart. Nothing was imported \
-                         and the UTxO store was not wiped.",
+                         The node renames and deletes this folder after the import, as every \
+                         later start would import it again. If the folder is a mount point (a \
+                         disk or a container volume of its own), the node cannot rename it: copy \
+                         its contents into an ordinary folder of the same name in the database \
+                         folder. Otherwise give the node the right to rename it. Then restart. \
+                         Nothing was imported and the UTxO store was not wiped.",
                         haskell_ledger_dir.display()
                     )
                 })?;

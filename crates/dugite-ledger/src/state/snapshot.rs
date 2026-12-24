@@ -851,6 +851,16 @@ impl LedgerState {
         Self::SNAPSHOT_VERSION
     }
 
+    /// Whether the file at `path` has the format that this version loads, by its first bytes.
+    pub fn has_loadable_format(path: &Path) -> Result<bool, UnreadableStoreSnapshot> {
+        use std::io::Read;
+        let mut start = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(5).read_to_end(&mut start))
+            .map_err(|e| UnreadableStoreSnapshot::new(path, &e))?;
+        Ok(start.strip_prefix(b"DUGT") == Some(&[Self::SNAPSHOT_VERSION][..]))
+    }
+
     /// Save ledger state snapshot to disk using bincode serialization.
     ///
     /// Format: `[4-byte magic "DUGT"][1-byte version][32-byte blake2b checksum][bincode data]`

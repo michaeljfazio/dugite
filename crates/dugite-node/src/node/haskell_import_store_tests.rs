@@ -399,6 +399,51 @@ async fn an_import_never_replaces_a_newer_ledger_snapshot() {
     assert_eq!((slot, utxos.len()), (OLD.0, entries));
 }
 
+/// An operator comes from dugite 2.8.0 (snapshot version 38), whose import of the state failed:
+/// it kept the files, replayed the blocks and saved ledger snapshots later than the state. This
+/// version cannot load those, so they are no progress to keep, and the state is imported.
+/// (`mithril-import` deletes the ledger snapshots, so after it there are none.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_snapshot_of_another_version_does_not_stop_the_import() {
+    let dir = database();
+    to_import(dir.path(), NEW.3);
+    assert_eq!(start_of(dir.path()).await.0, NEW.0, "control");
+    let db = dir.path().join("db");
+    let (mut named, mut latest) = (0, 0);
+    for entry in std::fs::read_dir(&db).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !name.starts_with("ledger-snapshot") {
+            continue;
+        }
+        if name.ends_with(".bin") {
+            *(if name == super::start_point::LATEST_SNAPSHOT {
+                &mut latest
+            } else {
+                &mut named
+            }) += 1;
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[4] = 38;
+            std::fs::write(&path, bytes).unwrap();
+        } else if name.ends_with(".meta.json") {
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            meta["snapshot_version"] = 38.into();
+            std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        }
+    }
+    assert!(named > 0 && latest == 1, "control: {named} and {latest}");
+
+    let (tables, entries) = tables_with_the_stake_of(OLD.3, 2);
+    write_snapshot(&files_at(dir.path(), OLD.0), OLD.2, &tables);
+    // The first start imports, and the second one starts from what that saved.
+    for _ in 0..2 {
+        let (slot, utxos) = start_of(dir.path()).await;
+        assert_eq!((slot, utxos.len()), (OLD.0, entries));
+        assert!(!db.join("haskell-ledger").exists());
+    }
+}
+
 /// A state whose block is not among the stored ones is refused before the store is wiped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_state_newer_than_the_stored_blocks_leaves_the_old_store() {
