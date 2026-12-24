@@ -112,6 +112,12 @@ Deployment to 0, or set `mithril.enabled: false`: without blocks on the volume t
 syncs from genesis. The files of an unfinished download stay in `mithril-tmp` and take up room
 until you delete that folder or an import runs again.
 
+If the pod restarts again and again and its log says that the ledger state of the Mithril import
+`cannot be used`, the init container does not help: there are blocks on the volume, so it
+imports nothing. If the reason in the log is a wrong checksum or a missing file, import again as
+follows. If this version cannot read the files (another format), a new import gives the same
+result: set `mithril.includeAncillary: false` as well, and the node replays the chain instead.
+
 To import again on purpose, scale the Deployment to 0, delete the volume claim and run
 `helm upgrade`. This deletes the database.
 
