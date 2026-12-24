@@ -5494,7 +5494,6 @@ impl Node {
         //   - LocalTxSubmission (protocol 6, responder)
         //   - LocalStateQuery (protocol 7, responder)
         //   - LocalTxMonitor (protocol 9, responder)
-        let answered_queries = peer_connection::AnsweredQueries::new();
         {
             let n2c_socket_path = self.socket_path.clone();
             let n2c_shutdown_rx = shutdown_rx.clone();
@@ -5577,7 +5576,6 @@ impl Node {
             // semantics.
             let n2c_max_connections = self.config.max_n2c_connections.max(1);
             let n2c_semaphore = Arc::new(Semaphore::new(n2c_max_connections));
-            let n2c_answered_queries = answered_queries.clone();
 
             // Clone the validator so the spawn move closure doesn't consume
             // it — the RPC startup block below needs the same Arc (#672 M3).
@@ -5640,7 +5638,6 @@ impl Node {
                                     let ann_rx = n2c_block_ann_tx.subscribe();
                                     let rb_rx = n2c_rollback_ann_tx.subscribe();
                                     let magic = n2c_network_magic;
-                                    let queries = n2c_answered_queries.clone();
                                     #[cfg(test)]
                                     let panics = panic_for_test.clone();
 
@@ -5656,7 +5653,7 @@ impl Node {
                                         panics.in_connection();
                                         if let Err(e) = Self::handle_n2c_connection(
                                             stream, magic, states, bp, mp, tv, ann_rx,
-                                            rb_rx, metrics, queries,
+                                            rb_rx, metrics,
                                         )
                                         .await
                                         {
@@ -6581,7 +6578,6 @@ impl Node {
                                     let ps = n2n_peer_sharing;
                                     let tx = n2n_inbound_tx.clone();
                                     let cm = n2n_conn_mgr.clone();
-                                    let queries = answered_queries.clone();
                                     #[cfg(test)]
                                     let panics = panic_for_test.clone();
 
@@ -6610,11 +6606,8 @@ impl Node {
                                                     let _ =
                                                         tx.send(Ok((peer_addr, conn, rtt_ms))).await;
                                                 }
-                                                // The slot and the per-IP entry go
-                                                // free now, not when the peer closes.
-                                                Ok(Err(PeerConnectionError::Queried(_, query))) => {
-                                                    queries.leave_open(query);
-                                                }
+                                                // Answered and closed.
+                                                Ok(Err(PeerConnectionError::Queried(_))) => {}
                                                 Ok(Err(e)) => {
                                                     let _ = tx
                                                         .send(Err((peer_addr, e.to_string())))
@@ -12089,7 +12082,6 @@ impl Node {
         announcement_rx: tokio::sync::broadcast::Receiver<dugite_network::BlockAnnouncement>,
         rollback_rx: tokio::sync::broadcast::Receiver<RollbackAnnouncement>,
         metrics: Arc<crate::metrics::NodeMetrics>,
-        answered_queries: peer_connection::AnsweredQueries,
     ) -> Result<()> {
         use dugite_network::protocol;
 
@@ -12143,12 +12135,10 @@ impl Node {
             dugite_network::handshake::run_n2c_handshake_server(&mut hs_ch, &our_data).await;
         match hs_result {
             Ok(r) if r.query => {
-                debug!("N2C version query answered");
+                // Closed as soon as the reply is written, see `PeerConnection::accept`:
+                // cardano-node runs both kinds of connection with the same server.
+                debug!("N2C version query answered, closing");
                 peer_connection::reply_written(&replied, &mux_ended).await;
-                answered_queries.leave_open(peer_connection::AnsweredQuery::new(
-                    mux_handle.disarm(),
-                    mux_ended,
-                ));
                 return Ok(());
             }
             Ok(r) => debug!(version = r.version, "N2C handshake accepted"),
