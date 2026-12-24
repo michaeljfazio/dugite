@@ -7,9 +7,9 @@
 //! ConwayGovState = array(7) [
 //!   [0] proposals:        complex structure — captured as raw CBOR bytes
 //!   [1] committee:        StrictMaybe(Committee) — captured as raw CBOR bytes
-//!   [2] constitution:     array(2) [Anchor, ScriptHash]
+//!   [2] constitution:     array(2) [Anchor, guardrail script]
 //!                           Anchor     = array(2) [url_text, bytes(32)]
-//!                           ScriptHash = bytes(28) — direct bytestring, NOT wrapped
+//!                           guardrail script = null | bytes(28)
 //!   [3] curPParams:       array(31) — decoded via decode_pparams
 //!   [4] prevPParams:      array(31) — decoded via decode_pparams
 //!   [5] futurePParams:    tagged sum —
@@ -40,7 +40,7 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 
 use super::cbor_utils::{
-    decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash32,
+    decode_array_len, decode_credential, decode_hash28, decode_hash32, decode_null,
     decode_rational, decode_seq, decode_text, decode_uint, list_capacity, skip_cbor_value,
     MapReader,
 };
@@ -90,7 +90,7 @@ pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), Serializ
     let committee_size = skip_cbor_value(&data[off..])?;
     off += committee_size;
 
-    // ── [2] constitution — array(2) [Anchor, ScriptHash] ────────────────────
+    // ── [2] constitution — array(2) [Anchor, guardrail script] ──────────────
     let (constitution, n) = decode_constitution(&data[off..])?;
     off += n;
 
@@ -174,14 +174,9 @@ fn decode_strict_maybe_raw(data: &[u8]) -> Result<Option<Vec<u8>>, Serialization
 /// ```text
 /// array(2) [
 ///   Anchor     = array(2) [text_url, bytes(32)],
-///   ScriptHash = bytes(28)          -- direct bytestring (not StrictMaybe)
+///   guardrail script = null | bytes(28)
 /// ]
 /// ```
-///
-/// The anchor hash is 32 bytes; the script hash is 28 bytes.  On-chain,
-/// if no script hash guard is associated, the constitution can still carry
-/// a default hash (the wire format in preview epoch 1259 always includes a
-/// 28-byte script hash directly, not wrapped in a StrictMaybe).
 ///
 /// Returns `(Option<HaskellConstitution>, bytes_consumed)`.  A `None` is
 /// returned only if the outer array is empty; in practice this value is
@@ -221,13 +216,9 @@ fn decode_constitution(
     let (anchor_hash, n) = decode_hash32(&data[off..])?;
     off += n;
 
-    // ── ScriptHash = bytes(28) ───────────────────────────────────────────────
-    // In the Haskell wire format for Conway ConwayGovState, the script hash is
-    // encoded as a direct bytestring — NOT wrapped in a StrictMaybe array.
-    // Verified against preview epoch 1259 fixture.
-    let script_hash = decode_optional_script_hash(&data[off..])?;
-    let sh_size = skip_cbor_value(&data[off..])?;
-    off += sh_size;
+    // ── Guardrail script = null | bytes(28) ──────────────────────────────────
+    let (script_hash, n) = decode_guardrail_script(&data[off..])?;
+    off += n;
 
     Ok((
         Some(HaskellConstitution {
@@ -239,29 +230,17 @@ fn decode_constitution(
     ))
 }
 
-/// Decode the optional script hash field in a Constitution.
-///
-/// Haskell encodes this as a direct CBOR `bytes(28)` bytestring (not wrapped
-/// in a StrictMaybe).  If the major type is not 2 (bytestring) the field is
-/// treated as absent and `None` is returned — this guards against snapshots
-/// from future protocol versions that might change the encoding.
-fn decode_optional_script_hash(data: &[u8]) -> Result<Option<Hash28>, SerializationError> {
-    if data.is_empty() {
-        return Ok(None);
+/// Decode the guardrail script of a Constitution: null for none, else its hash, 28 bytes.
+/// Anything else is refused, as cardano-ledger does (`decodeNullStrictMaybe decCBOR`,
+/// 8af7a3a915, `Governance/Procedures.hs` L1044-1061).
+fn decode_guardrail_script(data: &[u8]) -> Result<(Option<Hash28>, usize), SerializationError> {
+    if let (true, n) = decode_null(data)? {
+        return Ok((None, n));
     }
-    let major = data[0] >> 5;
-    // Major type 2 = bytestring; 28 bytes → Hash28.
-    if major != 2 {
-        return Ok(None);
-    }
-    let (bytes, _) = decode_bytes(data)?;
-    if bytes.len() != 28 {
-        return Err(SerializationError::InvalidLength {
-            expected: 28,
-            got: bytes.len(),
-        });
-    }
-    Ok(Some(Hash28::from_bytes(bytes.try_into().unwrap())))
+    let (hash, n) = decode_hash28(data).map_err(|e| {
+        SerializationError::CborDecode(format!("Constitution guardrail script: {e}"))
+    })?;
+    Ok((Some(hash), n))
 }
 
 /// Decode the `FuturePParams` tagged sum.
@@ -1289,5 +1268,34 @@ mod proposals_roots_tests {
         let p = decode_proposals_with_roots(&proposals_cbor([None; 4], &[0x80])).expect("decode");
         assert!(p.actions.is_empty());
         assert_eq!(p.roots, HaskellGovRoots::default());
+    }
+
+    /// A Constitution whose guardrail script is the item `script`.
+    fn constitution(script: &[u8]) -> Vec<u8> {
+        [&[0x82, 0x82, 0x61, b'u', 0x58, 0x20][..], &[7; 32], script].concat()
+    }
+
+    #[test]
+    fn a_guardrail_script_is_null_or_a_script_hash() {
+        let hash = [&[0x58, 0x1c][..], &[0xfa; 28]].concat();
+        for (script, expected) in [
+            (&[0xf6][..], None),
+            (&hash[..], Some(Hash28::from_bytes([0xfa; 28]))),
+        ] {
+            let wire = constitution(script);
+            let (read, n) = decode_constitution(&wire).unwrap();
+            assert_eq!(read.unwrap().script_hash, expected);
+            assert_eq!(n, wire.len());
+        }
+    }
+
+    /// Taken as "no script", any of these would let through what the script refuses.
+    #[test]
+    fn a_guardrail_script_of_another_type_is_refused() {
+        for script in [&[0x00][..], &[0x60], &[0x80], &[0xa0], &[0xf4], &[0xf7]] {
+            let e = decode_constitution(&constitution(script)).unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("guardrail script"), "{script:x?}: {e}");
+        }
     }
 }

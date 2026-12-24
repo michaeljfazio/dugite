@@ -83,6 +83,9 @@ pub struct HaskellNewEpochState {
     /// nothing and reports converging-but-wrong values for ~20 epochs, with no
     /// way to tell that it is wrong.
     pub non_myopic: HaskellNonMyopic,
+    /// How many UTxO entries a `state` file held in its own UTxO field, where cardano-node
+    /// writes none. They are not decoded.
+    pub skipped_utxo_entries: u64,
 }
 
 /// `NonMyopic` as it appears in a Haskell ledger snapshot.

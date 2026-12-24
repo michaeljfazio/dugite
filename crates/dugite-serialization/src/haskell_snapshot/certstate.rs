@@ -16,8 +16,9 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_int, decode_null, decode_rational, decode_reward_address, decode_seq,
-    decode_text, decode_uint, expect_bls_key_nothing, skip_cbor_value, MapReader,
+    decode_hash32, decode_int, decode_null, decode_rational, decode_relay_ip, decode_relay_port,
+    decode_reward_address, decode_seq, decode_text, decode_uint, expect_bls_key_nothing,
+    skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
@@ -633,47 +634,16 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
             }
 
             // port: nullable uint
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (port, n) = decode_relay_port(&data[off..])?;
             off += n;
-            let port = if is_null {
-                None
-            } else {
-                let (p, n) = decode_uint(&data[off..])?;
-                off += n;
-                Some(p as u16)
-            };
 
             // ipv4: nullable bytes(4)
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (ipv4, n) = decode_relay_ip(&data[off..])?;
             off += n;
-            let ipv4 = if is_null {
-                None
-            } else {
-                let (b, n) = decode_bytes(&data[off..])?;
-                off += n;
-                if b.len() == 4 {
-                    Some([b[0], b[1], b[2], b[3]])
-                } else {
-                    None
-                }
-            };
 
             // ipv6: nullable bytes(16)
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (ipv6, n) = decode_relay_ip(&data[off..])?;
             off += n;
-            let ipv6 = if is_null {
-                None
-            } else {
-                let (b, n) = decode_bytes(&data[off..])?;
-                off += n;
-                if b.len() == 16 {
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(b);
-                    Some(arr)
-                } else {
-                    None
-                }
-            };
 
             Ok((HaskellRelay::SingleHostAddr(port, ipv4, ipv6), off))
         }
@@ -686,15 +656,8 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
             }
 
             // port: nullable uint
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (port, n) = decode_relay_port(&data[off..])?;
             off += n;
-            let port = if is_null {
-                None
-            } else {
-                let (p, n) = decode_uint(&data[off..])?;
-                off += n;
-                Some(p as u16)
-            };
 
             // dns: text
             let (dns, n) = decode_text(&data[off..])?;
@@ -820,12 +783,19 @@ fn decode_dstate(data: &[u8]) -> Result<(HaskellDState, usize), SerializationErr
     let (i_rewards_treasury, n) = decode_credential_coin_map(&data[off..])?;
     off += n;
 
+    // `DeltaCoin` is an unbounded `Integer` in cardano-ledger. No sum of a pot is near 64 bits.
+    let delta = |data: &[u8], field: &str| {
+        decode_int(data).map_err(|e| {
+            SerializationError::CborDecode(format!("InstantaneousRewards {field}: {e}"))
+        })
+    };
+
     // delta_reserves: int (signed)
-    let (delta_reserves, n) = decode_int(&data[off..])?;
+    let (delta_reserves, n) = delta(&data[off..], "deltaReserves")?;
     off += n;
 
     // delta_treasury: int (signed)
-    let (delta_treasury, n) = decode_int(&data[off..])?;
+    let (delta_treasury, n) = delta(&data[off..], "deltaTreasury")?;
     off += n;
 
     Ok((
@@ -1269,5 +1239,30 @@ mod tests {
 
         // A key of another shape is refused, not skipped.
         assert!(decode_dstate(&dstate(&[0x83, 0x19, 0x03, 0xe8])).is_err());
+    }
+
+    /// A `DState` with nothing in it but these two deltas between the pots.
+    fn dstate_with_deltas(reserves: &[u8], treasury: &[u8]) -> Vec<u8> {
+        [
+            &[0x84, 0xa0, 0xa0, 0xa0, 0x84, 0xa0, 0xa0][..],
+            reserves,
+            treasury,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_mir_delta_outside_64_signed_bits_is_refused_by_name() {
+        let (read, _) = decode_dstate(&dstate_with_deltas(&[0x20], &[0x01])).unwrap();
+        assert_eq!((read.delta_reserves, read.delta_treasury), (-1, 1));
+
+        let above = [0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+        for (field, wire) in [
+            ("deltaReserves", dstate_with_deltas(&above, &[0])),
+            ("deltaTreasury", dstate_with_deltas(&[0], &above)),
+        ] {
+            let e = decode_dstate(&wire).unwrap_err().to_string();
+            assert!(e.contains(field), "{field}: {e}");
+        }
     }
 }

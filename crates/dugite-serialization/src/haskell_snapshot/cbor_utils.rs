@@ -23,7 +23,8 @@ pub fn decode_uint(data: &[u8]) -> Result<(u64, usize), SerializationError> {
     decode_uint_info(data, info)
 }
 
-/// Decode a CBOR integer that could be unsigned (major 0) or negative (major 1).
+/// Decode a CBOR integer that could be unsigned (major 0) or negative (major 1). One outside
+/// the 64 bits of an `i64` is refused, not cut.
 pub fn decode_int(data: &[u8]) -> Result<(i64, usize), SerializationError> {
     if data.is_empty() {
         return Err(SerializationError::CborDecode("empty input".into()));
@@ -33,16 +34,22 @@ pub fn decode_int(data: &[u8]) -> Result<(i64, usize), SerializationError> {
     match major {
         0 => {
             let (v, n) = decode_uint_info(data, info)?;
-            Ok((v as i64, n))
+            Ok((int64(v)?, n))
         }
         1 => {
             let (v, n) = decode_uint_info(data, info)?;
-            Ok((-1 - v as i64, n))
+            Ok((-1 - int64(v)?, n))
         }
         _ => Err(SerializationError::CborDecode(format!(
             "expected int, got major {major}"
         ))),
     }
+}
+
+fn int64(v: u64) -> Result<i64, SerializationError> {
+    i64::try_from(v).map_err(|_| {
+        SerializationError::CborDecode(format!("integer of the size {v} is outside 64 signed bits"))
+    })
 }
 
 /// Internal: decode the integer value given the already-checked major type byte and
@@ -351,6 +358,38 @@ pub(super) fn decode_reward_address(data: &[u8]) -> Result<(Vec<u8>, usize), Ser
     let (address, n) = decode_bytes(data)?;
     crate::decode::reader::check_reward_account(address)?;
     Ok((address.to_vec(), n))
+}
+
+/// Decode the port of a relay, null for none: a `Word16` (`newtype Port`, cardano-ledger
+/// 8af7a3a915, `BaseTypes.hs` L700).
+pub(super) fn decode_relay_port(data: &[u8]) -> Result<(Option<u16>, usize), SerializationError> {
+    if let (true, n) = decode_null(data)? {
+        return Ok((None, n));
+    }
+    let (port, n) = decode_uint(data)?;
+    let port = u16::try_from(port).map_err(|_| {
+        SerializationError::CborDecode(format!("relay port: {port} is above 65535"))
+    })?;
+    Ok((Some(port), n))
+}
+
+/// Decode the IPv4 (`N` = 4) or IPv6 (`N` = 16) address of a relay, null for none. As in
+/// cardano-ledger, no other length is an address: too few bytes and bytes left over are both
+/// errors (`binaryGetDecoder`, 8af7a3a915, `Binary/Decoding/DecCBOR.hs` L227-268).
+pub(super) fn decode_relay_ip<const N: usize>(
+    data: &[u8],
+) -> Result<(Option<[u8; N]>, usize), SerializationError> {
+    if let (true, n) = decode_null(data)? {
+        return Ok((None, n));
+    }
+    let (address, n) = decode_bytes(data)?;
+    let address: [u8; N] = address.try_into().map_err(|_| {
+        SerializationError::CborDecode(format!(
+            "relay IP address: expected {N} bytes, got {}",
+            address.len()
+        ))
+    })?;
+    Ok((Some(address), n))
 }
 
 /// Decode a Haskell `WithOrigin<T>` array header:
