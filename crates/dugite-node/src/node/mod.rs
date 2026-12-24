@@ -102,7 +102,7 @@ use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement
 use crate::node::n2c_query::QueryHandler;
 
 use crate::node::forge_check::ForgeMode;
-use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
+use crate::node::networking::{DiffusionMode, NextDial, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_storage::background::{SnapshotScheduler, SNAPSHOT_SLOT_INTERVAL_IN_K};
@@ -611,6 +611,27 @@ fn charge_failed_connect(
 ) {
     if !lifecycle.is_some_and(|lc| lc.has_connection(addr)) {
         pm.peer_failed(addr);
+    }
+}
+
+/// A dial has failed: count that, then log it with the wait that follows from it.
+/// cardano-node's `PromoteColdFailed` has the same `delay`, at Info for every peer;
+/// it does not give the number of failures.
+fn dial_failed(
+    lifecycle: Option<&ConnectionLifecycleManager>,
+    pm: &mut NodePeerManager,
+    addr: &SocketAddr,
+    error: &ConnectError,
+) {
+    charge_failed_connect(lifecycle, pm, addr);
+    let NextDial {
+        delay_secs,
+        failures,
+    } = pm.next_dial(addr);
+    if pm.is_local_root(addr) {
+        info!(%addr, delay_secs, failures, "could not connect to a local root: {error}");
+    } else {
+        debug!(%addr, delay_secs, failures, "background cold->warm failed: {error}");
     }
 }
 
@@ -7558,15 +7579,11 @@ impl Node {
                                 lifecycle.dial_failed(addr, &error);
                             }
                             let mut pm = peer_manager.write().await;
-                            if pm.is_local_root(&addr) {
-                                info!(%addr, "could not connect to a local root: {error}");
-                            } else {
-                                debug!(%addr, "background cold->warm failed: {error}");
-                            }
-                            charge_failed_connect(
+                            dial_failed(
                                 self.connection_lifecycle.as_ref(),
                                 &mut pm,
                                 &addr,
+                                &error,
                             );
                             self.update_peer_metrics(&pm);
                         }

@@ -433,6 +433,17 @@ const ADOPTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60
 /// `maxInboundPeers` (L75-76).
 const MAX_ADOPTED_AT_ONCE: usize = 10;
 
+/// What the log says after a failure of a peer ([`NodePeerManager::next_dial`]).
+/// A field that is `None` is left out of the line.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct NextDial {
+    /// Seconds until the governor may dial the peer again, the random part
+    /// included, to a tenth. `None`: it does not wait, or has forgotten the peer.
+    pub delay_secs: Option<f64>,
+    /// Failures in a row. `None`: the governor has forgotten the peer.
+    pub failures: Option<u32>,
+}
+
 impl NodePeerManager {
     /// Create a new node peer manager with the given configuration.
     pub fn new(config: PeerManagerConfig) -> Self {
@@ -1503,6 +1514,24 @@ impl NodePeerManager {
             if let (Some(delay), Some(peer)) = (delay, self.inner.get_peer_mut(addr)) {
                 peer.next_connect_after = Some(std::time::Instant::now() + delay);
             }
+        }
+    }
+
+    /// When the governor may dial `addr` again, read back from what it goes by
+    /// (`peers_eligible_to_connect`). cardano-node logs the same
+    /// (`KnownPeers.lookupConnectTime` in ouroboros-network 2.1.1.0
+    /// `Governor/EstablishedPeers.hs`, `jobPromoteColdPeer`).
+    pub fn next_dial(&self, addr: &SocketAddr) -> NextDial {
+        let Some(peer) = self.inner.get_peer(addr) else {
+            return NextDial::default();
+        };
+        let now = std::time::Instant::now();
+        let wait = peer
+            .next_connect_after
+            .and_then(|at| at.checked_duration_since(now));
+        NextDial {
+            delay_secs: wait.map(|w| (w.as_secs_f64() * 10.0).round() / 10.0),
+            failures: Some(peer.failure_count),
         }
     }
 

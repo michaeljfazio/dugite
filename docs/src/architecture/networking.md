@@ -348,7 +348,8 @@ take us for an unknown node. The next attempt comes after the delay above, as in
 - **Several network interfaces:** with a specific listen IP the node reaches only the peers that are routed from
   that address. Listen on `0.0.0.0` (or `::`) and the system picks the right source address for each peer. A failed
   dial names its source: `connect to ... failed: ... (dialled from 10.0.0.5:3001)`, at Info for local roots and at
-  Debug for others
+  Debug for others. `delay_secs` in that line is the wait before the next attempt, random part included, and
+  `failures` the number of failures in a row. The line about a lost connection has both too
 - **A loopback listen address, or a peer of the other IP version:** the system picks the source port, and such peers
   take this node for an unknown peer. The log says so once, at WARN for a loopback address and at Info otherwise. With
   a loopback address cardano-node reaches no other host at all; dugite does, so that a local node can sync

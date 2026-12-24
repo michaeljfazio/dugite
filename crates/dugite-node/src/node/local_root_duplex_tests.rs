@@ -6,15 +6,19 @@
 //! topology names, and the governor never churns it. These tests run both
 //! nodes' lifecycle managers over real loopback TCP connections.
 
-use super::connection_lifecycle::ConnectionLifecycleManager;
+use super::client_error_tests::Log;
+use super::connection_lifecycle::{ConnectError, ConnectionLifecycleManager};
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
-use super::{accept_n2n, bind_n2n_listener, charge_failed_connect, outbound_pairing_addr};
+use super::{
+    accept_n2n, bind_n2n_listener, charge_failed_connect, dial_failed, outbound_pairing_addr,
+};
 use crate::config::DiffusionMode;
+use crate::topology::LocalRootGroup;
 use dugite_network::peer::governor::{
     Governor, GovernorAction, GovernorConfig, LocalRootGroupTarget,
 };
-use dugite_network::peer::manager::PeerState;
+use dugite_network::peer::manager::{PeerSource, PeerState};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -396,4 +400,110 @@ async fn a_root_that_went_silent_can_be_dialled_at_once() {
         accept
     );
     assert_eq!(peer, us.addr);
+}
+
+/// The line gives the count and the wait that the governor goes by, the random
+/// part included: a wait computed a second time would differ.
+#[track_caller]
+pub(super) fn assert_gives_the_wait(
+    line: &str,
+    pm: &NodePeerManager,
+    addr: SocketAddr,
+    failures: u32,
+) {
+    let field = |name: &str| {
+        let (_, rest) = line
+            .split_once(&format!("{name}="))
+            .unwrap_or_else(|| panic!("no {name}: {line}"));
+        rest.split(' ').next().unwrap().to_owned()
+    };
+    let peer = pm.inner.get_peer(&addr).unwrap();
+    assert_eq!(peer.failure_count, failures);
+    assert_eq!(field("failures"), failures.to_string(), "{line}");
+    let left = peer
+        .next_connect_after
+        .unwrap()
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64();
+    let said: f64 = field("delay_secs").parse().unwrap();
+    // Read a little later than logged, and logged to a tenth.
+    assert!((-0.06..1.0).contains(&(said - left)), "{left}: {line}");
+}
+
+/// The wait after a failed dial grows to 160 s. The log says so, or the node looks
+/// as if it had given the root up.
+#[test]
+fn a_failed_dial_of_a_local_root_logs_the_wait() {
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    let roots: Vec<SocketAddr> = (1..=7)
+        .map(|n| format!("192.0.2.{n}:3001").parse().unwrap())
+        .collect();
+    let access_points: Vec<_> = roots
+        .iter()
+        .map(|a| serde_json::json!({ "address": a.ip().to_string(), "port": a.port() }))
+        .collect();
+    let groups = serde_json::json!([{ "accessPoints": access_points, "advertise": false }]);
+    pm.set_local_root_flags(&serde_json::from_value::<Vec<LocalRootGroup>>(groups).unwrap());
+
+    let (log, _guard) = Log::capture();
+    for (before, &addr) in (0..).zip(&roots) {
+        pm.inner.add_peer(addr, PeerSource::Topology);
+        pm.inner.get_peer_mut(&addr).unwrap().failure_count = before;
+        dial_failed(None, &mut pm, &addr, &ConnectError::Io("refused".into()));
+        let lines = log.lines_with(&format!("addr={addr} "));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("could not connect to a local root: refused"));
+        assert_gives_the_wait(&lines[0], &pm, addr, before + 1);
+    }
+}
+
+/// A root that has to dial us, and has not yet, is looked at again after the same
+/// wait as one whose dial failed.
+#[tokio::test]
+async fn waiting_for_a_local_root_logs_the_wait() {
+    let mut us = TestNode::new();
+    let addr: SocketAddr = "192.0.2.1:3001".parse().unwrap();
+    us.add_root(addr, true);
+    let (log, _guard) = Log::capture();
+    us.lc
+        .handle_governor_action(GovernorAction::PromoteToWarm(addr), &mut us.pm)
+        .await;
+    let lines = log.lines_with("waiting for a local root");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_gives_the_wait(&lines[0], &us.pm, addr, 1);
+}
+
+/// So does a connection that we close because of the peer, and one that dies.
+#[tokio::test]
+async fn a_lost_connection_logs_the_wait() {
+    let mut us = TestNode::new();
+    let mut closed = TestNode::new();
+    let mut dead = TestNode::new();
+    for neighbour in [&mut closed, &mut dead] {
+        us.add_local_root(neighbour.addr);
+        us.dial(neighbour).await;
+    }
+    let (log, _guard) = Log::capture();
+
+    let number = us.lc.connection_numbers(closed.addr)[0];
+    assert!(us.lc.fail_connection(closed.addr, number, &mut us.pm).await);
+    let lines = log.lines_with("lost the connection to a peer that we used");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_gives_the_wait(&lines[0], &us.pm, closed.addr, 1);
+
+    dead.lc
+        .disconnect_failed(us.addr, &mut dead.pm)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while us.lc.has_connection(&dead.addr) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            us.lc.cleanup_dead_connections(&mut us.pm).await;
+        }
+    })
+    .await
+    .expect("the connection dies");
+    let lines = log.lines_with("removed dead connection (last to peer)");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_gives_the_wait(&lines[0], &us.pm, dead.addr, 1);
 }
