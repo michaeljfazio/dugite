@@ -12,9 +12,10 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::manager::{PeerManager, PeerState};
+use super::metrics::HotScore;
 use super::selection::{
-    select_best_cold_eligible, select_best_warm, select_lowest_reputation_cold, select_worst_hot,
-    select_worst_warm,
+    cold_promotion_order, hot_demotion_order, select_cold_to_forget, select_warm_to_demote,
+    select_worst_hot, warm_demotion_order, warm_promotion_order,
 };
 
 /// Target peer counts for the governor.
@@ -82,9 +83,9 @@ pub struct GovernorConfig {
     /// Maps to Haskell `defaultBulkChurnInterval = 900 s` (15 min). Selected
     /// over [`hot_churn_interval`] only while [`Governor::bulk_sync_mode`] is set.
     pub bulk_sync_churn_interval: Duration,
-    /// Minimum interval between cold churn sweeps (forget lowest-reputation cold peers).
+    /// Minimum interval between cold churn sweeps (forget cold peers).
     pub cold_churn_interval: Duration,
-    /// Minimum interval between warm churn rotations (demote worst warm, promote best cold).
+    /// Minimum interval between warm churn rotations (demote a warm peer, or promote a cold one).
     pub warm_churn_interval: Duration,
     /// Per-peer cooldown after a hot→warm demotion during which the peer
     /// is excluded from Cold→Warm and Warm→Hot re-promotion candidates.
@@ -153,7 +154,7 @@ pub enum GovernorAction {
     DiscoverMore,
     /// Forget (remove) a cold peer from the registry.
     ///
-    /// Emitted during cold churn to evict lowest-reputation non-topology peers
+    /// Emitted during cold churn to evict non-topology peers
     /// when the cold pool exceeds 150% of `max_cold`.
     ForgetPeer(SocketAddr),
     /// Request peer addresses from a warm peer via PeerSharing protocol.
@@ -168,9 +169,9 @@ pub enum GovernorAction {
 ///
 /// Implements three independent churn timers matching Haskell's
 /// `Ouroboros.Network.PeerSelection.Governor`:
-/// - Hot churn: rotates one hot peer (demote worst, promote best warm)
-/// - Cold churn: forgets lowest-reputation cold peers when pool is oversized
-/// - Warm churn: rotates warm peers based on quality scoring
+/// - Hot churn: rotates one hot peer against a warm one
+/// - Cold churn: forgets cold peers when pool is oversized
+/// - Warm churn: rotates one warm peer; which one: `super::selection`
 pub struct Governor {
     config: GovernorConfig,
     last_hot_churn: Instant,
@@ -338,6 +339,31 @@ impl Governor {
         self.in_progress_promote_warm.remove(addr);
     }
 
+    /// What the demotion of a hot peer went by, so that the choice can be checked in the
+    /// log. `delivering_since` is the slot that decides between equal scores: no slot goes
+    /// first, then the lowest; between equals in both, a draw decided.
+    fn log_hot_demotion(
+        &self,
+        rule: &str,
+        peer: SocketAddr,
+        (score, delivering_since): HotScore,
+        fetcher: Option<SocketAddr>,
+    ) {
+        tracing::debug!(
+            %peer,
+            rule,
+            score,
+            score_counts = if self.bulk_sync_mode {
+                "bytes fetched"
+            } else {
+                "headers and blocks delivered first"
+            },
+            ?delivering_since,
+            ?fetcher,
+            "Governor demotes a hot peer to warm"
+        );
+    }
+
     /// cardano-node's demotions of big ledger peers above their targets
     /// (ouroboros-network 2.1.1.0 `Governor/ActivePeers.hs`
     /// `aboveTargetBigLedgerPeers` L657-735, `Governor/EstablishedPeers.hs`
@@ -345,28 +371,27 @@ impl Governor {
     ///
     /// - hot: above `target_hot_big_ledger`, demote `active - target -
     ///   |demoting to cold|` of the hot big ledger peers that are not local
-    ///   roots and not already demoting to cold, worst first by the hot
-    ///   demotion rank, to warm;
+    ///   roots and not already demoting to cold, to warm, in the order of
+    ///   [`hot_demotion_order`];
     /// - warm: above `target_warm_big_ledger`, demote `min(established -
     ///   target, established - active) - |warm→hot in flight| - |warm big
     ///   ledger peers demoting to cold|` of the warm big ledger peers not in
-    ///   flight, picked at random, to cold.
+    ///   flight, to cold, in the order of [`warm_demotion_order`].
     ///
     /// Peers the trusted-only clamp demotes to cold this tick are the ones
     /// `inProgressDemoteToCold` holds. A warm→cold demotion completes before
     /// the next tick here, so `inProgressDemoteWarm` is empty at a tick.
+    #[allow(clippy::too_many_arguments)]
     fn demote_big_ledger_peers_above_target(
         &mut self,
         peer_manager: &PeerManager,
+        active_fetch_peer: Option<SocketAddr>,
         big_ledger_peers: &HashSet<SocketAddr>,
         local_root_members: &HashSet<SocketAddr>,
         demoting_to_cold: &HashSet<SocketAddr>,
         now: Instant,
         actions: &mut Vec<GovernorAction>,
     ) {
-        use super::selection::hot_demotion_rank;
-        use rand::seq::SliceRandom;
-
         let state = |a: &SocketAddr| peer_manager.get_peer(a).map(|p| p.state);
         let hot: Vec<SocketAddr> = big_ledger_peers
             .iter()
@@ -387,19 +412,14 @@ impl Governor {
             let hot_demoting_to_cold = hot.iter().filter(|a| demoting_to_cold.contains(a)).count();
             let to_demote = active - target_hot;
             let to_demote = to_demote.saturating_sub(hot_demoting_to_cold);
-            let mut available: Vec<(SocketAddr, f64)> = hot
+            let available: Vec<SocketAddr> = hot
                 .iter()
                 .copied()
                 .filter(|a| !demoting_to_cold.contains(a) && !local_root_members.contains(a))
-                .filter_map(|a| {
-                    peer_manager
-                        .get_peer(&a)
-                        .map(|p| (a, hot_demotion_rank(p, self.bulk_sync_mode)))
-                })
                 .collect();
-            available
-                .sort_by(|(_, x), (_, y)| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            for (addr, _) in available.into_iter().take(to_demote) {
+            let order = hot_demotion_order(peer_manager, self.bulk_sync_mode, available);
+            for (addr, score) in order.into_iter().take(to_demote) {
+                self.log_hot_demotion("big ledger target", addr, score, active_fetch_peer);
                 actions.push(GovernorAction::DemoteToWarm(addr));
                 self.record_demote(addr, now);
             }
@@ -414,7 +434,7 @@ impl Governor {
             let to_demote = to_demote
                 .saturating_sub(self.in_progress_promote_warm.len())
                 .saturating_sub(warm_demoting_to_cold);
-            let mut available: Vec<SocketAddr> = warm
+            let available: Vec<SocketAddr> = warm
                 .iter()
                 .copied()
                 .filter(|a| {
@@ -423,9 +443,8 @@ impl Governor {
                         && peer_manager.get_peer(a).is_some_and(|p| !p.deactivating)
                 })
                 .collect();
-            available.sort();
-            available.shuffle(&mut rand::rng());
-            for addr in available.into_iter().take(to_demote) {
+            let order = warm_demotion_order(peer_manager, available);
+            for addr in order.into_iter().take(to_demote) {
                 actions.push(GovernorAction::DemoteToCold(addr));
             }
         }
@@ -629,7 +648,7 @@ impl Governor {
             if warm_or_hot_count < group.warm_valency {
                 let needed = group.warm_valency - warm_or_hot_count;
                 let mut promoted = 0;
-                for addr in &group.members {
+                for addr in &cold_promotion_order(group.members.iter().copied().collect()) {
                     if promoted >= needed {
                         break;
                     }
@@ -665,7 +684,9 @@ impl Governor {
             if hot_member_count < group.hot_valency {
                 let needed = group.hot_valency - hot_member_count;
                 let mut promoted = 0;
-                for addr in &group.members {
+                for addr in
+                    &warm_promotion_order(peer_manager, group.members.iter().copied().collect())
+                {
                     if promoted >= needed {
                         break;
                     }
@@ -718,7 +739,7 @@ impl Governor {
                     .into_iter()
                     .filter(|a| big_ledger_peers.contains(a))
                     .collect();
-                for addr in eligible_blps {
+                for addr in cold_promotion_order(eligible_blps) {
                     if promoted >= needed {
                         break;
                     }
@@ -774,7 +795,7 @@ impl Governor {
                     .into_iter()
                     .filter(|a| big_ledger_peers.contains(a) && !not_activatable.contains(a))
                     .collect();
-                for addr in warm_blps {
+                for addr in warm_promotion_order(peer_manager, warm_blps) {
                     if promoted >= needed {
                         break;
                     }
@@ -819,7 +840,7 @@ impl Governor {
         if warm_count + hot_count + connects_in_progress < self.config.targets.target_warm {
             let needed =
                 self.config.targets.target_warm - (warm_count + hot_count + connects_in_progress);
-            let cold_peers = peer_manager.peers_eligible_to_connect();
+            let cold_peers = cold_promotion_order(peer_manager.peers_eligible_to_connect());
             let mut promoted = 0;
             for &addr in &cold_peers {
                 if promoted >= needed {
@@ -875,7 +896,8 @@ impl Governor {
             .count();
         if hot_count + activations_in_progress < self.config.targets.target_hot {
             let needed = self.config.targets.target_hot - (hot_count + activations_in_progress);
-            let warm_peers = peer_manager.peers_in_state(PeerState::Warm);
+            let warm_peers =
+                warm_promotion_order(peer_manager, peer_manager.peers_in_state(PeerState::Warm));
             let mut promoted = 0;
             for &addr in &warm_peers {
                 if promoted >= needed {
@@ -969,7 +991,7 @@ impl Governor {
         // Demote hot → warm if above target.
         // Local root members are excluded — they must never be demoted by
         // aggregate targets, matching Haskell's `Set.\\ LocalRootPeers.keysSet`.
-        // Remaining candidates are sorted by score so the worst are demoted first.
+        // The others go in the order of `hot_demotion_order`.
         //
         // Uses the EFFECTIVE hot count, which includes any warm→hot
         // promotions queued earlier in the same tick (BLP path, etc.).
@@ -991,8 +1013,6 @@ impl Governor {
         let effective_hot_count =
             (hot_count + in_progress_warm_to_hot).saturating_sub(trusted_clamp_demoted_hot);
         if effective_hot_count > self.config.targets.target_hot {
-            use super::selection::hot_demotion_rank;
-
             let excess = effective_hot_count - self.config.targets.target_hot;
             // Candidates: already-Hot peers (not local root, not BLP — BLP
             // demotion is handled by aboveTargetBigLedgerPeers below).
@@ -1009,42 +1029,33 @@ impl Governor {
             // receive the same protection on the next tick.
             //
             // #909: the identity exclusion alone leaves a gap — the slot is
-            // released BETWEEN batches, and the pre-#909 rank (`peer_score`)
-            // actively punished the downloader because keepalive RTT inflates
-            // under its own bulk transfer.  The rank is now
-            // `hot_demotion_rank`, which in bulk-sync mode sorts by
-            // fetchyness-bytes ascending exactly as Haskell's
-            // `simpleChurnModePeerSelectionPolicy` does, so the downloader is
-            // structurally last even in the between-batches window.
-            let mut scored: Vec<(SocketAddr, f64)> = peer_manager
+            // released BETWEEN batches. While syncing, `hot_demotion_order` goes by
+            // fetchyness bytes, so the downloader is last then as well.
+            let available: Vec<SocketAddr> = peer_manager
                 .peers_in_state(PeerState::Hot)
                 .into_iter()
-                .filter_map(|addr| {
-                    if local_root_members.contains(&addr) {
-                        return None;
+                .filter(|addr| {
+                    if local_root_members.contains(addr) {
+                        return false;
                     }
-                    if big_ledger_peers.contains(&addr) {
-                        return None;
+                    if big_ledger_peers.contains(addr) {
+                        return false;
                     }
                     // Never demote the peer currently holding the BlockFetch slot —
                     // killing a mid-download fetch resets throughput to near zero
                     // until another peer claims the slot after its 10ms poll tick.
-                    if active_fetch_peer == Some(addr) {
-                        return None;
+                    if active_fetch_peer == Some(*addr) {
+                        return false;
                     }
                     // Already scheduled for a straight-to-Cold demotion by
                     // the trusted-only clamp sweep above (#920) — do not
                     // also demote it Hot→Warm here.
-                    if trusted_clamp_demoted.contains(&addr) {
-                        return None;
-                    }
-                    peer_manager
-                        .get_peer(&addr)
-                        .map(|info| (addr, hot_demotion_rank(info, self.bulk_sync_mode)))
+                    !trusted_clamp_demoted.contains(addr)
                 })
                 .collect();
-            scored.sort_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for (addr, _) in scored.into_iter().take(excess) {
+            let order = hot_demotion_order(peer_manager, self.bulk_sync_mode, available);
+            for (addr, score) in order.into_iter().take(excess) {
+                self.log_hot_demotion("active target", addr, score, active_fetch_peer);
                 actions.push(GovernorAction::DemoteToWarm(addr));
                 // Record cooldown so the demoted peer is not immediately
                 // re-promoted on the next governor tick (#671).
@@ -1055,6 +1066,7 @@ impl Governor {
         // ── Big ledger peers above their active and established targets ──
         self.demote_big_ledger_peers_above_target(
             peer_manager,
+            active_fetch_peer,
             big_ledger_peers,
             &local_root_members,
             &trusted_clamp_demoted,
@@ -1068,31 +1080,24 @@ impl Governor {
         // topology (local root) peers — all other demotion paths exclude them.
         // Matches Haskell's `aboveTargetLocal` in `ActivePeers.hs`.
         //
-        // The worst-scoring peer in the group is demoted first (ascending sort
-        // so index 0 is the lowest score / highest latency).
+        // Which ones: `hot_demotion_order`, as for every other hot peer.
         {
-            use super::selection::peer_score;
             for group in local_root_groups {
-                let mut hot_members: Vec<(SocketAddr, f64)> = group
+                let hot_members: Vec<SocketAddr> = group
                     .members
                     .iter()
-                    .filter_map(|addr| {
-                        peer_manager.get_peer(addr).and_then(|info| {
-                            if info.state == PeerState::Hot {
-                                Some((*addr, peer_score(info)))
-                            } else {
-                                None
-                            }
-                        })
+                    .copied()
+                    .filter(|addr| {
+                        peer_manager
+                            .get_peer(addr)
+                            .is_some_and(|info| info.state == PeerState::Hot)
                     })
                     .collect();
                 if hot_members.len() > group.hot_valency {
                     let excess = hot_members.len() - group.hot_valency;
-                    // Sort ascending — lowest score (worst peer) first.
-                    hot_members.sort_by(|(_, a), (_, b)| {
-                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    for (addr, _) in hot_members.into_iter().take(excess) {
+                    let order = hot_demotion_order(peer_manager, self.bulk_sync_mode, hot_members);
+                    for (addr, score) in order.into_iter().take(excess) {
+                        self.log_hot_demotion("local root target", addr, score, active_fetch_peer);
                         actions.push(GovernorAction::DemoteToWarm(addr));
                         // NOTE: local root demotions intentionally do NOT
                         // record a cooldown — the per-group belowTargetLocal
@@ -1115,17 +1120,15 @@ impl Governor {
 
         // ── Hot churn ───────────────────────────────────────────────────
         // Periodically rotate one hot peer to keep the active set fresh.
-        // Uses scoring to demote the worst hot peer and promote the best warm.
+        // `hot_demotion_order` and `warm_promotion_order` say which.
         // The cadence is faster while bulk-syncing (catch-up) than when caught
         // up, mirroring Haskell's BulkSync vs Deadline churn intervals.
         if now.saturating_duration_since(self.last_hot_churn) >= self.effective_hot_churn_interval()
             && hot_count > 1
         {
-            // #909: the churn-rotation path had NO fetch-slot exclusion at all
-            // (only Topology peers were protected) and ranked by `peer_score`,
-            // so at the bulk-sync cadence it could rotate out the live
-            // downloader. Rank by fetchyness and exclude the slot holder, same
-            // as `aboveTargetOther` above.
+            // #909: the holder of the fetch slot is excluded, as in
+            // `aboveTargetOther` above: at the bulk-sync cadence the rotation
+            // would otherwise take out the live downloader.
             //
             // Also exclude peers the trusted-only clamp sweep already
             // demoted straight to Cold this tick (#920) — a redundant
@@ -1149,30 +1152,33 @@ impl Governor {
                 .chain(trusted_clamp_demoted.iter().copied())
                 .chain(big_ledger_peers.iter().copied())
                 .collect();
-            if let Some(churn_out) =
+            if let Some((churn_out, score)) =
                 select_worst_hot(peer_manager, self.bulk_sync_mode, &fetch_exclusion)
             {
+                self.log_hot_demotion("churn", churn_out, score, active_fetch_peer);
                 actions.push(GovernorAction::DemoteToWarm(churn_out));
                 self.record_demote(churn_out, now);
             }
-            let not_promoted: HashSet<SocketAddr> =
-                not_churned.union(&not_activatable).copied().collect();
-            if let Some(churn_in) = select_best_warm(peer_manager, &not_promoted) {
-                // Don't promote a peer that's in cooldown — picking another
-                // candidate keeps the churn cycle productive.
-                // Also skip immature inbound peers (#703 fix B).
-                if !self.in_cooldown(&churn_in, now)
-                    && !fresh_inbound.contains(&churn_in)
-                    && !self.is_restricted(&churn_in)
-                {
-                    actions.push(GovernorAction::PromoteToHot(churn_in));
-                }
+            // Not one that is on its way already, in its cooldown (another one keeps
+            // the churn productive) or a fresh inbound one (#703 fix B).
+            let mut warm = peer_manager.peers_in_state(PeerState::Warm);
+            warm.retain(|addr| {
+                !not_churned.contains(addr)
+                    && !not_activatable.contains(addr)
+                    && !self.in_progress_promote_warm.contains(addr)
+                    && !trusted_clamp_demoted.contains(addr)
+                    && !self.in_cooldown(addr, now)
+                    && !fresh_inbound.contains(addr)
+                    && !self.is_restricted(addr)
+            });
+            if let Some(churn_in) = warm_promotion_order(peer_manager, warm).first() {
+                actions.push(GovernorAction::PromoteToHot(*churn_in));
             }
             self.last_hot_churn = now;
         }
 
         // ── Cold churn ──────────────────────────────────────────────────
-        // Forget lowest-reputation cold peers when the pool exceeds 150% of
+        // Forget cold peers (`cold_forget_order`) when the pool exceeds 150% of
         // max_cold. Topology peers are never forgotten (root peers from config).
         if now.saturating_duration_since(self.last_cold_churn) >= self.config.cold_churn_interval {
             let threshold = self.config.targets.max_cold * 3 / 2;
@@ -1181,7 +1187,7 @@ impl Governor {
                 // #879: exclude big-ledger peers from cold-churn eviction so an
                 // adversary flooding the cold pool cannot evict freshly-discovered
                 // top-stake peers (eclipse pressure).
-                let to_forget = select_lowest_reputation_cold(peer_manager, excess, &not_churned);
+                let to_forget = select_cold_to_forget(peer_manager, excess, &not_churned);
                 for addr in to_forget {
                     actions.push(GovernorAction::ForgetPeer(addr));
                 }
@@ -1190,8 +1196,8 @@ impl Governor {
         }
 
         // ── Warm churn ──────────────────────────────────────────────────
-        // Rotate warm peers based on quality: demote worst if above target,
-        // promote best cold if below target.
+        // Rotate warm peers: demote one if above target (`warm_demotion_order`),
+        // promote a cold one if below (`cold_promotion_order`).
         //
         // Note: warm-churn emits `DemoteToCold` (full disconnect), not
         // `DemoteToWarm`. This is the warm-pool turnover path, not the
@@ -1203,16 +1209,25 @@ impl Governor {
                     .copied()
                     .filter(|a| peer_manager.get_peer(a).is_some_and(|p| p.deactivating))
                     .chain(not_churned.iter().copied())
+                    // `inProgressPromoteWarm` and `inProgressDemoteToCold`
+                    // (`Governor/EstablishedPeers.hs` `aboveTargetOther`).
+                    .chain(self.in_progress_promote_warm.iter().copied())
+                    .chain(trusted_clamp_demoted.iter().copied())
                     .collect();
-                if let Some(worst) = select_worst_warm(peer_manager, &not_demoted) {
-                    actions.push(GovernorAction::DemoteToCold(worst));
+                if let Some(taken) = select_warm_to_demote(peer_manager, &not_demoted) {
+                    actions.push(GovernorAction::DemoteToCold(taken));
                 }
             }
             if warm_count < self.config.targets.target_warm {
-                if let Some(best) = select_best_cold_eligible(peer_manager, &not_churned) {
-                    if !self.in_cooldown(&best, now) && !self.is_restricted(&best) {
-                        actions.push(GovernorAction::PromoteToWarm(best));
-                    }
+                let mut cold = peer_manager.peers_eligible_to_connect();
+                cold.retain(|addr| {
+                    !not_churned.contains(addr)
+                        && !self.in_progress_promote_cold.contains(addr)
+                        && !self.in_cooldown(addr, now)
+                        && !self.is_restricted(addr)
+                });
+                if let Some(taken) = cold_promotion_order(cold).first() {
+                    actions.push(GovernorAction::PromoteToWarm(*taken));
                 }
             }
             self.last_warm_churn = now;
@@ -1480,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_churn_forgets_lowest_reputation() {
+    fn cold_churn_forgets_the_excess_but_no_topology_peer() {
         let mut pm = PeerManager::new();
         // Add 160 cold peers (> 150% of max_cold=50 → threshold=75).
         // Use Dns/Ledger sources so they're eligible for eviction.
@@ -1491,12 +1506,10 @@ mod tests {
                 PeerSource::Ledger
             };
             pm.add_peer(test_addr(3000 + i), source);
-            // Set reputation proportional to port: lower port = lower reputation.
-            pm.get_peer_mut(&test_addr(3000 + i)).unwrap().reputation = i as f64 / 160.0;
         }
-        // Add one topology peer with the lowest reputation — must not be forgotten.
+        // Add one topology peer with the most failures — must not be forgotten.
         pm.add_peer(test_addr(2999), PeerSource::Topology);
-        pm.get_peer_mut(&test_addr(2999)).unwrap().reputation = 0.0;
+        pm.get_peer_mut(&test_addr(2999)).unwrap().failure_count = 1_000;
 
         let config = GovernorConfig {
             targets: PeerTargets {
@@ -1523,29 +1536,18 @@ mod tests {
             })
             .collect();
 
-        // Should forget excess peers: 160 cold (non-topology) - 50 max_cold = 110.
-        // (topology peer at 2999 doesn't count toward cold_count in peers_in_state).
-        // Actually the topology peer IS cold, so cold_count=161, excess=161-50=111.
-        assert!(!forget_actions.is_empty());
-        // Topology peer must never be forgotten.
+        // 161 cold peers, the topology peer among them, less max_cold.
+        assert_eq!(forget_actions.len(), 111);
         assert!(!forget_actions.contains(&test_addr(2999)));
-        // All forgotten peers should be low-reputation.
-        for addr in &forget_actions {
-            let peer = pm.get_peer(addr).unwrap();
-            assert_ne!(peer.source, PeerSource::Topology);
-        }
     }
 
     #[test]
-    fn warm_churn_demotes_worst_when_above_target() {
+    fn warm_churn_demotes_one_when_above_target() {
         let mut pm = PeerManager::new();
-        // Create 15 warm peers with varying latency (target_warm=10).
+        // Create 15 warm peers (target_warm=10).
         for i in 0..15u16 {
             pm.add_peer(test_addr(3000 + i), PeerSource::Dns);
             pm.promote_to_warm(&test_addr(3000 + i));
-            pm.get_peer_mut(&test_addr(3000 + i))
-                .unwrap()
-                .update_latency((i as f64) * 100.0);
         }
 
         let config = GovernorConfig {
@@ -1576,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_churn_promotes_best_cold_when_below_target() {
+    fn warm_churn_promotes_a_cold_peer_when_below_target() {
         let mut pm = PeerManager::new();
         // 3 warm peers (below target_warm=10).
         for i in 0..3u16 {
@@ -1610,8 +1612,11 @@ mod tests {
             .iter()
             .filter(|a| matches!(a, GovernorAction::PromoteToWarm(_)))
             .count();
-        // Target-driven: needs 10 - (3+0) = 7. Warm churn also adds 1.
-        assert!(promote_warm_count >= 7);
+        // Target-driven: needs 10 - (3+0) = 7. Warm churn adds one more, and no
+        // peer that is on its way already.
+        assert_eq!(promote_warm_count, 8);
+        let distinct: HashSet<String> = actions.iter().map(|a| format!("{a:?}")).collect();
+        assert_eq!(distinct.len(), actions.len(), "{actions:?}");
     }
 
     #[test]
@@ -1757,24 +1762,19 @@ mod tests {
     }
 
     #[test]
-    fn hot_churn_uses_scoring() {
+    fn hot_churn_takes_the_peer_that_delivers_nothing_however_near_it_is() {
         let mut pm = PeerManager::new();
-        // Create 3 hot peers with different quality.
         for i in 0..3u16 {
             pm.add_peer(test_addr(3000 + i), PeerSource::Dns);
             pm.promote_to_warm(&test_addr(3000 + i));
             pm.promote_to_hot(&test_addr(3000 + i));
         }
-        // Make 3002 the worst (highest latency, lowest reputation).
-        pm.get_peer_mut(&test_addr(3002))
-            .unwrap()
-            .update_latency(999.0);
-        pm.get_peer_mut(&test_addr(3002)).unwrap().reputation = 0.1;
-        // Make 3000 the best.
-        pm.get_peer_mut(&test_addr(3000))
-            .unwrap()
-            .update_latency(5.0);
-        pm.get_peer_mut(&test_addr(3000)).unwrap().reputation = 0.9;
+        let (near, far) = (test_addr(3002), test_addr(3000));
+        pm.get_peer_mut(&near).unwrap().update_latency(1.0);
+        pm.get_peer_mut(&far).unwrap().update_latency(999.0);
+        for (slot, addr) in [(1, far), (2, test_addr(3001))] {
+            pm.metrics().header_delivered(addr, slot, Instant::now());
+        }
 
         let config = GovernorConfig {
             targets: PeerTargets {
@@ -1793,7 +1793,6 @@ mod tests {
         let mut gov = Governor::new(config);
         let actions = gov.compute_actions(&pm, &[]);
 
-        // The worst hot peer (3002) should be demoted.
         let demoted: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -1801,10 +1800,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(
-            demoted.contains(&test_addr(3002)),
-            "worst hot peer should be demoted during churn"
-        );
+        assert_eq!(demoted, [near]);
     }
 
     /// Churn and local roots, whatever source the peer was first learnt from:
@@ -2597,20 +2593,19 @@ mod tests {
         let mut pm = PeerManager::new();
 
         // Two topology peers both promoted to Hot.
-        let good_addr = test_addr(9000); // low latency → high score → keep
-        let bad_addr = test_addr(9001); // high latency → low score → demote
+        let good_addr = test_addr(9000); // delivers first → keep
+        let bad_addr = test_addr(9001); // near, but delivers nothing → demote
 
         pm.add_peer(good_addr, PeerSource::Topology);
         pm.promote_to_warm(&good_addr);
         pm.promote_to_hot(&good_addr);
-        pm.get_peer_mut(&good_addr).unwrap().update_latency(5.0);
-        pm.get_peer_mut(&good_addr).unwrap().reputation = 0.9;
+        pm.get_peer_mut(&good_addr).unwrap().update_latency(999.0);
+        pm.metrics().block_delivered(good_addr, 1, Instant::now());
 
         pm.add_peer(bad_addr, PeerSource::Topology);
         pm.promote_to_warm(&bad_addr);
         pm.promote_to_hot(&bad_addr);
-        pm.get_peer_mut(&bad_addr).unwrap().update_latency(999.0);
-        pm.get_peer_mut(&bad_addr).unwrap().reputation = 0.1;
+        pm.get_peer_mut(&bad_addr).unwrap().update_latency(5.0);
 
         // Group hot_valency=1 → 2 hot members, excess=1.
         let group = LocalRootGroupTarget {
@@ -3125,10 +3120,9 @@ mod tests {
         let mut pm = PeerManager::new();
         let blp_set: HashSet<SocketAddr> = HashSet::new();
 
-        // 16 non-BLP hot peers — above target_hot=15. Varied latency so
-        // peer_score gives a deterministic victim.
+        // 16 non-BLP hot peers — above target_hot=15.
         for i in 0..16u16 {
-            make_hot(&mut pm, test_addr(5000 + i), 100.0 + (i as f64) * 50.0);
+            make_hot(&mut pm, test_addr(5000 + i), 100.0);
         }
 
         let config = GovernorConfig {
@@ -3312,11 +3306,10 @@ mod tests {
             pm.promote_to_warm(&addr);
             pm.promote_to_hot(&addr);
         }
-        // Give all peers identical latency/reputation so the only distinguishing
-        // factor is the active-fetcher exclusion.
-        for addr in [fetcher_addr, excess_addr, kept_addr] {
-            pm.get_peer_mut(&addr).unwrap().update_latency(100.0);
-            pm.get_peer_mut(&addr).unwrap().reputation = 0.5;
+        // The fetcher is the only one that delivered nothing, so without the
+        // exclusion it would be the one to go.
+        for addr in [excess_addr, kept_addr] {
+            pm.metrics().block_delivered(addr, 1, Instant::now());
         }
 
         let config = GovernorConfig {
@@ -3364,14 +3357,14 @@ mod tests {
 
     /// #909: BETWEEN batches the fetch slot is released, so `active_fetch_peer`
     /// is `None` and the identity exclusion cannot help. In bulk-sync mode the
-    /// ranking itself must protect the downloader: `hot_demotion_rank` sorts by
+    /// ranking itself must protect the downloader: `hot_demotion_order` sorts by
     /// `fetchynessBytes` ascending, mirroring Haskell's
     /// `simpleChurnModePeerSelectionPolicy` under `FetchModeBulkSync`.
     ///
     /// The downloader is given the WORST latency on purpose — that is exactly
     /// what happens in production, because its keepalive pings queue behind its
-    /// own 2048-block payload stream, and it is why the pre-#909 `peer_score`
-    /// ranking demoted the busiest peer mid-sync (`3.12.62.57:3001`).
+    /// own 2048-block payload stream, and it is why a ranking by latency once
+    /// demoted the busiest peer mid-sync.
     #[test]
     fn bulk_sync_above_target_other_demotes_by_fetchyness_not_latency() {
         let downloader = test_addr(3001);
@@ -3384,7 +3377,6 @@ mod tests {
                 pm.add_peer(addr, PeerSource::Dns);
                 pm.promote_to_warm(&addr);
                 pm.promote_to_hot(&addr);
-                pm.get_peer_mut(&addr).unwrap().reputation = 0.5;
             }
             // Downloader: awful RTT (self-inflicted), all the bytes.
             pm.get_peer_mut(&downloader)
@@ -3394,6 +3386,9 @@ mod tests {
             // Idle peers: pristine RTT, no bytes.
             pm.get_peer_mut(&idle_a).unwrap().update_latency(20.0);
             pm.get_peer_mut(&idle_b).unwrap().update_latency(25.0);
+            // At the tip these two are the ones that deliver first.
+            pm.metrics().header_delivered(idle_a, 1, Instant::now());
+            pm.metrics().header_delivered(idle_b, 2, Instant::now());
             pm
         };
 
@@ -3428,8 +3423,7 @@ mod tests {
             .collect()
         };
 
-        // Deadline (at tip): latency is a legitimate quality signal, so the
-        // high-RTT peer is the worst — the pre-#909 behaviour, preserved.
+        // At the tip the bytes do not count: the peer that is never first goes.
         let pm = build();
         let mut gov = Governor::new(config.clone());
         gov.set_bulk_sync_mode(false);

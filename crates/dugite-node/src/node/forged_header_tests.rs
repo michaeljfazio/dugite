@@ -483,6 +483,14 @@ async fn a_keyless_forger_is_cut_off_and_the_honest_peer_kept_in_genesis_mode() 
     while let Ok(GddAction::DisconnectPeer(addr, _)) = actions.try_recv() {
         evicted.push(addr);
     }
+    // The forger was first with a header of every slot, and earns nothing by it: only the
+    // honest peer delivered any.
+    let scores = {
+        let peers = lc.peer_manager_for_servers.read().await;
+        peers.inner.metrics().deadline_scores()
+    };
+    assert_eq!(scores[&honest_addr].0, honest.len() as u64);
+    assert!(!scores.contains_key(&forger_addr), "{scores:?}");
     let loe_head = loe.load().fragment_tip().map(|p| p.slot);
     let queued = lc
         .candidate_chains

@@ -4022,6 +4022,8 @@ pub(crate) async fn chainsync_client_task(
     trustable: bool,
     // The connection this client runs on.
     connection: super::peer_connection::ConnectionNumber,
+    // Who delivers headers first.
+    peer_metrics: dugite_network::peer::PeerMetrics,
 ) -> Result<ChainSyncEnd> {
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
@@ -4487,6 +4489,7 @@ pub(crate) async fn chainsync_client_task(
                     } => {
                         // `recordHeaderArrival`.
                         let arrived = chrono::Utc::now();
+                        let arrived_at = std::time::Instant::now();
                         outstanding = outstanding.saturating_sub(1);
                         limit.answered();
                         if at_tip {
@@ -4991,6 +4994,18 @@ pub(crate) async fn chainsync_client_task(
                                      Patience (EmptyBucket) — disconnecting"
                                 ));
                             }
+                        }
+
+                        // `headerMetricsTracer` (`Client.hs` L1523), with the time of the
+                        // arrival. Only a header that passed the full check counts: a
+                        // forged one, or one whose signatures nobody verified, earns
+                        // its sender nothing. Unlike in cardano-node, which counts every
+                        // header it validated (L1518-1523): after a header left out as
+                        // `Wait`, `NoState` or `OutOfPlace`, or whose check did not
+                        // finish, the later ones of the session are `NoState` until a
+                        // new intersection, and an honest peer earns nothing meanwhile.
+                        if found == super::header_shadow::Finding::Passed {
+                            peer_metrics.header_delivered(peer_addr, slot, arrived_at);
                         }
 
                         // Emit GSM events: BlockReceived, PeerTipUpdated.
