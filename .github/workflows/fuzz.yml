@@ -116,9 +116,8 @@ jobs:
           - blockfetch_client_recv
           - txsubmission2_server_state_machine
           - peer_sharing_client_addr_injection
-          # Deep dispatch + mux ingress (#971). lsq_query_dispatch exists
-          # BECAUSE n2c_query only fuzzes the outer frame; it feeds arbitrary
-          # CBOR into handle_query_cbor_versioned across all 39 Shelley tags.
+          # The LocalStateQuery server with a state acquired; n2c_query starts
+          # before that. The node's decoder of the queries is not reached.
           - lsq_query_dispatch
           # #963: the LSQ filter arguments. Distinct from lsq_query_dispatch,
           # which asserts only "no panic" — this one asserts the parsers are

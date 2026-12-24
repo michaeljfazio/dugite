@@ -226,6 +226,25 @@ seed_cli_text "bech32-pool-id.txt" \
     "pool1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8a7a2d"
 
 # ---------------------------------------------------------------------------
+# What a local client sends: one message after the other.
+# ---------------------------------------------------------------------------
+seed_messages() {
+    local target="$1" name="$2" hex="$3"
+    declared "$target" || return 0
+    mkdir -p "$SEEDS/$target"
+    printf '%s' "$hex" | xxd -r -p > "$SEEDS/$target/$name"
+}
+# MsgSubmitTx of a Conway tx (even and odd length) and of a Byron one, then MsgDone.
+seed_messages n2c_tx_submission two-then-done "82008206d8184200008200""8206d81841008103"
+seed_messages n2c_tx_submission byron "820082008200d8184100"
+# MsgAcquire (volatile tip, immutable tip, origin, a point that is not there), MsgQuery
+# (GetSystemStart), MsgReAcquire, MsgRelease, MsgDone.
+seed_messages n2c_query acquire-query-done "8108820381018109820381018105810a81058107"
+seed_messages n2c_query acquire-points "8200808200821907d15820$(printf '00%.0s' $(seq 1 32))"
+seed_messages lsq_query_dispatch queries "82038101820381028203810382038200820082068101"
+seed_messages lsq_query_dispatch release-acquire "8105820080820381018107"
+
+# ---------------------------------------------------------------------------
 # Handshake messages. The input is the message itself for both targets.
 # ---------------------------------------------------------------------------
 seed_handshake() {
