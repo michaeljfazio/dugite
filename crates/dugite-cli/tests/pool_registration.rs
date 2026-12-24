@@ -41,6 +41,7 @@ fn recorded(name: &str) -> String {
     cbor_hex(&golden().join("certs").join(name))
 }
 
+const PORT: &str = "--pool-relay-port";
 const OWNER: [&str; 2] = ["--pool-owner-verification-key-file", "keys/stake.vkey"];
 
 #[test]
@@ -57,9 +58,13 @@ fn the_certificates_are_those_of_cardano_cli() {
             OWNER[0],
             OWNER[1],
             "--pool-relay-ipv4",
-            "1.2.3.4:3001",
+            "1.2.3.4",
+            "--pool-relay-port",
+            "3001",
             "--single-host-pool-relay",
-            "relay.example.com:3002",
+            "relay.example.com",
+            "--pool-relay-port",
+            "3002",
             "--multi-host-pool-relay",
             "srv.example.com",
             "--metadata-url",
@@ -75,6 +80,21 @@ fn the_certificates_are_those_of_cardano_cli() {
     let out = register(&out_file, "0", "170000000", "1/3", &OWNER);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(cbor_hex(&out_file), recorded("pool-reg-min.cert"));
+
+    // One relay with two addresses
+    let two_addresses = [
+        "--pool-relay-ipv6",
+        "2001:db8:0:1::abcd",
+        "--pool-relay-ipv4",
+        "10.0.0.1",
+        "--pool-relay-port",
+        "1",
+        "--testnet",
+    ];
+    let more = [&OWNER[..], &two_addresses].concat();
+    let out = register(&out_file, "0", "170000000", "0", &more);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(cbor_hex(&out_file), recorded("pool-reg-ipv6.cert"));
 }
 
 /// cardano-cli 11.7 refuses each of these (70000 excepted: it writes port 4464).
@@ -82,19 +102,24 @@ fn the_certificates_are_those_of_cardano_cli() {
 fn a_value_that_is_not_understood_writes_no_certificate() {
     let url = "https://example.com/pool.json";
     let long = "a".repeat(129);
-    let long_relay = format!("{long}:1");
     let cases: Vec<(&str, Vec<&str>)> = vec![
-        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.256:3001"]),
+        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.256", PORT, "3001"]),
         ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1"]),
-        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1:70000"]),
-        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1:x"]),
+        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1:3001"]),
+        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1", PORT, "70000"]),
+        ("0.1", vec!["--pool-relay-ipv4", "10.0.0.1", PORT, "x"]),
         ("0.1", vec!["--single-host-pool-relay", "a.example.com"]),
         (
             "0.1",
-            vec!["--single-host-pool-relay", "a.example.com:60001x"],
+            vec!["--single-host-pool-relay", "a.example.com:3001"],
         ),
-        ("0.1", vec!["--single-host-pool-relay", &long_relay]),
+        (
+            "0.1",
+            vec!["--single-host-pool-relay", "a.example.com", PORT, "60001x"],
+        ),
+        ("0.1", vec!["--single-host-pool-relay", &long, PORT, "1"]),
         ("0.1", vec!["--multi-host-pool-relay", &long]),
+        ("0.1", vec![PORT, "3001"]),
         ("0.1", vec!["--metadata-url", url]),
         ("0.1", vec!["--metadata-hash", HASH]),
         (
