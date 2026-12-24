@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use dugite_network::peer::governor::GovernorAction;
+use dugite_network::peer::manager::PeerState;
 use dugite_network::protocol::chainsync::server::ChainSyncServer;
 use dugite_network::protocol::{
     PROTOCOL_N2N_KEEPALIVE as KEEPALIVE, PROTOCOL_N2N_PEERSHARING as PEERSHARING,
@@ -109,6 +110,31 @@ pub(super) async fn recv(channel: &mut MuxChannel) -> Vec<u8> {
         .await
         .expect("an answer in time")
         .expect("an open connection")
+}
+
+/// Answer the pings of our clients, one after the other, as a node does.
+pub(super) fn answer_pings(remote: &mut PeerConnection) {
+    let mut channel = remote.keepalive_server_channel.take().unwrap();
+    tokio::spawn(async move {
+        while dugite_network::KeepAliveServer::run(&mut channel)
+            .await
+            .is_ok()
+        {}
+    });
+}
+
+/// Wait until our governor has given the peer up: our clients have ended.
+pub(super) async fn given_up(
+    lc: &mut ConnectionLifecycleManager,
+    pm: &mut NodePeerManager,
+    peer: SocketAddr,
+) {
+    let start = Instant::now();
+    while pm.is_established(&peer) {
+        assert!(start.elapsed() < Duration::from_secs(20), "not given up");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        lc.cleanup_dead_connections(pm).await;
+    }
 }
 
 async fn ping(keepalive: &mut MuxChannel) {
@@ -655,6 +681,7 @@ async fn a_connection_we_opened_counts_while_the_peer_uses_it_or_we_do_not() {
     let mut pm = NodePeerManager::new(PeerManagerConfig::default());
     let inbound = InboundConnections::default();
     lc.set_inbound_connections(inbound.clone());
+    answer_pings(&mut remote);
     lc.register_warm_connection(addr, ours, 1.0, &mut pm)
         .await
         .unwrap();
@@ -671,6 +698,7 @@ async fn a_connection_we_opened_counts_while_the_peer_uses_it_or_we_do_not() {
     ping(&mut keepalive).await;
     counted(&inbound, 1, "DuplexState again").await;
     lc.release_outbound(addr, &mut pm).await.unwrap();
+    given_up(&mut lc, &mut pm, addr).await;
     assert_eq!(inbound.count(), 1, "InboundState");
     keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
     while lc.responders(&addr).0 != 0 {
@@ -1110,7 +1138,7 @@ async fn accepted_raw(ours: bool, sharing: bool) -> Accepted<RawPeer> {
             if reader.read_exact(&mut payload).await.is_err() {
                 return;
             }
-            if protocol == KEEPALIVE {
+            if protocol == KEEPALIVE && payload[0] == 0x82 {
                 // `MsgKeepAliveResponse` with the cookie of the `MsgKeepAlive`.
                 payload[1] = 0x01;
                 let _ = answers.send(frame(protocol | 0x8000, &payload));
@@ -1476,6 +1504,7 @@ async fn the_end_of_a_strangers_connection_is_no_warning() {
 async fn the_end_of_one_of_two_connections_to_a_peer() {
     for idle in [true, false] {
         let mut net = accepted(false).await;
+        net.lc.promote_to_warm(net.peer, &mut net.pm).await.unwrap();
         let (mut second, _, conn) = connection(false).await;
         net.lc
             .register_inbound_connection(net.peer, conn, 1.0, &mut net.pm)
@@ -1504,4 +1533,303 @@ async fn the_end_of_one_of_two_connections_to_a_peer() {
         let mut asked = net.remote.peersharing_server_channel.take().unwrap();
         assert_eq!(recv(&mut asked).await, SHARE_REQUEST, "idle: {idle}");
     }
+}
+
+/// Nothing of ours goes out in our initiator direction before our governor takes the
+/// connection. The peer can be a cardano-node with `DiffusionMode: InitiatorOnly`, which
+/// negotiates duplex (ouroboros-network 2.1.1.0 `Governor/EstablishedPeers.hs` L185-193,
+/// L297-301) and ends the connection at our first message, since it has no responder
+/// (network-mux 1.2.0.0 `Mux/Ingress.hs` L124-132).
+#[tokio::test]
+async fn an_accepted_connection_carries_nothing_of_our_clients_until_it_is_taken() {
+    let mut net = accepted(false).await;
+    net.lc.set_idle_timeout(Duration::from_secs(1000));
+    let remote = &mut net.remote;
+    let mut responders = [
+        remote.keepalive_server_channel.take().unwrap(),
+        remote.peersharing_server_channel.take().unwrap(),
+        remote.chainsync_server_channel.take().unwrap(),
+        remote.blockfetch_server_channel.take().unwrap(),
+        remote.txsubmission_server_channel.take().unwrap(),
+    ];
+    for secs in 0..60 {
+        if secs == 30 {
+            let share = GovernorAction::PeerShareRequest(net.peer);
+            net.lc.handle_governor_action(share, &mut net.pm).await;
+        }
+        pass(Duration::from_secs(1)).await;
+        for responder in &responders {
+            let protocol = responder.protocol_id();
+            assert!(!responder.has_unread(), "{protocol} after {secs} s");
+        }
+    }
+    assert!(net.lc.has_connection(&net.peer) && net.remote.is_alive());
+
+    net.lc.promote_to_warm(net.peer, &mut net.pm).await.unwrap();
+    pass(Duration::from_secs(3)).await;
+    let first = recv(&mut responders[0]).await;
+    assert_eq!(first[..2], [0x82, 0x00], "MsgKeepAlive");
+}
+
+/// Our KeepAlive client starts when the governor takes a connection, whoever opened it,
+/// and so before every hot client: with one of those the KeepAlive responder of a
+/// cardano-node starts too, and gives us 97 s for the first ping.
+#[tokio::test(flavor = "multi_thread")]
+async fn keepalive_runs_before_any_hot_client() {
+    for opened_by_us in [false, true] {
+        let (dialled, from, accepted) = connection(false).await;
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let (peer, _remote) = if opened_by_us {
+            let peer = dialled.addr;
+            let warm = lc.register_warm_connection(peer, dialled, 1.0, &mut pm);
+            warm.await.unwrap();
+            (peer, accepted)
+        } else {
+            let inbound = lc.register_inbound_connection(from, accepted, 1.0, &mut pm);
+            inbound.await.unwrap();
+            let hot = lc.promote_to_hot(from, &mut pm).await;
+            assert!(hot.is_err(), "not taken yet");
+            assert!(!lc.hot_clients_run_on(&from), "not taken yet");
+            assert_eq!(lc.warm_clients_of(&from), [""; 0], "not taken yet");
+            lc.promote_to_warm(from, &mut pm).await.unwrap();
+            (from, dialled)
+        };
+        assert!(
+            !lc.hot_clients_run_on(&peer),
+            "hot before warm, opened by us: {opened_by_us}"
+        );
+        assert_eq!(lc.warm_clients_of(&peer), ["keepalive", "peersharing"]);
+        lc.promote_to_hot(peer, &mut pm).await.unwrap();
+        assert!(lc.hot_clients_run_on(&peer));
+        assert_eq!(lc.warm_clients_of(&peer), ["keepalive", "peersharing"]);
+    }
+}
+
+/// A connection that the peer opened, a local root that our governor promotes.
+async fn accepted_from_neighbour() -> Accepted {
+    let mut net = accepted(false).await;
+    net.lc.set_idle_timeout(Duration::from_secs(10_000));
+    net.pm.add_local_root_group(neighbour(net.peer));
+    net
+}
+
+impl<Remote> Accepted<Remote> {
+    async fn act(&mut self, action: fn(SocketAddr) -> GovernorAction) {
+        let action = action(self.peer);
+        self.lc.handle_governor_action(action, &mut self.pm).await;
+    }
+
+    /// The peer's state and failures.
+    fn known_as(&self) -> (PeerState, u32) {
+        let peer = self.pm.inner.get_peer(&self.peer).unwrap();
+        (peer.state, peer.failure_count)
+    }
+}
+
+/// `closePeerConnection` (ouroboros-network 2.1.1.0 `PeerStateActions.hs` L1043-1111):
+/// both clients end with `MsgDone`, KeepAlive after the answer to a ping under way, and
+/// the connection is ours until then. The peer's responders start again with the clients
+/// of the next promotion, for which nothing of the last run is left.
+#[tokio::test]
+async fn a_connection_that_we_give_up_can_be_taken_again() {
+    let mut net = accepted_from_neighbour().await;
+    let mut keepalive = net.remote.keepalive_server_channel.take().unwrap();
+    let mut peersharing = net.remote.peersharing_server_channel.take().unwrap();
+    for round in 0..3 {
+        net.act(GovernorAction::PromoteToWarm).await;
+        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{round}");
+        pass(Duration::from_secs(3)).await;
+        let mut pong = recv(&mut keepalive).await;
+        assert_eq!(pong[..2], [0x82, 0x00], "{round}: MsgKeepAlive");
+        assert!(!peersharing.has_unread(), "{round}: not asked yet");
+
+        net.act(GovernorAction::DemoteToCold).await;
+        assert_eq!(recv(&mut peersharing).await, PEERSHARING_DONE, "{round}");
+        assert_eq!(net.end(30).await, End::Open, "{round}");
+        assert!(!keepalive.has_unread(), "{round}: it is the peer's turn");
+        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{round}");
+        let peer = net.pm.inner.get_peer(&net.peer).unwrap();
+        assert!(!peer.can_activate(Instant::now()), "{round}");
+        net.act(GovernorAction::PromoteToHot).await;
+        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{round}");
+        assert!(net.lc.has_connection(&net.peer), "{round}");
+
+        // `MsgKeepAliveResponse` with the cookie of the ping.
+        pong[1] = 0x01;
+        keepalive.send(pong).await.unwrap();
+        assert_eq!(recv(&mut keepalive).await, KEEPALIVE_DONE, "{round}");
+        given_up(&mut net.lc, &mut net.pm, net.peer).await;
+        assert_eq!(net.known_as(), (PeerState::Cold, 0), "{round}");
+        assert_eq!(net.lc.warm_clients_of(&net.peer), [""; 0], "{round}");
+
+        assert_eq!(net.end(200).await, End::Open, "{round}");
+        assert!(net.remote.is_alive(), "{round}");
+        assert!(!keepalive.has_unread() && !peersharing.has_unread());
+    }
+}
+
+/// Our PeerSharing client ends first. While the peer owes it an answer, our KeepAlive
+/// client goes on pinging. Were KeepAlive's `MsgDone` first, PeerSharing's could start the
+/// KeepAlive responder of a cardano-node again (network-mux 1.2.0.0 `Mux.hs`
+/// L750-763), which would end the connection after 97 s.
+#[tokio::test]
+async fn keepalive_does_not_end_before_peersharing() {
+    let mut net = accepted_from_neighbour().await;
+    let mut keepalive = net.remote.keepalive_server_channel.take().unwrap();
+    let mut peersharing = net.remote.peersharing_server_channel.take().unwrap();
+    net.act(GovernorAction::PromoteToWarm).await;
+    net.act(GovernorAction::PeerShareRequest).await;
+    assert_eq!(recv(&mut peersharing).await, SHARE_REQUEST);
+    pass(Duration::from_secs(3)).await;
+    let mut pong = recv(&mut keepalive).await;
+    pong[1] = 0x01;
+    keepalive.send(pong).await.unwrap();
+    pass(Duration::from_secs(1)).await;
+
+    net.act(GovernorAction::DemoteToCold).await;
+    pass(Duration::from_secs(1)).await;
+    assert!(
+        !keepalive.has_unread(),
+        "nothing before PeerSharing's MsgDone"
+    );
+    pass(Duration::from_secs(10)).await;
+    let mut pong = recv(&mut keepalive).await;
+    assert_eq!(pong[..2], [0x82, 0x00], "MsgKeepAlive, as usual");
+    pong[1] = 0x01;
+    keepalive.send(pong).await.unwrap();
+    pass(Duration::from_secs(1)).await;
+    assert!(!keepalive.has_unread() && !peersharing.has_unread());
+    assert_eq!(net.known_as(), (PeerState::Warm, 0));
+
+    // `MsgSharePeers []`.
+    peersharing.send(vec![0x82, 0x01, 0x80]).await.unwrap();
+    assert_eq!(recv(&mut peersharing).await, PEERSHARING_DONE);
+    assert_eq!(recv(&mut keepalive).await, KEEPALIVE_DONE);
+    given_up(&mut net.lc, &mut net.pm, net.peer).await;
+    assert_eq!(net.known_as(), (PeerState::Cold, 0));
+}
+
+/// The order on the wire, when both clients are free to end at once. Without PeerSharing,
+/// KeepAlive ends alone. The egress task goes round its queues in an order that each
+/// connection draws for itself, so there are ten.
+#[tokio::test]
+async fn the_last_message_of_a_connection_that_we_give_up_is_of_keepalive() {
+    for (sharing, n) in [true, false]
+        .into_iter()
+        .flat_map(|s| (0..10).map(move |n| (s, n)))
+    {
+        let mut net = accepted_raw(true, sharing).await;
+        net.lc.set_idle_timeout(Duration::from_secs(10_000));
+        pass(Duration::from_secs(3)).await;
+        net.act(GovernorAction::DemoteToCold).await;
+        let mut expected = vec![(KEEPALIVE, KEEPALIVE_DONE.to_vec())];
+        if sharing {
+            expected.insert(0, (PEERSHARING, PEERSHARING_DONE.to_vec()));
+        }
+        for message in expected {
+            let next = net.remote.received.recv();
+            let next = tokio::time::timeout(Duration::from_secs(20), next);
+            assert_eq!(next.await.unwrap(), Some(message), "{sharing}, {n}");
+        }
+        given_up(&mut net.lc, &mut net.pm, net.peer).await;
+    }
+}
+
+/// `closePeerConnection` waits 120 s for our clients, and then stops the connection
+/// (ouroboros-network 2.1.1.0 `PeerStateActions.hs` L1060-1080). That is no failure of the
+/// peer, and another connection of the peer stays.
+#[tokio::test]
+async fn a_client_that_does_not_end_is_given_120_seconds() {
+    for has_another in [false, true] {
+        let (remote, peer, mut conn) = connection(false).await;
+        conn.start_warm_protocols(
+            Box::new(|_channel, _cancel| Box::pin(std::future::pending())),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        conn.take_into_use();
+        let mut net = registered(remote, peer, conn).await;
+        net.lc.set_idle_timeout(Duration::from_secs(10_000));
+        net.pm.add_local_root_group(neighbour(peer));
+        net.pm.connection_acquired(&peer);
+        let (_second, _, conn) = connection(false).await;
+        if has_another {
+            net.lc
+                .register_inbound_connection(peer, conn, 1.0, &mut net.pm)
+                .await
+                .unwrap();
+        }
+        let left = usize::from(has_another);
+
+        net.act(GovernorAction::DemoteToCold).await;
+        assert_eq!(net.end(118).await, End::Open, "{has_another}");
+        assert_eq!(net.lc.connection_count(), left + 1);
+        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{has_another}");
+        net.end(4).await;
+        assert_eq!(net.lc.connection_count(), left);
+        assert_eq!(net.known_as(), (PeerState::Cold, 0), "{has_another}");
+    }
+}
+
+/// With the KeepAlive responder of a node: it ends with our `MsgDone`, does not
+/// wait for a ping while we do not use the connection, and answers the client of the next
+/// promotion. An unanswered ping would end the connection after 60 s.
+#[tokio::test]
+async fn the_responder_of_the_peer_answers_our_client_each_time_that_we_take_it() {
+    let mut net = accepted_from_neighbour().await;
+    let ours = net.remote.addr;
+    net.remote
+        .start_server_protocols(
+            parked(),
+            parked(),
+            parked(),
+            keepalive_server_task(ours),
+            parked(),
+        )
+        .unwrap();
+    // The PeerSharing responder is parked: it starts with our `MsgDone`, and stays.
+    for round in 1..=3 {
+        net.act(GovernorAction::PromoteToWarm).await;
+        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{round}");
+        assert_eq!(net.end(200).await, End::Open, "{round}: promoted");
+        net.act(GovernorAction::DemoteToCold).await;
+        given_up(&mut net.lc, &mut net.pm, net.peer).await;
+        assert_eq!(net.known_as(), (PeerState::Cold, 0), "{round}");
+        assert_eq!(net.end(80).await, End::Open, "{round}: given up");
+        assert!(net.remote.is_alive(), "{round}");
+    }
+}
+
+/// A peer that does not answer the last ping: the connection fails after the 60 s of that
+/// ping, and the peer is not charged, since our governor was giving it up
+/// (`jobDemoteEstablishedPeer`, ouroboros-network 2.1.1.0
+/// `Governor/EstablishedPeers.hs` L911-969).
+#[tokio::test]
+async fn a_peer_that_fails_while_we_give_it_up_is_not_charged() {
+    let mut net = accepted_from_neighbour().await;
+    let mut keepalive = net.remote.keepalive_server_channel.take().unwrap();
+    net.act(GovernorAction::PromoteToWarm).await;
+    pass(Duration::from_secs(3)).await;
+    recv(&mut keepalive).await;
+    net.act(GovernorAction::DemoteToCold).await;
+    let end = net.end(130).await;
+    assert!(matches!(end, End::Dead(50..=65)), "{end:?}");
+    assert_eq!(net.known_as(), (PeerState::Cold, 0));
+}
+
+/// We do not ping a peer that dialled us and that we do not use. If it falls silent, that
+/// is noticed as in cardano-node: by the 97 s of its KeepAlive responder, or by the idle
+/// timeout if none runs.
+#[tokio::test]
+async fn a_silent_duplex_peer_that_we_do_not_use_is_noticed() {
+    let mut net = accepted(false).await;
+    let end = net.end(300).await;
+    assert!(matches!(end, End::Idle(4..=7)), "{end:?}");
+
+    let mut net = accepted(false).await;
+    let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    let end = net.end(300).await;
+    assert!(matches!(end, End::Dead(90..=110)), "{end:?}");
 }

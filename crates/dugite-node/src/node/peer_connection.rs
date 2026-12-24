@@ -284,25 +284,12 @@ pub struct PeerConnection {
     /// either side's raw locally-declared `initiator_only`. `Duplex` only
     /// when NEITHER side declared `InitiatorOnly`.
     ///
-    /// Only meaningful for INBOUND (accepted) connections: it is what
-    /// decides whether `ConnectionLifecycleManager::register_inbound_connection`
-    /// may run its own Initiator-role protocols (KeepAlive client, ...) on
-    /// this ACCEPTED socket — Haskell's "Awake" transition reusing the same
-    /// connection rather than dialing a fresh outbound one
-    /// (`Ouroboros.Network.ConnectionManager.Core`,
-    /// `InboundIdleState _ _ _ Duplex -> OutboundState Duplex`). A
-    /// `cardano-cli ping` probe hardcodes `InitiatorOnly`
-    /// (`cardano-ping/src/Cardano/Network/Ping.hs`), so it negotiates
-    /// `Unidirectional` and must never receive an unsolicited `MsgKeepAlive`
-    /// (#1102); a genuine peer (relay<->BP, dugite<->cardano-node) negotiates
-    /// `Duplex` and expects reciprocal `MsgKeepAlive` traffic on the SAME
-    /// accepted connection, or its own KeepAlive-server times out and tears
-    /// the whole mux down (#1105).
-    ///
-    /// Always `true` for OUTBOUND connections: dialing a peer intrinsically
-    /// means we run our own client role over that connection, independent of
-    /// what DataFlow it negotiates — DataFlow only gates whether an ACCEPTED
-    /// connection may additionally be used for OUR client role.
+    /// It decides whether our governor may take a connection that the peer opened, and run
+    /// our clients on it (`acquireOutboundConnection`, ouroboros-network 2.1.1.0
+    /// `ConnectionManager/Core.hs` L1267-1372). Until it does, no client of ours runs
+    /// there, duplex or not: a cardano-node with `DiffusionMode: InitiatorOnly` offers
+    /// its peer's mode, so duplex, but has no responder, and ends the connection at our
+    /// first message.
     ///
     /// See `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`.
     pub(crate) negotiated_duplex: bool,
@@ -335,9 +322,9 @@ pub struct PeerConnection {
     /// share requests.  In dugite we mirror this: when a connection is promoted
     /// to warm, `take_peersharing_client_channel()` hands this channel to the
     /// spawned `peersharing_client_task` which loops waiting for request amounts
-    /// from `ConnectionLifecycleManager::peersharing_request_txs`.  The task
-    /// terminates (and the channel is consumed) when the connection is torn down
-    /// or the cancellation token fires.
+    /// from `ConnectionLifecycleManager::peersharing_request_txs`.  The channel
+    /// comes back when our governor gives the connection up
+    /// ([`Self::recover_warm_channels`]).
     ///
     /// Reference:
     /// `ouroboros-network/lib/Ouroboros/Network/PeerSharing.hs` —
@@ -409,8 +396,19 @@ pub struct PeerConnection {
     // failed" warnings during peer-governor churn gave no way to tell
     // ChainSync, BlockFetch and TxSubmission2 apart — or to notice a pattern
     // (e.g. always the same protocol) that would point at a real regression.
-    /// Warm-temperature protocol tasks (currently: KeepAlive).
+    /// Warm-temperature protocol tasks: KeepAlive, and PeerSharing if it was agreed on.
+    /// They run while our governor has the connection.
     warm_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
+
+    /// Where the channels of [`Self::warm_tasks`] come back.
+    warm_channels: Vec<tokio::sync::oneshot::Receiver<MuxChannel>>,
+
+    /// Asks our KeepAlive client to end with `MsgDone`. A new one for each run.
+    warm_end: CancellationToken,
+
+    /// Since when our governor is giving the connection up, see
+    /// [`Self::begin_release`].
+    releasing_since: Option<tokio::time::Instant>,
 
     /// Hot-temperature protocol tasks (ChainSync, BlockFetch, TxSubmission2).
     hot_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
@@ -889,6 +887,9 @@ impl PeerConnection {
             mux_ended,
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use,
@@ -1018,15 +1019,13 @@ impl PeerConnection {
         }
 
         let version = handshake_result.version;
-        // #1105: derive the negotiated DataFlow from the ACCEPTED version
-        // data, not from our own local `initiator_only` config (which is all
-        // #1102's fix could see, and which is why it had to disable the
-        // KeepAlive client for every accepted connection unconditionally).
+        // The negotiated DataFlow comes from the ACCEPTED version data, not
+        // from our own local `initiator_only` config.
         // `run_n2n_handshake_server` always returns `Some` for a completed
         // (non-query) N2N accept; default to `false` (Unidirectional — no
         // client protocols) if that were ever violated, since under-running
         // a client role is silent while over-running one sends unsolicited
-        // traffic a peer may not be able to handle (#1102's exact bug).
+        // traffic a peer may not be able to handle.
         let negotiated_duplex = !handshake_result.negotiated_initiator_only.unwrap_or(true);
         info!(%addr, version, negotiated_duplex, "N2N handshake complete (inbound)");
         let mux_handle = mux_guard.disarm();
@@ -1056,6 +1055,9 @@ impl PeerConnection {
             mux_ended,
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use,
@@ -1110,7 +1112,7 @@ impl PeerConnection {
     /// Takes the `keepalive_channel` and spawns a protocol task using the
     /// provided factory function. The factory receives the channel and a
     /// cancellation token, and should run the KeepAlive protocol until
-    /// cancelled.
+    /// cancelled, or until `end` asks it to finish with `MsgDone`.
     ///
     /// # Panics
     ///
@@ -1119,18 +1121,85 @@ impl PeerConnection {
     pub fn start_warm_protocols(
         &mut self,
         keepalive_fn: ProtocolTaskFn,
+        end: CancellationToken,
     ) -> Result<(), PeerConnectionError> {
         let ch = self
             .keepalive_client_channel
             .take()
             .ok_or(PeerConnectionError::ChannelUnavailable("keepalive"))?;
 
-        let token = self.cancel.child_token();
-        let handle = self.spawn_client("keepalive", keepalive_fn, ch, token.clone());
-
-        self.warm_tasks.push(("keepalive", handle, token));
+        self.warm_end = end;
+        self.start_warm_client("keepalive", keepalive_fn, ch);
         debug!(addr = %self.addr, "started warm protocols (KeepAlive)");
         Ok(())
+    }
+
+    /// Run a client for as long as our governor has the connection. Its channel comes
+    /// back when it ends.
+    pub(crate) fn start_warm_client(
+        &mut self,
+        protocol: &'static str,
+        factory: ProtocolTaskFn,
+        channel: MuxChannel,
+    ) {
+        let (lent, returned) = channel.lend();
+        let token = self.cancel.child_token();
+        let handle = self.spawn_client(protocol, factory, lent, token.clone());
+        self.warm_tasks.push((protocol, handle, token));
+        self.warm_channels.push(returned);
+    }
+
+    /// Our governor gives the connection up. The caller asks the PeerSharing client to
+    /// end by dropping its requests' sender, and that client asks our KeepAlive client
+    /// when its `MsgDone` has left. If none runs, KeepAlive is asked here. The connection
+    /// stays ours until both have ended (`closePeerConnection`, ouroboros-network 2.1.1.0
+    /// `PeerStateActions.hs` L1043-1111).
+    ///
+    /// cardano-node asks both at once, so its behaviour allows this order and does not
+    /// guarantee it. The other order can end a good connection: a PeerSharing `MsgDone`
+    /// that comes when the peer's KeepAlive responder has ended and waits on demand again
+    /// starts that one too (network-mux 1.2.0.0 `Mux.hs` L750-763), and nobody
+    /// pings it within its 97 s. This gives the order on the wire, not the order in which
+    /// the peer handles the two: `Mux.hs` L584-606 prefers an ended responder and a command
+    /// to a start on demand.
+    pub fn begin_release(&mut self) {
+        let peersharing_runs = self
+            .warm_tasks
+            .iter()
+            .any(|(protocol, task, _)| *protocol == "peersharing" && !task.is_finished());
+        if !peersharing_runs {
+            self.warm_end.cancel();
+        }
+        self.releasing_since
+            .get_or_insert_with(tokio::time::Instant::now);
+    }
+
+    /// Since when our governor is giving this connection up.
+    pub fn releasing_since(&self) -> Option<tokio::time::Instant> {
+        self.releasing_since
+    }
+
+    /// Every warm client has ended.
+    pub fn warm_protocols_ended(&self) -> bool {
+        self.warm_tasks.iter().all(|(_, h, _)| h.is_finished())
+    }
+
+    /// Take back the channels of the warm clients, which have ended, for the next time
+    /// that our governor takes the connection. False if one is lost: the connection is
+    /// of no more use then.
+    pub fn recover_warm_channels(&mut self) -> bool {
+        self.warm_tasks.clear();
+        let mut all = true;
+        for mut returned in std::mem::take(&mut self.warm_channels) {
+            match returned.try_recv() {
+                Ok(ch) if ch.protocol_id() == PROTOCOL_N2N_KEEPALIVE => {
+                    self.keepalive_client_channel = Some(ch);
+                }
+                Ok(ch) => self.peersharing_client_channel = Some(ch),
+                Err(_) => all = false,
+            }
+        }
+        all
     }
 
     /// Start hot-temperature protocols (ChainSync, BlockFetch, TxSubmission2).
@@ -1722,6 +1791,7 @@ impl PeerConnection {
             now.ours = false;
             now.outbound_idle = now.idle_since.elapsed() >= idle_timeout;
         });
+        self.releasing_since = None;
         if made_room {
             InUse::change(&self.in_use, |now| now.given_up_for_room = true);
         }
@@ -1795,7 +1865,7 @@ impl PeerConnection {
     /// Take the PeerSharing client channel for use by the peersharing client task.
     ///
     /// Returns `None` if the channel is unavailable (not subscribed on this
-    /// connection, or already taken by a running task).  For inbound connections
+    /// connection, or in use by a running task).  For inbound connections
     /// that were accepted with `initiator_only = true`, the initiator-direction
     /// channels are `None` and this correctly returns `None`.
     // Allow dead-code: only called from the binary's
@@ -1905,8 +1975,7 @@ impl PeerConnection {
             version: 0,
             network_magic: 0,
             // Generic test helper, not used to exercise duplex gating —
-            // default permissive (matches pre-#1105 behavior for every
-            // existing caller). Tests that need the gating itself use
+            // default permissive. Tests that need the gating itself use
             // `set_negotiated_duplex_for_test`.
             negotiated_duplex: true,
             peer_sharing: true,
@@ -1927,6 +1996,9 @@ impl PeerConnection {
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use: InUse::new(direction == PeerConnectionDirection::Outbound),
@@ -1977,7 +2049,7 @@ impl PeerConnection {
             direction: PeerConnectionDirection::Outbound,
             version: 0,
             network_magic: 0,
-            // Default permissive — callers exercising the #1105 Unidirectional
+            // Default permissive — callers exercising the Unidirectional
             // case use `set_negotiated_duplex_for_test(false)`.
             negotiated_duplex: true,
             peer_sharing: true,
@@ -1998,6 +2070,9 @@ impl PeerConnection {
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use: InUse::new(true),
@@ -2075,6 +2150,9 @@ impl PeerConnection {
             mux_ended,
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use,
@@ -2097,21 +2175,13 @@ impl PeerConnection {
     }
 
     /// The protocol names currently in `warm_tasks`, in push order.
-    ///
-    /// Used to prove #1102/#1105's fix: `register_inbound_connection` must
-    /// never spawn a KeepAlive-client (warm) task on an ACCEPTED connection
-    /// that negotiated `Unidirectional` DataFlow — only a genuine outbound
-    /// dial, or an ACCEPTED connection that negotiated `Duplex`, may. A
-    /// `Unidirectional` accepted connection that starts one sends an
-    /// unsolicited `MsgKeepAlive` toward a peer that only implements the
-    /// client role (e.g. `cardano-cli ping`), which cannot handle it.
     pub fn warm_task_names_for_test(&self) -> Vec<&'static str> {
         self.warm_tasks.iter().map(|(name, _, _)| *name).collect()
     }
 
     /// Override the negotiated-`Duplex` flag on a fake connection, for tests
-    /// that need to drive `register_inbound_connection`'s #1105 gating
-    /// explicitly (`fake_with_hot_channels` defaults to `true`).
+    /// of a connection that our clients cannot use (`fake_with_hot_channels` defaults to
+    /// `true`).
     pub fn set_negotiated_duplex_for_test(&mut self, duplex: bool) {
         self.negotiated_duplex = duplex;
     }
@@ -2153,7 +2223,7 @@ impl PeerConnection {
             network_magic: 0,
             // `tests/lifecycle_invariants.rs` helper — bypasses the N2N
             // handshake entirely, so there is no negotiated value to derive;
-            // default permissive (matches pre-#1105 behavior).
+            // default permissive.
             negotiated_duplex: true,
             peer_sharing: true,
             chainsync_client_channel: Some(cs_ch),
@@ -2173,6 +2243,9 @@ impl PeerConnection {
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
+            warm_channels: Vec::new(),
+            warm_end: CancellationToken::new(),
+            releasing_since: None,
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
             in_use: InUse::new(direction == PeerConnectionDirection::Outbound),

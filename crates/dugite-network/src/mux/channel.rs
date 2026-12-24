@@ -155,6 +155,28 @@ impl MuxChannel {
             .map_err(|_| MuxError::ChannelClosed)
     }
 
+    /// As [`Self::send`], and wait until the message has left for the wire: what any
+    /// protocol sends after that is behind it. [`Self::send`] does not give an order
+    /// between protocols, since the egress task has a queue for each and goes round
+    /// them. The guarantee is `batch_buf.extend_from_slice(&data[..chunk_len])` in
+    /// `EgressTask::run`: the SDUs go out in the order in which they are put into that
+    /// buffer, and `data` is dropped only after its last byte is in there. Also returns,
+    /// with `Ok`, when the connection ends meanwhile.
+    pub async fn send_and_wait(&self, msg: Vec<u8>) -> Result<(), MuxError> {
+        struct Message(Vec<u8>, #[allow(dead_code)] oneshot::Sender<()>);
+        impl AsRef<[u8]> for Message {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        let (held, dropped) = oneshot::channel();
+        self.send_bytes(Bytes::from_owner(Message(msg, held)))
+            .await?;
+        // Nothing is sent on it: it ends with the message.
+        let _ = dropped.await;
+        Ok(())
+    }
+
     /// Wait until the peer has sent something on this channel, and keep it for
     /// [`Self::recv`]: the moment network-mux starts a `StartOnDemand`
     /// responder. Cancel-safe.

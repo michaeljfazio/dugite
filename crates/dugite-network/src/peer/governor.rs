@@ -374,13 +374,15 @@ impl Governor {
     ///   roots and not already demoting to cold, to warm, in the order of
     ///   [`hot_demotion_order`];
     /// - warm: above `target_warm_big_ledger`, demote `min(established -
-    ///   target, established - active) - |warm→hot in flight| - |warm big
-    ///   ledger peers demoting to cold|` of the warm big ledger peers not in
+    ///   target, established - active) - |warm→cold in flight| - |warm→hot in
+    ///   flight| - |warm big ledger peers demoting to cold|` of the warm big ledger peers not in
     ///   flight, to cold, in the order of [`warm_demotion_order`].
     ///
     /// Peers the trusted-only clamp demotes to cold this tick are the ones
-    /// `inProgressDemoteToCold` holds. A warm→cold demotion completes before
-    /// the next tick here, so `inProgressDemoteWarm` is empty at a tick.
+    /// `inProgressDemoteToCold` holds. `inProgressDemoteWarm` holds the peers
+    /// whose release has not completed ([`PeerManager::begin_release`]), and is
+    /// subtracted whole, ordinary peers included (`Governor/EstablishedPeers.hs`
+    /// L844-849).
     #[allow(clippy::too_many_arguments)]
     fn demote_big_ledger_peers_above_target(
         &mut self,
@@ -431,7 +433,13 @@ impl Governor {
             let warm_demoting_to_cold =
                 warm.iter().filter(|a| demoting_to_cold.contains(a)).count();
             let to_demote = (established - target_warm).min(established - active);
+            // The clamp names a peer again at each tick until it is released.
+            let releasing = peer_manager
+                .known_peers()
+                .filter(|(a, p)| p.is_releasing() && !demoting_to_cold.contains(a))
+                .count();
             let to_demote = to_demote
+                .saturating_sub(releasing)
                 .saturating_sub(self.in_progress_promote_warm.len())
                 .saturating_sub(warm_demoting_to_cold);
             let available: Vec<SocketAddr> = warm
@@ -1203,7 +1211,12 @@ impl Governor {
         // `DemoteToWarm`. This is the warm-pool turnover path, not the
         // hot-flap path #671 addresses, so we do NOT record a cooldown.
         if now.saturating_duration_since(self.last_warm_churn) >= self.config.warm_churn_interval {
-            if warm_count > self.config.targets.target_warm {
+            // `inProgressDemoteWarm \\ bigLedgerPeersSet` (`aboveTargetOther`).
+            let releasing = peer_manager
+                .known_peers()
+                .filter(|(a, p)| p.is_releasing() && !big_ledger_peers.contains(a))
+                .count();
+            if warm_count.saturating_sub(releasing) > self.config.targets.target_warm {
                 let not_demoted: HashSet<SocketAddr> = not_activatable
                     .iter()
                     .copied()
@@ -3798,6 +3811,52 @@ mod tests {
             2,
             "{actions:?}"
         );
+    }
+
+    /// Warm peers whose release has not completed count against the warm excess
+    /// (`Set.size inProgressDemoteWarm`), and are not picked again: four warm,
+    /// established target two. The ordinary active target is met, since a promotion in
+    /// progress would count too (`Set.size inProgressPromoteWarm`).
+    #[test]
+    fn big_ledger_peers_in_release_count_against_the_excess() {
+        for releasing in 0..=2 {
+            let (mut pm, blps) = blp_peers(0, 4);
+            let mut sorted: Vec<SocketAddr> = blps.iter().copied().collect();
+            sorted.sort();
+            for addr in &sorted[..releasing] {
+                pm.begin_release(addr);
+            }
+            let mut gov = blp_governor(2, 0);
+            gov.config.targets.target_hot = 1;
+            let none = HashSet::new();
+            let actions = gov.compute_actions_with_blp(&pm, &[], &blps, &none, None, &none);
+            let (_, to_cold) = demotions(&actions);
+            assert_eq!(to_cold.len(), 2 - releasing, "{releasing}: {actions:?}");
+            assert!(to_cold.iter().all(|a| !sorted[..releasing].contains(a)));
+        }
+    }
+
+    /// The same for the churn of ordinary warm peers: two warm, target one.
+    #[test]
+    fn a_warm_peer_in_release_counts_against_the_excess() {
+        for releasing in [false, true] {
+            let mut pm = PeerManager::new();
+            for port in [5000, 5001] {
+                pm.add_peer(test_addr(port), PeerSource::Dns);
+                pm.promote_to_warm(&test_addr(port));
+            }
+            if releasing {
+                pm.begin_release(&test_addr(5000));
+            }
+            let mut gov = blp_governor(0, 0);
+            gov.config.targets.target_warm = 1;
+            gov.config.targets.target_hot = 0;
+            gov.config.warm_churn_interval = Duration::ZERO;
+            let none = HashSet::new();
+            let actions = gov.compute_actions_with_blp(&pm, &[], &none, &none, None, &none);
+            let (_, to_cold) = demotions(&actions);
+            assert_eq!(to_cold.len(), usize::from(!releasing), "{actions:?}");
+        }
     }
 
     /// A local root that the node's set also names as a big ledger peer is
