@@ -377,8 +377,8 @@ write_node_pidfile() {
         pid=$(pgrep -f "dugite-node run .*--database-path $db_path" 2>/dev/null \
               | while read -r p; do
                     case "$(ps -o command= -p "$p" 2>/dev/null)" in
-                        caffeinate*) ;;
-                        *) echo "$p" ;;
+                        (caffeinate*) ;;
+                        (*) echo "$p" ;;
                     esac
                 done | head -n 1)
         [ -n "$pid" ] && { echo "$pid" > "$pidfile"; return 0; }
