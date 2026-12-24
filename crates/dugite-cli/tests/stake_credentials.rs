@@ -5,7 +5,8 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-/// The standard output, or `None` for an error.
+/// The standard output, or `None` for an error. The exit code of an error is 1, whether the command
+/// line is wrong or a file.
 fn stake_address(dir: &Path, args: &str) -> Option<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
         .current_dir(dir)
@@ -15,11 +16,19 @@ fn stake_address(dir: &Path, args: &str) -> Option<String> {
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    out.status.success().then_some(text)
+    match out.status.code() {
+        Some(0) => Some(text),
+        Some(1) => None,
+        code => panic!("{args}: exit code {code:?}"),
+    }
 }
 
-fn json(path: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+/// The file that cardano-cli writes for a certificate.
+fn certificate(description: &str, cbor_hex: &str) -> String {
+    format!(
+        "{{\n    \"type\": \"Certificate\",\n    \"description\": \"{description}\",\n    \
+         \"cborHex\": \"{cbor_hex}\"\n}}\n"
+    )
 }
 
 /// A folder with the key files and the script, and the cases.
@@ -55,9 +64,9 @@ fn stake_address_takes_the_credentials_of_cardano_cli() {
         };
         if let Some(cbor) = case["cborHex"].as_str() {
             assert!(ours.is_some(), "{args}");
-            let ours = json(&file);
-            assert_eq!(ours["cborHex"], cbor, "{args}");
-            assert_eq!(ours["description"], case["description"], "{args}");
+            let description = case["description"].as_str().unwrap();
+            let ours = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(ours, certificate(description, cbor), "{args}");
             certificates += 1;
         } else if let Some(stdout) = case["stdout"].as_str() {
             assert_eq!(ours.as_deref(), Some(stdout), "{args}");
@@ -68,7 +77,7 @@ fn stake_address_takes_the_credentials_of_cardano_cli() {
             refused += 1;
         }
     }
-    assert_eq!((certificates, printed, refused), (32, 10, 19));
+    assert_eq!((certificates, printed, refused), (51, 17, 78));
 }
 
 /// Without a deposit dugite-cli writes the certificates of before Conway, `[0, credential]` and
@@ -77,15 +86,22 @@ fn stake_address_takes_the_credentials_of_cardano_cli() {
 fn without_a_deposit_the_certificates_are_the_older_ones() {
     let (dir, _) = recorded();
     let hash = "55".repeat(28);
-    for (command, cbor) in [
-        ("registration-certificate", "82008200581c"),
-        ("deregistration-certificate", "82018200581c"),
+    for (command, kind, cbor) in [
+        ("registration-certificate", "Registration", "82008200581c"),
+        (
+            "deregistration-certificate",
+            "Deregistration",
+            "82018200581c",
+        ),
     ] {
         let args = format!("{command} --stake-key-hash {hash} --out-file out");
         assert!(stake_address(dir.path(), &args).is_some(), "{command}");
-        let ours = json(&dir.path().join("out"));
-        assert_eq!(ours["cborHex"], format!("{cbor}{hash}"), "{command}");
-        assert_eq!(ours["type"], "CertificateShelley", "{command}");
+        let description = format!("Stake Address {kind} Certificate");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out")).unwrap(),
+            certificate(&description, &format!("{cbor}{hash}")),
+            "{command}"
+        );
     }
 }
 

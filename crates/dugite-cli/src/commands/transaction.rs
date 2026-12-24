@@ -1799,7 +1799,11 @@ impl TransactionCmd {
                 let mut tx = TxFile::read(&tx_body_file)?;
                 let tx_hash = dugite_crypto::signing::hash_transaction(&tx.body);
                 for path in &signing_key_file {
-                    let (_, sk) = key_file::read_signing_key(path, key_file::SIGNING_TYPES)?;
+                    let (_, sk) = key_file::read_signing_key(
+                        path,
+                        key_file::SIGNING_TYPES,
+                        key_file::SIGNING_TEXT,
+                    )?;
                     let vk = sk.verification_key();
                     let signature = sk.sign(tx_hash.as_bytes());
                     tx.signatures.push((vk.to_bytes().to_vec(), signature));
@@ -1935,8 +1939,11 @@ impl TransactionCmd {
                 let hash = dugite_crypto::signing::hash_transaction(&tx.body);
                 let hash_bytes = hash.to_vec();
 
-                let (_, sk) =
-                    key_file::read_signing_key(&signing_key_file, key_file::SIGNING_TYPES)?;
+                let (_, sk) = key_file::read_signing_key(
+                    &signing_key_file,
+                    key_file::SIGNING_TYPES,
+                    key_file::SIGNING_TEXT,
+                )?;
                 let vk = sk.verification_key();
                 let signature = sk.sign(&hash_bytes);
 

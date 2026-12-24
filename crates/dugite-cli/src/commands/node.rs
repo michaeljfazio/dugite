@@ -404,8 +404,11 @@ pub fn issue_op_cert(
     out_file: &Path,
 ) -> Result<()> {
     let kes_vkey = key_file::KES.read(kes_verification_key_file)?;
-    let (_, cold_sk) =
-        key_file::read_signing_key(cold_signing_key_file, key_file::COLD_SIGNING_TYPES)?;
+    let (_, cold_sk) = key_file::read_signing_key(
+        cold_signing_key_file,
+        key_file::COLD_SIGNING_TYPES,
+        key_file::COLD_SIGNING_TEXT,
+    )?;
 
     // The counter must be this cold key's own: its number is this pool's next one.
     let counter = IssueCounter::read(operational_certificate_counter_file)?;

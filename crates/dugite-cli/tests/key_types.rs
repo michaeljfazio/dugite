@@ -3,6 +3,8 @@
 //!
 //! In the arguments `KEY` is the file under test, `OUT` the output file, `CTR` an issue counter of
 //! the cold key, `TX` a transaction that nobody has signed; a key type stands for the file with a key of that type.
+//!
+//! `texts` are keys without an envelope: in bech32, named by their prefix, and in hex.
 
 use serde_json::Value;
 use std::path::Path;
@@ -32,6 +34,18 @@ fn unsupported(command: &str, kind: &str) -> bool {
     byron_address || (signature && !derived)
 }
 
+/// The same for a file with the key as text. The help of `cip-format` says that its files may have
+/// that; dugite-cli takes them, and cardano-cli 11.7.0.0 refuses them.
+fn text_differs(command: &str, name: &str) -> bool {
+    let signs = [
+        "key verification-key",
+        "transaction sign",
+        "transaction witness",
+    ];
+    let extended_signing_key = ["addr_xsk", "stake_xsk", "pool_xsk"].contains(&name);
+    command.starts_with("cip-129") || (signs.contains(&command) && extended_signing_key)
+}
+
 /// The output is a different one for a reason that has nothing to do with the key.
 fn output_differs(command: &str) -> bool {
     // The owners are a tagged set in cardano-cli's.
@@ -43,7 +57,7 @@ fn envelope(kind: &str, cbor_hex: &str) -> String {
 }
 
 /// What the command printed, or the CBOR that it wrote. `None` if it refused the key.
-fn run(dir: &Path, args: &str, kind: &str) -> Option<String> {
+fn run(dir: &Path, args: &str, kind: &str, certificate: Option<&str>) -> Option<String> {
     let out = dir.join("OUT");
     let _ = std::fs::remove_file(&out);
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
@@ -56,8 +70,13 @@ fn run(dir: &Path, args: &str, kind: &str) -> Option<String> {
         .unwrap();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = match kind.contains("Key") {
+            true => stderr.contains("TextEnvelope type error"),
+            // The file is named, and nothing of the key is in the message.
+            false => stderr.contains(kind) && !stderr.contains(&secret(dir, kind)),
+        };
         assert!(
-            stderr.contains("TextEnvelope type error"),
+            reason,
             "{args} with {kind}: refused for another reason: {stderr}"
         );
         assert!(!out.exists(), "{args} with {kind} wrote a file");
@@ -66,12 +85,26 @@ fn run(dir: &Path, args: &str, kind: &str) -> Option<String> {
     Some(match std::fs::read_to_string(&out) {
         // `genesis initial-txin` writes no envelope.
         Ok(text) if text.ends_with("#0") => text,
-        Ok(text) => serde_json::from_str::<Value>(&text).unwrap()["cborHex"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
+        Ok(text) => {
+            let envelope: Value = serde_json::from_str(&text).unwrap();
+            let cbor_hex = envelope["cborHex"].as_str().unwrap();
+            if let Some(description) = certificate {
+                let theirs = format!(
+                    "{{\n    \"type\": \"Certificate\",\n    \"description\": \"{description}\",\n    \
+                     \"cborHex\": \"{cbor_hex}\"\n}}\n"
+                );
+                assert_eq!(text, theirs, "{args}");
+            }
+            cbor_hex.to_owned()
+        }
         Err(_) => String::from_utf8(output.stdout).unwrap().trim().to_owned(),
     })
+}
+
+/// The end of a key as text.
+fn secret(dir: &Path, name: &str) -> String {
+    let text = std::fs::read_to_string(dir.join(name)).unwrap();
+    text[text.len() - 20..].to_owned()
 }
 
 #[test]
@@ -80,12 +113,16 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
         serde_json::from_str(include_str!("fixtures/key_types/cardano-cli-11.7.json")).unwrap();
     let keys = recorded["keys"].as_object().unwrap();
     let commands = recorded["commands"].as_array().unwrap();
-    assert_eq!((keys.len(), commands.len()), (44, 42));
+    let texts = recorded["texts"].as_object().unwrap();
+    assert_eq!((keys.len(), texts.len(), commands.len()), (44, 30, 42));
 
     let dir = tempfile::tempdir().unwrap();
     for (kind, cbor_hex) in keys {
         let text = envelope(kind, cbor_hex.as_str().unwrap());
         std::fs::write(dir.path().join(kind), text).unwrap();
+    }
+    for (name, text) in texts {
+        std::fs::write(dir.path().join(name), text.as_str().unwrap()).unwrap();
     }
     let cold = keys["StakePoolVerificationKey_ed25519"].as_str().unwrap();
     std::fs::write(
@@ -101,7 +138,7 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let threads: Vec<_> = commands
             .iter()
-            .map(|command| scope.spawn(|| compare(dir.path(), keys, command)))
+            .map(|command| scope.spawn(|| compare(dir.path(), keys, texts, command)))
             .collect();
         threads
             .into_iter()
@@ -111,10 +148,13 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-fn compare(dir: &Path, keys: &serde_json::Map<String, Value>, command: &Value) -> Vec<String> {
+type Map = serde_json::Map<String, Value>;
+
+fn compare(dir: &Path, keys: &Map, texts: &Map, command: &Value) -> Vec<String> {
     let name = command["command"].as_str().unwrap();
     let args = command["args"].as_str().unwrap();
     let accepted = command["accepted"].as_object().unwrap();
+    let accepted_texts = command["accepted_texts"].as_object().unwrap();
     assert!(!accepted.is_empty(), "{name}: cardano-cli took no key");
     // A run writes OUT and raises the number in CTR, and the commands run at the same time.
     let own_dir = tempfile::tempdir().unwrap();
@@ -124,11 +164,15 @@ fn compare(dir: &Path, keys: &serde_json::Map<String, Value>, command: &Value) -
     }
     let counter = std::fs::read(dir.join("CTR")).unwrap();
     let mut wrong = Vec::new();
-    for kind in keys.keys() {
+    for kind in keys.keys().chain(texts.keys()) {
+        if texts.contains_key(kind) && text_differs(name, kind) {
+            continue;
+        }
         std::fs::write(own_dir.path().join("CTR"), &counter).unwrap();
-        let ours = run(own_dir.path(), args, kind);
+        let ours = run(own_dir.path(), args, kind, command["certificate"].as_str());
         let theirs = accepted
             .get(kind)
+            .or_else(|| accepted_texts.get(kind))
             .filter(|_| !unsupported(name, kind))
             .map(|output| output.as_str().unwrap().to_owned());
         let same = if output_differs(name) {

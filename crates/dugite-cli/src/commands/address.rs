@@ -39,7 +39,7 @@ enum AddressSubcommand {
         #[arg(long, conflicts_with = "payment_verification_key_file")]
         payment_verification_key: Option<String>,
         /// Stake verification key file (optional - creates base address if provided)
-        #[arg(long)]
+        #[arg(long, alias = "staking-verification-key-file")]
         stake_verification_key_file: Option<PathBuf>,
         /// Stake verification key as an inline bech32 or hex STRING
         #[arg(long, conflicts_with = "stake_verification_key_file")]
@@ -111,8 +111,8 @@ impl AddressCmd {
             AddressSubcommand::KeyHash {
                 payment_verification_key_file,
             } => {
-                let hash = key_file::HASHABLE.read_hash(&payment_verification_key_file)?;
-                println!("{}", hash.to_hex());
+                let hash = key_file::HASHABLE.read_hash_hex(&payment_verification_key_file)?;
+                println!("{hash}");
                 Ok(())
             }
             AddressSubcommand::Build {

@@ -1,4 +1,5 @@
 use super::envelope::AddressNetwork;
+use super::governance::certificate_text;
 use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -144,7 +145,7 @@ enum StakeAddressSubcommand {
 struct StakeKeyArgs {
     #[arg(long, value_name = "STRING")]
     stake_verification_key: Option<String>,
-    #[arg(long, value_name = "FILEPATH")]
+    #[arg(long, alias = "staking-verification-key-file", value_name = "FILEPATH")]
     stake_verification_key_file: Option<PathBuf>,
 }
 
@@ -154,7 +155,7 @@ struct StakeKeyArgs {
 struct StakeKeyOrScriptArgs {
     #[arg(long, value_name = "STRING")]
     stake_verification_key: Option<String>,
-    #[arg(long, value_name = "FILEPATH")]
+    #[arg(long, alias = "staking-verification-key-file", value_name = "FILEPATH")]
     stake_verification_key_file: Option<PathBuf>,
     #[arg(long, value_name = "HASH")]
     stake_key_hash: Option<String>,
@@ -168,7 +169,7 @@ struct StakeKeyOrScriptArgs {
 struct StakeCredentialArgs {
     #[arg(long, value_name = "STRING")]
     stake_verification_key: Option<String>,
-    #[arg(long, value_name = "FILEPATH")]
+    #[arg(long, alias = "staking-verification-key-file", value_name = "FILEPATH")]
     stake_verification_key_file: Option<PathBuf>,
     #[arg(long, value_name = "HASH")]
     stake_key_hash: Option<String>,
@@ -378,18 +379,8 @@ impl StakeAddressCmd {
                     encode_resolved_credential(&mut enc, &cred)?;
                 }
 
-                let cert_type = if key_reg_deposit_amt.is_some() {
-                    "CertificateConway"
-                } else {
-                    "CertificateShelley"
-                };
-                let cert_env = serde_json::json!({
-                    "type": cert_type,
-                    "description": "Stake Address Registration Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake Address Registration Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake registration certificate written to: {}",
                     out_file.display()
@@ -419,18 +410,8 @@ impl StakeAddressCmd {
                     encode_resolved_credential(&mut enc, &cred)?;
                 }
 
-                let cert_type = if key_reg_deposit_amt.is_some() {
-                    "CertificateConway"
-                } else {
-                    "CertificateShelley"
-                };
-                let cert_env = serde_json::json!({
-                    "type": cert_type,
-                    "description": "Stake Address Deregistration Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake Address Deregistration Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake deregistration certificate written to: {}",
                     out_file.display()
@@ -454,13 +435,8 @@ impl StakeAddressCmd {
                 encode_resolved_credential(&mut enc, &cred)?;
                 enc.bytes(&pool_hash)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateShelley",
-                    "description": "Stake Delegation Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake Delegation Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake delegation certificate written to: {}",
                     out_file.display()
@@ -483,13 +459,8 @@ impl StakeAddressCmd {
                 encode_resolved_credential(&mut enc, &cred)?;
                 drep.encode(&mut enc)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateConway",
-                    "description": "Vote Delegation Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Vote Delegation Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Vote delegation certificate written to: {}",
                     out_file.display()
@@ -524,12 +495,8 @@ impl StakeAddressCmd {
                 enc.bytes(&pool_hash)?;
                 enc.u64(key_reg_deposit_amt)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateConway",
-                    "description": "Stake address registration and stake delegation certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake address registration and stake delegation certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake registration and delegation certificate written to: {}",
                     out_file.display()
@@ -554,12 +521,8 @@ impl StakeAddressCmd {
                 drep_sel.encode(&mut enc)?;
                 enc.u64(key_reg_deposit_amt)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateConway",
-                    "description": "Stake address registration and vote delegation certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake address registration and vote delegation certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake registration and vote delegation certificate written to: {}",
                     out_file.display()
@@ -587,12 +550,8 @@ impl StakeAddressCmd {
                 drep_sel.encode(&mut enc)?;
                 enc.u64(key_reg_deposit_amt)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateConway",
-                    "description": "Stake address registration, stake delegation and vote delegation certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake address registration and vote delegation certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake registration, stake delegation and vote delegation certificate written to: {}",
                     out_file.display()
@@ -618,12 +577,8 @@ impl StakeAddressCmd {
                 enc.bytes(&pool_hash)?;
                 drep_sel.encode(&mut enc)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateConway",
-                    "description": "Stake address stake delegation and vote delegation certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake and Vote Delegation Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Stake and vote delegation certificate written to: {}",
                     out_file.display()

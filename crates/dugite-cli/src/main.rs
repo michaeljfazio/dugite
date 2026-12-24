@@ -202,7 +202,20 @@ impl Commands {
 }
 
 fn main() -> std::process::ExitCode {
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // The help and the version come here too. The code of an error is 1, as cardano-cli's; clap
+        // would exit with 2.
+        Err(answer) => {
+            let is_error = answer.use_stderr();
+            let _ = answer.print();
+            return match is_error {
+                true => std::process::ExitCode::FAILURE,
+                false => std::process::ExitCode::SUCCESS,
+            };
+        }
+    };
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // As `fn main() -> Result<()>` prints it. An error can quote a file or the node.
         Err(error) => {

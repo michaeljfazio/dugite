@@ -635,13 +635,8 @@ impl GovernanceCmd {
                     enc.bytes(&key_hash)?;
                     enc.u64(deposit_amt)?;
 
-                    let cert_env = serde_json::json!({
-                        "type": "CertificateConway",
-                        "description": "DRep Retirement Certificate",
-                        "cborHex": hex::encode(&cert_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                    let description = "DRep Key Retirement Certificate";
+                    std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                     println!(
                         "DRep retirement certificate written to: {}",
                         out_file.display()
@@ -1677,12 +1672,8 @@ impl GovernanceCmd {
                         enc.null()?;
                     }
 
-                    let cert_env = serde_json::json!({
-                        "type": "CertificateConway",
-                        "description": "Constitutional Committee Cold Key Resignation Certificate",
-                        "cborHex": hex::encode(&cert_cbor)
-                    });
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                    let description = "Constitutional Committee Cold Key Resignation Certificate";
+                    std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                     println!(
                         "Cold key resignation certificate written to: {}",
                         out_file.display()
@@ -1709,12 +1700,8 @@ impl GovernanceCmd {
                     enc.u32(hot_cred.cred_type as u32)?;
                     enc.bytes(&hot_cred.hash)?;
 
-                    let cert_env = serde_json::json!({
-                        "type": "CertificateConway",
-                        "description": "Constitutional Committee Hot Key Authorization Certificate",
-                        "cborHex": hex::encode(&cert_cbor)
-                    });
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                    let description = "Constitutional Committee Hot Key Registration Certificate";
+                    std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                     println!(
                         "Hot key authorization certificate written to: {}",
                         out_file.display()

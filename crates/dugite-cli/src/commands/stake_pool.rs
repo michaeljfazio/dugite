@@ -1,4 +1,5 @@
 use super::envelope::NodeNetwork;
+use super::governance::certificate_text;
 use super::key_file;
 use super::op_cert_counter::IssueCounter;
 use super::pool_args;
@@ -291,13 +292,8 @@ impl StakePoolCmd {
                 enc.bytes(&pool_hash)?;
                 enc.u64(epoch)?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateShelley",
-                    "description": "Stake Pool Retirement Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake Pool Retirement Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Pool retirement certificate written to: {}",
                     out_file.display()
@@ -384,13 +380,8 @@ impl StakePoolCmd {
                     }
                 }
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateShelley",
-                    "description": "Stake Pool Registration Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Stake Pool Registration Certificate";
+                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                 println!(
                     "Pool registration certificate written to: {}",
                     out_file.display()
