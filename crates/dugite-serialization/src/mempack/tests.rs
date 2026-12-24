@@ -1194,6 +1194,32 @@ fn definite_map_truncated_below_declared_count_hard_errors() {
     }
 }
 
+/// A break byte does not end a map that has its length in the header: the next key is owed, and
+/// `0xff` is not a byte string.
+#[test]
+fn definite_map_with_a_break_before_its_count_is_an_error() {
+    for present in 0..3u16 {
+        let mut blob = vec![0x81u8, 0xa3]; // array(1), map(3, definite)
+        for i in 0..present {
+            blob.extend_from_slice(&tvar_entry(i));
+        }
+        blob.push(0xff);
+        let whole: Vec<bool> = TvarIterator::new_with_endianness(&blob, TxIxEndianness::Big)
+            .unwrap()
+            .map(|entry| entry.is_ok())
+            .collect();
+        let in_pieces: Vec<bool> =
+            super::reader::TvarReader::new(&blob[..], blob.len() as u64, TxIxEndianness::Big)
+                .unwrap()
+                .map(|entry| entry.is_ok())
+                .collect();
+        let mut want = vec![true; usize::from(present)];
+        want.push(false);
+        assert_eq!(whole, want, "{present} entries");
+        assert_eq!(in_pieces, want, "{present} entries, in pieces");
+    }
+}
+
 #[test]
 fn definite_map_exact_count_completes_clean() {
     // array(1) + map(2) with EXACTLY 2 entries → both Ok then clean None. Guards
