@@ -62,7 +62,7 @@ dugite-uplc = { path = "../crates/dugite-uplc" }
 # Direct uplc dep surfaces eval_phase_two_raw, Program::from_cbor/from_flat,
 # uplc::plutus_data, and apply_params_to_script for Plutus Phase-4 fuzz targets.
 tempfile = "3"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 # Prevent this from interfering with workspaces
 [workspace]
