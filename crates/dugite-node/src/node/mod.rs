@@ -614,6 +614,13 @@ fn charge_failed_connect(
     }
 }
 
+/// Bring the governor's next look forward, but never closer than 100 ms to this one. Two
+/// rules that promote and give up the same peer in turn would keep the run loop busy
+/// otherwise. cardano-node's governor has no such floor.
+fn look_again_soon(governor_ticker: &mut tokio::time::Interval) {
+    governor_ticker.reset_after(Duration::from_millis(100));
+}
+
 /// The local address outbound N2N connections bind to, or `None` for a source
 /// address the OS picks.
 ///
@@ -7714,7 +7721,7 @@ impl Node {
                                             // 2.1.1.0 `Governor/Monitor.hs`, `jobs`). One that
                                             // we dialled is made hot at once.
                                             if pm.is_established(&addr) {
-                                                governor_ticker.reset_immediately();
+                                                look_again_soon(&mut governor_ticker);
                                             }
                                         }
                                     }

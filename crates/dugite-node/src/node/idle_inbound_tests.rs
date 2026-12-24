@@ -896,6 +896,26 @@ where
     });
 }
 
+/// A look brought forward comes well before the next regular one. When each look brings the
+/// next one forward, there are ten in a second and no more.
+#[tokio::test(start_paused = true)]
+async fn looks_that_are_brought_forward_keep_a_distance() {
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.tick().await;
+    let start = tokio::time::Instant::now();
+    for _ in 0..50 {
+        super::look_again_soon(&mut ticker);
+        ticker.tick().await;
+    }
+    // The timer rounds each wait up to its next millisecond.
+    let rounding = Duration::from_millis(60);
+    let (looks, at) = (Duration::from_secs(5), start.elapsed());
+    assert!((looks..looks + rounding).contains(&at), "{at:?}");
+    ticker.tick().await;
+    let (regular, at) = (Duration::from_secs(2), start.elapsed() - at);
+    assert!((regular..regular + rounding).contains(&at), "{at:?}");
+}
+
 /// The governor makes a peer hot at once when it has taken the connection that the peer
 /// has with us, not when it looks again 2 s later.
 #[test]
