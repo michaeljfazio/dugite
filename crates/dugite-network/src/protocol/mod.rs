@@ -50,7 +50,7 @@ pub(crate) async fn recv_in_state(
     received.map_err(|e| in_state(protocol, state, e))
 }
 
-/// Names the protocol and the state in which a message was too long.
+/// Names the protocol and the state in which a message was too long or malformed.
 pub(crate) fn in_state(
     protocol: &'static str,
     state: &'static str,
@@ -64,6 +64,12 @@ pub(crate) fn in_state(
                     "a message in {state}, {bytes} bytes so far, exceeds the {limit}-byte \
                      protocol limit (ExceededSizeLimit)"
                 ),
+            }
+        }
+        crate::error::MuxError::MalformedMessage { reason, .. } => {
+            crate::error::ProtocolError::CborDecode {
+                protocol,
+                reason: format!("a message in {state} is malformed: {reason}"),
             }
         }
         error => error.into(),
@@ -191,14 +197,43 @@ mod byte_limit_tests {
         }
     }
 
-    /// Sends `before` and then the beginning of a message without an end. The protocol waits for
-    /// the rest while `limit` bytes of it have come, and fails with the next one.
+    /// The protocol waits for the rest of a message while `limit` bytes of it have come, and
+    /// fails with the next one. It fails with the first byte that makes a message malformed.
     async fn refuses_more_than(
         limit: usize,
         state: &str,
         before: &[Vec<u8>],
-        run: impl AsyncFnOnce(&mut MuxChannel) -> ProtocolError,
+        run: impl AsyncFn(&mut MuxChannel) -> ProtocolError,
     ) {
+        // A byte string of 4 GiB.
+        let mut message = vec![0x5a, 0xff, 0xff, 0xff, 0xff];
+        message.resize(limit, 0);
+        match fails_with(state, before, message, 0x00, &run).await {
+            ProtocolError::BoundsExceeded { reason, .. } => assert!(
+                reason.contains(state) && reason.contains(&format!("the {limit}-byte")),
+                "{state} at {limit}: {reason}"
+            ),
+            other => panic!("{state} at {limit}: {other:?}"),
+        }
+        // `[0, ` and a head that CBOR reserves.
+        match fails_with(state, before, vec![0x82, 0x00], 0x1c, &run).await {
+            ProtocolError::CborDecode { reason, .. } => assert!(
+                reason.contains(state) && reason.contains("malformed"),
+                "{state}: {reason}"
+            ),
+            other => panic!("{state}, malformed: {other:?}"),
+        }
+    }
+
+    /// Sends `before` and then `message`, for the rest of which the protocol has to wait, and
+    /// returns the error it ends with once `last` has come.
+    async fn fails_with(
+        state: &str,
+        before: &[Vec<u8>],
+        message: Vec<u8>,
+        last: u8,
+        run: &impl AsyncFn(&mut MuxChannel) -> ProtocolError,
+    ) -> ProtocolError {
         // What the protocol sends is taken, as the egress task takes it. Left unread, the queue
         // fills and a protocol that sends more than it holds before it reads never gets to
         // read: the pipelined ChainSync client sends its 300 requests first. It then waits in
@@ -218,24 +253,15 @@ mod byte_limit_tests {
         for message in before {
             ingress_tx.try_send(Bytes::from(message.clone())).unwrap();
         }
-        // A byte string of 4 GiB.
-        let mut message = vec![0x5a, 0xff, 0xff, 0xff, 0xff];
-        message.resize(limit, 0);
         ingress_tx.try_send(Bytes::from(message)).unwrap();
 
         let mut running = std::pin::pin!(run(&mut channel));
         let waiting = tokio::time::timeout(Duration::from_millis(100), &mut running).await;
-        assert!(waiting.is_err(), "{state} at {limit}: {waiting:?}");
-        ingress_tx.try_send(Bytes::from_static(&[0])).unwrap();
+        assert!(waiting.is_err(), "{state}: {waiting:?}");
+        ingress_tx.try_send(Bytes::from(vec![last])).unwrap();
         let error = tokio::time::timeout(Duration::from_secs(5), running).await;
-        match error.expect("refused at once") {
-            ProtocolError::BoundsExceeded { reason, .. } => assert!(
-                reason.contains(state) && reason.contains(&format!("the {limit}-byte")),
-                "{state} at {limit}: {reason}"
-            ),
-            other => panic!("{state} at {limit}: {other:?}"),
-        }
         sent.abort();
+        error.expect("refused at once")
     }
 
     /// The limits of the servers, `byteLimits*` of ouroboros-network 2.1.1.0.

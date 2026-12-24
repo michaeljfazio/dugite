@@ -191,13 +191,28 @@ impl MuxChannel {
         Ok(())
     }
 
-    /// The next message, if all of it is in the reassembly buffer. The error is
-    /// the length so far of one that is longer than `limit`, complete or not.
-    fn take_message(&mut self, limit: usize) -> Result<Option<Vec<u8>>, usize> {
+    /// The next message, if all of it is in the reassembly buffer. One that is longer
+    /// than `limit`, complete or not, is what `too_long` makes of its length so far.
+    ///
+    /// A malformed one is an error as soon as that is known, as in Haskell, whose driver
+    /// decodes the bytes while they come and throws the `DecodeFail` (`runDecoderWithChannel`
+    /// and `runDecoderWithLimit`, ouroboros-network 2.1.1.0 `Driver/Simple.hs` and
+    /// `Driver/Limits.hs`). Nothing the peer sends after it could complete it.
+    fn take_message(
+        &mut self,
+        limit: usize,
+        too_long: fn(&Self, usize, usize) -> MuxError,
+    ) -> Result<Option<Vec<u8>>, MuxError> {
         let complete = self.boundary.find_end(&self.reassembly_buf);
+        if let Some(reason) = self.boundary.malformed() {
+            return Err(MuxError::MalformedMessage {
+                protocol_id: self.protocol_id,
+                reason: reason.to_string(),
+            });
+        }
         let bytes = complete.unwrap_or(self.reassembly_buf.len());
         if bytes > limit {
-            return Err(bytes);
+            return Err(too_long(self, bytes, limit));
         }
         Ok(complete.map(|end| {
             self.boundary = new_walk(self.protocol_id);
@@ -205,11 +220,11 @@ impl MuxChannel {
         }))
     }
 
-    fn overrun(&self, bytes: usize) -> MuxError {
+    fn overrun(&self, bytes: usize, limit: usize) -> MuxError {
         MuxError::IngressQueueOverrun {
             protocol_id: self.protocol_id,
             bytes,
-            limit: self.ingress_limit,
+            limit,
         }
     }
 
@@ -231,14 +246,13 @@ impl MuxChannel {
     /// limit bounds the message. The N2N protocols use [`Self::recv_at_most`].
     ///
     /// Returns `MuxError::BearerClosed` if the ingress channel is closed (connection gone).
-    /// Returns `MuxError::IngressQueueOverrun` if the message exceeds the ingress limit
-    /// (malformed data protection).
+    /// Returns `MuxError::IngressQueueOverrun` if the message exceeds the ingress limit,
+    /// and `MuxError::MalformedMessage` if it is no CBOR.
     pub async fn recv(&mut self) -> Result<Vec<u8>, MuxError> {
         loop {
-            match self.take_message(self.ingress_limit) {
-                Ok(Some(message)) => return Ok(message),
-                Ok(None) => self.read_chunk().await?,
-                Err(bytes) => return Err(self.overrun(bytes)),
+            match self.take_message(self.ingress_limit, Self::overrun)? {
+                Some(message) => return Ok(message),
+                None => self.read_chunk().await?,
             }
         }
     }
@@ -250,10 +264,9 @@ impl MuxChannel {
     /// bound it: that is for what has come and is not read yet.
     pub async fn recv_at_most(&mut self, limit: usize) -> Result<Vec<u8>, MuxError> {
         loop {
-            match self.take_message(limit) {
-                Ok(Some(message)) => return Ok(message),
-                Ok(None) => self.read_chunk().await?,
-                Err(bytes) => return Err(self.too_long(bytes, limit)),
+            match self.take_message(limit, Self::too_long)? {
+                Some(message) => return Ok(message),
+                None => self.read_chunk().await?,
             }
         }
     }
@@ -267,10 +280,8 @@ impl MuxChannel {
     /// Used by TxSubmission2 for non-blocking tx ID polling.
     pub fn try_recv_at_most(&mut self, limit: usize) -> Result<Option<Vec<u8>>, MuxError> {
         loop {
-            match self.take_message(limit) {
-                Ok(Some(message)) => return Ok(Some(message)),
-                Ok(None) => {}
-                Err(bytes) => return Err(self.too_long(bytes, limit)),
+            if let Some(message) = self.take_message(limit, Self::too_long)? {
+                return Ok(Some(message));
             }
             match self.ingress_rx.try_recv() {
                 Ok(chunk) => self.append(&chunk),
@@ -357,6 +368,61 @@ mod tests {
 
         channel.send(vec![0x80]).await.unwrap();
         assert_eq!(egress_rx.recv().await.unwrap().2.as_ref(), &[0x80]);
+    }
+
+    /// An incomplete message is waited for; a malformed one is an error with the byte that
+    /// makes it one. Both for `recv` (the local protocols) and with a limit (peers).
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_message_is_an_error_at_once_and_an_incomplete_one_is_not() {
+        let hour = std::time::Duration::from_secs(3_600);
+        // `[4, [` and then a head that CBOR reserves; text that is not UTF-8; a chunk of an
+        // indefinite byte string that is none; one level too many.
+        let deepest = vec![0x81; crate::codec::MAX_CBOR_DEPTH];
+        let cases: [(&[u8], &[u8]); 4] = [
+            (&[0x82, 0x04, 0x81], &[0x1c]),
+            (&[0x82, 0x04, 0x61], &[0xff]),
+            (&[0x82, 0x04, 0x5f, 0x41, 0x00], &[0x00]),
+            (&deepest, &[0x81]),
+        ];
+        for (incomplete, rest) in cases {
+            for limit in [None, Some(65_535)] {
+                let (egress_tx, _egress_rx) = mpsc::channel(32);
+                let (ingress_tx, ingress_rx) = mpsc::channel(32);
+                let mut channel = MuxChannel::new(
+                    7,
+                    Direction::ResponderDir,
+                    egress_tx,
+                    ingress_rx,
+                    65536,
+                    Default::default(),
+                );
+                let mut recv = async || match limit {
+                    Some(limit) => channel.recv_at_most(limit).await,
+                    None => channel.recv().await,
+                };
+                ingress_tx
+                    .try_send(Bytes::copy_from_slice(incomplete))
+                    .unwrap();
+                let waited = tokio::time::timeout(hour, recv()).await;
+                assert!(waited.is_err(), "{incomplete:02x?}: {waited:?}");
+                ingress_tx.try_send(Bytes::copy_from_slice(rest)).unwrap();
+                // Asked again, it is still the same error.
+                for _ in 0..2 {
+                    let ended = tokio::time::timeout(hour, recv()).await.expect("at once");
+                    assert!(
+                        matches!(
+                            ended,
+                            Err(MuxError::MalformedMessage { protocol_id: 7, .. })
+                        ),
+                        "{incomplete:02x?}: {ended:?}"
+                    );
+                }
+                assert!(matches!(
+                    channel.try_recv_at_most(65_535),
+                    Err(MuxError::MalformedMessage { .. })
+                ));
+            }
+        }
     }
 
     #[tokio::test]

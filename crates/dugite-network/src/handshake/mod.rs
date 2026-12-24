@@ -1651,8 +1651,7 @@ mod tests {
     }
 
     /// What `decodeTerm` does not read gets no answer, also in a version that is not ours.
-    /// cardano-node ends the connection at once (`DecodeFail`). Here it ends within the time
-    /// limit of the handshake, as the mux channel waits for the rest of such a message.
+    /// The connection ends at once, as with cardano-node (`DecodeFail`).
     #[tokio::test(start_paused = true)]
     async fn data_that_is_no_term_gets_no_answer() {
         for version in [0x0e, 0x03] {
@@ -1664,7 +1663,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             let result = run_n2n_handshake_server(&mut channel, &ours).await;
             assert!(result.is_err(), "version {version}: {result:?}");
-            assert!(start.elapsed().as_secs() <= 10, "version {version}");
+            assert_eq!(start.elapsed().as_secs(), 0, "version {version}");
             assert!(egress.try_recv().is_err(), "version {version}");
         }
     }
@@ -1766,6 +1765,16 @@ mod tests {
                 assert_eq!(secs, 0);
             }
         }
+    }
+
+    /// A proposal that is no CBOR ends the handshake with the byte that makes it so.
+    #[tokio::test(start_paused = true)]
+    async fn a_malformed_proposal_ends_the_handshake_at_once() {
+        let proposal = proposal_with(&[0x1c]);
+        let (result, secs) = answer_to(&[&proposal[..5]]).await;
+        assert!(result.is_err() && secs == 0, "{result:?} after {secs} s");
+        let (result, secs) = answer_to(&[&proposal[..4]]).await;
+        assert!(result.is_err() && secs == 10, "{result:?} after {secs} s");
     }
 
     /// 5760 levels, more than fit into a message with the rest of it, on a small stack: the walk

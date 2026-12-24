@@ -13733,6 +13733,7 @@ fn mux_error_kind(e: &dugite_network::error::MuxError) -> &'static str {
     match e {
         MuxError::InvalidHeader { .. } => "mux: invalid header",
         MuxError::IngressQueueOverrun { .. } => "mux: ingress queue overrun",
+        MuxError::MalformedMessage { .. } => "mux: malformed message",
         MuxError::UnknownProtocol(_) => "mux: unknown protocol",
         MuxError::SduReadTimeout => "mux: read timeout",
         MuxError::Bearer(_) => "mux: bearer",
@@ -17608,6 +17609,33 @@ mod tests {
         let mut buf = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00];
         buf.extend_from_slice(ns_body);
         buf
+    }
+
+    /// A client whose message is no CBOR sees its connection end, as with cardano-node. It got
+    /// neither an answer nor an end before, and waited for ever. A message that is only not
+    /// complete is waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_malformed_local_query_ends_the_connection_and_an_incomplete_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let query = query_if_current(&[0x82, 0x06, 0x81, 0x01]);
+        let (start, rest) = query.split_at(query.len() - 1);
+
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "incomplete", 6).await;
+        client.send_query(start.to_vec()).await.unwrap();
+        let moment = std::time::Duration::from_millis(500);
+        let early = tokio::time::timeout(moment, client.recv_query()).await;
+        assert!(early.is_err(), "nothing yet: {early:?}");
+        client.send_query(rest.to_vec()).await.unwrap();
+        recv_within(&mut client).await.expect("answered").unwrap();
+        drop(client);
+        server_ended(server).await;
+
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "malformed", 6).await;
+        client.send_query([start, &[0x1c]].concat()).await.unwrap();
+        let end = recv_within(&mut client).await.expect("an end");
+        assert!(end.is_err(), "answered {end:02x?}");
+        drop(client);
+        server_ended(server).await;
     }
 
     /// #1484: `QueryIfCurrent` is answered in the era the CLIENT names, and only if that is the
