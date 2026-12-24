@@ -32,10 +32,15 @@ pub(super) async fn ask(ledger: LedgerState, tag: u8) -> Vec<u8> {
 pub(super) async fn ask_with(ledger: LedgerState, query: &[u8]) -> Vec<u8> {
     let h = Harness::new(10).await;
     *h.node.ledger_state.write().await = ledger;
-    h.node.update_query_state().await;
+    ask_node(&h.node, query).await
+}
+
+/// `node`'s reply to the Conway query `query`, an array.
+pub(super) async fn ask_node(node: &super::Node, query: &[u8]) -> Vec<u8> {
+    node.update_query_state().await;
     // `[3, [0, [0, [6, query]]]]`: `MsgQuery (BlockQuery (QueryIfCurrent _))`, Conway.
     let query = [&[0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06][..], query].concat();
-    let result = h.node.query_handler.read().await.handle_query_cbor(&query);
+    let result = node.query_handler.read().await.handle_query_cbor(&query);
     assert!(
         !matches!(result, QueryResult::Error(_)),
         "refused: {result:?}"
