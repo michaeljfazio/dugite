@@ -2,7 +2,7 @@ use super::envelope::AddressNetwork;
 use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct StakeAddressCmd {
@@ -21,8 +21,8 @@ enum StakeAddressSubcommand {
     },
     /// Build a stake (reward) address
     Build {
-        #[arg(long)]
-        stake_verification_key_file: PathBuf,
+        #[command(flatten)]
+        stake: StakeKeyOrScriptArgs,
         #[command(flatten)]
         network: AddressNetwork,
         #[arg(long)]
@@ -30,8 +30,8 @@ enum StakeAddressSubcommand {
     },
     /// Create a stake address registration certificate
     RegistrationCertificate {
-        #[arg(long)]
-        stake_verification_key_file: PathBuf,
+        #[command(flatten)]
+        stake: StakeCredentialArgs,
         /// Deposit amount (Conway-era; omit for legacy Shelley cert)
         #[arg(long)]
         key_reg_deposit_amt: Option<u64>,
@@ -40,8 +40,8 @@ enum StakeAddressSubcommand {
     },
     /// Create a stake address deregistration certificate
     DeregistrationCertificate {
-        #[arg(long)]
-        stake_verification_key_file: PathBuf,
+        #[command(flatten)]
+        stake: StakeCredentialArgs,
         /// Deposit refund amount (Conway-era; omit for legacy Shelley cert)
         #[arg(long)]
         key_reg_deposit_amt: Option<u64>,
@@ -60,34 +60,29 @@ enum StakeAddressSubcommand {
     /// see `scripts/validation/cli-surface-parity.sh`.
     #[command(visible_alias = "delegation-certificate")]
     StakeDelegationCertificate {
-        #[arg(long)]
-        stake_verification_key_file: PathBuf,
-        /// Pool ID to delegate to (bech32 or hex)
-        #[arg(long)]
-        stake_pool_id: String,
+        #[command(flatten)]
+        stake: StakeCredentialArgs,
+        #[command(flatten)]
+        pool: PoolIdArgs,
         #[arg(long)]
         out_file: PathBuf,
     },
     /// Create a vote delegation certificate (Conway era)
     VoteDelegationCertificate {
-        #[arg(long)]
-        stake_verification_key_file: PathBuf,
-        /// DRep verification key file or special value: always-abstain, always-no-confidence
-        #[arg(long)]
-        drep_verification_key_file: Option<PathBuf>,
-        /// Use always-abstain as DRep
-        #[arg(long)]
-        always_abstain: bool,
-        /// Use always-no-confidence as DRep
-        #[arg(long)]
-        always_no_confidence: bool,
+        #[command(flatten)]
+        stake: StakeCredentialArgs,
+        #[command(flatten)]
+        drep: DRepArgs,
         #[arg(long)]
         out_file: PathBuf,
     },
     /// Get the hash of a stake verification key
     KeyHash {
+        #[command(flatten)]
+        stake: StakeKeyArgs,
+        /// Optional output file. Default is stdout.
         #[arg(long)]
-        stake_verification_key_file: PathBuf,
+        out_file: Option<PathBuf>,
     },
     /// Create a combined stake registration + stake delegation certificate
     /// (Conway `stake_reg_deleg_cert`, cert type 11). #1008.
@@ -143,11 +138,33 @@ enum StakeAddressSubcommand {
     },
 }
 
-/// The 5-way stake-credential selector cardano-cli repeats across every
-/// stake-address certificate command that targets an arbitrary credential
-/// (as opposed to `--stake-verification-key-file` alone, which the
-/// pre-#1008 commands above use).
+/// The stake key of `key-hash`.
 #[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+struct StakeKeyArgs {
+    #[arg(long, value_name = "STRING")]
+    stake_verification_key: Option<String>,
+    #[arg(long, value_name = "FILEPATH")]
+    stake_verification_key_file: Option<PathBuf>,
+}
+
+/// The stake credential of `build`: that of the certificates without an address.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+struct StakeKeyOrScriptArgs {
+    #[arg(long, value_name = "STRING")]
+    stake_verification_key: Option<String>,
+    #[arg(long, value_name = "FILEPATH")]
+    stake_verification_key_file: Option<PathBuf>,
+    #[arg(long, value_name = "HASH")]
+    stake_key_hash: Option<String>,
+    #[arg(long, value_name = "FILEPATH")]
+    stake_script_file: Option<PathBuf>,
+}
+
+/// The stake credential of every certificate command.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
 struct StakeCredentialArgs {
     #[arg(long, value_name = "STRING")]
     stake_verification_key: Option<String>,
@@ -166,22 +183,37 @@ impl StakeCredentialArgs {
         if let Some(addr) = &self.stake_address {
             return crate::commands::credential::stake_address_to_credential(addr);
         }
-        crate::commands::credential::resolve_credential_5way(
-            &key_file::STAKE,
+        stake_credential(
             self.stake_verification_key.as_deref(),
             self.stake_verification_key_file.as_deref(),
             self.stake_key_hash.as_deref(),
-            None,
             self.stake_script_file.as_deref(),
-            "--stake-",
-            "--stake-key-hash",
         )
     }
+}
+
+fn stake_credential(
+    key: Option<&str>,
+    key_file: Option<&Path>,
+    key_hash: Option<&str>,
+    script_file: Option<&Path>,
+) -> Result<crate::commands::credential::ResolvedCredential> {
+    crate::commands::credential::resolve_credential_5way(
+        &key_file::STAKE,
+        key,
+        key_file,
+        key_hash,
+        None,
+        script_file,
+        "--stake-",
+        "--stake-key-hash",
+    )
 }
 
 /// The 4-way stake-pool-ID selector cardano-cli repeats across every
 /// certificate/vote command that names a target pool.
 #[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
 struct PoolIdArgs {
     #[arg(long, value_name = "STRING")]
     stake_pool_verification_key: Option<String>,
@@ -207,6 +239,7 @@ impl PoolIdArgs {
 /// The 6-way DRep selector cardano-cli repeats across every vote-delegation
 /// command.
 #[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
 struct DRepArgs {
     #[arg(long, value_name = "HASH")]
     drep_script_hash: Option<String>,
@@ -261,18 +294,6 @@ fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Load a verification key file and return the blake2b-224 hash
-/// Encode a stake credential as CBOR: [0, key_hash]
-fn encode_stake_credential(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    key_hash: &[u8],
-) -> Result<()> {
-    enc.array(2)?;
-    enc.u32(0)?; // key credential type
-    enc.bytes(key_hash)?;
-    Ok(())
-}
-
 impl StakeAddressCmd {
     pub fn run(self) -> Result<()> {
         match self.command {
@@ -307,19 +328,21 @@ impl StakeAddressCmd {
                 Ok(())
             }
             StakeAddressSubcommand::Build {
-                stake_verification_key_file,
+                stake,
                 network,
                 out_file,
             } => {
                 let network_id = network.id()?;
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
+                let cred = stake_credential(
+                    stake.stake_verification_key.as_deref(),
+                    stake.stake_verification_key_file.as_deref(),
+                    stake.stake_key_hash.as_deref(),
+                    stake.stake_script_file.as_deref(),
+                )?;
 
-                // Reward address: header byte + key hash
-                // Header: 0xe0 (testnet) or 0xe1 (mainnet) for stake key hash
-                let mut addr_bytes = vec![0xe0 | network_id.to_u8()];
-                addr_bytes.extend_from_slice(&key_hash);
+                // Header: 0xe0 for a key and 0xf0 for a script, plus 1 on mainnet
+                let mut addr_bytes = vec![0xe0 | (cred.cred_type << 4) | network_id.to_u8()];
+                addr_bytes.extend_from_slice(&cred.hash);
 
                 let hrp = bech32::Hrp::parse(network_id.bech32_hrp_stake())?;
                 let addr = bech32::encode::<bech32::Bech32>(hrp, &addr_bytes)?;
@@ -333,13 +356,11 @@ impl StakeAddressCmd {
                 Ok(())
             }
             StakeAddressSubcommand::RegistrationCertificate {
-                stake_verification_key_file,
+                stake,
                 key_reg_deposit_amt,
                 out_file,
             } => {
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
+                let cred = stake.resolve()?;
 
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
@@ -348,13 +369,13 @@ impl StakeAddressCmd {
                     // Conway-era: RegStake (cert type 7) = [7, credential, deposit]
                     enc.array(3)?;
                     enc.u32(7)?;
-                    encode_stake_credential(&mut enc, &key_hash)?;
+                    encode_resolved_credential(&mut enc, &cred)?;
                     enc.u64(deposit)?;
                 } else {
                     // Shelley-era: StakeRegistration (cert type 0) = [0, credential]
                     enc.array(2)?;
                     enc.u32(0)?;
-                    encode_stake_credential(&mut enc, &key_hash)?;
+                    encode_resolved_credential(&mut enc, &cred)?;
                 }
 
                 let cert_type = if key_reg_deposit_amt.is_some() {
@@ -376,13 +397,11 @@ impl StakeAddressCmd {
                 Ok(())
             }
             StakeAddressSubcommand::DeregistrationCertificate {
-                stake_verification_key_file,
+                stake,
                 key_reg_deposit_amt,
                 out_file,
             } => {
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
+                let cred = stake.resolve()?;
 
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
@@ -391,13 +410,13 @@ impl StakeAddressCmd {
                     // Conway-era: UnregStake (cert type 8) = [8, credential, refund]
                     enc.array(3)?;
                     enc.u32(8)?;
-                    encode_stake_credential(&mut enc, &key_hash)?;
+                    encode_resolved_credential(&mut enc, &cred)?;
                     enc.u64(deposit)?;
                 } else {
                     // Shelley-era: StakeDeregistration (cert type 1) = [1, credential]
                     enc.array(2)?;
                     enc.u32(1)?;
-                    encode_stake_credential(&mut enc, &key_hash)?;
+                    encode_resolved_credential(&mut enc, &cred)?;
                 }
 
                 let cert_type = if key_reg_deposit_amt.is_some() {
@@ -419,22 +438,20 @@ impl StakeAddressCmd {
                 Ok(())
             }
             StakeAddressSubcommand::StakeDelegationCertificate {
-                stake_verification_key_file,
-                stake_pool_id,
+                stake,
+                pool,
                 out_file,
             } => {
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
+                let cred = stake.resolve()?;
 
-                let pool_hash = super::credential::parse_pool_id(&stake_pool_id)?;
+                let pool_hash = pool.resolve()?;
 
                 // StakeDelegation (cert type 2) = [2, credential, pool_hash]
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
                 enc.array(3)?;
                 enc.u32(2)?;
-                encode_stake_credential(&mut enc, &key_hash)?;
+                encode_resolved_credential(&mut enc, &cred)?;
                 enc.bytes(&pool_hash)?;
 
                 let cert_env = serde_json::json!({
@@ -451,40 +468,20 @@ impl StakeAddressCmd {
                 Ok(())
             }
             StakeAddressSubcommand::VoteDelegationCertificate {
-                stake_verification_key_file,
-                drep_verification_key_file,
-                always_abstain,
-                always_no_confidence,
+                stake,
+                drep,
                 out_file,
             } => {
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
+                let cred = stake.resolve()?;
+                let drep = drep.resolve()?;
 
                 // Conway VoteDelegation (cert type 9) = [9, credential, drep]
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
                 enc.array(3)?;
                 enc.u32(9)?;
-                encode_stake_credential(&mut enc, &key_hash)?;
-
-                // DRep: [0, key_hash] for key, [2] for abstain, [3] for no-confidence
-                if always_abstain {
-                    enc.array(1)?;
-                    enc.u32(2)?;
-                } else if always_no_confidence {
-                    enc.array(1)?;
-                    enc.u32(3)?;
-                } else if let Some(ref drep_file) = drep_verification_key_file {
-                    let drep_hash = key_file::DREP.read_hash(drep_file)?.to_vec();
-                    enc.array(2)?;
-                    enc.u32(0)?;
-                    enc.bytes(&drep_hash)?;
-                } else {
-                    anyhow::bail!(
-                        "Must provide --drep-verification-key-file, --always-abstain, or --always-no-confidence"
-                    );
-                }
+                encode_resolved_credential(&mut enc, &cred)?;
+                drep.encode(&mut enc)?;
 
                 let cert_env = serde_json::json!({
                     "type": "CertificateConway",
@@ -499,13 +496,14 @@ impl StakeAddressCmd {
                 );
                 Ok(())
             }
-            StakeAddressSubcommand::KeyHash {
-                stake_verification_key_file,
-            } => {
-                let key_hash = key_file::STAKE
-                    .read_hash(&stake_verification_key_file)?
-                    .to_vec();
-                println!("{}", hex::encode(&key_hash));
+            StakeAddressSubcommand::KeyHash { stake, out_file } => {
+                let key = stake.stake_verification_key.as_deref();
+                let file = stake.stake_verification_key_file.as_deref();
+                let hash = hex::encode(stake_credential(key, file, None, None)?.hash);
+                match out_file {
+                    Some(path) => std::fs::write(path, hash)?,
+                    None => println!("{hash}"),
+                }
                 Ok(())
             }
             StakeAddressSubcommand::RegistrationAndDelegationCertificate {
@@ -641,19 +639,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_encode_stake_credential() {
-        let key_hash = vec![0xab; 28];
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&buf);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 0);
-        assert_eq!(dec.bytes().unwrap().len(), 28);
-    }
-
-    #[test]
     fn test_stake_address_header_bytes() {
         // Mainnet reward address header
         assert_eq!(0xe1u8 >> 4, 0x0e); // type 14 = reward address
@@ -707,126 +692,6 @@ mod tests {
         let data = vec![];
         let wrapped = simple_cbor_wrap(&data);
         assert_eq!(wrapped, vec![0x40]); // byte string of length 0
-    }
-
-    #[test]
-    fn test_shelley_registration_cert_cbor() {
-        let key_hash = vec![0xab; 28];
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        // Shelley StakeRegistration: [0, credential]
-        enc.array(2).unwrap();
-        enc.u32(0).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 0); // cert type 0
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 0); // key credential
-        assert_eq!(dec.bytes().unwrap().len(), 28);
-    }
-
-    #[test]
-    fn test_conway_registration_cert_cbor() {
-        let key_hash = vec![0xab; 28];
-        let deposit = 2_000_000u64;
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        // Conway RegStake: [7, credential, deposit]
-        enc.array(3).unwrap();
-        enc.u32(7).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-        enc.u64(deposit).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 7); // cert type 7
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 0); // key credential
-        assert_eq!(dec.bytes().unwrap().len(), 28);
-        assert_eq!(dec.u64().unwrap(), 2_000_000);
-    }
-
-    #[test]
-    fn test_deregistration_cert_cbor() {
-        let key_hash = vec![0xab; 28];
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        // Shelley StakeDeregistration: [1, credential]
-        enc.array(2).unwrap();
-        enc.u32(1).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 1); // cert type 1
-    }
-
-    #[test]
-    fn test_delegation_cert_cbor() {
-        let key_hash = vec![0xab; 28];
-        let pool_hash = vec![0xcd; 28];
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        // StakeDelegation: [2, credential, pool_hash]
-        enc.array(3).unwrap();
-        enc.u32(2).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-        enc.bytes(&pool_hash).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 2); // cert type 2
-        assert_eq!(dec.array().unwrap(), Some(2)); // credential
-        assert_eq!(dec.u32().unwrap(), 0);
-        assert_eq!(dec.bytes().unwrap().len(), 28);
-        assert_eq!(dec.bytes().unwrap().len(), 28); // pool hash
-    }
-
-    #[test]
-    fn test_vote_delegation_abstain_cbor() {
-        let key_hash = vec![0xab; 28];
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        // VoteDelegation: [9, credential, drep]
-        enc.array(3).unwrap();
-        enc.u32(9).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-        // Abstain DRep: [2]
-        enc.array(1).unwrap();
-        enc.u32(2).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 9); // cert type 9
-        assert_eq!(dec.array().unwrap(), Some(2)); // credential
-        dec.u32().unwrap();
-        dec.bytes().unwrap();
-        assert_eq!(dec.array().unwrap(), Some(1)); // drep
-        assert_eq!(dec.u32().unwrap(), 2); // abstain
-    }
-
-    #[test]
-    fn test_vote_delegation_no_confidence_cbor() {
-        let key_hash = vec![0xab; 28];
-        let mut cert_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-        enc.array(3).unwrap();
-        enc.u32(9).unwrap();
-        encode_stake_credential(&mut enc, &key_hash).unwrap();
-        // NoConfidence DRep: [3]
-        enc.array(1).unwrap();
-        enc.u32(3).unwrap();
-
-        let mut dec = minicbor::Decoder::new(&cert_cbor);
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 9);
-        dec.array().unwrap();
-        dec.u32().unwrap();
-        dec.bytes().unwrap();
-        assert_eq!(dec.array().unwrap(), Some(1));
-        assert_eq!(dec.u32().unwrap(), 3); // no-confidence
     }
 
     // ── Combined-certificate golden vectors (#1008) ─────────────────────────
