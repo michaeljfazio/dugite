@@ -3024,14 +3024,9 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // run future mid-shutdown and leaves spawned tasks (metrics, N2C/N2N
     // connections) alive, causing the process to hang.
     let stopped = node.run().await;
-    if stopped.is_err() {
-        // Returning drops the runtime, which waits for its blocking tasks. The
-        // node must be gone after an error whether or not they end.
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            std::process::exit(1);
-        });
-    }
+    // Returning drops the runtime, which waits for its blocking tasks. The node
+    // must be gone whether or not they end. Its last save has ended by now.
+    node::stop_limits::end_process(stopped.is_ok());
     stopped
 }
 

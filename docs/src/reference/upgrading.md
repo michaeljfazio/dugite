@@ -397,7 +397,9 @@ storage failure for example, and is stuck so that it cannot shut down in order, 
 process now ends after 90 seconds with exit code 1. It already did so after a
 SIGTERM. `DUGITE_SHUTDOWN_DEADLINE_SECS` changes the limit for both. The node now
 also halts when one of its own long-running tasks fails, where it used to run on
-without it. Let your supervisor restart the node after exit code 1. See
+without it. Let your supervisor restart the node after exit code 1. Once a node has
+stopped and saved, its process ends within 30 seconds, whatever is still running in it,
+and at once on another SIGTERM. The exit code stays that of the stop. See
 [Troubleshooting](./troubleshooting.md#a-task-of-the-node-panicked-or-ended).
 
 **Check every script that calls `dugite-cli transaction build` or `build-raw` before you use it with
