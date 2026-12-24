@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# 08o — Rule 3c: mint field present but no matching policy script (InvalidMint).
-# Attempts to mint a native token without providing the minting script.
+# 08o — a mint whose policy script is not in the transaction must be rejected.
+# cardano-cli refuses to build one, so the mint is built and signed with its script, and the
+# script is then taken out of the witnesses. The body does not change, so the signature stays valid.
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/tx-zoo-common.sh"
 
 NAME="$(zoo_name)"
 zoo_require_devnet
 ADDR=$(cat "$ZOO_PAY_ADDR_FILE")
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)
@@ -15,29 +16,29 @@ FEE=200000
 RAW="$ZOO_BUILT/$NAME.raw"
 SIGNED="$ZOO_BUILT/$NAME.signed"
 
-# Use a fabricated policy ID (32 zero bytes in hex) — no witness will be provided
-FAKE_POLICY="0000000000000000000000000000000000000000000000000000000000000000"
-ASSET="${FAKE_POLICY}.$(printf '%s' 'token01' | xxd -p)"
+WITH_SCRIPT="$ZOO_BUILT/$NAME.with-script.signed"
 
-cardano-cli conway transaction build-raw \
+# A script that asks for nothing: its absence is the only thing wrong.
+POLICY_SCRIPT="$ZOO_BUILT/$NAME.policy.json"
+echo '{"type": "all", "scripts": []}' > "$POLICY_SCRIPT"
+POLICY_ID=$(cardano-cli conway transaction policyid --script-file "$POLICY_SCRIPT")
+ASSET="${POLICY_ID}.$(printf '%s' 'token01' | xxd -p)"
+
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in    "$TXIN" \
     --tx-out   "${ADDR}+$((AMT - FEE))+1 $ASSET" \
     --fee      "$FEE" \
     --ttl      $((TIP + 600)) \
     --mint     "1 $ASSET" \
-    --out-file "$RAW" 2>/dev/null || true
+    --mint-script-file "$POLICY_SCRIPT" \
+    --out-file "$RAW"
 
-# Sign with only the payment key (no policy script/witness)
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
-    --out-file       "$SIGNED" 2>/dev/null || true
+    --out-file       "$WITH_SCRIPT"
+zoo_build_step "$NAME" python3 "$ZOO_PY_TX_CBOR" drop-witness --key 1 --in "$WITH_SCRIPT" --out "$SIGNED"
 
-zoo_expect_failure "mint-without-policy submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-InvalidMint" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject"
+# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
+zoo_expect_failure "$NAME" "mint-without-policy submit" "$SIGNED" ""

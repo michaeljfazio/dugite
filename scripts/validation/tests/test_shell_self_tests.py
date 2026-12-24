@@ -63,6 +63,10 @@ def test_kes_window() -> None:
     assert run_self_test("test-kes-window.sh").count("ALL PASS") == 1
 
 
+def test_zoo_refusals() -> None:
+    assert run_self_test("test-zoo-refusal.sh").count("ALL PASS") == 1
+
+
 # A pipe into `grep -q`. grep -q leaves at the first match; a producer with more to
 # write dies of the closed pipe, and under pipefail, which lib/common.sh sets, the
 # pipeline then says "not found". A check that something must NOT appear goes green.

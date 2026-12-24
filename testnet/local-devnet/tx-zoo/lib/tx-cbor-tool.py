@@ -19,6 +19,10 @@ Subcommands
   body-hash --in FILE                 blake2b-256 of the tx BODY span (== the txid)
   dup-input --in FILE --out FILE      duplicate one entry of the tx-body input set
                                       [--index N] [--copies K]
+  empty-inputs --in FILE --out FILE   take every entry out of the tx-body input set
+  drop-witness --in FILE --out FILE --key N
+                                      take one field out of the witness set, e.g.
+                                      1 = native scripts; the body is untouched
   show-certs --in FILE                dump each certificate's own tag integer
   splice-cert-tag --in FILE --out FILE --tag T [--index N]
                                       overwrite one certificate's tag integer
@@ -235,6 +239,29 @@ def dup_input(buf, index=0, copies=2):
         + entry * extra
         + buf[eend:]
     )
+
+
+def empty_inputs(buf):
+    """Return new tx bytes with an empty input set (a tag 258 stays)."""
+    bstart, bend = body_span(buf)
+    head_start, _items, end, _count, _tagged = input_set_span(buf, bstart, bend)
+    return buf[:head_start] + encode_head(MT_ARRAY, 0) + buf[end:]
+
+
+def drop_witness(buf, key):
+    """Return new tx bytes without field `key` of the witness set."""
+    wstart, _wend = tx_element_spans(buf)[1]
+    major, n, pos = _head(buf, wstart)
+    if major != MT_MAP or n == INDEFINITE:
+        raise CborError("witness set is not a definite-length map")
+    fields = pos
+    for _ in range(n):
+        vstart = skip(buf, pos)
+        vend = skip(buf, vstart)
+        if _head(buf, pos)[:2] == (MT_UINT, key):
+            return buf[:wstart] + encode_head(MT_MAP, n - 1) + buf[fields:pos] + buf[vend:]
+        pos = vend
+    raise CborError("witness set has no field %d" % key)
 
 
 def body_field_span(buf, bstart, bend, key):
@@ -595,6 +622,15 @@ def main(argv=None):
     p_dup.add_argument("--index", type=int, default=0)
     p_dup.add_argument("--copies", type=int, default=2)
 
+    p_empty = sub.add_parser("empty-inputs", help="empty the tx-body input set")
+    p_empty.add_argument("--in", dest="inp", required=True)
+    p_empty.add_argument("--out", dest="out", required=True)
+
+    p_drop = sub.add_parser("drop-witness", help="remove one witness-set field")
+    p_drop.add_argument("--in", dest="inp", required=True)
+    p_drop.add_argument("--out", dest="out", required=True)
+    p_drop.add_argument("--key", type=int, required=True)
+
     p_certs = sub.add_parser(
         "show-certs", help="print each certificate's own tag integer as JSON"
     )
@@ -636,6 +672,12 @@ def main(argv=None):
             return 0
         if args.cmd == "body-hash":
             print(body_hash(buf).hex())
+            return 0
+        if args.cmd == "empty-inputs":
+            write_envelope(args.out, empty_inputs(buf), env)
+            return 0
+        if args.cmd == "drop-witness":
+            write_envelope(args.out, drop_witness(buf, args.key), env)
             return 0
         if args.cmd == "show-certs":
             print(json.dumps(describe_certs(buf), indent=2))

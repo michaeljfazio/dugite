@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 08k — Rule 14: wrong signing key (InvalidWitnessSignature).
+# 08k — wrong signing key. The signature itself is valid; the witness of the input's owner is
+# missing.
 # Build a valid tx body but sign with a freshly generated throwaway key
 # (not the key that owns the UTxO).
 set -euo pipefail
@@ -8,7 +9,7 @@ set -euo pipefail
 NAME="$(zoo_name)"
 zoo_require_devnet
 ADDR=$(cat "$ZOO_PAY_ADDR_FILE")
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)
@@ -23,24 +24,19 @@ cardano-cli conway address key-gen \
     --signing-key-file  "$WRONG_SKEY" \
     --verification-key-file "$WRONG_VKEY" >/dev/null
 
-cardano-cli conway transaction build-raw \
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in    "$TXIN" \
     --tx-out   "${ADDR}+$((AMT - FEE))" \
     --fee      "$FEE" \
     --ttl      $((TIP + 600)) \
-    --out-file "$RAW" >/dev/null
+    --out-file "$RAW"
 
 # Sign with the wrong key
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$WRONG_SKEY" \
-    --out-file       "$SIGNED" >/dev/null
+    --out-file       "$SIGNED"
 
-zoo_expect_failure "bad-signature submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-InvalidWitnessSignature" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject"
+# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
+zoo_expect_failure "$NAME" "bad-signature submit" "$SIGNED" ""

@@ -547,18 +547,53 @@ zoo_record() {
         >> "$ZOO_RESULTS_CSV"
 }
 
-# ---- Negative-test helper ----
-# Runs the given command, expecting NON-ZERO exit OR a recognised error keyword.
-# Pass FAIL to mean PASS for negative tests.
+# ---- Negative-test helpers ----
+. "$ZOO_LIB/refusal.sh"
+
+# zoo_build_step <name> <command...>
+# One step that makes the transaction of a negative case. If it fails there is nothing to send to
+# a node: the case is recorded as FAIL and the script ends.
+zoo_build_step() {
+    local name="$1" err="$ZOO_LOGS/$1.build.err" why; shift
+    "$@" >/dev/null 2>"$err" && return 0
+    why=$(grep -m1 -E 'rror|nvalid|issing' "$err" || head -n 1 "$err")
+    zoo_fail "$name: the transaction was not built: ${why:0:200} (see $err)"
+    zoo_record "$name" FAIL "" "harness: transaction not built: ${why:0:120}"
+    exit 1
+}
+
+# zoo_expect_failure <name> <description> <signed-tx> <expected-rule> [<note>]
+# Submits the transaction and records the result. PASS only if a ledger refused it and the refusal
+# contains <expected-rule>, an extended regex taken from a refusal by cardano-node. With an empty
+# <expected-rule> the refusal is only written down, and the case counts as not measured (ENV-SKIP).
+# The whole answer is in $ZOO_LOGS/<name>.refusal.txt.
 zoo_expect_failure() {
-    local desc="$1"; shift
-    local out rc
-    out="$("$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] || grep -qE 'invalid|error|reject|fail' <<<"$out" ; then
-        zoo_ok "$desc — rejected as expected (rc=$rc)"
-        return 0
+    local name="$1" desc="$2" signed="$3" want="$4" note="${5:+ $5}"
+    local out rc why verdict answer="$ZOO_LOGS/$1.refusal.txt"
+    rm -f "$answer"
+    if why=$(zoo_signed_tx_problem "$signed"); then
+        zoo_fail "$desc: $why"
+        zoo_record "$name" FAIL "" "harness: $why$note"
+        return 1
     fi
-    zoo_fail "$desc — UNEXPECTED success: $out"
+    out=$(cardano-cli conway transaction submit --testnet-magic "$LD_MAGIC" \
+        --socket-path "$ZOO_SOCKET" --tx-file "$signed" 2>&1) && rc=0 || rc=$?
+    printf '%s\n' "$out" > "$answer"
+    verdict=$(zoo_refusal_verdict "$rc" "$want" "$out")
+    case "$verdict" in
+        named\ *)
+            zoo_ok "$desc: refused with ${verdict#named }"
+            zoo_record "$name" PASS "" "rejected-${verdict#named }$note"
+            return 0 ;;
+        not-measured)
+            zoo_record_env_skip "$name" "not-measured: refused; but no recorded reason to compare with (see $name.refusal.txt)$note"
+            return 0 ;;
+        accepted)     why="accepted-but-should-reject" ;;
+        no-answer)    why="harness: no ledger refused it: $(grep -m1 Error <<<"$out" | cut -c1-120 || true)" ;;
+        *)            why="rejected-wrong-reason-want-$want" ;;
+    esac
+    zoo_fail "$desc: $why: ${out:0:400}"
+    zoo_record "$name" FAIL "" "$why$note"
     return 1
 }
 
