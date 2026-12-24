@@ -177,6 +177,9 @@ jobs:
             max_len: 16384
           - target: structured_pparam_update
             max_len: 8192
+          # The longest handshake message the server decodes.
+          - target: propose_versions
+            max_len: 5760
           # Real genesis documents run to ~9.5 KB (the Alonzo cost models).
           - target: genesis_parse
             max_len: 16384

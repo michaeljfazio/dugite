@@ -9,7 +9,8 @@ use minicbor::Decoder;
 use super::ledger_json::{fields, hash, list, number, object, string};
 use super::pool_state::iproute_ipv6;
 use super::query::ratio_to_f64;
-use super::tx_metadata::{haskell_show_double, Json};
+use super::tx_metadata::Json;
+use dugite_primitives::haskell_show::haskell_show_double;
 
 /// `[2, [point, magic, pools]]` for the big pools, `[3, ..]` for all of them. `version` is that of
 /// the connection.

@@ -28,6 +28,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dugite_primitives::haskell_show::{
+    haskell_generic_float, haskell_show_double, haskell_show_str,
+};
+
 /// The largest metadata integer magnitude, `2^64 - 1`.
 const MAX_MAGNITUDE: u128 = u64::MAX as u128;
 
@@ -802,85 +806,6 @@ fn aeson_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Haskell `show :: Double -> String`.
-pub(super) fn haskell_show_double(x: f64) -> String {
-    // Rust's `{:e}` prints the shortest digits that round-trip, the same
-    // digits as Haskell's `floatToDigits`.
-    let s = format!("{:e}", x.abs());
-    let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
-    let exp: i64 = exp.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if digits == "0" {
-        return if x.is_sign_negative() { "-0.0" } else { "0.0" }.into();
-    }
-    haskell_generic_float(x.is_sign_negative(), &digits, exp + 1)
-}
-
-/// `formatRealFloat FFGeneric Nothing` / `formatScientific Generic Nothing`
-/// for `0.digits * 10^e`.
-fn haskell_generic_float(negative: bool, digits: &str, e: i64) -> String {
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if !(0..=7).contains(&e) {
-        let (first, rest) = digits.split_at(1);
-        let rest = if rest.is_empty() { "0" } else { rest };
-        out.push_str(&format!("{first}.{rest}e{}", e - 1));
-    } else if e == 0 {
-        out.push_str("0.");
-        out.push_str(digits);
-    } else {
-        let e = e as usize;
-        if digits.len() > e {
-            out.push_str(&digits[..e]);
-            out.push('.');
-            out.push_str(&digits[e..]);
-        } else {
-            out.push_str(digits);
-            out.extend(std::iter::repeat_n('0', e - digits.len()));
-            out.push_str(".0");
-        }
-    }
-    out
-}
-
-/// Haskell `show` of a `String` (and, byte by byte, of a `ByteString`).
-pub fn haskell_show_str(chars: impl Iterator<Item = char>) -> String {
-    const NAMES: [&str; 32] = [
-        "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "a", "b", "t", "n", "v", "f", "r", "SO",
-        "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC",
-        "FS", "GS", "RS", "US",
-    ];
-    let mut out = String::from("\"");
-    let mut chars = chars.peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => {
-                out.push('\\');
-                out.push_str(NAMES[c as usize]);
-                // "\SO" followed by 'H' would read back as "\SOH".
-                if c == '\x0e' && chars.peek() == Some(&'H') {
-                    out.push_str("\\&");
-                }
-            }
-            '\x7f' => out.push_str("\\DEL"),
-            c if (c as u32) > 0x7f => {
-                out.push_str(&format!("\\{}", c as u32));
-                // A numeric escape followed by a digit needs a separator.
-                if chars.peek().is_some_and(|n| n.is_ascii_digit()) {
-                    out.push_str("\\&");
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 // ─── A strict JSON reader ──────────────────────────────────────────────────
 
 /// Parse a JSON document (RFC 8259). Numbers keep their source text; see
@@ -1440,30 +1365,12 @@ mod tests {
     }
 
     #[test]
-    fn haskell_double_rendering() {
-        assert_eq!(haskell_show_double(1.5), "1.5");
-        assert_eq!(haskell_show_double(0.5), "0.5");
-        assert_eq!(haskell_show_double(0.05), "5.0e-2");
-        assert_eq!(haskell_show_double(-2.25), "-2.25");
-        assert_eq!(haskell_show_double(12345678.5), "1.23456785e7");
-        assert_eq!(haskell_show_double(1234567.5), "1234567.5");
-    }
-
-    #[test]
     fn aeson_number_rendering() {
         assert_eq!(aeson_number("1.0"), "1.0");
         assert_eq!(aeson_number("2.5e1"), "25");
         assert_eq!(aeson_number("-0"), "0");
         assert_eq!(aeson_number("0.0"), "0.0");
         assert_eq!(aeson_number("1.5"), "1.5");
-    }
-
-    #[test]
-    fn haskell_string_show() {
-        assert_eq!(haskell_show_str("abc".chars()), "\"abc\"");
-        assert_eq!(haskell_show_str("\u{1}A\n".chars()), "\"\\SOHA\\n\"");
-        assert_eq!(haskell_show_str("\u{e9}1".chars()), "\"\\233\\&1\"");
-        assert_eq!(haskell_show_str("\u{e}H".chars()), "\"\\SO\\&H\"");
     }
 
     #[test]

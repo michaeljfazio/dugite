@@ -5,11 +5,12 @@
 //! or reference script before Babbage.
 
 use super::ledger_json::{object, or_null, string};
-use super::tx_metadata::{haskell_show_str, Json};
+use super::tx_metadata::Json;
 use super::utxo_reply::UtxoEntry;
 use anyhow::{bail, Result};
 use dugite_primitives::address::Address;
 use dugite_primitives::hash::blake2b_256;
+use dugite_primitives::haskell_show::haskell_show_str;
 use dugite_primitives::transaction::{OutputDatum, PlutusData, ScriptRef, TransactionOutput};
 use dugite_primitives::value::Value;
 use std::fmt::Write as _;

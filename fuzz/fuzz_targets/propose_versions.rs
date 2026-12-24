@@ -7,6 +7,10 @@
 //! decoder must end with the message, whose length the server limits to 5760
 //! bytes. A loop over the claimed length is a timeout here.
 //!
+//! Version data that does not decode is quoted in the refusal as Haskell shows the CBOR
+//! term (`handshake/term.rs`). The seeds reach that code: each of the kinds of term, the
+//! deepest and the widest one. The text is checked to stay within its bound.
+//!
 //! Run with: cargo +nightly fuzz run fuzz_propose_versions -- -max_total_time=300
 #![no_main]
 

@@ -305,6 +305,29 @@ async fn version_data_out_of_bound_is_a_decode_error() {
     }
 }
 
+/// A refusal quotes the data it refuses, which can make it longer than one SDU. All of it
+/// arrives before the close.
+#[tokio::test]
+async fn a_long_refusal_arrives_whole() {
+    let data = [&[0x99, 0x15, 0xe0][..], &[0x01; 5600]].concat();
+    let (mut stream, first, accepted) = propose(&proposal(&[(14, data)])).await;
+    assert!(accepted.is_err());
+    let mut reply = first.unwrap();
+    while let Ok(more) = receive(&mut stream).await {
+        reply.extend(more);
+    }
+    let text = format!(
+        "unexpected encoding when decoding NodeToNodeVersionData: TList [{}]",
+        vec!["TInt 1"; 5600].join(",")
+    );
+    let mut expected = [REFUSE_DECODE_ERROR, &[0x0e, 0x79]].concat();
+    expected.extend((text.len() as u16).to_be_bytes());
+    expected.extend(text.bytes());
+    assert!(expected.len() > 3 * 12_288);
+    assert_eq!(reply.len(), expected.len());
+    assert!(reply == expected);
+}
+
 /// `Map.keys` of our versions in `acceptOrRefuse`.
 #[tokio::test]
 async fn a_version_mismatch_lists_our_versions_in_ascending_order() {
