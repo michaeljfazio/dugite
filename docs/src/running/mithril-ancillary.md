@@ -10,7 +10,11 @@ Dugite consumes both: the main archive populates `ImmutableDB`, and the ancillar
 On disk the handoff is a two-stage one:
 
 1. `mithril-import` moves the unpacked `ledger/` directory to
-   `<database-path>/haskell-ledger/`.
+   `<database-path>/haskell-ledger/`. It first deletes the one of an earlier
+   import, also when it has no new one (`--no-include-ancillary`, or
+   `--allow-stale-pparams` after a failed download), so that the next start
+   replays the chain. If the old folder cannot be deleted, the import ends with
+   an error.
 2. The next `dugite-node run` picks the highest-numbered slot subdirectory under
    `haskell-ledger/`, decodes it, writes a native `ledger-snapshot.bin`, and
    deletes `haskell-ledger/` once consumed. With the LSM UTxO backend the UTxOs

@@ -522,42 +522,23 @@ pub async fn import_snapshot(
         parallelism, "Downloading Mithril snapshot (Cardano Database V2)..."
     );
 
-    let primary_opts = mithril_client::cardano_database_client::DownloadUnpackOptions {
-        allow_override: true,
+    let has_ledger_state = download_with_fallback(
         include_ancillary,
-        max_parallel_downloads: parallelism,
-    };
-    match cardano_db
-        .download_unpack(&snapshot, &range, &target_dir, primary_opts)
-        .await
-    {
-        Ok(()) => {}
-        // Without the ancillary archive there is no live ledger state, so the
-        // node would fall back to genesis-default protocol parameters at the
-        // imported tip (issue #335). Surface ancillary failure as fatal unless
-        // the caller opted into the stale-PParams path, in which case retry
-        // without ancillary and derive ledger state by replaying from genesis.
-        Err(e) if include_ancillary && allow_stale_pparams => {
-            warn!(
-                error = format!("{e:#}"),
-                "Snapshot download (with ancillary) failed — retrying WITHOUT ancillary \
-                 because --allow-stale-pparams was set. Querying protocol-parameters will \
-                 return stale values until the chain is replayed from genesis (issue #335)."
-            );
-            let fallback_opts = mithril_client::cardano_database_client::DownloadUnpackOptions {
-                allow_override: true,
-                include_ancillary: false,
-                max_parallel_downloads: parallelism,
-            };
-            cardano_db
-                .download_unpack(&snapshot, &range, &target_dir, fallback_opts)
-                .await
-                .context("Mithril snapshot download failed (no-ancillary fallback)")?;
-        }
-        Err(e) => {
-            return Err(e).context("Mithril snapshot download/unpack failed");
-        }
-    }
+        allow_stale_pparams,
+        |include_ancillary| {
+            cardano_db.download_unpack(
+                &snapshot,
+                &range,
+                &target_dir,
+                mithril_client::cardano_database_client::DownloadUnpackOptions {
+                    allow_override: true,
+                    include_ancillary,
+                    max_parallel_downloads: parallelism,
+                },
+            )
+        },
+    )
+    .await?;
 
     // Step 5: Verify the unpacked database against the certified Merkle root.
     //
@@ -615,57 +596,14 @@ pub async fn import_snapshot(
         );
     }
 
-    // Step 7: Place the Haskell ledger state so Node::new can deserialise it
-    // directly and skip the full block-replay path.
-    if include_ancillary {
-        let src_ledger = target_dir.join("ledger");
-        if src_ledger.is_dir() {
-            use crate::node::start_point;
-            // Left by a start that was killed while it renamed the folder: the next one
-            // would find it in the way.
-            for old in [
-                start_point::MITHRIL_STATE_TRIED,
-                start_point::MITHRIL_STATE_DONE,
-            ] {
-                let old = database_path.join(old);
-                if old.exists() {
-                    fs::remove_dir_all(&old)
-                        .with_context(|| format!("removing {}", old.display()))?;
-                }
-            }
-            let haskell_ledger_dir = database_path.join(start_point::MITHRIL_STATE);
-            if haskell_ledger_dir.exists() {
-                if let Err(e) = fs::remove_dir_all(&haskell_ledger_dir) {
-                    warn!(error = %e, "Failed to remove old haskell-ledger directory");
-                }
-            }
-            if let Err(e) = fs::rename(&src_ledger, &haskell_ledger_dir) {
-                warn!(error = %e, "rename of ledger/ failed, falling back to copy");
-                copy_dir_recursive(&src_ledger, &haskell_ledger_dir)?;
-            }
-            info!(path = %haskell_ledger_dir.display(), "Haskell ledger state saved");
-        } else if allow_stale_pparams {
-            // Reached only via the no-ancillary fallback above.
-            warn!(
-                "No ledger/ directory was unpacked; proceeding with genesis-default \
-                 protocol parameters because --allow-stale-pparams was set (issue #335)."
-            );
-        } else {
-            anyhow::bail!(
-                "Ancillary requested but no ledger/ directory was unpacked. Without it the \
-                 imported ledger state would use genesis-default protocol parameters \
-                 (issue #335). Re-run with --allow-stale-pparams to override (NOT recommended)."
-            );
-        }
-    } else {
-        // `--no-include-ancillary`: the byte-exact verification path (issue #670).
-        // Ledger state is derived from a from-genesis replay on the next run.
-        info!(
-            "Ancillary archive download skipped (--no-include-ancillary); \
-             the next `dugite-node run` will derive ledger state by replaying \
-             the certified chunks from genesis"
-        );
-    }
+    // Step 7: Replace the Haskell ledger state, which Node::new deserialises directly to
+    // skip the full block-replay path.
+    replace_ledger_state(
+        database_path,
+        &target_dir.join("ledger"),
+        has_ledger_state,
+        allow_stale_pparams,
+    )?;
 
     // Step 8: Clear stale dugite ledger snapshots, then the UTxO store.
     //
@@ -712,6 +650,115 @@ pub async fn import_snapshot(
     )?;
 
     info!("Mithril import complete");
+    Ok(())
+}
+
+/// Run `download`, which is told whether to fetch the ancillary archive too. The answer is
+/// whether the download that succeeded had it, and with it a ledger state.
+///
+/// Without the ancillary archive there is no live ledger state, so the node would fall back to
+/// genesis-default protocol parameters at the imported tip (issue #335). Its failure is fatal
+/// unless the caller opted into the stale-PParams path. Then the download is repeated without
+/// it, and the ledger state is derived by replaying from genesis.
+async fn download_with_fallback<F, D>(
+    include_ancillary: bool,
+    allow_stale_pparams: bool,
+    mut download: F,
+) -> Result<bool>
+where
+    F: FnMut(bool) -> D,
+    D: std::future::Future<Output = Result<()>>,
+{
+    match download(include_ancillary).await {
+        Ok(()) => Ok(include_ancillary),
+        Err(e) if include_ancillary && allow_stale_pparams => {
+            warn!(
+                error = format!("{e:#}"),
+                "Snapshot download (with ancillary) failed — retrying WITHOUT ancillary \
+                 because --allow-stale-pparams was set. Querying protocol-parameters will \
+                 return stale values until the chain is replayed from genesis (issue #335)."
+            );
+            download(false)
+                .await
+                .context("Mithril snapshot download failed (no-ancillary fallback)")?;
+            Ok(false)
+        }
+        Err(e) => Err(e).context("Mithril snapshot download/unpack failed"),
+    }
+}
+
+/// Put the unpacked ledger state `new` where the next start looks for one, and delete that of
+/// an earlier import. The stored chain is the new one already.
+///
+/// Without a new state (`has_new` is false) the next start has to replay the chain. An older
+/// state left there would be imported instead. `new` can exist all the same: the client moves
+/// the files there one by one, and a download that failed may have left some of them.
+fn replace_ledger_state(
+    database_path: &Path,
+    new: &Path,
+    has_new: bool,
+    allow_stale_pparams: bool,
+) -> Result<()> {
+    use crate::node::start_point;
+    let new = (has_new && new.is_dir()).then_some(new);
+    if new.is_none() {
+        if !has_new {
+            info!(
+                "Imported without the ancillary archive; the next `dugite-node run` will derive \
+                 the ledger state by replaying the certified chunks from genesis"
+            );
+        } else if allow_stale_pparams {
+            warn!(
+                "No ledger/ directory was unpacked; proceeding with genesis-default \
+                 protocol parameters because --allow-stale-pparams was set (issue #335)."
+            );
+        } else {
+            anyhow::bail!(
+                "Ancillary requested but no ledger/ directory was unpacked. Without it the \
+                 imported ledger state would use genesis-default protocol parameters \
+                 (issue #335). Re-run with --allow-stale-pparams to override (NOT recommended)."
+            );
+        }
+    }
+
+    // Under its other names too: a start that was killed while it renamed the folder leaves
+    // it there, and the next one gives it back its name.
+    for old in [
+        start_point::MITHRIL_STATE,
+        start_point::MITHRIL_STATE_TRIED,
+        start_point::MITHRIL_STATE_DONE,
+    ] {
+        let old = database_path.join(old);
+        let remove = || {
+            #[cfg(test)]
+            start_point::tests_failed_read::check(&old)?;
+            fs::remove_dir_all(&old)
+        };
+        match remove() {
+            Ok(()) => info!(path = %old.display(), "Removed the ledger state of an earlier import"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "The import is not complete: the ledger state of an earlier import in {} \
+                         cannot be deleted, and a later start would use it or stop at it. Delete \
+                         that folder \
+                         (it must not be a mount point) and run the import again",
+                        old.display()
+                    )
+                })
+            }
+        }
+    }
+
+    if let Some(new) = new {
+        let place = database_path.join(start_point::MITHRIL_STATE);
+        if let Err(e) = fs::rename(new, &place) {
+            warn!(error = %e, "rename of ledger/ failed, falling back to copy");
+            copy_dir_recursive(new, &place)?;
+        }
+        info!(path = %place.display(), "Haskell ledger state saved");
+    }
     Ok(())
 }
 
@@ -2873,6 +2920,105 @@ mod tests {
         let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
         let err = format!("{:#}", import.await.unwrap_err());
         assert!(err.contains("in use"), "{err}");
+    }
+
+    /// A database with a ledger state of an earlier import under each name it can have, and
+    /// those folders.
+    fn database_with_an_older_ledger_state() -> (tempfile::TempDir, [std::path::PathBuf; 3]) {
+        use crate::node::start_point::{MITHRIL_STATE, MITHRIL_STATE_DONE, MITHRIL_STATE_TRIED};
+        let dir = tempfile::tempdir().unwrap();
+        let old = [MITHRIL_STATE, MITHRIL_STATE_TRIED, MITHRIL_STATE_DONE]
+            .map(|name| dir.path().join(name));
+        for folder in &old {
+            write_ledger_state(folder, "10");
+        }
+        (dir, old)
+    }
+
+    fn write_ledger_state(folder: &Path, slot: &str) {
+        fs::create_dir_all(folder.join(slot)).unwrap();
+        fs::write(folder.join(slot).join("state"), slot).unwrap();
+    }
+
+    /// The two ways to an import without a new ledger state: `--no-include-ancillary`, and
+    /// `--allow-stale-pparams` where the download with the ancillary archive fails. The next
+    /// start replays, so it must find no older state, nor what the failed download left.
+    #[tokio::test]
+    async fn an_import_without_a_ledger_state_leaves_no_older_one() {
+        for (include_ancillary, allow_stale_pparams, downloads) in
+            [(false, false, 1), (false, true, 1), (true, true, 2)]
+        {
+            let (db, old) = database_with_an_older_ledger_state();
+            let unpacked = tempfile::tempdir().unwrap();
+            let new = unpacked.path().join("ledger");
+            let mut asked = Vec::new();
+            let has_ledger_state =
+                download_with_fallback(include_ancillary, allow_stale_pparams, |ancillary| {
+                    asked.push(ancillary);
+                    if ancillary {
+                        write_ledger_state(&new, "20");
+                    }
+                    async move {
+                        anyhow::ensure!(!ancillary, "the ancillary archive has no signature");
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!((asked.len(), asked.last()), (downloads, Some(&false)));
+            assert_eq!(new.exists(), include_ancillary, "control");
+
+            replace_ledger_state(db.path(), &new, has_ledger_state, allow_stale_pparams).unwrap();
+            for folder in &old {
+                assert!(!folder.exists(), "{} is left", folder.display());
+            }
+        }
+    }
+
+    /// A new ledger state takes the place of the older one, and nothing of that is left in it.
+    /// Where the archive was fetched and has none, the import ends and changes nothing.
+    #[tokio::test]
+    async fn an_import_with_a_ledger_state_replaces_the_older_one() {
+        let has_ledger_state = download_with_fallback(true, false, |_| async { Ok(()) }).await;
+        assert!(has_ledger_state.unwrap());
+        let failed = download_with_fallback(true, false, |_| async { anyhow::bail!("no") }).await;
+        assert!(failed.is_err());
+
+        let (db, old) = database_with_an_older_ledger_state();
+        let unpacked = tempfile::tempdir().unwrap();
+        let new = unpacked.path().join("ledger");
+        replace_ledger_state(db.path(), &new, true, false).expect_err("no ledger/ was unpacked");
+        assert!(old.iter().all(|folder| folder.join("10/state").exists()));
+
+        write_ledger_state(&new, "20");
+        replace_ledger_state(db.path(), &new, true, false).unwrap();
+        assert!(old[0].join("20/state").exists() && !old[0].join("10").exists());
+        assert!(!old[1].exists() && !old[2].exists());
+    }
+
+    /// The next start would use an older ledger state that cannot be deleted, with a new one
+    /// beside it or without. The import ends with an error that names it.
+    #[test]
+    fn an_older_ledger_state_that_cannot_be_deleted_ends_the_import() {
+        use crate::node::start_point::tests_failed_read;
+        for has_new in [false, true] {
+            for n in 0..3 {
+                let (db, old) = database_with_an_older_ledger_state();
+                let unpacked = tempfile::tempdir().unwrap();
+                let new = unpacked.path().join("ledger");
+                write_ledger_state(&new, "20");
+                tests_failed_read::arm(&old[n], libc::EBUSY, 0);
+                let result = replace_ledger_state(db.path(), &new, has_new, false);
+                assert!(!tests_failed_read::disarm(), "control: it was met");
+                let error = format!("{:#}", result.expect_err("refused"));
+                assert!(error.contains(&old[n].display().to_string()), "{error}");
+                assert!(old[n].join("10/state").exists(), "control");
+                assert!(
+                    !old[0].join("20").exists(),
+                    "the new state is not put in place"
+                );
+            }
+        }
     }
 
     /// The first block of preprod, which follows the genesis, and the one after it.
