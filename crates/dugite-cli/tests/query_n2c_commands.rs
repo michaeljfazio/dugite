@@ -1010,7 +1010,39 @@ fn queries_with_a_second_question_print_what_cardano_cli_prints() {
 #[test]
 fn queries_print_the_yaml_of_cardano_cli() {
     let yaml = include_str!("fixtures/n2c_yaml_replies.json");
-    assert_eq!(prints_what_cardano_cli_prints(yaml), (27, 0));
+    assert_eq!(prints_what_cardano_cli_prints(yaml), (29, 0));
+}
+
+/// The texts with control characters in that fixture, a pool of preprod among them, in the other
+/// formats. cardano-cli escapes them as `\u001b` in JSON; U+007F to U+009F it prints as they are.
+#[test]
+fn a_text_from_the_chain_brings_no_control_character_to_the_terminal() {
+    let recorded = include_str!("fixtures/n2c_yaml_replies.json");
+    let recorded: serde_json::Value = serde_json::from_str(recorded).unwrap();
+    let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    let is_unsafe = |c: char| c.is_control() && c != '\n';
+    let mut seen = 0;
+    for case in recorded["cases"].as_array().unwrap() {
+        // libyaml writes ESC as `\e`.
+        if !case["stdout"].as_str().unwrap().contains(r"\e[") {
+            continue;
+        }
+        let mut args = args_of(case);
+        assert_eq!(args.pop(), Some("--output-yaml"));
+        let script = Script(vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (bytes(&case["query"]), bytes(&case["reply"])),
+        ]);
+        let (output, asked) = run(&args, script);
+        assert!(output.status.success(), "{args:?}: {asked:?}");
+        let json = stdout(&output);
+        assert!(!json.contains(is_unsafe), "{json:?}");
+        assert!(json.contains(r"\u001b["), "{json}");
+        assert!(json.contains(r"\u009b"), "{json}");
+        serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
 }
 
 /// `fixtures/n2c_command_lines.json`: what cardano-cli 11.7.0.0 sent or printed for a command line.

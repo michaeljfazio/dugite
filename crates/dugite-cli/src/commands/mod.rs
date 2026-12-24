@@ -36,6 +36,7 @@ pub mod stake_address;
 pub(crate) mod stake_address_info;
 pub mod stake_pool;
 pub mod sub_transaction;
+pub(crate) mod terminal;
 pub mod text_view;
 pub mod transaction;
 mod tx_file;
@@ -45,5 +46,6 @@ mod tx_outs;
 mod utxo_output;
 pub(crate) mod utxo_reply;
 mod vote_files;
+mod yaml_text;
 
 pub mod envelope;

@@ -8,6 +8,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `stake_address_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `n2c_gov_replies.json` | `query_n2c_commands.rs` |
 | `n2c_yaml_replies.json` | `query_n2c_commands.rs` |
+| `yaml_texts.json` | `yaml_text.rs` in `src/commands` |
 | `n2c_chained_replies.json` | `query_n2c_commands.rs` |
 | `n2c_ledger_peers.json` | `query_n2c_commands.rs` |
 | `n2c_committee_state/filters.json` | `query_n2c_commands.rs` |
@@ -48,9 +49,11 @@ cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply
 
 `n2c_gov_replies.json` is made the same way, for `gov-state`, `ratify-state`, `proposals`, `future-pparams`, `drep-state`, `pool-state` and `pool-params`: a list of the command's `args`, the plain `query`, the whole `reply` (`MsgResult`) and `stdout`, `null` where cardano-cli printed nothing and exited 1.
 
+`yaml_texts.json` is made the same way too: each text was the URL of a pool, and beside it is what `pool-state --output-yaml` printed from behind `url:` to the end of the value. The first texts are chosen, the rest are random.
+
 These have the same fields, in a list `cases` beside `cardano_cli`:
 
-- `n2c_yaml_replies.json`: commands with `--output-yaml`, most with replies of the other files.
+- `n2c_yaml_replies.json`: commands with `--output-yaml`, most with replies of the other files. The last two have texts with control characters. In the `pool-state` one, the pool `4b7c85..1fe5` and its relay name are from preprod, and the texts of `005464..c713` were changed by hand.
 - `n2c_chained_replies.json`: commands that ask again with the first reply. `then` has the later queries and replies.
 - `n2c_ledger_peers.json`: `ledger-peer-snapshot`, also with replies that cardano-cli refuses.
 - `n2c_committee_state/filters.json`: the query of `committee-state` for each selection of members. The reply is always that of `golden`.

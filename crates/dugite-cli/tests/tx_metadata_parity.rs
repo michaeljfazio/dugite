@@ -159,6 +159,13 @@ fn metadata_matches_cardano_cli_goldens() {
         } else {
             let want = std::fs::read_to_string(&err_golden)
                 .unwrap_or_else(|_| panic!("{case}: no .aux or .err golden"));
+            // The one difference: cardano-cli shows the bytes of the 22 euro signs as characters,
+            // U+0082 among them, and prints it as it is. dugite-cli escapes it.
+            let controls = want.matches(|c: char| c.is_control() && c != '\n').count();
+            let euros = if case == "mb66_euro.json" { 22 } else { 0 };
+            assert_eq!(controls, euros, "{case}: control characters in the golden");
+            assert_eq!(want.matches('\u{82}').count(), euros, "{case}: U+0082");
+            let want = want.replace('\u{82}', "\\u{82}");
             if o.status.success() {
                 failures.push(format!("{case}: accepted, cardano-cli refuses"));
                 continue;

@@ -30,6 +30,7 @@
 //! implemented.
 
 use super::min_fee::elements;
+use super::terminal::{printable, printable_json};
 use super::tx_file::Envelope;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -199,7 +200,7 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
                 any_failed = true;
                 println!(
                     "{era_name}: FAIL — could not read '{}': {e}",
-                    genesis_path.display()
+                    printable(&genesis_path.to_string_lossy())
                 );
                 continue;
             }
@@ -210,8 +211,9 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
                 Err(e) => {
                     any_failed = true;
                     println!(
-                        "{era_name}: FAIL — '{}' is not valid JSON: {e}",
-                        genesis_path.display()
+                        "{era_name}: FAIL — '{}' is not valid JSON: {}",
+                        printable(&genesis_path.to_string_lossy()),
+                        printable(&e.to_string())
                     );
                     continue;
                 }
@@ -222,13 +224,14 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
         if actual_hash.eq_ignore_ascii_case(expected_hash.trim()) {
             println!(
                 "{era_name}: PASS — '{}' matches {hash_key}",
-                genesis_path.display()
+                printable(&genesis_path.to_string_lossy())
             );
         } else {
             any_failed = true;
             println!(
-                "{era_name}: FAIL — '{}' hash mismatch: expected {expected_hash}, got {actual_hash}",
-                genesis_path.display()
+                "{era_name}: FAIL — '{}' hash mismatch: expected {}, got {actual_hash}",
+                printable(&genesis_path.to_string_lossy()),
+                printable(expected_hash)
             );
         }
     }
@@ -291,7 +294,7 @@ fn cmd_view(
     match out_file {
         Some(p) => std::fs::write(p, &json)
             .map_err(|e| anyhow::anyhow!("failed to write '{}': {e}", p.display()))?,
-        None => println!("{json}"),
+        None => println!("{}", printable_json(&json)),
     }
     Ok(())
 }
