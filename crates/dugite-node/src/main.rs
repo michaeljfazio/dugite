@@ -955,7 +955,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     // The full rebuild is only needed after Mithril import (which skips incremental
     // tracking) or snapshot restore.
     // Incremental stake tracking is accurate from genesis — no full UTxO rebuild
-    // needed at epoch boundaries. needs_stake_rebuild defaults to false.
+    // needed at epoch boundaries.
 
     info!("Replaying blocks from ImmutableDB...");
 

@@ -717,18 +717,6 @@ impl EraRules for ShelleyRules {
         epochs.snapshots.bprev_blocks_by_pool = bprev_blocks_by_pool;
         epochs.snapshots.rupd_ready = true;
 
-        // Rebuild stake distribution if needed (post-Mithril import).
-        if epochs.needs_stake_rebuild {
-            // Full UTxO rebuild requires access to the UTxO set and is typically
-            // done by the orchestrator. Mark as no longer needed so subsequent
-            // boundaries use incremental tracking.
-            epochs.needs_stake_rebuild = false;
-            debug!(
-                epoch = new_epoch.0,
-                "Shelley epoch: needs_stake_rebuild flag cleared (rebuild deferred to orchestrator)"
-            );
-        }
-
         // Build pool_stake from current stake distribution + delegations.
         let mut pool_stake: HashMap<Hash28, Lovelace> =
             HashMap::with_capacity(certs.pool_params.len());
@@ -1490,7 +1478,6 @@ mod tests {
             last_applied_rupd: None,
             pending_pp_updates: BTreeMap::new(),
             future_pp_updates: BTreeMap::new(),
-            needs_stake_rebuild: false,
             ptr_stake: HashMap::new(),
             ptr_stake_excluded: false,
             protocol_params: ProtocolParameters::mainnet_defaults(),

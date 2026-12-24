@@ -4831,7 +4831,6 @@ mod tests {
         params.committee_min_size = 0; // Don't require min committee size in tests
         let mut state = LedgerState::new(params);
         state.epoch_length = 100;
-        state.epochs.needs_stake_rebuild = false;
         // Zero reserves to prevent RUPD monetary expansion from interfering
         // with governance-specific assertions about treasury changes.
         state.epochs.reserves = Lovelace(0);
@@ -7105,7 +7104,6 @@ mod tests {
         params.protocol_version_major = 9; // Bootstrap
         let mut state = LedgerState::new(params);
         state.epoch_length = 100;
-        state.epochs.needs_stake_rebuild = false;
 
         assert!(state.is_bootstrap_phase());
 
@@ -9075,7 +9073,6 @@ mod tests {
         params.committee_min_size = 0;
         let mut state = LedgerState::new(params);
         state.epoch_length = 100;
-        state.epochs.needs_stake_rebuild = false;
 
         let mut mark_pool_stake = HashMap::new();
         for i in 0..n {

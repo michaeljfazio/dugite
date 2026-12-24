@@ -232,9 +232,6 @@ pub struct LedgerStateSnapshot {
     pub governance: GovernanceStateWire,
     /// Slot configuration for Plutus time conversion
     pub slot_config: SlotConfig,
-    /// Whether stake distribution needs a full rebuild after snapshot load.
-    #[serde(skip)]
-    pub needs_stake_rebuild: bool,
     /// Pointer-addressed UTxO stake: pointer -> coin amount.
     pub ptr_stake: BTreeMap<Pointer, u64>,
     /// Whether pointer-addressed UTxO stake has been excluded from stake_distribution.
@@ -471,7 +468,6 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
             non_myopic: NonMyopicWire::from(&s.epochs.non_myopic),
             pending_pp_updates: s.epochs.pending_pp_updates.clone(),
             future_pp_updates: s.epochs.future_pp_updates.clone(),
-            needs_stake_rebuild: s.epochs.needs_stake_rebuild,
             ptr_stake: s.epochs.ptr_stake.iter().map(|(k, v)| (*k, *v)).collect(),
             ptr_stake_excluded: s.epochs.ptr_stake_excluded,
             protocol_params: s.epochs.protocol_params.clone(),
@@ -583,7 +579,6 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
                 last_applied_rupd: None,
                 pending_pp_updates: s.pending_pp_updates,
                 future_pp_updates: s.future_pp_updates,
-                needs_stake_rebuild: s.needs_stake_rebuild,
                 ptr_stake: s.ptr_stake.into_iter().collect(),
                 ptr_stake_excluded: s.ptr_stake_excluded,
                 protocol_params: s.protocol_params,
@@ -1493,7 +1488,6 @@ mod tests {
             update_quorum,
             governance,
             slot_config,
-            needs_stake_rebuild,
             ptr_stake,
             ptr_stake_excluded,
             pending_reward_update,
@@ -1523,12 +1517,7 @@ mod tests {
         // `#[serde(skip)]`, so they contribute no bytes and cannot affect the
         // layout hash. Bound above only so the exhaustive match still compiles
         // and still forces a decision about any new field.
-        let _ = (
-            pending_era_transition,
-            needs_stake_rebuild,
-            diff_seq,
-            node_network,
-        );
+        let _ = (pending_era_transition, diff_seq, node_network);
 
         // ── deliberately left at its default ────────────────────────────
         //

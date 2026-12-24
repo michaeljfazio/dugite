@@ -1914,7 +1914,6 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 last_applied_rupd: _,
                 pending_pp_updates: _,
                 future_pp_updates: _,
-                needs_stake_rebuild: _,
                 // Babbage->Conway only: `on_era_transition` clears `ptr_stake`
                 // and sets `ptr_stake_excluded`. Captured as the absolute
                 // `BlockFieldsDelta::ptr_stake_excluded` and restored (with

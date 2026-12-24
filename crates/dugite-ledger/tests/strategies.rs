@@ -661,9 +661,6 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                     rupd_ready: cfg.epoch >= 2,
                 };
 
-                // Skip stake rebuild since we populated stake_map manually.
-                state.epochs.needs_stake_rebuild = false;
-
                 state
             })
         })

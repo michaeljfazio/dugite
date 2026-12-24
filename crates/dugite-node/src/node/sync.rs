@@ -1870,7 +1870,6 @@ impl Node {
             {
                 let mut ls = ledger_state.blocking_write();
                 ls.utxo.utxo_set.set_indexing_enabled(false);
-                ls.epochs.needs_stake_rebuild = false;
             }
 
             let mut stored_before = crate::mithril::StoredBefore::default();
@@ -2194,7 +2193,6 @@ impl Node {
         let (start_slot, end_slot) = {
             let mut ls = self.ledger_state.write().await;
             ls.utxo.utxo_set.set_indexing_enabled(false);
-            ls.epochs.needs_stake_rebuild = false;
             let start = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
             let end = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
             (start, end)

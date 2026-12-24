@@ -832,15 +832,6 @@ impl EraRules for ConwayRules {
         epochs.snapshots.bprev_blocks_by_pool = bprev_blocks_by_pool;
         epochs.snapshots.rupd_ready = true;
 
-        // Handle needs_stake_rebuild flag.
-        if epochs.needs_stake_rebuild {
-            epochs.needs_stake_rebuild = false;
-            debug!(
-                epoch = new_epoch.0,
-                "Conway epoch: needs_stake_rebuild flag cleared (rebuild deferred to orchestrator)"
-            );
-        }
-
         // Build pool_stake from current stake distribution + delegations.
         // Conway excludes pointer-addressed UTxO stake (ptr_stake_excluded = true).
         let mut pool_stake: HashMap<Hash28, Lovelace> =
@@ -2406,7 +2397,6 @@ fn make_empty_epoch_sub() -> EpochSubState {
         last_applied_rupd: None,
         pending_pp_updates: std::collections::BTreeMap::new(),
         future_pp_updates: std::collections::BTreeMap::new(),
-        needs_stake_rebuild: false,
         ptr_stake: HashMap::new(),
         ptr_stake_excluded: true, // Conway always excludes pointer stake.
         protocol_params: ProtocolParameters::mainnet_defaults(),
@@ -2601,7 +2591,6 @@ mod tests {
             last_applied_rupd: None,
             pending_pp_updates: BTreeMap::new(),
             future_pp_updates: BTreeMap::new(),
-            needs_stake_rebuild: false,
             ptr_stake: HashMap::new(),
             ptr_stake_excluded: true, // Conway
             protocol_params: ProtocolParameters::mainnet_defaults(),

@@ -335,15 +335,6 @@ impl LedgerState {
         // Subsequent RUPD computations can fire (matching Haskell's nesRu = SJust).
         self.epochs.snapshots.rupd_ready = true;
 
-        // Full UTxO rebuild is only needed after Mithril import or snapshot restore
-        // (where incremental tracking was not active). During normal block processing
-        // (replay or live sync), the incremental stake_map is accurate.
-        if self.epochs.needs_stake_rebuild {
-            self.rebuild_stake_distribution();
-            // Once rebuilt, disable for subsequent boundaries — incremental is correct.
-            self.epochs.needs_stake_rebuild = false;
-        }
-
         // Conway pointer address exclusion is now handled in apply_block BEFORE
         // the epoch transition, gated on block.era >= Conway (matching Haskell's
         // TranslateEra timing).  See apply_block for the full explanation.
@@ -973,7 +964,6 @@ impl LedgerState {
     pub(super) fn set_stake_of_outputs(&mut self, stake: StakeOfOutputs) {
         self.certs.stake_distribution.stake_map = stake.credentials;
         self.epochs.ptr_stake = stake.pointers;
-        self.epochs.needs_stake_rebuild = false;
     }
 
     /// Discard deferred pointer-addressed UTxO stake at the Conway HFC boundary.
@@ -1918,9 +1908,8 @@ mod tests {
 
     // ── Test 14: Stake rebuild via full UTxO walk ─────────────────────────────
 
-    /// When `needs_stake_rebuild` is true at the epoch boundary,
-    /// `rebuild_stake_distribution()` runs and populates `stake_map` from
-    /// the UTxO set.
+    /// `rebuild_stake_distribution()` populates `stake_map` from the UTxO set, and
+    /// the epoch boundary after it keeps that.
     #[test]
     fn test_stake_rebuild_full_utxo_walk() {
         use dugite_primitives::address::{Address, BaseAddress};
@@ -1958,9 +1947,6 @@ mod tests {
         };
         state.utxo.utxo_set.insert(input, output);
 
-        // Set flag to trigger the full UTxO walk at the epoch boundary.
-        state.epochs.needs_stake_rebuild = true;
-
         // Register the stake credential so it has an entry in delegations and
         // reward_accounts (required for rebuild_stake_distribution to include it).
         let pool_id = Hash28::from_bytes([0xDDu8; 28]);
@@ -1969,6 +1955,8 @@ mod tests {
             credential: stake_cred,
             pool_hash: pool_id,
         });
+
+        state.rebuild_stake_distribution();
 
         // #1072: these tests assert a reward update IS applied, so they must
         // declare the precondition — a block landed past `epoch_first + 4k/f`.
@@ -1988,11 +1976,6 @@ mod tests {
             stake.0, amount,
             "stake_map must reflect the UTxO amount after rebuild (got {})",
             stake.0
-        );
-        // The flag must be cleared for subsequent epochs.
-        assert!(
-            !state.epochs.needs_stake_rebuild,
-            "needs_stake_rebuild must be cleared after the rebuild"
         );
     }
 

@@ -1796,7 +1796,6 @@ impl LedgerState {
                 last_applied_rupd: None,
                 pending_pp_updates: BTreeMap::new(),
                 future_pp_updates: BTreeMap::new(),
-                needs_stake_rebuild: false,
                 ptr_stake: HashMap::new(),
                 ptr_stake_excluded: false,
                 protocol_params: params.clone(),
@@ -2415,7 +2414,6 @@ impl LedgerState {
                 last_applied_rupd: None,
                 pending_pp_updates: BTreeMap::new(),
                 future_pp_updates: BTreeMap::new(),
-                needs_stake_rebuild: false,
                 ptr_stake: HashMap::new(), // Conway: pointers excluded
                 ptr_stake_excluded: true,  // Conway: already excluded
                 protocol_params: cur_pparams,

@@ -213,7 +213,6 @@ impl Chain {
         ledger.epochs.protocol_params = p.clone();
         ledger.epochs.prev_protocol_params = p;
         ledger.epochs.prev_protocol_version_major = pv;
-        ledger.epochs.needs_stake_rebuild = false;
         // No monetary expansion, so balances move only where a test moves them.
         ledger.epochs.reserves = Lovelace(0);
         {
