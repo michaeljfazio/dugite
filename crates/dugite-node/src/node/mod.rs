@@ -31,6 +31,8 @@ pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forge_watch;
 pub(crate) mod forging_control;
+#[cfg(unix)]
+pub(crate) mod signals;
 pub(crate) mod startup_probe;
 #[cfg(unix)]
 pub(crate) mod startup_sighup;
@@ -5135,9 +5137,9 @@ impl Node {
             tasks.spawn("signal handler", &shutdown_rx, async move {
                 // A panic here halts the node: without the handlers it could not
                 // be shut down gracefully.
-                let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+                let mut sigterm = signals::Listener::new(signal::unix::SignalKind::terminate())
                     .expect("failed to register SIGTERM handler");
-                let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+                let mut sigint = signals::Listener::new(signal::unix::SignalKind::interrupt())
                     .expect("failed to register SIGINT handler");
                 if let Some(startup_stop) = startup_stop {
                     startup_stop.release();
@@ -6076,7 +6078,7 @@ impl Node {
             tasks.spawn_may_end("SIGHUP handler", async move {
                 let (mut hup, mut held) = match from_startup {
                     Some(listener) => listener,
-                    None => match signal::unix::signal(signal::unix::SignalKind::hangup()) {
+                    None => match signals::Listener::new(signal::unix::SignalKind::hangup()) {
                         Ok(s) => (s, None),
                         Err(e) => {
                             warn!("Failed to setup SIGHUP handler: {e}");

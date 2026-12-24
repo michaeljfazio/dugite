@@ -17,11 +17,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::signal::unix::SignalKind;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use super::signals::Listener;
 use crate::topology::Topology;
 
 /// What the signals during startup left for the node to use.
@@ -50,7 +51,7 @@ pub(crate) enum Held {
 
 pub(crate) struct StartupSighup {
     stop: oneshot::Sender<()>,
-    task: JoinHandle<Signal>,
+    task: JoinHandle<Listener>,
     reloaded: Arc<Mutex<Reloaded>>,
 }
 
@@ -58,7 +59,7 @@ impl StartupSighup {
     /// Listen for SIGHUP. From the return of this function on, one no longer
     /// ends the process.
     pub(crate) fn install(topology_path: PathBuf) -> std::io::Result<Self> {
-        let mut hup = signal(SignalKind::hangup())?;
+        let mut hup = Listener::new(SignalKind::hangup())?;
         let (stop, mut stopped) = oneshot::channel();
         let reloaded = Arc::new(Mutex::new(Reloaded::default()));
         let shared = reloaded.clone();
@@ -68,7 +69,7 @@ impl StartupSighup {
             loop {
                 tokio::select! {
                     biased;
-                    Some(()) = hup.recv() => {
+                    () = hup.recv() => {
                         info!(
                             path = %topology_path.display(),
                             "SIGHUP received during startup — reloading topology"
@@ -138,7 +139,7 @@ impl StartupSighup {
 
     /// End startup handling: the listener, which has missed no signal, and what
     /// is left to do for those that arrived.
-    pub(crate) async fn finish(self) -> Option<(Signal, Option<Held>)> {
+    pub(crate) async fn finish(self) -> Option<(Listener, Option<Held>)> {
         let _ = self.stop.send(());
         let hup = self.task.await.ok()?;
         let mut reloaded = self.reloaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,12 +154,10 @@ impl StartupSighup {
 
 /// Wait for the next SIGHUP to handle. The first is what startup left `held`;
 /// `None` is a signal that has just arrived.
-pub(crate) async fn next_sighup(hup: &mut Signal, held: &mut Option<Held>) -> Option<Held> {
+pub(crate) async fn next_sighup(hup: &mut Listener, held: &mut Option<Held>) -> Option<Held> {
     if held.is_some() {
         return held.take();
     }
-    if hup.recv().await.is_none() {
-        std::future::pending::<()>().await;
-    }
+    hup.recv().await;
     None
 }
