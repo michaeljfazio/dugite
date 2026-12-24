@@ -212,6 +212,33 @@ fn an_address_holds_no_more_connections_than_the_limit() {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_refused_connections_writes_one_line() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (log, _guard) = super::forge_clock_tests::capture_logs();
+    let lines = || log.lines_with("refused one");
+    let refused = std::sync::atomic::AtomicU64::new(0);
+    let mut refusals = crate::accept_limit::Refusals::default();
+    for n in 0..10_000u32 {
+        // From one address, and from many.
+        let ip = std::net::Ipv4Addr::from_bits(0x0a00_0000 + n / 2);
+        refusals.note((ip, 3001).into(), "PerIpRateLimitN2n", &refused);
+    }
+    assert_eq!(lines().len(), 1);
+    let hint = crate::accept_limit::MANY_PEERS_BEHIND_ONE_ADDRESS;
+    assert!(lines()[0].contains(hint), "{:?}", lines());
+    assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 10_000);
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    refusals.note(
+        "192.0.2.1:3001".parse().unwrap(),
+        "MaxInboundPerIp",
+        &refused,
+    );
+    assert_eq!(lines().len(), 2);
+    assert!(lines()[1].contains("left_out=9999"), "{:?}", lines());
+}
+
 /// The address of a local root holds as many connections as it opens.
 #[test]
 fn a_local_root_is_exempt_from_the_limit_per_address() {

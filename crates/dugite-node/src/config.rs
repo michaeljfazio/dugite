@@ -717,7 +717,8 @@ pub struct NodeConfig {
     pub chain_sync_idle_timeout: Option<f64>,
 
     // ── Inbound rate limiting (G1) ─────────────────────────────────────
-    /// How many inbound N2N connections one address may open within 60 seconds.
+    /// How many inbound N2N connections one IPv4 address, or one IPv6 /64, may open
+    /// within 60 seconds.
     ///
     /// 0 is no limit. Addresses of local roots are exempt. cardano-node has no
     /// such limit.

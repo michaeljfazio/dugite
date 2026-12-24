@@ -11,6 +11,7 @@
 pub mod handler;
 pub mod manager;
 pub mod state;
+mod window;
 
 pub use handler::ConnectionHandler;
 pub use manager::ConnectionManager;

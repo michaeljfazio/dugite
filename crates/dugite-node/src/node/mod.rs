@@ -6511,6 +6511,15 @@ impl Node {
             // How many it may open in a minute; 0 is no limit.
             let n2n_per_ip_limit: usize = self.config.per_ip_rate_limit_n2n;
 
+            if n2n_max_per_ip != 0 || n2n_per_ip_limit != 0 {
+                info!(
+                    MaxInboundPerIp = n2n_max_per_ip,
+                    PerIpRateLimitN2n = n2n_per_ip_limit,
+                    "N2N server: inbound connections are limited per address. {}",
+                    crate::accept_limit::MANY_PEERS_BEHIND_ONE_ADDRESS
+                );
+            }
+
             // Shared ConnectionManager for per-IP rate limiting.
             let n2n_conn_mgr = std::sync::Arc::new(dugite_network::ConnectionManager::new(
                 dugite_network::ConnectionManagerConfig {
@@ -6527,6 +6536,7 @@ impl Node {
             tasks.spawn("node-to-node server", &shutdown_rx, async move {
                 let mut shutdown = n2n_shutdown_rx;
                 let mut accept_failures = dugite_network::accept::AcceptFailures::new("N2N");
+                let mut refusals = crate::accept_limit::Refusals::default();
                 loop {
                     tokio::select! {
                         accept_result = async {
@@ -6557,25 +6567,19 @@ impl Node {
                                         .read()
                                         .await
                                         .is_static_topology_ip(ip);
-                                    if !is_local_root
-                                        && n2n_max_per_ip != 0
+                                    let over = if is_local_root {
+                                        None
+                                    } else if n2n_max_per_ip != 0
                                         && n2n_inbound.held_by(ip) >= n2n_max_per_ip
                                     {
-                                        debug!(
-                                            %peer_addr,
-                                            limit = n2n_max_per_ip,
-                                            "N2N inbound rejected: the address holds as many \
-                                             connections as one may"
-                                        );
-                                        drop(stream);
-                                        continue;
-                                    }
-                                    if !is_local_root
-                                        && !n2n_conn_mgr.check_and_record_inbound_ip(ip).await {
-                                        debug!(
-                                            %peer_addr,
-                                            "N2N inbound rejected: per-IP sliding-window rate limit exceeded"
-                                        );
+                                        Some("MaxInboundPerIp")
+                                    } else if !n2n_conn_mgr.check_and_record_inbound_ip(ip).await {
+                                        Some("PerIpRateLimitN2n")
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(limit) = over {
+                                        refusals.note(peer_addr, limit, &n2n_metrics.n2n_connections_refused_total);
                                         drop(stream);
                                         continue;
                                     }
