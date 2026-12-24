@@ -1959,7 +1959,9 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         if with_scripts || !embedded_datums.is_empty() {
             bail!(
                 "a script or an embedded datum is not supported yet when `build` calculates the \
-                 fee and the change: give the fee with --fee"
+                 fee and the change: give the fee with --fee. With a Plutus script give \
+                 --tx-total-collateral and --tx-out-return-collateral too, or the whole \
+                 collateral inputs are lost if the script fails"
             );
         }
         // As in cardano-cli: the ledger would ignore them, but they have to stay unspent.
@@ -2008,6 +2010,14 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         file.write(&out_file)?;
     }
     println!("Transaction body written to: {}", out_file.display());
+    // `build` of cardano-cli adds both by itself, its `build-raw` says nothing.
+    let limited = rare.collateral_return.is_some() || rare.total_collateral.is_some();
+    if !raw && !collateral_inputs.is_empty() && !limited {
+        eprintln!(
+            "Warning: without --tx-total-collateral and --tx-out-return-collateral the whole \
+             collateral inputs are lost if a Plutus script fails."
+        );
+    }
 
     Ok(())
 }

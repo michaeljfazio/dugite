@@ -458,6 +458,11 @@ fn what_is_not_supported_is_refused() {
         let error = with(more).unwrap_err();
         assert!(error.contains(reason), "{more:?}: {error}");
         assert!(error.contains("--fee"), "{more:?}: {error}");
+        if reason == "is not supported yet when `build` calculates" {
+            for option in ["--tx-total-collateral", "--tx-out-return-collateral"] {
+                assert!(error.contains(option), "{more:?}: {error}");
+            }
+        }
     }
 }
 

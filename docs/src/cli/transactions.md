@@ -17,7 +17,7 @@ dugite-cli transaction build \
 `transaction build-raw` accepts the identical flag set and produces
 identical output — it exists only so scripts that call `cardano-cli
 transaction build-raw` work unchanged. It also writes a body without a
-`--tx-out`, as cardano-cli does.
+`--tx-out`, as cardano-cli does, and does not warn of collateral without a limit (see `--tx-in-collateral`).
 
 Both write a whole transaction, type `Tx ConwayEra`, without signatures but with its scripts and
 metadata. cardano-cli 11.7 writes the same file, so each program can sign, witness and assemble what
@@ -48,9 +48,9 @@ the other has built.
 | Argument | Description |
 |----------|-------------|
 | `--protocol-params-file` | Protocol parameters, as `query protocol-parameters` writes them. A transaction with a Plutus script needs them for the hash over the cost models: from this file, or from the node with `--socket-path`. As in cardano-cli, a cost model is a list, or an object with the names of the parameters |
-| `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
-| `--tx-out-return-collateral` | Output, in the format of `--tx-out`, that gets the rest of the collateral back if a Plutus script fails |
-| `--tx-total-collateral` | Lovelace that the transaction loses if a Plutus script fails |
+| `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated). Without the next two options all of it is lost if a script fails. `cardano-cli transaction build` adds them by itself, dugite-cli does not: `build` warns, and `build-raw` writes the transaction without a word, as in cardano-cli |
+| `--tx-out-return-collateral` | Output, in the format of `--tx-out`, that gets the rest of the collateral back if a Plutus script fails: the collateral inputs without `--tx-total-collateral`, with all their tokens |
+| `--tx-total-collateral` | Lovelace that the transaction loses if a Plutus script fails. A node wants at least `collateralPercentage` of the fee, 150 % on mainnet |
 | `--script-valid`, `--script-invalid` | Whether the Plutus scripts succeed. The default is `--script-valid`. With `--script-invalid` the collateral is lost |
 | `--required-signer` | Signing key file of a required signer, a payment, stake pool or genesis delegate key (can be repeated). The transaction gets the hash of the verification key, no signature |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
@@ -63,7 +63,7 @@ the other has built.
 | `--vote-file` | Vote file of dugite-cli or cardano-cli to include (Conway governance). Can be repeated; two votes of one voter on the same action are refused |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--treasury-donation` | Lovelace that the transaction gives to the treasury |
-| `--current-treasury-value` | The lovelace in the treasury, for Plutus scripts to see. If it is not the right one, a node refuses the transaction |
+| `--current-treasury-value` | The lovelace in the treasury, for Plutus scripts to see. If it is not the right one, a node refuses the transaction. `build` takes the number too, where `cardano-cli transaction build` has the option without one and asks the node |
 | `--calculate-plutus-script-cost` | Not supported yet: refused before any file is written. The costs are computed by the CLI, not by the node; use `cardano-cli conway transaction calculate-plutus-script-cost` |
 
 #### Scripts
@@ -100,6 +100,7 @@ script of the first file.
 ```bash
 dugite-cli transaction build-raw \
   --tx-in <tx_hash>#0 --tx-in-collateral <tx_hash>#0 \
+  --tx-total-collateral 300000 --tx-out-return-collateral "$PAYMENT+4700000" \
   --mint "5 $POLICY.746f6b656e" --mint-script-file policy.script \
   --withdrawal "$STAKE+1000000" --withdrawal-tx-in-reference <tx_hash>#3 \
     --withdrawal-plutus-script-v3 --withdrawal-reference-tx-in-redeemer-value 42 \
@@ -108,6 +109,8 @@ dugite-cli transaction build-raw \
   --tx-out "$PAYMENT+2000000+5 $POLICY.746f6b656e" \
   --fee 200000 --out-file tx.raw
 ```
+
+The collateral input has 5 ada here. If a script fails, 0.3 ada are lost and 4.7 ada come back.
 
 dugite-cli refuses an account that is given twice in `--withdrawal` and has a Plutus script: cardano-cli
 writes the account once and a redeemer for each time. If an account or an input that is given twice
@@ -123,6 +126,7 @@ dugite-cli transaction build-raw \
   --tx-in <tx_hash>#1 --tx-in-script-file script.plutus --tx-in-datum-file datum.json \
     --tx-in-redeemer-file redeemer.json --tx-in-execution-units 1000000,500000000 \
   --tx-in-collateral <tx_hash>#2 \
+  --tx-total-collateral 300000 --tx-out-return-collateral "$PAYMENT+4700000" \
   --protocol-params-file params.json \
   --tx-out "$PAYMENT+2000000" \
   --tx-out "$SCRIPT+3000000" --tx-out-inline-datum-value 42 \
@@ -134,6 +138,7 @@ one, as in cardano-cli. For the outputs dugite-cli refuses both, a difference fr
 a reference script before the first `--tx-out`, and a second one of the same kind for the same output, also
 when another `--tx-out` follows. For inputs and outputs `INDEX:VALUE` names
 it instead, counted from 0 in the order of the command line: `--tx-out-inline-datum-value 1:42`, `--tx-in-script-file 1:script.plutus`.
+A file whose own name starts with a number and a colon needs its folder before it: `./0:r.json`.
 
 Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
 output that was locked with the hash of the same value in other bytes, for example with lists that
@@ -174,7 +179,8 @@ cardano-cli. These are errors, and no file is written:
 - too little ada or too few tokens in the inputs
 - an output or a change below the minimum lovelace. If exactly nothing is left, there is no change output
 - a transaction with an embedded datum, or that needs or has a script (an input, `--mint`, a script credential, a guardrails script)
-  or spends from a Byron address. This is not supported yet: use `--fee`
+  or spends from a Byron address. This is not supported yet: use `--fee`, and with a Plutus script also `--tx-total-collateral` and
+  `--tx-out-return-collateral`, or the whole collateral inputs are lost if the script fails
 - a node that is not in the Conway era
 
 A command that asks the node needs one of the two, or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number); so does `transaction submit`.
