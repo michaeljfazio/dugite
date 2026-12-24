@@ -225,6 +225,18 @@ pub fn decode_bytes(data: &[u8]) -> Result<(&[u8], usize), SerializationError> {
     Ok((&data[hdr..hdr + len], hdr + len))
 }
 
+/// The length, with its header, of the CBOR byte string that `data` starts with, whose
+/// content may be longer than `data`. `None` when `data` does not start with the header of
+/// one.
+pub(crate) fn byte_string_len(data: &[u8]) -> Option<usize> {
+    let first = *data.first()?;
+    if first >> 5 != 2 {
+        return None;
+    }
+    let (len, header) = decode_uint_info(data, first & 0x1f).ok()?;
+    usize::try_from(len).ok()?.checked_add(header)
+}
+
 /// Decode a CBOR text string, returning `(&str, bytes_consumed)`.
 pub fn decode_text(data: &[u8]) -> Result<(&str, usize), SerializationError> {
     if data.is_empty() {

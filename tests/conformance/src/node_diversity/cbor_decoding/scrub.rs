@@ -126,6 +126,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("PlutusData::Bytes", "0", "a PlutusData byte string: the item's own value"),
     ("RawKeyWalker", "data", "decode helper, never part of a decoded value"),
     ("TvarIterator", "data", "decode helper, never part of a decoded value"),
+    ("TvarReader", "buffer", "decode helper, never part of a decoded value"),
     ("Relay::SingleHostAddr", "ipv4", "the relay's own address bytes: the item's own value"),
     ("Relay::SingleHostAddr", "ipv6", "the relay's own address bytes: the item's own value"),
     ("ScriptRef::PlutusV1", "0", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),

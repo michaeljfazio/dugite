@@ -127,6 +127,7 @@
 //! See [`txout::decode_mempack_txout`] for the per-variant layout.
 
 pub mod compact;
+pub mod reader;
 pub mod txout;
 
 #[cfg(test)]
@@ -1045,6 +1046,11 @@ pub fn enforce_snapshot_backend_is_utxohd_mem(meta_json: &[u8]) -> Result<(), Se
 /// Number of leading entries [`detect_txix_endianness`] samples before deciding.
 const TXIX_DETECT_SAMPLE: usize = 2000;
 
+/// As much of the start of a tables file as holds the entries that
+/// [`cross_validate_txix_endianness`] samples: an output is smaller than the transaction
+/// that made it (`maxTxSize`, 16,384 bytes).
+pub const TXIX_SAMPLE_BYTES: usize = TXIX_DETECT_SAMPLE * (16_384 + 64);
+
 /// A decoded MemPack TxIn.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MemPackTxIn {
@@ -1404,6 +1410,12 @@ fn tvar_body_offset(data: &[u8]) -> Result<TvarBody, SerializationError> {
 pub struct TvarIterator<'a> {
     data: &'a [u8],
     offset: usize,
+    entries: EntryDecoder,
+}
+
+/// Decodes the entries of the map one by one: the rules above, for [`TvarIterator`] and
+/// [`reader::TvarReader`] alike.
+struct EntryDecoder {
     finished: bool,
     endianness: TxIxEndianness,
     /// `true` when the tables blob's map header was the CBOR indefinite-length form
@@ -1445,19 +1457,11 @@ impl<'a> TvarIterator<'a> {
         data: &'a [u8],
         endianness: TxIxEndianness,
     ) -> Result<Self, SerializationError> {
-        let TvarBody {
-            offset,
-            indefinite,
-            count,
-        } = tvar_body_offset(data)?;
+        let body = tvar_body_offset(data)?;
         Ok(TvarIterator {
             data,
-            offset,
-            finished: false,
-            endianness,
-            map_indefinite: indefinite,
-            saw_break: false,
-            entries_remaining: count,
+            offset: body.offset,
+            entries: EntryDecoder::new(&body, endianness),
         })
     }
 
@@ -1468,7 +1472,7 @@ impl<'a> TvarIterator<'a> {
 
     /// The [`TxIxEndianness`] this iterator is decoding `TxIx` keys with.
     pub fn endianness(&self) -> TxIxEndianness {
-        self.endianness
+        self.entries.endianness
     }
 }
 
@@ -1476,6 +1480,31 @@ impl<'a> Iterator for TvarIterator<'a> {
     type Item = Result<(MemPackTxIn, txout::MemPackTxOut), SerializationError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.entries.next(&self.data[self.offset..])?;
+        Some(entry.map(|(txin, txout, consumed)| {
+            self.offset += consumed;
+            (txin, txout)
+        }))
+    }
+}
+
+/// An entry, and the number of bytes that it takes up.
+type Entry = (MemPackTxIn, txout::MemPackTxOut, usize);
+
+impl EntryDecoder {
+    fn new(body: &TvarBody, endianness: TxIxEndianness) -> Self {
+        EntryDecoder {
+            finished: false,
+            endianness,
+            map_indefinite: body.indefinite,
+            saw_break: false,
+            entries_remaining: body.count,
+        }
+    }
+
+    /// The next entry. `remaining` is what follows the last one: at least all of the next
+    /// entry, or everything up to the end of the file.
+    fn next(&mut self, remaining: &[u8]) -> Option<Result<Entry, SerializationError>> {
         if self.finished {
             return None;
         }
@@ -1487,8 +1516,6 @@ impl<'a> Iterator for TvarIterator<'a> {
             self.finished = true;
             return None;
         }
-
-        let remaining = &self.data[self.offset..];
 
         // Check for end-of-data (truncated file) or break byte (0xff).
         if remaining.is_empty() {
@@ -1582,8 +1609,8 @@ impl<'a> Iterator for TvarIterator<'a> {
         };
 
         // Decode CBOR bytes(N) value.
-        let val_start = self.offset + key_consumed;
-        if val_start >= self.data.len() {
+        let val_start = key_consumed;
+        if val_start >= remaining.len() {
             // We decoded a key but there are no bytes left for its value: the
             // entry is truncated mid-pair. Haskell `loadSnapshot` aborts on a
             // partial-EOF (`ReadSnapshotFailed`); never import a key with no
@@ -1595,7 +1622,7 @@ impl<'a> Iterator for TvarIterator<'a> {
                     .into(),
             )));
         }
-        let val_result = decode_bytes(&self.data[val_start..]);
+        let val_result = decode_bytes(&remaining[val_start..]);
         let (val_bytes, val_consumed) = match val_result {
             Ok(v) => v,
             Err(_) => {
@@ -1611,9 +1638,6 @@ impl<'a> Iterator for TvarIterator<'a> {
                 )));
             }
         };
-
-        // Advance past key + value.
-        self.offset = val_start + val_consumed;
 
         // Decode the MemPack TxOut from the value bytes — FULL-CONSUMPTION-STRICT.
         //
@@ -1654,7 +1678,7 @@ impl<'a> Iterator for TvarIterator<'a> {
                 if let Some(rem) = &mut self.entries_remaining {
                     *rem = rem.saturating_sub(1);
                 }
-                Some(Ok((txin, txout)))
+                Some(Ok((txin, txout, val_start + val_consumed)))
             }
             Err(e) => {
                 self.finished = true;
