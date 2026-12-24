@@ -136,6 +136,23 @@ impl Dialled {
         self.lc.handle_governor_action(action, &mut self.pm).await;
     }
 
+    /// The peer closes its connection, and we notice.
+    async fn hang_up(&mut self) {
+        self.remote.shutdown().await;
+        self.wait_for_connections(0).await;
+    }
+
+    async fn wait_for_connections(&mut self, left: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.lc.connection_count() != left {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.lc.cleanup_dead_connections(&mut self.pm).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     /// The peer's state and failures.
     fn known_as(&self) -> Option<(PeerState, u32)> {
         let peer = self.pm.inner.get_peer(&self.peer)?;
@@ -193,4 +210,74 @@ async fn the_promotion_of_an_initiator_only_peer_fails() {
     assert_eq!(net.connections(), (1, 1));
     assert_eq!(net.pm.inbound_peer_count(), 1);
     assert!(net.remote.is_alive());
+}
+
+/// The end of a connection that our governor had not taken is no failure of the peer; the
+/// end of one that it had taken is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_inbound_connection_is_a_failure_only_if_we_had_taken_it() {
+    for taken in [false, true] {
+        let mut net = Dialled::by_known_peer(false).await;
+        if taken {
+            net.act(GovernorAction::PromoteToWarm).await;
+        }
+        net.hang_up().await;
+        assert_eq!(net.known_as(), Some((PeerState::Cold, u32::from(taken))));
+        assert_eq!(net.connections(), (0, 0));
+    }
+}
+
+/// So a relay that dials us from the port it listens on, and hangs up in its own churn,
+/// stays a big ledger peer that we may dial at once and share. One more failure would have
+/// it forgotten here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_ledger_peer_that_dials_us_and_hangs_up_is_not_charged() {
+    let mut net = Dialled::by_known_peer(false).await;
+    net.pm.add_big_ledger_peer(net.peer);
+    let peer = net.pm.inner.get_peer_mut(&net.peer).unwrap();
+    peer.failure_count = 5;
+    let reputation = peer.reputation;
+    net.hang_up().await;
+    assert_eq!(net.known_as(), Some((PeerState::Cold, 5)));
+    assert!(net.pm.big_ledger_peers().contains(&net.peer));
+    let peer = net.pm.inner.get_peer(&net.peer).unwrap();
+    assert_eq!(peer.reputation, reputation);
+    assert!(peer.next_connect_after.is_none());
+}
+
+/// A peer cannot drop us without a failure by keeping a second connection open: the loss of
+/// the one that our governor had is the failure, and the end of the other one is none. It
+/// makes no difference whether the other one could serve us.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_connection_does_not_hide_the_loss_of_the_one_we_use() {
+    for initiator_only in [true, false] {
+        let mut net = Dialled::by_known_peer(false).await;
+        net.act(GovernorAction::PromoteToWarm).await;
+        let (mut second, _, conn) = connection(initiator_only).await;
+        net.lc
+            .register_inbound_connection(net.peer, conn, 1.0, &mut net.pm)
+            .await
+            .unwrap();
+        assert_eq!(net.connections(), (2, 1));
+
+        net.remote.shutdown().await;
+        net.wait_for_connections(1).await;
+        assert!(second.is_alive());
+        assert_eq!(net.known_as(), Some((PeerState::Cold, 1)));
+        assert_eq!(net.connections(), (1, 1), "the other one stays");
+        assert_eq!(net.pm.outbound_peer_count(), 0);
+        let delayed_until = |net: &Dialled| {
+            let peer = net.pm.inner.get_peer(&net.peer).unwrap();
+            peer.next_connect_after.expect("a delay")
+        };
+        let until = delayed_until(&net);
+        assert!(until > Instant::now() + Duration::from_secs(5));
+
+        // Past the time in which two reports count as one failure.
+        tokio::time::sleep(super::networking::PEER_FAILURE_COLLAPSE_WINDOW).await;
+        second.shutdown().await;
+        net.wait_for_connections(0).await;
+        assert_eq!(net.known_as(), Some((PeerState::Cold, 1)), "exactly one");
+        assert_eq!(delayed_until(&net), until);
+    }
 }

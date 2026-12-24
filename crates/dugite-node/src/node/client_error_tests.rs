@@ -516,9 +516,14 @@ async fn a_report_read_late_counts_no_second_failure() {
     assert_eq!(us.lc.connection_numbers(addr), new);
     assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 1);
 
-    // One about the new connection counts, and closes it.
+    // The remote end of that connection is gone. One about a live connection counts, and
+    // closes it, once our governor has taken it: it fetches over no other.
+    us.lc.cleanup_dead_connections(&mut us.pm).await;
+    let _remote = us.connect_again(addr).await;
+    let number = us.lc.connection_numbers(addr)[0];
+    us.lc.promote_to_warm(addr, &mut us.pm).await.unwrap();
     us.lc
-        .peer_reported(addr, PeerFailureKind::ProtocolFault(new[0]), &mut us.pm)
+        .peer_reported(addr, PeerFailureKind::ProtocolFault(number), &mut us.pm)
         .await;
     assert!(!us.lc.has_connection(&addr));
     assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 2);
