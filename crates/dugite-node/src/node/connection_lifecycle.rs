@@ -11595,6 +11595,26 @@ mod redial_tests {
         }
     }
 
+    /// A listen address that this host has lost stops all dials. That is a WARN, whatever
+    /// peer the dial was for.
+    #[tokio::test]
+    async fn a_listen_address_that_cannot_be_dialled_from_is_a_warning() {
+        use super::super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
+        let _one = one_log_test_at_a_time().await;
+        let (logs, _guard) = capture_logs();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        // Reserved: no host has it.
+        lc.local_listen_addr = Some("240.0.0.1:3001".parse().unwrap());
+        let (tx, mut rx) = mpsc::channel(1);
+        lc.spawn_connect("127.0.0.1:3002".parse().unwrap(), false, tx);
+        assert!(rx.recv().await.unwrap().is_err());
+        let warned = logs.lines_with("The node cannot dial its peers");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        for part in ["WARN", "source=240.0.0.1:3001", "error="] {
+            assert!(warned[0].contains(part), "{part}: {}", warned[0]);
+        }
+    }
+
     /// A peer that does not answer our handshake is not held back that way.
     #[tokio::test]
     async fn a_peer_whose_handshake_timed_out_is_redialled_without_the_time_wait() {

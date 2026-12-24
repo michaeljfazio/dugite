@@ -348,9 +348,12 @@ take us for an unknown node. The next attempt comes after the delay above, as in
   that address. Listen on `0.0.0.0` (or `::`) and the system picks the right source address for each peer. A failed
   dial names its source: `connect to ... failed: ... (dialled from 10.0.0.5:3001)`, at Info for local roots and at
   Debug for others
-- **A loopback listen address, or a peer of the other IP version:** the system picks the source port, and a WARN says
-  once that such peers take this node for an unknown peer. With a loopback address cardano-node reaches no other host
-  at all; dugite does, so that a local node can sync
+- **A loopback listen address, or a peer of the other IP version:** the system picks the source port, and such peers
+  take this node for an unknown peer. The log says so once, at WARN for a loopback address and at Info otherwise. With
+  a loopback address cardano-node reaches no other host at all; dugite does, so that a local node can sync
+- **A listen address that the host has lost**, for example a failover address: every dial fails, as in cardano-node.
+  The log has a WARN, `The node cannot dial its peers`, once a minute while it lasts, and an Info line when a dial
+  from that address is possible again
 
 ### Inbound Connections
 

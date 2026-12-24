@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::Bearer;
+use crate::accept::LogLimit;
 use crate::error::BearerError;
 
 /// TCP SDU payload size (bytes). Matches Haskell's `SDUSize 12_288`.
@@ -28,6 +29,21 @@ pub const TCP_READ_BUFFER_SIZE: usize = 131_072;
 
 /// TCP keepalive interval — sends probes after this idle duration.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The binds of our dials that have failed since the last one that worked, for the log.
+struct BindFailures(Option<LogLimit>);
+
+impl BindFailures {
+    /// The number of lines left out, if one is due: at the first failure, then once a minute.
+    fn failed(&mut self) -> Option<u64> {
+        self.0.get_or_insert_default().due()
+    }
+
+    /// A bind has worked. Whether the one before it failed.
+    fn over(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
 
 /// TCP bearer wrapping a tokio `TcpStream` with Cardano-specific socket options.
 pub struct TcpBearer {
@@ -168,19 +184,29 @@ impl TcpBearer {
         local_addr: std::net::SocketAddr,
     ) -> Result<Self, BearerError> {
         let Some(local_addr) = Self::source_for(addr, local_addr) else {
-            // Once: the listen address stays the same as long as the node runs.
-            static LOGGED: Once = Once::new();
-            LOGGED.call_once(|| {
-                tracing::warn!(
-                    listen = %local_addr,
-                    %addr,
-                    "The listen address cannot be the source of a connection to this peer: it is \
-                     a loopback address, or not of the same IP version. Such peers are dialled \
-                     from a port that the system picks, and take this node for an unknown peer. \
-                     To be known to them, it has to listen on an address that they reach \
-                     (--host-addr)"
-                );
-            });
+            // Once each: the listen address stays the same as long as the node runs.
+            static LOOPBACK: Once = Once::new();
+            static OTHER_FAMILY: Once = Once::new();
+            if local_addr.ip().is_loopback() {
+                LOOPBACK.call_once(|| {
+                    tracing::warn!(
+                        listen = %local_addr,
+                        %addr,
+                        "The node listens on a loopback address, so it dials other hosts from a \
+                         port that the system picks, and they take it for an unknown peer. To be \
+                         known to them, it has to listen on an address that they reach (--host-addr)"
+                    );
+                });
+            } else {
+                OTHER_FAMILY.call_once(|| {
+                    tracing::info!(
+                        listen = %local_addr,
+                        %addr,
+                        "Peers of the other IP version than the listen address are dialled from a \
+                         port that the system picks, and take this node for an unknown peer"
+                    );
+                });
+            }
             return Self::connect(addr).await;
         };
 
@@ -220,7 +246,25 @@ impl TcpBearer {
             let _ = socket.set_send_buffer_size(buf_bytes);
         }
 
-        socket.bind(local_addr).map_err(BearerError::Io)?;
+        // A bind that fails stops all our dials, and is not the fault of the peer that
+        // each of them is counted against.
+        static FAILURES: parking_lot::Mutex<BindFailures> =
+            parking_lot::Mutex::new(BindFailures(None));
+        if let Err(error) = socket.bind(local_addr) {
+            if let Some(left_out) = FAILURES.lock().failed() {
+                tracing::warn!(
+                    source = %local_addr,
+                    %error,
+                    left_out,
+                    "The node cannot dial its peers: the listen address cannot be the source of \
+                     a connection. Does this host still have that address?"
+                );
+            }
+            return Err(BearerError::Io(error));
+        }
+        if FAILURES.lock().over() {
+            tracing::info!(source = %local_addr, "The node can dial from its listen address again");
+        }
         Self::new(socket.connect(addr).await.map_err(BearerError::Io)?)
     }
 
@@ -562,6 +606,23 @@ mod tests {
             let source = TcpBearer::source_for(to.parse().unwrap(), listen);
             assert_eq!(source, bound.then_some(listen), "{listen} to {to}");
         }
+    }
+
+    #[test]
+    fn a_bind_that_fails_is_logged_at_first_and_then_once_a_minute_until_it_works() {
+        let mut failures = BindFailures(None);
+        assert!(!failures.over(), "nothing had failed");
+        assert_eq!(failures.failed(), Some(0), "the first failure");
+        assert_eq!(failures.failed(), None, "within the minute");
+        failures.0.as_mut().unwrap().a_minute_passes();
+        assert_eq!(failures.failed(), Some(1), "a minute later");
+        assert!(failures.over(), "it works again");
+        assert!(!failures.over(), "said already");
+        assert_eq!(
+            failures.failed(),
+            Some(0),
+            "the next failure is a first one"
+        );
     }
 
     /// A listen address that the host does not have (any more) is no reason for an ephemeral

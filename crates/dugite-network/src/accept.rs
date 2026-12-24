@@ -44,6 +44,11 @@ impl LogLimit {
         self.last = Some(Instant::now());
         Some(std::mem::take(&mut self.left_out))
     }
+
+    #[cfg(test)]
+    pub(crate) fn a_minute_passes(&mut self) {
+        self.last = self.last.and_then(|last| last.checked_sub(LOG_INTERVAL));
+    }
 }
 
 /// What strangers have caused that is worth a log line, whether it was written or not.
