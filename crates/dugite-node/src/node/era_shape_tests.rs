@@ -284,11 +284,11 @@ fn expected_utxo(txid: &Hash32, txout: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `GetUTxOByTxIn` for `(txid, 0)`: `[15, #6.258([[txid, 0]])]`.
+/// `GetUTxOByTxIn` for `(txid, 0)`: `[15, [[txid, 0]]]`. Every era reads a set
+/// without the tag 258.
 fn utxo_by_txin_query(txid: &Hash32) -> Vec<u8> {
     let mut e = Encoder::new(Vec::new());
     e.array(2).unwrap().u8(15).unwrap();
-    e.tag(Tag::new(258)).unwrap();
     e.array(1).unwrap();
     e.array(2)
         .unwrap()
@@ -299,11 +299,10 @@ fn utxo_by_txin_query(txid: &Hash32) -> Vec<u8> {
     e.into_writer()
 }
 
-/// `GetUTxOByAddress` for the enterprise address: `[6, #6.258([addr])]`.
+/// `GetUTxOByAddress` for the enterprise address: `[6, [addr]]`.
 fn utxo_by_address_query() -> Vec<u8> {
     let mut e = Encoder::new(Vec::new());
     e.array(2).unwrap().u8(6).unwrap();
-    e.tag(Tag::new(258)).unwrap();
     e.array(1)
         .unwrap()
         .bytes(&enterprise_address().to_bytes())

@@ -245,6 +245,39 @@ pub fn filter_arg<T>(
     }
 }
 
+/// The hard fork combinator's index of Conway, the first era whose lowest version is 9.
+const CONWAY: u32 = 6;
+
+/// Decode a set that ouroboros-consensus reads with `fromEraCBOR @era`, for a query that the
+/// eras before Conway have too. That is `decodeSet` (cardano-ledger 8af7a3a915
+/// `Binary/Decoding/Decoder.hs` L942-965) at the lowest version of `era`:
+///
+/// * from 9 on (Conway) the tag 258 may be there or not, and a repeated element is refused;
+/// * from 2 to 8 there is no tag (`decodeListLenOrIndef` fails on it), and repeats are merged.
+///
+/// The length is definite or indefinite in both. An element that does not decode fails the
+/// whole query. `Ok(None)` is no argument at all, which no message on the wire has.
+pub fn filter_arg_era<T: Clone + Eq + std::hash::Hash>(
+    decoder: &mut minicbor::Decoder<'_>,
+    query: &str,
+    era: u32,
+    read_elem: impl Fn(&mut minicbor::Decoder<'_>, usize) -> Result<T, FilterArgError>,
+) -> Result<Option<Vec<T>>, Box<QueryResult>> {
+    if era < CONWAY && matches!(decoder.datatype(), Ok(Type::Tag)) {
+        let reason = format!("{query}: a set has no tag before Conway");
+        tracing::debug!("{reason}");
+        return Err(Box::new(QueryResult::Error(reason)));
+    }
+    let (shape, on_empty) = (SetArgShape::Required, OnEmptySet::NoItems);
+    let Some(mut items) = filter_arg(decoder, query, shape, on_empty, read_elem)? else {
+        return Ok(None);
+    };
+    refuse_repeats(era, query, &items)?;
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|item| seen.insert(item.clone()));
+    Ok(Some(items))
+}
+
 /// Refuses a set that names an element twice, as `decodeSet` does from version 9 on
 /// (`decodeSetEnforceNoDuplicates`, cardano-ledger 8af7a3a915 `Binary/Decoding/Decoder.hs`
 /// L942-965). For a query whose argument ouroboros-consensus reads with `fromEraCBOR @era`:
@@ -253,12 +286,12 @@ pub fn filter_arg<T>(
 /// is left to the caller. `era` is the hard fork combinator's index of the ledger's era.
 ///
 /// Not for the arguments read with `fromCBOR`: see [`filter_arg_binary`].
+/// [`filter_arg_era`] does this and the merging too.
 pub fn refuse_repeats<T: Eq + std::hash::Hash>(
     era: u32,
     query: &str,
     items: &[T],
 ) -> Result<(), Box<QueryResult>> {
-    const CONWAY: u32 = 6;
     if era < CONWAY {
         return Ok(());
     }
@@ -409,6 +442,38 @@ pub fn read_gov_action_id(
     let ix = decoder
         .u16()
         .map_err(|e| err(format!("element {index}: GovActionId index: {e}")))?;
+    Ok((tx_id, u32::from(ix)))
+}
+
+/// `TxIn` — `[bstr(32), Word16]`, with a definite or an indefinite length: `decodeRecordNamed
+/// "TxIn" (const 2)` (cardano-ledger 8af7a3a915 `Cardano/Ledger/TxIn.hs` L130-135,
+/// `Binary/Decoding/Decoder.hs` L644-700).
+pub fn read_tx_in(
+    decoder: &mut minicbor::Decoder<'_>,
+    index: usize,
+) -> Result<(Vec<u8>, u32), FilterArgError> {
+    let len = decoder
+        .array()
+        .map_err(|e| err(format!("element {index}: expected TxIn array: {e}")))?;
+    if len.is_some_and(|n| n != 2) {
+        return Err(err(format!(
+            "element {index}: TxIn must be array(2), got array({len:?})"
+        )));
+    }
+    let tx_id = read_hash(decoder, index, 32, "TxIn txId")?;
+    let ix = decoder
+        .u16()
+        .map_err(|e| err(format!("element {index}: TxIn index: {e}")))?;
+    if len.is_none() {
+        if !matches!(decoder.datatype(), Ok(Type::Break)) {
+            return Err(err(format!(
+                "element {index}: TxIn has more than two terms"
+            )));
+        }
+        decoder
+            .skip()
+            .map_err(|e| err(format!("element {index}: TxIn break: {e}")))?;
+    }
     Ok((tx_id, u32::from(ix)))
 }
 

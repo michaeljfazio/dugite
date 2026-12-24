@@ -787,6 +787,21 @@ impl ShelleyBasedEra {
             _ => return None,
         })
     }
+
+    /// The era's lowest protocol version, `eraProtVerLow`. `fromEraCBOR @era` decodes at it,
+    /// whatever version the ledger is at (cardano-ledger 8af7a3a915 `Cardano/Ledger/Core/Era.hs`
+    /// L241-260).
+    pub fn lowest_protocol_version(self) -> u8 {
+        match self {
+            Self::Shelley => 2,
+            Self::Allegra => 3,
+            Self::Mary => 4,
+            Self::Alonzo => 5,
+            Self::Babbage => 7,
+            Self::Conway => 9,
+            Self::Dijkstra => 12,
+        }
+    }
 }
 
 /// Protocol parameters snapshot for CBOR encoding in N2C queries

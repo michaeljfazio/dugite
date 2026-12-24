@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use tracing::debug;
 
+use super::filter::{self, FilterArgError};
 use super::types::{
     NodeStateSnapshot, QueryResult, ShelleyBasedEra, UtxoQueryProvider, UtxoSnapshot,
 };
@@ -10,68 +11,29 @@ use dugite_network::UtxoViewPoint;
 
 /// Handle GetUTxOByAddress (tag 6).
 ///
-/// Argument: tag(258) Set<Address> or single address bytes
+/// Argument: `Set Addr`.
 pub(crate) fn handle_utxo_by_address(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetUTxOByAddress");
-    let mut addresses: Vec<Vec<u8>> = Vec::new();
-    let pos = decoder.position();
-    // Try single bare address bytes first (most common case)
-    if let Ok(bytes) = decoder.bytes() {
-        addresses.push(bytes.to_vec());
-    } else {
-        // Try tag(258) Set<Address>
-        decoder.set_position(pos);
-        // `decodeSet` takes a set without the tag too: before version 9 there is none, from 9
-        // on it may be there. A failed read of the tag has moved the decoder.
-        if decoder.tag().is_err() {
-            decoder.set_position(pos);
-        }
-        if let Ok(Some(n)) = decoder.array() {
-            for _ in 0..n {
-                if let Ok(bytes) = decoder.bytes() {
-                    addresses.push(bytes.to_vec());
-                }
-            }
-        }
-    }
-    // Fallback: use remaining decoder bytes as raw address
-    if addresses.is_empty() {
-        decoder.set_position(pos);
-        let remaining = &decoder.input()[pos..];
-        if !remaining.is_empty() {
-            addresses.push(remaining.to_vec());
-        }
-    }
-    // The argument is a `Set Addr` (`GetUTxOByAddress :: Set Addr -> ..`), read with
-    // `fromEraCBOR` (ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L843): a repeated
-    // address does not decode from Conway on, and is one element before. Without this a client
-    // could name one busy address 8,000 times and be handed 8,000 copies of its UTxO set.
-    if let Err(e) = super::filter::refuse_repeats(state.era, "GetUTxOByAddress", &addresses) {
-        return *e;
-    }
-    {
-        let mut seen = std::collections::HashSet::new();
-        addresses.retain(|a| seen.insert(a.clone()));
-    }
+    let query = "GetUTxOByAddress";
+    let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
+        return QueryResult::refused(format!("{query}: no Shelley-based era {}", state.era));
+    };
+    // `GetUTxOByAddress <$> fromEraCBOR @era` (ouroboros-consensus 5.5.0.0
+    // `Shelley/Ledger/Query.hs` L843). A repeated address is refused or merged: otherwise a
+    // client could name one busy address 8,000 times and be handed 8,000 copies of its UTxO
+    // set.
+    let read = |d: &mut minicbor::Decoder<'_>, index: usize| read_address(era, d, index);
+    let addresses = match filter::filter_arg_era(decoder, query, state.era, read) {
+        Ok(Some(addresses)) => addresses,
+        Ok(None) => return QueryResult::Error(format!("{query}: no set of addresses")),
+        Err(e) => return *e,
+    };
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
-        // One warning per query, not one per address: an address that does not decode
-        // selects nothing (as in Haskell, where no output carries it).
-        let undecodable = addresses
-            .iter()
-            .filter(|a| dugite_primitives::address::Address::from_bytes(a).is_err())
-            .count();
-        if undecodable > 0 {
-            tracing::warn!(
-                undecodable,
-                total = addresses.len(),
-                "GetUTxOByAddress: some addresses do not decode and select nothing"
-            );
-        }
         // One call for the whole set: the provider takes its lock and builds its undo plan
         // once, and stops gathering once the reply would exceed the bound. (A single
         // address's UTxOs are still materialised whole before the check; the bound is
@@ -94,6 +56,30 @@ pub(crate) fn handle_utxo_by_address(
         utxo_reply(state, all_utxos, "GetUTxOByAddress")
     } else {
         utxo_reply(state, vec![], "GetUTxOByAddress")
+    }
+}
+
+/// An element of the `Set Addr`: its bytes as the ledger writes them.
+///
+/// `fromCborBothAddr` (cardano-ledger 8af7a3a915 `Cardano/Ledger/Address.hs` L459-503): an
+/// address that does not decode fails the query. Before Babbage the bytes after an address are
+/// dropped, and before Conway a pointer out of range is normalised. A reward account is no
+/// `Addr` in any era (`headerNonShelleyBits`, L655-668).
+fn read_address(
+    era: ShelleyBasedEra,
+    decoder: &mut minicbor::Decoder<'_>,
+    index: usize,
+) -> Result<Vec<u8>, FilterArgError> {
+    use dugite_primitives::address::Address;
+    let bytes = decoder
+        .bytes()
+        .map_err(|e| filter::err(format!("element {index}: not an address: {e}")))?;
+    match Address::from_bytes_at_decoder_version(bytes, era.lowest_protocol_version()) {
+        Ok(Address::Reward(_)) => Err(filter::err(format!(
+            "element {index}: a reward account is not an address"
+        ))),
+        Ok(address) => Ok(address.to_bytes()),
+        Err(e) => Err(filter::err(format!("element {index}: address: {e}"))),
     }
 }
 
@@ -249,39 +235,20 @@ pub(crate) fn handle_utxo_whole_unless(
 
 /// Handle GetUTxOByTxIn (tag 15).
 ///
-/// Argument: Set<TxIn> where TxIn = [tx_hash, output_index]
+/// Argument: `Set TxIn`, read with `fromEraCBOR @era` (ouroboros-consensus 5.5.0.0
+/// `Shelley/Ledger/Query.hs` L852).
 pub(crate) fn handle_utxo_by_txin(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetUTxOByTxIn");
-    let mut inputs = Vec::new();
-    // Try tag(258) Set wrapper first, fall back to bare array
-    let pos = decoder.position();
-    if decoder.tag().is_err() {
-        decoder.set_position(pos);
-    }
-    if let Ok(Some(n)) = decoder.array() {
-        for _ in 0..n {
-            if let Ok(Some(_)) = decoder.array() {
-                if let (Ok(tx_hash), Ok(idx)) = (decoder.bytes(), decoder.u32()) {
-                    inputs.push((tx_hash.to_vec(), idx));
-                } else {
-                    debug!("Skipping malformed TxIn entry in GetUTxOByTxIn");
-                }
-            }
-        }
-    }
-    // `GetUTxOByTxIn :: Set TxIn`, read with `fromEraCBOR` (same file, L852): a repeated input
-    // does not decode from Conway on, and is one element before, not a duplicate map key.
-    if let Err(e) = super::filter::refuse_repeats(state.era, "GetUTxOByTxIn", &inputs) {
-        return *e;
-    }
-    {
-        let mut seen = std::collections::HashSet::new();
-        inputs.retain(|i: &(Vec<u8>, u32)| seen.insert(i.clone()));
-    }
+    let query = "GetUTxOByTxIn";
+    let inputs = match filter::filter_arg_era(decoder, query, state.era, filter::read_tx_in) {
+        Ok(Some(inputs)) => inputs,
+        Ok(None) => return QueryResult::Error(format!("{query}: no set of inputs")),
+        Err(e) => return *e,
+    };
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
         match provider.utxos_by_tx_inputs(&inputs, &at) {
@@ -370,6 +337,12 @@ mod tests {
         }
     }
 
+    /// A `Set Addr` of one address, as every era reads it.
+    fn set_of_one(buf: &mut Vec<u8>, address: &[u8]) {
+        let mut enc = minicbor::Encoder::new(buf);
+        enc.array(1).unwrap().bytes(address).unwrap();
+    }
+
     fn make_utxo(
         tx_hash: Vec<u8>,
         index: u32,
@@ -440,7 +413,7 @@ mod tests {
 
         let encoded = {
             let mut buf = Vec::new();
-            minicbor::Encoder::new(&mut buf).bytes(&addr).ok();
+            set_of_one(&mut buf, &addr);
             buf
         };
 
@@ -473,7 +446,7 @@ mod tests {
         )]);
 
         let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).bytes(&addr).ok();
+        set_of_one(&mut buf, &addr);
         let mut dec = minicbor::Decoder::new(&buf);
 
         match handle_utxo_by_address(&fallen_out, &provider, &mut dec) {
@@ -496,7 +469,7 @@ mod tests {
         ]);
         // Encode single address bytes
         let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).bytes(&addr).ok();
+        set_of_one(&mut buf, &addr);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let state = super::super::types::NodeStateSnapshot::default();
@@ -521,7 +494,6 @@ mod tests {
         ]);
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.tag(minicbor::data::Tag::new(258)).ok();
         enc.array(8_000).ok();
         for _ in 0..8_000 {
             enc.bytes(&addr).ok();
@@ -538,39 +510,6 @@ mod tests {
             _ => panic!("Expected UtxoByAddress"),
         }
         assert!(matches!(ask(6), QueryResult::Error(_)));
-    }
-
-    /// The set of addresses is read with the tag 258 and without it, as a client of a
-    /// Babbage node writes it. Without it the reply was an empty UTxO set.
-    #[test]
-    fn a_set_of_addresses_without_the_tag_is_read() {
-        let (one, two) = (vec![0x61; 29], vec![0x62; 29]);
-        let provider = make_provider(vec![
-            make_utxo(vec![1u8; 32], 0, one.clone(), 5_000_000),
-            make_utxo(vec![2u8; 32], 1, two.clone(), 6_000_000),
-        ]);
-        for era in [5, 6] {
-            for tagged in [true, false] {
-                let mut buf = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut buf);
-                if tagged {
-                    enc.tag(minicbor::data::Tag::new(258)).unwrap();
-                }
-                enc.array(2).unwrap();
-                enc.bytes(&one).unwrap().bytes(&two).unwrap();
-                let state = super::super::types::NodeStateSnapshot {
-                    era,
-                    ..Default::default()
-                };
-                let mut decoder = minicbor::Decoder::new(&buf);
-                match handle_utxo_by_address(&state, &provider, &mut decoder) {
-                    QueryResult::UtxoByAddress(utxos, _) => {
-                        assert_eq!(utxos.len(), 2, "era {era}, tagged {tagged}")
-                    }
-                    _ => panic!("era {era}, tagged {tagged}"),
-                }
-            }
-        }
     }
 
     /// A provider that records what it was asked and answers a fixed UTxO list.
@@ -617,7 +556,6 @@ mod tests {
         let as_dyn: Option<Arc<dyn UtxoQueryProvider>> = Some(provider.clone());
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.tag(minicbor::data::Tag::new(258)).ok();
         enc.array(6_001).ok();
         for _ in 0..6_000 {
             enc.array(2).ok();
@@ -650,7 +588,7 @@ mod tests {
                 per_address,
             }));
             let mut buf = Vec::new();
-            minicbor::Encoder::new(&mut buf).bytes(&[0x61; 29]).ok();
+            set_of_one(&mut buf, &[0x61; 29]);
             handle_utxo_by_address(
                 &super::super::types::NodeStateSnapshot::default(),
                 &provider,
@@ -683,7 +621,7 @@ mod tests {
     #[test]
     fn test_utxo_by_address_set() {
         let addr1 = vec![0x61; 29];
-        let addr2 = vec![0x62; 29];
+        let addr2 = vec![0x60; 29];
         let provider = make_provider(vec![
             make_utxo(vec![1u8; 32], 0, addr1.clone(), 5_000_000),
             make_utxo(vec![2u8; 32], 0, addr2.clone(), 3_000_000),
@@ -711,7 +649,7 @@ mod tests {
     fn test_utxo_by_address_no_provider() {
         let addr = vec![0x61; 29];
         let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).bytes(&addr).ok();
+        set_of_one(&mut buf, &addr);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let state = super::super::types::NodeStateSnapshot::default();
@@ -724,10 +662,10 @@ mod tests {
 
     #[test]
     fn test_utxo_by_address_empty_result() {
-        let addr = vec![0xFF; 29]; // address not in set
+        let addr = vec![0x60; 29]; // address not in set
         let provider = make_provider(vec![make_utxo(vec![1u8; 32], 0, vec![0x61; 29], 5_000_000)]);
         let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).bytes(&addr).ok();
+        set_of_one(&mut buf, &addr);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let state = super::super::types::NodeStateSnapshot::default();

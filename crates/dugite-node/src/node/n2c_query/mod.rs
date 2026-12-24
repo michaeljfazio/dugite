@@ -1006,7 +1006,7 @@ mod tests {
         let credential = [&[0x82, 0x00][..], &hash(28)].concat();
         let no_credentials = [0xd9, 0x01, 0x02, 0x80];
         for (tag, before_the_set, element) in [
-            (6u8, vec![], hash(29)),
+            (6u8, vec![], [&[0x58, 0x1d][..], &[0x61; 29]].concat()),
             (10, vec![], credential.clone()),
             (15, vec![], [&[0x82][..], &hash(32), &[0x00]].concat()),
             (26, vec![], credential.clone()),
@@ -1476,8 +1476,8 @@ mod tests {
     fn test_query_handler_utxo_by_address_no_provider() {
         let handler = QueryHandler::new(11);
         // Without a UtxoQueryProvider, should return empty
-        let addr_bytes = vec![0x01; 57]; // fake address bytes
-        let mut decoder = minicbor::Decoder::new(&addr_bytes);
+        let addresses = [&[0x81, 0x58, 0x39][..], &[0x01; 57]].concat();
+        let mut decoder = minicbor::Decoder::new(&addresses);
         match handler.handle_shelley_query(6, &mut decoder) {
             QueryResult::UtxoByAddress(utxos, _) => {
                 assert!(utxos.is_empty());
@@ -1511,8 +1511,8 @@ mod tests {
         let mut handler = QueryHandler::new(11);
         handler.set_utxo_provider(Arc::new(MockProvider));
 
-        let addr_bytes = vec![0x01; 57];
-        let mut decoder = minicbor::Decoder::new(&addr_bytes);
+        let addresses = [&[0x81, 0x58, 0x39][..], &[0x01; 57]].concat();
+        let mut decoder = minicbor::Decoder::new(&addresses);
         match handler.handle_shelley_query(6, &mut decoder) {
             QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 1);
