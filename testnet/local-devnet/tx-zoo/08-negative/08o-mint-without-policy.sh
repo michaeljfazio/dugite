@@ -40,5 +40,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --out-file       "$WITH_SCRIPT"
 zoo_build_step "$NAME" python3 "$ZOO_PY_TX_CBOR" drop-witness --key 1 --in "$WITH_SCRIPT" --out "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "mint-without-policy submit" "$SIGNED" ""
+# The rule as cardano-node 11.2.4 named it.
+zoo_expect_failure "$NAME" "mint-without-policy submit" "$SIGNED" "MissingScriptWitnessesUTXOW"

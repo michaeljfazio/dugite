@@ -548,6 +548,8 @@ zoo_record() {
 }
 
 # ---- Negative-test helpers ----
+# An answer of an earlier run must not pass for this one's, however the script ends.
+rm -f "$ZOO_LOGS/$(basename "$0" .sh).refusal.txt"
 . "$ZOO_LIB/refusal.sh"
 
 # zoo_build_step <name> <command...>

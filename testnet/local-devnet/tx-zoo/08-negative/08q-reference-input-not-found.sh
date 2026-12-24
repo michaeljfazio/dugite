@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# 08q — Rule 9: reference input pointing to a non-existent UTxO
-#        (ReferenceInputNotFound).
+# 08q — a reference input that does not exist must be rejected.
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/tx-zoo-common.sh"
 
@@ -31,5 +30,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file       "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "ref-input-not-found submit" "$SIGNED" ""
+# The rule as cardano-node 11.2.4 named it.
+zoo_expect_failure "$NAME" "ref-input-not-found submit" "$SIGNED" "BadInputsUTxO"

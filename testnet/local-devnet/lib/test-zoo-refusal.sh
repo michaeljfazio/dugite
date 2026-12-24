@@ -21,8 +21,12 @@ zoo_fail() { :; }
 zoo_record() { echo "$2 $4"; }
 zoo_record_env_skip() { echo "SKIP env:$2"; }
 cardano-cli() { echo submitted >> "$TMP/submits"; printf '%s\n' "$ANSWER"; return "$EXIT"; }
+OLD="$TMP/$(basename "$0" .sh).refusal.txt"
+echo old > "$OLD"
 eval "$(sed -n '/^# ---- Negative-test helpers ----$/,/^}$/p' "$LIB/tx-zoo-common.sh")"
 eval "$(sed -n '/^zoo_expect_failure() {$/,/^}$/p' "$LIB/tx-zoo-common.sh")"
+
+same "an old answer is gone before the case starts" "$(cat "$OLD" 2>/dev/null)" ""
 
 GOOD="$TMP/good.signed"
 echo '{"type": "Tx ConwayEra", "cborHex": "84a0a0f5f6"}' > "$GOOD"

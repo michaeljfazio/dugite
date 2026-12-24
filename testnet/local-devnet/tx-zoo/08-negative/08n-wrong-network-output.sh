@@ -46,5 +46,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file       "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "wrong-network-output submit" "$SIGNED" ""
+# The rule as cardano-node 11.2.4 named it.
+zoo_expect_failure "$NAME" "wrong-network-output submit" "$SIGNED" "WrongNetwork Testnet"

@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# 08e — a transaction with no inputs must be rejected. cardano-cli builds none without
-# --tx-in, so the input is taken out of a built body before it is signed.
+# 08e — a transaction whose input set is empty on the wire is refused as one without any unspent
+# input: "All inputs are spent". cardano-node's mempool rule asks that first and then stops, so a
+# submit cannot reach the rule for an empty input set (InputSetEmptyUTxO). That rule is tested by
+# `test_no_inputs` in dugite-ledger (validation/tests.rs) and by fixture 00074 of the
+# conformance corpus (tests/conformance/node-diversity/ledger-rules).
+#
+# cardano-cli builds nothing without --tx-in, so the input is taken out of a built body before it
+# is signed.
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/tx-zoo-common.sh"
 
@@ -26,5 +32,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "no-inputs submit" "$SIGNED" ""
+# The text of cardano-node 11.2.4 when no input is unspent.
+zoo_expect_failure "$NAME" "no-inputs submit" "$SIGNED" "All inputs are spent"
