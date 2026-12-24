@@ -1613,7 +1613,7 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
     pool.extend([0xd8, 0x1e, 0x82, 0x00, 0x01]); // [1] stakeRatio 0/1
     pool.extend([0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c]); // [2] set, 1 owner
     pool.extend(owner);
-    pool.push(0x00); // [3] selfDelegatedOwnersStake
+    pool.push(0x05); // [3] selfDelegatedOwnersStake, not checked by the decoder
     pool.extend([0x58, 0x20]); // [4] vrf
     pool.extend([0x83u8; 32]);
     pool.push(0x00); // [5] pledge
@@ -1646,6 +1646,7 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
             p.self_delegated_owners,
             vec![dugite_primitives::hash::Hash28::from_bytes(owner)]
         );
+        assert_eq!(p.self_delegated_owners_stake, Some(5));
     }
 }
 

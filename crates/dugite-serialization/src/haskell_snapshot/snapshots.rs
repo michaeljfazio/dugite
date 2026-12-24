@@ -384,12 +384,12 @@ fn decode_snapshot_new(
 /// ]
 /// ```
 ///
-/// In the new layout, owners/relays/metadata are NOT carried in the snapshot
-/// (they live in `PState.psStakePools`).  We return empty Vecs/None for those
-/// fields — downstream stake math only uses vrf/pledge/cost/margin/reward.
-/// `spssSelfDelegatedOwners` [2] and `spssNumDelegators` [8] ARE carried and
-/// are decoded: they come from the pool's unfiltered delegator set and cannot
-/// be recovered from the non-zero `ActiveStake` half.
+/// In the new layout, relays, metadata and owners that do not delegate to the
+/// pool are NOT carried; `owners` is returned empty. `spssSelfDelegatedOwners`
+/// [2] and `spssNumDelegators` [8] ARE carried and are decoded: they come from
+/// the pool's unfiltered delegator set and cannot be recovered from the non-zero
+/// `ActiveStake` half. The rewards depend on [2]: it is what the pledge is
+/// compared with, and who gets no member reward.
 ///
 /// cardano-ledger rev 95b369053fd3 (`State/SnapShots.hs` L280-294) encodes
 /// `StakePoolSnapShot` as `encodeListLen 11` in the order stake, stakeRatio,
@@ -489,6 +489,7 @@ fn decode_legacy_snapshot_pool(
             relays,
             metadata,
             self_delegated_owners: Vec::new(),
+            self_delegated_owners_stake: None,
             num_delegators: None,
         },
         off,
@@ -520,8 +521,8 @@ fn decode_new_snapshot_pool(
     let (self_delegated_owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
-    // [3] spssSelfDelegatedOwnersStake: uint — skip
-    let n = skip_cbor_value(&data[off..])?;
+    // [3] spssSelfDelegatedOwnersStake: uint
+    let (self_delegated_owners_stake, n) = decode_uint(&data[off..])?;
     off += n;
 
     // [4] spssVrf: bytes(32)
@@ -576,6 +577,7 @@ fn decode_new_snapshot_pool(
             relays: Vec::new(),
             metadata: None,
             self_delegated_owners,
+            self_delegated_owners_stake: Some(self_delegated_owners_stake),
             num_delegators: Some(num_delegators),
         },
         off,

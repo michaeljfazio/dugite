@@ -1975,29 +1975,27 @@ impl LedgerState {
 
         // ── Stake snapshots ──────────────────────────────────────────────
         //
-        // Backfill snapshot pool_params owners/relays/metadata from the
-        // live `psStakePools` registrations (`pool_params_map`).  cardano-node
-        // ≥ 11.0.1 uses the `StakePoolSnapShot` wire layout that omits owners
-        // entirely (they live in `psStakePools` per Haskell architecture);
-        // the on-the-wire snapshot pool_params then carry empty owners which
-        // fails dugite's pledge check at `compute_reward_update`, silently
-        // dropping 99.9% of rewards.  Issue #668.
+        // The owners of a pool are those its snapshot holds, not those
+        // registered now; see `convert_stake_snapshot`.
         let mark_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.mark,
             hs.epoch,
             &pool_params_map,
-        );
+        )
+        .map_err(|e| format!("mark snapshot: {e}"))?;
         let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
         let set_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
             &pool_params_map,
-        );
+        )
+        .map_err(|e| format!("set snapshot: {e}"))?;
         let go_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.go,
             EpochNo(hs.epoch.0.saturating_sub(2)),
             &pool_params_map,
-        );
+        )
+        .map_err(|e| format!("go snapshot: {e}"))?;
 
         // bprev = previous epoch's block production (used by RUPD)
         let bprev_blocks_by_pool = hs.new_epoch_state.blocks_made_prev.clone();
@@ -4444,20 +4442,36 @@ fn convert_pool_registration(
 
 /// Convert a Haskell `HaskellSnapShot` to dugite's `StakeSnapshot`.
 ///
-/// `live_pool_params` is the live `psStakePools` registry, used to backfill
-/// owners / relays / metadata that the cardano-node ≥ 11.0.1
-/// `StakePoolSnapShot` wire format omits.  Per Haskell architecture the
-/// snapshot's `_poolParams` carries the FULL `PoolParams` (owners included);
-/// the wire encoding drops fields that are identical to `psStakePools` at
-/// capture time, on the understanding that they are restored on load.  Issue
-/// #668 — without this restore the pledge check at
-/// `compute_reward_update` fails for every pool and ~99.9% of rewards are
-/// silently routed to reserves/treasury instead of credited.
+/// A `StakePoolSnapShot` (cardano-node >= 11.0.1) holds the owners that delegate
+/// to the pool, fixed when the snapshot is taken (cardano-ledger 8af7a3a915,
+/// `State/SnapShots.hs` L217-257, `mkStakePoolSnapShot`):
+///
+/// ```haskell
+/// selfDelegatedOwners =
+///   Set.filter (\ownerKeyHash -> KeyHashObj ownerKeyHash `Set.member` spsDelegators) spsOwners
+/// ```
+///
+/// and the rewards read that field, never `psStakePools` (`Shelley/Rewards.hs`
+/// L308 for the members, L360 and L387 for the pledge). So it is the owner list
+/// here, also when it is empty, and also for a pool that has retired or changed
+/// its owners since. An owner missing from it has no stake in the snapshot, so
+/// the pledge and the member rewards need no other.
+///
+/// `spssSelfDelegatedOwnersStake` is the sum of their stake in the same snapshot
+/// (L230-235), which is what the rewards here add up. A file in which the two
+/// differ is damaged or was read wrongly, and is refused.
+///
+/// The older layout has the full `StakePoolParams`, and all of it is used as it
+/// is: a pool without owners there has none.
+///
+/// `live_pool_params`, the registrations of now, gives the newer layout the
+/// relays and the metadata, which cardano-ledger's snapshot does not have and
+/// nothing but the debug dump reads.
 fn convert_stake_snapshot(
     snap: &dugite_serialization::haskell_snapshot::types::HaskellSnapShot,
     epoch: EpochNo,
     live_pool_params: &HashMap<Hash28, PoolRegistration>,
-) -> StakeSnapshot {
+) -> Result<StakeSnapshot, String> {
     let mut delegations = HashMap::new();
     let mut stake_distribution = HashMap::new();
     let mut pool_stake: HashMap<Hash28, Lovelace> = HashMap::new();
@@ -4477,21 +4491,31 @@ fn convert_stake_snapshot(
         }
     }
 
-    // Convert pool params within the snapshot, restoring owners / relays /
-    // metadata from `live_pool_params` when the wire encoding omitted them.
+    // Convert pool params within the snapshot.
     let mut snapshot_pool_params = HashMap::new();
     for (pool_id, pool) in &snap.pool_params {
         let mut reg = convert_snapshot_pool_registration(*pool_id, pool);
-        if reg.owners.is_empty() {
+        if let Some(recorded) = pool.self_delegated_owners_stake {
+            let held: u128 = pool
+                .self_delegated_owners
+                .iter()
+                .map(Hash28::to_hash32_padded)
+                .filter(|owner| delegations.get(owner) == Some(pool_id))
+                .filter_map(|owner| stake_distribution.get(&owner))
+                .map(|stake| u128::from(stake.0))
+                .sum();
+            if held != u128::from(recorded) {
+                return Err(format!(
+                    "the owners of pool {} hold {held} lovelace, but the file says {recorded}; \
+                     it is damaged or was read wrongly",
+                    pool_id.to_hex()
+                ));
+            }
+            reg.owners = pool.self_delegated_owners.clone();
             if let Some(live) = live_pool_params.get(pool_id) {
-                reg.owners = live.owners.clone();
-                if reg.relays.is_empty() {
-                    reg.relays = live.relays.clone();
-                }
-                if reg.metadata_url.is_none() {
-                    reg.metadata_url = live.metadata_url.clone();
-                    reg.metadata_hash = live.metadata_hash.clone();
-                }
+                reg.relays = live.relays.clone();
+                reg.metadata_url = live.metadata_url.clone();
+                reg.metadata_hash = live.metadata_hash.clone();
             }
         }
         snapshot_pool_params.insert(*pool_id, reg);
@@ -4522,7 +4546,7 @@ fn convert_stake_snapshot(
             pool_self_delegated_owners.insert(*pool_id, pool.self_delegated_owners.clone());
         }
     }
-    StakeSnapshot {
+    Ok(StakeSnapshot {
         epoch,
         pool_num_delegators,
         pool_self_delegated_owners,
@@ -4533,7 +4557,7 @@ fn convert_stake_snapshot(
         epoch_fees: Lovelace(0), // Not stored per-snapshot in Haskell
         epoch_block_count: 0,    // Not stored per-snapshot in Haskell
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
-    }
+    })
 }
 
 /// Convert a Haskell `HaskellSnapShotPool` to dugite's `PoolRegistration`.
