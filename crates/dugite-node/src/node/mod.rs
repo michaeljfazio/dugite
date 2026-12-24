@@ -12506,10 +12506,11 @@ impl Node {
     /// memory and saved in the ledger snapshot.
     ///
     /// The old store is wiped only when the files have the checksum in `meta`, the state is
-    /// decoded and the header of the tables is right. From then on until the new store's
-    /// snapshot is saved, the store has none that a ledger snapshot could be paired with, so
-    /// a start after a crash in between does not use what is in it. The files in
-    /// `haskell-ledger` are deleted last, so that start does the import again.
+    /// decoded, and every output is decoded and their stake is the one in the state. From
+    /// then on until the new store's snapshot is saved, the store has none that a ledger
+    /// snapshot could be paired with, so a start after a crash in between does not use what
+    /// is in it. The files in `haskell-ledger` are deleted last, so that start does the import
+    /// again.
     fn import_haskell_ledger_snapshot(
         snapshot_dir: &std::path::Path,
         native_snapshot_path: &std::path::Path,
@@ -12671,6 +12672,35 @@ impl Node {
             };
             let stopped = |what: String| import_stopped(&tvar_path, what);
 
+            // cardano-node keeps the stake of the outputs in the state, and the ledger goes on
+            // from it block by block. Another one than the outputs have is a fault of the files
+            // or of this import, and the leader schedule would be made from it.
+            let mut stake = dugite_ledger::state::StakeOfOutputs::new(&state);
+            let mut stake_added = false;
+            let same_stake = |stake: &dugite_ledger::state::StakeOfOutputs,
+                              state: &LedgerState|
+             -> anyhow::Result<()> {
+                let Some(difference) = stake.other_than_in(state) else {
+                    info!(
+                        credentials = stake.credential_count(),
+                        "Compared the stake in the imported ledger state with that of its UTxO \
+                         set: no difference"
+                    );
+                    return Ok(());
+                };
+                Err(ImportStopped(format!(
+                    "The start stops: in the ledger state of the Mithril import in {at} the stake \
+                     is not that of the UTxO set: {difference}. The files have the right checksum, \
+                     so a restart does not change that. No UTxO store of the node was wiped. \
+                     Import another Mithril snapshot (`dugite-node mithril-import`). Or delete \
+                     {at} and restart: the node then starts from its own newest ledger snapshot \
+                     or, without one, replays the stored blocks from genesis, which can take days \
+                     on mainnet. Please report this message",
+                    at = snapshot_dir.display()
+                ))
+                .into())
+            };
+
             if let Some((dir, config)) = store {
                 let at = dir.display();
                 if dir
@@ -12680,7 +12710,9 @@ impl Node {
                     // Each output is decoded before anything is lost: files that cannot be
                     // imported cost the node no store, now or at any later start.
                     // `mithril-import` leaves no store, and then once is enough.
-                    tables.for_each_output(|_, _| ())?;
+                    tables.for_each_output(|_, output| stake.add(&output))?;
+                    same_stake(&stake, &state)?;
+                    stake_added = true;
                     start_point::wipe_utxo_store(dir).map_err(|e| match e {
                         start_point::WipeError::Lock(e) => store_held(&e, dir),
                         start_point::WipeError::Io(e) => {
@@ -12705,12 +12737,19 @@ impl Node {
 
             let set = &mut state.utxo.utxo_set;
             tables.for_each_output(|input, output| {
+                if !stake_added {
+                    stake.add(&output);
+                }
                 set.insert(input, output);
                 #[cfg(test)]
                 tests_store_preflight::run_at_import(tests_store_preflight::ImportStep::Entry(
                     set.len() as u64,
                 ));
             })?;
+            if !stake_added {
+                same_stake(&stake, &state)?;
+            }
+            drop(stake);
             if store.is_some() {
                 #[cfg(test)]
                 tests_store_preflight::run_at_import(

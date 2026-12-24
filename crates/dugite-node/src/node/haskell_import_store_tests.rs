@@ -7,8 +7,8 @@
 
 use super::era_tag_tests::{close_node, try_build_node};
 use super::haskell_snapshot_import_tests::{
-    configuration, tables_file_with, write_snapshot, Snapshot, BLOCKS, DEBUG_CHAIN_DEP_STATE,
-    GENESIS, REAL,
+    configuration, tables_file_with, tables_with_the_stake_of, write_snapshot, Snapshot, BLOCKS,
+    DEBUG_CHAIN_DEP_STATE, GENESIS, REAL,
 };
 use super::pulser_wire_tests::{ask_node, DEBUG_NEW_EPOCH_STATE};
 use super::startup_replay_tests::lsm_storage;
@@ -82,13 +82,15 @@ async fn start_of(dir: &Path) -> (u64, Utxos) {
     (slot.map_or(0, |s| s.0), utxos)
 }
 
-/// A database whose node has started from [`OLD`], with those outputs. The tables are not
-/// those of the chain, so that no start from another state has the same.
+/// A database whose node has started from [`OLD`], with those outputs. There are more than
+/// the chain has, so that no start from another state has the same.
 async fn old_database() -> (tempfile::TempDir, Utxos) {
     let dir = database();
-    write_snapshot(&files_at(dir.path(), OLD.0), OLD.2, &tables_file_with(2).0);
+    let (tables, entries) = tables_with_the_stake_of(OLD.3, 2);
+    assert!(entries > 300, "{entries}");
+    write_snapshot(&files_at(dir.path(), OLD.0), OLD.2, &tables);
     let (slot, utxos) = start_of(dir.path()).await;
-    assert_eq!((slot, utxos.len()), (OLD.0, 800));
+    assert_eq!((slot, utxos.len()), (OLD.0, entries));
     assert!(
         !dir.path().join("db/haskell-ledger").exists(),
         "control: the state was imported"
@@ -109,7 +111,7 @@ fn assert_step_was_met() {
 /// snapshot and moved to the store by the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
-    for tables in [NEW.3.to_vec(), tables_file_with(1).0] {
+    for tables in [NEW.3.to_vec(), tables_with_the_stake_of(NEW.3, 1).0] {
         let direct = database();
         to_import(direct.path(), &tables);
         let direct_node = start(direct.path()).unwrap();
@@ -164,6 +166,40 @@ async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
         close_node(direct_node).await;
         close_node(memory_node).await;
     }
+}
+
+/// The stake in the state is not that of the outputs that came with it. No start imports it,
+/// with either backend, and it costs the node no store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_with_another_stake_than_its_outputs_stops_every_start() {
+    let (old, old_utxos) = old_database().await;
+    let new = database();
+    for (dir, backend) in [
+        (&old, dugite_storage::UtxoBackend::Lsm),
+        (&new, dugite_storage::UtxoBackend::Lsm),
+        (&new, dugite_storage::UtxoBackend::InMemory),
+    ] {
+        let files = to_import(dir.path(), &tables_file_with(1).0);
+        for _ in 0..2 {
+            let mut storage = lsm_storage();
+            storage.utxo.backend = backend;
+            let error = try_build_node(dir.path(), storage);
+            let error = error.err().expect("refused").to_string();
+            for part in [
+                "the stake is not that of the UTxO set",
+                "credentials and 0 pointers differ",
+                "`dugite-node mithril-import`",
+                &files.display().to_string(),
+            ] {
+                assert!(error.contains(part), "no {part} in {error}");
+            }
+            assert!(files.join("tables").exists(), "the files stay");
+        }
+    }
+    assert!(!new.path().join("db/ledger-snapshot.bin").exists());
+    std::fs::remove_dir_all(old.path().join("db/haskell-ledger")).unwrap();
+    let (slot, utxos) = start_of(old.path()).await;
+    assert!(slot == OLD.0 && utxos == old_utxos, "slot {slot}");
 }
 
 /// A node that is killed during the import starts again with the whole import. Without the
@@ -312,7 +348,7 @@ async fn a_tables_file_that_changes_while_it_is_read_stops_the_start() {
     const READ_SIZE: u64 = dugite_serialization::mempack::reader::READ_SIZE as u64;
     let (old, _) = old_database().await;
     // Longer than what is read at once.
-    let tables = tables_file_with(60).0;
+    let tables = tables_with_the_stake_of(NEW.3, 130).0;
     assert!(tables.len() as u64 > 3 * READ_SIZE, "{}", tables.len());
     to_import(old.path(), &tables);
 
