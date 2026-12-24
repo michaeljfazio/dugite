@@ -38,7 +38,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::cert_view::{decode_pool_registration, view_certificate, CertEra, PoolParams};
-use super::transaction::{write_tagged_set, write_var_len_list};
+use super::ledger_json::list;
+use super::transaction::{write_tagged_set, write_var_len_list, write_var_len_map};
 
 pub const UNSIGNED_TYPE: &str = "Unwitnessed SubTx DijkstraEra";
 pub const SIGNED_TYPE: &str = "Witnessed SubTx DijkstraEra";
@@ -278,14 +279,8 @@ impl SubTx {
         if d.datatype()? == Type::Tag {
             d.tag()?;
         }
-        let n = d
-            .array()?
-            .ok_or_else(|| anyhow!("indefinite vkey witnesses"))?;
-        let mut out = Vec::new();
-        for _ in 0..n {
-            out.push(witvkey(&mut d)?);
-        }
-        Ok(out)
+        // Indefinite above 23 witnesses.
+        list(&mut d, witvkey)
     }
 
     /// `signSubTx`: union the key witnesses into the set and re-encode the
@@ -307,13 +302,12 @@ impl SubTx {
         let mut entries: Vec<(u64, Vec<u8>)> =
             self.wits.iter().filter(|(k, _)| *k != 0).cloned().collect();
         if !all.is_empty() {
-            let mut v = Vec::new();
-            let mut e = Encoder::new(&mut v);
-            e.tag(minicbor::data::Tag::new(258))?;
-            e.array(all.len() as u64)?;
-            for (vk, sig) in &all {
+            let witnesses = encoded(&all, |e, (vk, sig)| {
                 e.array(2)?.bytes(vk)?.bytes(sig)?;
-            }
+                Ok(())
+            })?;
+            let mut v = Vec::new();
+            write_tagged_set(&mut v, &witnesses);
             entries.push((0, v));
         }
         const ORDER: [u64; 9] = [0, 2, 1, 3, 6, 7, 8, 4, 5];
@@ -331,6 +325,21 @@ impl SubTx {
         out.extend_from_slice(&self.aux);
         Ok(out)
     }
+}
+
+/// The CBOR of each item.
+fn encoded<T>(
+    items: impl IntoIterator<Item = T>,
+    write: impl Fn(&mut Encoder<&mut Vec<u8>>, T) -> Result<()>,
+) -> Result<Vec<Vec<u8>>> {
+    items
+        .into_iter()
+        .map(|item| {
+            let mut out = Vec::new();
+            write(&mut Encoder::new(&mut out), item)?;
+            Ok(out)
+        })
+        .collect()
 }
 
 fn witvkey(d: &mut Decoder<'_>) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1061,13 +1070,16 @@ fn build_raw(args: &[String]) -> Result<()> {
             e.u64(coin)?;
         } else {
             e.array(2)?.u64(coin)?;
-            e.map(assets.len() as u64)?;
-            for (pol, names) in &assets {
-                e.bytes(pol)?.map(names.len() as u64)?;
-                for (n, q) in names {
+            let policies = encoded(&assets, |e, (pol, names)| {
+                e.bytes(pol)?;
+                let names = encoded(names, |e, (n, q)| {
                     e.bytes(n)?.u64(*q)?;
-                }
-            }
+                    Ok(())
+                })?;
+                write_var_len_map(e.writer_mut(), &names);
+                Ok(())
+            })?;
+            write_var_len_map(e.writer_mut(), &policies);
         }
         if let Some(h) = &g.datum_hash {
             e.bytes(h)?;
@@ -1111,13 +1123,12 @@ fn build_raw(args: &[String]) -> Result<()> {
     // 7, 15, 19, 20, 21, 22, 24, 25, 26.
     let mut fields: Vec<(u64, Vec<u8>)> = Vec::new();
     let enc_ins = |items: &[([u8; 32], u64)]| -> Result<Vec<u8>> {
-        let mut v = Vec::new();
-        let mut e = Encoder::new(&mut v);
-        e.tag(minicbor::data::Tag::new(258))?;
-        e.array(items.len() as u64)?;
-        for (h, ix) in items {
+        let items = encoded(items, |e, (h, ix)| {
             e.array(2)?.bytes(h)?.u64(*ix)?;
-        }
+            Ok(())
+        })?;
+        let mut v = Vec::new();
+        write_tagged_set(&mut v, &items);
         Ok(v)
     };
     let uint = |n: u64| -> Result<Vec<u8>> {
@@ -1131,10 +1142,7 @@ fn build_raw(args: &[String]) -> Result<()> {
     }
     {
         let mut v = Vec::new();
-        Encoder::new(&mut v).array(outs.len() as u64)?;
-        for o in &outs {
-            v.extend_from_slice(o);
-        }
+        write_var_len_list(&mut v, &outs);
         fields.push((1, v));
     }
     if let Some(u) = b.upper {
@@ -1142,34 +1150,28 @@ fn build_raw(args: &[String]) -> Result<()> {
     }
     if !certs.is_empty() {
         let mut v = Vec::new();
-        let mut e = Encoder::new(&mut v);
-        e.tag(minicbor::data::Tag::new(258))?;
-        e.array(certs.len() as u64)?;
-        for c in &certs {
-            v.extend_from_slice(c);
-        }
+        write_tagged_set(&mut v, &certs);
         fields.push((4, v));
     }
     if !wdrls.is_empty() {
-        let mut v = Vec::new();
-        let mut e = Encoder::new(&mut v);
-        e.map(wdrls.len() as u64)?;
-        for (ra, amt) in wdrls.values() {
+        let entries = encoded(wdrls.values(), |e, (ra, amt)| {
             e.bytes(ra)?.u64(*amt)?;
-        }
+            Ok(())
+        })?;
+        let mut v = Vec::new();
+        write_var_len_map(&mut v, &entries);
         fields.push((5, v));
     }
     if let Some(l) = b.lower {
         fields.push((8, uint(l)?));
     }
     if !seen.is_empty() {
-        let mut v = Vec::new();
-        let mut e = Encoder::new(&mut v);
-        e.tag(minicbor::data::Tag::new(258))?;
-        e.array(seen.len() as u64)?;
-        for h in &seen {
+        let guards = encoded(&seen, |e, h| {
             e.array(2)?.u8(0)?.bytes(h)?;
-        }
+            Ok(())
+        })?;
+        let mut v = Vec::new();
+        write_tagged_set(&mut v, &guards);
         fields.push((14, v));
     }
     if let Some(t) = b.current_treasury {

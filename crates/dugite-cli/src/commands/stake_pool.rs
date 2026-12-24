@@ -2,6 +2,7 @@ use super::envelope::NodeNetwork;
 use super::key_file;
 use super::op_cert_counter::IssueCounter;
 use super::pool_args;
+use super::transaction::{cbor_bytes, ledger_set, write_tagged_set, write_var_len_list};
 use super::tx_metadata::{parse_json, Json};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -384,16 +385,20 @@ impl StakePoolCmd {
                 let mut reward_account = vec![0xe0 | network_id.to_u8()];
                 reward_account.extend_from_slice(&reward_vk);
                 enc.bytes(&reward_account)?;
-                // pool owners
-                enc.array(owners.len() as u64)?;
-                for owner in &owners {
-                    enc.bytes(owner)?;
-                }
-                // relays
-                enc.array(relays.len() as u64)?;
-                for relay in &relays {
-                    encode_relay(&mut enc, relay)?;
-                }
+                // Pool owners: a `Set`, tagged and in ascending order. Relays: a `StrictSeq`.
+                // Both are indefinite above 23.
+                let owners: Vec<Vec<u8>> =
+                    ledger_set(&owners).iter().map(|o| cbor_bytes(o)).collect();
+                write_tagged_set(enc.writer_mut(), &owners);
+                let relays: Vec<Vec<u8>> = relays
+                    .iter()
+                    .map(|relay| {
+                        let mut out = Vec::new();
+                        encode_relay(&mut minicbor::Encoder::new(&mut out), relay)?;
+                        Ok(out)
+                    })
+                    .collect::<Result<_>>()?;
+                write_var_len_list(enc.writer_mut(), &relays);
                 // pool metadata
                 match (&metadata_url, &metadata_hash) {
                     (Some(url), Some(hash)) => {

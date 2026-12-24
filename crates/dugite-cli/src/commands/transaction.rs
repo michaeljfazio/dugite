@@ -483,23 +483,35 @@ pub(super) fn write_tagged_set(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
 
 /// `variableListLenEncoding` of pre-encoded elements (no tag).
 pub(super) fn write_var_len_list(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
-    const LENGTH_THRESHOLD: usize = 23;
-    if elems.len() <= LENGTH_THRESHOLD {
-        buf.extend(dugite_serialization::encode_array_header(elems.len()));
+    let head = dugite_serialization::encode_array_header(elems.len());
+    write_var_len(buf, 0x9f, &head, elems);
+}
+
+/// `variableMapLenEncoding` of pre-encoded entries, each a key and its value: a definite map
+/// up to 23 entries, `bf .. ff` above.
+pub(super) fn write_var_len_map(buf: &mut Vec<u8>, entries: &[Vec<u8>]) {
+    let head = dugite_serialization::encode_map_header(entries.len());
+    write_var_len(buf, 0xbf, &head, entries);
+}
+
+fn write_var_len(buf: &mut Vec<u8>, open: u8, head: &[u8], items: &[Vec<u8>]) {
+    let definite = items.len() <= 23;
+    if definite {
+        buf.extend_from_slice(head);
     } else {
-        buf.push(0x9f);
+        buf.push(open);
     }
-    for e in elems {
-        buf.extend_from_slice(e);
+    for item in items {
+        buf.extend_from_slice(item);
     }
-    if elems.len() > LENGTH_THRESHOLD {
+    if !definite {
         buf.push(0xff);
     }
 }
 
 /// A Haskell `Set` built from command-line values: ascending, duplicates
 /// dropped.
-fn ledger_set<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+pub(super) fn ledger_set<T: Ord + Clone>(items: &[T]) -> Vec<T> {
     items
         .iter()
         .cloned()
@@ -520,7 +532,7 @@ fn ordered_set(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 /// A CBOR byte string.
-fn cbor_bytes(b: &[u8]) -> Vec<u8> {
+pub(super) fn cbor_bytes(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len() + 9);
     minicbor::Encoder::new(&mut out)
         .bytes(b)

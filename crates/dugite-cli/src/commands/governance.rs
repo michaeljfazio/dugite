@@ -49,6 +49,7 @@
 
 use super::key_file;
 use super::stake_address_info::StakeAddress;
+use super::transaction::{cbor_bytes, write_tagged_set, write_var_len_map};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -1269,13 +1270,10 @@ impl GovernanceCmd {
                         .collect::<Result<_>>()?;
                     removals.sort();
                     removals.dedup();
-                    enc.tag(minicbor::data::Tag::new(258))?;
-                    enc.array(removals.len() as u64)?;
-                    for hash_bytes in &removals {
-                        enc.array(2)?;
-                        enc.u32(0)?; // key credential
-                        enc.bytes(hash_bytes)?;
-                    }
+                    // Set and map are indefinite above 23 entries.
+                    let removals: Vec<Vec<u8>> =
+                        removals.iter().map(|hash| key_credential(hash)).collect();
+                    write_tagged_set(enc.writer_mut(), &removals);
                     // Members to add: { credential => expiry_epoch }
                     // A `Map`: keys ascend (all key credentials, so by hash).
                     let mut additions: std::collections::BTreeMap<Vec<u8>, u64> =
@@ -1292,13 +1290,15 @@ impl GovernanceCmd {
                         let hash = key_file::parse_hash28(parts[0], None, option)?;
                         additions.insert(hash, parts[1].parse()?);
                     }
-                    enc.map(additions.len() as u64)?;
-                    for (hash_bytes, expiry) in &additions {
-                        enc.array(2)?;
-                        enc.u32(0)?;
-                        enc.bytes(hash_bytes)?;
-                        enc.u64(*expiry)?;
-                    }
+                    let additions: Vec<Vec<u8>> = additions
+                        .iter()
+                        .map(|(hash, expiry)| {
+                            let mut entry = key_credential(hash);
+                            entry.extend(dugite_serialization::encode_uint(*expiry));
+                            entry
+                        })
+                        .collect();
+                    write_var_len_map(enc.writer_mut(), &additions);
                     // Threshold: `tag(30) unit_interval` (`d81e 82 <num> <den>`),
                     // not a bare array — same #1008 finding as the removal set.
                     enc.tag(minicbor::data::Tag::new(30))?;
@@ -1867,6 +1867,13 @@ fn write_mir_pot_transfer_certificate(out_file: &std::path::Path, transfer: u64)
     std::fs::write(out_file, serde_json::to_string_pretty(&cert_env)?)?;
     println!("MIR certificate written to: {}", out_file.display());
     Ok(())
+}
+
+/// The credential of a key hash: `[0, hash]`.
+fn key_credential(hash: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x82, 0x00];
+    out.extend(cbor_bytes(hash));
+    out
 }
 
 /// Encode a previous governance action ID as CBOR (null if not provided)
