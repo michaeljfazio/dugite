@@ -137,7 +137,7 @@ Supports all 39 Shelley BlockQuery tags (0-38) plus cross-era queries, providing
 2. `MsgQuery` — Execute queries against the locked state
 3. `MsgRelease` — Release the lock
 
-A point before the window is refused as too old, any other point that is not in it as not on the chain, and the client can acquire again. The immutable tip can be acquired at any time, except after a rollback deeper than the window: until *k* blocks have followed, it is refused as too old, where cardano-node would answer.
+A point before the window is refused as too old, any other point that is not in it as not on the chain, and the client can acquire again. The immutable tip can be acquired at any time, except when the node had to start the window anew at a later block. That happens after a fault: a rollback deeper than the window, a gap in the stored blocks that had to be bridged, a stored block that the node rejects when it starts, or a ledger that was found apart from the changes recorded for its last blocks. Then the immutable tip and the blocks before the new start are refused as too old, where cardano-node would answer, until *k* blocks have followed.
 
 What a client has acquired it keeps until it releases it or disconnects, also when the node switches to another fork meanwhile: the ledger state and the UTxO set. A local client that never releases its state costs the node memory for the state and keeps old store files on disk, because they are not freed while they can still be read.
 
@@ -332,7 +332,9 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 ### Failure Handling
 
 - **Exponential backoff** after a failed dial: 5s → 10s → 20s → 40s → 80s → 160s (capped), with ±2s random fuzz
-- **Fixed delay** after an established connection has failed: 10 s plus 0.1 to 4 s
+- **Fixed delay** after an established connection has failed: 10 s plus 0.1 to 4 s, however often it happens. The
+  10 s are longer if the node had already ended ChainSync with this peer: 180 s if the peer rolled back to before the
+  last common block, 120 s if there is no common block in the last *k* or the node's own chain stood still too long
 - **Forgotten peers**: at the sixth failure with no clearing of the count in between a peer is removed from the
   peer table, except local and public roots
 - **Failure count**: not decayed with time; cleared 120 s after the peer is made hot, unless it fails first
