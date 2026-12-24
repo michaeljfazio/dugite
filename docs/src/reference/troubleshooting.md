@@ -697,7 +697,7 @@ Monitor disk usage and ensure adequate free space.
 Dugite's memory usage depends on:
 - UTxO set size (the largest memory consumer)
 - Number of connected peers
-- VolatileDB (the newest 10 000 blocks in memory by default, `DUGITE_VOLATILE_RETAIN`, and the blocks of forks from the same slots)
+- VolatileDB (the newest k blocks in memory, 2,160 on mainnet, or more with `DUGITE_VOLATILE_RETAIN`, and the blocks of forks from the same slots)
 
 The memory of a full node on mainnet has not been measured with this release. The first start after
 a Mithril import has, without the chain's blocks and the network: 10.24 GiB at its highest. See

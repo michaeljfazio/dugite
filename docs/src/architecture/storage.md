@@ -10,7 +10,7 @@ flowchart TD
     CDB --> IMM[ImmutableDB<br/>Append-Only Chunk Files<br/>Finalized blocks]
 
     NEW[New Block] -->|add_block| VOL
-    VOL -->|copy, 10 000 blocks behind the tip| IMM
+    VOL -->|copy, more than k blocks deep| IMM
 
     READ[Block Query] -->|1. check volatile| VOL
     READ -->|2. fallback to immutable| IMM
@@ -87,7 +87,7 @@ process leaves `clean` absent and relies entirely on the open-time reconciliatio
 
 ### VolatileDB (In-Memory HashMap)
 
-The VolatileDB stores recent blocks in an in-memory `HashMap`: the newest 10 000 blocks of the selected chain by default (`DUGITE_VOLATILE_RETAIN`, never fewer than k), and the blocks of every fork from the same slots. This enables:
+The VolatileDB stores recent blocks in an in-memory `HashMap`: the newest k blocks of the selected chain (2,160 on mainnet) and a few more between two copies, or as many as `DUGITE_VOLATILE_RETAIN` says if that is more than k, and the blocks of every fork from the same slots. This enables:
 
 - **Fast reads** — no disk I/O for recent blocks
 - **Efficient rollback** — another chain is selected without touching disk; the blocks left behind stay stored
@@ -139,10 +139,10 @@ dugite-lsm is configured via storage profiles that maximize available system mem
 
 | Profile | Target System | Memtable | Block Cache | Expected RSS |
 |---------|--------------|----------|-------------|-------------|
-| `ultra-memory` | 32GB | 2GB | 24GB | ~27GB |
-| `high-memory` (default) | 16GB | 1GB | 12GB | ~14GB |
-| `low-memory` | 8GB | 512MB | 5GB | ~6.5GB |
-| `minimal` | 4GB | 256MB | 2GB | ~3GB |
+| `ultra-memory` | 32GB | 2GB | 16GB | ~24GB |
+| `high-memory` (default) | 16GB | 1GB | 8GB | ~14GB |
+| `low-memory` | 8GB | 512MB | 4GB | ~7GB |
+| `minimal` | 4GB | 256MB | 1.5GB | ~3GB |
 
 All profiles use 10 bits per key bloom filters and hybrid compaction (tiered L0, leveled L1+).
 
@@ -206,7 +206,7 @@ database-path/
 
 - **Block writes** — append-only chunk files provide consistent write performance without compaction pauses
 - **UTxO lookups** — LSM tree with bloom filters provides efficient point lookups for transaction validation
-- **Memory usage** — the VolatileDB holds 10 000 blocks of the selected chain in memory by default, and the blocks of forks from the same slots (typically a few hundred MB, at most about 900 MB for the selected chain with full 90 KB blocks). The UTxO set lives on disk, significantly reducing memory pressure compared to an all-in-memory approach
+- **Memory usage** — the VolatileDB holds the newest k blocks of the selected chain in memory (2,160 on mainnet, with full 90 KB blocks about 200 MB), and the blocks of forks from the same slots. The UTxO set lives on disk, significantly reducing memory pressure compared to an all-in-memory approach
 - **Batch size** — the flush batch size balances memory usage against write efficiency
 
 ## Storage Profiles
