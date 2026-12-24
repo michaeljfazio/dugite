@@ -338,6 +338,20 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 - **Max cold failures**: 5 consecutive failures before a peer is evicted from the peer table
 - **Failure decay**: Failure counts halve every 5 minutes, allowing peers to recover reputation over time
 
+### The Source Address of a Dial
+
+A node in `InitiatorAndResponder` mode dials from its listen address (`--host-addr`, `--port`), so that the peer
+sees the address it has in its topology. If such a dial fails, it is not repeated from another port: the peer would
+take us for an unknown node. The next attempt comes after the delay above, as in cardano-node.
+
+- **Several network interfaces:** with a specific listen IP the node reaches only the peers that are routed from
+  that address. Listen on `0.0.0.0` (or `::`) and the system picks the right source address for each peer. A failed
+  dial names its source: `connect to ... failed: ... (dialled from 10.0.0.5:3001)`, at Info for local roots and at
+  Debug for others
+- **A loopback listen address, or a peer of the other IP version:** the system picks the source port, and a WARN says
+  once that such peers take this node for an unknown peer. With a loopback address cardano-node reaches no other host
+  at all; dugite does, so that a local node can sync
+
 ### Inbound Connections
 
 - One address may open 5 connections a minute (`PerIpRateLimitN2n`) and hold 32 (`MaxInboundPerIp`), local

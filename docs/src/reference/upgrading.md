@@ -172,6 +172,12 @@ used at once; now the relay takes its blocks after 15 minutes at the earliest, o
 peer sharing is off, as in cardano-node. See
 [Producers behind NAT](../running/topology.md#producers-behind-nat).
 
+**Before you upgrade a node with several network interfaces: check `--host-addr`.** With a
+specific IP address there, the node no longer reaches peers that are routed only through another
+interface. Until now it dialled them a second time from any port. Listen on `0.0.0.0` instead.
+cardano-node has the same rule. A local root that cannot be reached is logged at Info: `could not
+connect to a local root: ... (dialled from <address>)`.
+
 **Before you upgrade the relays of a block producer: check that the producer does not use
 `InitiatorOnly`.** Behind dugite relays such a producer could work until now, late and by
 chance. From this release on its blocks reach nobody: like cardano-node, a relay no longer

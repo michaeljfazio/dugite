@@ -7409,11 +7409,15 @@ impl Node {
                             // Clear the governor's in-flight tracking so it retries
                             // the peer on the next tick rather than skipping it forever.
                             governor.promotion_cold_completed(&addr);
-                            debug!(%addr, "background cold->warm failed: {error}");
                             if let Some(ref mut lifecycle) = self.connection_lifecycle {
                                 lifecycle.dial_failed(addr, &error);
                             }
                             let mut pm = peer_manager.write().await;
+                            if pm.is_local_root(&addr) {
+                                info!(%addr, "could not connect to a local root: {error}");
+                            } else {
+                                debug!(%addr, "background cold->warm failed: {error}");
+                            }
                             charge_failed_connect(
                                 self.connection_lifecycle.as_ref(),
                                 &mut pm,
