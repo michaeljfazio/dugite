@@ -348,18 +348,99 @@ impl UtxoQueryProvider for LargeSet {
     }
 }
 
+type Served = tokio::task::JoinHandle<Result<(), dugite_network::error::ProtocolError>>;
+
+/// A client's socket to the node's own multiplexer, query server and handler; without a
+/// handshake.
+fn local_connection(handler: QueryHandler) -> (tokio::net::UnixStream, Served) {
+    let handler = PerQueryHandler::fixed(Arc::new(RwLock::new(handler)));
+    let (client, node) = tokio::net::UnixStream::pair().unwrap();
+    let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(node), false);
+    let mut channel = mux.subscribe(
+        dugite_network::protocol::PROTOCOL_N2C_STATEQUERY,
+        dugite_network::Direction::ResponderDir,
+        1_048_576,
+    );
+    tokio::spawn(mux.run());
+    let server = tokio::spawn(async move {
+        dugite_network::protocol::local_state_query::server::LocalStateQueryServer::run(
+            &mut channel,
+            &handler,
+        )
+        .await
+    });
+    (client, server)
+}
+
+/// `MsgAcquire` of the tip, then `query`, a `MsgQuery`: SDUs of protocol 7 from the initiator.
+async fn acquire_and_send(client: &mut tokio::net::UnixStream, query: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    for message in [&[0x81, 0x08][..], query] {
+        let len = u16::try_from(message.len()).unwrap().to_be_bytes();
+        let sdu = [&[0, 0, 0, 0, 0, 7][..], &len, message].concat();
+        client.write_all(&sdu).await.unwrap();
+    }
+}
+
+/// What a client that sends `query`, a `MsgQuery`, reads: the `MsgResult`, or why the server
+/// ended the connection, which must be that the query does not decode.
+pub(crate) fn ask_the_server(handler: QueryHandler, query: &[u8]) -> Result<Vec<u8>, String> {
+    use dugite_network::error::ProtocolError;
+    use tokio::io::AsyncReadExt;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut client, server) = local_connection(handler);
+        acquire_and_send(&mut client, query).await;
+        let reply = async {
+            let mut payload = Vec::new();
+            loop {
+                let mut header = [0; 8];
+                if client.read_exact(&mut header).await.is_err() {
+                    // Closed: the server's end says why.
+                    std::future::pending::<()>().await;
+                }
+                let start = payload.len();
+                let sdu = usize::from(u16::from_be_bytes([header[6], header[7]]));
+                payload.resize(start + sdu, 0);
+                client.read_exact(&mut payload[start..]).await.unwrap();
+                // `MsgAcquired`, then the reply.
+                let mut decoder = minicbor::Decoder::new(&payload);
+                if decoder.skip().is_ok() && decoder.skip().is_ok() {
+                    assert_eq!(payload[..2], [0x81, 0x01]);
+                    return payload.split_off(2);
+                }
+            }
+        };
+        let answered = async {
+            tokio::select! {
+                biased;
+                end = server => match end.unwrap() {
+                    Err(ProtocolError::CborDecode { reason, .. }) => Err(reason),
+                    other => panic!("{other:?}"),
+                },
+                reply = reply => Ok(reply),
+            }
+        };
+        tokio::time::timeout(LONG, answered)
+            .await
+            .expect("neither answered nor refused")
+    })
+}
+
 /// A local connection whose client has asked for the whole set and read nothing yet.
 struct LargeReply {
     client: tokio::net::UnixStream,
-    server: tokio::task::JoinHandle<Result<(), dugite_network::error::ProtocolError>>,
+    server: Served,
     given: Arc<std::sync::atomic::AtomicUsize>,
     stopped: mpsc::Receiver<bool>,
 }
 
 impl LargeReply {
-    /// Over the node's own multiplexer, query server and handler; without a handshake.
     async fn ask(n: usize, panic_at: Option<usize>) -> Self {
-        use tokio::io::AsyncWriteExt;
         let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (stopped_tx, stopped) = mpsc::channel();
         let mut handler = QueryHandler::new(11);
@@ -369,29 +450,8 @@ impl LargeReply {
             given: given.clone(),
             stopped: Mutex::new(stopped_tx),
         }));
-        let handler = PerQueryHandler::fixed(Arc::new(RwLock::new(handler)));
-
-        let (mut client, node) = tokio::net::UnixStream::pair().unwrap();
-        let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(node), false);
-        let mut channel = mux.subscribe(
-            dugite_network::protocol::PROTOCOL_N2C_STATEQUERY,
-            dugite_network::Direction::ResponderDir,
-            1_048_576,
-        );
-        tokio::spawn(mux.run());
-        let server = tokio::spawn(async move {
-            dugite_network::protocol::local_state_query::server::LocalStateQueryServer::run(
-                &mut channel,
-                &handler,
-            )
-            .await
-        });
-        // MsgAcquire of the tip, then MsgQuery: SDUs of protocol 7 from the initiator.
-        let query = [&[0x82, 0x03][..], &WHOLE_UTXO].concat();
-        for message in [&[0x81, 0x08][..], &query[..]] {
-            let sdu = [&[0, 0, 0, 0, 0, 7, 0, message.len() as u8][..], message].concat();
-            client.write_all(&sdu).await.unwrap();
-        }
+        let (mut client, server) = local_connection(handler);
+        acquire_and_send(&mut client, &[&[0x82, 0x03][..], &WHOLE_UTXO].concat()).await;
         LargeReply {
             client,
             server,
@@ -487,4 +547,224 @@ async fn a_walk_that_fails_midway_does_not_finish_the_reply() {
         "{error}"
     );
     assert_eq!(reply.given.load(std::sync::atomic::Ordering::SeqCst), 50);
+}
+
+// ── The sets read with `fromEraCBOR @era` ───────────────────────────────────────
+
+struct Outputs(Vec<UtxoSnapshot>);
+
+impl UtxoQueryProvider for Outputs {
+    fn utxos_at_address_bytes(
+        &self,
+        address: &[u8],
+        _at: &UtxoViewPoint,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        let at_address = self.0.iter().filter(|o| o.address_bytes == address);
+        Some(at_address.cloned().collect())
+    }
+    fn utxos_by_tx_inputs(
+        &self,
+        inputs: &[(Vec<u8>, u32)],
+        _at: &UtxoViewPoint,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        let asked = |o: &&UtxoSnapshot| inputs.contains(&(o.tx_hash.clone(), o.output_index));
+        Some(self.0.iter().filter(asked).cloned().collect())
+    }
+}
+
+const ALONZO: u8 = 4;
+const BABBAGE: u8 = 5;
+const CONWAY: u8 = 6;
+const DIJKSTRA: u8 = 7;
+
+/// The outputs of the node, and the most elements a test asks for.
+const MANY: u16 = 300;
+
+/// `size` bytes that begin with a mark and `i`: the hash of output `i`. No part of
+/// one, from its second byte on, is the beginning of another: a search for the hash of `j`
+/// finds only that one.
+fn hash(i: u16, size: usize) -> Vec<u8> {
+    let mut hash = vec![0xaa; size];
+    hash[0] = 0xee;
+    hash[1..3].copy_from_slice(&i.to_be_bytes());
+    hash
+}
+
+fn address(i: u16) -> Vec<u8> {
+    [&[0x61][..], &hash(i, 28)].concat()
+}
+
+/// The answer of a node in `era` with [`MANY`] outputs to `[tag, set]`.
+fn ask_with_set(era: u8, tag: u8, set: &[u8]) -> Result<Vec<u8>, String> {
+    let outputs = (0..MANY).map(|i| UtxoSnapshot {
+        tx_hash: hash(i, 32),
+        output_index: 0,
+        address_bytes: address(i),
+        lovelace: 1_000_000,
+        multi_asset: vec![],
+        datum_hash: None,
+        inline_datum: None,
+        script_ref: None,
+    });
+    let mut handler = QueryHandler::new(11);
+    handler.set_utxo_provider(Arc::new(Outputs(outputs.collect())));
+    handler.update_state(NodeStateSnapshot {
+        era: u32::from(era),
+        ..Default::default()
+    });
+    let query = [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, era, 0x82, tag][..], set].concat();
+    ask_the_server(handler, &query)
+}
+
+/// GetUTxOByAddress and GetUTxOByTxIn, each with its element `i`.
+type Element = fn(u16) -> Vec<u8>;
+const ERA_SETS: [(u8, Element); 2] = [
+    (6, |i| [&[0x58, 0x1d][..], &address(i)].concat()),
+    (15, |i| {
+        [&[0x82, 0x58, 0x20][..], &hash(i, 32), &[0]].concat()
+    }),
+];
+
+const SET_TAG: [u8; 3] = [0xd9, 0x01, 0x02];
+
+fn definite(elements: &[Vec<u8>]) -> Vec<u8> {
+    let mut set = Vec::new();
+    let len = elements.len() as u64;
+    minicbor::Encoder::new(&mut set).array(len).unwrap();
+    set.extend(elements.concat());
+    set
+}
+
+fn indefinite(elements: &[Vec<u8>]) -> Vec<u8> {
+    [&[0x9f][..], &elements.concat(), &[0xff]].concat()
+}
+
+/// cardano-cli writes these sets with `encodeSet` (cardano-ledger 8af7a3a915
+/// `Binary/Encoding/Encoder.hs` L464-490): the tag 258 from Conway on, and an indefinite length
+/// above 23 elements. Such a set was answered as an empty one: `{}` for 24 `--tx-in`.
+#[test]
+fn a_set_of_any_size_is_answered_as_cardano_cli_writes_it() {
+    for (tag, element) in ERA_SETS {
+        for era in [ALONZO, BABBAGE, CONWAY, DIJKSTRA] {
+            for n in [1, 23, 24, MANY] {
+                let case = format!("tag {tag}, era {era}, {n} elements");
+                let elements: Vec<_> = (0..n).map(element).collect();
+                let mut set = Vec::new();
+                if era >= CONWAY {
+                    set.extend(SET_TAG);
+                }
+                set.extend(if n > 23 {
+                    indefinite(&elements)
+                } else {
+                    definite(&elements)
+                });
+                let answer = ask_with_set(era, tag, &set).expect(&case);
+                for i in 0..MANY {
+                    let found = answer.windows(28).any(|w| w == hash(i, 28));
+                    assert_eq!(found, i < n, "{case}: element {i}");
+                }
+            }
+        }
+    }
+}
+
+/// `decodeSet` (cardano-ledger 8af7a3a915 `Binary/Decoding/Decoder.hs` L942-965) at the lowest
+/// version of the era.
+#[test]
+fn a_set_is_read_as_decode_set_reads_it_in_each_era() {
+    for (tag, element) in ERA_SETS {
+        let elements: Vec<_> = (0..24).map(element).collect();
+        let one = element(0);
+        for era in [ALONZO, BABBAGE, CONWAY, DIJKSTRA] {
+            let case = format!("tag {tag}, era {era}");
+            let ask = |set: &[u8]| ask_with_set(era, tag, set);
+            let whole = ask(&definite(&elements)).expect(&case);
+            assert_eq!(ask(&indefinite(&elements)).as_ref(), Ok(&whole), "{case}");
+            assert_ne!(ask(&[0x80]).expect(&case), whole, "{case}: empty");
+
+            let tagged = [definite(&elements), indefinite(&elements)]
+                .map(|set| ask(&[&SET_TAG[..], &set].concat()));
+            let repeated = ask(&definite(&[one.clone(), one.clone()]));
+            if era >= CONWAY {
+                assert_eq!(tagged, [Ok(whole.clone()), Ok(whole)], "{case}");
+                let reason = repeated.expect_err(&case);
+                assert!(reason.contains("only 1 distinct"), "{case}: {reason}");
+            } else {
+                for answer in tagged {
+                    let reason = answer.expect_err(&case);
+                    assert!(reason.contains("no tag before Conway"), "{case}: {reason}");
+                }
+                assert_eq!(
+                    repeated,
+                    ask(&definite(std::slice::from_ref(&one))),
+                    "{case}"
+                );
+            }
+            // Whole messages only. A list with fewer elements than its length says, or one
+            // without its break, is a message that has not ended: the server waits for the
+            // rest of it, as cardano-node does (`DecodePartial` in `runDecoderWithChannel`,
+            // ouroboros-network f4bf3dd066 `Driver/Simple.hs` L331-336, which this protocol
+            // runs on without a time limit: `aStateQueryServer`, ouroboros-consensus 5.5.0.0
+            // `Network/NodeToClient.hs` L467-479).
+            for (what, set) in [
+                ("tag 259", vec![&[0xd9, 0x01, 0x03, 0x81][..], &one]),
+                ("no set", vec![&one[..]]),
+                ("an element that is none", vec![&[0x82][..], &one, &[0x40]]),
+            ] {
+                assert!(ask(&set.concat()).is_err(), "{case}: {what}");
+            }
+        }
+    }
+}
+
+/// An element that does not decode ends the connection: it was left out, and the client got an
+/// answer to another question.
+#[test]
+fn an_element_that_does_not_decode_refuses_the_query() {
+    let set = |element: &[u8]| [&[0x81][..], element].concat();
+    let bytes = |b: &[u8]| set(&[&[0x58, b.len() as u8][..], b].concat());
+    let tx_id = [&[0x58, 0x20][..], &hash(0, 32)].concat();
+    let not_an_element = [
+        (6, bytes(&[])),
+        (6, bytes(&address(0)[..28])),
+        // An unused bit of the header, and the header of a reward account.
+        (6, bytes(&[&[0x62][..], &hash(0, 28)].concat())),
+        (6, bytes(&[&[0xe1][..], &hash(0, 28)].concat())),
+        (15, set(&[&[0x83][..], &tx_id, &[0, 0]].concat())),
+        (15, set(&[&[0x9f][..], &tx_id, &[0, 0, 0xff]].concat())),
+        (
+            15,
+            set(&[&[0x82, 0x58, 0x1f][..], &hash(0, 31), &[0]].concat()),
+        ),
+        // `TxIx` is a `Word16`.
+        (
+            15,
+            set(&[&[0x82][..], &tx_id, &[0x1a, 0, 1, 0, 0]].concat()),
+        ),
+    ];
+    for (tag, set) in &not_an_element {
+        for era in [ALONZO, BABBAGE, CONWAY] {
+            let answer = ask_with_set(era, *tag, set);
+            assert!(answer.is_err(), "tag {tag}, era {era}: {set:02x?}");
+        }
+    }
+
+    // The record of a `TxIn` may have an indefinite length.
+    let good = set(&ERA_SETS[1].1(0));
+    let indefinite = set(&[&[0x9f][..], &tx_id, &[0, 0xff]].concat());
+    // Bytes after an address are dropped before Babbage (`fromCborBothAddr`, cardano-ledger
+    // 8af7a3a915 `Cardano/Ledger/Address.hs` L459-503).
+    let address = |rest: &[u8]| bytes(&[&address(0)[..], rest].concat());
+    for era in [ALONZO, BABBAGE, CONWAY] {
+        assert_eq!(
+            ask_with_set(era, 15, &indefinite).unwrap(),
+            ask_with_set(era, 15, &good).unwrap()
+        );
+        let with_rest = ask_with_set(era, 6, &address(&[0xaa]));
+        if era == ALONZO {
+            assert_eq!(with_rest, ask_with_set(era, 6, &address(&[])));
+        } else {
+            assert!(with_rest.is_err(), "era {era}");
+        }
+    }
 }

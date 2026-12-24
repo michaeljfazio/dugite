@@ -17387,19 +17387,30 @@ mod tests {
 
     /// The query size cap is exact: a query of precisely `MAX_QUERY_CBOR_BYTES` = 262,144
     /// bytes is accepted and answered, one byte more is refused (the connection is torn
-    /// down), through the real server. The blob is `GetUTxOByAddress` over one address of a
-    /// chosen length (an address that does not decode selects nothing), so its size can be set
-    /// to the byte: `[0, [0, [6, [6, bytes(L)]]]]` is 8 + 5 + L bytes after `MsgQuery [3, ..]`.
+    /// down), through the real server. The blob is `GetUTxOByAddress` over distinct addresses of
+    /// 29 and of 57 bytes, 31 and 59 with their CBOR heads, in numbers that make up its size to
+    /// the byte: `[0, [0, [6, [6, array(n) ..]]]]` is 8 + 5 bytes and the addresses.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_query_size_cap_is_exact_through_the_real_server() {
         const CAP: usize = 262_144;
         let query_of_size = |size: usize| {
-            let l = size - 13;
+            let body = size - 13;
+            let short = (0..59)
+                .find(|n| (body - 31 * n).is_multiple_of(59))
+                .unwrap();
+            let long = (body - 31 * short) / 59;
             let mut msg = vec![
-                0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x82, 0x06, 0x5a,
+                0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x82, 0x06, 0x9a,
             ];
-            msg.extend((l as u32).to_be_bytes());
-            msg.extend(std::iter::repeat_n(0x61u8, l));
+            msg.extend(((short + long) as u32).to_be_bytes());
+            for i in 0..short + long {
+                let (header, len) = if i < short { (0x61, 29) } else { (0x01, 57) };
+                let mut address = vec![0; len];
+                address[0] = header;
+                address[1..5].copy_from_slice(&(i as u32).to_be_bytes());
+                msg.extend([0x58, len as u8]);
+                msg.extend(address);
+            }
             // The query CBOR is everything after `MsgQuery [3,`: the 2 bytes `82 03`.
             assert_eq!(msg.len() - 2, size);
             msg
@@ -17977,6 +17988,31 @@ mod tests {
         client.done().await.ok();
         drop(client);
         server_ended(server).await;
+    }
+
+    /// A node of an era before Conway takes no tag 258, one of a later era takes the client's
+    /// sets with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_clients_sets_are_read_before_and_from_conway_on() {
+        let dir = tempfile::tempdir().unwrap();
+        for era in [4, 5, 6] {
+            let name = format!("sets_{era}");
+            let (mut client, server) = connect_to_lsq_node(dir.path(), &name, era).await;
+            for n in [1u16, 23, 24, 300] {
+                let hash = |i: u16| i.to_be_bytes().repeat(16);
+                let inputs: Vec<_> = (0..n).map(|i| (hash(i), 0)).collect();
+                let addresses = (0..n).map(|i| [&[0x61][..], &hash(i)[..28]].concat());
+                let addresses: std::collections::BTreeSet<_> = addresses.collect();
+                for answer in [
+                    client.query_utxo_by_addresses(&addresses).await,
+                    client.query_utxo_by_txin(&inputs).await,
+                ] {
+                    answer.unwrap_or_else(|e| panic!("era {era}, {n} elements: {e}"));
+                }
+            }
+            drop(client);
+            server_ended(server).await;
+        }
     }
 
     /// The replies `dugite-cli query tip` reads are this node's own encoder output, so a
