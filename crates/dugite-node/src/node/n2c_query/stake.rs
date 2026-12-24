@@ -534,8 +534,12 @@ pub(crate) fn handle_pool_default_vote(
 ) -> QueryResult {
     debug!("Query: QueryStakePoolDefaultVote");
 
-    // Parse single pool hash (28 bytes), NOT a Set
-    let pool_hash = decoder.bytes().map(|b| b.to_vec()).unwrap_or_default();
+    // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs`: what is no hash of
+    // 28 bytes does not decode, and is not an unknown pool.
+    let pool_hash = match read_pool_id(decoder, 0) {
+        Ok(pool_hash) => pool_hash,
+        Err(e) => return QueryResult::Error(format!("QueryStakePoolDefaultVote: {e}")),
+    };
 
     let drep_type = state
         .pool_params_entries
