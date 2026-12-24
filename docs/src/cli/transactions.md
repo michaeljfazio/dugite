@@ -133,10 +133,9 @@ dugite-cli transaction build-raw \
   --fee 200000 --out-file tx.raw
 ```
 
-The options of a script that have no owner before them, or one that has them already, belong to the next
-one, as in cardano-cli. For the outputs dugite-cli refuses both, a difference from cardano-cli: a datum or
-a reference script before the first `--tx-out`, and a second one of the same kind for the same output, also
-when another `--tx-out` follows. For inputs and outputs `INDEX:VALUE` names
+If there is none before them, or it has these options already, they belong to the next one, as in
+cardano-cli: a second datum after a `--tx-out` is that of the next output. Without a next one they are
+refused. Put them directly after their owner to be clear. For inputs and outputs `INDEX:VALUE` names
 it instead, counted from 0 in the order of the command line: `--tx-out-inline-datum-value 1:42`, `--tx-in-script-file 1:script.plutus`.
 A file whose own name starts with a number and a colon needs its folder before it: `./0:r.json`.
 
