@@ -68,6 +68,12 @@ enum Command {
     /// (not by serialised byte order). Use to verify that an
     /// ancillary-imported state equals the state produced by a
     /// from-genesis replay to the same chain tip.
+    ///
+    /// One difference can be harmless: `pending_mir_delta_reserves` and
+    /// `pending_mir_delta_treasury`, if MIR certificates moved money both
+    /// ways between the pots and are still pending. A replay knows both
+    /// amounts, an import only their difference. Compare the first minus the
+    /// second: if that is the same on both sides, these two fields agree.
     VerifyLedgerSnapshot(VerifyLedgerSnapshotArgs),
     /// Convert a ledger snapshot between the in-memory and LSM UTxO backends
     /// without a chain replay (the dugite mirror of cardano-node's
