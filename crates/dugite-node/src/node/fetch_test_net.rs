@@ -1,7 +1,9 @@
 //! A node with a chain of its own and one hot peer, over TCP: the node runs its
 //! own ChainSync and BlockFetch clients, the test plays the peer's answers.
 
-use super::connection_lifecycle::tests::{lifecycle_on, set_fetched_blocks_tx};
+use super::connection_lifecycle::tests::{
+    candidates_of, lifecycle_on, metrics_of, set_fetched_blocks_tx, Candidates,
+};
 use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
@@ -334,6 +336,48 @@ impl Net {
         })
         .await;
         self.peer_chain_ends_with(b).await;
+    }
+
+    /// The candidate chains, which BlockFetch takes its work from.
+    pub(super) fn candidates(&self) -> Candidates {
+        candidates_of(&self.lc)
+    }
+
+    pub(super) fn metrics(&self) -> Arc<crate::metrics::NodeMetrics> {
+        metrics_of(&self.lc)
+    }
+
+    /// The peer's chain as the node knows it. It can be read after the session too.
+    pub(super) fn peer_state(&self) -> Arc<crate::genesis_peer_state::PeerChainState> {
+        self.registry.get(&self.addr).expect("a session")
+    }
+
+    /// The ranges the node has asked for and the test has not read, up to the end of
+    /// the connection.
+    pub(super) async fn asked_for_until_closed(&mut self) -> Vec<(Point, Point)> {
+        let mut ranges = Vec::new();
+        // The channel itself does not end with the connection: the `MuxHandle` in the
+        // peer's `PeerConnection` keeps its sender. The peer's mux ends when the node has
+        // closed the socket, and has handed on by then all that came before.
+        let closed = self.conns.last().expect("a connection").mux_ended();
+        let read = async {
+            loop {
+                let data = tokio::select! {
+                    biased;
+                    data = self.blockfetch.recv() => data.unwrap(),
+                    () = closed.cancelled() => break,
+                };
+                if let blockfetch::BlockFetchMessage::MsgRequestRange { from, to } =
+                    blockfetch::decode_message(&data).unwrap()
+                {
+                    ranges.push((from, to));
+                }
+            }
+        };
+        tokio::time::timeout(SOON, read)
+            .await
+            .expect("the peer sees the connection close");
+        ranges
     }
 
     /// The next range the node asks for, `None` if it asks for none within `limit`.
