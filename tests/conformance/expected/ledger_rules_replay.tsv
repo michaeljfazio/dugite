@@ -96,10 +96,10 @@ LEDGER/test_8089	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f5
 LEDGER/test_8109	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
 
 # 4 vector(s), issue -: AGREED_REJECT validator=MissingScriptWitness pre=none
-LEDGER/test_7993	AGREED_REJECT validator=MissingScriptWitness pre=none #8c10515b5947	-
-LEDGER/test_8056	AGREED_REJECT validator=MissingScriptWitness pre=none #681f6ea17332	-
-LEDGER/test_8083	AGREED_REJECT validator=MissingScriptWitness pre=none #31409573bcac	-
-LEDGER/test_8103	AGREED_REJECT validator=MissingScriptWitness pre=none #73b11bc21001	-
+LEDGER/test_7993	AGREED_REJECT validator=MissingScriptWitness pre=none #c955f391f0ac	-
+LEDGER/test_8056	AGREED_REJECT validator=MissingScriptWitness pre=none #5d242fba8613	-
+LEDGER/test_8083	AGREED_REJECT validator=MissingScriptWitness pre=none #a3f2c379b730	-
+LEDGER/test_8103	AGREED_REJECT validator=MissingScriptWitness pre=none #9ddff9236eac	-
 
 # 4 vector(s), issue -: AGREED_REJECT validator=NotYetValid pre=none
 LEDGER/test_7942	AGREED_REJECT validator=NotYetValid pre=none #05bc08f57bae	-

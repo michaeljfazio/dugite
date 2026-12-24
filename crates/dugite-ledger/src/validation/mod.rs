@@ -1329,7 +1329,7 @@ pub enum ValidationError {
     /// A needed script that the transaction does not provide, for any purpose: a spent
     /// input, a minting policy, a certificate, a vote or a proposal's guardrail. Haskell's
     /// `MissingScriptWitnessesUTXOW (Set ScriptHash)` names the script hashes only.
-    #[error("Missing script witness: no script with hash {0} is provided for the script-locked input, certificate, vote or proposal that needs it")]
+    #[error("Missing script witness: no script with hash {0} is provided for the script-locked input, minting policy, certificate, vote or proposal that needs it")]
     MissingScriptWitness(String),
     #[error("Missing VKey witness for withdrawal credential: {0}")]
     MissingWithdrawalWitness(String),
