@@ -357,6 +357,97 @@ fn the_fork_to_conway_and_back_keeps_the_stake_of_all_outputs() {
     c.block(0x33, slot + 2, registering_again_block(Era::Conway));
 }
 
+/// A block's transaction that spends what the transaction `spent` made. What A or B had goes to
+/// the other one, one credential loses all it had, a new one gets its first output, the same for
+/// a pointer, and C gets some more.
+fn moving(spent: u8, id: u8) -> Vec<Transaction> {
+    let inputs: Vec<_> = (0..3).map(|index| txin(spent, index)).collect();
+    let coin = u64::from(id);
+    let outputs = vec![
+        base(if id.is_multiple_of(2) { A } else { B }, 1_000 + coin),
+        base(id, 2_000 + coin),
+        pointer(100 + coin, 3_000 + coin),
+        base(C, 4_000 + coin),
+    ];
+    vec![tx(id, &inputs, outputs)]
+}
+
+/// Rollbacks of one block up to all k of a full window, whose anchor has moved on with the
+/// chain: the stake goes back with the outputs, and the other branch goes on from there.
+#[test]
+fn a_rollback_of_up_to_k_blocks_takes_the_stake_back_with_the_outputs() {
+    const K: u8 = 6;
+    const TIP: u8 = 10;
+    /// The first block of the second epoch.
+    const BOUNDARY: u8 = 8;
+    /// Added to a block's number for its counterpart on the other branch.
+    const OTHER: u8 = 0x80;
+
+    // With checkpoints in the window, and without any.
+    for ((era, major), interval) in ERAS.into_iter().flat_map(|era| [(era, 2), (era, 100)]) {
+        // Within the second epoch, back over its first block, and all of the window.
+        for depth in [1, 2, 3, K] {
+            let case = format!("{era:?}, {depth} blocks, checkpoints every {interval}");
+            let mut c = Chain::new(era, major, None);
+            // No Byron epochs, so that the next epoch is the first one after this.
+            c.ledger.shelley_transition_epoch = 0;
+            let epoch_length = c.ledger.epoch_length;
+            c.ledger.set_epoch_length(epoch_length, u64::from(K));
+            let anchor = c.ledger.clone_without_utxos();
+            c.seq = LedgerSeq::new(anchor, u64::from(K), interval);
+            let slot = |number: u8| {
+                let epoch = if number < BOUNDARY { 0 } else { epoch_length };
+                epoch + u64::from(number) * 100
+            };
+
+            let mut chain = vec![(c.ledger.tip.point.clone(), c.stake_of_all_outputs())];
+            for number in 1..=TIP {
+                let point = c.block(number, slot(number), moving(number - 1, number));
+                chain.push((point, c.stake_of_all_outputs()));
+            }
+            assert_eq!(c.ledger.epoch.0, 1, "{case}: control: over the boundary");
+            assert_eq!(c.seq.max_rollback(), usize::from(K), "{case}: control");
+            assert_eq!(c.ledger.utxo.diff_seq.len(), usize::from(K), "{case}");
+            assert_ne!(*c.seq.anchor_point(), chain[0].0, "{case}: control");
+
+            // `block` and `roll_back` compare the stake too. This one is the comparison that
+            // a start makes, and gives how many credentials were in it.
+            let compared = |c: &Chain| {
+                let mut stake = StakeOfOutputs::new(&c.ledger);
+                let outputs = &c.ledger.utxo.utxo_set;
+                outputs.scan_all(|_, output| stake.add(output));
+                let difference = stake.difference_from(&c.ledger);
+                assert!(difference.is_none(), "{case}: {difference:?}");
+                stake.credential_count()
+            };
+
+            let fork = TIP - depth;
+            let (point, before) = &chain[usize::from(fork)];
+            assert!(c.stake_of_all_outputs() != *before, "{case}: control");
+            c.roll_back(point, usize::from(depth));
+            assert!(c.stake_of_all_outputs() == *before, "{case}: as before");
+            // A or B, C, and the credential of the fork's own block.
+            assert_eq!(compared(&c), 3, "{case}");
+            assert_eq!(c.stake(fork), 2_000 + u64::from(fork), "{case}: again");
+            assert_eq!(c.stake(TIP), 0, "{case}: rolled back");
+            let epoch = u64::from(fork >= BOUNDARY);
+            assert_eq!(c.ledger.epoch.0, epoch, "{case}");
+
+            // The other branch, one block longer.
+            let mut spent = fork;
+            for number in fork + 1..=TIP + 1 {
+                let id = OTHER + number;
+                c.block(id, slot(number) + 50, moving(spent, id));
+                spent = id;
+            }
+            assert_eq!(compared(&c), 3, "{case}: the other branch");
+            assert_eq!(c.stake(spent), 2_000 + u64::from(spent), "{case}");
+            assert_eq!(c.stake(fork), 0, "{case}: spent on the other branch");
+            assert_eq!(c.ledger.epoch.0, 1, "{case}: over the boundary");
+        }
+    }
+}
+
 /// The blocks of a node at the tip are validated in full, on another path through the rules.
 #[test]
 fn validated_blocks_keep_the_stake_of_all_outputs() {
