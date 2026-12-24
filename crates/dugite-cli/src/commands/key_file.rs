@@ -1,4 +1,5 @@
-//! Reading keys: from a text envelope file, or from a bech32 or hex string.
+//! Reading keys: from a file, a text envelope or for some options the key as text, or from a bech32
+//! or hex string.
 //!
 //! A key's bytes do not tell what the key is for. The envelope's `type` and the bech32 prefix do,
 //! and cardano-cli refuses a key of another kind: an address made from a KES key can receive funds
@@ -10,7 +11,7 @@
 
 use anyhow::{bail, Context, Result};
 use dugite_crypto::keys::{PaymentSigningKey, TextEnvelope};
-use dugite_primitives::hash::{blake2b_224, Hash28};
+use dugite_primitives::hash::{blake2b_224, blake2b_256, Hash28};
 use std::path::Path;
 
 /// The keys that one option takes.
@@ -18,9 +19,48 @@ use std::path::Path;
 pub(crate) struct KeyKind {
     /// Accepted envelope types.
     pub types: &'static [&'static str],
-    /// Accepted bech32 prefixes.
+    /// Accepted bech32 prefixes in a `STRING` option.
     prefixes: &'static [&'static str],
+    /// What a file may hold instead of an envelope.
+    text: FileText,
 }
+
+/// The kinds of key that a file may hold as text, the key alone: in bech32 with one of `prefixes`,
+/// and with `hex` also in hex, as a key of the first prefix. cardano-cli takes that for some options
+/// and not for others.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileText {
+    prefixes: &'static [&'static str],
+    hex: bool,
+}
+
+const ENVELOPE_ONLY: FileText = FileText {
+    prefixes: &[],
+    hex: false,
+};
+
+/// By bech32 prefix, the envelope type of the same key and its length.
+const TEXT_KEYS: &[(&str, &str, usize)] = &[
+    ("addr_vk", ADDRESS_VKEY, 32),
+    ("addr_xvk", ADDRESS_XVKEY, 64),
+    ("stake_vk", STAKE_VKEY, 32),
+    ("stake_xvk", STAKE_XVKEY, 64),
+    ("pool_vk", POOL_VKEY, 32),
+    ("pool_xvk", POOL_XVKEY, 64),
+    ("drep_vk", DREP_VKEY, 32),
+    ("drep_xvk", DREP_XVKEY, 64),
+    ("cc_cold_vk", CC_COLD_VKEY, 32),
+    ("cc_cold_xvk", CC_COLD_XVKEY, 64),
+    ("cc_hot_vk", CC_HOT_VKEY, 32),
+    ("cc_hot_xvk", CC_HOT_XVKEY, 64),
+    ("vrf_vk", VRF_VKEY, 32),
+    ("kes_vk", KES_VKEY, 32),
+    ("addr_sk", "PaymentSigningKeyShelley_ed25519", 32),
+    ("stake_sk", "StakeSigningKeyShelley_ed25519", 32),
+    ("pool_sk", "StakePoolSigningKey_ed25519", 32),
+    ("vrf_sk", VRF_SKEY, 64),
+    ("kes_sk", KES_SKEY, 608),
+];
 
 const ADDRESS_VKEY: &str = "PaymentVerificationKeyShelley_ed25519";
 const ADDRESS_XVKEY: &str = "PaymentExtendedVerificationKeyShelley_ed25519_bip32";
@@ -58,14 +98,20 @@ pub(crate) fn vrf_signing_key(seed: &[u8], public_key: &[u8]) -> Vec<u8> {
 pub(crate) const PAYMENT: KeyKind = KeyKind {
     types: &[ADDRESS_VKEY, ADDRESS_XVKEY, GENESIS_UTXO_VKEY],
     prefixes: &["addr_vk", "addr_xvk"],
+    text: FileText {
+        prefixes: &["addr_vk", "addr_xvk"],
+        hex: false,
+    },
 };
 /// `--guard-verification-key-file` of a sub-transaction
 pub(crate) const GUARD: KeyKind = KeyKind {
     types: &[ADDRESS_VKEY],
     prefixes: &["addr_vk"],
+    text: ENVELOPE_ONLY,
 };
 /// `address key-hash`: any key whose hash is 28 bytes, but for the genesis (delegate) keys. The
-/// hash of a Byron key is another one, with its chain code, and is not supported.
+/// hash of a Byron key is another one, with its chain code, and is not supported. As bech32 text,
+/// and only so, cardano-cli also takes a VRF and a KES key, whose hash is 32 bytes.
 pub(crate) const HASHABLE: KeyKind = KeyKind {
     types: &[
         ADDRESS_VKEY,
@@ -84,84 +130,130 @@ pub(crate) const HASHABLE: KeyKind = KeyKind {
         CC_HOT_XVKEY,
     ],
     prefixes: &[],
+    text: FileText {
+        prefixes: &[
+            "addr_vk",
+            "addr_xvk",
+            "stake_vk",
+            "stake_xvk",
+            "pool_vk",
+            "pool_xvk",
+            "drep_vk",
+            "drep_xvk",
+            "cc_cold_vk",
+            "cc_cold_xvk",
+            "cc_hot_vk",
+            "cc_hot_xvk",
+            "vrf_vk",
+            "kes_vk",
+        ],
+        hex: false,
+    },
 };
 pub(crate) const STAKE: KeyKind = KeyKind {
     types: &[STAKE_VKEY],
     prefixes: &["stake_vk"],
+    text: FileText {
+        prefixes: &["stake_vk"],
+        hex: true,
+    },
 };
 pub(crate) const POOL: KeyKind = KeyKind {
     types: &[POOL_VKEY, POOL_XVKEY],
     prefixes: &["pool_vk"],
+    text: ENVELOPE_ONLY,
 };
 /// `--stake-pool-verification-extended-key`, a string only
 pub(crate) const POOL_EXTENDED: KeyKind = KeyKind {
     types: &[],
     prefixes: &["pool_xvk"],
+    text: ENVELOPE_ONLY,
 };
 /// `query ... --spo-verification-key*`: a `VerificationKeyOrFile StakePoolKey`
 pub(crate) const SPO: KeyKind = KeyKind {
     types: &[POOL_VKEY],
     prefixes: &["pool_vk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const DREP: KeyKind = KeyKind {
     types: &[DREP_VKEY],
     prefixes: &["drep_vk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const CC_COLD: KeyKind = KeyKind {
     types: &[CC_COLD_VKEY],
     prefixes: &["cc_cold_vk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const CC_HOT: KeyKind = KeyKind {
     types: &[CC_HOT_VKEY],
     prefixes: &["cc_hot_vk"],
+    text: ENVELOPE_ONLY,
 };
 /// `governance committee key-hash`
 pub(crate) const COMMITTEE: KeyKind = KeyKind {
     types: &[CC_COLD_VKEY, CC_COLD_XVKEY, CC_HOT_VKEY, CC_HOT_XVKEY],
     prefixes: &["cc_cold_vk", "cc_cold_xvk", "cc_hot_vk", "cc_hot_xvk"],
+    text: ENVELOPE_ONLY,
 };
 /// `cip-format cip-129 ...`
 pub(crate) const CIP129_DREP: KeyKind = KeyKind {
     types: &[DREP_VKEY, DREP_XVKEY],
     prefixes: &["drep_vk", "drep_xvk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const CIP129_CC_COLD: KeyKind = KeyKind {
     types: &[CC_COLD_VKEY, CC_COLD_XVKEY],
     prefixes: &["cc_cold_vk", "cc_cold_xvk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const CIP129_CC_HOT: KeyKind = KeyKind {
     types: &[CC_HOT_VKEY, CC_HOT_XVKEY],
     prefixes: &["cc_hot_vk", "cc_hot_xvk"],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const VRF: KeyKind = KeyKind {
     types: &[VRF_VKEY],
     prefixes: &["vrf_vk"],
+    text: FileText {
+        prefixes: &["vrf_vk"],
+        hex: true,
+    },
 };
 pub(crate) const KES: KeyKind = KeyKind {
     types: &[KES_VKEY],
     prefixes: &["kes_vk"],
+    text: FileText {
+        prefixes: &["kes_vk"],
+        hex: true,
+    },
 };
 /// `node new-counter`
 pub(crate) const BLOCK_ISSUER: KeyKind = KeyKind {
     types: &[POOL_VKEY, POOL_XVKEY, GENESIS_DELEGATE_VKEY],
     prefixes: &["pool_vk"],
+    text: ENVELOPE_ONLY,
 };
 /// `genesis key-hash`
 pub(crate) const GENESIS_HASHABLE: KeyKind = KeyKind {
     types: &[GENESIS_VKEY, GENESIS_DELEGATE_VKEY, GENESIS_UTXO_VKEY],
     prefixes: &[],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const GENESIS: KeyKind = KeyKind {
     types: &[GENESIS_VKEY],
     prefixes: &[],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const GENESIS_DELEGATE: KeyKind = KeyKind {
     types: &[GENESIS_DELEGATE_VKEY],
     prefixes: &[],
+    text: ENVELOPE_ONLY,
 };
 pub(crate) const GENESIS_UTXO: KeyKind = KeyKind {
     types: &[GENESIS_UTXO_VKEY],
     prefixes: &[],
+    text: ENVELOPE_ONLY,
 };
 /// `key verification-key-hash`, a command that cardano-cli does not have
 pub(crate) const ANY_ED25519: KeyKind = KeyKind {
@@ -177,6 +269,7 @@ pub(crate) const ANY_ED25519: KeyKind = KeyKind {
         CC_HOT_VKEY,
     ],
     prefixes: &[],
+    text: ENVELOPE_ONLY,
 };
 /// `key non-extended-key`
 pub(crate) const EXTENDED: KeyKind = KeyKind {
@@ -190,6 +283,17 @@ pub(crate) const EXTENDED: KeyKind = KeyKind {
         CC_HOT_XVKEY,
     ],
     prefixes: &[],
+    text: FileText {
+        prefixes: &[
+            "addr_xvk",
+            "stake_xvk",
+            "pool_xvk",
+            "drep_xvk",
+            "cc_cold_xvk",
+            "cc_hot_xvk",
+        ],
+        hex: false,
+    },
 };
 
 /// `issue-op-cert --cold-signing-key-file`. cardano-cli also takes the extended keys of both.
@@ -212,6 +316,22 @@ pub(crate) const SIGNING_TYPES: &[&str] = &[
 ];
 /// `key verification-key`, besides [`SIGNING_TYPES`]
 pub(crate) const NODE_SIGNING_TYPES: &[&str] = &[VRF_SKEY, KES_SKEY];
+/// The keys that `transaction sign` and `transaction witness` also take as text. cardano-cli takes
+/// the extended ones too.
+pub(crate) const SIGNING_TEXT: FileText = FileText {
+    prefixes: &["addr_sk", "stake_sk", "pool_sk"],
+    hex: false,
+};
+/// The same for `key verification-key`
+pub(crate) const VERIFICATION_KEY_TEXT: FileText = FileText {
+    prefixes: &["addr_sk", "stake_sk", "pool_sk", "vrf_sk", "kes_sk"],
+    hex: false,
+};
+/// The same for `issue-op-cert --cold-signing-key-file`
+pub(crate) const COLD_SIGNING_TEXT: FileText = FileText {
+    prefixes: &["pool_sk"],
+    hex: false,
+};
 pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
 pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[BLS_SKEY];
 
@@ -227,15 +347,68 @@ pub(crate) const BYRON_SIGNING_TYPES: &[&str] = &[
 pub(crate) const BYRON_VERIFICATION_TYPES: &[&str] = &[BYRON_VKEY, BYRON_GENESIS_VKEY];
 pub(crate) const BYRON_GENESIS_TYPES: &[&str] = &[BYRON_GENESIS_VKEY];
 
-/// The one place where a key file is read: its type, one of `accepted`, and the key.
+/// The one place where a key file is read: its type and the key. The file is an envelope with one of
+/// the types in `accepted`, or a text that `text` allows.
 ///
-/// The payload is one CBOR byte string of the length that the type has, and nothing after it.
+/// The payload of an envelope is one CBOR byte string of the length that the type has, and nothing
+/// after it.
 ///
 /// No error repeats anything of the file but the envelope's `type`: it may be a signing key.
-pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
-    let text = std::fs::read_to_string(path)
+pub(crate) fn read_key_or_text(
+    path: &Path,
+    accepted: &[&str],
+    text: FileText,
+) -> Result<(String, Vec<u8>)> {
+    let content = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read the key file {}", path.display()))?;
-    parse_key(&text, accepted).with_context(|| path.display().to_string())
+    // An envelope is a JSON object. The rest gets the error for an envelope where no text is taken.
+    let key = if text.prefixes.is_empty() || content.trim_start().starts_with('{') {
+        parse_key(&content, accepted)
+    } else {
+        text.parse(&content)
+    };
+    key.with_context(|| path.display().to_string())
+}
+
+/// A key file that must be an envelope.
+pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
+    read_key_or_text(path, accepted, ENVELOPE_ONLY)
+}
+
+impl FileText {
+    /// The envelope type of the key in `text`, and the key.
+    ///
+    /// The text is the key and nothing else, not even a line end, as in cardano-cli.
+    fn parse(&self, text: &str) -> Result<(String, Vec<u8>)> {
+        if text.trim() != text {
+            bail!("a key file with a key as text has no space and no line end around the key");
+        }
+        let (prefix, key) = match hex::decode(text) {
+            Ok(_) if !self.hex => bail!(
+                "a key in hex does not tell its kind, give it in bech32 with the prefix {}",
+                self.prefixes.join(" or ")
+            ),
+            Ok(key) => (self.prefixes[0].to_owned(), key),
+            Err(_) => {
+                bech32_strict(text).context("neither a text envelope nor a key in bech32 or hex")?
+            }
+        };
+        let known = TEXT_KEYS.iter().find(|(known, _, _)| *known == prefix);
+        let Some((_, kind, length)) = known.filter(|_| self.prefixes.contains(&prefix.as_str()))
+        else {
+            bail!(
+                "a key with the bech32 prefix {prefix}, expected {}",
+                self.prefixes.join(" or ")
+            );
+        };
+        if key.len() != *length {
+            bail!(
+                "a {prefix} key has {length} bytes, this one has {}",
+                key.len()
+            );
+        }
+        Ok(((*kind).to_owned(), key))
+    }
 }
 
 pub(crate) fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
@@ -304,8 +477,9 @@ fn key_lengths(kind: &str) -> &'static [usize] {
 pub(crate) fn read_signing_key(
     path: &Path,
     accepted: &[&str],
+    text: FileText,
 ) -> Result<(String, PaymentSigningKey)> {
-    let (kind, key) = read_key(path, accepted)?;
+    let (kind, key) = read_key_or_text(path, accepted, text)?;
     Ok((kind, PaymentSigningKey::from_bytes(&key)?))
 }
 
@@ -313,7 +487,7 @@ impl KeyKind {
     /// The public key and the type of its file. An extended key is the public key and a 32-byte
     /// chain code; only the public key counts, for its hash too.
     pub fn read_typed(&self, path: &Path) -> Result<(String, [u8; 32])> {
-        let (kind, key) = read_key(path, self.types)?;
+        let (kind, key) = read_key_or_text(path, self.types, self.text)?;
         Ok((kind, key[..32].try_into()?))
     }
 
@@ -323,6 +497,15 @@ impl KeyKind {
 
     pub fn read_hash(&self, path: &Path) -> Result<Hash28> {
         Ok(blake2b_224(&self.read(path)?))
+    }
+
+    /// The hash in hex, of the length that it has for the key's type.
+    pub fn read_hash_hex(&self, path: &Path) -> Result<String> {
+        let (kind, key) = self.read_typed(path)?;
+        Ok(match kind.as_str() {
+            VRF_VKEY | KES_VKEY => blake2b_256(&key).to_hex(),
+            _ => blake2b_224(&key).to_hex(),
+        })
     }
 
     /// The public key in a `STRING` option: bech32 with one of the kind's prefixes, or hex. Hex

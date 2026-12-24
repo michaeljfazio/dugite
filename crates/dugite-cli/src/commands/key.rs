@@ -356,7 +356,11 @@ impl KeyCmd {
                 verification_key_file,
             } => {
                 let types = [key_file::SIGNING_TYPES, key_file::NODE_SIGNING_TYPES].concat();
-                let (kind, mut key) = key_file::read_key(&signing_key_file, &types)?;
+                let (kind, mut key) = key_file::read_key_or_text(
+                    &signing_key_file,
+                    &types,
+                    key_file::VERIFICATION_KEY_TEXT,
+                )?;
                 let vk_bytes = if kind.starts_with("Kes") {
                     key.resize(dugite_crypto::kes::KES_SECRET_KEY_BUFFER_SIZE, 0);
                     dugite_crypto::kes::kes_sk_to_pk(&key)?

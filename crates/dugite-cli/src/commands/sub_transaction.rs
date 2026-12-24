@@ -373,7 +373,7 @@ enum SigningKey {
 
 fn read_signing_key(path: &Path) -> Result<SigningKey> {
     let accepted = [key_file::SIGNING_TYPES, &[BYRON_SKEY_TYPE]].concat();
-    let (kind, key) = key_file::read_key(path, &accepted)?;
+    let (kind, key) = key_file::read_key_or_text(path, &accepted, key_file::SIGNING_TEXT)?;
     if kind == BYRON_SKEY_TYPE {
         return Ok(SigningKey::Byron);
     }

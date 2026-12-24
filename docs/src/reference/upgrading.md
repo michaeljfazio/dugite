@@ -521,6 +521,13 @@ refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 `CertificateShelley`, as cardano-cli does. The type was not looked at. Earlier versions wrote a witness as
 `TxWitness ShelleyEra`: make it again with `transaction witness`.
 
+**Certificate files of dugite-cli have the type `Certificate`**, as cardano-cli's. They had
+`CertificateShelley` or `CertificateConway`, and some another description. dugite-cli and cardano-cli
+read the old files too; only a script that looks at the type has to change.
+
+**A wrong command line gives exit code 1 in dugite-cli**, as in cardano-cli. It was 2. All other errors
+gave 1 already.
+
 **The Byron key commands of dugite-cli read and write the files of cardano-cli.** `byron key` and
 `key convert-byron-key` read the binary file of `cardano-cli byron key keygen`, and with
 `--byron-legacy-formats` or a `--legacy-byron-*` key type the older one of cardano-sl.

@@ -94,6 +94,10 @@ dugite-cli transaction build ... --out-file tx.body
 dugite-cli transaction sign ... --out-file tx.signed
 ```
 
+### Exit Codes
+
+As in `cardano-cli`, the exit code is 0 for success and 1 for every error, a wrong command line included.
+
 ## Help
 
 Every command supports `--help`:
