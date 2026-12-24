@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCache, CacheKey};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fault::{point, Step};
 use crate::fence::FenceIndex;
 use crate::key::Key;
-use crate::sstable::reader::SsTableReader;
-use crate::sstable::writer::write_sstable;
+use crate::merge::Entry;
+use crate::sstable::reader::{Pages, SsTableReader};
+use crate::sstable::writer::{write_sstable, write_sstable_streaming, WriteResult};
 use crate::value::Value;
 
 /// A sorted run on disk.
@@ -61,12 +62,41 @@ impl Run {
         page_size: usize,
         bloom_bits_per_key: usize,
     ) -> Result<Self> {
+        Self::write_with(dir, id, page_size, |data| {
+            write_sstable(data, entries, page_size, bloom_bits_per_key)
+        })
+    }
+
+    /// Write a new sorted run from entries that are produced while they are
+    /// written, `at_most` this many. The files are those that
+    /// [`Run::write_from`] writes for the same entries, and an error leaves the
+    /// same behind, be it one of the writing or one that `entries` yields.
+    pub fn write_streaming(
+        dir: &Path,
+        id: u64,
+        entries: impl Iterator<Item = Result<Entry>>,
+        at_most: usize,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+    ) -> Result<Self> {
+        Self::write_with(dir, id, page_size, |data| {
+            write_sstable_streaming(data, entries, at_most, page_size, bloom_bits_per_key)
+        })
+    }
+
+    /// Write the data file with `write_data`, then the other two.
+    fn write_with(
+        dir: &Path,
+        id: u64,
+        page_size: usize,
+        write_data: impl FnOnce(&Path) -> Result<WriteResult>,
+    ) -> Result<Self> {
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
 
         point(Step::RunData)?;
-        let result = write_sstable(&data_path, entries, page_size, bloom_bits_per_key)?;
+        let result = write_data(&data_path)?;
 
         // Write bloom filter
         point(Step::RunBloom)?;
@@ -228,7 +258,24 @@ impl Run {
         Ok(result)
     }
 
-    /// Read all entries from this run in sorted order.
+    /// The entries of this run in sorted order. One page is read at a time, and
+    /// held until its last entry is taken.
+    ///
+    /// Yields an error, and nothing after it, when a page cannot be read or fails
+    /// its checksum, and at the end when the file held another number of entries
+    /// than the run: one cut at a page boundary reads as a shorter one.
+    pub fn stream(&self) -> Result<RunStream<'_>> {
+        Ok(RunStream {
+            run: self,
+            pages: self.reader.pages()?,
+            page: Vec::new().into_iter(),
+            taken: 0,
+            done: false,
+        })
+    }
+
+    /// Read all entries from this run in sorted order, into memory.
+    #[cfg(test)]
     pub fn scan_all(&self) -> Result<Vec<(Key, Option<Value>)>> {
         let pages = self.reader.read_all_pages()?;
         let mut entries = Vec::with_capacity(self.entry_count);
@@ -340,6 +387,60 @@ pub fn run_bloom_path(dir: &Path, id: u64) -> PathBuf {
 /// Generate the fence index file path for a run.
 pub fn run_index_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("run-{id:06}.index"))
+}
+
+/// See [`Run::stream`].
+pub struct RunStream<'a> {
+    run: &'a Run,
+    pages: Pages<'a>,
+    /// What is left of the page read last.
+    page: std::vec::IntoIter<Entry>,
+    /// The entries handed out so far.
+    taken: usize,
+    done: bool,
+}
+
+impl RunStream<'_> {
+    fn read_next(&mut self) -> Result<Option<Entry>> {
+        loop {
+            if let Some(entry) = self.page.next() {
+                self.taken += 1;
+                return Ok(Some(entry));
+            }
+            // Not twice the page: the old one goes before the new one is read.
+            self.page = Vec::new().into_iter();
+            point(Step::CompactionRead)?;
+            let Some(page) = self.pages.next().transpose()? else {
+                break;
+            };
+            self.page = page.entries.into_iter();
+        }
+        if self.taken != self.run.entry_count {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{}: the file holds {} entries, it held {} when it was written or opened",
+                    self.run.reader.path().display(),
+                    self.taken,
+                    self.run.entry_count
+                ),
+            )));
+        }
+        Ok(None)
+    }
+}
+
+impl Iterator for RunStream<'_> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let next = self.read_next().transpose();
+        self.done = !matches!(next, Some(Ok(_)));
+        next
+    }
 }
 
 #[cfg(test)]

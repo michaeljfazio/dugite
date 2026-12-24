@@ -7,9 +7,12 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use crate::error::Result;
 use crate::key::Key;
 use crate::value::Value;
 
+/// A key and its value, `None` for a tombstone.
+pub type Entry = (Key, Option<Value>);
 /// A sequence-numbered sorted entry list for merging.
 pub type MergeInput = (usize, Vec<(Key, Option<Value>)>);
 /// Collection of merge inputs.
@@ -47,6 +50,68 @@ impl Ord for HeapEntry {
 impl PartialOrd for HeapEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// The merge of sorted inputs as a sorted, deduplicated stream: what
+/// [`merge_entries`] returns, one entry at a time. One entry of each input is
+/// held, besides what the input itself holds.
+///
+/// After an error of an input the merge yields that error and then nothing.
+pub struct Merge<I> {
+    /// Oldest first. For duplicate keys, the newest value wins.
+    inputs: Vec<I>,
+    /// The next entry of each input that has one; `seq` is its index.
+    heap: BinaryHeap<HeapEntry>,
+    last_key: Option<Key>,
+    drop_tombstones: bool,
+}
+
+impl<I: Iterator<Item = Result<Entry>>> Merge<I> {
+    /// If `drop_tombstones` is true, tombstones are left out, see
+    /// [`merge_entries`].
+    pub fn new(oldest_first: Vec<I>, drop_tombstones: bool) -> Result<Self> {
+        let mut merge = Merge {
+            heap: BinaryHeap::with_capacity(oldest_first.len()),
+            inputs: oldest_first,
+            last_key: None,
+            drop_tombstones,
+        };
+        for seq in 0..merge.inputs.len() {
+            merge.advance(seq)?;
+        }
+        Ok(merge)
+    }
+
+    /// Take the next entry of the input `seq` into the heap.
+    fn advance(&mut self, seq: usize) -> Result<()> {
+        if let Some((key, value)) = self.inputs[seq].next().transpose()? {
+            self.heap.push(HeapEntry { key, value, seq });
+        }
+        Ok(())
+    }
+}
+
+impl<I: Iterator<Item = Result<Entry>>> Iterator for Merge<I> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(HeapEntry { key, value, seq }) = self.heap.pop() {
+            if let Err(e) = self.advance(seq) {
+                self.heap.clear();
+                return Some(Err(e));
+            }
+            // An older value of the key that was handled last.
+            if self.last_key.as_ref() == Some(&key) {
+                continue;
+            }
+            self.last_key = Some(key.clone());
+            if self.drop_tombstones && value.is_none() {
+                continue;
+            }
+            return Some(Ok((key, value)));
+        }
+        None
     }
 }
 

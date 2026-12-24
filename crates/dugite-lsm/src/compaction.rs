@@ -16,15 +16,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::fault::{point, Step};
-use crate::key::Key;
 use crate::level::Level;
-use crate::merge::merge_entries;
+use crate::merge::Merge;
 use crate::run::Run;
-use crate::value::Value;
-
-/// Merge input: sequence number and sorted entries.
-type MergeInput = Vec<(usize, Vec<(Key, Option<Value>)>)>;
 
 /// Check if any level needs compaction and return the level index if so.
 ///
@@ -68,6 +62,10 @@ pub struct Compaction {
 /// Merges all runs at `level_idx` into a single run, and places the result
 /// at `level_idx + 1`. If the target level is the last level and already has
 /// a run, that run is included in the merge (levelling behavior).
+///
+/// The inputs are read and the output is written page by page: what is held in
+/// memory is one page of each run, one of the output, and the output's index and
+/// bloom filter with 16 bytes for each input entry to build it from.
 ///
 /// Nothing of the tree is changed, whether this succeeds or fails; a failure
 /// can leave files of the new run, which the caller deletes. The consumed runs'
@@ -132,44 +130,40 @@ pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Com
         Vec::new()
     };
 
-    // Gather all entries from runs to merge (source runs have lower sequence numbers)
-    let mut merge_inputs: MergeInput = Vec::new();
-    let mut consumed_ids: Vec<u64> = Vec::new();
-
-    // Target level runs first (oldest, lowest sequence)
-    for (seq, &run_id) in target_run_ids.iter().enumerate() {
-        point(Step::CompactionRead)?;
-        merge_inputs.push((seq, run_of(run_id)?.scan_all()?));
-        consumed_ids.push(run_id);
-    }
-
-    // Source level runs (newer, higher sequence)
-    let base_seq = target_run_ids.len();
-    for (seq, &run_id) in source_run_ids.iter().enumerate() {
-        point(Step::CompactionRead)?;
-        merge_inputs.push((base_seq + seq, run_of(run_id)?.scan_all()?));
-        consumed_ids.push(run_id);
-    }
+    // Oldest first: the target level's runs, then the source level's.
+    let consumed_ids: Vec<u64> = target_run_ids
+        .iter()
+        .chain(&source_run_ids)
+        .copied()
+        .collect();
+    let inputs = consumed_ids
+        .iter()
+        .map(|&id| run_of(id))
+        .collect::<Result<Vec<_>>>()?;
+    // Duplicate keys and dropped tombstones only make it fewer.
+    let at_most = inputs.iter().map(|run| run.entry_count).sum();
 
     // Determine if we should drop tombstones (only at the last level with no
     // older data below)
     let drop_tombstones = is_last_level && include_target;
 
-    // Merge
-    let merged = merge_entries(merge_inputs, drop_tombstones);
+    let streams = inputs
+        .iter()
+        .map(|run| run.stream())
+        .collect::<Result<Vec<_>>>()?;
+    let mut merged = Merge::new(streams, drop_tombstones)?;
 
-    // Write merged run
-    let new_run = if merged.is_empty() {
-        // Nothing to write — compaction eliminated all entries
-        None
-    } else {
-        Some(Run::write(
+    // Write the merged run, if there is anything to write.
+    let new_run = match merged.next() {
+        None => None,
+        first => Some(Run::write_streaming(
             active_dir,
             new_id,
-            &merged,
+            first.into_iter().chain(merged),
+            at_most,
             page_size,
             bloom_bits_per_key,
-        )?)
+        )?),
     };
 
     // Update level structures
@@ -191,6 +185,10 @@ pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Com
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key::Key;
+    use crate::merge::merge_entries;
+    use crate::value::Value;
+    use proptest::prelude::*;
     use std::fs;
 
     #[test]
@@ -250,5 +248,82 @@ mod tests {
         let merged_run = done.new_run.unwrap();
         assert_eq!(merged_run.id, next_run_id);
         assert_eq!(merged_run.entry_count, 8); // 4 runs * 2 entries
+    }
+
+    type Entries = std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+    /// A sorted run: keys that other runs have too, tombstones, values from
+    /// nothing to several of the 256-byte pages. It can be empty.
+    fn arb_run() -> impl Strategy<Value = Entries> {
+        let key = prop::collection::vec(0..4u8, 0..4);
+        let value = prop_oneof![
+            4 => prop::collection::vec(any::<u8>(), 0..60).prop_map(Some),
+            1 => prop::collection::vec(any::<u8>(), 230..900).prop_map(Some),
+            3 => Just(None),
+        ];
+        prop::collection::btree_map(key, value, 0..60)
+    }
+
+    fn files(dir: &Path, id: u64) -> [Vec<u8>; 3] {
+        use crate::run::{run_bloom_path, run_data_path, run_index_path};
+        [run_data_path, run_bloom_path, run_index_path].map(|path| fs::read(path(dir, id)).unwrap())
+    }
+
+    proptest! {
+        /// The run of a compaction is, byte for byte in all three files, the one
+        /// that comes of reading the inputs whole, merging them in memory with
+        /// `merge_entries` and writing the result, as compactions did before.
+        #[test]
+        fn a_streamed_merge_writes_the_files_of_a_merge_in_memory(
+            source in prop::collection::vec(arb_run(), 1..5),
+            target in prop::option::of(arb_run()),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (page_size, bits) = (256, 10);
+            let mut levels = vec![Level::new(0), Level::new(1)];
+            let mut runs = HashMap::new();
+            let of_level = |n: usize| move |run| (n, run);
+            let all = target.iter().map(of_level(1)).chain(source.iter().map(of_level(0)));
+            for (id, (level, entries)) in (0u64..).zip(all) {
+                let entries: Vec<_> = entries
+                    .iter()
+                    .map(|(k, v)| (Key::new(k.clone()), v.clone().map(Value::new)))
+                    .collect();
+                let run = Run::write(dir.path(), id, &entries, page_size, bits).unwrap();
+                levels[level].add_run(id);
+                runs.insert(id, Arc::new(run));
+            }
+
+            let in_memory = (0..runs.len())
+                .map(|id| (id, runs[&(id as u64)].scan_all().unwrap()))
+                .collect();
+            let expected = merge_entries(in_memory, target.is_some());
+
+            let params = CompactParams {
+                active_dir: dir.path(),
+                levels: &levels,
+                runs: &runs,
+                new_id: 100,
+                page_size,
+                bloom_bits_per_key: bits,
+                // The target's run is always merged, however large it is.
+                size_ratio: 1000,
+            };
+            let done = compact_level(&params, 0).unwrap();
+            // A target run of any size against an empty source is moved down.
+            let moved = target.as_ref().is_some_and(|t| !t.is_empty())
+                && source.iter().all(|run| run.is_empty());
+            prop_assume!(!moved);
+            prop_assert_eq!(done.consumed.len(), runs.len());
+            prop_assert_eq!(done.new_run.is_some(), !expected.is_empty());
+            if let Some(run) = done.new_run {
+                let old = Run::write(dir.path(), 200, &expected, page_size, bits).unwrap();
+                prop_assert_eq!(files(dir.path(), 100), files(dir.path(), 200));
+                prop_assert_eq!(run.entry_count, old.entry_count);
+                prop_assert_eq!(run.page_count, old.page_count);
+            } else {
+                prop_assert!(!crate::run::run_data_path(dir.path(), 100).exists());
+            }
+        }
     }
 }

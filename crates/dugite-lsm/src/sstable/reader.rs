@@ -70,45 +70,21 @@ impl SsTableReader {
 
     /// Read all pages from the SSTable file sequentially.
     ///
+    /// This holds the whole file in memory: see [`SsTableReader::pages`].
+    pub fn read_all_pages(&self) -> Result<Vec<Page>> {
+        self.pages()?.collect()
+    }
+
+    /// The pages of the SSTable file, in order, each read when it is asked for.
+    ///
     /// Handles variable-size pages by reading headers to determine each
     /// page's actual size.
-    pub fn read_all_pages(&self) -> Result<Vec<Page>> {
-        let file_len = self.file.metadata()?.len();
-        let mut pages = Vec::new();
-        let mut offset = 0u64;
-
-        while offset < file_len {
-            // Read minimum page_size
-            let remaining = (file_len - offset) as usize;
-            let read_size = remaining.min(self.page_size);
-            let mut buf = vec![0u8; read_size];
-            read_exact_at(&self.file, &mut buf, offset)?;
-
-            if buf.len() < PAGE_HEADER_SIZE {
-                break; // Not enough data for a page header
-            }
-
-            // Check data_end for jumbo page detection
-            let data_end = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]) as usize;
-
-            if data_end > buf.len() {
-                // Jumbo page — read additional data
-                let additional = data_end - buf.len();
-                let mut extra = vec![0u8; additional];
-                read_exact_at(&self.file, &mut extra, offset + buf.len() as u64)?;
-                buf.extend_from_slice(&extra);
-            }
-
-            pages.push(Page::decode(&buf)?);
-            crate::timing::moved(buf.len());
-
-            // Advance to next page boundary (rounded up to page_size alignment)
-            let actual_size = buf.len().max(self.page_size);
-            let aligned_size = actual_size.div_ceil(self.page_size) * self.page_size;
-            offset += aligned_size as u64;
-        }
-
-        Ok(pages)
+    pub fn pages(&self) -> Result<Pages<'_>> {
+        Ok(Pages {
+            reader: self,
+            file_len: self.file.metadata()?.len(),
+            offset: 0,
+        })
     }
 
     /// Record another path of the file this reader has open.
@@ -119,6 +95,59 @@ impl SsTableReader {
     /// Get the path to the data file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// See [`SsTableReader::pages`].
+pub struct Pages<'a> {
+    reader: &'a SsTableReader,
+    file_len: u64,
+    /// Where the next page starts.
+    offset: u64,
+}
+
+impl Pages<'_> {
+    fn read_next(&mut self) -> Result<Option<Page>> {
+        let SsTableReader {
+            file, page_size, ..
+        } = self.reader;
+        if self.offset >= self.file_len {
+            return Ok(None);
+        }
+        // Read minimum page_size
+        let remaining = (self.file_len - self.offset) as usize;
+        let mut buf = vec![0u8; remaining.min(*page_size)];
+        read_exact_at(file, &mut buf, self.offset)?;
+
+        if buf.len() < PAGE_HEADER_SIZE {
+            return Ok(None); // Not enough data for a page header
+        }
+
+        // Check data_end for jumbo page detection
+        let data_end = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]) as usize;
+
+        if data_end > buf.len() {
+            // Jumbo page — read additional data
+            let mut extra = vec![0u8; data_end - buf.len()];
+            read_exact_at(file, &mut extra, self.offset + buf.len() as u64)?;
+            buf.extend_from_slice(&extra);
+        }
+
+        let page = Page::decode(&buf)?;
+        crate::timing::moved(buf.len());
+
+        // Advance to next page boundary (rounded up to page_size alignment)
+        let actual_size = buf.len().max(*page_size);
+        self.offset += (actual_size.div_ceil(*page_size) * page_size) as u64;
+        Ok(Some(page))
+    }
+}
+
+impl Iterator for Pages<'_> {
+    type Item = Result<Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.read_next().transpose()
     }
 }
 
