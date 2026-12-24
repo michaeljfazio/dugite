@@ -19,11 +19,9 @@
 //!
 //! # The three `drep`/`committee-*-key` input forms
 //!
-//! `--*-file FILEPATH` accepts a dugite-cli text-envelope JSON (the common
-//! case: `governance drep key-gen` / `governance committee key-gen-cold` /
-//! `key-gen-hot` output), OR a file whose entire trimmed content is a raw
-//! hex or Bech32 verification key — cardano-cli's own `--help` documents all
-//! three ("Input hex/bech32/text envelope ... file").
+//! `--*-file FILEPATH` takes a text envelope. cardano-cli's `--help` also promises a file with the
+//! key in hex or Bech32 ("Input hex/bech32/text envelope ... file"), but cardano-cli 11.7.0.0
+//! refuses every such file, and so does dugite-cli: hex does not tell what the key is for.
 //!
 //! `--*-hex HEX` takes the RAW verification-key bytes (32 plain, or 64
 //! extended = pubkey || chain-code) — NOT the already-hashed key hash and
@@ -181,26 +179,6 @@ fn resolve_hex(hex_str: &str) -> Result<[u8; 32]> {
     Ok(bytes[..32].try_into()?)
 }
 
-/// Resolve `--*-file`: a text-envelope JSON, or a raw hex/bech32 string as
-/// the file's entire trimmed content.
-fn resolve_file(path: &Path, kind: &KeyKind) -> Result<[u8; 32]> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
-    let trimmed = content.trim();
-    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-        return kind.read(path);
-    }
-    let looks_hex = !trimmed.is_empty()
-        && trimmed.len().is_multiple_of(2)
-        && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-    let key = if looks_hex {
-        resolve_hex(trimmed)
-    } else {
-        kind.parse(trimmed)
-    };
-    key.with_context(|| path.display().to_string())
-}
-
 /// Resolve the exactly-one-of-three selector shared by `drep` /
 /// `committee-hot-key` / `committee-cold-key`.
 #[allow(clippy::too_many_arguments)]
@@ -212,7 +190,12 @@ fn resolve_vkey_hash(
     flag_prefix: &str,
 ) -> Result<Hash28> {
     let key = if let Some(p) = file {
-        resolve_file(p, kind)?
+        kind.read(p).with_context(|| {
+            format!(
+                "--{flag_prefix}-file takes a text envelope; a key as text goes with \
+                 --{flag_prefix}-bech32 or --{flag_prefix}-hex"
+            )
+        })?
     } else if let Some(h) = hex {
         resolve_hex(h)?
     } else if let Some(b) = bech32_str {

@@ -101,6 +101,9 @@ fn no_error_repeats_a_key_file() {
     // cardano-cli signed it, see `key_types.rs`.
     let tx = "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a0f5f6";
     write("TX", "Tx ConwayEra", tx);
+    // `SUB` of `key_types.rs`: `sub-transaction witness` reads it before the key, as cardano-cli.
+    let sub = "83a200d90102818258203333333333333333333333333333333333333333333333333333333333333333000180a0f6";
+    write("SUB", "Unwitnessed SubTx DijkstraEra", sub);
     let cold = &recorded["keys"]["StakePoolVerificationKey_ed25519"];
     let counter = format!("8207{}", cold.as_str().unwrap());
     write("CTR", "NodeOperationalCertificateIssueCounter", &counter);
@@ -122,5 +125,5 @@ fn no_error_repeats_a_key_file() {
         };
         runs += check(dir.path(), args, kind);
     }
-    assert_eq!(runs, (42 + 8) * 11);
+    assert_eq!(runs, (47 + 8) * 11);
 }

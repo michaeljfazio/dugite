@@ -366,6 +366,7 @@ pub(crate) fn read_key_or_text(
         parse_key(&content, accepted)
     } else {
         text.parse(&content)
+            .context("the file has no key as text that this option takes")
     };
     key.with_context(|| path.display().to_string())
 }

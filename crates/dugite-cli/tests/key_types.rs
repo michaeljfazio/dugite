@@ -2,7 +2,7 @@
 //! did with the same files: `fixtures/key_types/cardano-cli-11.7.json`.
 //!
 //! In the arguments `KEY` is the file under test, `OUT` the output file, `CTR` an issue counter of
-//! the cold key, `TX` a transaction that nobody has signed; a key type stands for the file with a key of that type.
+//! the cold key, `TX` a transaction that nobody has signed, `SUB` such a sub-transaction; a key type stands for the file with a key of that type.
 //!
 //! `texts` are keys without an envelope: in bech32, named by their prefix, and in hex.
 
@@ -14,17 +14,25 @@ use std::process::Command;
 const TX: &str =
     "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a0f5f6";
 
+/// The sub-transaction of `cardano-cli dijkstra sub-transaction build-raw` with one input.
+const SUB: &str =
+    "83a200d90102818258203333333333333333333333333333333333333333333333333333333333333333000180a0f6";
+
+/// Commands that sign, or derive the public key of a signing key.
+const SIGNS: [&str; 6] = [
+    "key verification-key",
+    "issue-op-cert cold",
+    "transaction sign",
+    "transaction witness",
+    "sub-transaction sign",
+    "sub-transaction witness",
+];
+
 /// Keys that cardano-cli can sign with, or derive the public key of, and dugite-cli cannot; and
 /// Byron keys, of which cardano-cli makes a Byron address.
 fn unsupported(command: &str, kind: &str) -> bool {
-    let signs = [
-        "key verification-key",
-        "issue-op-cert cold",
-        "transaction sign",
-        "transaction witness",
-    ];
     let byron_address = command.starts_with("address ") && kind.contains("Byron");
-    let signature = signs.contains(&command)
+    let signature = SIGNS.contains(&command)
         && ["Extended", "Byron", "Kes", "Vrf"]
             .iter()
             .any(|part| kind.contains(part));
@@ -34,16 +42,9 @@ fn unsupported(command: &str, kind: &str) -> bool {
     byron_address || (signature && !derived)
 }
 
-/// The same for a file with the key as text. The help of `cip-format` says that its files may have
-/// that; dugite-cli takes them, and cardano-cli 11.7.0.0 refuses them.
-fn text_differs(command: &str, name: &str) -> bool {
-    let signs = [
-        "key verification-key",
-        "transaction sign",
-        "transaction witness",
-    ];
-    let extended_signing_key = ["addr_xsk", "stake_xsk", "pool_xsk"].contains(&name);
-    command.starts_with("cip-129") || (signs.contains(&command) && extended_signing_key)
+/// The same for a file with the key as text: an extended signing key, which cardano-cli takes.
+fn unsupported_text(command: &str, name: &str) -> bool {
+    SIGNS.contains(&command) && ["addr_xsk", "stake_xsk", "pool_xsk"].contains(&name)
 }
 
 /// The output is a different one for a reason that has nothing to do with the key.
@@ -56,8 +57,15 @@ fn envelope(kind: &str, cbor_hex: &str) -> String {
     serde_json::json!({"type": kind, "description": "", "cborHex": cbor_hex}).to_string()
 }
 
-/// What the command printed, or the CBOR that it wrote. `None` if it refused the key.
-fn run(dir: &Path, args: &str, kind: &str, certificate: Option<&str>) -> Option<String> {
+/// What the command printed, or the CBOR that it wrote. `None` if it refused the key, for the
+/// `reason`, which is part of the message.
+fn run(
+    dir: &Path,
+    args: &str,
+    kind: &str,
+    certificate: Option<&str>,
+    reason: &str,
+) -> Option<String> {
     let out = dir.join("OUT");
     let _ = std::fs::remove_file(&out);
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
@@ -70,15 +78,11 @@ fn run(dir: &Path, args: &str, kind: &str, certificate: Option<&str>) -> Option<
         .unwrap();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = match kind.contains("Key") {
-            true => stderr.contains("TextEnvelope type error"),
-            // The file is named, and nothing of the key is in the message.
-            false => stderr.contains(kind) && !stderr.contains(&secret(dir, kind)),
-        };
         assert!(
-            reason,
-            "{args} with {kind}: refused for another reason: {stderr}"
+            stderr.contains(reason),
+            "{args} with {kind}: refused, but not for \"{reason}\": {stderr}"
         );
+        assert_no_key(dir, kind, &stderr);
         assert!(!out.exists(), "{args} with {kind} wrote a file");
         return None;
     }
@@ -101,10 +105,22 @@ fn run(dir: &Path, args: &str, kind: &str, certificate: Option<&str>) -> Option<
     })
 }
 
-/// The end of a key as text.
-fn secret(dir: &Path, name: &str) -> String {
+/// No 12 characters of the key are in the message. The prefix may be.
+fn assert_no_key(dir: &Path, name: &str, message: &str) {
     let text = std::fs::read_to_string(dir.join(name)).unwrap();
-    text[text.len() - 20..].to_owned()
+    let key = match serde_json::from_str::<Value>(&text) {
+        Ok(envelope) if envelope.is_object() => envelope["cborHex"].as_str().unwrap().to_owned(),
+        _ if name.starts_with("hex-") => text,
+        // bech32: the last 1 ends the prefix
+        _ => text.rsplit('1').next().unwrap().to_owned(),
+    };
+    assert!(key.len() > 50, "{name}");
+    for start in 0..=key.len() - 12 {
+        assert!(
+            !message.contains(&key[start..start + 12]),
+            "{name}: the message has a part of the key"
+        );
+    }
 }
 
 #[test]
@@ -114,7 +130,7 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
     let keys = recorded["keys"].as_object().unwrap();
     let commands = recorded["commands"].as_array().unwrap();
     let texts = recorded["texts"].as_object().unwrap();
-    assert_eq!((keys.len(), texts.len(), commands.len()), (44, 30, 42));
+    assert_eq!((keys.len(), texts.len(), commands.len()), (44, 30, 47));
 
     let dir = tempfile::tempdir().unwrap();
     for (kind, cbor_hex) in keys {
@@ -134,6 +150,8 @@ fn every_option_takes_the_key_types_of_cardano_cli_and_no_other() {
     )
     .unwrap();
     std::fs::write(dir.path().join("TX"), envelope("Tx ConwayEra", TX)).unwrap();
+    let sub = envelope("Unwitnessed SubTx DijkstraEra", SUB);
+    std::fs::write(dir.path().join("SUB"), sub).unwrap();
 
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let threads: Vec<_> = commands
@@ -165,16 +183,31 @@ fn compare(dir: &Path, keys: &Map, texts: &Map, command: &Value) -> Vec<String> 
     let counter = std::fs::read(dir.join("CTR")).unwrap();
     let mut wrong = Vec::new();
     for kind in keys.keys().chain(texts.keys()) {
-        if texts.contains_key(kind) && text_differs(name, kind) {
-            continue;
-        }
         std::fs::write(own_dir.path().join("CTR"), &counter).unwrap();
-        let ours = run(own_dir.path(), args, kind, command["certificate"].as_str());
+        let reason = if name.starts_with("sub-transaction")
+            && kind == "PaymentSigningKeyByron_ed25519_bip32"
+        {
+            "Byron (bootstrap) witnesses are not supported"
+        } else if keys.contains_key(kind) {
+            "TextEnvelope type error"
+        } else if accepted_texts.is_empty() {
+            "not a key envelope"
+        } else {
+            "the file has no key as text that this option takes"
+        };
+        let certificate = command["certificate"].as_str();
+        let ours = run(own_dir.path(), args, kind, certificate, reason);
         let theirs = accepted
             .get(kind)
             .or_else(|| accepted_texts.get(kind))
-            .filter(|_| !unsupported(name, kind))
             .map(|output| output.as_str().unwrap().to_owned());
+        // What dugite-cli refuses and cardano-cli takes
+        let theirs = if texts.contains_key(kind) && unsupported_text(name, kind) {
+            assert!(theirs.is_some() || name == "issue-op-cert cold", "{name}");
+            None
+        } else {
+            theirs.filter(|_| !unsupported(name, kind))
+        };
         let same = if output_differs(name) {
             ours.is_some() == theirs.is_some()
         } else {
