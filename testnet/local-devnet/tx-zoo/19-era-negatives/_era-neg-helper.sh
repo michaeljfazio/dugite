@@ -26,8 +26,9 @@
 #            delegation certificates are no longer supported") BEFORE ever
 #            opening a socket — confirmed empirically against cardano-cli
 #            11.0.0.0. So submission for 19e/19f goes through `dugite-cli
-#            transaction submit`, which forwards cborHex to the node
-#            untouched (same precedent as 08-negative/08f-double-spend.sh).
+#            transaction submit`, which does not read the body and forwards
+#            it to the node untouched (same precedent as
+#            08-negative/08f-double-spend.sh).
 set -euo pipefail
 
 ERA_NEG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -110,7 +111,9 @@ era_neg_submit_cli() {
 # era_neg_submit_dugite <signed-file> <socket>
 #
 # Same contract as era_neg_submit_cli, but via dugite-cli (raw-forwarding —
-# no client-side ledger-decoder refusal). Used by 19e/19f, and also usable
+# no client-side ledger-decoder refusal), and it returns
+#   3  the node was not asked, or did not refuse: FAIL
+# Used by 19e/19f, and also usable
 # against $LD_CARDANO_BP_SOCK: dugite-cli speaks the standard N2C wire
 # protocol regardless of which implementation is listening on the far end.
 era_neg_submit_dugite() {
@@ -128,6 +131,10 @@ era_neg_submit_dugite() {
     if [ "$rc" -eq 0 ]; then
         printf 'ACCEPTED %s\n' "$short"
         return 1
+    fi
+    if ! zoo_node_refused "$out"; then
+        printf 'NOT-REFUSED-BY-THE-NODE %s\n' "$short"
+        return 3
     fi
     printf 'REJECTED %s\n' "$short"
     return 0
@@ -224,7 +231,7 @@ era_neg_conway_stake_reg_base() {
 # `expect_cert_rejection` and 08f-double-spend.sh's REASON variable): record
 # the observed text rather than pretending both implementations must answer
 # identically. PASS iff BOTH observers reject (any reason); FAIL if EITHER
-# accepts; ENV-SKIP if BOTH sockets are absent.
+# accepts, or was not the one that refused; ENV-SKIP if BOTH sockets are absent.
 era_neg_assert_rejected_both() {
     local name="$1" signed="$2" txid="${3:-}" submit_fn="${4:-era_neg_submit_cli}"
     local dugite_line cbp_line dugite_rc cbp_rc
@@ -241,6 +248,12 @@ era_neg_assert_rejected_both() {
 
     if [ "$dugite_rc" -eq 1 ] || [ "$cbp_rc" -eq 1 ]; then
         zoo_fail "$name: accepted where rejection was expected — $detail"
+        zoo_record "$name" FAIL "$txid" "$detail"
+        return 1
+    fi
+
+    if [ "$dugite_rc" -eq 3 ] || [ "$cbp_rc" -eq 3 ]; then
+        zoo_fail "$name: not refused by the node — $detail"
         zoo_record "$name" FAIL "$txid" "$detail"
         return 1
     fi

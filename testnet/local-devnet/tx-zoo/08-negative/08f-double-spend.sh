@@ -36,7 +36,9 @@
 # So: build-raw a normal single-input body, splice the duplicate into the body
 # CBOR (lib/tx-cbor-tool.py), sign the modified body with the vendored Ed25519
 # signer (lib/ed25519_pure.py), and submit the raw bytes through
-# `dugite-cli transaction submit`, which hands cborHex to the node untouched.
+# `dugite-cli transaction submit`, which reads the parts of the transaction and
+# the signatures but not the body, and hands a transaction of four parts to the
+# node untouched. A refusal by dugite-cli itself is a FAIL: it tests no node.
 #
 # The signer is proven, in-line, before it is trusted: the same body is signed
 # with cardano-cli AND with the vendored signer and the two are byte-compared
@@ -128,6 +130,11 @@ SUBMIT_SHORT=$(printf '%s' "$SUBMIT_OUT" | head -c 200 | tr '\n' ' ')
 
 if [ "$SUBMIT_RC" -eq 0 ]; then
     zoo_record "$NAME" FAIL "$TXID" "duplicate-input tx ACCEPTED at PV>=9 (must be rejected): ${SUBMIT_SHORT}"
+    exit 0
+fi
+
+if ! zoo_node_refused "$SUBMIT_OUT"; then
+    zoo_record "$NAME" FAIL "$TXID" "not refused by the node: ${SUBMIT_SHORT}"
     exit 0
 fi
 
