@@ -296,7 +296,7 @@ impl Default for GsmConfig {
             max_caught_up_age_secs: 1200,       // 20 minutes
             min_caught_up_dwell_secs: 1200,     // 20 minutes
             anti_thundering_herd_max_secs: 300, // up to 5 minutes jitter
-            gdd_rate_limit_ms: 1000,            // 1 GDD tick per second
+            gdd_rate_limit_ms: 1000,            // Haskell `defaultGDDRateLimit`
             security_param_k: 2160,             // mainnet default
             marker_path: PathBuf::from("caught_up.marker"),
             loe_and_gdd_enabled: true,
@@ -1023,11 +1023,56 @@ impl Governor {
     }
 }
 
+/// When the governor runs next. Haskell's watcher waits for a change of a peer's
+/// state, runs at once, and then waits out the rate limit, counted from the start of
+/// the run (`runWatcher`, `Util/STM.hs` L132-152; `Genesis/Governor.hs` L175-188).
+/// So the first change after a quiet time is served at once, and those that come
+/// within the limit are served together at its end.
+///
+/// `SyncStatus` asks for a run as well, about once a second, which Haskell has not:
+/// it moves the published fragment on with the immutable tip, and it finds what a
+/// dropped event did not tell. Such a run does not hold up the next change, or
+/// a peer that connects for less than a second would always come too early.
+struct Schedule {
+    limit: Duration,
+    /// The start of the last run, and of the last one that served a change.
+    last: tokio::time::Instant,
+    last_for_change: tokio::time::Instant,
+    /// A peer's state has changed since the last run.
+    changed: bool,
+    /// A `SyncStatus` or an objection has come since the last run.
+    refresh: bool,
+}
+
+impl Schedule {
+    /// `None`: nothing has come since the last run.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        if self.changed {
+            Some(self.last_for_change + self.limit)
+        } else if self.refresh {
+            Some(self.last + self.limit)
+        } else {
+            None
+        }
+    }
+
+    /// A run that began at `started` is done. `again`: it disconnected a peer.
+    fn ran(&mut self, started: tokio::time::Instant, for_change: bool, again: bool) {
+        self.last = started;
+        // The disconnected peer is a change, and the run for it waits out the limit too.
+        if for_change || again {
+            self.last_for_change = started;
+        }
+        self.changed = again;
+        self.refresh = false;
+    }
+}
+
 /// Run the GSM actor as a background task.
 ///
 /// Owns the `GenesisStateMachine` and processes events from the sync
-/// pipeline. On a rate-limited cadence (Haskell `defaultGDDRateLimit` 1 s,
-/// re-armed only when per-peer state changed — the `gddWatcher` fingerprint)
+/// pipeline. When a peer's state changes, at most once per rate limit (Haskell
+/// `defaultGDDRateLimit` 1 s; the timing is in `Schedule`),
 /// and at every change of state it recomputes the LoE fragment
 /// (`sharedCandidatePrefix`) and the GDD verdicts (`densityDisconnect`),
 /// publishes the LoE to chain selection via `loe_out`, and emits
@@ -1064,7 +1109,7 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
     snapshot_tx: watch::Sender<GsmSnapshot>,
     action_tx: mpsc::Sender<GddAction>,
 ) {
-    let gdd_interval_ms = config.gdd_rate_limit_ms;
+    let limit = Duration::from_millis(config.gdd_rate_limit_ms);
     let mut governor = Governor {
         k: config.security_param_k,
         registry: registry.clone(),
@@ -1092,7 +1137,8 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
     };
 
     // The initial state's LoE, then the state, then the re-trigger.
-    let Ok(mut dirty) = governor.run(&mut gsm).await else {
+    let started = tokio::time::Instant::now();
+    let Ok(again) = governor.run(&mut gsm).await else {
         return;
     };
     publish(&gsm);
@@ -1100,19 +1146,16 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
         reselect.request();
     }
 
-    let mut gdd_interval = tokio::time::interval(Duration::from_millis(gdd_interval_ms));
-    // Don't compensate for missed ticks — just skip them.
-    gdd_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    // `dirty`: an event has come since the last evaluation. This is wider than
-    // Haskell's gddWatcher fingerprint (per-peer csLatestSlot and csIdling):
-    // `SyncStatus` comes every second, so the governor runs about once a second
-    // whether or not a peer changed. That also moves the published fragment on
-    // with the immutable tip, which Haskell reads when it uses the LoE
-    // (`sanitizeLoEFrag`). The re-trigger has its own gate, the head of the
-    // fragment.
+    let mut schedule = Schedule {
+        limit,
+        last: started,
+        last_for_change: started,
+        changed: again,
+        refresh: false,
+    };
 
     loop {
+        let due = schedule.due();
         tokio::select! {
             event = event_rx.recv() => {
                 let Some(event) = event else {
@@ -1120,8 +1163,6 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
                     info!("GSM actor: event channel closed, shutting down");
                     break;
                 };
-
-                dirty = true;
 
                 match event {
                     GsmEvent::PeerRegistered { .. }
@@ -1133,6 +1174,7 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
                         // Pure wakeup hints — the lossless truth lives in the
                         // per-peer registry written synchronously by the
                         // ChainSync tasks.
+                        schedule.changed = true;
                     }
                     GsmEvent::SyncStatus {
                         active_blp_count,
@@ -1140,6 +1182,7 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
                         selection_hash,
                         tip_age_secs,
                     } => {
+                        schedule.refresh = true;
                         let selection = SelectionTip {
                             block_no: selection_block_no,
                             hash: selection_hash,
@@ -1156,10 +1199,11 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
                             tip_age_secs,
                             caught_up,
                         ) {
+                            let started = tokio::time::Instant::now();
                             let Ok(again) = governor.run(&mut gsm).await else {
                                 return;
                             };
-                            dirty = again;
+                            schedule.ran(started, true, again);
                             publish(&gsm);
                             if triggers && state == GenesisSyncState::CaughtUp {
                                 reselect.request();
@@ -1178,25 +1222,25 @@ pub async fn run_gsm_actor<S: CandidateOverSelection>(
 
                     GsmEvent::ObjectionRaised { peer, lo, hi } => {
                         debug!(%peer, ?lo, ?hi, "GSM: CSJ objection raised");
+                        schedule.refresh = true;
                         gsm.raise_objection(peer);
                     }
 
                     GsmEvent::ObjectionResolved { peer, outcome } => {
                         debug!(%peer, ?outcome, "GSM: CSJ objection resolved");
+                        schedule.refresh = true;
                         gsm.resolve_objection(&peer, outcome);
                     }
                 }
             }
 
-            _ = gdd_interval.tick() => {
-                // Nothing has come since the last evaluation.
-                if !dirty {
-                    continue;
-                }
+            _ = tokio::time::sleep_until(due.unwrap_or(schedule.last)), if due.is_some() => {
+                let for_change = schedule.changed;
+                let started = tokio::time::Instant::now();
                 let Ok(again) = governor.run(&mut gsm).await else {
                     return;
                 };
-                dirty = again;
+                schedule.ran(started, for_change, again);
                 publish(&gsm);
             }
         }
@@ -1810,6 +1854,29 @@ mod tests {
         loe_and_gdd_enabled: bool,
         marker_there: bool,
     ) -> ActorHarness {
+        // A short rate limit, and an empty database.
+        spawn_actor_on(
+            genesis_mode,
+            min_blp,
+            k,
+            loe_and_gdd_enabled,
+            marker_there,
+            20,
+            0,
+        )
+    }
+
+    /// `blocks`: our selection is the blocks 1 to `blocks`, each at the slot of its
+    /// number and with the hash `h(number)`. None of them is immutable.
+    fn spawn_actor_on(
+        genesis_mode: bool,
+        min_blp: usize,
+        k: u64,
+        loe_and_gdd_enabled: bool,
+        marker_there: bool,
+        gdd_rate_limit_ms: u64,
+        blocks: u8,
+    ) -> ActorHarness {
         let tmp = tempfile::tempdir().expect("tempdir");
         let marker = tmp.path().join("caught_up.marker");
         if marker_there {
@@ -1820,15 +1887,26 @@ mod tests {
             max_caught_up_age_secs: 600,
             min_caught_up_dwell_secs: 0,
             anti_thundering_herd_max_secs: 0,
-            gdd_rate_limit_ms: 20, // fast ticks for tests
+            gdd_rate_limit_ms,
             security_param_k: k,
             marker_path: marker,
             loe_and_gdd_enabled,
         };
         let registry = PeerStateRegistry::new();
-        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(
-            dugite_storage::ChainDB::open(tmp.path()).expect("chaindb"),
-        ));
+        let mut db = dugite_storage::ChainDB::open(tmp.path()).expect("chaindb");
+        for n in 1..=blocks {
+            use dugite_primitives::hash::Hash32;
+            use dugite_primitives::time::{BlockNo, SlotNo};
+            db.add_block(
+                Hash32::from_bytes(h(n)),
+                SlotNo(u64::from(n)),
+                BlockNo(u64::from(n)),
+                Hash32::from_bytes(h(n - 1)),
+                b"block".to_vec(),
+            )
+            .expect("add a block");
+        }
+        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
         let params = dugite_consensus::EraParams {
             epoch_size: 1_000,
             slot_length_ms: 1_000,
@@ -2055,7 +2133,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_actor_presyncing_publishes_empty_fragment() {
         let h = spawn_actor(true, 5, 10);
-        // Nudge an event so a (dirty) tick fires.
+        // Nudge an event so the governor runs.
         h.event_tx
             .send(GsmEvent::PeerActive { addr: taddr(1) })
             .await
@@ -2331,6 +2409,135 @@ mod tests {
             Some((5, h2(0xbb)))
         );
         assert!(h.reselect.take(), "another block at the same slot");
+    }
+
+    /// In Syncing with a rate limit of a second, and no peer for three seconds. The
+    /// node's status comes each second all the while, the last one 100 ms ago.
+    async fn three_seconds_without_a_peer() -> ActorHarness {
+        let harness = spawn_actor_on(true, 1, 10, true, false, 1_000, 5);
+        drive_to_syncing(&harness).await;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            harness
+                .event_tx
+                .send(GsmEvent::SyncStatus {
+                    active_blp_count: 5,
+                    selection_block_no: 5,
+                    selection_hash: Some(h(5)),
+                    tip_age_secs: 9_999,
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(harness.loe.load().fragment_tip(), None, "no peer");
+        assert!(!harness.reselect.take());
+        harness
+    }
+
+    /// A peer whose intersection is our tip, as its ChainSync client registers it.
+    async fn connect_at_our_tip(harness: &ActorHarness) -> Arc<PeerChainState> {
+        let peer = harness
+            .registry
+            .register(taddr(1), FragAnchor::Point(5, h(5)));
+        harness
+            .event_tx
+            .send(GsmEvent::PeerRegistered {
+                addr: taddr(1),
+                intersection_slot: 5,
+                tip_slot: 5,
+            })
+            .await
+            .unwrap();
+        peer
+    }
+
+    /// The watcher waits for a change and acts on it at once (`runWatcher`,
+    /// `Util/STM.hs` L132-152), then waits out the rate limit
+    /// (`Genesis/Governor.hs` L185-188). So a peer that stays for 200 ms still lets us
+    /// select what we have stored of its chain.
+    ///
+    /// Before: the governor ran on a fixed tick, and such a peer was gone again
+    /// before the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_stays_for_less_than_the_rate_limit_moves_the_loe() {
+        let harness = three_seconds_without_a_peer().await;
+        connect_at_our_tip(&harness).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let head = || harness.loe.load().fragment_tip().map(|p| (p.slot, p.hash));
+        assert_eq!(head(), Some((5, h(5))), "the governor ran at once");
+        assert!(harness.reselect.take());
+
+        tokio::time::sleep(Duration::from_millis(190)).await;
+        harness.registry.deregister(&taddr(1));
+        harness
+            .event_tx
+            .send(GsmEvent::PeerDisconnected { addr: taddr(1) })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(head(), Some((5, h(5))), "within the rate limit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(head(), None, "the peer has gone");
+    }
+
+    /// Changes that come within the rate limit are served together, by one run at its
+    /// end, and without a change there is no further run.
+    #[tokio::test(start_paused = true)]
+    async fn many_changes_within_the_rate_limit_give_one_further_run() {
+        let harness = three_seconds_without_a_peer().await;
+        let mut published = harness.loe.load_full();
+        let peer = connect_at_our_tip(&harness).await;
+        let mut runs = Vec::new();
+        for ms in 0..3_000u64 {
+            if ms < 900 && ms % 50 == 10 {
+                peer.on_header_arrival(6 + ms / 50);
+                harness
+                    .event_tx
+                    .send(GsmEvent::PeerTipUpdated {
+                        addr: taddr(1),
+                        tip_slot: 6 + ms / 50,
+                    })
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            // Each run publishes a new value.
+            let now = harness.loe.load_full();
+            if !Arc::ptr_eq(&published, &now) {
+                runs.push(ms);
+                published = now;
+            }
+        }
+        assert_eq!(runs.len(), 2, "runs at {runs:?} ms");
+        assert!(runs[0] < 10, "the first change at once: {runs:?} ms");
+        assert!(
+            (990..=1_010).contains(&(runs[1] - runs[0])),
+            "the others at the end of the limit: {runs:?} ms"
+        );
+    }
+
+    /// A run for the node's status that disconnected a peer calls for another one, which
+    /// waits out the limit like any other (`threadDelay`, `Genesis/Governor.hs` L188).
+    #[tokio::test(start_paused = true)]
+    async fn the_run_after_a_disconnection_waits_out_the_rate_limit() {
+        let limit = Duration::from_secs(1);
+        let start = tokio::time::Instant::now();
+        let mut schedule = Schedule {
+            limit,
+            last: start,
+            last_for_change: start,
+            changed: false,
+            refresh: true,
+        };
+        let status_run = start + 5 * limit;
+        schedule.ran(status_run, false, true);
+        assert_eq!(schedule.due(), Some(status_run + limit));
+        // One that disconnected nobody does not hold up the next change.
+        schedule.ran(status_run + limit, false, false);
+        assert_eq!(schedule.due(), None);
+        schedule.changed = true;
+        assert_eq!(schedule.due(), Some(status_run + limit));
     }
 
     /// `GSM.PreSyncing -> pure ()` (L171): nothing is re-triggered, on the way
