@@ -1295,6 +1295,102 @@ async fn a_peer_that_runs_only_chainsync_is_given_97_seconds() {
     );
 }
 
+/// A chain with one block, in slot 5 and with a hash of zeros.
+struct OneBlock;
+
+impl BlockProvider for OneBlock {
+    fn get_block(&self, _: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
+    fn has_block(&self, _: &[u8; 32]) -> bool {
+        true
+    }
+    fn get_tip(&self) -> TipInfo {
+        NoBlocks.get_tip()
+    }
+    fn canonical_point_slot(&self, _: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
+        Ok(Some(5))
+    }
+    fn get_next_block_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
+        Ok(None)
+    }
+    fn get_block_at_or_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
+        Ok(None)
+    }
+}
+
+/// A known hash with a wrong slot is worth a warning, but the peer can send it as often as
+/// it likes.
+#[tokio::test]
+async fn a_peer_cannot_flood_the_log_with_wrong_intersections() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (log, _guard) = super::forge_clock_tests::capture_logs();
+    let (mut remote, peer, mut conn) = connection(true).await;
+    let (blocks, _) = broadcast::channel(1);
+    let (rollbacks, _) = broadcast::channel(1);
+    let chainsync: ServerProtocolTaskFn = std::sync::Arc::new(move |mut channel, _cancel| {
+        let (blocks, rollbacks) = (blocks.subscribe(), rollbacks.subscribe());
+        Box::pin(async move {
+            let mut server = ChainSyncServer::new();
+            match server.run(&mut channel, &OneBlock, blocks, rollbacks).await {
+                Ok(()) => ServerProtocolOutcome::ClientDone,
+                Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
+            }
+        })
+    });
+    conn.start_server_protocols(
+        chainsync,
+        parked(),
+        parked(),
+        keepalive_server_task(peer),
+        parked(),
+    )
+    .unwrap();
+
+    let counted =
+        || dugite_network::accept::CAUSED_BY_STRANGERS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = counted();
+    let mut sync = remote.chainsync_client_channel.take().unwrap();
+    // `[4, [[9, hash]]]`
+    let mut wrong_slot = vec![0x82, 0x04, 0x81, 0x82, 0x09, 0x58, 0x20];
+    wrong_slot.extend([0; 32]);
+    for _ in 0..1000 {
+        sync.send(wrong_slot.clone()).await.unwrap();
+        // `MsgIntersectNotFound`
+        assert_eq!(recv(&mut sync).await[..2], [0x82, 0x06]);
+    }
+    assert!(counted() - before >= 1000);
+    let lines = log.lines_with("does not match the on-chain block's actual slot");
+    assert_eq!(lines.len(), 1000, "each one can be seen at Debug");
+    let warned = lines.iter().filter(|line| line.contains("WARN")).count();
+    // None, if another test of this process has caused one in the last minute.
+    assert!(warned <= 1, "{warned} warnings");
+}
+
+/// Strangers come and go: only the loss of a local root's connection is a warning.
+#[tokio::test]
+async fn the_end_of_a_strangers_connection_is_no_warning() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    for local_root in [false, true] {
+        let (log, _guard) = super::forge_clock_tests::capture_logs();
+        let (remote, peer, mut conn) = connection(true).await;
+        if local_root {
+            conn.comes_from_local_root();
+        }
+        let ended = conn.mux_ended();
+        let mut net = registered((), peer, conn).await;
+        drop(remote);
+        tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
+            .await
+            .expect("the mux ends with the connection");
+        net.lc.cleanup_dead_connections(&mut net.pm).await;
+        assert!(!net.lc.has_connection(&peer));
+        let removed = log.lines_with("removed dead");
+        assert_eq!(removed.len(), 1, "{removed:?}");
+        assert_eq!(removed[0].contains("WARN"), local_root, "{removed:?}");
+    }
+}
+
 /// The end of one of a peer's two connections, by either sweep, leaves the peer
 /// and what we run on the other one.
 #[tokio::test]

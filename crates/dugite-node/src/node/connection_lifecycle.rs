@@ -744,6 +744,7 @@ pub(crate) enum PeerFailureKind {
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 
+use dugite_network::log_for_peer;
 use dugite_network::peer::governor::GovernorAction;
 use dugite_network::RollbackAnnouncement;
 use dugite_network::{BlockAnnouncement, TxValidator};
@@ -2670,7 +2671,14 @@ impl ConnectionLifecycleManager {
             return Err(LifecycleError::NotConnected(addr));
         }
 
-        info!(%addr, count = cids.len(), "demoting warm -> cold: closing all connections to peer");
+        // For a stranger the reason is logged already.
+        let stranger = cids
+            .iter()
+            .filter_map(|cid| self.connections.get(cid))
+            .all(|c| c.is_by_stranger());
+        if !stranger {
+            info!(%addr, count = cids.len(), "demoting warm -> cold: closing all connections to peer");
+        }
 
         // Mark connection as terminating before shutdown (for metrics).
         peer_manager.mark_terminating(&addr);
@@ -2703,7 +2711,9 @@ impl ConnectionLifecycleManager {
         // Update peer manager — removes connection state entirely.
         peer_manager.peer_disconnected(&addr);
 
-        info!(%addr, "warm -> cold complete");
+        if !stranger {
+            info!(%addr, "warm -> cold complete");
+        }
         Ok(())
     }
 
@@ -2839,7 +2849,11 @@ impl ConnectionLifecycleManager {
             .map(|(cid, _)| *cid)
             .collect();
         for cid in idle {
-            info!(%cid, "closing an inbound connection the peer does not use");
+            let stranger = self
+                .connections
+                .get(&cid)
+                .is_some_and(|c| c.is_by_stranger());
+            log_for_peer!(INFO, stranger = stranger, %cid, "closing an inbound connection the peer does not use");
             if self
                 .connections
                 .keys()
@@ -3103,7 +3117,7 @@ impl ConnectionLifecycleManager {
             return;
         }
 
-        info!(count = dead_cids.len(), "cleaning up dead connections");
+        debug!(count = dead_cids.len(), "cleaning up dead connections");
 
         for cid in dead_cids {
             self.connection_died(cid, peer_manager).await;
@@ -3138,9 +3152,11 @@ impl ConnectionLifecycleManager {
 
         let mut was_hot = false;
         let mut pruned_inbound = false;
+        let mut stranger = false;
         if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
             pruned_inbound = conn.is_pruned() && !conn.is_in_our_use();
+            stranger = conn.is_by_stranger();
             // The mux is dead; its tasks are stopped off the held peer-manager
             // lock, as in `demote_to_cold`.
             self.spawn_shutdown(vec![conn], Duration::ZERO);
@@ -3177,10 +3193,17 @@ impl ConnectionLifecycleManager {
             // so it happens even when the peer is forgotten outright.
             peer_manager.peer_disconnected(&addr);
             peer_manager.established_peer_failed(&addr);
-            warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
+            // Why it died is logged where it did; strangers come and go.
+            if stranger {
+                debug!(%cid, "removed dead inbound connection (last to peer)");
+            } else {
+                warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
+            }
         } else {
             if pruned_inbound {
                 debug!(%cid, "closed an inbound connection to make room (peer still has another)");
+            } else if stranger {
+                debug!(%cid, "removed dead inbound connection (peer still has another)");
             } else {
                 warn!(%cid, was_hot, "removed dead connection (peer still has another)");
             }
@@ -5216,19 +5239,19 @@ impl ConnectionLifecycleManager {
             Box::pin(async move {
                 let mut server =
                     dugite_network::protocol::chainsync::server::ChainSyncServer::new();
-                info!(%addr, "chainsync server task spawned");
+                debug!(%addr, "chainsync server task spawned");
                 tokio::select! {
                     result = server.run(&mut channel, block_provider.as_ref(), announcement_rx, rollback_rx) => {
                         match result {
                             Ok(()) => {
-                                info!(%addr, "chainsync server: client sent MsgDone");
+                                debug!(%addr, "chainsync server: client sent MsgDone");
                                 ServerProtocolOutcome::ClientDone
                             }
                             Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
                         }
                     }
                     _ = cancel.cancelled() => {
-                        info!(%addr, "chainsync server task cancelled");
+                        debug!(%addr, "chainsync server task cancelled");
                         ServerProtocolOutcome::Cancelled
                     }
                 }
@@ -5474,7 +5497,7 @@ impl ConnectionLifecycleManager {
         let existing_to_peer = self.has_any_to(addr);
         if existing_to_peer {
             // `connections_changed` below counts it.
-            info!(%cid, "duplex pair established (existing connection to peer)");
+            debug!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
             // It listens where the topology says it does, and serves us.
@@ -5496,7 +5519,7 @@ impl ConnectionLifecycleManager {
         self.watch_connection(&conn);
         self.connections.insert(cid, conn);
         self.connections_changed(addr, peer_manager);
-        info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound cold -> warm complete");
+        debug!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound cold -> warm complete");
         Ok(())
     }
 }

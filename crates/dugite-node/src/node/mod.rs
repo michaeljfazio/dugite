@@ -94,6 +94,8 @@ use dugite_consensus::OuroborosPraos;
 use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
+use dugite_network::accept::shortened;
+use dugite_network::log_for_peer;
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
 
 use crate::node::n2c_query::QueryHandler;
@@ -6442,7 +6444,10 @@ impl Node {
         // Channel for the N2N listener to send accepted+handshaked connections
         // to the main run loop for lifecycle manager registration.
         let (inbound_accept_tx, mut inbound_accept_rx) = tokio::sync::mpsc::channel::<
-            Result<(std::net::SocketAddr, PeerConnection, f64), (std::net::SocketAddr, String)>,
+            Result<
+                (std::net::SocketAddr, PeerConnection, f64),
+                (std::net::SocketAddr, bool, String),
+            >,
         >(32);
         let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
         let inbound_connections =
@@ -6622,6 +6627,9 @@ impl Node {
                                             .await;
                                             match result {
                                                 Ok(Ok(mut conn)) => {
+                                                    if is_local_root {
+                                                        conn.comes_from_local_root();
+                                                    }
                                                     conn.count_as_inbound(slot);
                                                     let rtt_ms =
                                                         start.elapsed().as_secs_f64() * 1000.0;
@@ -6632,11 +6640,13 @@ impl Node {
                                                 Ok(Err(PeerConnectionError::Queried(_))) => {}
                                                 Ok(Err(e)) => {
                                                     let _ = tx
-                                                        .send(Err((peer_addr, e.to_string())))
+                                                        .send(Err((peer_addr, is_local_root, e.to_string())))
                                                         .await;
                                                 }
                                                 Err(_elapsed) => {
-                                                    warn!(
+                                                    log_for_peer!(
+                                                        WARN,
+                                                        stranger = !is_local_root,
                                                         %peer_addr,
                                                         timeout_secs = N2N_INBOUND_TASK_TIMEOUT.as_secs(),
                                                         "N2N inbound handshake timed out"
@@ -7740,21 +7750,23 @@ impl Node {
                         Ok((addr, conn, rtt_ms)) => {
                             if let Some(ref mut lifecycle) = self.connection_lifecycle {
                                     let mut pm = peer_manager.write().await;
+                                    let stranger = conn.is_by_stranger();
                                     match lifecycle.register_inbound_connection(addr, conn, rtt_ms, &mut pm).await {
                                         Ok(()) => {
-                                            info!(%addr, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound connection registered");
+                                            log_for_peer!(INFO, stranger = stranger, %addr, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound connection registered");
                                             // Update all peer metrics (including n2n_connections_active)
                                             // via the derived-read helper rather than a bare fetch_add.
                                             self.update_peer_metrics(&pm);
                                         }
                                         Err(e) => {
-                                            warn!(%addr, "inbound registration failed: {e}");
+                                            log_for_peer!(WARN, stranger = stranger, %addr, "inbound registration failed: {e}");
                                         }
                                     }
                             }
                         }
-                        Err((addr, reason)) => {
-                            warn!(%addr, "inbound handshake failed: {reason}");
+                        Err((addr, local_root, reason)) => {
+                            let reason = shortened(&reason);
+                            log_for_peer!(WARN, stranger = !local_root, %addr, "inbound handshake failed: {reason}");
                         }
                     }
                 }
@@ -12152,6 +12164,9 @@ impl Node {
             let mux_ended = mux_ended.clone();
             async move {
                 let result = mux.run().await;
+                if let Err(e) = &result {
+                    warn!("N2C mux ended with an error: {e}");
+                }
                 mux_ended.cancel();
                 result
             }

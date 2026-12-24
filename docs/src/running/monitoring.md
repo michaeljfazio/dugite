@@ -301,6 +301,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_forge_slot_battles_total` | Slot battles entered |
 | `dugite_forge_announce_no_subscribers_total` | Forged blocks with no peer to announce to |
 | `dugite_n2n_connections_total` | Total N2N (peer-to-peer) connections accepted |
+| `dugite_stranger_events_total` | Failures, slow reads and wrong requests of peers this node did not choose, counted also when the log line was left out. ChainSync, transactions of a wrong era and gRPC streams do not tell who the client is, so those of local clients and local roots count too. See [Logging](./logging.md) |
 | `dugite_n2n_connections_refused_total` | Inbound N2N connections closed at once because their address had too many (`PerIpRateLimitN2n`, `MaxInboundPerIp`). At most one a minute is logged |
 | `dugite_n2c_connections_total` | Total N2C (client) connections accepted |
 | `dugite_apply_mode_reapply_total` | Blocks applied in trust-consensus reapply mode |

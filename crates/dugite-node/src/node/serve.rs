@@ -1816,7 +1816,9 @@ impl LedgerTxValidator {
             }
             Err(MatchTxError::WrongEra) => {
                 let tx_era = dugite_primitives::era::Era::from_era_index(era_id);
-                tracing::warn!(
+                dugite_network::log_for_peer!(
+                    WARN,
+                    stranger = true,
                     era_id,
                     ledger_era = %ledger_era,
                     "tx rejected: wrong era (HardForkApplyTxErrWrongEra)"

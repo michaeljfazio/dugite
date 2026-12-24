@@ -658,7 +658,9 @@ where
                     }
                 }
                 TimeoutOutcome::SoftRejected(e) => {
-                    tracing::warn!(
+                    crate::log_for_peer!(
+                        WARN,
+                        stranger = remote,
                         path,
                         tx_id = %hex_id(&timing.tx_id),
                         elapsed = %haskell_diff_time(timing.elapsed),
@@ -667,7 +669,9 @@ where
                     return Err(e);
                 }
                 TimeoutOutcome::HardExceeded => {
-                    tracing::warn!(
+                    crate::log_for_peer!(
+                        WARN,
+                        stranger = remote,
                         path,
                         tx_id = %hex_id(&timing.tx_id),
                         elapsed = %haskell_diff_time(timing.elapsed),
@@ -719,7 +723,9 @@ where
                     loop {
                         match tokio::time::timeout(PARKED_LONG, &mut changed).await {
                             Ok(()) => break,
-                            Err(_) => tracing::info!(
+                            Err(_) => crate::log_for_peer!(
+                                INFO,
+                                stranger = remote,
                                 path,
                                 parked_secs = parked_at.elapsed().as_secs(),
                                 "a submitter has been waiting for mempool room for a long time; \
@@ -744,13 +750,17 @@ where
                 // node this is the pool having taken the tx or one of its inputs by another
                 // way, and the next judgement says so in the ledger's words.
                 if stale <= MAX_STALE_BASIS_RETRIES {
-                    tracing::info!(
+                    crate::log_for_peer!(
+                        INFO,
+                        stranger = remote,
                         path,
                         retries = stale,
                         "the ledger or the mempool changed while the tx was validated — validating it again"
                     );
                 } else {
-                    tracing::warn!(
+                    crate::log_for_peer!(
+                        WARN,
+                        stranger = remote,
                         path,
                         retries = stale,
                         "the ledger or the mempool keeps changing under the validation of a tx \

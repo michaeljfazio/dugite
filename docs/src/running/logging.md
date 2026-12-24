@@ -262,3 +262,12 @@ For containerized deployments (Docker, Kubernetes), stdout with JSON is ideal si
 ```bash
 dugite-node run --log-output stdout --log-format json ...
 ```
+
+## Lines that other nodes can cause
+
+Any node can connect to a relay and decide how often it fails there. For peers this node
+did not choose (they opened the connection, are no local root, and are not used by our
+governor), a line of one kind is written at its level at most once a minute, for all of
+them together. `left_out` is the number left out since the last one; those are written at
+Debug. `dugite_stranger_events_total` counts them all. Lines about local roots and the
+peers this node dials are always written.

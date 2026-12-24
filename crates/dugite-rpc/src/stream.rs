@@ -6,11 +6,11 @@
 //! `Status::resource_exhausted` instead of back-pressuring the publisher.
 //! This module factors the boilerplate out.
 
+use dugite_network::log_for_peer;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
-use tracing::warn;
 
 use crate::config::DEFAULT_STREAM_BUFFER;
 
@@ -56,7 +56,9 @@ where
                 Ok(item) => {
                     if let Some(mapped) = map(item) {
                         if tx.try_send(Ok(mapped)).is_err() {
-                            warn!(
+                            log_for_peer!(
+                                WARN,
+                                stranger = true,
                                 service,
                                 method,
                                 "RPC stream: client too slow, dropping with RESOURCE_EXHAUSTED"
@@ -69,7 +71,9 @@ where
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(
+                    log_for_peer!(
+                        WARN,
+                        stranger = true,
                         service,
                         method,
                         lagged = n,
