@@ -212,6 +212,18 @@ async fn the_promotion_of_an_initiator_only_peer_fails() {
     assert!(net.remote.is_alive());
 }
 
+/// A connection that has died and is still in the table is not taken: its end would then be
+/// charged to a peer that our governor never had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_connection_is_not_taken() {
+    let mut net = Dialled::by_known_peer(false).await;
+    net.remote.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(net.lc.connection_count(), 1, "not swept yet");
+    net.act(GovernorAction::PromoteToWarm).await;
+    assert_eq!(net.known_as(), Some((PeerState::Cold, 0)));
+}
+
 /// The end of a connection that our governor had not taken is no failure of the peer; the
 /// end of one that it had taken is.
 #[tokio::test(flavor = "multi_thread")]
@@ -280,4 +292,44 @@ async fn a_second_connection_does_not_hide_the_loss_of_the_one_we_use() {
         assert_eq!(net.known_as(), Some((PeerState::Cold, 1)), "exactly one");
         assert_eq!(delayed_until(&net), until);
     }
+}
+
+/// A peer that has an initiator-only and a duplex connection with us, and that we promote
+/// over the second, is ours like any other: the rules that count or give up our peers
+/// see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplex_connection_beside_an_initiator_only_one_makes_the_peer_ours() {
+    let mut net = Dialled::by_known_peer(true).await;
+    let (_second, _, conn) = connection(false).await;
+    net.lc
+        .register_inbound_connection(net.peer, conn, 1.0, &mut net.pm)
+        .await
+        .unwrap();
+    net.act(GovernorAction::PromoteToWarm).await;
+    assert_eq!(net.known_as(), Some((PeerState::Warm, 0)));
+    assert_eq!(net.pm.untrusted_established_outbound(), [net.peer]);
+}
+
+/// A node whose chain has become too old gives up its peers before it goes on with its
+/// bootstrap peers only. One that we promoted over its own connection, and that is no
+/// local root, is among them, and the node waits for it. The connection stays the peer's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_dialled_us_is_given_up_before_only_bootstrap_peers_are_used() {
+    use super::bootstrap_peers::{BootstrapPeersOnly, Change};
+    let mut net = Dialled::by_known_peer(false).await;
+    let mut rule = BootstrapPeersOnly::default();
+    let quiet = |net: &Dialled| net.pm.established_but_bootstrap_peers().is_empty();
+    assert!(quiet(&net), "only connected");
+    net.act(GovernorAction::PromoteToWarm).await;
+
+    let now = Instant::now();
+    let change = rule.step(true, quiet(&net), now);
+    assert_eq!(change, Change::Required { clean: false });
+    assert_eq!(rule.given_up(&net.pm), [net.peer].into_iter().collect());
+    assert_eq!(rule.step(true, quiet(&net), now), Change::None, "it waits");
+
+    net.act(GovernorAction::DemoteToCold).await;
+    assert_eq!(net.known_as(), Some((PeerState::Cold, 0)));
+    assert_eq!(net.connections(), (1, 1));
+    assert_eq!(rule.step(true, quiet(&net), now), Change::Clean);
 }

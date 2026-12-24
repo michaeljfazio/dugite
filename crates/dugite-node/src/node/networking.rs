@@ -2194,6 +2194,7 @@ impl NodePeerManager {
 
     /// Whether this is a local root that the operator has marked `behindFirewall`: it is
     /// never dialled, only used over its own connection.
+    /// While it does not connect it collects failures; a local root is never forgotten.
     pub fn is_behind_firewall(&self, addr: &SocketAddr) -> bool {
         self.local_root_groups
             .iter()
@@ -2252,10 +2253,9 @@ impl NodePeerManager {
     /// They are the known peers that are advertised, that we have reached, and
     /// that did not fail since (`getPeerSharingResponsePeers`,
     /// ouroboros-network 2.1.1.0 `State/KnownPeers.hs` L580-593). A peer that
-    /// only dialled us is not among them. cardano-node shares it after 15
-    /// minutes (`Governor/KnownPeers.hs` L133-141), because its nodes dial from
-    /// the port they listen on. A peer behind NAT, or a node that does not,
-    /// comes from a port where nobody listens, and we cannot tell which it is.
+    /// dialled us counts as reached once our governor has taken its connection or
+    /// has adopted it ([`Self::adopt_inbound_peers`], `Governor/KnownPeers.hs`
+    /// L133-141): nodes dial from the port they listen on.
     ///
     /// The order is random and stays for `PEER_SHARE_STICKY_SECS`: who asks
     /// again gets the same peers, not the rest of the list

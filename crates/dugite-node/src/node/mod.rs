@@ -7698,7 +7698,11 @@ impl Node {
                                 match action {
                                     // Dialled above, or it uses the peer's own connection.
                                     dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) => {
-                                        if !lifecycle.may_dial(&addr, &pm) {
+                                        // One that we are dialling, and that has just dialled
+                                        // us, is not taken twice.
+                                        if !in_flight_connects.contains(&addr)
+                                            && !lifecycle.may_dial(&addr, &pm)
+                                        {
                                             lifecycle.handle_governor_action(action, &mut pm).await;
                                         }
                                     }
