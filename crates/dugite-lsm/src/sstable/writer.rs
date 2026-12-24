@@ -22,6 +22,8 @@ pub struct WriteResult {
     pub bloom: BloomFilter,
     pub entry_count: usize,
     pub page_count: usize,
+    /// The CRC32 of the whole data file.
+    pub data_crc: u32,
 }
 
 /// Write a sorted run of entries to an SSTable data file.
@@ -88,6 +90,8 @@ struct PageWriter {
     page_data_size: usize,
     page_offset: u64,
     entry_count: usize,
+    /// Of every byte written so far.
+    crc: crc32fast::Hasher,
 }
 
 impl PageWriter {
@@ -100,6 +104,7 @@ impl PageWriter {
             page_data_size: 0,
             page_offset: 0,
             entry_count: 0,
+            crc: crc32fast::Hasher::new(),
         })
     }
 
@@ -128,6 +133,7 @@ impl PageWriter {
         // Page::encode handles oversized entries by producing a larger page
         let encoded = page.encode(self.page_size)?;
         self.file.write_all(&encoded)?;
+        self.crc.update(&encoded);
         crate::timing::moved(encoded.len());
         self.page_offset += encoded.len() as u64;
         Ok(())
@@ -142,6 +148,7 @@ impl PageWriter {
             fence: self.fence,
             bloom,
             entry_count: self.entry_count,
+            data_crc: self.crc.finalize(),
         })
     }
 }
@@ -292,6 +299,7 @@ mod tests {
             bloom,
             entry_count,
             page_count,
+            data_crc: crc32fast::hash(&std::fs::read(path)?),
         })
     }
 
@@ -316,7 +324,7 @@ mod tests {
                     std::fs::read(dir.path().join(name)).unwrap(),
                     result.bloom.to_bytes(),
                     result.fence.to_bytes().unwrap(),
-                    (result.entry_count, result.page_count),
+                    (result.entry_count, result.page_count, result.data_crc),
                 )
             };
             let refs = || entries.iter().map(|(k, v)| (k, v));
