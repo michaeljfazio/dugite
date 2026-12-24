@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 08g — Rule 2: input referencing a non-existent UTxO must be rejected (InputNotFound).
+# 08g — the only input does not exist. cardano-node checks this before every other rule:
+# a transaction without any unspent input gets "All inputs are spent."
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/tx-zoo-common.sh"
 
@@ -14,23 +15,18 @@ SIGNED="$ZOO_BUILT/$NAME.signed"
 # Fabricated txin: 32-byte all-zeros txid#0
 FAKE_TXIN="0000000000000000000000000000000000000000000000000000000000000000#0"
 
-cardano-cli conway transaction build-raw \
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in     "$FAKE_TXIN" \
     --tx-out    "${ADDR}+2000000" \
     --fee       "$FEE" \
     --ttl       $((TIP + 600)) \
-    --out-file  "$RAW" 2>/dev/null || true
+    --out-file  "$RAW"
 
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
-    --out-file       "$SIGNED" 2>/dev/null || true
+    --out-file       "$SIGNED"
 
-zoo_expect_failure "nonexistent-input submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-InputNotFound" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject"
+# The text of cardano-node 11.2.4 for a transaction whose inputs are all spent.
+zoo_expect_failure "$NAME" "nonexistent-input submit" "$SIGNED" "All inputs are spent"

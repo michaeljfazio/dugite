@@ -6,7 +6,7 @@ set -euo pipefail
 NAME="$(zoo_name)"
 zoo_require_devnet
 ADDR=$(cat "$ZOO_PAY_ADDR_FILE")
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)
@@ -43,7 +43,8 @@ MIN_POOL_COST=$(cardano-cli conway query protocol-parameters \
 # `StakeVerificationKey` (not `GenesisUTxOVerificationKey`) for the
 # reward-account and owner fields, so use wallet-a's stake key.
 WA_STAKE_VKEY="$ZOO_KEYS/wallet-a/stake.vkey"
-[ -s "$WA_STAKE_VKEY" ] || { zoo_record "$NAME" SKIP "" "no-wallet-a-stake-key (run --setup first)"; exit 0; }
+WA_STAKE_SKEY="$ZOO_KEYS/wallet-a/stake.skey"
+[ -s "$WA_STAKE_VKEY" ] && [ -s "$WA_STAKE_SKEY" ] || { zoo_record "$NAME" SKIP "" "no-wallet-a-stake-key (run --setup first)"; exit 0; }
 cardano-cli conway stake-pool registration-certificate \
     --cold-verification-key-file  "$POOL_COLD_VKEY" \
     --vrf-verification-key-file   "$POOL_VRF_VKEY" \
@@ -56,25 +57,21 @@ cardano-cli conway stake-pool registration-certificate \
     --out-file "$POOL_REG" >/dev/null 2>&1 || \
 { zoo_record "$NAME" SKIP "" "registration-certificate-failed"; exit 0; }
 
-cardano-cli conway transaction build-raw \
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in          "$TXIN" \
     --tx-out         "${ADDR}+$((AMT - FEE - 500000000))" \
     --fee            "$FEE" \
     --ttl            $((TIP + 600)) \
     --certificate-file "$POOL_REG" \
-    --out-file       "$RAW" 2>/dev/null || true
+    --out-file       "$RAW"
 
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --signing-key-file "$POOL_COLD_SKEY" \
-    --out-file       "$SIGNED" 2>/dev/null || true
+    --signing-key-file "$WA_STAKE_SKEY" \
+    --out-file       "$SIGNED"
 
-zoo_expect_failure "pool-cost-too-low submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-StakePoolCostTooLow" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject"
+# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
+zoo_expect_failure "$NAME" "pool-cost-too-low submit" "$SIGNED" ""

@@ -72,8 +72,14 @@ A script PASSES when:
 3. The transaction's outputs (or effects) appear in the UTxO of at least
    one observer within 60s. Critical scripts wait for all 3.
 
-Negative tests (08-) invert (2): they PASS when the submit *fails* with
-a specific expected error.
+Negative tests (08-) invert (2): `zoo_expect_failure` records a PASS only when a ledger
+refused the transaction and the refusal names the expected rule. A transaction that was
+not built or signed, a missing socket and a refusal for another reason are a FAIL.
+
+The expected rule is text from a refusal by cardano-node, never from dugite. A case for
+which none has been recorded passes an empty one: it is submitted, the answer goes to
+`$ZOO_LOGS/<name>.refusal.txt`, and the case is an ENV-SKIP `not-measured`. To fill it in,
+run the case with `ZOO_SOCKET` set to cardano-node's socket and take the rule from that file.
 
 ## Skips are classified (#918)
 
@@ -106,7 +112,8 @@ need an extra binary are vendored (stdlib only, no pip):
 - `lib/raw-socket-send.py` — writes arbitrary/malformed bytes to a unix or
   TCP socket and reports the connection outcome. Replaces `socat`, which is
   not installed by default on macOS or minimal CI images.
-- `lib/tx-cbor-tool.py` — `show` / `body-hash` / `dup-input` / `sign` on a
+- `lib/tx-cbor-tool.py` — `show` / `body-hash` / `dup-input` / `empty-inputs` /
+  `drop-witness` / `sign` on a
   text-envelope transaction, operating on byte spans so nothing but the
   edited field changes. Needed because cardano-cli cannot represent some
   adversarial transactions at all (see `08f`).

@@ -7,7 +7,7 @@ set -euo pipefail
 NAME="$(zoo_name)"
 zoo_require_devnet
 ADDR=$(cat "$ZOO_PAY_ADDR_FILE")
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)
@@ -34,25 +34,20 @@ fi
 # We build a tx that mints a token under the expired time-lock script
 ASSET="${SCRIPT_ID}.$(printf '%s' 'timedout' | xxd -p)"
 
-cardano-cli conway transaction build-raw \
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in          "$TXIN" \
     --tx-out         "${ADDR}+$((AMT - FEE))+1 $ASSET" \
     --fee            "$FEE" \
     --ttl            $((TIP + 600)) \
     --mint           "1 $ASSET" \
     --mint-script-file "$LOCK_SCRIPT" \
-    --out-file       "$RAW" 2>/dev/null || true
+    --out-file       "$RAW"
 
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
-    --out-file       "$SIGNED" 2>/dev/null || true
+    --out-file       "$SIGNED"
 
-zoo_expect_failure "native-script-failed submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-NativeScriptFailed" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject"
+# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
+zoo_expect_failure "$NAME" "native-script-failed submit" "$SIGNED" ""

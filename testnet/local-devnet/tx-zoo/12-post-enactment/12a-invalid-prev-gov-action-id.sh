@@ -58,7 +58,7 @@ DEPOSIT=$(cardano-cli conway query gov-state \
     --output-json 2>/dev/null \
     | jq -r '.currentPParams.govActionDeposit // 100000000000')
 
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)
@@ -83,24 +83,19 @@ cardano-cli conway governance action create-protocol-parameters-update \
     --out-file "$ACTION" >/dev/null 2>&1 || \
 { zoo_record "$NAME" SKIP "" "create-protocol-parameters-update-failed"; exit 0; }
 
-cardano-cli conway transaction build-raw \
+zoo_build_step "$NAME" cardano-cli conway transaction build-raw \
     --tx-in          "$TXIN" \
     --tx-out         "${ADDR}+$((AMT - FEE - DEPOSIT))" \
     --fee            "$FEE" \
     --ttl            $((TIP + 600)) \
     --proposal-file  "$ACTION" \
-    --out-file       "$RAW" 2>/dev/null || true
+    --out-file       "$RAW"
 
-cardano-cli conway transaction sign \
+zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --testnet-magic  "$LD_MAGIC" \
     --tx-body-file   "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
-    --out-file       "$SIGNED" 2>/dev/null || true
+    --out-file       "$SIGNED"
 
-zoo_expect_failure "invalid-prev-gov-action-id submit" \
-    cardano-cli conway transaction submit \
-        --testnet-magic "$LD_MAGIC" \
-        --socket-path   "$ZOO_SOCKET" \
-        --tx-file       "$SIGNED" \
-    && zoo_record "$NAME" PASS "" "rejected-InvalidPrevGovActionId root=${ROOT:0:16}" \
-    || zoo_record "$NAME" FAIL "" "accepted-but-should-reject (root=${ROOT:0:16} non-null)"
+# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
+zoo_expect_failure "$NAME" "invalid-prev-gov-action-id submit" "$SIGNED" "" "root=${ROOT:0:16}"
