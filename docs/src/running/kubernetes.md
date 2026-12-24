@@ -95,9 +95,14 @@ Soak-test RSS on preview is ~2.6 GiB; mainnet steady state is 8–10 GiB. Raise 
 
 ```yaml
 mithril:
-  enabled: true              # run Mithril import on first start (idempotent)
+  enabled: true              # runs at every start of the pod, see below
   includeAncillary: true     # download Haskell ledger state: no replay of the chain
 ```
+
+**Set `mithril.enabled: false` once the first import is done.** The init container does not
+look for an existing database. Whenever the pod is created again, by an upgrade, a new
+configuration or a drained node, it downloads the whole snapshot again and replaces the
+database with it. This change of the value creates the pod again too, then without an import.
 
 Set `mithril.includeAncillary: false` to fall back to chunk-by-chunk replay. Trust model is documented in [Mithril Ancillary](./mithril-ancillary.md).
 
@@ -532,7 +537,7 @@ grpcurl -plaintext localhost:50051 list
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
 | `network.maxInboundPerIp` / `network.perIpRateLimitN2n` | `null` | See [Limits per address](#limits-per-address) |
 | `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
-| `mithril.enabled` | `true` | Run Mithril import on first start |
+| `mithril.enabled` | `true` | Run a Mithril import at every start of the pod. Set it to `false` after the first: see [Mithril import](#mithril-import) |
 | `mithril.includeAncillary` | `true` | Download Haskell ledger state, so that the node does not have to replay the chain |
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
 | `ledger.pipelineDepth` | `150` | ChainSync pipeline depth |

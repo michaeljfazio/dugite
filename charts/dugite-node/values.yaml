@@ -127,8 +127,9 @@ topology:
 
 # -- Mithril snapshot import for fast initial sync
 mithril:
-  # -- Enable Mithril snapshot import on first startup. Idempotent — the
-  # init container skips if blocks already exist on the PVC.
+  # -- Run a Mithril snapshot import at EVERY start of the pod. It does not look
+  # for blocks on the PVC: it downloads the snapshot again and replaces the database.
+  # Set this to false once the first import is done.
   enabled: true
   # -- Download the Mithril ancillary archive (Haskell ledger state at the
   # immutable tip), so that the node does not have to replay the chain.
