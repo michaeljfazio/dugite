@@ -37,7 +37,7 @@ the stale store is wiped, and the new store is filled from the snapshot without
 a replay. A directory left holding only `UTXO_SCHEMA_VERSION.tmp` (a crash
 while the marker was being written, before anything else) opens as a new store.
 
-The replay takes hours on mainnet (an expectation; not measured). It saves a ledger
+The replay can take very long on mainnet (not measured). It saves a ledger
 snapshot every 30 minutes, and an interrupted replay goes on from the last one. Do
 not let a supervisor end it over and over. `/live` stays 200 while the
 replay applies blocks. In versions up to v2.8.0 it turns 503 after
@@ -97,9 +97,8 @@ bytes from the Haskell snapshot.
 
 **On mainnet, plan for the replay before you restart.** It covers the whole chain,
 more than 14 million blocks in December 2026, and can take very long. How long is not
-measured. The only figure we have is of an older version and the lighter half of the
-chain: v2.0.2 replayed the first 7.3 million blocks, up to early Alonzo, in about 35
-minutes on a fast SSD, and in 80 to 90 minutes on the same machine under other load.
+measured. The only figure we have is a note from June 2026, for a build from the work on
+v2.0.2: about 35 minutes for the first 7.3 million blocks. No log of that run was kept.
 The blocks after that are much larger, so do not double the figure.
 
 Until the replay is done the node is not at the tip: it makes no blocks and does not pass

@@ -175,8 +175,11 @@ impl Removed {
              one {slot}hash {hash} (the log above says why). They and the blocks after \
              them, {} in all, were removed from {}. The next start does not meet them again and selects \
              the best chain that is left. It resumes from a ledger snapshot on that chain, or \
-             replays from genesis if there is none: that can take hours, and must not be \
-             interrupted. Re-importing via `dugite-node mithril-import` is faster.",
+             replays from genesis if there is none. That can take very long. Stopped with \
+             SIGTERM, the replay saves a ledger snapshot and the next start goes on from there \
+             (among the blocks of the VolatileDB, the newest, it saves none). Killed, it goes on \
+             from the last one it saved: it saves one every 30 minutes, and before the first it \
+             begins again. Re-importing via `dugite-node mithril-import` avoids that replay.",
             self.refused,
             self.blocks,
             volatile.display(),
@@ -322,7 +325,10 @@ mod tests {
             "5 in all",
             "/data/db/volatile",
             "from genesis",
-            "hours",
+            "very long",
+            "SIGTERM",
+            "Killed",
+            "every 30 minutes",
         ] {
             assert!(advice.contains(part), "{part}: {advice}");
         }

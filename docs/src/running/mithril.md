@@ -205,7 +205,7 @@ genesis; when the *import* format itself changed, a full
 |----------------|---------------|
 | Before v2.1.0 | **Full `mithril-import` required.** Pre-v2.1.0 imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation — see issue #898. Re-import; a replay will not repair it |
 | Synced from genesis before v2.0.1 | **Full `mithril-import`**, or a new sync: Byron epoch boundary blocks can be missing |
-| v2.1.0 to v2.8.0, to the first release after v2.8.0 | None is needed. But the node replays the whole chain from genesis at the first start, which can take days on mainnet. See [Upgrading](../reference/upgrading.md#release-after-v280) |
+| v2.1.0 to v2.8.0, to the first release after v2.8.0 | None is needed. But the node replays the whole chain from genesis at the first start, which can take very long on mainnet (not measured). See [Upgrading](../reference/upgrading.md#release-after-v280) |
 
 v2.4.0 additionally introduced two new files inside the database directory —
 `lock` and `immutable/clean`. Both are created automatically; no operator action
