@@ -1,0 +1,4 @@
+{
+  "_comment": "Shelley spec overlay for nonmyopic-round.sh. nOpt=2 makes getTopRankedPools choose: with the default of 500 every pool with a history is a top pool, and a wrong ranking would show in no reply.",
+  "protocolParams": { "nOpt": 2 }
+}
