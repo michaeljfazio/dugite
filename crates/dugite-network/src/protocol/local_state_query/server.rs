@@ -121,8 +121,7 @@ pub trait QueryHandler: Send + Sync {
     /// Resolve an acquire target to a pinned state handle.
     ///
     /// Returns `Ok(handle)` if the target can be acquired, or `Err(AcquireFailure)`
-    /// if the point is invalid. The returned handle must be cheap to produce
-    /// (typically an `Arc` clone of the current state) and MUST represent a
+    /// if the point is invalid. The returned handle MUST represent a
     /// fixed point in time -- it must not silently track later state updates.
     fn acquire(&self, target: &AcquireTarget) -> Result<Self::Acquired, AcquireFailure>;
 

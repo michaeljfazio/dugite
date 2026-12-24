@@ -3945,8 +3945,7 @@ impl Node {
         // network_magic computed earlier (before ledger snapshot loading).
         // Server tasks are spawned in run() and live for the node's lifetime.
 
-        // Wire up live UTxO provider and ChainDB before wrapping in lock.
-        // ChainDB is needed for validate_acquire (C1: SpecificPoint on-chain check).
+        // Wire up the live UTxO provider before wrapping in lock.
         let mut qh = QueryHandler::new(args.config.max_major_protocol_version() as u32);
         qh.set_utxo_provider(Arc::new(serve::LedgerUtxoProvider {
             ledger: ledger_state.clone(),
@@ -3955,7 +3954,6 @@ impl Node {
             ledger_seq: ledger_seq.clone(),
             abandoned: Arc::default(),
         }));
-        qh.set_chain_db(chain_db.clone());
         qh.set_max_running_queries(args.config.max_n2c_connections);
         let query_handler = Arc::new(RwLock::new(qh));
         let volatile_wal_sync_at_tip = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -4242,6 +4240,7 @@ impl Node {
             ledger_state.clone(),
             ledger_seq.clone(),
             era_history.clone(),
+            chain_db.clone(),
             query_handler.clone(),
             query::QueryConstants::new(
                 shelley_genesis.as_ref(),
@@ -13582,8 +13581,8 @@ pub(crate) fn refuse_injection_on_mainnet(
 
 /// The query handler as a local connection's LocalStateQuery server uses it.
 ///
-/// The state is that of the node's tip when the client acquires
-/// ([`local_state::LocalStates::current`]), which builds it if there is none yet.
+/// The state is that of a block of the volatile window when the client acquires, mostly the
+/// tip's ([`local_state::LocalStates::acquire`], which builds it if there is none yet).
 ///
 /// The shared handler's lock is held only for a moment, to take a handler of the
 /// connection's own (`QueryHandler::detached`, a few `Arc` clones). The query itself runs
@@ -13674,12 +13673,11 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         &self,
         target: &dugite_network::protocol::local_state_query::AcquireTarget,
     ) -> Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure> {
-        // On a handler of its own: looking for a point other than the tip waits for the
-        // ChainDB, and the shared handler's lock must not be held meanwhile.
+        // Of the shared handler's one state. The server awaits `run_acquire`.
         dugite_network::QueryHandler::acquire(&self.detached(), target)
     }
-    /// On the state of the node's tip, which is built first when it has to be. That takes
-    /// seconds on a large ledger and happens on a blocking thread.
+    /// The state is built first when it has to be. That takes seconds on a large ledger and
+    /// happens on a blocking thread.
     async fn run_acquire(
         &self,
         target: &dugite_network::protocol::local_state_query::AcquireTarget,
@@ -13687,10 +13685,10 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure>,
         String,
     > {
-        let handler = match &self.states {
-            Some(states) => states.current().await?,
-            None => self.shared.read().await.detached(),
-        };
+        if let Some(states) = &self.states {
+            return states.acquire(target).await;
+        }
+        let handler = self.shared.read().await.detached();
         Ok(dugite_network::QueryHandler::acquire(&handler, target))
     }
     /// See [`PerQueryHandler::run`].

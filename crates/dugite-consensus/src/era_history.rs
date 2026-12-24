@@ -428,6 +428,26 @@ impl EraHistory {
         Ok(())
     }
 
+    /// This history as it was when the ledger was in `era`: the eras after it, which had not
+    /// begun, are gone, and the last one left is open again.
+    ///
+    /// The Byron and the Shelley entry stay in any case: every history starts with both
+    /// ([`Self::from_genesis`]).
+    pub fn up_to(mut self, era: Era) -> Self {
+        let before = self.entries.len();
+        let mut index = 0;
+        self.entries.retain(|entry| {
+            index += 1;
+            index <= 2 || entry.era <= era
+        });
+        if self.entries.len() < before {
+            if let Some(last) = self.entries.last_mut() {
+                last.end = None;
+            }
+        }
+        self
+    }
+
     /// The start epoch of the current (last, open) era.
     pub fn current_era_start_epoch(&self) -> u64 {
         self.entries
@@ -865,6 +885,25 @@ mod tests {
     const MAINNET_K: u64 = 2160;
     const MAINNET_ACTIVE_SLOTS_COEFF: f64 = 0.05;
     const MAINNET_SHELLEY_TRANSITION_EPOCH: u64 = 208;
+
+    /// An older ledger's history: the eras after its own are gone and its own is open again.
+    #[test]
+    fn up_to_an_era_forgets_what_came_after() {
+        let genesis = || {
+            let (byron, shelley) = (mainnet_byron_params(), mainnet_shelley_params());
+            EraHistory::from_genesis(byron, shelley, MAINNET_SHELLEY_TRANSITION_EPOCH)
+        };
+        let mut then = genesis();
+        then.record_era_transition(Era::Allegra, 236).unwrap();
+        let mut now = then.clone();
+        now.record_era_transition(Era::Mary, 251).unwrap();
+        now.record_era_transition(Era::Alonzo, 290).unwrap();
+        assert_eq!(now.clone().up_to(Era::Allegra).entries(), then.entries());
+        assert_eq!(now.clone().up_to(Era::Alonzo).entries(), now.entries());
+        for era in [Era::Byron, Era::Shelley] {
+            assert_eq!(now.clone().up_to(era).entries(), genesis().entries());
+        }
+    }
 
     fn mainnet_byron_params() -> EraParams {
         EraParams {

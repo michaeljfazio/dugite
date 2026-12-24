@@ -799,7 +799,10 @@ pub struct LedgerSeq {
     ///
     /// `deltas[0]` is the first block applied after the anchor.
     /// `deltas[deltas.len()-1]` is the tip delta.
-    deltas: VecDeque<LedgerDelta>,
+    ///
+    /// Shared, so that a state can be rebuilt from them without the lock on this sequence
+    /// ([`Self::rebuild_before`]).
+    deltas: VecDeque<Arc<LedgerDelta>>,
 
     /// Full `LedgerState` checkpoints stored in memory every
     /// `checkpoint_interval` deltas.
@@ -851,6 +854,32 @@ pub struct LedgerSeq {
     /// Cleared by [`Self::reset_anchor`], which re-establishes the invariant
     /// by definition. See #985.
     incoherent: bool,
+
+    /// Whether the anchor has been advanced since it was set. Only a full window advances
+    /// it, so the anchor is then a block that had `k` blocks after it.
+    advanced: bool,
+}
+
+/// A state of the window that is still to be rebuilt: a base and the deltas after it.
+///
+/// Taking it copies the base and shares the deltas; [`Self::build`], which replays them,
+/// needs no lock. While it lives, the base shares its persistent and `Arc` maps with the
+/// sequence, which copies those that it changes meanwhile.
+pub struct Rebuild {
+    base: LedgerState,
+    deltas: Vec<Arc<LedgerDelta>>,
+}
+
+impl Rebuild {
+    /// The state, without a UTxO set, as [`LedgerSeq::tip_state`]'s, and without what
+    /// [`LedgerState::clone_for_queries`] leaves out.
+    pub fn build(self) -> LedgerState {
+        let mut state = self.base;
+        for delta in &self.deltas {
+            apply_delta_to_state(&mut state, delta);
+        }
+        without_reward_fold(state)
+    }
 }
 
 /// How many checkpoints are kept, the newest ones. Each is a copy of every map of the ledger
@@ -882,6 +911,7 @@ impl LedgerSeq {
             k,
             catchup_mode: false,
             incoherent: false,
+            advanced: false,
         }
     }
 
@@ -1052,6 +1082,36 @@ impl LedgerSeq {
         Some(self.state_at_index(idx))
     }
 
+    /// What the state `n` blocks before the tip is rebuilt from, for local queries. All of
+    /// them (`n == len()`) give the anchor's.
+    ///
+    /// Cost: one [`LedgerState::clone_for_queries`]; the replay, at most the deltas since the
+    /// nearest checkpoint, is [`Rebuild::build`]'s.
+    ///
+    /// # Panics
+    ///
+    /// If `n > len()`.
+    pub fn rebuild_before(&self, n: usize) -> Rebuild {
+        // The number of deltas in the state.
+        let end = self.deltas.len() - n;
+        let (start, base) = match self.checkpoints.range(..end).next_back() {
+            Some((&index, checkpoint)) => (index + 1, checkpoint),
+            None => (0, &self.anchor),
+        };
+        Rebuild {
+            base: base.clone_for_queries(),
+            deltas: self.deltas.range(start..end).map(Arc::clone).collect(),
+        }
+    }
+
+    /// Whether the anchor is known, from this sequence alone, to be a block that had `k`
+    /// blocks after it, as cardano-node's anchor always is. `false` for a window that was
+    /// started at some block and is not full yet; whether that block is immutable all the
+    /// same is for the ChainDB to say.
+    pub fn anchor_was_k_deep(&self) -> bool {
+        self.advanced || self.deltas.len() as u64 >= self.k
+    }
+
     // ── Mutation ────────────────────────────────────────────────────────────
 
     /// Push a new block's delta onto the volatile window.
@@ -1097,7 +1157,7 @@ impl LedgerSeq {
             self.advance_anchor();
         }
 
-        self.deltas.push_back(delta);
+        self.deltas.push_back(Arc::new(delta));
         let new_idx = self.deltas.len() - 1;
 
         // Store a checkpoint every `checkpoint_interval` blocks, counted from the newest one.
@@ -1215,6 +1275,7 @@ impl LedgerSeq {
         let oldest = self.deltas.pop_front().unwrap();
         apply_delta_to_state(&mut self.anchor, &oldest);
         self.anchor_point = dugite_primitives::block::Point::Specific(oldest.slot, oldest.hash);
+        self.advanced = true;
 
         // Re-index checkpoints: every stored index shifts down by 1.
         // Checkpoints that were at index 0 (= the delta we just consumed)
@@ -1253,6 +1314,7 @@ impl LedgerSeq {
         self.deltas.clear();
         self.checkpoints.clear();
         self.incoherent = false;
+        self.advanced = false;
     }
 
     /// Whether the volatile window has been observed to violate invariant 5
@@ -1266,7 +1328,7 @@ impl LedgerSeq {
 
     /// Return a reference to all deltas (oldest first).  Used by the
     /// startup recovery path to replay volatile blocks.
-    pub fn deltas(&self) -> &VecDeque<LedgerDelta> {
+    pub fn deltas(&self) -> &VecDeque<Arc<LedgerDelta>> {
         &self.deltas
     }
 }

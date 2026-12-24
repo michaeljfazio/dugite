@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dugite_network::codec::Point as CodecPoint;
 use dugite_network::protocol::local_state_query::server::{FAILED_QUERY, REFUSED_QUERY};
-use dugite_network::protocol::local_state_query::AcquireTarget;
+use dugite_network::protocol::local_state_query::{AcquireFailure, AcquireTarget};
 use dugite_network::QueryHandler as _;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
@@ -14,6 +15,8 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
+use super::local_state::{find, Found, NotFound};
+use super::n2c_query::NodeStateSnapshot;
 use super::serve::COHERENCE_WAIT;
 use super::PerQueryHandler;
 
@@ -385,4 +388,315 @@ async fn a_kept_state_holds_no_part_of_the_ledger() {
     assert_eq!(builds.load(Ordering::SeqCst), 1, "control: built");
     assert_eq!(holders(&h).await, before);
     drop(state);
+}
+
+/// A node on an empty chain whose window begins at the origin, with the harness's pool in it.
+async fn node_at_the_origin(pv: u64) -> Harness {
+    let h = Harness::new(pv).await;
+    h.node.reanchor_ledger_seq("test setup").await;
+    at_tip(&h, true);
+    h
+}
+
+fn at(block: (u64, Hash32)) -> AcquireTarget {
+    AcquireTarget::SpecificPoint(CodecPoint::Specific(block.0, block.1 .0))
+}
+
+async fn acquire(
+    h: &Harness,
+    target: &AcquireTarget,
+) -> Result<Arc<NodeStateSnapshot>, AcquireFailure> {
+    let connection = PerQueryHandler::new(h.node.local_states.clone());
+    let acquired = connection.run_acquire(target).await;
+    acquired.expect("not refused")
+}
+
+/// The replies from `state` to every ledger query without an argument, by tag, and to the two
+/// hard-fork queries (the era history and the era).
+async fn replies(h: &Harness, state: &Arc<NodeStateSnapshot>) -> Vec<Result<Vec<u8>, String>> {
+    let handler = h.node.query_handler.read().await.detached();
+    let mut all: Vec<_> = (0..=38)
+        .map(|tag| handler.handle_block_query(state, tag, &[]))
+        .collect();
+    // The protocol parameters, the whole NewEpochState, the consensus state.
+    for tag in [3, 12, 13] {
+        assert!(all[tag].is_ok(), "control: query {tag}: {:?}", all[tag]);
+    }
+    for tag in [0, 1] {
+        let reply = handler.handle_query_hard_fork(state, &[0x81, tag]);
+        assert!(reply.is_ok(), "control: hard-fork query {tag}");
+        all.push(reply);
+    }
+    all
+}
+
+fn assert_same(then: &[Result<Vec<u8>, String>], now: &[Result<Vec<u8>, String>], what: &str) {
+    assert_eq!(then.len(), now.len());
+    for (query, (then, now)) in then.iter().zip(now).enumerate() {
+        assert!(
+            then == now,
+            "{what}: query {query}: {then:02x?}, now {now:02x?}"
+        );
+    }
+}
+
+/// A block acquired when others have followed gives, byte for byte, the replies it gave while
+/// it was the tip: within an epoch, in an epoch before, and the origin, which is the oldest
+/// state of the window and so the immutable tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_block_gives_the_replies_it_gave_at_the_tip() {
+    let mut h = node_at_the_origin(PV).await;
+    let mut seen = Vec::new();
+    let state = acquire(&h, &AcquireTarget::VolatileTip).await.unwrap();
+    seen.push((
+        AcquireTarget::SpecificPoint(CodecPoint::Origin),
+        replies(&h, &state).await,
+    ));
+    drop(state);
+
+    let mut parent = (0, Hash32::ZERO);
+    let mut epochs = std::collections::BTreeSet::new();
+    // Three blocks in each of two epochs. (The harness's pool has no stake in a third one.)
+    for block_no in 1..=6 {
+        let epoch = (block_no - 1) / 3;
+        let from = (epoch * EPOCH_LENGTH).max(parent.0 + 1);
+        let to = (epoch + 1) * EPOCH_LENGTH;
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, to, block_no, parent.1)
+            .await;
+        parent = (slot, *h.deliver(&cbor).await.hash());
+        assert_eq!(h.ledger_tip_point().await, point(parent), "control");
+        epochs.insert(h.ledger_epoch().await);
+        at_tip(&h, true);
+        let state = acquire(&h, &at(parent)).await.unwrap();
+        assert_eq!(state.tip.point, point(parent));
+        seen.push((at(parent), replies(&h, &state).await));
+    }
+    assert_eq!(epochs.len(), 2, "control: {epochs:?}");
+
+    // None of the states above is given out again.
+    h.node.local_states.forget().await;
+    let builds = count_builds(&h);
+    for (target, then) in &seen {
+        let state = acquire(&h, target).await.expect("in the window");
+        assert_same(then, &replies(&h, &state).await, &format!("{target:?}"));
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), seen.len(), "control: built");
+
+    let state = acquire(&h, &AcquireTarget::ImmutableTip).await.unwrap();
+    assert_eq!(state.tip.point, Point::Origin, "not the tip");
+    assert_same(&seen[0].1, &replies(&h, &state).await, "the immutable tip");
+}
+
+/// The same across a hard fork: the older block's era history does not know the new era.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_of_the_era_before_gives_the_replies_it_gave_at_the_tip() {
+    let mut h = node_at_the_origin(8).await;
+    let first = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    // The votes are in the live ledger alone.
+    h.node.reanchor_ledger_seq("test setup").await;
+    at_tip(&h, true);
+    let state = acquire(&h, &at(first)).await.unwrap();
+    let then = replies(&h, &state).await;
+    drop(state);
+
+    let (from, to) = (EPOCH_LENGTH, 2 * EPOCH_LENGTH);
+    let (_, cbor) = h
+        .honest_leader_block(Era::Conway, 9, from, to, 2, first.1)
+        .await;
+    h.deliver(&cbor).await;
+    assert_eq!(h.ledger_era().await, Era::Conway, "control");
+    at_tip(&h, true);
+    let tip = acquire(&h, &AcquireTarget::VolatileTip).await.unwrap();
+    let eras = |replies: &[Result<Vec<u8>, String>]| replies[39..].to_vec();
+    assert_ne!(eras(&replies(&h, &tip).await), eras(&then), "control");
+
+    let state = acquire(&h, &at(first)).await.expect("in the window");
+    assert_same(&then, &replies(&h, &state).await, "the Babbage block");
+}
+
+/// A block of a fork the node has stored but not selected is not on the chain, though the
+/// database has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_block_of_another_fork_is_not_on_the_chain() {
+    let mut h = node_at_the_origin(PV).await;
+    let first = h.bootstrap(Era::Conway, PV).await;
+    let tip = next_block(&mut h, first, 2).await;
+    // More than the 5 slots after the tip in which it could win.
+    let (from, to) = (tip.0 + 20, tip.0 + 300);
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, from, to, 2, first.1)
+        .await;
+    let fork = (slot, *h.deliver(&cbor).await.hash());
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point(tip),
+        "control: a side fork"
+    );
+    assert!(h.node.chain_db.read().await.has_block(&fork.1), "control");
+    at_tip(&h, true);
+    let refused = acquire(&h, &at(fork)).await.err();
+    assert_eq!(refused, Some(AcquireFailure::PointNotOnChain));
+    assert!(acquire(&h, &at(first)).await.is_ok(), "the chain's own");
+}
+
+/// After a window was started anew at a block that is not immutable, neither the immutable tip
+/// nor a block before the window is given: least of all another block's state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_window_refuses_the_immutable_tip() {
+    let mut h = node_at_the_origin(PV).await;
+    let first = h.bootstrap(Era::Conway, PV).await;
+    let second = next_block(&mut h, first, 2).await;
+    h.node.reanchor_ledger_seq("test").await;
+    let third = next_block(&mut h, second, 3).await;
+    at_tip(&h, true);
+    let too_old = Some(AcquireFailure::PointTooOld);
+    let immutable = acquire(&h, &AcquireTarget::ImmutableTip).await.err();
+    assert_eq!(immutable, too_old);
+    assert_eq!(acquire(&h, &at(first)).await.err(), too_old);
+    for block in [second, third] {
+        let state = acquire(&h, &at(block)).await.expect("in the window");
+        assert_eq!(state.tip.point, point(block));
+    }
+}
+
+/// Clients at the same older block share one state, built once, and nothing keeps it when
+/// they are gone. The tip's state stays the tip's.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_at_one_older_block_share_its_state() {
+    let mut h = node_at_the_origin(PV).await;
+    let first = h.bootstrap(Era::Conway, PV).await;
+    let tip = next_block(&mut h, first, 2).await;
+    at_tip(&h, true);
+    assert_eq!(acquired_tip(&h).await, point(tip));
+    let builds = count_builds(&h);
+    let clients: Vec<_> = (0..10)
+        .map(|_| {
+            let states = h.node.local_states.clone();
+            tokio::spawn(async move { states.acquire(&at(first)).await })
+        })
+        .collect();
+    let mut held = Vec::new();
+    for client in clients {
+        held.push(
+            client
+                .await
+                .unwrap()
+                .expect("a state")
+                .expect("in the window"),
+        );
+    }
+    assert!(held.iter().all(|state| Arc::ptr_eq(state, &held[0])));
+    assert_eq!(held[0].tip.point, point(first));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(acquired_tip(&h).await, point(tip));
+    assert_eq!(builds.load(Ordering::SeqCst), 1, "the tip's was kept");
+
+    let gone = Arc::downgrade(&held[0]);
+    drop(held);
+    assert_eq!(gone.strong_count(), 0, "the node keeps an older state");
+    assert!(acquire(&h, &at(first)).await.is_ok());
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+/// `openStateRefAtTarget` over a window of `k = 3`: blocks 1 to 5 at slots 10 to 50, so the
+/// window begins at block 2.
+#[test]
+fn a_target_is_found_in_the_window_or_judged_by_its_slot() {
+    use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+    use dugite_primitives::protocol_params::ProtocolParameters;
+    use dugite_primitives::time::BlockNo;
+    use AcquireTarget::{ImmutableTip, SpecificPoint, VolatileTip};
+
+    let block = |n: u8| (u64::from(n) * 10, Hash32::from_bytes([n; 32]));
+    let push = |seq: &mut LedgerSeq, n: u8| {
+        let (slot, hash) = block(n);
+        seq.push(LedgerDelta::new(SlotNo(slot), hash, BlockNo(n.into())));
+    };
+    fn found(before_tip: usize, point: Point) -> Result<Found, NotFound> {
+        Ok(Found { before_tip, point })
+    }
+    fn refused(failure: AcquireFailure, window_restarted: bool) -> Result<Found, NotFound> {
+        Err(NotFound {
+            failure,
+            window_restarted,
+        })
+    }
+    let (too_old, not_on_chain) = (AcquireFailure::PointTooOld, AcquireFailure::PointNotOnChain);
+
+    let ledger = dugite_ledger::LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let mut seq = LedgerSeq::with_defaults(ledger, 3);
+    for n in 1..=2 {
+        push(&mut seq, n);
+    }
+    // Before the window is full it begins at the origin.
+    assert_eq!(
+        find(&seq, &ImmutableTip, &Point::Origin),
+        found(2, Point::Origin)
+    );
+    let origin = SpecificPoint(CodecPoint::Origin);
+    assert_eq!(find(&seq, &origin, &Point::Origin), found(2, Point::Origin));
+    let zeros = SpecificPoint(CodecPoint::Specific(0, [0; 32]));
+    let absent = refused(not_on_chain.clone(), false);
+    assert_eq!(find(&seq, &zeros, &Point::Origin), absent);
+
+    for n in 3..=5 {
+        push(&mut seq, n);
+    }
+    // The ImmutableDB lags or is level, the answers are the same.
+    for immutable in [Point::Origin, point(block(1)), point(block(2))] {
+        let find = |target: AcquireTarget| find(&seq, &target, &immutable);
+        assert_eq!(find(VolatileTip), found(0, point(block(5))));
+        assert_eq!(find(ImmutableTip), found(3, point(block(2))));
+        for n in 2..=5u8 {
+            assert_eq!(
+                find(at(block(n))),
+                found(5 - usize::from(n), point(block(n)))
+            );
+        }
+        assert_eq!(find(origin.clone()), refused(too_old.clone(), false));
+        assert_eq!(find(at(block(1))), refused(too_old.clone(), false));
+        // A made-up hash in the slot before the window's first, in that slot, inside, after.
+        for (slot, failure) in [
+            (19, &too_old),
+            (20, &not_on_chain),
+            (30, &not_on_chain),
+            (60, &not_on_chain),
+        ] {
+            let made_up = at((slot, Hash32::from_bytes([0xEE; 32])));
+            assert_eq!(
+                find(made_up),
+                refused(failure.clone(), false),
+                "slot {slot}"
+            );
+        }
+    }
+    // The ImmutableDB is ahead, as it can be after a start: the window begins at its tip.
+    let ahead = point(block(3));
+    assert_eq!(find(&seq, &ImmutableTip, &ahead), found(2, ahead.clone()));
+    let before = find(&seq, &at(block(2)), &ahead);
+    assert_eq!(before, refused(too_old.clone(), false));
+
+    // A window started anew at block 5 (the anchor's state is the tip's then).
+    let tip = seq.tip_state();
+    seq.reset_anchor(tip);
+    push(&mut seq, 6);
+    let immutable = point(block(2));
+    let lost = refused(too_old.clone(), true);
+    assert_eq!(find(&seq, &ImmutableTip, &immutable), lost);
+    assert_eq!(find(&seq, &at(block(4)), &immutable), lost);
+    let old = find(&seq, &at(block(1)), &immutable);
+    assert_eq!(old, refused(too_old, false), "too old for cardano-node too");
+    // Not lost when the block it began at is immutable, and not once it is full.
+    let level = point(block(5));
+    assert_eq!(find(&seq, &ImmutableTip, &level), found(1, level.clone()));
+    push(&mut seq, 7);
+    push(&mut seq, 8);
+    assert_eq!(find(&seq, &ImmutableTip, &immutable), found(3, level));
+    // Nor after a rollback in a window that has been full.
+    push(&mut seq, 9);
+    seq.rollback(2);
+    let start = point(block(6));
+    assert_eq!(find(&seq, &ImmutableTip, &immutable), found(1, start));
 }
