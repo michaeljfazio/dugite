@@ -764,9 +764,9 @@ the shutdown/startup contract. For later ones see the upgrade matrix.
 
 ```bash
 # Graceful shutdown
-kill $(pidof dugite-node)     # SIGTERM
-# or
 systemctl stop dugite-node
+# or, with the process ID of this node (pgrep -fl dugite-node lists all of the machine)
+kill <PID>                    # SIGTERM; it does not wait for the end
 ```
 
 On SIGTERM (or SIGINT / `Ctrl-C`) the node demotes its peers, flushes volatile
@@ -895,8 +895,9 @@ Never delete `immutable/` for this.
 ## Re-import (only when the matrix says so)
 
 ```bash
-# Stop the node FIRST: mithril-import is refused while it runs on this directory.
-kill $(pidof dugite-node)
+# Stop the node FIRST and wait until it has ended: mithril-import is refused while it runs
+# on this directory.
+systemctl stop dugite-node    # or kill <PID>
 
 dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
 ```

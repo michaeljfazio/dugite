@@ -126,10 +126,13 @@ A **second** SIGINT/SIGTERM during shutdown forces an immediate exit
 (`exit 130` / `exit 143`), so do not repeat the signal while waiting.
 
 ```bash
-kill $(pidof dugite-node)      # correct
 systemctl stop dugite-node     # correct
-kill -9 $(pidof dugite-node)   # do not do this
+kill <PID>                     # correct
+kill -9 <PID>                  # do not do this
 ```
+
+`<PID>` is that of the one node you mean: `pgrep -fl dugite-node` lists all that run on the
+machine. `kill` does not wait, so check that the process has ended before you go on.
 
 ## Storage Issues
 
@@ -715,7 +718,7 @@ files and starts or stops forging accordingly: see
 
    ```bash
    # Edit topology.json, then:
-   kill -HUP $(pidof dugite-node)
+   kill -HUP <PID>     # of this node: pgrep -fl dugite-node
    ```
 
 2. **Log verbosity reload** — If `LogDirective` is set in the config file, the per-subsystem log filter is reloaded:
@@ -725,7 +728,7 @@ files and starts or stops forging accordingly: see
    # "LogDirective": "info,dugite_network=trace"
    #
    # Then send SIGHUP:
-   kill -HUP $(pidof dugite-node)
+   kill -HUP <PID>     # of this node: pgrep -fl dugite-node
    ```
 
    This is useful for enabling trace logging for a specific subsystem while the node is running, without disrupting sync or block production.
