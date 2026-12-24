@@ -1,0 +1,358 @@
+//! The import of a Mithril ledger state with the on-disk UTxO store: the outputs go from the
+//! `tables` file straight into a new store.
+//!
+//! Each test starts nodes on a database with the blocks of the recorded chain up to the tip of
+//! the state that is imported. Where it says "old", the database already has a store and a
+//! ledger snapshot, made by the import of an earlier state.
+
+use super::era_tag_tests::{close_node, try_build_node};
+use super::haskell_snapshot_import_tests::{
+    configuration, tables_file_with, write_snapshot, Snapshot, BLOCKS, DEBUG_CHAIN_DEP_STATE,
+    GENESIS, REAL,
+};
+use super::pulser_wire_tests::{ask_node, DEBUG_NEW_EPOCH_STATE};
+use super::startup_replay_tests::lsm_storage;
+use super::tests_store_preflight::{ImportStep, AT_IMPORT};
+use super::utxo_pairing_tests::{copy_image, sorted_utxo, store_paired};
+use super::Node;
+use dugite_ledger::utxo_store::{UtxoStore, UtxoStoreLock};
+use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+const OLD: Snapshot = REAL[0];
+const NEW: Snapshot = REAL[1];
+
+type Utxos = Vec<(TransactionInput, TransactionOutput)>;
+
+/// A database with the chain up to the block of [`NEW`], and nothing else.
+fn database() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("shelley-genesis.json"), GENESIS).unwrap();
+    std::fs::create_dir_all(dir.path().join("db/immutable")).unwrap();
+    let mut blocks: Vec<Vec<u8>> = Vec::new();
+    let mut d = minicbor::Decoder::new(BLOCKS);
+    while blocks.last().is_none_or(|b| slot_of(b) < NEW.0) {
+        let start = d.position();
+        d.skip().unwrap();
+        blocks.push(BLOCKS[start..d.position()].to_vec());
+    }
+    assert_eq!(slot_of(blocks.last().unwrap()), NEW.0);
+    super::start_sequence_tests::append_to_the_immutable_db(dir.path(), &blocks);
+    dir
+}
+
+fn slot_of(block: &[u8]) -> u64 {
+    dugite_serialization::decode_block(block).unwrap().slot().0
+}
+
+fn store_of(dir: &Path) -> PathBuf {
+    dir.join("db/utxo-store")
+}
+
+/// The files of the state at `slot`, as `mithril-import` leaves them.
+fn files_at(dir: &Path, slot: u64) -> PathBuf {
+    let files = dir.join("db/haskell-ledger").join(slot.to_string());
+    std::fs::create_dir_all(&files).unwrap();
+    files
+}
+
+/// Leave `NEW` in the database, with `tables` for its outputs.
+fn to_import(dir: &Path, tables: &[u8]) -> PathBuf {
+    let files = files_at(dir, NEW.0);
+    write_snapshot(&files, NEW.2, tables);
+    files
+}
+
+fn start(dir: &Path) -> anyhow::Result<Node> {
+    let mut storage = lsm_storage();
+    // Every output is on disk as soon as the next one comes.
+    storage.utxo.memtable_size_mb = 0;
+    try_build_node(dir, storage)
+}
+
+/// The slot (0 for genesis) and the outputs that a start on `dir` begins with.
+async fn start_of(dir: &Path) -> (u64, Utxos) {
+    let node = start(dir).expect("the node starts");
+    assert!(store_paired(&node).await);
+    let slot = node.ledger_state.read().await.tip.point.slot();
+    let utxos = sorted_utxo(&node).await;
+    close_node(node).await;
+    (slot.map_or(0, |s| s.0), utxos)
+}
+
+/// A database whose node has started from [`OLD`], with those outputs. The tables are not
+/// those of the chain, so that no start from another state has the same.
+async fn old_database() -> (tempfile::TempDir, Utxos) {
+    let dir = database();
+    write_snapshot(&files_at(dir.path(), OLD.0), OLD.2, &tables_file_with(2).0);
+    let (slot, utxos) = start_of(dir.path()).await;
+    assert_eq!((slot, utxos.len()), (OLD.0, 800));
+    assert!(
+        !dir.path().join("db/haskell-ledger").exists(),
+        "control: the state was imported"
+    );
+    (dir, utxos)
+}
+
+fn at_step(step: ImportStep, f: impl FnOnce() + 'static) {
+    AT_IMPORT.with(|c| *c.borrow_mut() = Some((step, Box::new(f))));
+}
+
+/// The step was reached.
+fn assert_step_was_met() {
+    assert!(AT_IMPORT.with(|c| c.borrow_mut().take()).is_none());
+}
+
+/// The ledger is the same as when the outputs were collected in memory, saved in the ledger
+/// snapshot and moved to the store by the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
+    for tables in [NEW.3.to_vec(), tables_file_with(1).0] {
+        let direct = database();
+        to_import(direct.path(), &tables);
+        let direct_node = start(direct.path()).unwrap();
+
+        let by_memory = database();
+        let files = to_import(by_memory.path(), &tables);
+        let db = by_memory.path().join("db");
+        let (_, params, config) = configuration(super::era_tag_tests::triggers_up_to(
+            dugite_primitives::era::Era::Conway,
+        ));
+        let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+        Node::import_haskell_ledger_snapshot(&files, &latest, &params, &config, None).unwrap();
+        assert!(!store_of(by_memory.path()).exists(), "control");
+        std::fs::remove_dir_all(db.join("haskell-ledger")).unwrap();
+        let memory_node = start(by_memory.path()).unwrap();
+
+        let utxos = sorted_utxo(&memory_node).await;
+        assert!(utxos.len() >= 8, "{}", utxos.len());
+        assert_eq!(sorted_utxo(&direct_node).await, utxos);
+        assert!(store_paired(&direct_node).await && store_paired(&memory_node).await);
+        for query in [DEBUG_NEW_EPOCH_STATE, DEBUG_CHAIN_DEP_STATE] {
+            let query = minicbor::to_vec([query]).unwrap();
+            let want = ask_node(&memory_node, &query).await;
+            assert!(want.len() > 100, "{}", want.len());
+            assert!(ask_node(&direct_node, &query).await == want, "{query:?}");
+        }
+        {
+            let a = direct_node.ledger_state.read().await;
+            let b = memory_node.ledger_state.read().await;
+            assert_eq!(a.tip, b.tip);
+            assert_eq!(a.tip.point.slot().unwrap().0, NEW.0);
+            let stake = |l: &dugite_ledger::LedgerState| {
+                let mut stake: Vec<_> = l
+                    .certs
+                    .stake_distribution
+                    .stake_map
+                    .iter()
+                    .filter(|(_, coin)| coin.0 > 0)
+                    .map(|(key, coin)| (*key, coin.0))
+                    .collect();
+                stake.sort();
+                stake
+            };
+            assert_eq!(stake(&a), stake(&b));
+            let pools = |l: &dugite_ledger::LedgerState| {
+                let s = &l.epochs.snapshots;
+                [&s.mark, &s.set, &s.go].map(|s| s.as_ref().map(|s| s.pool_stake.clone()))
+            };
+            assert_eq!(pools(&a), pools(&b));
+            assert_eq!(a.epochs.ptr_stake, b.epochs.ptr_stake);
+        }
+        close_node(direct_node).await;
+        close_node(memory_node).await;
+    }
+}
+
+/// A node that is killed during the import starts again with the whole import. Without the
+/// files, it uses nothing of the store that was being filled: it begins with the old store as
+/// long as that one is there, and with genesis after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_import_leaves_no_store_that_a_start_would_use() {
+    let (old, old_utxos) = old_database().await;
+    to_import(old.path(), NEW.3);
+    let empty = database();
+    let genesis = start_of(empty.path()).await;
+    assert_eq!(genesis.0, 0);
+
+    for step in [
+        ImportStep::Verified,
+        ImportStep::Wiped,
+        ImportStep::Entry(4),
+        ImportStep::BeforeStoreSnapshot,
+        ImportStep::BeforeLedgerSnapshot,
+    ] {
+        let run = tempfile::tempdir().unwrap();
+        copy_image(old.path(), run.path());
+        let [killed, without_files, store] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        {
+            let from = run.path().to_path_buf();
+            let to = [&killed, &without_files, &store].map(|d| d.path().to_path_buf());
+            at_step(step, move || to.iter().for_each(|to| copy_image(&from, to)));
+        }
+        let imported = start_of(run.path()).await;
+        assert_step_was_met();
+        assert_eq!((imported.0, imported.1.len()), (NEW.0, 8), "control");
+
+        let half_filled = store_of(store.path());
+        assert_eq!(half_filled.exists(), step != ImportStep::Wiped, "{step:?}");
+        if matches!(step, ImportStep::Entry(_) | ImportStep::BeforeStoreSnapshot) {
+            assert!(
+                UtxoStore::open(&half_filled).unwrap().holds_entries(),
+                "control, {step:?}: outputs are on disk"
+            );
+        }
+
+        assert!(start_of(killed.path()).await == imported, "{step:?}");
+
+        std::fs::remove_dir_all(without_files.path().join("db/haskell-ledger")).unwrap();
+        let (slot, utxos) = start_of(without_files.path()).await;
+        if step == ImportStep::Verified {
+            assert!(slot == OLD.0 && utxos == old_utxos, "{step:?}: slot {slot}");
+        } else {
+            assert!(slot == 0 && utxos == genesis.1, "{step:?}: slot {slot}");
+        }
+    }
+}
+
+/// Files that cannot be imported cost the node nothing: every start goes on from its own
+/// ledger snapshot and store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_cannot_be_imported_leave_the_old_store() {
+    let (old, old_utxos) = old_database().await;
+    let good = NEW.3;
+    let mut changed = good.to_vec();
+    changed[good.len() / 2] ^= 1;
+    let mut no_header = good.to_vec();
+    no_header[0] = 0x82;
+
+    for (what, tables, right_checksum) in [
+        ("a changed byte", &changed[..], false),
+        ("cut short", &good[..good.len() - 10], false),
+        (
+            "cut short, with the checksum of that",
+            &good[..good.len() - 10],
+            true,
+        ),
+        (
+            "another header, with the checksum of that",
+            &no_header[..],
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_image(old.path(), dir.path());
+        let files = to_import(dir.path(), if right_checksum { tables } else { good });
+        std::fs::write(files.join("tables"), tables).unwrap();
+        for _ in 0..2 {
+            let (slot, utxos) = start_of(dir.path()).await;
+            assert!(slot == OLD.0 && utxos == old_utxos, "{what}: slot {slot}");
+        }
+        // Control: with the right files it is imported.
+        to_import(dir.path(), good);
+        assert_eq!(start_of(dir.path()).await.0, NEW.0, "{what}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    copy_image(old.path(), dir.path());
+    let meta = to_import(dir.path(), good).join("meta");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    let other = text.replace(r#""tablesCodecVersion":1"#, r#""tablesCodecVersion":2"#);
+    assert_ne!(other, text);
+    std::fs::write(&meta, other).unwrap();
+    assert_eq!(start_of(dir.path()).await.0, OLD.0);
+}
+
+/// A store that someone holds, from before the start or from after the files were checked, is
+/// not wiped. The start stops, and the next one imports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_store_is_not_wiped_by_the_import() {
+    let (old, old_utxos) = old_database().await;
+    to_import(old.path(), NEW.3);
+    for during in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        copy_image(old.path(), dir.path());
+        let store = store_of(dir.path());
+        // The copy has no lock file, and only one that is there can be held.
+        drop(UtxoStore::open(&store).unwrap());
+
+        let holder: Rc<RefCell<Option<UtxoStoreLock>>> = Rc::default();
+        let hold = {
+            let (holder, store) = (holder.clone(), store.clone());
+            move || *holder.borrow_mut() = UtxoStore::hold_lock(&store).unwrap()
+        };
+        if during {
+            at_step(ImportStep::Verified, hold);
+        } else {
+            hold();
+        }
+        let error = start(dir.path()).err().expect("refused").to_string();
+        assert_step_was_met();
+        assert!(holder.borrow().is_some(), "control: the store was held");
+        assert!(error.contains("is locked by another process"), "{error}");
+        assert!(error.contains("Nothing was changed"), "{error}");
+        holder.borrow_mut().take();
+
+        let kept = tempfile::tempdir().unwrap();
+        copy_image(dir.path(), kept.path());
+        std::fs::remove_dir_all(kept.path().join("db/haskell-ledger")).unwrap();
+        let (slot, utxos) = start_of(kept.path()).await;
+        assert!(slot == OLD.0 && utxos == old_utxos, "slot {slot}");
+        assert_eq!(start_of(dir.path()).await.0, NEW.0);
+    }
+}
+
+/// The tables file is cut short or changed after its checksum was compared. The start stops
+/// with an error that names it, and the next one sees that the checksum is wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tables_file_that_changes_while_it_is_read_stops_the_start() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const READ_SIZE: u64 = dugite_serialization::mempack::reader::READ_SIZE as u64;
+    let (old, _) = old_database().await;
+    // Longer than what is read at once.
+    let tables = tables_file_with(60).0;
+    assert!(tables.len() as u64 > 3 * READ_SIZE, "{}", tables.len());
+    to_import(old.path(), &tables);
+
+    let cut: fn(PathBuf) = |path| {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(3 * READ_SIZE / 2).unwrap();
+    };
+    let change: fn(PathBuf) = |path| {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut byte = [0];
+        file.seek(SeekFrom::Start(5 * READ_SIZE / 2)).unwrap();
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(5 * READ_SIZE / 2)).unwrap();
+        file.write_all(&[byte[0] ^ 1]).unwrap();
+    };
+    let cases = [
+        (ImportStep::Verified, cut, "become shorter", OLD.0),
+        (ImportStep::Verified, change, "has changed", OLD.0),
+        (ImportStep::Entry(10), cut, "become shorter", 0),
+        (ImportStep::Entry(10), change, "has changed", 0),
+    ];
+    for (step, damage, says, next) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        copy_image(old.path(), dir.path());
+        let path = files_at(dir.path(), NEW.0).join("tables");
+        {
+            let path = path.clone();
+            at_step(step, move || damage(path));
+        }
+        let mut storage = lsm_storage();
+        storage.utxo.memtable_size_mb = 1;
+        let error = try_build_node(dir.path(), storage);
+        let error = error.err().expect("refused").to_string();
+        assert_step_was_met();
+        assert!(error.contains(says), "{step:?}: {error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(start_of(dir.path()).await.0, next, "{step:?}, {says}");
+    }
+}

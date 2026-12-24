@@ -2903,11 +2903,16 @@ impl Node {
         if haskell_ledger_dir.exists() {
             info!("Found Haskell ledger state from Mithril ancillary import");
             if let Some(snapshot_dir) = newest {
+                let store_dir = args.database_path.join("utxo-store");
+                let utxo = &args.storage_config.utxo;
+                let store = (utxo.backend == dugite_storage::UtxoBackend::Lsm)
+                    .then_some((store_dir.as_path(), utxo));
                 match Self::import_haskell_ledger_snapshot(
                     &snapshot_dir,
                     &snapshot_path,
                     &protocol_params,
                     &genesis_config,
+                    store,
                 ) {
                     Ok(()) => {
                         info!("Haskell ledger import complete; native snapshot saved");
@@ -2924,6 +2929,7 @@ impl Node {
                     }
                     // A replay from genesis would run into the same setting.
                     Err(e) if e.is::<start_era::OtherEpochNumbers>() => return Err(e),
+                    Err(e) if e.is::<ImportStopped>() => return Err(e),
                     Err(e) => {
                         warn!(
                             "Failed to import Haskell ledger snapshot: {e:#}. \
@@ -12494,21 +12500,36 @@ impl Node {
     /// ledger snapshot. Called once during Mithril ancillary import; the resulting
     /// `ledger-snapshot.bin` is then loaded by the normal startup path.
     ///
-    /// The UTxO set from the tvar file is loaded into an in-memory `UtxoSet` inside
-    /// the `LedgerState`. The normal startup code will migrate these entries to the
-    /// on-disk LSM store when it calls `attach_utxo_store()`.
-    #[allow(clippy::too_many_arguments)]
+    /// With `store`, the folder and settings of the on-disk UTxO store, the UTxOs go
+    /// straight into a new store there, and the ledger snapshot is saved without them, as
+    /// at every other save of a node with that backend. Without it they are collected in
+    /// memory and saved in the ledger snapshot.
+    ///
+    /// The old store is wiped only when the files have the checksum in `meta`, the state is
+    /// decoded and the header of the tables is right. From then on until the new store's
+    /// snapshot is saved, the store has none that a ledger snapshot could be paired with, so
+    /// a start after a crash in between does not use what is in it. The files in
+    /// `haskell-ledger` are deleted last, so that start does the import again.
     fn import_haskell_ledger_snapshot(
         snapshot_dir: &std::path::Path,
         native_snapshot_path: &std::path::Path,
         protocol_params: &ProtocolParameters,
         genesis_config: &dugite_ledger::GenesisConfig,
+        store: Option<(&std::path::Path, &dugite_storage::config::UtxoConfig)>,
     ) -> anyhow::Result<()> {
         use anyhow::Context;
-        use dugite_primitives::address::Address;
-        use dugite_primitives::hash::{Hash32, PolicyId};
-        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
-        use dugite_primitives::value::{AssetName, Value};
+        use std::io::Read;
+
+        // A store that someone holds is not touched. Asked again when it is wiped.
+        let store_held = |e: &dugite_ledger::utxo_store::UtxoStoreError, dir: &std::path::Path| {
+            anyhow::Error::new(ImportStopped(
+                Self::utxo_store_locked_error(dir, e, true).to_string(),
+            ))
+        };
+        if let Some((dir, _)) = store {
+            dugite_ledger::utxo_store::UtxoStore::check_not_locked(dir)
+                .map_err(|e| store_held(&e, dir))?;
+        }
 
         // ── Decode the state file ────────────────────────────────────────
         let state_path = snapshot_dir.join("state");
@@ -12536,13 +12557,15 @@ impl Node {
             .with_context(|| format!("reading snapshot meta at {}", meta_path.display()))?;
         let expected_checksum =
             dugite_serialization::mempack::parse_snapshot_checksum(&meta_bytes)?;
-        let tables_crc = resolve_inmemory_tables_path(snapshot_dir)
-            .map(|p| -> anyhow::Result<u32> {
-                let blob = std::fs::read(&p)
-                    .with_context(|| format!("reading tables file at {} for CRC", p.display()))?;
-                Ok(crc32fast::hash(&blob))
+        let tables = resolve_inmemory_tables_path(snapshot_dir)
+            .map(|path| -> anyhow::Result<_> {
+                let (crc, len) = crc_of_file(&path).with_context(|| {
+                    format!("reading tables file at {} for CRC", path.display())
+                })?;
+                Ok((path, crc, len))
             })
             .transpose()?;
+        let tables_crc = tables.as_ref().map(|(_, crc, _)| *crc);
         let computed_checksum = dugite_serialization::mempack::snapshot_crc_of_concat(
             crc32fast::hash(&state_data),
             tables_crc,
@@ -12560,6 +12583,7 @@ impl Node {
 
         let hs = dugite_serialization::haskell_snapshot::decode_state_file(&state_data)
             .context("Failed to decode Haskell ExtLedgerState")?;
+        drop(state_data);
 
         info!(
             epoch = hs.epoch.0,
@@ -12585,6 +12609,8 @@ impl Node {
             }
             .into());
         }
+        let era = hs.era;
+        drop(hs);
         dugite_storage::progress::mark();
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
@@ -12596,12 +12622,12 @@ impl Node {
         // ships today.  Hard-coding `tables/tvar` silently skipped the UTxO load
         // on every fresh preview import (#495), leaving `utxos=0` in the saved
         // native snapshot and tripping the UTxO-empty-gate on the next startup.
-        if let Some(tvar_path) = resolve_inmemory_tables_path(snapshot_dir) {
-            let tvar_data = std::fs::read(&tvar_path)
-                .with_context(|| format!("reading tvar file at {}", tvar_path.display()))?;
+        if let Some((tvar_path, tables_crc, tables_len)) = tables {
+            #[cfg(test)]
+            tests_store_preflight::run_at_import(tests_store_preflight::ImportStep::Verified);
             info!(
                 path = %tvar_path.display(),
-                bytes = tvar_data.len(),
+                bytes = tables_len,
                 "Loading UTxO set from MemPack tables blob"
             );
 
@@ -12626,225 +12652,79 @@ impl Node {
             // Authoritatively resolve the on-disk MemPack `TxIx` byte order from
             // the sibling `meta` file's `backend` + `tablesCodecVersion`. See
             // `resolve_snapshot_txix_endianness` for the full upstream rationale.
-            let endianness = resolve_snapshot_txix_endianness(snapshot_dir, &tvar_data)?;
+            let mut head = Vec::new();
+            std::fs::File::open(&tvar_path)
+                .and_then(|file| {
+                    file.take(dugite_serialization::mempack::TXIX_SAMPLE_BYTES as u64)
+                        .read_to_end(&mut head)
+                })
+                .with_context(|| format!("reading tvar file at {}", tvar_path.display()))?;
+            let endianness = resolve_snapshot_txix_endianness(snapshot_dir, &head)?;
+            drop(head);
 
-            let iter = dugite_serialization::mempack::TvarIterator::new_with_endianness(
-                &tvar_data, endianness,
-            )
-            .context("Failed to create tvar iterator with the version-derived TxIx endianness")?;
+            let tables = ImportedTables {
+                path: &tvar_path,
+                crc: tables_crc,
+                len: tables_len,
+                endianness,
+                era,
+            };
+            let stopped = |what: String| import_stopped(&tvar_path, what);
 
-            let mut utxo_count = 0u64;
-            // NO-SILENT-SKIP: every malformed UTxO entry (empty/un-parseable
-            // address, un-parseable multi-asset rep, >32-byte asset name) is now
-            // a HARD ERROR that aborts the whole import — mirroring Haskell
-            // `loadSnapshot`, which throws `ReadSnapshotFailed` on any decode
-            // failure rather than importing a partial UTxO set. There is no
-            // "skipped" count by construction.
-            // HARD SAFETY NET: accumulate the decoded TxIx distribution and refuse
-            // the import if it looks mis-keyed (no silent corruption — the cardinal
-            // rule). This guards the version-derived decision regardless of how it
-            // was reached. `endianness` is the version-derived choice from above.
-            let mut txix_dist = dugite_serialization::mempack::TxIxDistribution::default();
-            for result in iter {
-                let (txin, txout) = result.context("Failed to decode tvar entry")?;
-                txix_dist.observe_txix(txin.txix);
-
-                // Convert MemPackTxIn → TransactionInput
-                let input = TransactionInput {
-                    transaction_id: txin.txid,
-                    index: txin.txix as u32,
-                };
-
-                // Convert MemPackTxOut → TransactionOutput.
-                //
-                // All tags (including 2/3 Addr28Extra compact forms) now
-                // produce a fully decoded address and coin value via
-                // dugite-serialization. A zero coin is legal for multi-asset
-                // entries.
-                //
-                // HARD-ERROR (no-silent-skip): an empty / un-parseable address
-                // is a malformed CONTAINER entry, not a benign leaf. Haskell
-                // `loadSnapshot` aborts the whole import on any decode failure
-                // (`InitFailureRead . ReadSnapshotFailed`, InMemory.hs) — never a
-                // partial UTxO set. Silently dropping a UTxO entry here would
-                // build a wrong ledger state at the live tip ("input not found").
-                //
-                // NOTE: the larger opaque-`CompactAddr`-store refactor (keep the
-                // raw addr bytes verbatim like Haskell's MemPack `CompactAddr`
-                // newtype rather than round-tripping through `Address`) is OUT OF
-                // SCOPE here and tracked separately; this change only flips the
-                // existing silent-skip to the immediate hard-error.
-                if txout.address.is_empty() {
-                    return Err(anyhow::anyhow!(
-                        "import: empty address in imported TxOut for input {input:?}; \
-                         refusing a silent UTxO drop (Haskell loadSnapshot aborts on a \
-                         malformed entry)"
-                    ));
-                }
-
-                let address = Address::from_bytes(&txout.address).map_err(|e| {
-                    anyhow::anyhow!(e).context(format!(
-                        "import: un-parseable address in imported TxOut for input {input:?}; \
-                         refusing a silent UTxO drop (Haskell loadSnapshot aborts on a \
-                         malformed entry)"
-                    ))
-                })?;
-                // Reconstruct the FULL value (lovelace + multi-asset). The
-                // MemPack decoder hands back the opaque `CompactValue` rep
-                // ShortByteString plus its `numMA` count; parse it into
-                // (PolicyId, AssetName, qty) triples so imported UTxO values are
-                // complete. A bare `Value::lovelace` would silently drop every
-                // native token, building wrong `txInfoInputs` values in the
-                // phase-2 ScriptContext (the #10 secondary gap).
-                let mut value = Value::lovelace(txout.coin);
-                if let Some(ref rep) = txout.multi_asset {
-                    match dugite_serialization::mempack::compact::parse_multi_asset_rep(
-                        rep,
-                        txout.num_assets as usize,
-                    ) {
-                        Ok(triples) => {
-                            for (pid, name, qty) in triples {
-                                let policy = PolicyId::from_bytes(pid);
-                                // HARD-ERROR (no-silent-skip): a name > 32 bytes
-                                // is impossible in a well-formed `CompactValue`
-                                // (Haskell `Mary.Value` MemPack), so it means the
-                                // snapshot entry is corrupt. Dropping the token
-                                // would silently corrupt the UTxO value; abort
-                                // the import instead (Haskell `loadSnapshot`
-                                // aborts on a malformed entry — InMemory.hs).
-                                let asset_name = AssetName::new(name).map_err(|e| {
-                                    anyhow::anyhow!(e).context(format!(
-                                        "import: corrupt multi-asset name (>32 bytes) in \
-                                         imported TxOut for input {input:?}; refusing a silent \
-                                         token drop (value corruption)"
-                                    ))
-                                })?;
-                                *value
-                                    .multi_asset
-                                    .entry(policy)
-                                    .or_default()
-                                    .entry(asset_name)
-                                    .or_default() += qty;
-                            }
+            if let Some((dir, config)) = store {
+                let at = dir.display();
+                if dir
+                    .try_exists()
+                    .map_err(|e| stopped(format!("cannot read {at}: {e}")))?
+                {
+                    // Each output is decoded before anything is lost: files that cannot be
+                    // imported cost the node no store, now or at any later start.
+                    // `mithril-import` leaves no store, and then once is enough.
+                    tables.for_each_output(|_, _| ())?;
+                    start_point::wipe_utxo_store(dir).map_err(|e| match e {
+                        start_point::WipeError::Lock(e) => store_held(&e, dir),
+                        start_point::WipeError::Io(e) => {
+                            stopped(format!("cannot wipe the UTxO store at {at}: {e}"))
                         }
-                        Err(e) => {
-                            // HARD-ERROR (no-silent-skip): a `CompactValue` rep
-                            // that does not parse is a malformed snapshot entry.
-                            // Importing an ADA-only value would SILENTLY DROP every
-                            // native token (value corruption), building wrong
-                            // `txInfoInputs` values in the phase-2 ScriptContext.
-                            // Haskell `loadSnapshot` aborts the whole import on a
-                            // CBOR/MemPack decode failure (InMemory.hs) — mirror it.
-                            return Err(anyhow::anyhow!(e).context(format!(
-                                "import: failed to parse imported multi-asset rep for input \
-                                 {input:?}; refusing to import an ADA-only value that would \
-                                 silently drop native tokens (value corruption)"
-                            )));
-                        }
-                    }
+                    })?;
                 }
-
-                let datum = if let Some(ref hash_bytes) = txout.datum_hash {
-                    OutputDatum::DatumHash(Hash32::from_bytes(*hash_bytes))
-                } else if let Some(ref inline_cbor) = txout.datum {
-                    // Inline datum (MemPack `Datum binaryData`): `BinaryData` is a
-                    // newtype over `ShortByteString` carrying the ORIGINAL on-chain
-                    // CBOR of the Plutus `Data`. The tag-5/tag-4 decoder already
-                    // stripped the MemPack VarLen length wrapper, so `inline_cbor`
-                    // is the bare datum CBOR — decode it with the SAME decoder used
-                    // for tag-24 inline datums during normal block decode and keep
-                    // the verbatim bytes for byte-exact re-encoding.
-                    //
-                    // OPAQUE-STORE (matches Haskell `BinaryData` MemPack newtype):
-                    // best-effort decode but never hard-error / never drop the
-                    // datum. See `import_inline_datum` for the full Haskell
-                    // grounding (`Cardano.Ledger.Plutus.Data`).
-                    import_inline_datum(inline_cbor)
-                } else {
-                    OutputDatum::None
-                };
-
-                // Reference scripts: the MemPack `AlonzoScript` blob recovered by
-                // the tag-5 (`TxOutCompactRefScript`) decoder. Classify it into a
-                // typed `ScriptRef` so a Mithril-fast-started node can resolve
-                // reference scripts at the live tip (without this, every imported
-                // UTxO dropped its script bytes — see #10/#495 follow-up).
-                //
-                // The Plutus language tag maps the same way in every era (0→V1,
-                // 1→V2, 2→V3, 3→V4), but each era's `PlutusScript` MemPack instance
-                // unpacks only its own languages (Babbage 0-1, Conway 0-2, Dijkstra
-                // 0-3) and fails on any other tag, so `decode_imported_script_ref`
-                // checks the tag against the snapshot era.
-                //
-                // OPAQUE-STORE vs HARD-ERROR (#10 commit-B re-fix, path 2): the
-                // Plutus body is `PlutusBinary` (a `newtype … ShortByteString
-                // deriving newtype (… MemPack)`), so it is stored OPAQUELY with no
-                // structural re-decode — a structurally-odd-but-framed Plutus body
-                // does NOT error. Only frame-level problems HARD-ERROR: a truncated
-                // frame or unknown AlonzoScript tag (`parse_script_ref_kind`), an
-                // out-of-range Plutus language tag, or a malformed native (timelock)
-                // body — the native body IS structurally decoded because Haskell's
-                // `Timelock` MemPack `unpackM` calls `unpackMemoBytesM` (structural),
-                // unlike `PlutusBinary`. See `decode_imported_script_ref`. In every
-                // error case we refuse the import rather than silently drop the
-                // script_ref.
-                let script_ref: Option<dugite_primitives::transaction::ScriptRef> =
-                    match txout.script_ref.as_deref() {
-                        Some(blob) => {
-                            let kind =
-                                dugite_serialization::mempack::txout::parse_script_ref_kind(blob)
-                                    .map_err(|e| {
-                                    anyhow::anyhow!(e).context(format!(
-                                        "import: failed to classify MemPack reference-script \
-                                             (tag-5) blob for input {input:?}; refusing to import \
-                                             a silently-dropped script_ref"
-                                    ))
-                                })?;
-                            Some(decode_imported_script_ref(kind, hs.era)?)
-                        }
-                        None => None,
-                    };
-
-                let output = TransactionOutput {
-                    address,
-                    value,
-                    datum,
-                    script_ref,
-                    is_legacy: false,
-                    raw_cbor: None,
-                };
-
-                state.utxo.utxo_set.insert(input, output);
-                utxo_count += 1;
-
-                if utxo_count.is_multiple_of(100_000) {
-                    dugite_storage::progress::mark();
-                }
-                if utxo_count.is_multiple_of(1_000_000) {
-                    info!("Loaded {utxo_count} UTxOs...");
-                }
+                #[cfg(test)]
+                tests_store_preflight::run_at_import(tests_store_preflight::ImportStep::Wiped);
+                let new = dugite_ledger::utxo_store::UtxoStore::open_with_config(
+                    dir,
+                    config.memtable_size_mb,
+                    config.block_cache_size_mb,
+                    config.bloom_filter_bits_per_key,
+                )
+                .map_err(|e| stopped(format!("cannot create the UTxO store at {at}: {e}")))?;
+                state.utxo.utxo_set.attach_store(new);
+                // Nothing asks this set for an address, and the start makes the index again.
+                state.utxo.utxo_set.set_indexing_enabled(false);
+                info!(path = %at, "The UTxO set goes into a new UTxO store");
             }
 
-            // HARD SAFETY NET: refuse the import if the decoded TxIx distribution
-            // is mis-keyed (e.g. wrong endianness mapped real 1..255 onto multiples
-            // of 256). Erroring here is strictly better than silently storing a
-            // corrupt UTxO set that would cause spurious "input not found" /
-            // wrong-value failures at the live tip.
-            dugite_serialization::mempack::assert_txix_distribution_sane(&txix_dist, endianness)
-                .with_context(|| {
-                    format!(
-                        "imported UTxO set from {} has a mis-keyed TxIx distribution \
-                         (endianness {endianness:?}); refusing to proceed",
-                        tvar_path.display()
-                    )
-                })?;
-
-            info!(
-                utxo_count,
-                txix_low = txix_dist.low,
-                txix_mult256 = txix_dist.mult256,
-                "UTxO loading from tvar file complete"
-            );
+            let set = &mut state.utxo.utxo_set;
+            tables.for_each_output(|input, output| {
+                set.insert(input, output);
+                #[cfg(test)]
+                tests_store_preflight::run_at_import(tests_store_preflight::ImportStep::Entry(
+                    set.len() as u64,
+                ));
+            })?;
+            if store.is_some() {
+                #[cfg(test)]
+                tests_store_preflight::run_at_import(
+                    tests_store_preflight::ImportStep::BeforeStoreSnapshot,
+                );
+                // Before the ledger snapshot: that one is used only with its pair.
+                state
+                    .save_utxo_snapshot()
+                    .map_err(|e| stopped(e.to_string()))?;
+                #[cfg(test)]
+                tests_store_preflight::run_at_import(
+                    tests_store_preflight::ImportStep::BeforeLedgerSnapshot,
+                );
+            }
         } else {
             warn!(
                 snapshot_dir = %snapshot_dir.display(),
@@ -12862,9 +12742,15 @@ impl Node {
             hard_forks = ?state.era_starts,
             "Saving native ledger snapshot from Haskell import"
         );
-        state
-            .save_snapshot(native_snapshot_path)
-            .map_err(|e| anyhow::anyhow!("Failed to save native snapshot: {e}"))?;
+        state.save_snapshot(native_snapshot_path).map_err(|e| {
+            let what = format!("Failed to save native snapshot: {e}");
+            if state.utxo.utxo_set.has_store() {
+                // The old store is gone, and a replay would need the same disk.
+                import_stopped(snapshot_dir, what)
+            } else {
+                anyhow::anyhow!(what)
+            }
+        })?;
 
         info!("Native ledger snapshot saved successfully");
         Ok(())
@@ -15343,6 +15229,8 @@ mod gsm_startup_tests;
 mod haa_local_roots_tests;
 #[cfg(test)]
 mod handshake_reply_tests;
+#[cfg(test)]
+mod haskell_import_store_tests;
 #[cfg(test)]
 mod haskell_snapshot_import_tests;
 #[cfg(test)]
@@ -19625,6 +19513,349 @@ fn is_failed_read(e: &anyhow::Error) -> bool {
         .any(|e| !matches!(e.kind(), NotFound | UnexpectedEof | InvalidData))
 }
 
+/// An import of a Mithril ledger state that ends the start: neither its files nor the
+/// chain are to blame, and a replay from genesis would be the wrong way out.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ImportStopped(String);
+
+/// What failed is not to be blamed on the files, or it came with files that had the right
+/// checksum. The next start begins with the checksum again.
+fn import_stopped(tables: &std::path::Path, what: String) -> anyhow::Error {
+    anyhow::Error::new(ImportStopped(format!(
+        "The start stops: {what}. This is the import of a Mithril ledger state from {}; without \
+         it the node would replay from genesis. Check the disk, the free space and permissions \
+         (and the limit on open files, `ulimit -n`) and restart: the import then starts from the \
+         beginning, and nothing of this one is used.",
+        tables.display()
+    )))
+}
+
+/// The tables file of a Haskell ledger snapshot, whose checksum was right.
+struct ImportedTables<'a> {
+    path: &'a std::path::Path,
+    crc: u32,
+    len: u64,
+    endianness: dugite_serialization::mempack::TxIxEndianness,
+    era: dugite_primitives::era::Era,
+}
+
+impl ImportedTables<'_> {
+    /// Show `visit` every output in the file. An error where one is malformed, and where the
+    /// file is no longer the one that had the checksum: then `visit` has seen a part of it.
+    fn for_each_output(
+        &self,
+        visit: impl FnMut(
+            dugite_primitives::transaction::TransactionInput,
+            dugite_primitives::transaction::TransactionOutput,
+        ),
+    ) -> anyhow::Result<()> {
+        let stopped = |what: String| import_stopped(self.path, what);
+        let file = std::fs::File::open(self.path)
+            .map_err(|e| stopped(format!("reading {}: {e}", self.path.display())))?;
+        // The checksum again, of the bytes that `visit` sees: the file can have changed since
+        // it was compared with `meta`. An entry may be malformed for that reason, so it is
+        // looked at first.
+        let mut file = CrcReader::new(file);
+        let decoded = self.decode(&mut file, visit);
+        if decoded.as_ref().is_err_and(|e| e.is::<ImportStopped>()) {
+            return decoded;
+        }
+        std::io::copy(&mut file, &mut std::io::sink())
+            .map_err(|e| stopped(format!("reading {}: {e}", self.path.display())))?;
+        if file.crc() != self.crc {
+            return Err(stopped(format!(
+                "{} has changed while it was read",
+                self.path.display()
+            )));
+        }
+        decoded
+    }
+
+    fn decode(
+        &self,
+        file: impl std::io::Read,
+        mut visit: impl FnMut(
+            dugite_primitives::transaction::TransactionInput,
+            dugite_primitives::transaction::TransactionOutput,
+        ),
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use dugite_primitives::address::Address;
+        use dugite_primitives::hash::{Hash32, PolicyId};
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        use dugite_primitives::value::{AssetName, Value};
+        use dugite_serialization::mempack::reader::{TvarReadError, TvarReader};
+
+        let read_failed = |e: TvarReadError| match e {
+            TvarReadError::Read(_) => {
+                import_stopped(self.path, format!("{}: {e}", self.path.display()))
+            }
+            TvarReadError::Entry(e) => {
+                anyhow::Error::new(e).context("Failed to decode the tables file")
+            }
+        };
+        let entries = TvarReader::new(file, self.len, self.endianness).map_err(read_failed)?;
+
+        let mut utxo_count = 0u64;
+        // NO-SILENT-SKIP: every malformed UTxO entry (empty/un-parseable
+        // address, un-parseable multi-asset rep, >32-byte asset name) is now
+        // a HARD ERROR that aborts the whole import — mirroring Haskell
+        // `loadSnapshot`, which throws `ReadSnapshotFailed` on any decode
+        // failure rather than importing a partial UTxO set. There is no
+        // "skipped" count by construction.
+        // HARD SAFETY NET: accumulate the decoded TxIx distribution and refuse
+        // the import if it looks mis-keyed (no silent corruption — the cardinal
+        // rule). This guards the version-derived decision regardless of how it
+        // was reached. `endianness` is the version-derived choice from above.
+        let mut txix_dist = dugite_serialization::mempack::TxIxDistribution::default();
+        for result in entries {
+            let (txin, txout) = result.map_err(read_failed)?;
+            txix_dist.observe_txix(txin.txix);
+
+            // Convert MemPackTxIn → TransactionInput
+            let input = TransactionInput {
+                transaction_id: txin.txid,
+                index: txin.txix as u32,
+            };
+
+            // Convert MemPackTxOut → TransactionOutput.
+            //
+            // All tags (including 2/3 Addr28Extra compact forms) now
+            // produce a fully decoded address and coin value via
+            // dugite-serialization. A zero coin is legal for multi-asset
+            // entries.
+            //
+            // HARD-ERROR (no-silent-skip): an empty / un-parseable address
+            // is a malformed CONTAINER entry, not a benign leaf. Haskell
+            // `loadSnapshot` aborts the whole import on any decode failure
+            // (`InitFailureRead . ReadSnapshotFailed`, InMemory.hs) — never a
+            // partial UTxO set. Silently dropping a UTxO entry here would
+            // build a wrong ledger state at the live tip ("input not found").
+            //
+            // NOTE: the larger opaque-`CompactAddr`-store refactor (keep the
+            // raw addr bytes verbatim like Haskell's MemPack `CompactAddr`
+            // newtype rather than round-tripping through `Address`) is OUT OF
+            // SCOPE here and tracked separately; this change only flips the
+            // existing silent-skip to the immediate hard-error.
+            if txout.address.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "import: empty address in imported TxOut for input {input:?}; \
+                     refusing a silent UTxO drop (Haskell loadSnapshot aborts on a \
+                     malformed entry)"
+                ));
+            }
+
+            let address = Address::from_bytes(&txout.address).map_err(|e| {
+                anyhow::anyhow!(e).context(format!(
+                    "import: un-parseable address in imported TxOut for input {input:?}; \
+                     refusing a silent UTxO drop (Haskell loadSnapshot aborts on a \
+                     malformed entry)"
+                ))
+            })?;
+            // Reconstruct the FULL value (lovelace + multi-asset). The
+            // MemPack decoder hands back the opaque `CompactValue` rep
+            // ShortByteString plus its `numMA` count; parse it into
+            // (PolicyId, AssetName, qty) triples so imported UTxO values are
+            // complete. A bare `Value::lovelace` would silently drop every
+            // native token, building wrong `txInfoInputs` values in the
+            // phase-2 ScriptContext (the #10 secondary gap).
+            let mut value = Value::lovelace(txout.coin);
+            if let Some(ref rep) = txout.multi_asset {
+                match dugite_serialization::mempack::compact::parse_multi_asset_rep(
+                    rep,
+                    txout.num_assets as usize,
+                ) {
+                    Ok(triples) => {
+                        for (pid, name, qty) in triples {
+                            let policy = PolicyId::from_bytes(pid);
+                            // HARD-ERROR (no-silent-skip): a name > 32 bytes
+                            // is impossible in a well-formed `CompactValue`
+                            // (Haskell `Mary.Value` MemPack), so it means the
+                            // snapshot entry is corrupt. Dropping the token
+                            // would silently corrupt the UTxO value; abort
+                            // the import instead (Haskell `loadSnapshot`
+                            // aborts on a malformed entry — InMemory.hs).
+                            let asset_name = AssetName::new(name).map_err(|e| {
+                                anyhow::anyhow!(e).context(format!(
+                                    "import: corrupt multi-asset name (>32 bytes) in \
+                                     imported TxOut for input {input:?}; refusing a silent \
+                                     token drop (value corruption)"
+                                ))
+                            })?;
+                            *value
+                                .multi_asset
+                                .entry(policy)
+                                .or_default()
+                                .entry(asset_name)
+                                .or_default() += qty;
+                        }
+                    }
+                    Err(e) => {
+                        // HARD-ERROR (no-silent-skip): a `CompactValue` rep
+                        // that does not parse is a malformed snapshot entry.
+                        // Importing an ADA-only value would SILENTLY DROP every
+                        // native token (value corruption), building wrong
+                        // `txInfoInputs` values in the phase-2 ScriptContext.
+                        // Haskell `loadSnapshot` aborts the whole import on a
+                        // CBOR/MemPack decode failure (InMemory.hs) — mirror it.
+                        return Err(anyhow::anyhow!(e).context(format!(
+                            "import: failed to parse imported multi-asset rep for input \
+                             {input:?}; refusing to import an ADA-only value that would \
+                             silently drop native tokens (value corruption)"
+                        )));
+                    }
+                }
+            }
+
+            let datum = if let Some(ref hash_bytes) = txout.datum_hash {
+                OutputDatum::DatumHash(Hash32::from_bytes(*hash_bytes))
+            } else if let Some(ref inline_cbor) = txout.datum {
+                // Inline datum (MemPack `Datum binaryData`): `BinaryData` is a
+                // newtype over `ShortByteString` carrying the ORIGINAL on-chain
+                // CBOR of the Plutus `Data`. The tag-5/tag-4 decoder already
+                // stripped the MemPack VarLen length wrapper, so `inline_cbor`
+                // is the bare datum CBOR — decode it with the SAME decoder used
+                // for tag-24 inline datums during normal block decode and keep
+                // the verbatim bytes for byte-exact re-encoding.
+                //
+                // OPAQUE-STORE (matches Haskell `BinaryData` MemPack newtype):
+                // best-effort decode but never hard-error / never drop the
+                // datum. See `import_inline_datum` for the full Haskell
+                // grounding (`Cardano.Ledger.Plutus.Data`).
+                import_inline_datum(inline_cbor)
+            } else {
+                OutputDatum::None
+            };
+
+            // Reference scripts: the MemPack `AlonzoScript` blob recovered by
+            // the tag-5 (`TxOutCompactRefScript`) decoder. Classify it into a
+            // typed `ScriptRef` so a Mithril-fast-started node can resolve
+            // reference scripts at the live tip (without this, every imported
+            // UTxO dropped its script bytes — see #10/#495 follow-up).
+            //
+            // The Plutus language tag maps the same way in every era (0→V1,
+            // 1→V2, 2→V3, 3→V4), but each era's `PlutusScript` MemPack instance
+            // unpacks only its own languages (Babbage 0-1, Conway 0-2, Dijkstra
+            // 0-3) and fails on any other tag, so `decode_imported_script_ref`
+            // checks the tag against the snapshot era.
+            //
+            // OPAQUE-STORE vs HARD-ERROR (#10 commit-B re-fix, path 2): the
+            // Plutus body is `PlutusBinary` (a `newtype … ShortByteString
+            // deriving newtype (… MemPack)`), so it is stored OPAQUELY with no
+            // structural re-decode — a structurally-odd-but-framed Plutus body
+            // does NOT error. Only frame-level problems HARD-ERROR: a truncated
+            // frame or unknown AlonzoScript tag (`parse_script_ref_kind`), an
+            // out-of-range Plutus language tag, or a malformed native (timelock)
+            // body — the native body IS structurally decoded because Haskell's
+            // `Timelock` MemPack `unpackM` calls `unpackMemoBytesM` (structural),
+            // unlike `PlutusBinary`. See `decode_imported_script_ref`. In every
+            // error case we refuse the import rather than silently drop the
+            // script_ref.
+            let script_ref: Option<dugite_primitives::transaction::ScriptRef> =
+                match txout.script_ref.as_deref() {
+                    Some(blob) => {
+                        let kind =
+                            dugite_serialization::mempack::txout::parse_script_ref_kind(blob)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(e).context(format!(
+                                        "import: failed to classify MemPack reference-script \
+                                         (tag-5) blob for input {input:?}; refusing to import \
+                                         a silently-dropped script_ref"
+                                    ))
+                                })?;
+                        Some(decode_imported_script_ref(kind, self.era)?)
+                    }
+                    None => None,
+                };
+
+            let output = TransactionOutput {
+                address,
+                value,
+                datum,
+                script_ref,
+                is_legacy: false,
+                raw_cbor: None,
+            };
+
+            visit(input, output);
+            utxo_count += 1;
+
+            if utxo_count.is_multiple_of(100_000) {
+                dugite_storage::progress::mark();
+            }
+            if utxo_count.is_multiple_of(1_000_000) {
+                info!("Loaded {utxo_count} UTxOs...");
+            }
+        }
+
+        // HARD SAFETY NET: refuse the import if the decoded TxIx distribution
+        // is mis-keyed (e.g. wrong endianness mapped real 1..255 onto multiples
+        // of 256). Erroring here is strictly better than silently storing a
+        // corrupt UTxO set that would cause spurious "input not found" /
+        // wrong-value failures at the live tip.
+        dugite_serialization::mempack::assert_txix_distribution_sane(&txix_dist, self.endianness)
+            .with_context(|| {
+            format!(
+                "imported UTxO set from {} has a mis-keyed TxIx distribution \
+                     (endianness {:?}); refusing to proceed",
+                self.path.display(),
+                self.endianness
+            )
+        })?;
+
+        info!(
+            utxo_count,
+            txix_low = txix_dist.low,
+            txix_mult256 = txix_dist.mult256,
+            "UTxO loading from tvar file complete"
+        );
+        Ok(())
+    }
+}
+
+/// Passes on what it reads, and keeps the CRC-32 of it.
+struct CrcReader<R> {
+    inner: R,
+    hasher: crc32fast::Hasher,
+}
+
+impl<R> CrcReader<R> {
+    fn new(inner: R) -> Self {
+        CrcReader {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+        }
+    }
+
+    fn crc(&self) -> u32 {
+        self.hasher.clone().finalize()
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for CrcReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..n]);
+        Ok(n)
+    }
+}
+
+/// The CRC-32 and the length of a file, which is not held in memory.
+fn crc_of_file(path: &std::path::Path) -> std::io::Result<(u32, u64)> {
+    let mut file = CrcReader::new(std::fs::File::open(path)?);
+    let mut buffer = vec![0; dugite_serialization::mempack::reader::READ_SIZE];
+    let mut len = 0;
+    loop {
+        match std::io::Read::read(&mut file, &mut buffer) {
+            Ok(0) => return Ok((file.crc(), len)),
+            Ok(n) => len += n as u64,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The newest `<slot>` folder in `haskell-ledger`, if there is one.
 fn newest_haskell_ledger_dir(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
     #[cfg(test)]
@@ -19671,6 +19902,29 @@ pub(crate) mod tests_store_preflight {
         /// the snapshots that lost their pair with it.
         pub(crate) static AFTER_WIPE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Runs once, when the import of a Mithril ledger state gets to the step.
+        #[allow(clippy::type_complexity)]
+        pub(crate) static AT_IMPORT: std::cell::RefCell<Option<(ImportStep, Box<dyn FnOnce()>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A step of `Node::import_haskell_ledger_snapshot`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ImportStep {
+        /// The files have the right checksum, and nothing was changed yet.
+        Verified,
+        /// The old store is gone, the new one not there yet.
+        Wiped,
+        /// So many outputs are in the set.
+        Entry(u64),
+        BeforeStoreSnapshot,
+        BeforeLedgerSnapshot,
+    }
+
+    pub(crate) fn run_at_import(step: ImportStep) {
+        if let Some((_, f)) = AT_IMPORT.with(|c| c.borrow_mut().take_if(|(at, _)| *at == step)) {
+            f();
+        }
     }
 
     pub(crate) fn run_after_preflight() {

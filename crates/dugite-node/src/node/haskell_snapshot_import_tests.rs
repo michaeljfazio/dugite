@@ -31,7 +31,7 @@ const NEW_EPOCH_STATE: &[u8] = include_bytes!(
 const PREVIEW_TABLES_HEAD: &[u8] =
     include_bytes!("../../../dugite-serialization/test_fixtures/preview_tvar_head_64k.bin");
 
-const DEBUG_CHAIN_DEP_STATE: u8 = 13;
+pub(super) const DEBUG_CHAIN_DEP_STATE: u8 = 13;
 
 /// The files of a real snapshot, and the genesis of its chain.
 macro_rules! real {
@@ -42,9 +42,9 @@ macro_rules! real {
         ))
     };
 }
-const GENESIS: &[u8] = real!("shelley-genesis.json");
+pub(super) const GENESIS: &[u8] = real!("shelley-genesis.json");
 /// `(slot, block, state, tables, meta)`.
-type Snapshot = (u64, u64, &'static [u8], &'static [u8], &'static [u8]);
+pub(super) type Snapshot = (u64, u64, &'static [u8], &'static [u8], &'static [u8]);
 macro_rules! snapshot {
     ($slot:literal, $block:literal) => {
         (
@@ -58,13 +58,13 @@ macro_rules! snapshot {
 }
 /// The three states of a reward update, all in epoch 5: not started, being computed (the
 /// window opens after slot 1080), complete.
-const REAL: [Snapshot; 3] = [
+pub(super) const REAL: [Snapshot; 3] = [
     snapshot!(1030, 518),
     snapshot!(1084, 547),
     snapshot!(1167, 590),
 ];
 /// The chain's blocks after slot 1030, up to slot 1420 in epoch 7.
-const BLOCKS: &[u8] = real!("blocks-1032-1420.cbor");
+pub(super) const BLOCKS: &[u8] = real!("blocks-1032-1420.cbor");
 /// cardano-node's `state` further on: after the boundary at slot 1200, while the next reward
 /// update is being computed, and after the boundary at slot 1400.
 const LATER: [(u64, &[u8]); 3] = [
@@ -173,25 +173,33 @@ fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>, starts: &EraStart
 /// The `tables` file, and the number of its entries: `array(1)` with one indefinite map
 /// (`LedgerDB/V2/InMemory.hs` L426-434).
 fn tables_file() -> (Vec<u8>, usize) {
-    let mut d = Decoder::new(PREVIEW_TABLES_HEAD);
-    assert_eq!(d.array().unwrap(), Some(1));
-    assert_eq!(d.map().unwrap(), None);
+    tables_file_with(1)
+}
+
+/// [`tables_file`] with every output `copies` times, of other transactions.
+pub(super) fn tables_file_with(copies: u8) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
     let mut e = Encoder::new(&mut out);
     e.array(1).unwrap().begin_map().unwrap();
     let mut entries = 0;
-    // The recording stops inside an entry.
-    while let (Ok(key), Ok(output)) = (d.bytes(), d.bytes()) {
-        let mut key = key.to_vec();
-        key[32..].reverse();
-        e.bytes(&key).unwrap().bytes(output).unwrap();
-        entries += 1;
+    for copy in 0..copies {
+        let mut d = Decoder::new(PREVIEW_TABLES_HEAD);
+        assert_eq!(d.array().unwrap(), Some(1));
+        assert_eq!(d.map().unwrap(), None);
+        // The recording stops inside an entry.
+        while let (Ok(key), Ok(output)) = (d.bytes(), d.bytes()) {
+            let mut key = key.to_vec();
+            key[31] ^= copy;
+            key[32..].reverse();
+            e.bytes(&key).unwrap().bytes(output).unwrap();
+            entries += 1;
+        }
     }
     e.end().unwrap();
     (out, entries)
 }
 
-fn write_snapshot(dir: &Path, state: &[u8], tables: &[u8]) {
+pub(super) fn write_snapshot(dir: &Path, state: &[u8], tables: &[u8]) {
     let checksum = snapshot_crc_of_concat(crc32fast::hash(state), Some(crc32fast::hash(tables)));
     std::fs::write(dir.join("state"), state).unwrap();
     std::fs::write(dir.join("tables"), tables).unwrap();
@@ -219,7 +227,7 @@ fn import_with(
     import_of(dir, configuration(triggers))
 }
 
-type Configuration = (
+pub(super) type Configuration = (
     ShelleyGenesis,
     ProtocolParameters,
     dugite_ledger::state::GenesisConfig,
@@ -227,7 +235,7 @@ type Configuration = (
 
 fn import_of(dir: &Path, (genesis, params, config): Configuration) -> anyhow::Result<LedgerState> {
     let native = dir.join("ledger-snapshot.bin");
-    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
+    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config, None)?;
     let mut ledger = LedgerState::load_snapshot(&native)?;
     Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
     Ok(ledger)
@@ -249,7 +257,7 @@ fn restarted(
     ledger
 }
 
-fn configuration(
+pub(super) fn configuration(
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> Configuration {
     configuration_of(GENESIS, triggers)

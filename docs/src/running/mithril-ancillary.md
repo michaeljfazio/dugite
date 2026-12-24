@@ -13,8 +13,12 @@ On disk the handoff is a two-stage one:
    `<database-path>/haskell-ledger/`.
 2. The next `dugite-node run` picks the highest-numbered slot subdirectory under
    `haskell-ledger/`, decodes it, writes a native `ledger-snapshot.bin`, and
-   deletes `haskell-ledger/` once consumed. If the decode fails the node logs a
-   warning and falls back to chain replay rather than aborting.
+   deletes `haskell-ledger/` once consumed. With the LSM UTxO backend the UTxOs
+   go straight into a new `utxo-store/`, and an older store there is deleted once
+   the files have been checked. If the decode fails the node logs a warning and
+   falls back to chain replay rather than aborting. If the disk fails, or the
+   files change while they are read, the node stops, and the next start begins the
+   import again.
 
 One part of the state is not imported: a reward update that cardano-node had already begun
 for the epoch. dugite computes it again at the epoch boundary, with the same result. Until
