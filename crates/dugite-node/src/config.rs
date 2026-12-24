@@ -3,10 +3,12 @@ use dugite_primitives::block::ProtocolVersion;
 use dugite_primitives::network::NetworkId;
 use dugite_storage::StorageConfigJson;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::fmt;
 use std::path::Path;
 
+mod diffusion_mode;
+
 pub use crate::genesis::byron_genesis_hash;
+pub use diffusion_mode::DiffusionMode;
 
 /// Consensus protocol mode.
 ///
@@ -352,34 +354,6 @@ impl Default for AcceptedConnectionsLimit {
             hard_limit: 512,
             soft_limit: 384,
             delay: 5.0,
-        }
-    }
-}
-
-/// Diffusion mode — controls whether the node accepts inbound N2N connections.
-///
-/// Matches cardano-node's `DiffusionMode` config field:
-/// - `InitiatorAndResponder` (default): full P2P mode — opens listening port
-///   and accepts inbound connections.
-/// - `InitiatorOnly`: node only makes outbound connections, never listens for
-///   inbound.  Advertises `initiator_only = true` in the N2N handshake so
-///   remote peers do not attempt reverse connections.  For a node that only
-///   follows the chain, never for a block producer: relays cannot fetch its
-///   blocks (see `node::forging_control::warn_if_initiator_only`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DiffusionMode {
-    /// Only initiate outbound connections (a node that only follows the chain).
-    InitiatorOnly,
-    /// Both initiate outbound and accept inbound connections (relay, block producer).
-    #[default]
-    InitiatorAndResponder,
-}
-
-impl fmt::Display for DiffusionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InitiatorOnly => write!(f, "InitiatorOnly"),
-            Self::InitiatorAndResponder => write!(f, "InitiatorAndResponder"),
         }
     }
 }

@@ -39,6 +39,7 @@ use dugite_primitives::value::Lovelace;
 use super::empty_topology_tests::{counted_clock, only_sighup_test, with_hang_guard};
 use super::era_tag_tests::Harness;
 use super::networking::{ConnectionDirection, NodePeerManager};
+use crate::config::DiffusionMode::{self, InitiatorAndResponder, InitiatorOnly};
 use crate::genesis_peer_state::{FragAnchor, FragEntry, PeerStateRegistry};
 use crate::gsm::{GenesisStateMachine, GenesisSyncState, GsmConfig};
 use crate::topology::Topology;
@@ -2090,11 +2091,11 @@ fn topology_notices(
         topology = topology.replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
         assert!(!topology.contains("peerSnapshotFile"), "{topology}");
     }
-    notices_of(topology, producer, genesis)
+    notices_of(topology, producer, genesis, InitiatorAndResponder)
 }
 
 /// The INFO-and-above log of `Topology::log_notices` for this topology file.
-fn notices_of(topology: String, producer: bool, genesis: bool) -> String {
+fn notices_of(topology: String, producer: bool, genesis: bool, mode: DiffusionMode) -> String {
     let buf = LogBuf::default();
     let out = buf.clone();
     with_hang_guard("topology_notices", move || async move {
@@ -2110,7 +2111,7 @@ fn notices_of(topology: String, producer: bool, genesis: bool) -> String {
         let path = dir.path().join("topology.json");
         std::fs::write(&path, topology).unwrap();
         let topology = Topology::load(&path).expect("a valid topology");
-        topology.log_notices(genesis, producer);
+        topology.log_notices(genesis, producer, mode);
     });
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     log
@@ -2209,7 +2210,12 @@ fn a_producer_is_told_which_relays_it_drops_when_it_is_behind() {
         (&some, false, false, false, false),
         (&some, false, true, true, false),
     ] {
-        let log = notices_of(topology(bootstrap.clone(), trustable), producer, genesis);
+        let log = notices_of(
+            topology(bootstrap.clone(), trustable),
+            producer,
+            genesis,
+            InitiatorAndResponder,
+        );
         let lines: Vec<&str> = log.lines().filter(|l| l.contains(WARNING)).collect();
         assert_eq!(lines.len(), usize::from(warned), "{log}");
         for line in lines {
@@ -2217,6 +2223,47 @@ fn a_producer_is_told_which_relays_it_drops_when_it_is_behind() {
             assert!(line.contains("relay.example:3001"), "{line}");
             assert!(!line.contains("trusted.example"), "{line}");
         }
+    }
+}
+
+/// A block producer that opens only one-way connections to its relays is told that they
+/// have to dial it. One group of the other kind is enough for no warning, and groups
+/// without peers do not count. With the global setting the node does not listen, and this
+/// advice would be wrong.
+#[test]
+fn a_producer_is_told_when_its_relays_have_to_dial_it() {
+    const WARNING: &str = "relays get its blocks only if they can dial it";
+    let group = |mode: Option<&str>, has_peers: bool| {
+        let host = serde_json::json!({ "address": "relay.example", "port": 3001 });
+        let mut group = serde_json::json!({
+            "accessPoints": if has_peers { vec![host] } else { vec![] },
+            "advertise": false, "trustable": true, "valency": 1
+        });
+        if let Some(mode) = mode {
+            group["diffusionMode"] = mode.into();
+        }
+        group
+    };
+    let (one_way, both) = (Some("InitiatorOnly"), Some("InitiatorAndResponder"));
+    for (groups, producer, warned) in [
+        (vec![group(one_way, true)], true, true),
+        (vec![group(one_way, true), group(one_way, true)], true, true),
+        (vec![group(one_way, true), group(None, false)], true, true),
+        (vec![group(one_way, true), group(None, true)], true, false),
+        (vec![group(one_way, true), group(both, true)], true, false),
+        (vec![group(one_way, false)], true, false),
+        (vec![], true, false),
+        (vec![group(one_way, true)], false, false),
+    ] {
+        let topology = serde_json::json!({
+            "localRoots": groups, "publicRoots": [], "useLedgerAfterSlot": -1
+        });
+        let log = notices_of(topology.to_string(), producer, false, InitiatorAndResponder);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(WARNING)).collect();
+        assert_eq!(lines.len(), usize::from(warned), "{topology}: {log}");
+        assert!(lines.iter().all(|l| l.contains(" WARN ")), "{log}");
+        let log = notices_of(topology.to_string(), producer, false, InitiatorOnly);
+        assert!(!log.contains(WARNING), "{topology}: {log}");
     }
 }
 

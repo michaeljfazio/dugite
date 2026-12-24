@@ -20,8 +20,9 @@
 #![no_main]
 
 // Compiled in directly rather than via the `dugite-node` crate — see the note
-// in genesis_parse.rs. The one item `topology.rs` takes from `crate::` is
-// `ledger_peers::UseLedgerPeers`, in a file of its own that is included below.
+// in genesis_parse.rs. The two items `topology.rs` takes from `crate::` are
+// `ledger_peers::UseLedgerPeers` and `config::DiffusionMode`, each in a file of
+// its own that is included below.
 // These files are `pub` in dugite-node, but inside a fuzz binary they are a
 // private module, so every item this target does not call trips dead_code.
 // That is an artefact of the inclusion, not a finding.
@@ -32,6 +33,10 @@ mod topology;
 #[path = "../../crates/dugite-node/src/ledger_peers/use_ledger_peers.rs"]
 mod ledger_peers;
 
+#[path = "../../crates/dugite-node/src/config/diffusion_mode.rs"]
+mod config;
+
+use config::DiffusionMode;
 use ledger_peers::UseLedgerPeers;
 use libfuzzer_sys::fuzz_target;
 use topology::Topology;
@@ -61,7 +66,12 @@ fuzz_target!(|data: &[u8]| {
     let _ = topology.detailed_peers();
     let _ = UseLedgerPeers::from_topology(topology.use_ledger_after_slot)
         .ledger_peers_available(Some(slot));
-    topology.log_notices(slot & 1 == 0, slot & 2 == 0);
+    let diffusion_mode = if slot & 4 == 0 {
+        DiffusionMode::InitiatorAndResponder
+    } else {
+        DiffusionMode::InitiatorOnly
+    };
+    topology.log_notices(slot & 1 == 0, slot & 2 == 0, diffusion_mode);
     let _ = topology.has_bootstrap_peers();
     let _ = topology.has_trustable_peers();
 
