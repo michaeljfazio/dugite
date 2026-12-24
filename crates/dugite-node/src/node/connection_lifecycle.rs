@@ -621,9 +621,9 @@ fn wire_header_era(header_cbor: &[u8]) -> Option<dugite_primitives::era::Era> {
 /// #735 gross-request invariant, lock-free half: does this fetch range
 /// connect WITHOUT consulting the ChainDB?
 ///
-/// Only one case needs no lock: `already_fetched` — this worker fetched the
-/// parent itself and the apply pipeline has not stored it yet (channel lag). The
-/// contiguous chain is in flight, not missing.
+/// Only one case needs no lock: `already_fetched`. A worker fetched the parent, and
+/// the apply pipeline has not stored it yet (channel lag). The contiguous chain is in
+/// flight, not missing.
 ///
 /// `prev` is deliberately absent: the genesis case needs the ledger tip, which
 /// needs a lock, so it lives in [`fetch_range_connects_via_chain_db`] where a lock
@@ -693,6 +693,30 @@ pub(crate) fn fetch_range_connects_via_chain_db(
     ledger_at_origin: bool,
 ) -> bool {
     chain_db_empty || chain_db_has_prev || (prev_is_genesis && ledger_at_origin)
+}
+
+/// `bfcDecisionLoopIntervalGenesis` (cardano-diffusion 1.4.1.0
+/// `Cardano/Network/Diffusion/Configuration.hs` L95): how often Haskell decides what to
+/// fetch while it syncs in Genesis mode.
+const GENESIS_DECISION_INTERVAL: Duration = Duration::from_millis(40);
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Whether chain selection starved later than `grace` after the first request to a
+/// peer, `asked_ms`. `starvation_ms` is when it last did, 0 while it does. A long
+/// apply with a full queue leaves it unchanged, so it never counts.
+fn starved_past_grace(starvation_ms: u64, now_ms: u64, asked_ms: u64, grace: Duration) -> bool {
+    let last = if starvation_ms == 0 {
+        now_ms
+    } else {
+        starvation_ms
+    };
+    last >= asked_ms.saturating_add(grace.as_millis() as u64)
 }
 
 /// Should an unproductive dynamo that has starved ChainSel past the watchdog
@@ -4031,11 +4055,6 @@ impl ConnectionLifecycleManager {
                 // Starts pessimistic (Conway-sized) so the first range is small.
                 let mut avg_block_bytes: usize = BLOCKFETCH_INIT_AVG_BLOCK_BYTES;
 
-                // ChainSelStarvation: records when this peer first claimed the
-                // active_fetcher slot in the current continuous claim window.
-                // Reset to None when the slot is released (peer not fetching).
-                // Used below for grace-period starvation dynamo rotation.
-                let mut claim_start_ms: Option<u64> = None;
                 let mut last_verdict = LastVerdict::default();
 
                 // #742 watchdog: first instant of a CONTINUOUS streak of
@@ -4100,6 +4119,7 @@ impl ConnectionLifecycleManager {
                 poll_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                 loop {
+                    turn.polls();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -4148,7 +4168,6 @@ impl ConnectionLifecycleManager {
                             // The node drops every block now. Nobody is late with
                             // one: the clocks on the peer start anew afterwards.
                             if ingestion_paused.load(std::sync::atomic::Ordering::Relaxed) {
-                                claim_start_ms = None;
                                 unproductive_since_ms = None;
                                 continue;
                             }
@@ -4159,12 +4178,13 @@ impl ConnectionLifecycleManager {
                                 addr.hash(&mut hasher);
                                 hasher.finish() | 1
                             };
-                            // A free slot goes to the fastest peer that has
+                            // A free slot goes to the best peer that has
                             // something to fetch. It is known to have nothing
                             // once its worker has stepped aside.
                             if active_fetcher.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                                let genesis = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
                                 let pm = peer_manager_for_fetch.read().await;
-                                if !turn.is_next(|others| pm.is_fastest_fetch_peer(&addr, others)) {
+                                if !turn.is_next(genesis, |others| pm.is_fastest_fetch_peer(&addr, others)) {
                                     continue;
                                 }
                             }
@@ -4187,33 +4207,22 @@ impl ConnectionLifecycleManager {
                             // no-headers releases below (its `compare_exchange`
                             // is a no-op once the slot has already been cleared).
                             // Without a block it was this peer's turn.
-                            turn.step_aside();
+                            turn.takes_the_slot();
                             // Publish the SocketAddr companion so the governor can
                             // exclude this peer from aboveTargetOther demotion.
                             if claimed {
                                 if let Ok(mut guard) = active_fetch_peer.lock() {
                                     *guard = Some(addr);
                                 }
-                                // Record claim start for starvation detection.
-                                // If this peer is already in a claim window (re-claim
-                                // after releasing at end of batch), we do NOT reset
-                                // claim_start so the starvation window keeps growing.
-                                if claim_start_ms.is_none() {
-                                    let now_ms = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_millis() as u64)
-                                        .unwrap_or(0);
-                                    claim_start_ms = Some(now_ms);
-                                }
                             }
                             metrics_clone.inc_blockfetch_active_peers();
-                            let fetch_guard = ActiveFetcherGuard {
+                            let mut fetch_guard = Some(ActiveFetcherGuard {
                                 fetcher: active_fetcher.clone(),
                                 id: my_id,
                                 peer_slot: active_fetch_peer.clone(),
                                 metrics: metrics_clone.clone(),
                                 claim_at: std::time::Instant::now(),
-                            };
+                            });
 
                             // Build the list of headers to fetch from this peer.
                             //
@@ -4287,11 +4296,6 @@ impl ConnectionLifecycleManager {
                                     // stale.)
                                     runs
                                 } else {
-                                    // Voluntary release: the claim epoch must
-                                    // not bleed into a later re-claim (the
-                                    // grace clock measures slot TENURE, not
-                                    // idle time).
-                                    claim_start_ms = None;
                                     continue;
                                 }
                             };
@@ -4386,10 +4390,6 @@ impl ConnectionLifecycleManager {
                                         unproductive_since_ms = None;
                                     }
                                 }
-                                // The guard gives the slot up at this
-                                // `continue`; reset the claim epoch so tenure is
-                                // measured per continuous hold.
-                                claim_start_ms = None;
                                 continue;
                             }
 
@@ -4648,7 +4648,6 @@ impl ConnectionLifecycleManager {
                                         // compare-and-swap and leave this peer named
                                         // as the one being fetched from, although its
                                         // range was just declined.
-                                        claim_start_ms = None;
                                         continue;
                                     }
                                 }
@@ -4657,64 +4656,6 @@ impl ConnectionLifecycleManager {
                             // A range IS being dispatched this tick — the
                             // unproductive-claim watchdog resets.
                             unproductive_since_ms = None;
-
-                            // Issue #742 Fix 2: ChainSel-starvation dynamo rotation.
-                            //
-                            // Haskell `checkLastChainSelStarvation` (ouroboros-network
-                            // `BlockFetch/Decision/Genesis.hs`): every decision
-                            // iteration computes
-                            //   lastStarvationTime = if Ongoing then now else endedAt
-                            // and, when there is a current fetch peer p with
-                            //   lastStarvationTime >= peersOrderStart(p) + gracePeriod
-                            // traces PeerStarvedUs, calls rotateDynamo(p) and pushes p
-                            // to the back of the peers order. The starvation flag is
-                            // EDGE-recorded by ChainSel (`Ongoing` while the queue is
-                            // empty; `EndedAt` stamped only by the dequeue that ends a
-                            // starvation period) — so a long block apply with a FULL
-                            // queue (epoch boundary, snapshot write) never fires this.
-                            //
-                            // Runs only in genesis-mode bulk sync (GenesisFetchMode in
-                            // Haskell = ConsensusMode Genesis && not caught up) and
-                            // only when CSJ is enabled. `rotate_dynamo` is a no-op if
-                            // this peer is not the dynamo — matching Haskell, where
-                            // the starving fetch peer is demoted in the peers order
-                            // regardless, but only the dynamo role rotates.
-                            if let Some(ref cs) = csj {
-                                if let Some(claim_ms) = claim_start_ms {
-                                    let is_genesis_bulk_sync = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
-                                    if is_genesis_bulk_sync {
-                                        let now_ms = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_millis() as u64)
-                                            .unwrap_or(0);
-                                        let starv = chainsel_starvation_ms
-                                            .load(std::sync::atomic::Ordering::Relaxed);
-                                        // 0 = Ongoing → starvation extends to "now".
-                                        let last_starvation_ms =
-                                            if starv == 0 { now_ms } else { starv };
-                                        let grace_ms =
-                                            block_fetch_grace_period.as_millis() as u64;
-                                        if last_starvation_ms >= claim_ms + grace_ms {
-                                            info!(
-                                                %addr,
-                                                grace_secs = block_fetch_grace_period.as_secs(),
-                                                claim_held_ms = now_ms.saturating_sub(claim_ms),
-                                                starvation_ongoing = (starv == 0),
-                                                "BlockFetch: peer starved ChainSel past grace \
-                                                 period — rotating CSJ dynamo (#742)"
-                                            );
-                                            cs.rotate_dynamo(&addr);
-                                            // Release the fetcher slot via the guard's
-                                            // Drop (CAS id→0 + clear the SocketAddr
-                                            // companion). A manual store(0) here would
-                                            // defeat the guard's CAS and leave the
-                                            // companion slot stale.
-                                            claim_start_ms = None;
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
 
                             info!(
                                 %addr,
@@ -4836,6 +4777,19 @@ impl ConnectionLifecycleManager {
                                 );
                             }
 
+                            // `peersOrderStart`: when the first request went to a peer
+                            // with no blocks in flight. All that follow in this batch
+                            // overlap. Nothing is in flight between two batches, so it
+                            // starts anew with each. In Haskell it runs on while a peer
+                            // has more to give: a slow one that delivers every batch
+                            // within the grace period is replaced there, not here.
+                            let asked_ms = unix_ms();
+                            if gsm_snapshot_rx_for_starv.borrow().genesis_sync()
+                            {
+                                turn.asked();
+                            }
+                            let mut starved = false;
+
                             for range_idx in 0..ranges.len() {
                                 if range_idx == next_req {
                                     break; // no more was asked for
@@ -4954,13 +4908,49 @@ impl ConnectionLifecycleManager {
                                         Ok(())
                                     },
                                 );
-                                let fetch_result = tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        debug!(%addr, "blockfetch worker: cancelled during recv_batch, releasing fetcher");
-                                        return ClientProtocolOutcome::Ended;
+                                let fetch_result = {
+                                    let timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future);
+                                    tokio::pin!(timed);
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => {
+                                                debug!(%addr, "blockfetch worker: cancelled during recv_batch, releasing fetcher");
+                                                return ClientProtocolOutcome::Ended;
+                                            }
+                                            timed = &mut timed => break timed,
+                                            _ = tokio::time::sleep(GENESIS_DECISION_INTERVAL), if !starved => {}
+                                        }
+                                        // Haskell looks at this in every decision while it syncs in
+                                        // Genesis mode (`checkLastChainSelStarvation`, ouroboros-network
+                                        // 2.1.1.0 `BlockFetch/Decision/Genesis.hs` L281-299). The peer
+                                        // is no longer the dynamo and is last in the order, and what
+                                        // is in flight with it keeps nobody waiting: another worker may
+                                        // fetch the same blocks. This one takes what still comes, and
+                                        // asks for no more.
+                                        let syncing = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
+                                        starved = syncing
+                                            && starved_past_grace(
+                                                chainsel_starvation_ms
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                                unix_ms(),
+                                                asked_ms,
+                                                block_fetch_grace_period,
+                                            );
+                                        if starved {
+                                            let was_dynamo =
+                                                csj.as_ref().is_some_and(|csj| csj.rotate_dynamo(&addr));
+                                            info!(
+                                                %addr,
+                                                grace_secs = block_fetch_grace_period.as_secs(),
+                                                was_dynamo,
+                                                "BlockFetch: the peer let chain selection starve past \
+                                                 the grace period, others go first"
+                                            );
+                                            turn.starved_us();
+                                            fetch_guard = None;
+                                        }
                                     }
-                                    timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future) => timed
                                 };
                                 // `0` is `MsgNoBlocks`, which is no violation.
                                 let fetch_result = fetch_result.map(|received| {
@@ -5102,6 +5092,7 @@ impl ConnectionLifecycleManager {
                                 // is the last to wait for. Nor while the node
                                 // drops every block for lack of disk space.
                                 if next_req < ranges.len()
+                                    && !starved
                                     && !clean_end.stop.is_cancelled()
                                     && !ingestion_paused.load(std::sync::atomic::Ordering::Relaxed)
                                 {
@@ -5225,8 +5216,9 @@ impl ConnectionLifecycleManager {
                                 fetched_hashes.insert(*hash, on_its_way.clone());
                             }
                             // Also for a block that the node goes on to refuse:
-                            // whether it does is known only later.
-                            if !received_hashes.is_empty() {
+                            // whether it does is known only later, and until then
+                            // another worker would fetch the same blocks again.
+                            if !received_hashes.is_empty() && !starved {
                                 turn.fetched();
                             }
                             // Not if we did not ask for the rest ourselves.
@@ -5274,12 +5266,8 @@ impl ConnectionLifecycleManager {
                             // published until another worker took the slot,
                             // which at the tip can be a long time; the governor
                             // protected the peer from demotion that long.
+                            turn.polls();
                             drop(fetch_guard);
-                            // Reset claim window: the slot was just voluntarily
-                            // released. If this peer re-claims on the next tick
-                            // the starvation clock starts fresh (Haskell resets
-                            // the grace-period timer on each new acquisition).
-                            claim_start_ms = None;
 
                             // Explicit yield so the SAME peer's worker
                             // Yield once to the scheduler so that a
@@ -8376,6 +8364,228 @@ pub(crate) mod tests {
         assert_eq!(asked, Some((20, 20)));
     }
 
+    /// A node that syncs in Genesis mode with ChainSync Jumping, and three peers that
+    /// have the same four blocks. It asks for one block at a time, two at once. The
+    /// fastest peer is the dynamo.
+    async fn syncing_from_three(
+        state: crate::gsm::GenesisSyncState,
+    ) -> (
+        ConnectionLifecycleManager,
+        [FetchPeer; 3],
+        Arc<crate::csj::CsjRegistry>,
+        Vec<super::super::fetch_test_net::TestBlock>,
+        impl Sized,
+    ) {
+        use super::super::fetch_test_net::{chain, US};
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.block_fetch_grace_period = GRACE;
+        let states = in_genesis_state(&mut lc, state, None);
+        let csj = crate::csj::CsjRegistry::new(true, 1000);
+        set_active_slots_and_csj(&mut lc, (1, 20), csj.clone());
+        set_max_range(&mut lc, 1);
+        let (fetched_tx, fetched) = mpsc::channel(8);
+        set_fetched_blocks_tx(&mut lc, fetched_tx);
+        let blocks = chain(None, 4, US);
+        let peers = fetch_peers(&lc).await;
+        for peer in &peers {
+            let from = crate::genesis_peer_state::WithOrigin::Origin;
+            csj.register(peer.addr, false, from);
+        }
+        for peer in &peers {
+            has(&lc, peer, &blocks).await;
+        }
+        assert_eq!(csj.role_of(&peers[0].addr), Some("dynamo"), "test setup");
+        (lc, peers, csj, blocks, (states, fetched))
+    }
+
+    /// Longer than the test needs between two steps. Starvation is measured with the
+    /// system's clock.
+    const GRACE: Duration = Duration::from_secs(1);
+
+    /// A peer that sends nothing while chain selection has nothing to do is replaced
+    /// after one grace period: as the dynamo, and as the one that we fetch from. What
+    /// it still sends is taken, but it is asked for no more, and it is last when the
+    /// next one is chosen (`checkLastChainSelStarvation`).
+    #[tokio::test]
+    async fn a_peer_that_lets_chain_selection_starve_is_replaced() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{
+            MsgBatchDone, MsgBlock, MsgStartBatch,
+        };
+        let syncing = crate::gsm::GenesisSyncState::Syncing;
+        let (lc, mut peers, csj, blocks, _open) = syncing_from_three(syncing).await;
+        let [fast, mid, slow] = &mut peers;
+        let start = std::time::Instant::now();
+        assert_eq!(fast.asked_for().await, Some((20, 20)));
+        assert_eq!(fast.asked_for().await, Some((40, 40)));
+
+        assert_eq!(mid.asked_for().await, Some((20, 20)), "not replaced");
+        assert!(start.elapsed() >= GRACE, "it has the whole grace period");
+        assert_ne!(csj.role_of(&fast.addr), Some("dynamo"));
+        assert_eq!(csj.role_of(&mid.addr), Some("dynamo"));
+        assert_eq!(lc.get_active_fetch_peer(), Some(mid.addr));
+        assert!(!slow.asked_already(), "one at a time");
+
+        // From now on chain selection has something to do.
+        lc.chainsel_dequeued();
+        for block in &blocks[..2] {
+            let answer = [MsgStartBatch, MsgBlock(block.cbor.clone()), MsgBatchDone];
+            fast.answers(&answer).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!fast.asked_already(), "it is asked for no more");
+        assert_eq!(csj.role_of(&mid.addr), Some("dynamo"), "rotated once");
+
+        // Nor is it first again when the other has delivered, though it is the fastest.
+        assert_eq!(mid.asked_for().await, Some((40, 40)));
+        let mut more = blocks.clone();
+        more.extend(chain(blocks.last(), 1, US));
+        for peer in [&*fast, &*mid, &*slow] {
+            has(&lc, peer, &more).await;
+        }
+        for block in &blocks {
+            let answer = [MsgStartBatch, MsgBlock(block.cbor.clone()), MsgBatchDone];
+            mid.answers(&answer).await;
+        }
+        for expected in [60, 80, 100] {
+            assert_eq!(mid.asked_for().await, Some((expected, expected)));
+        }
+        assert!(!fast.asked_already() && !slow.asked_already());
+    }
+
+    /// Nobody waits for a worker that gave up the slot and is still receiving, though
+    /// its peer would be next: it cannot take the slot. The first two peers let chain
+    /// selection starve, the third delivers, and only the second is done by then.
+    #[tokio::test]
+    async fn nobody_waits_for_a_worker_that_still_receives() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{
+            MsgBatchDone, MsgBlock, MsgStartBatch,
+        };
+        let syncing = crate::gsm::GenesisSyncState::Syncing;
+        let (lc, mut peers, _, blocks, _open) = syncing_from_three(syncing).await;
+        let [fast, mid, slow] = &mut peers;
+        for peer in [&mut *fast, &mut *mid] {
+            assert_eq!(peer.asked_for().await, Some((20, 20)));
+            assert_eq!(peer.asked_for().await, Some((40, 40)));
+        }
+        assert_eq!(slow.asked_for().await, Some((20, 20)));
+        lc.chainsel_dequeued();
+        // Only these two have one more block when the third is done.
+        let mut more = blocks.clone();
+        more.extend(chain(blocks.last(), 1, US));
+        for peer in [&*fast, &*mid] {
+            has(&lc, peer, &more).await;
+        }
+        let answer = |i: usize| {
+            [
+                MsgStartBatch,
+                MsgBlock(blocks[i].cbor.clone()),
+                MsgBatchDone,
+            ]
+        };
+        for i in 0..2 {
+            mid.answers(&answer(i)).await;
+        }
+        for i in 0..4 {
+            slow.answers(&answer(i)).await;
+        }
+        assert_eq!(
+            mid.asked_for().await,
+            Some((100, 100)),
+            "it waits for a peer that cannot fetch"
+        );
+        assert!(!fast.asked_already());
+    }
+
+    /// A peer that let chain selection starve does not get ahead of the others by
+    /// connecting anew, though it is the fastest. It has its turn after them.
+    #[tokio::test]
+    async fn a_peer_that_starved_us_and_comes_back_is_last() {
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::MsgNoBlocks;
+        let syncing = crate::gsm::GenesisSyncState::Syncing;
+        let (lc, peers, _, blocks, _open) = syncing_from_three(syncing).await;
+        let [mut fast, mut mid, mut slow] = peers;
+        assert_eq!(fast.asked_for().await, Some((20, 20)));
+        assert_eq!(mid.asked_for().await, Some((20, 20)));
+        lc.chainsel_dequeued();
+
+        let addr = fast.addr;
+        drop(fast);
+        let (to_node, from_node) = spawn_blockfetch(&lc, addr);
+        let mut back = FetchPeer {
+            addr,
+            to_node,
+            from_node,
+        };
+        has(&lc, &back, &blocks).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let nothing = [MsgNoBlocks, MsgNoBlocks, MsgNoBlocks, MsgNoBlocks];
+        mid.answers(&nothing).await;
+        assert_eq!(slow.asked_for().await, Some((20, 20)), "not the next");
+        assert!(!back.asked_already());
+        slow.answers(&nothing).await;
+        assert_eq!(back.asked_for().await, Some((20, 20)), "never its turn");
+    }
+
+    /// Nobody is replaced while chain selection has work, however long the peer takes,
+    /// nor by a node that has caught up.
+    #[tokio::test]
+    async fn a_slow_peer_stays_while_chain_selection_does_not_starve() {
+        use crate::gsm::GenesisSyncState::{CaughtUp, Syncing};
+        for (state, has_work) in [(Syncing, true), (CaughtUp, false)] {
+            let (lc, mut peers, csj, _, _open) = syncing_from_three(state).await;
+            if has_work {
+                lc.chainsel_dequeued();
+            }
+            let [fast, mid, slow] = &mut peers;
+            assert_eq!(fast.asked_for().await, Some((20, 20)));
+            tokio::time::sleep(2 * GRACE).await;
+            assert!(!mid.asked_already() && !slow.asked_already(), "{state:?}");
+            assert_eq!(csj.role_of(&fast.addr), Some("dynamo"), "{state:?}");
+            assert_eq!(lc.get_active_fetch_peer(), Some(fast.addr), "{state:?}");
+        }
+    }
+
+    /// A peer whose range we decline, because it does not go on from a block that we
+    /// have, is not named as the one that we fetch from: the governor would keep it.
+    /// This guards older behaviour (`ActiveFetcherGuard`). It is no proof that a peer
+    /// which starves us is replaced.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_whose_range_we_decline_is_not_the_active_one() {
+        use super::super::fetch_test_net::{chain, Leader, US};
+        let lc = ConnectionLifecycleManager::new_for_test();
+        let ours = &chain(None, 1, Leader { salt: 1, ..US })[0];
+        lc.chain_db
+            .write()
+            .await
+            .add_block(
+                ours.hash(),
+                dugite_primitives::time::SlotNo(ours.slot()),
+                dugite_primitives::time::BlockNo(ours.number()),
+                dugite_primitives::hash::Hash32::ZERO,
+                ours.cbor.clone(),
+            )
+            .unwrap();
+        let addr = looks_at(5);
+        let (to_node, from_node) = spawn_blockfetch(&lc, addr);
+        let mut peer = FetchPeer {
+            addr,
+            to_node,
+            from_node,
+        };
+        has(&lc, &peer, &chain(None, 5, US)[1..]).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!peer.asked_already());
+        let idle = &lc.metrics.blockfetch_idle_no_headers_total;
+        assert_eq!(
+            idle.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "test setup: there was a range to decline"
+        );
+        assert_eq!(lc.get_active_fetch_peer(), None);
+    }
+
     // ── KeepAlive task prompt-cancellation tests ──────────────────────────────
     //
     // Root cause: the initial 2-second startup delay in `make_keepalive_task`
@@ -9928,12 +10138,8 @@ mod fix2_starvation_detection_tests {
         );
     }
 
-    /// The rotation decision rule, mirrored from the production worker code:
-    ///   lastStarvationTime = if Ongoing(0) then now else endedAt
-    ///   fire iff lastStarvationTime >= claim_ms + grace_ms
     fn should_rotate(now_ms: u64, claim_ms: u64, starv: u64, grace_ms: u64) -> bool {
-        let last_starvation_ms = if starv == 0 { now_ms } else { starv };
-        last_starvation_ms >= claim_ms + grace_ms
+        starved_past_grace(starv, now_ms, claim_ms, Duration::from_millis(grace_ms))
     }
 
     /// Ongoing starvation + claim held >= grace → rotate (the never-streaming
