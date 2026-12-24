@@ -32,13 +32,14 @@ const LOVELACE_ONLY: u16 = 2;
 /// refuses (cardano-ledger 95b369053fd3 `eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`),
 /// and a Babbage output cannot carry PlutusV3. Conway refuses a policy without tokens, which Mary to
 /// Babbage leave out. The ids are the hard-fork indices, but Shelley (1) has the outputs of
-/// Allegra (2): an address and lovelace.
-pub(crate) fn reply_output_era(hfc_era_index: u32) -> u16 {
+/// Allegra (2): an address and lovelace. cardano-cli 11.7.0.0 refuses Byron (0) and an era after
+/// Dijkstra (7), which it does not know.
+pub(crate) fn reply_output_era(hfc_era_index: u32) -> Result<u16> {
     match hfc_era_index {
-        1 | 2 => LOVELACE_ONLY,
-        3..=5 => hfc_era_index as u16,
-        i if i >= 7 => 7,
-        _ => 6,
+        1 | 2 => Ok(LOVELACE_ONLY),
+        3..=7 => Ok(hfc_era_index as u16),
+        0 => bail!("the node is in the Byron era, which has no UTxO query"),
+        era => bail!("the node is in era {era}, which this dugite-cli does not know"),
     }
 }
 
@@ -48,7 +49,7 @@ pub(crate) async fn query_reply_output_era(client: &mut dugite_network::N2CClien
         .query_era()
         .await
         .map_err(|e| anyhow!("Failed to query the current era: {e}"))?;
-    Ok(reply_output_era(era))
+    reply_output_era(era)
 }
 
 /// One entry of a UTxO reply.
@@ -213,10 +214,11 @@ mod tests {
 
     #[test]
     fn the_reply_era_follows_the_nodes_current_era() {
-        assert_eq!(reply_output_era(5), 5);
-        assert_eq!(reply_output_era(6), 6);
-        assert_eq!(reply_output_era(7), 7);
-        assert_eq!([1, 2, 3, 4].map(reply_output_era), [2, 2, 3, 4]);
+        let known = [1, 2, 3, 4, 5, 6, 7].map(|era| reply_output_era(era).unwrap());
+        assert_eq!(known, [2, 2, 3, 4, 5, 6, 7]);
+        for era in [0, 8, 9, u32::MAX] {
+            assert!(reply_output_era(era).is_err(), "{era}");
+        }
     }
 
     /// A Dijkstra node's reply may hold a PlutusV4 reference script: it decodes under the
@@ -225,7 +227,8 @@ mod tests {
     #[test]
     fn a_dijkstra_reply_with_a_plutus_v4_reference_script_decodes_in_its_era() {
         let raw = reply_with_reference_script(4);
-        let entries = decode_utxo_reply(&raw, reply_output_era(7)).expect("Dijkstra reply");
+        let entries =
+            decode_utxo_reply(&raw, reply_output_era(7).unwrap()).expect("Dijkstra reply");
         assert!(matches!(
             entries[0].output.script_ref,
             Some(ScriptRef::PlutusV4(_))
@@ -234,8 +237,8 @@ mod tests {
             script_ref_size(entries[0].output.script_ref.as_ref().unwrap()),
             4
         );
-        assert!(decode_utxo_reply(&raw, reply_output_era(6)).is_err());
+        assert!(decode_utxo_reply(&raw, reply_output_era(6).unwrap()).is_err());
         // A Conway reply with a V3 script reads as before.
-        assert!(decode_utxo_reply(&reply_with_reference_script(3), reply_output_era(6)).is_ok());
+        assert!(decode_utxo_reply(&reply_with_reference_script(3), 6).is_ok());
     }
 }

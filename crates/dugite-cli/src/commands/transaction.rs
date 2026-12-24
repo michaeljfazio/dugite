@@ -1475,6 +1475,8 @@ async fn query_ledger(
         .await
         .map_err(|e| anyhow::anyhow!("Protocol params query failed: {e}"))?;
     let mut ledger = balance::Ledger {
+        // Always the decoder of Conway: a node in any other era was refused above, on the same
+        // acquired state.
         utxo: super::utxo_reply::decode_utxo_reply(&utxo, 6)?,
         parameters: Parameters::parse(&parameters).context("the node's protocol parameters")?,
         pools: Default::default(),
