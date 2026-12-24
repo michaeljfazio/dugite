@@ -1567,7 +1567,8 @@ impl EntryDecoder {
             // indefinite map already break-terminated) ends cleanly.
             return None;
         }
-        if remaining[0] == 0xff {
+        // A definite-length map has no break: there it is a key that is no byte string.
+        if self.map_indefinite && remaining[0] == 0xff {
             // Indefinite-map break byte consumed: this is the LEGITIMATE clean end of an
             // indefinite map. Record it so the EOF branch above (on the next call, were
             // it reached) treats the stream as properly terminated.
