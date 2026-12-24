@@ -17033,7 +17033,9 @@ fn haskell_state_with_retiring_pool(
     pool_id: Hash28,
     deposit: u64,
 ) -> dugite_serialization::haskell_snapshot::types::HaskellLedgerState {
-    use dugite_serialization::haskell_snapshot::types::HaskellStakePoolState;
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellRewardAccount, HaskellStakePoolState,
+    };
     let params = ProtocolParameters::mainnet_defaults();
     let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
         params.clone(),
@@ -17048,7 +17050,7 @@ fn haskell_state_with_retiring_pool(
             cost: 340_000_000,
             margin_num: 0,
             margin_den: 1,
-            reward_account: pool_reap_test_reward_account(),
+            reward_account: HaskellRewardAccount::Address(pool_reap_test_reward_account()),
             owners: vec![],
             relays: vec![],
             metadata: None,
@@ -18529,7 +18531,7 @@ fn test_from_haskell_snapshot_live_preview_committee_issue_485() {
 #[test]
 fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
     use dugite_serialization::haskell_snapshot::types::{
-        HaskellRelay, HaskellSnapShotPool, HaskellStakePoolState,
+        HaskellRelay, HaskellRewardAccount, HaskellSnapShotPool, HaskellStakePoolState,
     };
 
     let cur = ProtocolParameters::mainnet_defaults();
@@ -18558,7 +18560,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
             cost: 340_000_000,
             margin_num: 7,
             margin_den: 100,
-            reward_account: reward_account.clone(),
+            reward_account: HaskellRewardAccount::Address(reward_account.clone()),
             owners: vec![owner_a, owner_b],
             relays: vec![HaskellRelay::SingleHostAddr(
                 Some(3001),
@@ -18579,7 +18581,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         cost: 340_000_000,
         margin_num: 7,
         margin_den: 100,
-        reward_account: reward_account.clone(),
+        reward_account: HaskellRewardAccount::Address(reward_account.clone()),
         owners: vec![],
         relays: vec![],
         metadata: None,
@@ -18666,10 +18668,13 @@ fn state_with_pools(
     pools: &[ImportedPool],
 ) -> dugite_serialization::haskell_snapshot::types::HaskellLedgerState {
     use dugite_serialization::haskell_snapshot::types::{
-        HaskellSnapShot, HaskellSnapShotPool, HaskellStakePoolState,
+        HaskellRewardAccount, HaskellSnapShot, HaskellSnapShotPool, HaskellStakePoolState,
     };
     let h = |b: u8| Hash28::from_bytes([b; 28]);
-    let account = |b: u8| [vec![0xe0], vec![b; 28]].concat();
+    let account = |b: u8| HaskellRewardAccount::Id {
+        script: false,
+        hash: h(b),
+    };
     let snapshot = || {
         let mut snap = HaskellSnapShot {
             stake: HashMap::new(),
@@ -18850,7 +18855,8 @@ fn an_import_whose_owners_stake_does_not_add_up_is_refused() {
             owners_now: None,
         }]
     };
-    LedgerState::try_from_haskell_snapshot(&state_with_pools(&pools())).unwrap();
+    LedgerState::try_from_haskell_snapshot(&state_with_pools(&pools()), NetworkId::Testnet)
+        .unwrap();
     for (i, name) in ["mark", "set", "go"].into_iter().enumerate() {
         let mut hs = state_with_pools(&pools());
         let snapshots = &mut hs.new_epoch_state.snapshots;
@@ -18860,7 +18866,7 @@ fn an_import_whose_owners_stake_does_not_add_up_is_refused() {
             .unwrap();
         let pool = snap.pool_params.get_mut(&id).unwrap();
         pool.self_delegated_owners_stake = Some(5 * ADA + 1);
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(
             e.starts_with(&format!("{name} snapshot: the owners of pool a1a1"))
                 && e.contains("hold 5000000 lovelace, but the file says 5000001"),
@@ -18907,13 +18913,13 @@ fn an_import_of_the_older_layout_uses_its_own_pool_parameters() {
 #[test]
 fn an_import_keeps_pool_metadata_hashes_of_any_length() {
     use dugite_serialization::haskell_snapshot::types::{
-        HaskellSnapShotPool, HaskellStakePoolState,
+        HaskellRewardAccount, HaskellSnapShotPool, HaskellStakePoolState,
     };
     let metadata = |len: usize| Some(("https://p.example".to_string(), vec![0xab; len]));
     let kept = |reg: &PoolRegistration| reg.metadata_url.clone().zip(reg.metadata_hash.clone());
     let pool_id = Hash28::from_bytes([0x4b; 28]);
     let owner = Hash28::from_bytes([0xe2; 28]);
-    let reward_account = [&[0xe0][..], &[0x11; 28]].concat();
+    let reward_account = HaskellRewardAccount::Address([&[0xe0][..], &[0x11; 28]].concat());
     for len in [0usize, 20, 31, 33, 64] {
         let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
             ProtocolParameters::mainnet_defaults(),
@@ -18961,6 +18967,97 @@ fn an_import_keeps_pool_metadata_hashes_of_any_length() {
         );
         let mark = state.epochs.snapshots.mark.as_ref().expect("a mark");
         assert_eq!(kept(&mark.pool_params[&pool_id]), metadata(len + 2));
+    }
+}
+
+/// The reward address of an imported pool is that of the node's network: the pools of the
+/// ledger, a retiring one among them, and those of the three stake snapshots have an account
+/// without a network. Future parameters have an address, which keeps its own.
+#[test]
+fn an_imported_pool_has_a_reward_address_of_the_network_of_the_node() {
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellRewardAccount, HaskellSnapShotPool, HaskellStakePoolState,
+    };
+    let [by_key, by_script, retiring] = [1, 2, 3].map(|i| Hash28::from_bytes([i; 28]));
+    let id = |script, byte| HaskellRewardAccount::Id {
+        script,
+        hash: Hash28::from_bytes([byte; 28]),
+    };
+    let address = |header: u8, byte: u8| [vec![header], vec![byte; 28]].concat();
+    let pool = |reward_account| HaskellStakePoolState {
+        vrf_hash: Hash32::from_bytes([0x83; 32]),
+        pledge: 1,
+        cost: 340_000_000,
+        margin_num: 7,
+        margin_den: 100,
+        reward_account,
+        owners: vec![],
+        relays: vec![],
+        metadata: None,
+        deposit: 500_000_000,
+    };
+    let in_snapshot = |reward_account| HaskellSnapShotPool {
+        vrf_hash: Hash32::from_bytes([0x83; 32]),
+        pledge: 1,
+        cost: 340_000_000,
+        margin_num: 7,
+        margin_den: 100,
+        reward_account,
+        owners: vec![],
+        relays: vec![],
+        metadata: None,
+        self_delegated_owners: vec![],
+        self_delegated_owners_stake: Some(0),
+        num_delegators: Some(0),
+    };
+    let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+        ProtocolParameters::mainnet_defaults(),
+        ProtocolParameters::mainnet_defaults(),
+    );
+    let pstate = &mut hs.new_epoch_state.cert_state.pstate;
+    pstate.stake_pools.insert(by_key, pool(id(false, 0x11)));
+    pstate.stake_pools.insert(by_script, pool(id(true, 0x22)));
+    pstate.stake_pools.insert(retiring, pool(id(false, 0x33)));
+    pstate.retirements.insert(retiring, EpochNo(1));
+    for (pool_id, header) in [(by_key, 0xe0), (by_script, 0xe1)] {
+        let account = HaskellRewardAccount::Address(address(header, 0x44));
+        pstate.future_pool_params.insert(pool_id, pool(account));
+    }
+    let snapshots = &mut hs.new_epoch_state.snapshots;
+    for (snapshot, byte) in [
+        (&mut snapshots.mark, 0x55),
+        (&mut snapshots.set, 0x66),
+        (&mut snapshots.go, 0x77),
+    ] {
+        let pools = &mut snapshot.pool_params;
+        pools.insert(by_key, in_snapshot(id(false, byte)));
+        pools.insert(by_script, in_snapshot(id(true, byte)));
+    }
+
+    for (network, key, script) in [
+        (NetworkId::Testnet, 0xe0, 0xf0),
+        (NetworkId::Mainnet, 0xe1, 0xf1),
+    ] {
+        let state = LedgerState::try_from_haskell_snapshot(&hs, network).unwrap();
+        let of = |pools: &HashMap<Hash28, PoolRegistration>, id| pools[&id].reward_account.clone();
+        let pools = &state.certs.pool_params;
+        assert_eq!(of(pools, by_key), address(key, 0x11), "{network:?}");
+        assert_eq!(of(pools, by_script), address(script, 0x22), "{network:?}");
+        assert_eq!(of(pools, retiring), address(key, 0x33), "{network:?}");
+        let future = &state.certs.future_pool_params;
+        assert_eq!(of(future, by_key), address(0xe0, 0x44), "{network:?}");
+        assert_eq!(of(future, by_script), address(0xe1, 0x44), "{network:?}");
+        let snapshots = &state.epochs.snapshots;
+        for (name, snapshot, byte) in [
+            ("mark", &snapshots.mark, 0x55),
+            ("set", &snapshots.set, 0x66),
+            ("go", &snapshots.go, 0x77),
+        ] {
+            let pools = &snapshot.as_ref().unwrap().pool_params;
+            let what = format!("{name}, {network:?}");
+            assert_eq!(of(pools, by_key), address(key, byte), "{what}");
+            assert_eq!(of(pools, by_script), address(script, byte), "{what}");
+        }
     }
 }
 
@@ -22574,7 +22671,9 @@ fn recompute_snapshot_pool_stakes_keeps_the_zero_stake_pool_entry() {
 /// `pool_stake` entry. A legacy-layout pool (`num_delegators: None`) is derived.
 #[test]
 fn haskell_snapshot_import_carries_delegator_facts() {
-    use dugite_serialization::haskell_snapshot::types::{HaskellSnapShot, HaskellSnapShotPool};
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellRewardAccount, HaskellSnapShot, HaskellSnapShotPool,
+    };
     let pool_q = Hash28::from_bytes([0x92; 28]);
     let pool_legacy = Hash28::from_bytes([0x93; 28]);
     let owner = Hash28::from_bytes([0xA3; 28]);
@@ -22584,7 +22683,7 @@ fn haskell_snapshot_import_carries_delegator_facts() {
         cost: 340_000_000,
         margin_num: 1,
         margin_den: 100,
-        reward_account: vec![0xe0; 29],
+        reward_account: HaskellRewardAccount::Address(vec![0xe0; 29]),
         owners: vec![],
         relays: vec![],
         metadata: None,
@@ -22600,7 +22699,8 @@ fn haskell_snapshot_import_carries_delegator_facts() {
         delegations: Default::default(),
         pool_params,
     };
-    let snap = convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new()).unwrap();
+    let snap =
+        convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new(), NetworkId::Testnet).unwrap();
     assert_eq!(snap.pool_num_delegators.get(&pool_q), Some(&1));
     assert_eq!(
         snap.pool_self_delegated_owners.get(&pool_q),
@@ -24785,13 +24885,13 @@ pub(super) mod gov_import {
     fn an_undecodable_committee_or_proposal_set_refuses_the_import() {
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.committee_raw = Some(vec![0xff]);
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(e.contains("cgsCommittee"), "{e}");
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.proposals_raw = vec![0xff];
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(e.contains("cgsProposals"), "{e}");
-        assert!(LedgerState::try_from_haskell_snapshot(&base_hs()).is_ok());
+        assert!(LedgerState::try_from_haskell_snapshot(&base_hs(), NetworkId::Testnet).is_ok());
     }
 
     /// The import itself checks the pulser: applying its plan through the
@@ -24806,7 +24906,7 @@ pub(super) mod gov_import {
         p.rs_enact_state.cur_pparams.min_fee_a = 1;
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(
             e.contains("differs from the enact state it carries in: protocol parameters"),
             "{e}"
@@ -24821,7 +24921,7 @@ pub(super) mod gov_import {
         });
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(e.contains("committee threshold"), "{e}");
     }
 
@@ -24835,7 +24935,7 @@ pub(super) mod gov_import {
             hs.new_epoch_state.gov_state.future_pparams_tag = tag;
             hs.new_epoch_state.gov_state.future_pparams = forecast;
             hs.new_epoch_state.gov_state.drep_pulsing = plan;
-            LedgerState::try_from_haskell_snapshot(&hs).map(|_| ())
+            LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).map(|_| ())
         };
         let change = || Some(pulser_enacting_param_change(4321));
         let planned = |fee: u64| {
@@ -24913,7 +25013,8 @@ pub(super) mod gov_import {
         hs.new_epoch_state.epoch = EpochNo(1259);
         hs.new_epoch_state.gov_state = gov;
         assert!(hs.new_epoch_state.gov_state.drep_pulsing.is_some());
-        LedgerState::try_from_haskell_snapshot(&hs).expect("a real snapshot imports");
+        LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet)
+            .expect("a real snapshot imports");
     }
 
     /// An enacted id that is in neither the pulser's proposal set nor the live
@@ -24925,7 +25026,7 @@ pub(super) mod gov_import {
         p.ps_proposals.clear();
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
-        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
         assert!(
             e.contains("in neither its proposal set nor the live one"),
             "{e}"
@@ -24938,7 +25039,8 @@ pub(super) mod gov_import {
     fn an_imported_plan_survives_save_load_and_is_applied_at_the_boundary() {
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(4321));
-        let imported = LedgerState::try_from_haskell_snapshot(&hs).expect("consistent plan");
+        let imported = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet)
+            .expect("consistent plan");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger-snapshot.bin");
         imported.save_snapshot(&path).unwrap();
@@ -25145,7 +25247,7 @@ mod gov_import_forest {
     #[test]
     fn the_first_boundary_after_an_import_counts_each_deposit_once() {
         use dugite_serialization::haskell_snapshot::types::{
-            HaskellAccountState, HaskellStakePoolState,
+            HaskellAccountState, HaskellRewardAccount, HaskellStakePoolState,
         };
         const STAKE: u64 = 5_000_000_000;
         let pool = Hash28::from_bytes([0x61; 28]);
@@ -25187,7 +25289,9 @@ mod gov_import_forest {
                 cost: 0,
                 margin_num: 0,
                 margin_den: 1,
-                reward_account: [vec![0xe0], vec![0x63; 28]].concat(),
+                reward_account: HaskellRewardAccount::Address(
+                    [vec![0xe0], vec![0x63; 28]].concat(),
+                ),
                 owners: vec![],
                 relays: vec![],
                 metadata: None,

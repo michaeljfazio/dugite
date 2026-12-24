@@ -12373,7 +12373,7 @@ impl Node {
     ) -> anyhow::Result<LedgerState> {
         use anyhow::Context;
         // ── Build LedgerState ──────────────────────────────────────────────
-        let mut state = LedgerState::try_from_haskell_snapshot(hs)
+        let mut state = LedgerState::try_from_haskell_snapshot(hs, genesis_config.node_network)
             .map_err(|e| anyhow::anyhow!(e))
             .context("Failed to build the ledger state from the Haskell snapshot")?;
 

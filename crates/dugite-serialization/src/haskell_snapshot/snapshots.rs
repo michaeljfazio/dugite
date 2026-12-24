@@ -57,7 +57,7 @@ use crate::haskell_snapshot::cbor_utils::{
     skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
-    HaskellRelay, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
+    HaskellRelay, HaskellRewardAccount, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
 };
 use dugite_primitives::hash::Hash28;
 use std::collections::HashMap;
@@ -460,7 +460,7 @@ fn decode_legacy_snapshot_pool(
     // [5] reward_account: bytes(29) — raw reward address bytes (network tag + hash)
     let (reward_bytes, n) = decode_bytes(&data[off..])?;
     off += n;
-    let reward_account = reward_bytes.to_vec();
+    let reward_account = HaskellRewardAccount::Address(reward_bytes.to_vec());
 
     // [6] owners: CBOR set tag(258)? array([bytes(28)])
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
@@ -553,15 +553,13 @@ fn decode_new_snapshot_pool(
     let (num_delegators, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [9] spssAccountId: Credential = array(2)[uint(0|1), bytes(28)].  Synthesise
-    // the legacy 29-byte representation (0xE0/0xF0 + hash28) so downstream
-    // consumers that take bytes [1..29] keep working.  Network nibble is
-    // discarded by the consumer.
+    // [9] spssAccountId: Credential = array(2)[uint(0|1), bytes(28)], without a network.
     let ((cred_tag, hash), n) = decode_credential(&data[off..])?;
     off += n;
-    let mut reward_account = Vec::with_capacity(29);
-    reward_account.push(if cred_tag == 0 { 0xE0 } else { 0xF0 });
-    reward_account.extend_from_slice(hash.as_bytes());
+    let reward_account = HaskellRewardAccount::Id {
+        script: cred_tag != 0,
+        hash,
+    };
 
     Ok((
         HaskellSnapShotPool {

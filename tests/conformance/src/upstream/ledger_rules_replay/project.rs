@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use dugite_ledger::state::{FuturePParams, StakeSnapshot};
 use dugite_ledger::LedgerState;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
 use dugite_primitives::transaction::{
     Anchor, DRep, OutputDatum, Relay, TransactionOutput, Vote, Voter,
 };
@@ -49,6 +50,9 @@ use sha2::{Digest, Sha256};
 use crate::upstream::ledger_rules_replay::imp_state::{
     typed_hash32, ImpState, RuleKind, IMP_ACTIVE_SLOTS_COEFF,
 };
+
+/// The network of the ImpSpec globals, and the one that `from_haskell_snapshot` takes.
+const IMP_NETWORK: NetworkId = NetworkId::Testnet;
 
 /// `path -> canonical value`.
 pub type Group = BTreeMap<String, String>;
@@ -350,7 +354,7 @@ fn pool_str(s: &HaskellStakePoolState, with_deposit: bool) -> String {
         s.cost,
         s.margin_num,
         s.margin_den,
-        hex::encode(&s.reward_account),
+        hex::encode(s.reward_account.to_address(IMP_NETWORK)),
         owners.join(","),
         relays.join(",")
     )
@@ -443,7 +447,7 @@ fn haskell_snap(name: &str, s: &HaskellSnapShot, g: &mut Group) {
                 p.cost,
                 p.margin_num,
                 p.margin_den,
-                &p.reward_account,
+                &p.reward_account.to_address(IMP_NETWORK),
             ),
         );
     }
