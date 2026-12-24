@@ -1804,6 +1804,9 @@ pub enum LifecycleError {
     /// The peer has connected to us as initiator only, so its connection does not serve us
     /// (cardano-node's `ForbiddenConnection`).
     Unidirectional(SocketAddr),
+    /// The local root is behind a firewall and has not connected to us (cardano-node's
+    /// `InboundConnectionNotFound`).
+    NotDialledUsYet(SocketAddr),
 }
 
 impl std::fmt::Display for LifecycleError {
@@ -1821,6 +1824,9 @@ impl std::fmt::Display for LifecycleError {
             }
             Self::Unidirectional(addr) => {
                 write!(f, "{addr} has connected to us as initiator only")
+            }
+            Self::NotDialledUsYet(addr) => {
+                write!(f, "{addr} is behind a firewall and has not connected to us")
             }
         }
     }
@@ -2069,6 +2075,9 @@ impl ConnectionLifecycleManager {
 
         if self.has_any_to(addr) {
             return self.acquire_connection(addr, peer_manager);
+        }
+        if peer_manager.is_behind_firewall(&addr) {
+            return Err(LifecycleError::NotDialledUsYet(addr));
         }
 
         info!(%addr, "promoting cold -> warm: connecting");
@@ -2771,8 +2780,8 @@ impl ConnectionLifecycleManager {
         peer_manager: &mut NodePeerManager,
     ) {
         match action {
-            // The run loop passes this one on only for a peer that has a connection with
-            // us: it dials in the background.
+            // The run loop passes this one on only for a peer that it does not dial
+            // ([`Self::may_dial`]): it dials in the background.
             GovernorAction::PromoteToWarm(addr) => {
                 match self.promote_to_warm(addr, peer_manager).await {
                     Ok(()) => {}
@@ -2781,6 +2790,12 @@ impl ConnectionLifecycleManager {
                         e @ (LifecycleError::TrustedOnlyClamp(_)
                         | LifecycleError::AlreadyConnected(_)),
                     ) => debug!("{e}"),
+                    // What the operator said may happen; tried again after the delay of a
+                    // failed dial, as in cardano-node.
+                    Err(e @ LifecycleError::NotDialledUsYet(_)) => {
+                        info!("waiting for a local root: {e}");
+                        peer_manager.peer_failed(&addr);
+                    }
                     Err(e) => {
                         warn!(%addr, error = %e, "failed to promote cold -> warm");
                         if self.has_any_to(addr) {
@@ -3299,6 +3314,15 @@ impl ConnectionLifecycleManager {
             self.inbound.held_by_all(),
             open.filter(|c| c.counts_as_inbound()).count(),
         ]
+    }
+
+    /// Whether a promotion of this peer to warm dials it. A peer that has a connection with
+    /// us is promoted over that one, and a local root behind a firewall over no other:
+    /// `localProvenance` is `Inbound` for it, and `acquireOutboundConnection` then ends with
+    /// `InboundConnectionNotFound` where it would connect (ouroboros-network 2.1.1.0
+    /// `Governor/EstablishedPeers.hs` L189-227, `ConnectionManager/Core.hs` L1390-1398).
+    pub fn may_dial(&self, addr: &SocketAddr, peer_manager: &NodePeerManager) -> bool {
+        !self.has_connection(addr) && !peer_manager.is_behind_firewall(addr)
     }
 
     /// Check if any connection (inbound or outbound) exists for the given remote.
