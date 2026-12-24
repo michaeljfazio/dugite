@@ -20,6 +20,9 @@
 use anyhow::{anyhow, bail, Result};
 use dugite_primitives::transaction::{ScriptRef, TransactionInput, TransactionOutput};
 
+/// The output-decoder era of Shelley and Allegra
+const LOVELACE_ONLY: u16 = 2;
+
 /// The output-decoder era (`decode_transaction_output`'s era id) for a reply from a node whose
 /// current era has hard-fork index `hfc_era_index` (`GetCurrentEra`).
 ///
@@ -27,12 +30,13 @@ use dugite_primitives::transaction::{ScriptRef, TransactionInput, TransactionOut
 /// `UTxO era`, so each output goes through that era's own `TxOut` decoder. The decoders
 /// differ: a Dijkstra output may carry a PlutusV4 reference script, which the Conway decoder
 /// refuses (cardano-ledger 95b369053fd3 `eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`),
-/// and a Babbage output cannot carry PlutusV3. The ids line up with the hard-fork indices from
-/// Babbage (5) on. An era before Babbage writes only the array forms, which the Conway decoder
-/// reads as it always has.
+/// and a Babbage output cannot carry PlutusV3. Conway refuses a policy without tokens, which Mary to
+/// Babbage leave out. The ids are the hard-fork indices, but Shelley (1) has the outputs of
+/// Allegra (2): an address and lovelace.
 pub(crate) fn reply_output_era(hfc_era_index: u32) -> u16 {
     match hfc_era_index {
-        5 => 5,
+        1 | 2 => LOVELACE_ONLY,
+        3..=5 => hfc_era_index as u16,
         i if i >= 7 => 7,
         _ => 6,
     }
@@ -114,6 +118,12 @@ pub(crate) fn decode_utxo_reply(raw: &[u8], output_era: u16) -> Result<Vec<UtxoE
         let value = item_span(&mut d, raw, "transaction output")?;
         let output = dugite_serialization::decode_transaction_output(output_era, value)
             .map_err(|e| anyhow!("UTxO reply: bad output for {input}: {e}"))?;
+        if output_era == LOVELACE_ONLY && value_is_a_list(value)? {
+            bail!(
+                "UTxO reply: {input} has native tokens or an empty map of them, which the era of \
+                 the node does not have"
+            );
+        }
         entries.push(UtxoEntry { input, output });
     }
     if d.position() != raw.len() {
@@ -129,6 +139,16 @@ pub(crate) fn decode_utxo_reply(raw: &[u8], output_era: u16) -> Result<Vec<UtxoE
         bail!("UTxO reply: {} is there twice", twice[0].input);
     }
     Ok(entries)
+}
+
+/// Whether an output `[address, value, ..]` has `[lovelace, tokens]` for its value. The decoder
+/// above gives the same output for an empty map of tokens as for lovelace alone.
+fn value_is_a_list(output: &[u8]) -> Result<bool> {
+    use minicbor::data::Type;
+    let mut d = minicbor::Decoder::new(output);
+    d.array()?;
+    d.skip()?;
+    Ok(matches!(d.datatype()?, Type::Array | Type::ArrayIndef))
 }
 
 /// The bytes of the next CBOR item, consumed.
@@ -196,8 +216,7 @@ mod tests {
         assert_eq!(reply_output_era(5), 5);
         assert_eq!(reply_output_era(6), 6);
         assert_eq!(reply_output_era(7), 7);
-        // Before Babbage a node writes only the array forms.
-        assert_eq!(reply_output_era(4), 6);
+        assert_eq!([1, 2, 3, 4].map(reply_output_era), [2, 2, 3, 4]);
     }
 
     /// A Dijkstra node's reply may hold a PlutusV4 reference script: it decodes under the
