@@ -159,6 +159,8 @@ like those here.
    script that calls `dugite-cli`.
 9. Upgrade one node at a time, with the [procedure](#upgrade-procedure) below.
 
+What this release cannot do yet is under [Known limits](#known-limits-of-this-release).
+
 **Preview, sanchonet and networks of your own: check the node configuration before you
 upgrade.** The chain now starts in the era that the configuration gives, as with
 cardano-node. Up to v2.8.0 dugite took the era of the first block, and **its preview
@@ -748,6 +750,48 @@ strings gave the right bytes here.
 
 A script file must now be a complete text envelope (`type`, `description`, `cborHex`) or a native
 script as JSON. `hash script` and `--tx-in-script-file` refuse a Plutus script that does not decode.
+
+### Known limits of this release
+
+**Not measured on mainnet:** a full node. That covers the replay from genesis, `mithril-import`
+with its first start, and an epoch change. The import of mainnet's ledger state alone was tested:
+the result equals cardano-node's state. On preprod the whole way was run: import, first start,
+change of epoch, restarts. Try a mainnet upgrade on one relay first.
+
+**For block producers**
+
+- **At each epoch change the producer skips about 3 slots, at most 5** (issue #1774). It cannot
+  check whether it leads a slot while it applies the first block of the epoch. A block that was
+  due in one of these slots is lost. The figures come from an artificial ledger state of mainnet's
+  size. `dugite_forge_slots_missed_total` counts such slots.
+- **A full mempool can delay the next block** (issue #1790). After each block the node checks the
+  waiting transactions again before it goes on, and after a hard fork it checks them in full. How
+  long that takes has not been measured.
+
+**For relays**
+
+- **A relay can pass on a block before it has checked the body** (issue #2081). If the body is
+  invalid, cardano-node peers can disconnect from the relay. This was found in the source, not seen
+  on a running node. The header is checked first, so only a pool that leads the slot can make
+  such a block.
+- **While a node syncs the eras before Babbage, it does not check the signatures of headers when
+  they arrive** (issue #1924). A peer without keys can mislead it for a time and hold up the sync.
+  The blocks themselves are checked in full before the ledger takes them.
+
+**For every node**
+
+- **After a Mithril import, `query ledger-state` can show no reward update until the next epoch
+  change**, where cardano-node shows one (issue #1071). This happens if the imported state is from
+  after slot 172,800 of the 432,000 slots of an epoch on mainnet and preprod (4k/f in general).
+  The rewards are not affected: the node calculates them itself at the epoch change.
+  After that change, single values of the pool ranking record can still differ from cardano-node's
+  in the last bit on some platforms (seen on macOS); only queries that rank pools use them.
+- **A local client that connects while the node applies a block has to wait** (issue #2174). At an
+  epoch change on mainnet that is several seconds. After 30 seconds it is refused and can connect
+  again.
+- **While it syncs, the node saves its ledger at most every 30 minutes** (issue #2176);
+  cardano-node does so every 10. After a kill or a power cut it replays from the last snapshot.
+  No block is lost. `SnapshotMinIntervalBulkSync` changes the interval.
 
 ### v2.4.3
 
