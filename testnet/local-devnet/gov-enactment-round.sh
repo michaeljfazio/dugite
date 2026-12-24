@@ -60,7 +60,18 @@
 #      ParameterChange proposals phase-2-rejected by BOTH sockets + 2 valid
 #      ones accepted, from config/guardrails-cases.json.
 #
+# Beside all this, lib/ledger-state-parity.sh compares the whole reply of
+# `query ledger-state` of dugite-relay and cardano-node, byte for byte, twice an
+# epoch: every DRep's state, the completed DRep pulser and the RatifyState (#1746,
+# #1760). This round is the one that has all three rare cases: dormant epochs
+# before the first proposal, enacted actions and expired actions.
+#
 # Usage: ./gov-enactment-round.sh [--skip-setup]
+# Exit: 0 when everything was checked and passed; 77 when no assertion failed but
+# part of the ledger-state comparison was not measured, which includes every
+# GOV_PROBE_ONLY=1 run; 1 to 76 when one failed (the failures plus one, for the
+# summary line). --skip-setup joins a running devnet, so the epochs before the
+# first proposal may be missing: then it is 77 too.
 set +e
 [ -n "${ZSH_VERSION:-}" ] && { unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true; }
 
@@ -72,6 +83,8 @@ step() { echo; echo "########## $* ##########"; date -u +%H:%M:%SZ; }
 ok()   { printf '\033[0;32m[PASS]\033[0m %s\n' "$*"; }
 bad()  { printf '\033[0;31m[FAIL]\033[0m %s\n' "$*"; FAILURES=$((FAILURES+1)); }
 FAILURES=0
+# An exit code is one byte: 256 failures would read as 0, and 77 is taken.
+exit_failed() { [ "$FAILURES" -le 76 ] || exit 76; exit "$FAILURES"; }
 
 # delegate_votes_to_drep — put real stake behind drep-1.
 #
@@ -181,7 +194,9 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 . ./tx-zoo/lib/tx-zoo-common.sh
 set +e
 zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
-trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
+. ./lib/ledger-state-parity.sh
+trap 'lsp_stop; zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
+lsp_start "$LD_RELAY_SOCK" "$LD_CARDANO_BP_SOCK" "$GOV_EVIDENCE_DIR/ledger-state"
 # 04a and 05a exit 0 when their tx is not included, so the row they record decides.
 setup_cert() {
     local csv="$ZOO_TMP/setup-cert.csv" row
@@ -674,7 +689,9 @@ fi
 if [ "${GOV_PROBE_ONLY:-0}" = "1" ]; then
     step "PROBE ONLY — stopping before the boundary wait"
     [ "$SKIP_SETUP" -eq 0 ] && ./stop.sh >/dev/null 2>&1
-    exit "$FAILURES"
+    [ "$FAILURES" -eq 0 ] || exit_failed
+    echo "[NOT MEASURED] everything after the probe, the ledger-state comparison included"
+    exit 77
 fi
 
 step "3. wait one boundary, then propose Act 2 (NewConstitution + REAL guardrails, #1043)"
@@ -1203,6 +1220,23 @@ C_H=$(constitution_of "$LD_CARDANO_BP_SOCK")
 [ "$C_D" = "$C_H" ] && ok "constitution identical on both nodes: $C_D" \
                     || bad "constitution differs: dugite=$C_D haskell=$C_H"
 
+step "11. ledger-state byte for byte, every epoch (#1746, #1760)"
+lsp_finish "$(cur_epoch "$LD_CARDANO_BP_SOCK")" \
+    "dormant-epochs,ratify.enacted,ratify.expired,DReps,DReps.expiry,DReps.anchor,DReps.deposit,DReps.delegators,committee-state,pulser.proposals,pulser.DRep-stake,pulser.DReps,pulser.DReps.expiry,pulser.DReps.anchor,pulser.pool-stake,reward-update"
+LSP_RC=$?
+LSP_UNMEASURED=0
+while IFS=$'\t' read -r verdict name detail; do
+    case "$verdict" in
+        PASS) ok "ledger-state $name: $detail" ;;
+        NOTMEASURED) echo "[NOT MEASURED] ledger-state $name: $detail"; LSP_UNMEASURED=$((LSP_UNMEASURED+1)) ;;
+        *) bad "ledger-state $name: $detail" ;;
+    esac
+    gov_evidence ledger-state "$name" "$verdict" "$detail"
+done < "$LSP_DIR/verdict.tsv"
+[ "$LSP_RC" -eq 0 ] || [ "$LSP_UNMEASURED" -gt 0 ] || [ "$FAILURES" -gt 0 ] \
+    || bad "ledger-state: the comparison ended with code $LSP_RC and no line says why"
+echo "  replies and lists: $LSP_DIR"
+
 step "SUMMARY"
 if [ "$FAILURES" -eq 0 ]; then
     ok "gov-enactment round: all assertions passed"
@@ -1211,4 +1245,8 @@ else
 fi
 echo "final epoch: $(cur_epoch "$LD_RELAY_SOCK")"
 [ "$SKIP_SETUP" -eq 0 ] && ./stop.sh >/dev/null 2>&1
-exit "$FAILURES"
+if [ "$FAILURES" -eq 0 ] && [ "$LSP_UNMEASURED" -gt 0 ]; then
+    echo "[NOT MEASURED] gov-enactment round: $LSP_UNMEASURED part(s) of the ledger-state comparison, see step 11"
+    exit 77
+fi
+exit_failed
