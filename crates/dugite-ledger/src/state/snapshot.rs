@@ -1259,7 +1259,7 @@ impl LedgerState {
         store
             .restore_from_snapshot(&name)
             .map_err(LedgerError::UtxoStoreRestore)?;
-        store.count_entries();
+        // Counts the entries too.
         self.utxo.utxo_set.rebuild_address_index();
         self.utxo.utxo_set.set_store_paired(true);
         Ok(UtxoStoreRestore::Restored)
@@ -1313,9 +1313,9 @@ impl LedgerState {
         store
             .restore_from_snapshot(&name)
             .map_err(LedgerError::UtxoStoreRestore)?;
-        store.count_entries();
         let mut store = self.utxo.utxo_set.detach_store().expect("checked above");
         store.set_indexing_enabled(true);
+        // Counts the entries too.
         store.rebuild_address_index();
         self.adopt_snapshot_state(snapshot);
         self.utxo.utxo_set.attach_store(store);
@@ -1348,7 +1348,33 @@ impl LedgerState {
     /// mismatch; it never layers them over an existing session's contents.
     pub fn attach_utxo_store(
         &mut self,
+        store: crate::utxo_store::UtxoStore,
+    ) -> Result<(), LedgerError> {
+        self.attach_and_visit(store, |_| ())
+    }
+
+    /// [`Self::attach_utxo_store`] and [`Self::rebuild_stake_distribution`] in
+    /// one pass over the store. An empty store leaves the stake as it is.
+    ///
+    /// Only for a store that is at the ledger tip: the stake is that of the
+    /// outputs in it.
+    pub fn attach_utxo_store_and_rebuild_stake(
+        &mut self,
+        store: crate::utxo_store::UtxoStore,
+    ) -> Result<(), LedgerError> {
+        let mut stake = super::epoch::StakeOfOutputs::new(self);
+        self.attach_and_visit(store, |output| stake.add(output))?;
+        if !self.utxo.utxo_set.is_empty() {
+            self.set_stake_of_outputs(stake);
+        }
+        Ok(())
+    }
+
+    /// [`Self::attach_utxo_store`], showing `visit` every output of the store.
+    fn attach_and_visit(
+        &mut self,
         mut store: crate::utxo_store::UtxoStore,
+        mut visit: impl FnMut(&dugite_primitives::transaction::TransactionOutput),
     ) -> Result<(), LedgerError> {
         let drains = !self.utxo.utxo_set.is_empty() && !self.utxo.utxo_set.has_store();
         if drains && store.holds_entries() {
@@ -1378,7 +1404,7 @@ impl LedgerState {
             });
         }
         store.set_indexing_enabled(true);
-        store.rebuild_address_index();
+        store.rebuild_address_index_with(|_, output| visit(output));
         self.utxo.utxo_set.attach_store(store);
         self.utxo.utxo_set.set_store_paired(paired);
         self.utxo.utxo_set.set_drained_at_attach(drained);

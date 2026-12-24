@@ -10,6 +10,45 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+/// The stake of a set of outputs, added up output by output: Haskell's
+/// `InstantStake`.
+///
+/// It holds only non-zero stake, so an output of 0 lovelace makes no entry.
+/// Registration lives in the accounts map, not here.
+pub(super) struct StakeOfOutputs {
+    pub(super) credentials: HashMap<Hash32, Lovelace>,
+    pub(super) pointers: HashMap<dugite_primitives::credentials::Pointer, u64>,
+    /// From Conway on, pointer addresses carry no stake.
+    pointers_excluded: bool,
+}
+
+impl StakeOfOutputs {
+    /// For the outputs of `ledger`, by the rules of the era it is in.
+    pub(super) fn new(ledger: &LedgerState) -> Self {
+        StakeOfOutputs {
+            // The present number of credentials, to rehash as little as possible.
+            credentials: HashMap::with_capacity(ledger.certs.stake_distribution.stake_map.len()),
+            pointers: HashMap::new(),
+            pointers_excluded: ledger.epochs.ptr_stake_excluded,
+        }
+    }
+
+    pub(super) fn add(&mut self, output: &dugite_primitives::transaction::TransactionOutput) {
+        use super::StakeRouting;
+        let coin = output.value.coin.0;
+        if coin == 0 {
+            return;
+        }
+        match super::stake_routing(&output.address, self.pointers_excluded) {
+            StakeRouting::Credential(credential) => {
+                *self.credentials.entry(credential).or_insert(Lovelace(0)) += Lovelace(coin);
+            }
+            StakeRouting::Pointer(pointer) => *self.pointers.entry(pointer).or_insert(0) += coin,
+            StakeRouting::None => {}
+        }
+    }
+}
+
 impl LedgerState {
     /// Process an epoch transition.
     ///
@@ -813,43 +852,27 @@ impl LedgerState {
     /// rather than `stake_map` (eager resolution), matching Haskell's separation
     /// of `sisCredentialStake` from `sisPtrStake` in `ShelleyInstantStake`.
     pub fn rebuild_stake_distribution(&mut self) {
-        use super::stake_routing;
-        use super::StakeRouting;
+        let mut stake = StakeOfOutputs::new(self);
+        // `scan_all` walks the set one entry at a time: collecting it first
+        // needs several GB on a large set.
+        self.utxo.utxo_set.scan_all(|_, output| stake.add(output));
+        self.set_stake_of_outputs(stake);
+    }
 
-        // Pre-size to the current credential count to minimise rehashing.
-        let mut new_map: HashMap<Hash32, Lovelace> =
-            HashMap::with_capacity(self.certs.stake_distribution.stake_map.len());
-        let mut new_ptr_stake: HashMap<dugite_primitives::credentials::Pointer, u64> =
-            HashMap::new();
+    /// [`Self::rebuild_stake_distribution`] and
+    /// [`rebuild_address_index`](crate::utxo::UtxoSet::rebuild_address_index)
+    /// in one pass over the UTxO set, with the result of the two.
+    pub fn rebuild_address_index_and_stake(&mut self) {
+        let mut stake = StakeOfOutputs::new(self);
+        self.utxo
+            .utxo_set
+            .rebuild_address_index_with(|_, output| stake.add(output));
+        self.set_stake_of_outputs(stake);
+    }
 
-        // Stream the UTxO set — `iter()` used to materialise the full set
-        // into a single `Vec`, which at preview scale (~3M entries) peaked at
-        // several GB and was one of the contributors to the #403 post-replay
-        // OOM. `scan_all` walks the set one entry at a time.
-        let ptr_stake_excluded = self.epochs.ptr_stake_excluded;
-        self.utxo.utxo_set.scan_all(|_, output| {
-            let coin = output.value.coin.0;
-            match stake_routing(&output.address, ptr_stake_excluded) {
-                StakeRouting::Credential(cred_hash) => {
-                    // Instant stake is never zero (see `StakeDistributionState::add_stake`).
-                    if coin > 0 {
-                        *new_map.entry(cred_hash).or_insert(Lovelace(0)) += Lovelace(coin);
-                    }
-                }
-                StakeRouting::Pointer(ptr) => {
-                    // Pointer stake is never zero either (`sisPtrStake`, same
-                    // `keepOrDeleteCompact` as the credential map).
-                    if coin > 0 {
-                        *new_ptr_stake.entry(ptr).or_insert(0) += coin;
-                    }
-                }
-                StakeRouting::None => {}
-            }
-        });
-        // No zero-stake placeholder entries: Haskell's `InstantStake` holds only
-        // non-zero stake, and registration lives in the accounts map, not here.
-        self.certs.stake_distribution.stake_map = new_map;
-        self.epochs.ptr_stake = new_ptr_stake;
+    pub(super) fn set_stake_of_outputs(&mut self, stake: StakeOfOutputs) {
+        self.certs.stake_distribution.stake_map = stake.credentials;
+        self.epochs.ptr_stake = stake.pointers;
     }
 
     /// Discard deferred pointer-addressed UTxO stake at the Conway HFC boundary.

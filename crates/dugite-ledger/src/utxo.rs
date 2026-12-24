@@ -302,12 +302,22 @@ impl UtxoSet {
     /// Rebuild the address index from the UTxO map.
     /// Must be called after deserialization since the index is not serialized.
     pub fn rebuild_address_index(&mut self) {
+        self.rebuild_address_index_with(|_, _| ());
+    }
+
+    /// [`Self::rebuild_address_index`], showing `visit` every entry on the way
+    /// ([`UtxoStore::rebuild_address_index_with`]).
+    pub fn rebuild_address_index_with<F>(&mut self, mut visit: F)
+    where
+        F: FnMut(&TransactionInput, &TransactionOutput),
+    {
         if let Some(ref mut store) = self.store {
-            store.rebuild_address_index();
+            store.rebuild_address_index_with(visit);
             return;
         }
         self.address_index.clear();
         for (input, output) in &self.utxos {
+            visit(input, output);
             self.address_index
                 .entry(output.address.clone())
                 .or_default()

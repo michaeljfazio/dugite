@@ -1000,24 +1000,33 @@ pub(crate) fn stored_body_bound_to_header(
 /// The pair is restored BEFORE the store is attached, which reads every entry:
 /// what a crash left in the live state must not keep the node from starting
 /// when that state is thrown away.
+///
+/// Attaching reads every entry for the address index. Where the store is at the
+/// ledger's tip by then, the stake distribution is rebuilt in the same pass, and
+/// the answer is `true`: the caller need not read the whole set again for it.
 fn attach_utxo_store_at_open(
     ledger: &mut LedgerState,
     mut store: dugite_ledger::UtxoStore,
-) -> Result<()> {
+) -> Result<bool> {
     let at_origin = ledger.tip.point == Point::Origin;
     let restored = if at_origin {
         Ok(false)
     } else {
         ledger.restore_utxo_store_before_attach(&mut store)
     };
+    let mut stake_rebuilt = false;
     let outcome = match restored {
         Ok(restored) => {
-            ledger
-                .attach_utxo_store(store)
-                .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
-            if at_origin {
-                return Ok(());
+            if restored {
+                ledger.attach_utxo_store_and_rebuild_stake(store)
+            } else {
+                ledger.attach_utxo_store(store)
             }
+            .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
+            if at_origin {
+                return Ok(false);
+            }
+            stake_rebuilt = restored;
             if restored {
                 ledger.utxo.utxo_set.set_store_paired(true);
                 Ok(dugite_ledger::state::UtxoStoreRestore::Restored)
@@ -1069,7 +1078,7 @@ fn attach_utxo_store_at_open(
             ));
         }
     }
-    Ok(())
+    Ok(stake_rebuilt)
 }
 
 /// A block the ChainDB should have.
@@ -3385,6 +3394,8 @@ impl Node {
         }
 
         // Wire up on-disk UTxO store if LSM backend is configured
+        // Whether attaching the store has rebuilt the stake distribution already.
+        let mut stake_rebuilt = false;
         if matches!(
             args.storage_config.utxo.backend,
             dugite_storage::UtxoBackend::Lsm
@@ -3544,7 +3555,7 @@ impl Node {
                     // tip, before anything is derived from the store (the
                     // stake rebuild below, the replay).
                     dugite_storage::progress::mark();
-                    attach_utxo_store_at_open(&mut ledger, store)?;
+                    stake_rebuilt = attach_utxo_store_at_open(&mut ledger, store)?;
                     dugite_storage::progress::mark();
                 }
                 Err(e) => {
@@ -3599,7 +3610,9 @@ impl Node {
         // if the saved snapshot's incremental stake tracking was stale.
         if ledger.tip.point != Point::Origin && !ledger.utxo.utxo_set.is_empty() {
             info!("Rebuilding stake distribution from UTxO store for snapshot consistency");
-            ledger.rebuild_stake_distribution();
+            if !stake_rebuilt {
+                ledger.rebuild_stake_distribution();
+            }
             dugite_storage::progress::mark();
             // Log delegation/pool_params stats before recompute for diagnostics
             debug!(
