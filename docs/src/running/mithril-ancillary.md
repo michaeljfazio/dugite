@@ -19,10 +19,13 @@ On disk the handoff is a two-stage one:
    `haskell-ledger/`, decodes it, writes a native `ledger-snapshot.bin`, and
    deletes `haskell-ledger/` once consumed. With the LSM UTxO backend the UTxOs
    go straight into a new `utxo-store/`, and an older store there is deleted once
-   the files have been checked. If the decode fails the node logs a warning and
-   falls back to chain replay rather than aborting. If the disk fails, or the
-   files change while they are read, the node stops, and the next start begins the
-   import again.
+   the files have been checked. If the files are damaged, incomplete or cannot be
+   decoded, the node starts from a ledger snapshot of its own. If it has none that
+   can be used, it stops, and so does every later start: it does not replay the
+   chain from genesis while the files are there. The ways out are in
+   [If the first start stops](./mithril.md#if-the-first-start-stops). If the disk
+   fails, or the files change while they are read, the node stops, and the next
+   start begins the import again.
 
    The node also stops, before it imports or deletes anything, when it could not
    start from the state (its block is not among the stored ones: import a later

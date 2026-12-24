@@ -2905,7 +2905,16 @@ impl Node {
         let newest = newest_haskell_ledger_dir(&haskell_ledger_dir).map_err(|e| {
             refuse_import(format!("cannot read {}: {e}", haskell_ledger_dir.display()))
         })?;
-        // The files of an import that is not done, as the node has a newer ledger snapshot.
+        if newest.is_none() && haskell_ledger_dir.exists() {
+            warn!(
+                "The folder {} holds no Mithril import: it has no folder named after a slot. The \
+                 start goes on without it. If no import is meant to be there, delete the folder",
+                haskell_ledger_dir.display()
+            );
+        }
+        // Why the files of an import are left as they are. With them there the node starts from a
+        // ledger snapshot of its own or not at all: the restart after an error can come by itself
+        // (systemd, Kubernetes), and must not turn it into a replay from genesis.
         let mut import_left = None;
         if let Some((import_slot, snapshot_dir)) = newest {
             info!("Found Haskell ledger state from Mithril ancillary import");
@@ -2924,7 +2933,7 @@ impl Node {
                      restart",
                     haskell_ledger_dir.display()
                 );
-                import_left = Some(own);
+                import_left = Some(ImportLeft::OwnIsNewer(own));
             } else {
                 // Not after an import of hours: a folder that stays would be imported again at
                 // every start, over what the node has done since.
@@ -3016,9 +3025,10 @@ impl Node {
                     Err(e) if e.is::<ImportStopped>() => return Err(e),
                     Err(e) => {
                         warn!(
-                            "Failed to import Haskell ledger snapshot: {e:#}. \
-                             Falling back to chain replay."
+                            "Failed to import Haskell ledger snapshot: {e:#}. The node goes on \
+                             from a ledger snapshot of its own, if it has one that can be used"
                         );
+                        import_left = Some(ImportLeft::Unusable(snapshot_dir, format!("{e:#}")));
                     }
                 }
             }
@@ -3384,17 +3394,29 @@ impl Node {
         let mut ledger = match started {
             Some(state) => state,
             None => {
-                if let Some(own) = &import_left {
-                    return Err(anyhow::anyhow!(
-                        "The start stops: the ledger state of the Mithril import in {} was not \
-                         used, as the ledger snapshot {} is newer, but the node cannot start from \
-                         that one or any other of its own, and would replay from genesis.{} To use \
-                         the import, move every `ledger-snapshot*` file out of the database folder \
-                         and restart. To replay the stored blocks from genesis, delete the folder.",
-                        haskell_ledger_dir.display(),
+                let folder = haskell_ledger_dir.display();
+                let passed = start_point::list_passed_over(&passed_over);
+                match &import_left {
+                    Some(ImportLeft::OwnIsNewer(own)) => anyhow::bail!(
+                        "The start stops: the ledger state of the Mithril import in {folder} was \
+                         not used, as the ledger snapshot {} is newer, but the node cannot start \
+                         from that one or any other of its own, and would replay from \
+                         genesis.{passed} To use the import, move every `ledger-snapshot*` file \
+                         out of the database folder and restart. To replay the stored blocks from \
+                         genesis, delete the folder.",
                         own.display(),
-                        start_point::list_passed_over(&passed_over)
-                    ));
+                    ),
+                    Some(ImportLeft::Unusable(files, reason)) => anyhow::bail!(
+                        "The start stops: the ledger state of the Mithril import in {} cannot be \
+                         used: {reason}. The node has no ledger snapshot of its own to start from \
+                         either, and would replay from genesis.{passed} A restart does not change \
+                         that. Import a Mithril snapshot again (`dugite-node mithril-import`, \
+                         without `--skip-if-present`, as there are blocks already). Or, to replay \
+                         the stored blocks from genesis, which can take very long on mainnet, \
+                         delete the folder {folder} and restart.",
+                        files.display(),
+                    ),
+                    None => {}
                 }
                 if any_snapshot_file || !chain_is_empty {
                     let reason = if !any_snapshot_file {
@@ -3408,7 +3430,6 @@ impl Node {
                          enough (k blocks deep, or on the immutable chain)"
                     };
                     start_point::warn_if_newer_than_the_chain(&passed_over, &chain_end);
-                    let passed = start_point::list_passed_over(&passed_over);
                     warn!(
                         reason,
                         "The ledger is replayed from genesis over the stored blocks: \
@@ -19696,6 +19717,14 @@ fn is_failed_read(e: &anyhow::Error) -> bool {
     e.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|e| !matches!(e.kind(), NotFound | UnexpectedEof | InvalidData))
+}
+
+/// Why a start leaves the ledger state of a Mithril import where it is and goes on without it.
+enum ImportLeft {
+    /// This ledger snapshot of the node is newer.
+    OwnIsNewer(std::path::PathBuf),
+    /// The files in this folder cannot be used, for this reason.
+    Unusable(std::path::PathBuf, String),
 }
 
 /// An import of a Mithril ledger state that ends the start: neither its files nor the

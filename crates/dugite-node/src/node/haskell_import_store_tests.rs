@@ -516,7 +516,8 @@ async fn a_folder_left_under_another_name_is_restored_or_deleted() {
 }
 
 /// The tables file is cut short or changed after its checksum was compared. The start stops
-/// with an error that names it, and the next one sees that the checksum is wrong.
+/// with an error that names it. The next one sees that the checksum is wrong: it goes on from the
+/// node's own ledger snapshot if that still has its store, and stops too if it does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tables_file_that_changes_while_it_is_read_stops_the_start() {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -544,10 +545,10 @@ async fn a_tables_file_that_changes_while_it_is_read_stops_the_start() {
         file.write_all(&[byte[0] ^ 1]).unwrap();
     };
     let cases = [
-        (ImportStep::Verified, cut, "become shorter", OLD.0),
-        (ImportStep::Verified, change, "has changed", OLD.0),
-        (ImportStep::Entry(10), cut, "become shorter", 0),
-        (ImportStep::Entry(10), change, "has changed", 0),
+        (ImportStep::Verified, cut, "become shorter", Some(OLD.0)),
+        (ImportStep::Verified, change, "has changed", Some(OLD.0)),
+        (ImportStep::Entry(10), cut, "become shorter", None),
+        (ImportStep::Entry(10), change, "has changed", None),
     ];
     for (step, damage, says, next) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -564,6 +565,113 @@ async fn a_tables_file_that_changes_while_it_is_read_stops_the_start() {
         assert_step_was_met();
         assert!(error.contains(says), "{step:?}: {error}");
         assert!(error.contains(&path.display().to_string()), "{error}");
-        assert_eq!(start_of(dir.path()).await.0, next, "{step:?}, {says}");
+        if let Some(own) = next {
+            assert_eq!(start_of(dir.path()).await.0, own, "{step:?}, {says}");
+        } else {
+            for _ in 0..2 {
+                assert_stops_at_the_files(dir.path(), "checksum mismatch");
+            }
+        }
     }
+}
+
+/// The start stops at the files of [`NEW`], says why and what to do, and leaves them there.
+#[track_caller]
+fn assert_stops_at_the_files(dir: &Path, reason: &str) {
+    let folder = dir.join("db/haskell-ledger");
+    let files = folder.join(NEW.0.to_string());
+    let error = start(dir).err().expect("refused").to_string();
+    for part in [
+        reason,
+        &files.display().to_string(),
+        "`dugite-node mithril-import`",
+        &format!("delete the folder {} and restart", folder.display()),
+    ] {
+        assert!(error.contains(part), "no {part} in {error}");
+    }
+    assert!(files.exists(), "{reason}");
+}
+
+/// Files of an import that were never whole stop every start of a node without a ledger snapshot
+/// of its own. They never stop one that has such a snapshot, older than the import or newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_files_stop_only_a_node_without_a_snapshot_of_its_own() {
+    let (older, _) = old_database().await;
+    let newer = database();
+    to_import(newer.path(), NEW.3);
+    assert_eq!(start_of(newer.path()).await.0, NEW.0, "control");
+
+    fn change(file: PathBuf) {
+        let mut bytes = std::fs::read(&file).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(file, bytes).unwrap();
+    }
+    let change_state: fn(&Path) = |files| change(files.join("state"));
+    let change_tables: fn(&Path) = |files| change(files.join("tables"));
+    let no_checksum: fn(&Path) = |files| std::fs::remove_file(files.join("meta")).unwrap();
+    let no_tables: fn(&Path) = |files| std::fs::remove_file(files.join("tables")).unwrap();
+    let undecodable: fn(&Path) = |files| write_snapshot(files, b"\xff", NEW.3);
+    for (damage, reason) in [
+        (change_state, "checksum mismatch"),
+        (change_tables, "checksum mismatch"),
+        (no_checksum, "reading snapshot meta at"),
+        (no_tables, "checksum mismatch"),
+        (undecodable, "Failed to decode Haskell ExtLedgerState"),
+    ] {
+        let dir = database();
+        damage(&to_import(dir.path(), NEW.3));
+        for _ in 0..2 {
+            assert_stops_at_the_files(dir.path(), reason);
+        }
+        assert_eq!(newest_snapshot(dir.path()), None, "{reason}");
+
+        // Both ways out that the error names.
+        let replay = tempfile::tempdir().unwrap();
+        copy_image(dir.path(), replay.path());
+        std::fs::remove_dir_all(replay.path().join("db/haskell-ledger")).unwrap();
+        assert_eq!(start_of(replay.path()).await.0, 0, "{reason}");
+        to_import(dir.path(), NEW.3);
+        assert_eq!(start_of(dir.path()).await.0, NEW.0, "{reason}");
+
+        for (own, files_of, slot) in [(&older, NEW, OLD.0), (&newer, OLD, NEW.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            copy_image(own.path(), dir.path());
+            let files = files_at(dir.path(), files_of.0);
+            write_snapshot(&files, files_of.2, files_of.3);
+            damage(&files);
+            for _ in 0..2 {
+                assert_eq!(start_of(dir.path()).await.0, slot, "{reason}");
+            }
+            assert!(files.exists(), "{reason}");
+        }
+    }
+}
+
+/// A folder without a ledger state in it is no import. The start goes on, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_without_an_import_is_named_in_a_warning() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (logs, _guard) = super::forge_clock_tests::capture_logs();
+    let dir = database();
+    let folder = dir.path().join("db/haskell-ledger");
+    let said = || logs.lines_with("holds no Mithril import");
+    assert_eq!(start_of(dir.path()).await.0, 0);
+    assert_eq!(said().len(), 0, "without the folder");
+    std::fs::create_dir_all(folder.join("not-a-slot")).unwrap();
+    assert_eq!(start_of(dir.path()).await.0, 0);
+    let said = said();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("WARN"), "{said:?}");
+    let name = folder.display().to_string();
+    assert!(said[0].contains(&name), "{said:?}");
+
+    // An import leaves no folder behind that a later start would warn of.
+    std::fs::remove_dir_all(&folder).unwrap();
+    to_import(dir.path(), NEW.3);
+    for _ in 0..2 {
+        assert_eq!(start_of(dir.path()).await.0, NEW.0);
+        assert!(!folder.exists());
+    }
+    assert_eq!(logs.lines_with("holds no Mithril import").len(), 1);
 }

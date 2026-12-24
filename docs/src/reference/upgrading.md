@@ -859,7 +859,7 @@ lines are the ones that matter:
 | `Quarantined unreadable ledger snapshot` | `SNAPSHOT_VERSION` changed — replay is running, this is expected on a version bump |
 | `STORED CHAIN DAMAGED` with `there is a gap` | Blocks are missing in the stored chain, as v2.8.0 left it on mainnet after a Mithril import. The node removes those after the gap and fetches them again |
 | `This node's own ledger state may be wrong` | Headers of several peers do not fit this node's ledger. The message says how to make the state again |
-| `Failed to import Haskell ledger snapshot` | The ledger state of a Mithril import could not be used, and the node replays from genesis. Stop it and import again |
+| `Failed to import Haskell ledger snapshot` | The ledger state of a Mithril import could not be used. The node starts from a ledger snapshot of its own or, if it has none that can be used, stops and says what to do. Import again, or delete `haskell-ledger/` once the node runs from its own snapshot |
 | `UTxO store cannot be used with this node` | The UTxO store schema changed — the store is wiped and the ledger replays from genesis, expected on a schema bump |
 | `ImmutableDB: unclean shutdown detected (no clean marker)` | Previous stop was not graceful; the block index is being rebuilt |
 | `Ledger tip is BELOW the ImmutableDB tip after replay` | Ledger/immutable seam — see [Troubleshooting](./troubleshooting.md#ledger-tip-is-below-the-immutabledb-tip) |
