@@ -353,17 +353,18 @@ impl Us {
         }
     }
 
-    /// The peer is cold, and connected again after the delay of an error if `delayed`
-    /// (`repromoteErrorDelay`, 10 s, plus 0.1 to 4 s), else at once.
+    /// The peer is cold, and connected again after `delay` seconds plus 0.1 to 4 s: 10
+    /// for an error (`repromoteErrorDelay`). 0: at once.
     #[track_caller]
-    fn assert_cold(&self, addr: SocketAddr, delayed: bool) {
+    fn assert_cold(&self, addr: SocketAddr, delay: u64) {
         let peer = self.pm.inner.get_peer(&addr).unwrap();
         assert_eq!(peer.state, PeerState::Cold);
         let wait = peer
             .next_connect_after
             .map(|at| at.saturating_duration_since(Instant::now()).as_secs());
-        if delayed {
-            assert!(wait.is_some_and(|w| (5..=14).contains(&w)), "{wait:?}");
+        if delay > 0 {
+            let range = delay - 5..=delay + 4;
+            assert!(wait.is_some_and(|w| range.contains(&w)), "{wait:?}");
         } else {
             assert_eq!(wait.unwrap_or(0), 0);
         }
@@ -1074,7 +1075,7 @@ async fn a_hot_peer_that_hangs_up_counts_one_failure() {
 
 /// Two connections with one peer, ours and theirs. The one with the hot
 /// protocols dies while they stop, and the other lives: the peer is cold, and can be
-/// promoted again over it, after the delay of an error unless the governor was demoting it.
+/// promoted again over it, after ChainSync's delay unless the governor was demoting it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_loses_the_stopping_connection_of_two_can_be_promoted() {
     for by_governor in [true, false] {
@@ -1104,9 +1105,39 @@ async fn a_peer_that_loses_the_stopping_connection_of_two_can_be_promoted() {
         assert_eq!(us.lc.connection_count(), 1, "the other connection is kept");
         assert!(other.is_alive());
         assert_eq!(us.failures_of(addr), u32::from(!by_governor));
-        us.assert_cold(addr, !by_governor);
+        us.assert_cold(addr, if by_governor { 0 } else { 120 });
         us.promote_again(addr).await;
         assert_eq!(us.state(addr), PeerState::Hot);
+    }
+}
+
+/// A peer whose chain is of no use to us cannot shorten the delay by hanging up, neither
+/// while the protocols stop nor when they have stopped, and it is warm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_hangs_up_after_its_chain_was_refused_waits_as_long() {
+    for stopped in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        remote.refuse_every_point().await;
+        if stopped {
+            remote.expect_the_others_done().await;
+            us.settle(addr).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            us.sweep().await;
+        }
+        assert_eq!(us.state(addr), PeerState::Warm);
+        assert_eq!(us.failures_of(addr), 0);
+
+        remote.conn.shutdown().await;
+        let start = Instant::now();
+        while us.lc.connection_count() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            us.sweep().await;
+        }
+        assert_eq!(us.failures_of(addr), 1);
+        us.assert_cold(addr, 120);
     }
 }
 
@@ -1141,7 +1172,7 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_cold_and_keeps_the_other
             tokio::time::sleep(Duration::from_millis(20)).await;
             us.lc.cleanup_dead_connections(&mut us.pm).await;
         }
-        us.assert_cold(addr, true);
+        us.assert_cold(addr, 10);
         assert_eq!(us.failures_of(addr), 1, "at tip: {at_tip}");
         assert_eq!(us.pm.hot_peer_count(), 0);
         assert!(!has_candidate(&us.lc, addr).await);
@@ -1186,7 +1217,7 @@ async fn a_peer_whose_hot_connection_of_two_fails_waits_on_the_other() {
         );
         us.sweep().await;
         assert_eq!(us.failures_of(addr), 1, "one failure for one death");
-        us.assert_cold(addr, true);
+        us.assert_cold(addr, 10);
     }
 }
 
@@ -1825,7 +1856,7 @@ async fn a_peer_that_replaces_the_hot_connection_of_two_is_cold() {
     let other = us.pair_with(addr).await;
     assert_eq!(remote.stream_from_our_tip(0).await, 1);
     let new = us.reconnect(addr, &mut remote.conn).await;
-    us.assert_cold(addr, true);
+    us.assert_cold(addr, 10);
     assert_eq!(us.pm.hot_peer_count(), 0);
     assert_eq!(us.failures_of(addr), 1);
     assert!(!has_candidate(&us.lc, addr).await);

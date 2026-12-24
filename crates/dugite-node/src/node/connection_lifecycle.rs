@@ -1653,6 +1653,10 @@ pub struct ConnectionLifecycleManager {
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
 
+    /// How the last ChainSync run on each connection ended, if it has. Kept after the
+    /// protocols have stopped: see [`Self::delay_of_the_last_run`].
+    run_results: HashMap<ConnectionNumber, Arc<std::sync::OnceLock<ChainSyncClientResult>>>,
+
     /// See [`Self::notice_if_no_peer_shares_our_chain`].
     no_shared_chain: super::no_shared_chain::NoSharedChain,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
@@ -1919,6 +1923,7 @@ impl ConnectionLifecycleManager {
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             clean_ends: HashMap::new(),
+            run_results: HashMap::new(),
             no_shared_chain: Default::default(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2589,6 +2594,8 @@ impl ConnectionLifecycleManager {
             return Err(LifecycleError::NotConnected(addr));
         };
         conn.take_into_use();
+        // A run before our governor gave the peer up counts no more.
+        self.run_results.remove(&conn.number());
         if conn.direction == PeerConnectionDirection::Inbound {
             peer_manager.connection_acquired(&addr);
         } else {
@@ -2970,7 +2977,7 @@ impl ConnectionLifecycleManager {
         // cardano-node's governor counts the failures of its established peers only
         // (`Governor/Monitor.hs` L146-201).
         if peer_manager.is_established(&addr) {
-            peer_manager.established_peer_failed(&addr);
+            peer_manager.established_peer_failed(&addr, self.delay_of_the_last_run(addr));
         }
         if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
@@ -3187,6 +3194,7 @@ impl ConnectionLifecycleManager {
 
         // Before anything of the peer changes.
         let established = peer_manager.is_established(&addr);
+        let last_run = self.delay_of_the_last_run(addr);
         let mut was_hot = false;
         let mut was_ours = false;
         let mut pruned_inbound = false;
@@ -3238,7 +3246,7 @@ impl ConnectionLifecycleManager {
             // `peer_disconnected` also performs is issued explicitly first
             // so it happens even when the peer is forgotten outright.
             peer_manager.peer_disconnected(&addr);
-            peer_manager.established_peer_failed(&addr);
+            peer_manager.established_peer_failed(&addr, last_run);
             warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
         } else {
             if pruned_inbound {
@@ -3264,7 +3272,7 @@ impl ConnectionLifecycleManager {
                 if end.is_some_and(|end| end.by_governor) {
                     info!(%cid, "lost the connection while the governor demoted the peer");
                 } else {
-                    peer_manager.established_peer_lost(&addr);
+                    peer_manager.established_peer_lost(&addr, last_run);
                 }
                 peer_manager.outbound_released(&addr);
             } else if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
@@ -3382,6 +3390,23 @@ impl ConnectionLifecycleManager {
         self.connections.keys().any(|c| c.remote == remote)
     }
 
+    /// The delay that the result of the last ChainSync run asks for, over the connection
+    /// that our governor has with this peer. Zero if there was none or it has not ended.
+    ///
+    /// When cardano-node loses the peer, the largest delay of all protocol results counts,
+    /// also of those that ended before (`monitorPeerConnection`, ouroboros-network 2.1.1.0
+    /// `PeerStateActions.hs` L921-942; `ExitPolicy.hs` L17-21). So a peer whose chain is of
+    /// no use to us is not dialled sooner because it hangs up.
+    fn delay_of_the_last_run(&self, addr: SocketAddr) -> Duration {
+        self.connections
+            .iter()
+            .filter(|(cid, conn)| cid.remote == addr && conn.is_in_our_use())
+            .filter_map(|(_, conn)| self.run_results.get(&conn.number())?.get())
+            .map(|result| result.repromote_delay())
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Remove a connection, and its PeerSharing client with it: dropping the
     /// request channel ends the client's task.
     ///
@@ -3390,6 +3415,7 @@ impl ConnectionLifecycleManager {
     fn take_connection(&mut self, cid: &ConnectionId) -> Option<PeerConnection> {
         self.peersharing_request_txs.remove(cid);
         let mut conn = self.connections.remove(cid)?;
+        self.run_results.remove(&conn.number());
         conn.cancel_token().cancel();
         conn.release_inbound_slot();
         Some(conn)
@@ -3428,6 +3454,7 @@ impl ConnectionLifecycleManager {
     /// holding `&mut self` for the duration of each `shutdown().await`.
     pub fn drain_connections(&mut self) -> Vec<PeerConnection> {
         self.peersharing_request_txs.clear();
+        self.run_results.clear();
         self.connections.drain().map(|(_, conn)| conn).collect()
     }
 
@@ -3714,6 +3741,8 @@ impl ConnectionLifecycleManager {
     ) -> ProtocolTaskFn {
         let clean_end = CleanEnd::default();
         self.clean_ends.insert(addr, clean_end.clone());
+        self.run_results
+            .insert(connection, clean_end.result.clone());
         let candidate_chains = self.candidate_chains.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
         let chain_db = self.chain_db.clone();
