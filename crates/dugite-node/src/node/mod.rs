@@ -12773,6 +12773,7 @@ impl Node {
             tip = %state.tip,
             epoch = state.epoch.0,
             utxos = state.utxo.utxo_set.len(),
+            hard_forks = ?state.era_starts,
             "Saving native ledger snapshot from Haskell import"
         );
         state

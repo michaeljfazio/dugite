@@ -945,11 +945,10 @@ pub struct HeaderViews {
     /// The hard forks that come at an epoch, see [`next_fork`].
     triggers: BTreeMap<Era, u64>,
     shelley_transition_epoch: u64,
-    /// The eras our own chain is known to have crossed into, read from the ledger
+    /// The eras of our own chain, read from the ledger
     /// ([`LedgerState::eras_of_own_epochs`]): `(first_epoch, era)`, ascending.
     /// [`Self::era_from`] needs the era of the intersection's epoch, and after a restart
-    /// there is a view only of the tip's epoch and the next. Epochs before the first
-    /// entry have no era here.
+    /// there is a view only of the tip's epoch and the next.
     own_eras: Vec<(EpochNo, Era)>,
     /// The epochs `own_eras` answers for: the immutable tip's to the ledger tip's.
     own_epochs: Option<(EpochNo, EpochNo)>,
@@ -1016,9 +1015,9 @@ impl HeaderViews {
     }
 
     /// The era our chain had in `epoch`, for an epoch from the immutable tip's to the
-    /// ledger tip's (every intersection is in one of them) that is not before the first
-    /// era the ledger recorded a crossing into. `None` otherwise: the caller then answers
-    /// as it does without this record.
+    /// ledger tip's (every intersection is in one of them). `None` for any other, and
+    /// where the ledger does not name one: the caller then answers as it does without
+    /// this record.
     fn own_era(&self, epoch: EpochNo) -> Option<Era> {
         let (oldest, tip) = self.own_epochs?;
         if epoch < oldest || epoch > tip {
@@ -1049,14 +1048,12 @@ impl HeaderViews {
     /// intersection depends on the k blocks there.
     ///
     /// An epoch of our chain that has no view any more (after a restart only the tip's
-    /// epoch and the next have one) still has its era where the ledger's record of the
-    /// eras it crossed into reaches it. Without it the answer for an intersection in such
-    /// an epoch is the era our own chain has in the header's epoch, with no regard to the
-    /// k blocks: a fork our chain took counts as known on a chain that left ours before it
-    /// could be. That is still the answer for an epoch before the first recorded crossing
-    /// (a ledger imported from another node's snapshot records only what it crosses
-    /// itself): it can take a header of the new era that cardano-node holds to the old
-    /// one, and it refuses no header of our own chain's era.
+    /// epoch and the next have one) still has its era, from the ledger's record of the eras
+    /// of its chain. Without a record, which no ledger of a node lacks, the answer for an
+    /// intersection in such an epoch is the era our own chain has in the header's epoch,
+    /// with no regard to the k blocks: a fork our chain took counts as known on a chain
+    /// that left ours before it could be. That can take a header of the new era that
+    /// cardano-node holds to the old one, and it refuses no header of our own chain's era.
     pub fn era_from(
         &self,
         intersection_epoch: EpochNo,

@@ -166,7 +166,9 @@ pub struct LedgerState {
     /// bound of every past era in the `HardForkState` telescope (`Past`
     /// carries `pastStart`/`pastEnd`), so they survive restart and rollback
     /// with the ledger state; this is that record for dugite's HFC era
-    /// history (#1323). Unlike [`Self::pending_era_transition`], which a later
+    /// history (#1323). An import takes the bounds of the snapshot's telescope
+    /// (#2142), those of epoch 0 apart, which follow from the configuration as on
+    /// a chain synced from genesis. Unlike [`Self::pending_era_transition`], which a later
     /// transition overwrites, nothing is lost when many blocks apply between
     /// two looks (startup replay, rollback re-apply).
     pub era_starts: Vec<(Era, EpochNo)>,
@@ -2422,7 +2424,13 @@ impl LedgerState {
             tip,
             era: Era::Conway,
             pending_era_transition: None,
-            era_starts: Vec::new(),
+            // The eras of epoch 0 come from the configuration (`eras_of_own_epochs`).
+            era_starts: hs
+                .era_starts
+                .iter()
+                .filter(|(_, epoch)| epoch.0 > 0)
+                .copied()
+                .collect(),
             blocks_after_voting: hs.blocks_after_voting,
             epoch: hs.epoch,
             // Genesis-derived fields — caller applies via set_epoch_length() etc.
@@ -2974,24 +2982,31 @@ impl LedgerState {
         }))
     }
 
-    /// The eras our chain is known to have crossed into, as `(first_epoch, era)`,
-    /// ascending: [`Self::era_starts`], which is kept in the snapshot and follows a
-    /// rollback, so the answer after a restart is the one a node that applied the blocks
-    /// live has.
+    /// The eras of our chain, as `(first_epoch, era)`, ascending: the one it began in, by
+    /// the configuration ([`start_era`]), and those it crossed into, [`Self::era_starts`],
+    /// which is kept in the snapshot and follows a rollback. So the answer after a restart
+    /// or an import is the one a node that applied the blocks live has.
     ///
-    /// It says nothing of the epochs before its first entry, and nothing at all while it
-    /// is empty. The era the chain had there is not recorded, and a ledger imported from
-    /// another node's snapshot starts with an empty record whatever its chain crossed
-    /// before, so neither the era of slot 0 nor the ledger's own era is known to be it.
-    /// A wrong era there would refuse an honest header.
+    /// Of several eras that start in one epoch the last is the epoch's.
+    ///
+    /// A list that does not end in the ledger's own era lacks a crossing, and nothing is
+    /// said then: a wrong era would refuse an honest header. A ledger without a genesis
+    /// configuration, which no node has, says nothing of the epochs before its first
+    /// crossing.
     pub fn eras_of_own_epochs(&self) -> Vec<(EpochNo, Era)> {
         if !self.has_era() {
             return Vec::new();
         }
-        self.era_starts
-            .iter()
-            .map(|(era, first)| (*first, *era))
-            .collect()
+        let began = self.genesis_config.as_ref().map(|_| {
+            let era = start_era(&self.hard_fork_triggers, self.shelley_transition_epoch);
+            (EpochNo(0), era)
+        });
+        let crossed = self.era_starts.iter().map(|(era, first)| (*first, *era));
+        let eras: Vec<_> = began.into_iter().chain(crossed).collect();
+        if eras.last().is_none_or(|(_, era)| *era != self.era) {
+            return Vec::new();
+        }
+        eras
     }
 
     /// The era the ledger is in after a tick to `target_epoch`, which is after its own.

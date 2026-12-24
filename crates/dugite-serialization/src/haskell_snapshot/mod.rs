@@ -73,8 +73,16 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
     }
 
     // ── Ledger telescope ───────────────────────────────────────────────────
-    let (tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, blocks_after_voting, era, n) =
-        decode_ledger_telescope(&data[off..])?;
+    let (
+        tip_slot,
+        tip_block_no,
+        tip_hash,
+        epoch,
+        new_epoch_state,
+        blocks_after_voting,
+        era_starts,
+        n,
+    ) = decode_ledger_telescope(&data[off..])?;
     off += n;
 
     // ── Header state: array(2) [WithOrigin(AnnTip), consensus_telescope] ──
@@ -99,7 +107,8 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         tip_block_no,
         tip_hash,
         epoch,
-        era,
+        era: era_starts.last().map_or(Era::Byron, |(era, _)| *era),
+        era_starts,
         blocks_after_voting: Some(blocks_after_voting),
         new_epoch_state,
         praos_state,
@@ -168,7 +177,8 @@ pub(crate) fn telescope_era(tele_len: usize) -> Result<Era, SerializationError> 
 /// Navigate the HFC ledger telescope to the Conway era and decode the
 /// `ShelleyLedgerState` payload.
 ///
-/// Returns `(tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, bytes_consumed)`.
+/// Returns `(tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, blocks_after_voting,
+/// era_starts, bytes_consumed)`.
 #[allow(clippy::type_complexity)]
 fn decode_ledger_telescope(
     data: &[u8],
@@ -180,7 +190,7 @@ fn decode_ledger_telescope(
         EpochNo,
         HaskellNewEpochState,
         u32,
-        Era,
+        Vec<(Era, EpochNo)>,
         usize,
     ),
     SerializationError,
@@ -207,7 +217,8 @@ fn decode_ledger_telescope(
         )));
     }
 
-    // Skip past eras (indices 0..N-2): each is array(2) [start_bound, end_bound].
+    // Past eras (indices 0..N-2): each is array(2) [start_bound, end_bound].
+    let mut starts = Vec::with_capacity(tele_len);
     for i in 0..tele_len - 1 {
         let (past_len, n) = decode_array_len(&data[off..])?;
         off += n;
@@ -216,9 +227,9 @@ fn decode_ledger_telescope(
                 "ledger telescope past era {i}: expected array(2), got array({past_len})"
             )));
         }
-        // Skip both bounds.
+        starts.push(decode_bound(&data[off..])?.0);
         off += skip_cbor_value(&data[off..])?; // start_bound
-        off += skip_cbor_value(&data[off..])?; // end_bound
+        off += skip_cbor_value(&data[off..])?; // end_bound: the start of the next era
     }
 
     // Current era (last element): array(2) [start_bound, current_state].
@@ -229,8 +240,19 @@ fn decode_ledger_telescope(
             "ledger telescope current era: expected array(2), got array({cur_len})"
         )));
     }
-    // Skip start_bound.
-    off += skip_cbor_value(&data[off..])?;
+    let (start, n) = decode_bound(&data[off..])?;
+    off += n;
+    starts.push(start);
+    if !starts.is_sorted() {
+        return Err(SerializationError::CborDecode(format!(
+            "ledger telescope: the eras start in the epochs {starts:?}, not in ascending order"
+        )));
+    }
+    let era_starts = (0u16..)
+        .map_while(Era::from_era_index)
+        .zip(starts)
+        .filter(|(era, _)| *era != Era::Byron)
+        .collect();
 
     // current_state = array(2) [shelley_version=2, ShelleyLedgerState]
     let (cs_len, n) = decode_array_len(&data[off..])?;
@@ -287,9 +309,32 @@ fn decode_ledger_telescope(
         epoch,
         new_epoch_state,
         after_voting,
-        era,
+        era_starts,
         off,
     ))
+}
+
+/// The epoch of a `Bound`, and the bound's length.
+///
+/// `Bound = array(3|4) [time, slot, epoch, perasRound?]`, ouroboros-consensus
+/// 88ae3dbc203891130b77247d9efd0f5606da1533 `HardFork/History/Summary.hs` L573-600. The time is
+/// in picoseconds and can be a bignum; it is skipped unread, as is the Peras round.
+fn decode_bound(data: &[u8]) -> Result<(EpochNo, usize), SerializationError> {
+    let (len, mut off) = decode_array_len(data)?;
+    if len != 3 && len != 4 {
+        return Err(SerializationError::CborDecode(format!(
+            "bound of an era: expected array(3|4), got array({len})"
+        )));
+    }
+    off += skip_cbor_value(&data[off..])?;
+    let (_slot, n) = decode_uint(&data[off..])?;
+    off += n;
+    let (epoch, n) = decode_uint(&data[off..])?;
+    off += n;
+    if len == 4 {
+        off += skip_cbor_value(&data[off..])?;
+    }
+    Ok((EpochNo(epoch), off))
 }
 
 /// Decode `WithOrigin(ShelleyTip)`:
@@ -976,6 +1021,7 @@ pub fn minimal_haskell_state_for_test(
         tip_hash: Hash32::ZERO,
         epoch: EpochNo(0),
         era: Era::Conway,
+        era_starts: Vec::new(),
         new_epoch_state,
         praos_state,
     }

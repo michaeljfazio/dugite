@@ -26,7 +26,7 @@ use super::header_state::{HeaderClock, HeaderHistory, HeaderState, HeaderViews, 
 use super::tests::{
     governance_test_state, make_byron_ledger_state, make_byron_main_block_test, make_test_block,
 };
-use super::{BlockValidationMode, LedgerState};
+use super::{BlockValidationMode, GenesisConfig, LedgerState};
 use crate::ledger_seq::LedgerSeq;
 use crate::utxo_diff::UtxoDiff;
 
@@ -1246,8 +1246,32 @@ fn each_branch_of_a_fork_decides_its_own_hard_fork() {
 /// builds it: the update is voted in epoch 0, `shared` has three blocks after the voting
 /// deadline, the last block of epoch 0 has seven (k), and the tip is the first block of
 /// epoch 1, in Conway. Returns the chain and the index of `shared`.
+///
+/// It has the genesis configuration every node's ledger has. The four hard forks up to
+/// Babbage come at epoch 0, so the chain begins in Babbage, and its record has the crossing
+/// into Conway only.
 fn past_a_voted_fork() -> (Chain, usize) {
-    let mut c = Chain::configured(|ledger| ledger.security_param = FORK_K);
+    let mut c = Chain::configured(|ledger| {
+        ledger.security_param = FORK_K;
+        let eras = [
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+        ];
+        ledger.apply_genesis_config(&GenesisConfig {
+            shelley: None,
+            genesis_hash: Some(Hash32::from_bytes([0x5e; 32])),
+            shelley_transition_epoch: 0,
+            byron_epoch_length: 0,
+            network_magic: 42,
+            node_network: dugite_primitives::network::NetworkId::Testnet,
+            conway_genesis_init: None,
+            hard_fork_triggers: eras.map(|era| (era, 0)).into(),
+        });
+        assert_eq!(ledger.era, Era::Babbage);
+    });
     c.apply(2);
     c.vote_update(ProtocolParamUpdate {
         protocol_version_major: Some(9),
@@ -1264,16 +1288,8 @@ fn past_a_voted_fork() -> (Chain, usize) {
     c.apply(EPOCH + 1);
     assert_eq!(c.ledger.era, Era::Conway);
     assert_eq!(c.ledger.epoch, EpochNo(1));
-    (c, shared)
-}
-
-/// The same chain as a node that has followed it from before Babbage keeps it: the record
-/// of the eras it crossed into has the one before the fork too. The harness chain begins
-/// in Babbage, so that entry is written here and not by a block: it stands for a crossing
-/// into Babbage in epoch 0. A chain with two forks of its own is owed.
-fn with_the_era_before_the_fork_recorded(c: &mut Chain) {
     assert_eq!(c.ledger.era_starts, vec![(Era::Conway, EpochNo(1))]);
-    c.ledger.era_starts.insert(0, (Era::Babbage, EpochNo(0)));
+    (c, shared)
 }
 
 /// The ledger a node has after a restart: the chain's ledger written as a snapshot and
@@ -1290,6 +1306,9 @@ fn ledger_after_a_restart(c: &mut Chain) -> LedgerState {
         .save_snapshot(&path)
         .expect("the snapshot is written");
     let mut ledger = LedgerState::load_snapshot(&path).expect("the snapshot is read");
+    if let Some(config) = c.ledger.genesis_config() {
+        ledger.apply_genesis_config(config);
+    }
     ledger.epoch_length = c.ledger.epoch_length;
     ledger.shelley_transition_epoch = c.ledger.shelley_transition_epoch;
     ledger.byron_epoch_length = c.ledger.byron_epoch_length;
@@ -1319,12 +1338,11 @@ fn views_after_a_restart(ledger: &LedgerState, oldest: EpochNo) -> HeaderViews {
 /// After a restart with the tip in the first epoch of a new era, a peer's chain that
 /// leaves ours in the epoch before, with fewer than k blocks after the voting deadline,
 /// is still in the old era there: the fork was not known at its intersection. The
-/// restarted node answers as the one that applied the blocks live, where its ledger has
-/// recorded the era of that epoch.
+/// restarted node answers as the one that applied the blocks live. The era of that epoch is
+/// the one the chain began in: the last of the forks at epoch 0, which no record has.
 #[test]
 fn after_a_restart_a_chain_that_left_before_the_fork_was_known_keeps_the_old_era() {
     let (mut c, shared) = past_a_voted_fork();
-    with_the_era_before_the_fork_recorded(&mut c);
     let restarted = views_after_a_restart(&ledger_after_a_restart(&mut c), EpochNo(0));
     let last_of_epoch_0 = c.applied.len() - 2;
     for (from, due) in [(shared, Era::Babbage), (last_of_epoch_0, Era::Conway)] {
@@ -1343,49 +1361,20 @@ fn after_a_restart_a_chain_that_left_before_the_fork_was_known_keeps_the_old_era
     }
 }
 
-/// A ledger imported in Babbage from another node's snapshot, so with an empty record,
-/// that then crosses one fork: its record has that fork only, and nothing says which era
-/// the epoch before it had (on a chain that began in Byron the era of slot 0 is not it).
-/// After a restart in the fork's epoch a chain that leaves ours one epoch back is judged
-/// as it was without the record, by the era our chain has in the header's epoch: a header
-/// of the new era is accepted, whatever the count of the blocks at the intersection, and
-/// for the intersection's own epoch the table names no era, so none is refused there.
-#[test]
-fn after_a_restart_an_epoch_before_the_first_recorded_fork_has_no_era_of_its_own() {
-    let (mut c, shared) = past_a_voted_fork();
-    let ledger = ledger_after_a_restart(&mut c);
-    assert_eq!(ledger.era_starts, vec![(Era::Conway, EpochNo(1))]);
-    assert_eq!(ledger.eras_of_own_epochs(), vec![(EpochNo(1), Era::Conway)]);
-    let restarted = views_after_a_restart(&ledger, EpochNo(0));
-    let last_of_epoch_0 = c.applied.len() - 2;
-    for from in [shared, last_of_epoch_0] {
-        let votes = c.applied[from].live.mark().after_voting;
-        assert_eq!(
-            restarted.era_from(EpochNo(0), votes, FORK_K, EpochNo(1)),
-            Ok(Some(Era::Conway)),
-            "{votes:?}"
-        );
-        assert_eq!(
-            restarted.era_from(EpochNo(0), votes, FORK_K, EpochNo(0)),
-            Ok(None),
-            "{votes:?}"
-        );
-    }
-}
-
 /// The tip is the first block of an epoch and the node restarts. A peer brings another
 /// first block on the same parent, so its chain leaves ours in the epoch before, which has
 /// no view. Its header is judged, by the view of its own epoch and in the era the fork
 /// gives it; it does not wait for our chain, which could not move without it. With the
-/// era of the epoch before on record and without.
+/// era of the epoch before known and without.
 #[test]
 fn after_a_restart_another_first_block_of_the_epoch_is_judged() {
-    for recorded in [true, false] {
+    for known in [true, false] {
         let (mut c, _) = past_a_voted_fork();
-        if recorded {
-            with_the_era_before_the_fork_recorded(&mut c);
+        let mut ledger = ledger_after_a_restart(&mut c);
+        if !known {
+            ledger.genesis_config = None;
         }
-        let restarted = views_after_a_restart(&ledger_after_a_restart(&mut c), EpochNo(0));
+        let restarted = views_after_a_restart(&ledger, EpochNo(0));
         let parent = c.applied.len() - 2;
         let votes = c.applied[parent].live.mark().after_voting;
         assert!(matches!(
@@ -1395,7 +1384,7 @@ fn after_a_restart_another_first_block_of_the_epoch_is_judged() {
         assert_eq!(
             restarted.era_from(EpochNo(0), votes, FORK_K, EpochNo(1)),
             Ok(Some(Era::Conway)),
-            "{recorded}"
+            "{known}"
         );
     }
 }
@@ -1409,7 +1398,6 @@ fn after_a_restart_another_first_block_of_the_epoch_is_judged() {
 #[test]
 fn after_a_restart_an_unknown_count_is_asked_for_as_on_the_live_table() {
     let (mut c, shared) = past_a_voted_fork();
-    with_the_era_before_the_fork_recorded(&mut c);
     let restarted = views_after_a_restart(&ledger_after_a_restart(&mut c), EpochNo(0));
     let tip = c.applied[shared].live.tip().expect("a block has a tip");
     let counted = c.applied[shared].live.mark().after_voting;
@@ -1437,9 +1425,11 @@ fn after_a_restart_an_unknown_count_is_asked_for_as_on_the_live_table() {
             );
         }
     }
-    // Without the record the count is never asked for: the answer is the view's.
+    // Without the era of epoch 0 the count is never asked for: the answer is the view's.
     let (mut c, shared) = past_a_voted_fork();
-    let restarted = views_after_a_restart(&ledger_after_a_restart(&mut c), EpochNo(0));
+    let mut ledger = ledger_after_a_restart(&mut c);
+    ledger.genesis_config = None;
+    let restarted = views_after_a_restart(&ledger, EpochNo(0));
     let tip = c.applied[shared].live.tip().expect("a block has a tip");
     let votes = super::header_state::AfterVoting {
         blocks: 0,
@@ -1451,22 +1441,24 @@ fn after_a_restart_an_unknown_count_is_asked_for_as_on_the_live_table() {
     );
 }
 
-/// The eras the ledger gives for its own epochs: each one it crossed into, from that
-/// era's first epoch, and nothing before the first. Outside the epochs from the immutable
-/// tip's to the tip's the table has no answer of its own.
+/// The eras the ledger gives for its own epochs: the one its chain began in and each one it
+/// crossed into, from that era's first epoch; without a genesis configuration nothing before
+/// the first crossing. Outside the epochs from the immutable tip's to the tip's the table has
+/// no answer of its own.
 #[test]
-fn the_ledger_names_the_eras_it_crossed_into() {
+fn the_ledger_names_the_eras_of_its_chain() {
     let (mut c, _) = past_a_voted_fork();
-    assert_eq!(
-        c.ledger.eras_of_own_epochs(),
-        vec![(EpochNo(1), Era::Conway)]
-    );
-    assert_eq!(Chain::new().ledger.eras_of_own_epochs(), vec![]);
-    with_the_era_before_the_fork_recorded(&mut c);
     assert_eq!(
         c.ledger.eras_of_own_epochs(),
         vec![(EpochNo(0), Era::Babbage), (EpochNo(1), Era::Conway)]
     );
+    let mut unconfigured = ledger_after_a_restart(&mut c);
+    unconfigured.genesis_config = None;
+    assert_eq!(
+        unconfigured.eras_of_own_epochs(),
+        vec![(EpochNo(1), Era::Conway)]
+    );
+    assert_eq!(Chain::new().ledger.eras_of_own_epochs(), vec![]);
     // The immutable tip is in epoch 1: an intersection in epoch 0 cannot be, and the
     // table has no era of its own for it though the record does. The answer is the
     // view's of the header's epoch.
@@ -1483,13 +1475,13 @@ fn the_ledger_names_the_eras_it_crossed_into() {
     );
 }
 
-/// A ledger that does not know which eras its chain crossed into: one imported from a
-/// snapshot of another node (Mithril) starts with an empty record. The table then has no
-/// era of its own for any epoch, and answers with its views as it did before the record
-/// was read: a header in the tip's epoch has the era our chain has there, so none of our
+/// A record that lacks the crossing into the ledger's own era is not used, though the
+/// configuration names the era the chain began in: taken for whole, it would hold every
+/// header to that era. The table then has no era of its own for any epoch, and answers with
+/// its views: a header in the tip's epoch has the era our chain has there, so none of our
 /// chain's era is refused.
 #[test]
-fn a_ledger_without_a_record_of_its_eras_answers_with_its_views() {
+fn a_ledger_with_a_gap_in_its_record_of_eras_answers_with_its_views() {
     let (mut c, _) = past_a_voted_fork();
     let mut imported = ledger_after_a_restart(&mut c);
     imported.era_starts.clear();
