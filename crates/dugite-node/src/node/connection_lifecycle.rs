@@ -2208,6 +2208,9 @@ impl ConnectionLifecycleManager {
         let peer_sharing = self.peer_sharing;
         let connect_timeout = self.connect_timeout;
         let local_listen_addr = self.local_listen_addr;
+        let source = local_listen_addr
+            .filter(|_| !initiator_only)
+            .and_then(|listen| dugite_network::TcpBearer::source_for(addr, listen));
         let metrics = Arc::clone(&self.metrics);
         let closing = self.closing_to(&addr);
 
@@ -2229,7 +2232,11 @@ impl ConnectionLifecycleManager {
                 PeerConnectionError::Handshake(_, h) if h.is_refusal() => {
                     ConnectError::Refused(e.to_string())
                 }
-                _ => ConnectError::Io(e.to_string()),
+                _ => ConnectError::Io(match source {
+                    // Without a route from there the peer cannot be reached.
+                    Some(source) => format!("{e} (dialled from {source})"),
+                    None => e.to_string(),
+                }),
             })?;
             let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
             metrics.record_handshake_rtt(rtt_ms);
@@ -11566,6 +11573,26 @@ mod redial_tests {
         lc.dial_failed(remote.local_addr().unwrap(), &error);
         redial(&lc, &remote).await;
         assert!(start.elapsed() >= Duration::from_secs(3));
+    }
+
+    /// The error of a failed dial names its source: a listen address of one interface does
+    /// not reach a peer behind another.
+    #[tokio::test]
+    async fn a_failed_dial_names_the_address_it_came_from() {
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.local_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        // The system hands this port to nobody, so it refuses connections. (macOS does not
+        // answer for a port that is bound and not listening.)
+        let closed = "127.0.0.1:1".parse().unwrap();
+        for (initiator_only, named) in [(false, true), (true, false)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            lc.spawn_connect(closed, initiator_only, tx);
+            let Err((_, error)) = rx.recv().await.unwrap() else {
+                panic!("connected");
+            };
+            let error = error.to_string();
+            assert_eq!(error.contains("dialled from 127.0.0.1:0"), named, "{error}");
+        }
     }
 
     /// A peer that does not answer our handshake is not held back that way.

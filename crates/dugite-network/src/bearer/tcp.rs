@@ -6,6 +6,7 @@
 //! SO_KEEPALIVE=true with 60s interval.
 
 use socket2::{SockRef, Socket, TcpKeepalive};
+use std::sync::Once;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -27,14 +28,6 @@ pub const TCP_READ_BUFFER_SIZE: usize = 131_072;
 
 /// TCP keepalive interval — sends probes after this idle duration.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Whether a bound connect failed because a connection between the same two
-/// addresses exists. Linux reports that as `EADDRNOTAVAIL`, which macOS uses
-/// for a source that cannot reach the destination.
-fn is_address_pair_in_use(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::AddrInUse
-        || (cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::AddrNotAvailable)
-}
 
 /// TCP bearer wrapping a tokio `TcpStream` with Cardano-specific socket options.
 pub struct TcpBearer {
@@ -135,6 +128,17 @@ impl TcpBearer {
             .map_err(BearerError::Io)
     }
 
+    /// The source of a dial to `addr` by a node that listens on `listen`; `None` if the OS
+    /// has to pick one, see [`Self::connect_from`].
+    pub fn source_for(
+        addr: std::net::SocketAddr,
+        listen: std::net::SocketAddr,
+    ) -> Option<std::net::SocketAddr> {
+        let same_family = listen.is_ipv4() == addr.is_ipv4();
+        let unreachable = listen.ip().is_loopback() && !addr.ip().is_loopback();
+        (same_family && !unreachable).then_some(listen)
+    }
+
     /// Connect to a remote address with the source port bound to `local_addr`.
     ///
     /// This is the duplex-pairing convention used by Haskell ouroboros-network
@@ -146,25 +150,39 @@ impl TcpBearer {
     /// open a second outbound — preventing the "two TCP connections to one
     /// logical peer" race that breaks ChainSync ServerHasAgency timeouts.
     ///
-    /// Falls back to `connect()` (ephemeral source port) when `local_addr`
-    /// cannot serve as a source for `addr`: a loopback address dialling
-    /// another host, a bind that fails, or a connect the OS refuses for that
-    /// source (e.g. `EADDRNOTAVAIL` on macOS, issue #608).
+    /// No failure of the bind or of the connect is a reason to dial again from an
+    /// ephemeral port, be it that the remote does not listen yet or that it has just
+    /// dialled us: the remote would take us for an unknown peer, whose blocks it does
+    /// not fetch. The attempt fails, and the governor tries again, as in cardano-node
+    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1451-1507, `Snocket.hs`
+    /// L385).
     ///
-    /// It does NOT fall back when a connection between the two addresses
-    /// already exists: the remote has just dialled us, and a second connection
-    /// from an ephemeral port would reach it as an unknown peer. The attempt
-    /// fails, as in cardano-node, which never falls back
-    /// (`ConnectionManager/Core.hs` L1477-1500).
+    /// The source is left to the OS from the start, and that is logged, for:
+    /// - an address of the other family than `local_addr`. cardano-node does not bind
+    ///   either when it has no address of the family (`Core.hs` L1481-1489).
+    /// - another host, when `local_addr` is a loopback address. cardano-node binds, and
+    ///   can dial nobody. Ours is a deviation, for a node with `--host-addr 127.0.0.1`,
+    ///   which would never sync otherwise (issue #608).
     pub async fn connect_from(
         addr: std::net::SocketAddr,
         local_addr: std::net::SocketAddr,
     ) -> Result<Self, BearerError> {
-        // Linux accepts a loopback source for a remote destination and then
-        // drops the packets, so this cannot be left to the connect error.
-        if local_addr.ip().is_loopback() && !addr.ip().is_loopback() {
+        let Some(local_addr) = Self::source_for(addr, local_addr) else {
+            // Once: the listen address stays the same as long as the node runs.
+            static LOGGED: Once = Once::new();
+            LOGGED.call_once(|| {
+                tracing::warn!(
+                    listen = %local_addr,
+                    %addr,
+                    "The listen address cannot be the source of a connection to this peer: it is \
+                     a loopback address, or not of the same IP version. Such peers are dialled \
+                     from a port that the system picks, and take this node for an unknown peer. \
+                     To be known to them, it has to listen on an address that they reach \
+                     (--host-addr)"
+                );
+            });
             return Self::connect(addr).await;
-        }
+        };
 
         let socket = match local_addr {
             std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
@@ -202,32 +220,8 @@ impl TcpBearer {
             let _ = socket.set_send_buffer_size(buf_bytes);
         }
 
-        if socket.bind(local_addr).is_err() {
-            // Bind to listen-port may fail (already in use without REUSEPORT
-            // support, or port already exhausted). Fall back to ephemeral
-            // source port — the connection still works, just without
-            // duplex-pairing benefits.
-            return Self::connect(addr).await;
-        }
-
-        match socket.connect(addr).await {
-            Ok(stream) => Self::new(stream),
-            Err(e) if is_address_pair_in_use(&e) => Err(BearerError::Io(e)),
-            Err(e) => {
-                // Connect can fail post-bind when the source IP is not
-                // routable to the destination — e.g. binding `127.0.0.1` then
-                // dialing a public-internet host yields `EADDRNOTAVAIL`.
-                // This is non-fatal for duplex-pairing: drop the bound socket
-                // and retry with an ephemeral source the OS picks itself.
-                tracing::debug!(
-                    %addr,
-                    %local_addr,
-                    error = %e,
-                    "connect_from: bound-source connect failed, falling back to ephemeral"
-                );
-                Self::connect(addr).await
-            }
-        }
+        socket.bind(local_addr).map_err(BearerError::Io)?;
+        Self::new(socket.connect(addr).await.map_err(BearerError::Io)?)
     }
 
     /// Consume this bearer and return the underlying `TcpStream`.
@@ -479,6 +473,64 @@ mod tests {
         );
     }
 
+    /// A remote that refuses us and begins to listen at that moment is not dialled again from
+    /// an ephemeral port: it would take us for an unknown peer.
+    ///
+    /// Somebody else on this host can take the port meanwhile. Such a try says nothing, and
+    /// another port is tried.
+    #[tokio::test]
+    async fn a_refused_connect_is_not_repeated_from_an_ephemeral_port() {
+        for _ in 0..10 {
+            // Nobody has the port, so connections to it are refused. If a socket were bound to
+            // it that does not listen, macOS would not answer, and send the SYN again later.
+            let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = remote.local_addr().unwrap();
+            drop(remote);
+
+            let dial = TcpBearer::connect_from(addr, "127.0.0.1:0".parse().unwrap());
+            tokio::pin!(dial);
+            // Sent in here; the dial sees the answer when it is polled again.
+            let first = futures::poll!(dial.as_mut());
+            assert!(first.is_pending(), "the answer is not seen yet");
+            // A connect that is sent after it and has been refused shows that it was answered too.
+            match std::net::TcpStream::connect(addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                other => {
+                    eprintln!("{addr} was taken by somebody else before the dial: {other:?}");
+                    continue;
+                }
+            }
+            let listener = match std::net::TcpListener::bind(addr) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    eprintln!("{addr} was taken by somebody else after the dial: {e}");
+                    continue;
+                }
+            };
+
+            let bearer = match dial.await {
+                Err(BearerError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+                Ok(bearer) => bearer,
+            };
+            // Connected, but to whom? Only a connection to our listener is a second dial.
+            let from = bearer.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            // The listener may see it a moment later than the dial.
+            for _ in 0..100 {
+                while let Ok((_, peer)) = listener.accept() {
+                    assert_ne!(peer, from, "dialled again, after the refusal");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            eprintln!("{addr} was taken by somebody else during the dial from {from}");
+        }
+        panic!("somebody else took each of the ports: nothing has been tested");
+    }
+
     /// A second connection between the same two addresses is refused, not
     /// opened from an ephemeral port.
     #[tokio::test]
@@ -494,45 +546,42 @@ mod tests {
         assert!(TcpBearer::connect_from(addr, local).await.is_err());
     }
 
-    /// When `bind(local_addr)` fails because the address is not assigned to
-    /// any local interface, `connect_from` must fall back to ephemeral source
-    /// and still produce a working bearer.  Without this fallback,
-    /// dugite-node could fail to establish any outbound peer when the
-    /// configured listen address is not routable (issue #608, ipv4 form).
-    #[tokio::test]
-    async fn connect_from_invalid_bind_falls_back_to_ephemeral() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let _server = tokio::spawn(async move {
-            let _ = listener.accept().await;
-        });
-
-        // 240.0.0.1 is in the IANA "future use" range and is not assigned to
-        // any normal host interface, so bind(240.0.0.1:0) reliably fails
-        // with EADDRNOTAVAIL on Linux + macOS.
-        let bad_local: std::net::SocketAddr = "240.0.0.1:0".parse().unwrap();
-        let bearer = TcpBearer::connect_from(addr, bad_local).await;
-        assert!(
-            bearer.is_ok(),
-            "connect_from must fall back to ephemeral source on bind failure: {:?}",
-            bearer.err()
-        );
+    #[test]
+    fn a_dial_has_the_listen_address_as_its_source_where_that_can_be() {
+        for (listen, to, bound) in [
+            ("0.0.0.0:3001", "192.0.2.1:3001", true),
+            ("198.51.100.7:3001", "192.0.2.1:3001", true),
+            ("127.0.0.1:3001", "127.0.0.1:3002", true),
+            ("[::]:3001", "[2001:db8::1]:3001", true),
+            ("127.0.0.1:3001", "192.0.2.1:3001", false),
+            ("[::1]:3001", "[2001:db8::1]:3001", false),
+            ("0.0.0.0:3001", "[2001:db8::1]:3001", false),
+            ("[::]:3001", "192.0.2.1:3001", false),
+        ] {
+            let listen = listen.parse().unwrap();
+            let source = TcpBearer::source_for(to.parse().unwrap(), listen);
+            assert_eq!(source, bound.then_some(listen), "{listen} to {to}");
+        }
     }
 
-    /// When the bind succeeds (e.g. binding 127.0.0.1) but the OS cannot
-    /// route from that source to the destination, `connect()` itself fails
-    /// with EADDRNOTAVAIL.  `connect_from` must catch that error and retry
-    /// with ephemeral source — the original bug behind issue #608.
-    ///
-    /// We exercise this by binding to a loopback alias `127.0.0.2` (which
-    /// IS bindable on macOS / Linux) and dialling a non-loopback host:
-    /// the route lookup picks the wrong source.  Because we don't have a
-    /// reliable public peer in the test environment, we instead use a
-    /// listener whose peer-address path forces the OS to disagree with our
-    /// bound source — see the inline notes for why this is portable.
+    /// A listen address that the host does not have (any more) is no reason for an ephemeral
+    /// port either.
     #[tokio::test]
-    async fn connect_from_unroutable_source_falls_back_to_ephemeral() {
+    async fn a_failed_bind_fails_the_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 240.0.0.1 is reserved, and no host has it.
+        let not_ours = "240.0.0.1:0".parse().unwrap();
+        match TcpBearer::connect_from(addr, not_ours).await {
+            Err(BearerError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AddrNotAvailable),
+            Err(e) => panic!("{e}"),
+            Ok(bearer) => panic!("connected from {}", bearer.local_addr().unwrap()),
+        }
+    }
+
+    /// A listen address of the other family is no source for the destination.
+    #[tokio::test]
+    async fn connect_from_the_other_family_falls_back_to_ephemeral() {
         // Listener on the default loopback (127.0.0.1).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -541,18 +590,11 @@ mod tests {
             let _ = listener.accept().await;
         });
 
-        // Bind source to an IPv6 unspecified-but-mapped address.  Since the
-        // destination is IPv4, the V4/V6 family check in `connect_from`
-        // chooses TcpSocket::new_v6, and bind to an unspecified V6 source is
-        // allowed but connect-to-V4 from that socket fails on most kernels —
-        // exercising the post-bind connect failure path.  If the OS happens
-        // to accept the V6→V4 connect via mapping, the bearer is still
-        // returned successfully (also acceptable: pairing worked).
         let v6_local: std::net::SocketAddr = "[::]:0".parse().unwrap();
         let bearer = TcpBearer::connect_from(addr, v6_local).await;
         assert!(
             bearer.is_ok(),
-            "connect_from must fall back to ephemeral source on connect failure: {:?}",
+            "connect_from must fall back to ephemeral source: {:?}",
             bearer.err()
         );
     }
