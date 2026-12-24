@@ -155,9 +155,15 @@ fn a_transaction_with_scripts_is_that_of_cardano_cli() {
 fn a_transaction_with_rare_fields_is_that_of_cardano_cli() {
     let recorded = include_str!("fixtures/tx_fields/cardano-cli-11.7.json");
     // the ledger has no room for it, cardano-cli writes a big number that no node takes
-    let refused_by_us = ["--tx-total-collateral 18446744073709551616"];
-    let (same, refused) = compare(recorded, &refused_by_us, &[], &[]);
-    assert_eq!((same, refused), (69, 63));
+    let refused_by_us = [
+        "--tx-total-collateral 18446744073709551616",
+        // no lovelace at all: cardano-cli writes 0, and no node takes that either
+        "--tx-out A:k+3~H:n1.61",
+    ];
+    // dugite-cli's own order
+    let taken_by_us = ["--tx-out A:k+1000000+H:n1.61~3"];
+    let (same, refused) = compare(recorded, &refused_by_us, &taken_by_us, &[]);
+    assert_eq!((same, refused), (86, 72));
 }
 
 /// cardano-cli's `build` limits the loss by itself, ours with a fee does not: it says so and writes

@@ -340,41 +340,40 @@ pub(crate) enum OutputDatum {
 }
 
 /// Parse `address+value`. The value is what cardano-cli takes: terms with a `+` between them, each
-/// `5000000`, `5000000 lovelace` or `3 policy_id.asset_name`, added up. A space may take the place
-/// of the first `+`. `policy_id.asset_name 3`, with the quantity last, is dugite-cli's own.
+/// `5000000`, `5000000 lovelace` or `3 policy_id.asset_name`, added up. A `-` before a term takes it
+/// off, but no sum can be below 0. A space or that `-` may take the place of the first `+`.
+/// `policy_id.asset_name 3`, with the quantity last, is dugite-cli's own.
 fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
-    let (address, value) = s
-        .split_once(|c: char| c == '+' || c.is_whitespace())
+    let end = s
+        .find(|c: char| matches!(c, '+' | '-') || c.is_whitespace())
         .with_context(|| {
             format!("Invalid tx output format: '{s}'. Expected address+amount[+tokens]")
         })?;
+    let (address, value) = s.split_at(end);
     payment_address("--tx-out", address)?;
     let value = value.trim_start();
-    // The `+` after a space: `address + 5`
-    let value = match s[address.len()..].starts_with('+') {
-        true => value,
-        false => value.strip_prefix('+').unwrap_or(value),
-    };
+    let value = value.strip_prefix('+').unwrap_or(value);
 
-    let mut lovelace: Option<u64> = None;
-    let mut tokens: Vec<(String, String, u64)> = Vec::new();
-    let add = |sum: u64, quantity: u64| {
-        sum.checked_add(quantity)
-            .with_context(|| format!("the amounts in '{s}' are too large"))
-    };
+    let mut lovelace: Option<i128> = None;
+    let mut tokens: Vec<(String, String, i128)> = Vec::new();
     for term in value.split('+') {
-        let words: Vec<&str> = term.split_whitespace().collect();
+        let (sign, unsigned) = match term.trim_start().strip_prefix('-') {
+            Some(unsigned) => (-1, unsigned),
+            None => (1, term),
+        };
+        let words: Vec<&str> = unsigned.split_whitespace().collect();
         let (quantity, asset) = match words[..] {
             [quantity] | [quantity, "lovelace"] => (quantity, None),
             [quantity, asset] if quantity.parse::<u64>().is_ok() => (quantity, Some(asset)),
-            [asset, quantity] => (quantity, Some(asset)),
+            [asset, quantity] if sign == 1 => (quantity, Some(asset)),
             _ => bail!("Invalid amount '{term}' in '{s}'"),
         };
         let quantity: u64 = quantity
             .parse()
             .with_context(|| format!("Invalid quantity '{quantity}' in '{s}'"))?;
+        let quantity = sign * i128::from(quantity);
         let Some(asset) = asset else {
-            lovelace = Some(add(lovelace.unwrap_or(0), quantity)?);
+            lovelace = Some(lovelace.unwrap_or(0) + quantity);
             continue;
         };
         let (policy, name) = asset.split_once('.').unwrap_or((asset, ""));
@@ -394,15 +393,29 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
             .iter_mut()
             .find(|(p, n, _)| (p, n) == (&policy, &name))
         {
-            Some((_, _, sum)) => *sum = add(*sum, quantity)?,
+            Some((_, _, sum)) => *sum += quantity,
             None => tokens.push((policy, name, quantity)),
         }
     }
 
+    let sum = |sum: i128, asset: &str| match u64::try_from(sum) {
+        Ok(sum) => Ok(sum),
+        Err(_) if sum < 0 => bail!("the {asset} in '{s}' adds up to {sum}, which is below 0"),
+        Err(_) => bail!("the amounts in '{s}' are too large"),
+    };
     Ok(ParsedTxOutput {
         address: address.to_string(),
-        lovelace: lovelace.with_context(|| format!("no lovelace in '{s}'"))?,
-        tokens,
+        lovelace: sum(
+            lovelace.with_context(|| format!("no lovelace in '{s}'"))?,
+            "lovelace",
+        )?,
+        tokens: tokens
+            .into_iter()
+            .map(|(policy, name, quantity)| {
+                let quantity = sum(quantity, &format!("asset {policy}.{name}"))?;
+                Ok((policy, name, quantity))
+            })
+            .collect::<Result<_>>()?,
         datum: None,
         script_ref: None,
     })
@@ -2285,6 +2298,47 @@ mod tests {
         assert_eq!(output.tokens[0].0, policy);
         assert_eq!(output.tokens[0].1, "deadbeef");
         assert_eq!(output.tokens[0].2, 100);
+    }
+
+    /// A `-` takes a term off, as in cardano-cli. Only the sums have to be 0 or more.
+    #[test]
+    fn an_output_can_have_amounts_below_0_that_others_make_up_for() {
+        let policy = "a1".repeat(28);
+        let parse = |value: &str| {
+            let text = format!("{ADDRESS}{}", value.replace('P', &policy));
+            parse_tx_output(&text).map(|output| {
+                let quantities = output.tokens.iter().map(|(_, _, quantity)| *quantity);
+                (output.lovelace, quantities.collect::<Vec<_>>())
+            })
+        };
+        for (value, expected) in [
+            ("+9+-4", (5, vec![])),
+            ("+9+ - 4 lovelace", (5, vec![])),
+            ("+-4+9", (5, vec![])),
+            (" - 4+9", (5, vec![])),
+            ("-4+9", (5, vec![])),
+            ("+9+-9", (0, vec![])),
+            ("+9+3 P.61+-2 P.61", (9, vec![1])),
+            ("+9+-2 P.61+3 P.61+1 P.62", (9, vec![1, 1])),
+            ("+9+3 P.61+-3 P.61", (9, vec![0])),
+            ("+18446744073709551615+1+-1", (u64::MAX, vec![])),
+        ] {
+            assert_eq!(parse(value).unwrap(), expected, "{value}");
+        }
+        for (value, reason) in [
+            ("+9+-10", "the lovelace in"),
+            ("+9+2 P.61+-3 P.61", "adds up to -1, which is below 0"),
+            ("+9+-3 P.61", "adds up to -3, which is below 0"),
+            ("+9+--4", "Invalid quantity"),
+            ("+9+- -4", "Invalid quantity"),
+            ("+9 - 4", "Invalid amount"),
+            ("+9-4", "Invalid quantity"),
+            ("+9+-P.61 3", "Invalid amount"),
+            ("+18446744073709551615+1", "too large"),
+        ] {
+            let error = parse(value).unwrap_err().to_string();
+            assert!(error.contains(reason), "{value}: {error}");
+        }
     }
 
     #[test]
