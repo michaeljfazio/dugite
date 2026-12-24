@@ -1470,6 +1470,8 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
         point: Point::Specific(SlotNo(tip_slot), Hash32::from_bytes([7; 32])),
         block_number: BlockNo(2_597_555),
     };
+    // A header is judged by the views of the ledger's epoch and the next.
+    ls.epoch = EpochNo(ls.epoch_of_slot(tip_slot));
     node.publish_ledger_view(&ls);
 
     // The first chainsync task subscribes afterwards and runs the gate on the
