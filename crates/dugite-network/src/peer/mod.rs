@@ -1,4 +1,4 @@
-//! Peer management — lifecycle, reputation, discovery, and selection.
+//! Peer management — lifecycle, discovery, and selection.
 //!
 //! ## Architecture
 //! - [`manager`] — PeerManager: peer state, EWMA latency, failures

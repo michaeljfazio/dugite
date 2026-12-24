@@ -1535,7 +1535,7 @@ impl NodePeerManager {
     }
 
     /// Count a failure of a peer: its fail count, the backoff that follows from
-    /// it and its reputation. The peer keeps its state, and is not forgotten: it
+    /// it. The peer keeps its state, and is not forgotten: it
     /// may have another connection. `false`: this teardown is counted already.
     pub fn count_failure(&mut self, addr: &SocketAddr) -> bool {
         let now = std::time::Instant::now();
@@ -1696,11 +1696,6 @@ impl NodePeerManager {
             .chain(self.inner.peers_in_state(PeerState::Hot).iter())
             .filter_map(|addr| self.inner.get_peer(addr).and_then(|p| p.latency_ms))
             .collect()
-    }
-
-    /// Recompute reputation scores for all peers.
-    pub fn recompute_reputations(&mut self) {
-        self.inner.decay_all_failures();
     }
 
     // ─── Counting ───

@@ -1622,7 +1622,7 @@ pub struct Node {
     /// not cancel-aware → SIGTERM was ignored during the soak wedge).
     shutdown_rx_for_flush: Option<tokio::sync::watch::Receiver<bool>>,
     /// Receiver for peer failure reports from protocol tasks (e.g. fetch timeout).
-    /// The main run loop drains this to call `peer_failed()` for reputation scoring.
+    /// The main run loop drains this to call `peer_failed()`, which counts the failure.
     peer_failure_rx: Option<mpsc::Receiver<(SocketAddr, PeerFailureKind)>>,
     /// Sending half of the peer-failure channel, so the apply path can report a
     /// peer that served a provably bad block (the run loop demotes it).
@@ -7762,8 +7762,6 @@ impl Node {
                                 }
                             }
 
-                            pm.recompute_reputations();
-
                             // Update peer metrics immediately after state transitions
                             // so counters reflect reality without waiting for the
                             // periodic metrics poll in the sync loop.
@@ -8336,7 +8334,7 @@ impl Node {
     }
 
     /// Report a peer that served a provably bad block (the run loop demotes it
-    /// with reputation + teardown, as for any `ProtocolFault`). A no-op until
+    /// with a counted failure + teardown, as for any `ProtocolFault`). A no-op until
     /// `run()` has created the channel.
     fn report_peer_fault(&self, source: BlockSource) {
         if let Some(ref tx) = self.peer_failure_tx {

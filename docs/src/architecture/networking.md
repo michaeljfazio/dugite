@@ -331,7 +331,7 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 - **Fixed delay** after an established connection has failed: 10 s plus 0.1 to 4 s
 - **Forgotten peers**: at the sixth failure with no clearing of the count in between a peer is removed from the
   peer table, except local and public roots
-- **Failure decay**: Failure counts halve every 5 minutes, allowing peers to recover reputation over time
+- **Failure count**: not decayed with time; cleared 120 s after the peer is made hot, unless it fails first
 
 ### The Source Address of a Dial
 
