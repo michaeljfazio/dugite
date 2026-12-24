@@ -2,6 +2,7 @@
 //! dropped it for lack of disk space, after a pause if the node refused it. While the
 //! disk is full it asks for nothing.
 
+use super::connection_lifecycle::tests::{candidates_of, metrics_of};
 use super::connection_lifecycle::tests::{has_headers, ingestion_of, lifecycle_on, set_max_range};
 use super::connection_lifecycle::tests::{set_fetched_blocks_tx, spawn_blockfetch};
 use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
@@ -58,16 +59,27 @@ impl Remote {
 
     /// Answer a request with these blocks.
     async fn serve(&self, blocks: &[&[u8]]) {
-        use BlockFetchMessage::{MsgBatchDone, MsgBlock, MsgStartBatch};
-        let mut answer = vec![MsgStartBatch];
-        answer.extend(blocks.iter().map(|b| MsgBlock(b.to_vec())));
-        answer.push(MsgBatchDone);
-        for message in answer {
-            self.to_node
-                .send(encode_message(&message).into())
-                .await
-                .unwrap();
+        self.start(blocks).await;
+        self.send(BlockFetchMessage::MsgBatchDone).await;
+    }
+
+    /// Begin an answer with these blocks.
+    async fn start(&self, blocks: &[&[u8]]) {
+        self.send(BlockFetchMessage::MsgStartBatch).await;
+        for block in blocks {
+            self.send(BlockFetchMessage::MsgBlock(block.to_vec())).await;
         }
+    }
+
+    async fn send(&self, message: BlockFetchMessage) {
+        let data = encode_message(&message).into();
+        self.to_node.send(data).await.unwrap();
+    }
+
+    /// The worker ends within `limit`, and asks for nothing before.
+    async fn worker_ends(&mut self, limit: Duration) {
+        let end = tokio::time::timeout(limit, self.from_node.recv()).await;
+        assert!(end.expect("the worker ends").is_none(), "it asks");
     }
 }
 
@@ -162,7 +174,7 @@ async fn blocks_dropped_for_lack_of_disk_space_arrive_once_there_is_space() {
 
 /// A worker on an empty store, on the paused clock, and a peer that has `blocks`.
 struct Worker {
-    _lc: ConnectionLifecycleManager,
+    lc: ConnectionLifecycleManager,
     _failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     _dir: tempfile::TempDir,
     remote: Remote,
@@ -172,6 +184,12 @@ struct Worker {
 
 impl Worker {
     async fn new(blocks: &[TestBlock], max_range: usize) -> Self {
+        Self::with_room(blocks, max_range, 100).await
+    }
+
+    /// The run loop, which is the test, has room for `room` blocks that it has not
+    /// taken yet.
+    async fn with_room(blocks: &[TestBlock], max_range: usize, room: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
@@ -183,7 +201,7 @@ impl Worker {
             40,
         );
         set_max_range(&mut lc, max_range);
-        let (tx, fetched) = mpsc::channel(100);
+        let (tx, fetched) = mpsc::channel(room);
         set_fetched_blocks_tx(&mut lc, tx);
         let headers: Vec<_> = blocks
             .iter()
@@ -193,12 +211,173 @@ impl Worker {
         let full = ingestion_of(&mut lc).clone();
         Self {
             remote: Remote::new(&lc, peer()),
-            _lc: lc,
+            lc,
             _failures: failures,
             _dir: dir,
             fetched,
             full,
         }
+    }
+}
+
+impl Worker {
+    /// The slot of the next block that the run loop gets, `None` if there is none within
+    /// a second.
+    async fn next_slot(&mut self) -> Option<u64> {
+        let next = tokio::time::timeout(QUIET, self.fetched.recv()).await;
+        next.ok()?.map(|fetched| fetched.block.slot().0)
+    }
+
+    /// How often in a row the peer has failed.
+    async fn failures(&self) -> u32 {
+        candidates_of(&self.lc).read().await[&peer()].consecutive_failures
+    }
+
+    /// How long the worker has received nothing because the run loop had no room.
+    fn blocked(&self) -> Duration {
+        let metrics = metrics_of(&self.lc);
+        let blocked = metrics
+            .blockfetch_send_blocked_us_total
+            .load(Ordering::Relaxed);
+        Duration::from_micros(blocked)
+    }
+}
+
+/// Haskell adds each block to the ChainDB before it reads the next message
+/// (`addFetchedBlock`). A peer that sends the blocks of a range slowly does not keep
+/// chain selection waiting for the last one.
+#[tokio::test(start_paused = true)]
+async fn a_block_is_handed_on_before_its_range_ends() {
+    let blocks = chain(None, 3, US);
+    let mut worker = Worker::new(&blocks, 100).await;
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((20, 60)));
+    worker.remote.start(&[]).await;
+    for b in &blocks {
+        worker
+            .remote
+            .send(BlockFetchMessage::MsgBlock(b.cbor.clone()))
+            .await;
+        assert_eq!(worker.next_slot().await, Some(b.slot()));
+    }
+}
+
+/// The run loop has room for one block, and the range ends with a violation. The blocks
+/// before it go on all the same, in order, and none after it. Nor is one lost when the
+/// peer sends no more until the range times out. They do not make up for an earlier
+/// failure of the peer: one that fails in every range would never be left out.
+#[tokio::test(start_paused = true)]
+async fn the_blocks_before_a_failure_go_on_when_there_is_room() {
+    let blocks = chain(None, 4, US);
+    for times_out in [false, true] {
+        let mut worker = Worker::with_room(&blocks, 100, 1).await;
+        assert_eq!(worker.remote.asked_for(SOON).await, Some((20, 80)));
+        let candidates = candidates_of(&worker.lc);
+        let mut candidates = candidates.write().await;
+        let failed_before = candidates.get_mut(&peer()).unwrap();
+        failed_before.record_fetch_failed(peer());
+        drop(candidates);
+        let good = [0, 1, 2].map(|i| blocks[i].cbor.as_slice());
+        worker.remote.start(&good).await;
+        if !times_out {
+            // It does not decode, and an honest one follows.
+            for cbor in [vec![0x82, 6], blocks[3].cbor.clone()] {
+                worker.remote.send(BlockFetchMessage::MsgBlock(cbor)).await;
+            }
+        }
+        // Longer than a range may take.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        for b in &blocks[..3] {
+            let case = format!("times out: {times_out}");
+            assert_eq!(worker.next_slot().await, Some(b.slot()), "{case}");
+        }
+        worker.remote.worker_ends(QUIET).await;
+        assert_eq!(worker.next_slot().await, None, "a block past the failure");
+        assert_eq!(worker.failures().await, 2, "times out: {times_out}");
+    }
+}
+
+/// The same when the request for a further range cannot be sent, because the connection
+/// has ended.
+#[tokio::test(start_paused = true)]
+async fn the_blocks_before_a_request_that_is_not_sent_go_on() {
+    let blocks = chain(None, 9, US);
+    let mut worker = Worker::with_room(&blocks, 3, 1).await;
+    for range in [(20, 60), (80, 120)] {
+        assert_eq!(worker.remote.asked_for(SOON).await, Some(range));
+    }
+    worker.remote.from_node.close();
+    let first = [0, 1, 2].map(|i| blocks[i].cbor.as_slice());
+    worker.remote.serve(&first).await;
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    for b in &blocks[..3] {
+        assert_eq!(worker.next_slot().await, Some(b.slot()));
+    }
+    assert_eq!(worker.next_slot().await, None);
+    assert!(worker.remote.to_node.is_closed(), "the worker has ended");
+    assert_eq!(worker.failures().await, 1);
+}
+
+/// `dugite_blockfetch_send_blocked_us_total` does not count while the worker receives,
+/// though the run loop has no room; only when that keeps it from the next range.
+///
+/// The metric is taken from the system's clock. It is compared with intervals that the
+/// test takes from the same clock, one around the worker's and one inside it, so the
+/// load of the machine does not matter. The worker runs on this thread: when the test
+/// goes on after a request for a further range, the worker has nothing to hand on, or
+/// waits for room.
+#[tokio::test]
+async fn only_the_time_in_which_nothing_is_received_counts_as_blocked() {
+    const HOLD: Duration = Duration::from_millis(300);
+    let blocks = chain(None, 8, US);
+    let cbor = |i: usize| blocks[i].cbor.as_slice();
+    let mut worker = Worker::with_room(&blocks, 2, 1).await;
+    for range in [(20, 40), (60, 80)] {
+        assert_eq!(worker.remote.asked_for(SOON).await, Some(range));
+    }
+    worker.remote.start(&[cbor(0), cbor(1)]).await;
+    tokio::time::sleep(HOLD).await;
+    for slot in [20, 40] {
+        assert_eq!(worker.next_slot().await, Some(slot));
+    }
+    let received = std::time::Instant::now();
+    worker.remote.send(BlockFetchMessage::MsgBatchDone).await;
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((100, 120)));
+    let before = worker.blocked();
+    let since = received.elapsed();
+    assert!(before <= since, "receiving counts: {before:?}, {since:?}");
+
+    worker.remote.serve(&[cbor(2), cbor(3)]).await;
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((140, 160)));
+    let waits = std::time::Instant::now();
+    tokio::time::sleep(HOLD).await;
+    let waited = waits.elapsed().as_micros();
+    for slot in [60, 80] {
+        assert_eq!(worker.next_slot().await, Some(slot));
+    }
+    let blocked = (worker.blocked() - before).as_micros();
+    assert!(blocked >= waited, "{blocked} us, {waited} us");
+}
+
+/// While the run loop has no room, the worker reads no further range, so that no more
+/// than one is held in memory. It goes on once there is room.
+#[tokio::test(start_paused = true)]
+async fn the_next_range_waits_until_the_last_one_is_handed_on() {
+    let blocks = chain(None, 5, US);
+    let mut worker = Worker::with_room(&blocks, 1, 1).await;
+    for slot in [20, 40] {
+        assert_eq!(worker.remote.asked_for(SOON).await, Some((slot, slot)));
+    }
+    // It asks for one more after each range that it has read.
+    worker.remote.serve(&[&blocks[0].cbor]).await;
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((60, 60)));
+    worker.remote.serve(&[&blocks[1].cbor]).await;
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((80, 80)));
+    worker.remote.serve(&[&blocks[2].cbor]).await;
+    assert_eq!(worker.remote.asked_for(QUIET).await, None, "it reads on");
+    assert_eq!(worker.next_slot().await, Some(20));
+    assert_eq!(worker.remote.asked_for(SOON).await, Some((100, 100)));
+    for slot in [40, 60] {
+        assert_eq!(worker.next_slot().await, Some(slot));
     }
 }
 

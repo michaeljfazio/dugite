@@ -686,8 +686,8 @@ pub struct NodeMetrics {
     /// "are we fetching as fast as the network allows" signal: ~1.0 = network/
     /// peer-bound, well below 1.0 = idle-blocked (header-supply or backpressure).
     pub blockfetch_busy_us_total: AtomicU64,
-    /// Cumulative microseconds a fetch worker was BLOCKED on `fetched_blocks`
-    /// channel send (counter) — i.e. the apply consumer could not keep up and
+    /// Cumulative microseconds a fetch worker received nothing, because the
+    /// `fetched_blocks` channel had no room (counter) — i.e. the apply consumer could not keep up and
     /// backpressured the fetcher (slot held but no bytes downloaded). A nonzero
     /// rate means idle is apply-bound, NOT network-bound (#767 cascade class).
     pub blockfetch_send_blocked_us_total: AtomicU64,
@@ -2170,8 +2170,8 @@ impl NodeMetrics {
             ),
             (
                 "dugite_blockfetch_send_blocked_us_total",
-                "Microseconds a fetch worker was blocked on the fetched_blocks channel \
-                 send (apply backpressure) — nonzero rate = apply-bound, not network-bound",
+                "Microseconds a fetch worker received nothing because the fetched_blocks \
+                 channel had no room (apply backpressure) — nonzero rate = apply-bound, not network-bound",
                 &self.blockfetch_send_blocked_us_total,
             ),
             (

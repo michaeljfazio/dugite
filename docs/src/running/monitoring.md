@@ -308,7 +308,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_apply_mode_validate_all_total` | Blocks applied with full validation |
 | `dugite_blockfetch_rx_bytes_total` | Bytes received over BlockFetch |
 | `dugite_blockfetch_busy_us_total` | Microseconds BlockFetch spent busy |
-| `dugite_blockfetch_send_blocked_us_total` | Microseconds BlockFetch stalled on send |
+| `dugite_blockfetch_send_blocked_us_total` | Microseconds BlockFetch received nothing because the node had no room for more blocks |
 | `dugite_blockfetch_idle_no_headers_total` | BlockFetch idle periods caused by header starvation |
 | `dugite_snapshot_enqueued_total` | Ledger snapshots enqueued |
 | `dugite_snapshot_skipped_busy_total` | Snapshots skipped because the worker was busy |

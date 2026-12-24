@@ -553,8 +553,7 @@ pub(crate) fn decode_fetched_block(
 /// `BlockFetch/Client.hs` L253-299): `WrongBlock` for another point, `InvalidBody`
 /// when `blockMatchesHeader` fails, `TooManyBlocks`, `TooFewBlocks`.
 /// `blockMatchesHeader` fails for a block of another era, which no hash covers.
-/// Its other half, the body hash, is checked in `apply_fetched_block`, before the
-/// block is stored too.
+/// Its other half, the body, is [`check_body`].
 pub(super) struct ExpectedBlocks<'a> {
     left: std::slice::Iter<'a, PendingHeader>,
 }
@@ -609,6 +608,48 @@ impl<'a> ExpectedBlocks<'a> {
             }),
         }
     }
+}
+
+/// The body's part of `blockMatchesHeader`: Haskell throws `InvalidBody`. True for a
+/// Byron boundary block, whose header has no body proof. The run loop checks it again,
+/// as it does for the blocks that do not come from here.
+fn check_body(block: &Block, peer: SocketAddr) -> Result<(), dugite_network::error::ProtocolError> {
+    let raw = block.raw_cbor.as_deref().unwrap_or_default();
+    let checked = if block.era == dugite_primitives::era::Era::Byron {
+        let proof = super::byron_body_proof_check(block).unwrap_or(Ok(()));
+        proof.map_err(|e| e.to_string())
+    } else {
+        dugite_consensus::praos::validate_block_body_hash(&block.header, raw)
+            .map_err(|e| e.to_string())
+    };
+    checked.map_err(|e| {
+        let (slot, hash) = (block.slot().0, block.hash());
+        // Whether the peer sent a corrupt body, or this node took a valid one apart
+        // wrongly, shows when these are compared with the honest copy.
+        let diag = super::BodyMismatchDiag::capture(raw);
+        super::failure_dump::dump_if_requested(
+            super::failure_dump::Refused::BodyMismatch,
+            *hash,
+            raw,
+        );
+        warn!(
+            %peer,
+            slot,
+            hash = %hash.to_hex(),
+            error = %e,
+            raw_len = diag.raw_len,
+            raw_blake2b = %diag.raw_digest,
+            header_body_size = block.header.body_size,
+            components = %diag.components,
+            "Block body does not match its header, the block is not taken",
+        );
+        dugite_network::error::ProtocolError::IntegrityViolation {
+            protocol: "BlockFetch",
+            reason: format!(
+                "the body of block {hash} at slot {slot} does not match its header: {e}"
+            ),
+        }
+    })
 }
 
 /// The era a ChainSync header came with: `[era index, header]`.
@@ -719,6 +760,56 @@ fn starved_past_grace(starvation_ms: u64, now_ms: u64, asked_ms: u64, grace: Dur
     last >= asked_ms.saturating_add(grace.as_millis() as u64)
 }
 
+/// Haskell looks at this in every decision while it syncs in Genesis mode
+/// (`checkLastChainSelStarvation`, ouroboros-network 2.1.1.0
+/// `BlockFetch/Decision/Genesis.hs` L281-299).
+struct StarvationCheck<'a> {
+    addr: SocketAddr,
+    gsm: &'a tokio::sync::watch::Receiver<crate::gsm::GsmSnapshot>,
+    starvation_ms: &'a std::sync::atomic::AtomicU64,
+    /// `peersOrderStart`, see there.
+    asked_ms: u64,
+    grace: Duration,
+    csj: Option<&'a crate::csj::CsjRegistry>,
+    /// The peer let chain selection starve.
+    starved: bool,
+}
+
+impl StarvationCheck<'_> {
+    /// Whether to look again. Once the peer has let chain selection starve, it is no
+    /// longer the dynamo and is last in the order, and what is in flight with it keeps
+    /// nobody waiting: another worker may fetch the same blocks. This one takes what
+    /// still comes, and asks for no more.
+    fn look<G>(&mut self, turn: &super::fetch_turn::FetchTurn, slot: &mut Option<G>) -> bool {
+        if !self.starved && self.peer_starves_us() {
+            self.starved = true;
+            turn.starved_us();
+            *slot = None;
+        }
+        !self.starved
+    }
+
+    fn peer_starves_us(&self) -> bool {
+        let now = unix_ms();
+        let starvation = self
+            .starvation_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let starved = self.gsm.borrow().genesis_sync()
+            && starved_past_grace(starvation, now, self.asked_ms, self.grace);
+        if starved {
+            let was_dynamo = self.csj.is_some_and(|csj| csj.rotate_dynamo(&self.addr));
+            info!(
+                addr = %self.addr,
+                grace_secs = self.grace.as_secs(),
+                was_dynamo,
+                "BlockFetch: the peer let chain selection starve past the grace period, \
+                 others go first"
+            );
+        }
+        starved
+    }
+}
+
 /// Should an unproductive dynamo that has starved ChainSel past the watchdog
 /// window be ROTATED?
 ///
@@ -771,6 +862,7 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::SharedChainDb;
 
+use super::arrived_blocks::ArrivedBlocks;
 use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay, OnTheWay};
 use super::networking::{ConnectionDirection, NextDial, NodePeerManager};
 use super::peer_connection::{
@@ -914,7 +1006,9 @@ impl CandidateChainState {
     /// state: a peer that delivers successfully is re-admitted to fetch
     /// decisions regardless of prior failure count.
     ///
-    /// Called by the per-peer BlockFetch worker after each `MsgBlock`.
+    /// Called by the per-peer BlockFetch worker for each block of a range that came
+    /// whole. The blocks before a failure do not reset the count: a peer that fails in
+    /// every range would never reach the threshold.
     pub fn record_fetch_delivered(&mut self) {
         self.consecutive_failures = 0;
         self.last_delivered_at = Some(std::time::Instant::now());
@@ -4884,6 +4978,27 @@ impl ConnectionLifecycleManager {
                                 [u8; 32],
                                 Followed,
                             > = std::collections::HashMap::new();
+                            let (to_queue, mut queue) =
+                                ArrivedBlocks::new(fetched_blocks_tx.clone());
+
+                            // `peersOrderStart`: when a peer with no blocks in flight is
+                            // first asked. All requests that follow in this batch
+                            // overlap. Nothing is in flight between two batches, so it
+                            // starts anew with each. In Haskell it runs on while a peer
+                            // has more to give: a slow one that delivers every batch
+                            // within the grace period is replaced there, not here.
+                            let mut starvation = StarvationCheck {
+                                addr,
+                                gsm: &gsm_snapshot_rx_for_starv,
+                                starvation_ms: &chainsel_starvation_ms,
+                                asked_ms: unix_ms(),
+                                grace: block_fetch_grace_period,
+                                csj: csj.as_deref(),
+                                starved: false,
+                            };
+                            if gsm_snapshot_rx_for_starv.borrow().genesis_sync() {
+                                turn.asked();
+                            }
 
                             // Request pipelining: keep up to `pipeline_window`
                             // `MsgRequestRange` in flight at once so each range's
@@ -4896,16 +5011,21 @@ impl ConnectionLifecycleManager {
                                 BLOCKFETCH_PIPELINE_WINDOW.min(ranges.len()).max(1);
                             let mut next_req = 0usize;
                             let mut prime_failed = false;
-                            while next_req < pipeline_window {
+                            while next_req < pipeline_window && !starvation.starved {
                                 let (from, to, _est, _planned, _declared) = ranges[next_req].clone();
                                 let send_req = BlockFetchClient::send_range_request(&mut channel, from, to);
-                                let result = tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        debug!(%addr, "blockfetch worker: cancelled during pipeline prime");
+                                // A request waits too, while the peer does not read.
+                                let send_req = tokio::time::timeout(FETCH_RANGE_TIMEOUT, send_req);
+                                let look = || starvation.look(&turn, &mut fetch_guard);
+                                let sent = queue
+                                    .hand_on_while(&cancel, GENESIS_DECISION_INTERVAL, look, send_req)
+                                    .await;
+                                let result = match sent {
+                                    Ok(result) => result,
+                                    Err(why) => {
+                                        debug!(%addr, ?why, "blockfetch worker: ends during pipeline prime");
                                         return ClientProtocolOutcome::Ended;
                                     }
-                                    r = tokio::time::timeout(FETCH_RANGE_TIMEOUT, send_req) => r
                                 };
                                 match result {
                                     Ok(Ok(())) => next_req += 1,
@@ -4932,19 +5052,6 @@ impl ConnectionLifecycleManager {
                                 );
                             }
 
-                            // `peersOrderStart`: when the first request went to a peer
-                            // with no blocks in flight. All that follow in this batch
-                            // overlap. Nothing is in flight between two batches, so it
-                            // starts anew with each. In Haskell it runs on while a peer
-                            // has more to give: a slow one that delivers every batch
-                            // within the grace period is replaced there, not here.
-                            let asked_ms = unix_ms();
-                            if gsm_snapshot_rx_for_starv.borrow().genesis_sync()
-                            {
-                                turn.asked();
-                            }
-                            let mut starved = false;
-
                             for range_idx in 0..ranges.len() {
                                 if range_idx == next_req {
                                     break; // no more was asked for
@@ -4955,21 +5062,6 @@ impl ConnectionLifecycleManager {
                                     CodecPoint::Origin => 0,
                                 };
 
-                                // Collect decoded blocks in a local Vec inside the
-                                // sync callback, then send them via `.send().await`
-                                // after `fetch_range` returns.
-                                //
-                                // IMPORTANT: Do NOT call `tx.blocking_send()` inside
-                                // the callback.  `fetch_range` takes a *synchronous*
-                                // `FnMut` callback and calls it from within the tokio
-                                // async runtime.  `blocking_send` panics with
-                                // "Cannot block the current thread from within a
-                                // runtime" whenever the channel is full and it tries
-                                // to park the calling thread — exactly the crash we
-                                // observed.  Collecting into a Vec and awaiting the
-                                // sends outside the callback avoids the panic while
-                                // preserving ordering and backpressure.
-                                let mut decoded_blocks: Vec<FetchedBlock> = Vec::new();
                                 // #751: per-range byte accounting + hard abort,
                                 // armed only when every header in the range
                                 // DECLARED its body size (exact estimate).
@@ -5013,28 +5105,30 @@ impl ConnectionLifecycleManager {
                                             Ok(block) => {
                                                 let slot = block.slot().0;
                                                 // Only the block we asked for goes on.
-                                                // An error drops the whole range and
-                                                // ends the connection.
+                                                // An error ends the range and the
+                                                // connection; the blocks before it stay.
                                                 expected.check(&block)?;
+                                                check_body(&block, peer)?;
                                                 // `fetchedMetricTracer`: who has it first.
                                                 peer_metrics.block_delivered(peer, slot, arrived);
                                                 debug!(%addr, slot, block_no = block.block_number().0, "BlockFetch: block decoded");
-                                                decoded_blocks.push(FetchedBlock {
+                                                let on_its_way = OnItsWay::default();
+                                                // It counts as fetched from now on, for all
+                                                // workers.
+                                                let hash = *block.hash().as_bytes();
+                                                let way = on_its_way.follow();
+                                                blocks_on_the_way.insert(hash, way.clone());
+                                                received_hashes.insert(hash, way);
+                                                // The queue lives as long as the batch.
+                                                let _ = to_queue.send(FetchedBlock {
                                                     peer,
                                                     connection,
                                                     block,
                                                     tip_slot: range_to_slot,
                                                     tip_hash: [0u8; 32],
                                                     tip_block_number: 0,
-                                                    on_its_way: OnItsWay::default(),
+                                                    on_its_way,
                                                 });
-                                                // Will be promoted to `received_hashes`
-                                                // below after we drain `decoded_blocks`
-                                                // (we can't borrow the outer set inside
-                                                // this `FnMut` closure without making it
-                                                // explicit; doing the bookkeeping after
-                                                // `fetch_range` returns is equivalent and
-                                                // avoids the borrow gymnastics).
                                             }
                                             Err(e) => {
                                                 warn!(%addr, "block decode error: {e}");
@@ -5048,11 +5142,12 @@ impl ConnectionLifecycleManager {
                                                 // flushed to the ImmutableDB and then cannot be
                                                 // connected across on replay (observed: a decode bug
                                                 // at the Byron→Shelley boundary corrupted the db this
-                                                // way). Returning Err drops this range's collected
-                                                // blocks and fails the peer; the selected tip stays at
-                                                // the last good block and a restart recovers cleanly
-                                                // from the snapshot. A block that fails to deserialise
-                                                // is a hard peer fault.
+                                                // way). Returning Err ends the range and fails the peer:
+                                                // the blocks before this one have been taken, none
+                                                // after it is. The selected tip stays at the last good
+                                                // block and a restart recovers cleanly from the
+                                                // snapshot. A block that fails to deserialise is a
+                                                // hard peer fault.
                                                 return Err(
                                                     dugite_network::error::ProtocolError::CborDecode {
                                                         protocol: "BlockFetch",
@@ -5066,48 +5161,16 @@ impl ConnectionLifecycleManager {
                                         Ok(())
                                     },
                                 );
-                                let fetch_result = {
-                                    let timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future);
-                                    tokio::pin!(timed);
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancel.cancelled() => {
-                                                debug!(%addr, "blockfetch worker: cancelled during recv_batch, releasing fetcher");
-                                                return ClientProtocolOutcome::Ended;
-                                            }
-                                            timed = &mut timed => break timed,
-                                            _ = tokio::time::sleep(GENESIS_DECISION_INTERVAL), if !starved => {}
-                                        }
-                                        // Haskell looks at this in every decision while it syncs in
-                                        // Genesis mode (`checkLastChainSelStarvation`, ouroboros-network
-                                        // 2.1.1.0 `BlockFetch/Decision/Genesis.hs` L281-299). The peer
-                                        // is no longer the dynamo and is last in the order, and what
-                                        // is in flight with it keeps nobody waiting: another worker may
-                                        // fetch the same blocks. This one takes what still comes, and
-                                        // asks for no more.
-                                        let syncing = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
-                                        starved = syncing
-                                            && starved_past_grace(
-                                                chainsel_starvation_ms
-                                                    .load(std::sync::atomic::Ordering::Relaxed),
-                                                unix_ms(),
-                                                asked_ms,
-                                                block_fetch_grace_period,
-                                            );
-                                        if starved {
-                                            let was_dynamo =
-                                                csj.as_ref().is_some_and(|csj| csj.rotate_dynamo(&addr));
-                                            info!(
-                                                %addr,
-                                                grace_secs = block_fetch_grace_period.as_secs(),
-                                                was_dynamo,
-                                                "BlockFetch: the peer let chain selection starve past \
-                                                 the grace period, others go first"
-                                            );
-                                            turn.starved_us();
-                                            fetch_guard = None;
-                                        }
+                                let timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future);
+                                let look = || starvation.look(&turn, &mut fetch_guard);
+                                let received = queue
+                                    .hand_on_while(&cancel, GENESIS_DECISION_INTERVAL, look, timed)
+                                    .await;
+                                let fetch_result = match received {
+                                    Ok(fetch_result) => fetch_result,
+                                    Err(why) => {
+                                        debug!(%addr, ?why, "blockfetch worker: ends during recv_batch, releasing fetcher");
+                                        return ClientProtocolOutcome::Ended;
                                     }
                                 };
                                 // `0` is `MsgNoBlocks`, which is no violation.
@@ -5181,6 +5244,13 @@ impl ConnectionLifecycleManager {
                                                  than the header-declared estimate (#747)"
                                             );
                                         }
+                                        // Per-peer chain tracking (issue #702): the peer has
+                                        // delivered, which resets its failure count.
+                                        if let Some(state) = candidate_chains.write().await.get_mut(&addr) {
+                                            for _ in 0..count {
+                                                state.record_fetch_delivered();
+                                            }
+                                        }
                                         debug!(%addr, count, fetch_ms, avg_block_bytes, "BlockFetch: range complete");
                                     }
                                     Ok(Err(e)) => {
@@ -5193,6 +5263,10 @@ impl ConnectionLifecycleManager {
                                                 state.record_fetch_failed(addr);
                                             }
                                         }
+                                        // What came before is good, as in Haskell. This waits
+                                        // for the run loop to have room, holding the slot, until
+                                        // the worker is told to stop.
+                                        let _ = queue.hand_on_all(&cancel).await;
                                         // Slot release + companion clear via
                                         // the guard's Drop at `return`.
                                         return ClientProtocolOutcome::Failed(e.to_string());
@@ -5233,6 +5307,7 @@ impl ConnectionLifecycleManager {
                                                 state.record_fetch_failed(addr);
                                             }
                                         }
+                                        let _ = queue.hand_on_all(&cancel).await;
                                         // Slot release + companion clear via
                                         // the guard's Drop at `return`.
                                         return ClientProtocolOutcome::Failed(
@@ -5243,26 +5318,30 @@ impl ConnectionLifecycleManager {
 
                                 // Refill the pipeline window: request the next
                                 // not-yet-sent range NOW, so the peer is streaming
-                                // it while we forward this range's blocks to the
-                                // apply loop below. Keeps `pipeline_window` requests
+                                // it while the rest of this range goes on to the
+                                // run loop below. Keeps `pipeline_window` requests
                                 // outstanding at all times (until the tail).
                                 // Not once asked to stop: what is in flight
                                 // is the last to wait for. Nor while the node
                                 // drops every block for lack of disk space.
                                 if next_req < ranges.len()
-                                    && !starved
+                                    && !starvation.starved
                                     && !clean_end.stop.is_cancelled()
                                     && !ingestion_paused.load(std::sync::atomic::Ordering::Relaxed)
                                 {
                                     let (from, to, _est, _planned, _declared) = ranges[next_req].clone();
                                     let refill_req = BlockFetchClient::send_range_request(&mut channel, from, to);
-                                    let refill_result = tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => {
-                                            debug!(%addr, "blockfetch worker: cancelled during pipeline refill");
+                                    let refill_req = tokio::time::timeout(FETCH_RANGE_TIMEOUT, refill_req);
+                                    let look = || starvation.look(&turn, &mut fetch_guard);
+                                    let sent = queue
+                                        .hand_on_while(&cancel, GENESIS_DECISION_INTERVAL, look, refill_req)
+                                        .await;
+                                    let refill_result = match sent {
+                                        Ok(refill_result) => refill_result,
+                                        Err(why) => {
+                                            debug!(%addr, ?why, "blockfetch worker: ends during pipeline refill");
                                             return ClientProtocolOutcome::Ended;
                                         }
-                                        r = tokio::time::timeout(FETCH_RANGE_TIMEOUT, refill_req) => r
                                     };
                                     match refill_result {
                                         Ok(Ok(())) => next_req += 1,
@@ -5274,6 +5353,7 @@ impl ConnectionLifecycleManager {
                                                     state.record_fetch_failed(addr);
                                                 }
                                             }
+                                            let _ = queue.hand_on_all(&cancel).await;
                                             // Slot release + companion clear
                                             // via the guard's Drop at `return`.
                                             return ClientProtocolOutcome::Failed(
@@ -5283,62 +5363,19 @@ impl ConnectionLifecycleManager {
                                     }
                                 }
 
-                                // Send all blocks collected for this range using
-                                // `.send().await` — which correctly yields to the
-                                // scheduler instead of blocking the thread.
-                                //
-                                // Promote each delivered block's hash into the
-                                // received-set BEFORE handing the value off to the
-                                // channel (`fetched` is moved, so we capture the
-                                // hash first).  See the post-loop dedup comment
-                                // below for why this matters.
-                                for fetched in decoded_blocks {
-                                    let slot = fetched.block.slot().0;
-                                    let hash = *fetched.block.header.header_hash.as_bytes();
-                                    let way = fetched.on_its_way.follow();
-                                    blocks_on_the_way.insert(hash, way.clone());
-                                    received_hashes.insert(hash, way);
-                                    // Per-peer chain tracking (issue #702): record each
-                                    // delivered block as a successful delivery, resetting
-                                    // the consecutive_failures counter and rehabilitating
-                                    // any Aberrant state.
-                                    {
-                                        let mut chains = candidate_chains.write().await;
-                                        if let Some(state) = chains.get_mut(&addr) {
-                                            state.record_fetch_delivered();
-                                        }
-                                    }
-                                    // Wrap the channel send in a cancel-aware select.
-                                    // Without this, a full fetched_blocks channel
-                                    // (backpressure from a slow apply loop) makes the
-                                    // blockfetch task un-cancellable for an unbounded
-                                    // duration — blocking demote_to_warm past the 5s
-                                    // spsDeactivateTimeout and forcing a TCP teardown.
-                                    // Measure time blocked here: when the apply
-                                    // consumer is slow the channel fills and this
-                                    // send parks the fetcher (slot held, no bytes
-                                    // downloaded) — apply-backpressure, NOT a
-                                    // network limit. Surfaced as
-                                    // blockfetch_send_blocked_us_total.
-                                    let send_started = std::time::Instant::now();
-                                    let send_result = tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => {
-                                            debug!(%addr, slot, "blockfetch worker: cancelled while draining decoded blocks, releasing fetcher");
-                                            return ClientProtocolOutcome::Ended;
-                                        }
-                                        r = fetched_blocks_tx.send(fetched) => r
-                                    };
-                                    metrics_clone.inc_blockfetch_send_blocked_us(
-                                        send_started.elapsed().as_micros() as u64,
-                                    );
-                                    if let Err(e) = send_result {
-                                        warn!(%addr, slot, "send to run loop failed (channel closed): {e}");
-                                        // Channel closed means the run loop
-                                        // exited. Slot release + companion
-                                        // clear via the guard's Drop.
-                                        return ClientProtocolOutcome::Ended;
-                                    }
+                                // The rest of this range goes on before the next one is
+                                // read. Time spent here is apply-backpressure, NOT a
+                                // network limit: the run loop has no room, and this
+                                // worker holds the slot and downloads nothing.
+                                let send_started = std::time::Instant::now();
+                                let handed_on = queue.hand_on_all(&cancel).await;
+                                metrics_clone.inc_blockfetch_send_blocked_us(
+                                    send_started.elapsed().as_micros() as u64,
+                                );
+                                if let Err(why) = handed_on {
+                                    // Slot release + companion clear via the guard's Drop.
+                                    debug!(%addr, ?why, "blockfetch worker: ends while handing on blocks");
+                                    return ClientProtocolOutcome::Ended;
                                 }
                             }
 
@@ -5376,7 +5413,7 @@ impl ConnectionLifecycleManager {
                             // Also for a block that the node goes on to refuse:
                             // whether it does is known only later, and until then
                             // another worker would fetch the same blocks again.
-                            if !received_hashes.is_empty() && !starved {
+                            if !received_hashes.is_empty() && !starvation.starved {
                                 turn.fetched();
                             }
                             // Not if we did not ask for the rest ourselves.
@@ -7890,12 +7927,27 @@ pub(crate) mod tests {
             tokio_util::bytes::Bytes,
         )>,
     ) {
+        make_mux_channel_pair_with(256)
+    }
+
+    /// The node can send `unread` messages that the peer has not read.
+    fn make_mux_channel_pair_with(
+        unread: usize,
+    ) -> (
+        dugite_network::mux::channel::MuxChannel,
+        tokio::sync::mpsc::Sender<tokio_util::bytes::Bytes>,
+        tokio::sync::mpsc::Receiver<(
+            u16,
+            dugite_network::mux::Direction,
+            tokio_util::bytes::Bytes,
+        )>,
+    ) {
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
         use std::sync::{atomic::AtomicUsize, Arc};
         use tokio::sync::mpsc;
 
-        let (egress_tx, egress_rx) = mpsc::channel(256);
+        let (egress_tx, egress_rx) = mpsc::channel(unread);
         let (ingress_tx, ingress_rx) = mpsc::channel(256);
         let ch = MuxChannel::new(
             3, // BlockFetch protocol ID
@@ -8152,6 +8204,11 @@ pub(crate) mod tests {
 
     /// Hot peers, the fastest first. They look at the slot in the opposite order.
     async fn fetch_peers(lc: &ConnectionLifecycleManager) -> [FetchPeer; 3] {
+        fetch_peers_with(lc, 256).await
+    }
+
+    /// The same. The node can send each `unread` messages that it has not read.
+    async fn fetch_peers_with(lc: &ConnectionLifecycleManager, unread: usize) -> [FetchPeer; 3] {
         use dugite_network::peer::manager::PeerSource;
         // Our ledger can start the test chain from genesis.
         lc.ledger_can_reach_origin
@@ -8166,7 +8223,7 @@ pub(crate) mod tests {
             }
         }
         peers.map(|(addr, _)| {
-            let (channel, to_node, from_node) = make_mux_channel_pair();
+            let (channel, to_node, from_node) = make_mux_channel_pair_with(unread);
             let task = lc.make_blockfetch_task(addr, ConnectionNumber::NONE);
             tokio::spawn(task(channel, tokio_util::sync::CancellationToken::new()));
             FetchPeer {
@@ -8382,17 +8439,33 @@ pub(crate) mod tests {
         Vec<super::super::fetch_test_net::TestBlock>,
         impl Sized,
     ) {
+        syncing_from_three_by(state, 1, 256).await
+    }
+
+    /// The same, with ranges of up to `max_range` blocks. The node can send a peer
+    /// `unread` messages that it has not read.
+    async fn syncing_from_three_by(
+        state: crate::gsm::GenesisSyncState,
+        max_range: usize,
+        unread: usize,
+    ) -> (
+        ConnectionLifecycleManager,
+        [FetchPeer; 3],
+        Arc<crate::csj::CsjRegistry>,
+        Vec<super::super::fetch_test_net::TestBlock>,
+        impl Sized,
+    ) {
         use super::super::fetch_test_net::{chain, US};
         let mut lc = ConnectionLifecycleManager::new_for_test();
         lc.block_fetch_grace_period = GRACE;
         let states = in_genesis_state(&mut lc, state, None);
         let csj = crate::csj::CsjRegistry::new(true, 1000);
         set_active_slots_and_csj(&mut lc, (1, 20), csj.clone());
-        set_max_range(&mut lc, 1);
+        set_max_range(&mut lc, max_range);
         let (fetched_tx, fetched) = mpsc::channel(8);
         set_fetched_blocks_tx(&mut lc, fetched_tx);
         let blocks = chain(None, 4, US);
-        let peers = fetch_peers(&lc).await;
+        let peers = fetch_peers_with(&lc, unread).await;
         for peer in &peers {
             let from = crate::genesis_peer_state::WithOrigin::Origin;
             csj.register(peer.addr, false, from);
@@ -8457,6 +8530,48 @@ pub(crate) mod tests {
             assert_eq!(mid.asked_for().await, Some((expected, expected)));
         }
         assert!(!fast.asked_already() && !slow.asked_already());
+    }
+
+    /// The blocks that a peer has delivered before it is replaced are not asked for
+    /// again, though its range has not ended: only what is in flight with it is
+    /// (`checkLastChainSelStarvation` drops the requests, `getIsFetched` knows the
+    /// blocks).
+    #[tokio::test]
+    async fn what_a_replaced_peer_has_delivered_is_not_asked_for_again() {
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{MsgBlock, MsgStartBatch};
+        let syncing = crate::gsm::GenesisSyncState::Syncing;
+        let (_lc, mut peers, _, blocks, _open) = syncing_from_three_by(syncing, 100, 256).await;
+        let [fast, mid, _slow] = &mut peers;
+        assert_eq!(fast.asked_for().await, Some((20, 80)));
+        let asked = std::time::Instant::now();
+        let [first, second] = [0, 1].map(|i| MsgBlock(blocks[i].cbor.clone()));
+        fast.answers(&[MsgStartBatch, first, second]).await;
+        assert_eq!(mid.asked_for().await, Some((60, 80)));
+        // Not because the first one failed.
+        assert!(asked.elapsed() > GRACE / 2);
+    }
+
+    /// The peer does not read, so that our next request waits. It is replaced all the
+    /// same, after the grace period, not after the time limit of a request: whether this
+    /// is one of the first requests, or one that follows a range it has sent.
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_our_request_is_replaced() {
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{
+            MsgBatchDone, MsgBlock, MsgStartBatch,
+        };
+        let syncing = crate::gsm::GenesisSyncState::Syncing;
+        for ranges_sent in [0, 1] {
+            let (_lc, mut peers, _, blocks, _open) = syncing_from_three_by(syncing, 1, 1).await;
+            let [fast, mid, _slow] = &mut peers;
+            if ranges_sent == 1 {
+                assert_eq!(fast.asked_for().await, Some((20, 20)));
+                let block = MsgBlock(blocks[0].cbor.clone());
+                fast.answers(&[MsgStartBatch, block, MsgBatchDone]).await;
+            }
+            let next = blocks[ranges_sent].slot();
+            let case = format!("ranges sent: {ranges_sent}");
+            assert_eq!(mid.asked_for().await, Some((next, next)), "{case}");
+        }
     }
 
     /// Nobody waits for a worker that gave up the slot and is still receiving, though
@@ -9272,6 +9387,11 @@ pub(crate) mod tests {
         tx: mpsc::Sender<FetchedBlock>,
     ) {
         lc.fetched_blocks_tx = tx;
+    }
+
+    /// Whether a block that arrives has the body that its header names.
+    pub(crate) fn has_its_body(block: &Block) -> bool {
+        super::check_body(block, "192.0.2.17:3001".parse().unwrap()).is_ok()
     }
 
     pub(crate) type Candidates = Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>;

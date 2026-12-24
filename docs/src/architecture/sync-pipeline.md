@@ -102,6 +102,12 @@ in every era. Up to 2 `MsgRequestRange` requests are pipelined in flight at once
 (`BLOCKFETCH_PIPELINE_WINDOW`) so the next range's network round-trip overlaps the previous
 range's receipt/decode instead of being paid serially.
 
+Each block goes on to chain selection when it arrives, not when its range ends, and from then on no
+other peer is asked for it. So what a peer has delivered is kept if the peer is replaced, times out
+or breaks the protocol halfway (Haskell `addFetchedBlock`). If the node has no room for more blocks,
+the worker finishes the range it is receiving, at most, and reads the next one once all of them have
+been handed on.
+
 ### 3. Block Processing
 
 Each `FetchedBlock` arrives over an `mpsc` channel (capacity 4096, overridable via
