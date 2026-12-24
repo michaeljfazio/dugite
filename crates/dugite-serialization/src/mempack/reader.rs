@@ -190,12 +190,16 @@ mod tests {
         data
     }
 
+    /// The few ends of the real pieces are all inside a key. Those of the short ones are inside
+    /// values too.
     #[test]
     fn a_file_read_in_pieces_has_the_entries_of_the_whole() {
         let data = long();
         let entries = whole(&data);
         assert!(entries.len() > 10_000, "{}", entries.len());
-        assert!(entries == in_pieces(&data));
+        for size in [1, 7, 64, READ_SIZE] {
+            assert!(entries == in_pieces_of(size, &data), "pieces of {size}");
+        }
     }
 
     /// Cut at any byte, or with any byte of an entry changed, a file gives the same entries
