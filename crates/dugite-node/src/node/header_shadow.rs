@@ -286,6 +286,11 @@ struct Shared {
     metrics: Arc<NodeMetrics>,
 }
 
+/// What the operator does about a wrong ledger state.
+const MAKE_THE_STATE_AGAIN: &str = "stop the node, and import the ledger state again \
+    (`mithril-import`), or move `utxo-store` and every `ledger-snapshot*` out of the database \
+    directory, so that the state is made again from the stored blocks";
+
 /// Whether the state we judge headers by may be wrong.
 #[derive(Default)]
 struct Suspicion {
@@ -615,9 +620,11 @@ impl HeaderShadow {
         let (reason, blame) = class_of(&error);
         self.shared.metrics.record_header_refused(reason);
         let blames = blame != Blame::Nobody;
-        let suspect = if blame == Blame::PeerByOurState {
+        let suspect = if blames {
             let now = tokio::time::Instant::now();
-            self.shared.suspicion.lock().refused.add(peer.ip(), now)
+            let by_our_state = blame == Blame::PeerByOurState;
+            let mut suspicion = self.shared.suspicion.lock();
+            suspicion.refused.add(peer, by_our_state, now)
         } else {
             None
         };
@@ -635,12 +642,37 @@ impl HeaderShadow {
                 "This node's own ledger state may be wrong: by it, headers from several peers \
                  were refused, and no block of another pool has been applied since. Those \
                  peers are disconnected. If this goes on, the node cannot follow the chain: \
-                 stop it, and import the ledger state again (`mithril-import`), or move \
-                 `utxo-store` and every `ledger-snapshot*` out of the database directory, so \
-                 that the state is made again from the stored blocks"
+                 {MAKE_THE_STATE_AGAIN}"
             );
         }
         Refusal { error, blames }
+    }
+
+    /// Tell the operator when for minutes nothing of a peer was applied and every peer that
+    /// sent headers was refused ([`RefusedPeers::nobody_left`]). `sessions` are the peers
+    /// we follow now.
+    pub(crate) fn tell_if_every_peer_is_refused<'a>(
+        &self,
+        sessions: impl Iterator<Item = &'a SocketAddr>,
+        now: tokio::time::Instant,
+    ) {
+        let left = self
+            .shared
+            .suspicion
+            .lock()
+            .refused
+            .nobody_left(sessions, now);
+        if let Some((peers, time)) = left {
+            error!(
+                peers,
+                minutes = time.as_secs() / 60,
+                "Every peer that sent headers was refused, and no block of a peer has been \
+                 applied in that time: this node follows nobody. Either the peers or this \
+                 node's own state are wrong. Check that the peers are of this network and \
+                 that you trust them, and add others. If they are right, this node's own \
+                 ledger state is wrong: {MAKE_THE_STATE_AGAIN}"
+            );
+        }
     }
 
     fn publish_from(&self, ls: &LedgerState, recomputed: bool) {
@@ -1043,6 +1075,14 @@ impl PeerShadow {
             ),
         };
         count(counter, 1);
+        if matches!(
+            found,
+            Ok(Verdict::Passed | Verdict::LeftOut(Byron | OlderEra))
+        ) {
+            let now = tokio::time::Instant::now();
+            let mut suspicion = self.shadow.shared.suspicion.lock();
+            suspicion.refused.followed(self.peer, now);
+        }
         found
     }
 

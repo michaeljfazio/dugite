@@ -8,8 +8,8 @@
 //! come from an import and be wrong: every honest peer is then disconnected, and the
 //! operator is told that the state is the likely cause ([`RefusedPeers`]).
 
-use std::collections::HashSet;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use dugite_consensus::praos::ConsensusError;
@@ -157,20 +157,64 @@ const SEVERAL: usize = 3;
 /// The operator is told again after this long.
 const TELL_AGAIN: Duration = Duration::from_secs(600);
 
+/// So long without a block of a peer, and with nothing but refused peers, is too long for a
+/// node with one or two peers.
+const NOBODY_LEFT: Duration = Duration::from_secs(300);
+
+/// Many more peers than a node has. A forger can come from ever new ports.
+const MOST: usize = 1_024;
+
 /// The addresses whose headers our state refused since we last applied a block that
-/// another pool made. Several of them say that the state may be wrong.
+/// another pool made. Several of them say that the state may be wrong, and so does one, if
+/// there is no peer that says otherwise.
 #[derive(Debug, Default)]
 pub(crate) struct RefusedPeers {
     addresses: HashSet<IpAddr>,
     told: Option<Instant>,
+    /// From the first of these refusals on.
+    episode: Option<Episode>,
+}
+
+#[derive(Debug)]
+struct Episode {
+    since: Instant,
+    /// What was found of each peer's last header, and when.
+    peers: HashMap<SocketAddr, (Last, Instant)>,
+    told: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Refused,
+    Followed,
 }
 
 impl RefusedPeers {
-    /// A header from `address` was refused by what our state says. The number of
-    /// addresses, when the operator is to be told.
-    pub(crate) fn add(&mut self, address: IpAddr, now: Instant) -> Option<usize> {
-        if self.addresses.len() < 1_024 {
-            self.addresses.insert(address);
+    /// A header from `peer` was refused: by what our state says, or by itself. The number
+    /// of addresses our state refused, when the operator is to be told.
+    pub(crate) fn add(
+        &mut self,
+        peer: SocketAddr,
+        by_our_state: bool,
+        now: Instant,
+    ) -> Option<usize> {
+        if by_our_state {
+            self.episode.get_or_insert_with(|| Episode {
+                since: now,
+                peers: HashMap::new(),
+                told: false,
+            });
+        }
+        if let Some(episode) = &mut self.episode {
+            if episode.peers.len() < MOST || episode.peers.contains_key(&peer) {
+                episode.peers.insert(peer, (Last::Refused, now));
+            }
+        }
+        if !by_our_state {
+            return None;
+        }
+        if self.addresses.len() < MOST {
+            self.addresses.insert(peer.ip());
         }
         let due = self
             .told
@@ -182,9 +226,47 @@ impl RefusedPeers {
         Some(self.addresses.len())
     }
 
+    /// A header from `peer` was right as far as we can tell.
+    pub(crate) fn followed(&mut self, peer: SocketAddr, now: Instant) {
+        // Nothing is kept once the operator was told.
+        if let Some(episode) = self.episode.as_mut().filter(|e| !e.told) {
+            episode.peers.insert(peer, (Last::Followed, now));
+        }
+    }
+
+    /// Whether for [`NOBODY_LEFT`] no block of a peer was applied and every peer that sent
+    /// headers was refused: how many they are, and for how long. Once until a block is
+    /// applied.
+    ///
+    /// `sessions` are the peers we follow now. One of them that was not refused may be an
+    /// honest peer with nothing new to send, on a chain that stands still: then nothing is
+    /// said, since the refused ones can be forgers.
+    pub(crate) fn nobody_left<'a>(
+        &mut self,
+        mut sessions: impl Iterator<Item = &'a SocketAddr>,
+        now: Instant,
+    ) -> Option<(usize, Duration)> {
+        let episode = self.episode.as_mut().filter(|e| !e.told)?;
+        let recent = |at: Instant| now.duration_since(at) < NOBODY_LEFT;
+        episode
+            .peers
+            .retain(|_, (last, at)| *last == Last::Refused || recent(*at));
+        let peers = &episode.peers;
+        let refused = |(last, _): &(Last, Instant)| *last == Last::Refused;
+        if recent(episode.since)
+            || !peers.values().all(refused)
+            || sessions.any(|peer| !peers.get(peer).is_some_and(refused))
+        {
+            return None;
+        }
+        episode.told = true;
+        Some((peers.len(), now.duration_since(episode.since)))
+    }
+
     /// We applied a block whose header passed, and which our own pool did not make.
     pub(crate) fn block_applied(&mut self) {
         self.addresses.clear();
+        self.episode = None;
     }
 }
 
@@ -252,17 +334,86 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn several_addresses_raise_the_alarm_and_one_does_not() {
         let mut refused = RefusedPeers::default();
-        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
-        for _ in 0..10 {
-            assert_eq!(refused.add(ip(1), Instant::now()), None);
+        let add = |refused: &mut RefusedPeers, n: u8, port: u16| {
+            refused.add(([192, 0, 2, n], port).into(), true, Instant::now())
+        };
+        for port in 1..=10 {
+            assert_eq!(add(&mut refused, 1, port), None);
         }
-        assert_eq!(refused.add(ip(2), Instant::now()), None);
-        assert_eq!(refused.add(ip(3), Instant::now()), Some(3));
-        assert_eq!(refused.add(ip(4), Instant::now()), None, "just told");
+        assert_eq!(add(&mut refused, 2, 1), None);
+        let by_itself = refused.add(([192, 0, 2, 3], 1).into(), false, Instant::now());
+        assert_eq!(by_itself, None, "says nothing about our state");
+        assert_eq!(add(&mut refused, 3, 1), Some(3));
+        assert_eq!(add(&mut refused, 4, 1), None, "just told");
         tokio::time::advance(TELL_AGAIN).await;
-        assert_eq!(refused.add(ip(4), Instant::now()), Some(4));
+        assert_eq!(add(&mut refused, 4, 1), Some(4));
         tokio::time::advance(TELL_AGAIN).await;
         refused.block_applied();
-        assert_eq!(refused.add(ip(1), Instant::now()), None);
+        assert_eq!(add(&mut refused, 1, 1), None);
+    }
+
+    fn peer(n: u8) -> SocketAddr {
+        ([192, 0, 2, n], 3001).into()
+    }
+
+    /// With one or two peers, five minutes in which each was refused raise the alarm: once,
+    /// and again only after a block of a peer. A node without peers, or with peers that send
+    /// nothing, has no refusal and no alarm.
+    #[test]
+    fn a_node_whose_every_peer_is_refused_says_so_once() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        for peers in [1, 2] {
+            let mut refused = RefusedPeers::default();
+            assert_eq!(refused.nobody_left([].iter(), at(9_000)), None);
+            assert_eq!(refused.nobody_left([peer(1)].iter(), at(9_000)), None);
+            for episode in [0, 10_000] {
+                for n in 1..=peers {
+                    assert_eq!(refused.add(peer(n), true, at(episode)), None);
+                }
+                // They are connected again, and have sent nothing yet.
+                let sessions: Vec<_> = (1..=peers).map(peer).collect();
+                let mut look = |secs| refused.nobody_left(sessions.iter(), at(episode + secs));
+                assert_eq!(look(299), None);
+                assert_eq!(look(300), Some((peers.into(), NOBODY_LEFT)));
+                assert_eq!(look(5_000), None, "once");
+                refused.block_applied();
+                let sessions = sessions.iter();
+                assert_eq!(refused.nobody_left(sessions, at(episode + 9_000)), None);
+            }
+        }
+    }
+
+    /// One peer that is not refused is enough for silence: one whose headers are followed,
+    /// or one that we follow and that has nothing new. When it is refused as well, or gone,
+    /// the alarm comes.
+    #[test]
+    fn a_peer_that_is_not_refused_keeps_the_alarm_silent() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let (forger, honest) = (peer(1), peer(2));
+        let fresh = || {
+            let mut refused = RefusedPeers::default();
+            refused.add(forger, true, at(0));
+            refused
+        };
+
+        let mut refused = fresh();
+        refused.followed(honest, at(200));
+        assert_eq!(refused.nobody_left([forger].iter(), at(400)), None);
+        assert_eq!(refused.nobody_left([honest].iter(), at(600)), None);
+        assert!(refused.nobody_left([].iter(), at(600)).is_some(), "gone");
+
+        let mut refused = fresh();
+        assert_eq!(refused.nobody_left([forger, honest].iter(), at(400)), None);
+        // By itself, which counts for nothing alone.
+        refused.add(honest, false, at(401));
+        assert!(refused
+            .nobody_left([forger, honest].iter(), at(402))
+            .is_some());
+
+        let mut by_itself = RefusedPeers::default();
+        by_itself.add(forger, false, at(0));
+        assert_eq!(by_itself.nobody_left([].iter(), at(400)), None);
     }
 }

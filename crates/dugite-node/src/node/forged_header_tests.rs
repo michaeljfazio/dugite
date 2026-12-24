@@ -1450,7 +1450,28 @@ async fn a_refusal_by_the_state_we_started_from_is_a_failure_of_the_peer() {
             .is_none_or(|c| c.pending_headers.is_empty()),
         "nothing is fetched from it"
     );
+    drop(queued);
     server.abort();
+
+    // It was our only peer, which the operator is told after five minutes. Not while we
+    // follow another one that has not been refused.
+    let (log, _guard) = super::super::header_shadow_tests::Log::start();
+    let later = tokio::time::Instant::now() + Duration::from_secs(301);
+    let other: SocketAddr = "127.0.0.1:39882".parse().unwrap();
+    let follows = CandidateChainState {
+        intersected: true,
+        ..Default::default()
+    };
+    lc.candidate_chains.write().await.insert(other, follows);
+    lc.notice_if_every_peer_is_refused(later).await;
+    assert_eq!(log.take(), "");
+    lc.candidate_chains.write().await.remove(&other);
+    lc.notice_if_every_peer_is_refused(later).await;
+    let error = log.take();
+    assert!(
+        error.contains("Either the peers or this node's own state are wrong"),
+        "{error}"
+    );
 }
 
 /// A header that finds no room for its check for 300 s ends the session, unjudged,
