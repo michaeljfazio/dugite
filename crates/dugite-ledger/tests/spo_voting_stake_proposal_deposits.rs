@@ -734,6 +734,276 @@ fn a_deposit_in_a_pool_with_a_no_confidence_default_votes_with_it() {
     ));
 }
 
+// ── Whose default vote a silent pool casts ──────────────────────────────────
+//
+// `defaultStakePoolVote` (`Conway/Governance.hs` L573-581, called from
+// `Conway/Rules/Ratify.hs` L220):
+//
+// ```haskell
+// toDefaultVote $ do
+//   spp <- Map.lookup poolId stakePools
+//   accountState <- Map.lookup (unAccountId (spsAccountId spp)) (accounts ^. accountsMapL)
+//   accountState ^. dRepDelegationAccountStateL
+// ```
+//
+// `Nothing` at any step is `DefaultNo`. Pools and accounts are the pulser's own
+// (`Conway/Governance/DRepPulser.hs` L419-420), frozen after the boundary's POOLREAP
+// (`Conway/Governance.hs` L503, L517; `Conway/Rules/Epoch.hs` L293, L376). The boundary
+// after it applies the result (`Epoch.hs` L301, L319).
+//
+// In these tests pool A holds 1,000,000 ADA and votes Yes, and the silent pool holds
+// 2,000,000: the action passes with 1/1 if the silent pool abstains and fails with 1/3 if
+// its silence is a No.
+
+fn silent_pool() -> Hash28 {
+    Hash28::from_bytes([0xCC; 28])
+}
+
+/// The silent pool's first reward account, and the one it moves to.
+fn first_account() -> Credential {
+    key(0x9A)
+}
+
+fn second_account() -> Credential {
+    key(0x9B)
+}
+
+fn abstain_by_default(credential: Credential) -> Certificate {
+    Certificate::VoteDelegation {
+        credential,
+        drep: DRep::Abstain,
+    }
+}
+
+/// Protocol version 10, epoch 1: the two pools and their stake. `extra` sets up the
+/// silent pool's reward accounts.
+fn silent_pool_chain(extra: Vec<Certificate>) -> Chain {
+    let mut c = Chain::new(10);
+    let mut certs = vec![
+        pool(pool_a()),
+        register(key(0x0A)),
+        delegate(key(0x0A), pool_a()),
+        pool_paying(silent_pool(), &first_account()),
+        register(key(0x0C)),
+        delegate(key(0x0C), silent_pool()),
+    ];
+    certs.extend(extra);
+    c.block(
+        EPOCH_LENGTH + 10,
+        Tx {
+            outputs: vec![
+                staked(key(0x0A), 1_000_000 * ADA),
+                staked(key(0x0C), 2_000_000 * ADA),
+            ],
+            certs,
+            ..Default::default()
+        },
+    );
+    c
+}
+
+impl Chain {
+    /// Apply `certs` in the running epoch.
+    fn certify(&mut self, certs: Vec<Certificate>) {
+        let slot = self.next_slot();
+        self.block(
+            slot,
+            Tx {
+                certs,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Submit a change of the block body size to `size`; pool A and the committee vote Yes.
+    /// The return account is not registered, so the deposit counts nowhere.
+    fn propose_and_vote(&mut self, prev: Option<&GovActionId>, size: u64) -> GovActionId {
+        let action = GovAction::ParameterChange {
+            prev_action_id: prev.cloned(),
+            protocol_param_update: Box::new(ProtocolParamUpdate {
+                max_block_body_size: Some(size),
+                ..Default::default()
+            }),
+            policy_hash: None,
+        };
+        let slot = self.next_slot();
+        let transaction_id = self.block(
+            slot,
+            Tx {
+                proposals: vec![proposal(action, &ret())],
+                ..Default::default()
+            },
+        );
+        let id = GovActionId {
+            transaction_id,
+            action_index: 0,
+        };
+        let committee = Voter::ConstitutionalCommittee(key(0xC1));
+        let slot = self.next_slot();
+        self.block(
+            slot,
+            Tx {
+                votes: vec![
+                    (spo(pool_a()), id.clone(), Vote::Yes),
+                    (committee, id.clone(), Vote::Yes),
+                ],
+                ..Default::default()
+            },
+        );
+        id
+    }
+
+    fn next_slot(&self) -> u64 {
+        self.ledger.tip.point.slot().expect("a block was applied").0 + 1
+    }
+
+    /// Is `id` in the plan frozen at the last boundary?
+    fn planned(&self, id: &GovActionId) -> bool {
+        let plan = self.ledger.gov.governance.ratify_plan().unwrap();
+        plan.enacted.contains(id)
+    }
+
+    fn body_size(&self) -> u64 {
+        self.ledger.epochs.protocol_params.max_block_body_size
+    }
+
+    /// The frozen distribution holds the silent pool's stake: only its default vote can
+    /// make the difference.
+    fn assert_silent_stake_counts(&self) {
+        let d = self.frozen();
+        assert_eq!(d.individual.get(&silent_pool()), Some(&(2_000_000 * ADA)));
+        assert_eq!(d.total, 3_000_000 * ADA);
+    }
+}
+
+/// A re-registration waits in `psFutureStakePoolParams` (`Shelley/Rules/Pool.hs` L303-304)
+/// until POOLREAP activates it (`Shelley/Rules/PoolReap.hs` L151-167), before the freeze.
+/// The pool moves to another reward account in epoch 2: the boundary 2->3 applies what the
+/// old account decided, 3->4 what the new one did.
+#[test]
+fn a_new_reward_account_decides_the_silence_one_boundary_later() {
+    // From an account whose default is No to one that abstains.
+    let mut c = silent_pool_chain(vec![
+        register(first_account()),
+        register(second_account()),
+        abstain_by_default(second_account()),
+    ]);
+    let id = c.propose_and_vote(None, 80_000);
+    c.enter(2);
+    c.assert_silent_stake_counts();
+    assert!(!c.planned(&id), "frozen at 1->2 with the old account");
+    c.certify(vec![pool_paying(silent_pool(), &second_account())]);
+    c.enter(3);
+    assert_ne!(c.body_size(), 80_000, "2->3 applies the old account's No");
+    c.assert_silent_stake_counts();
+    assert!(c.planned(&id), "frozen at 2->3 with the new account");
+    c.enter(4);
+    assert_eq!(c.body_size(), 80_000, "3->4 applies the new one's Abstain");
+
+    // The other way round, with a second action for the later boundary.
+    let mut c = silent_pool_chain(vec![
+        register(first_account()),
+        abstain_by_default(first_account()),
+        register(second_account()),
+    ]);
+    let first = c.propose_and_vote(None, 80_000);
+    c.enter(2);
+    c.assert_silent_stake_counts();
+    assert!(c.planned(&first), "frozen at 1->2 with the old account");
+    c.certify(vec![pool_paying(silent_pool(), &second_account())]);
+    let second = c.propose_and_vote(Some(&first), 81_000);
+    c.enter(3);
+    assert_eq!(c.body_size(), 80_000, "2->3 applies the old one's Abstain");
+    c.assert_silent_stake_counts();
+    assert!(!c.planned(&second), "frozen at 2->3 with the new account");
+    // Nothing but the new account's default holds the second action back.
+    c.certify(vec![abstain_by_default(second_account())]);
+    c.enter(4);
+    assert_eq!(c.body_size(), 80_000, "3->4 applies the new account's No");
+    assert!(c.planned(&second), "frozen at 3->4 after it delegated");
+    c.enter(5);
+    assert_eq!(c.body_size(), 81_000);
+}
+
+/// SNAP counts the pool's stake before POOLREAP takes the pool out of `psStakePools`
+/// (`Conway/Rules/Epoch.hs` L290, L293, L297; `Shelley/Rules/PoolReap.hs` L223), and the
+/// pulser holds the pools after it. So the stake of a pool reaped at the freezing boundary
+/// is in the distribution, `Map.lookup poolId stakePools` is `Nothing`, and its silence is
+/// a No although its reward account still abstains.
+#[test]
+fn the_silence_of_a_pool_reaped_at_the_freezing_boundary_is_a_no() {
+    for retires in [false, true] {
+        let mut c = silent_pool_chain(vec![
+            register(first_account()),
+            abstain_by_default(first_account()),
+        ]);
+        let id = c.propose_and_vote(None, 80_000);
+        if retires {
+            c.certify(vec![Certificate::PoolRetirement {
+                pool_hash: silent_pool(),
+                epoch: 2,
+            }]);
+        }
+        c.enter(2);
+        let registered = c.ledger.certs.pool_params.contains_key(&silent_pool());
+        assert_eq!(registered, !retires);
+        assert_eq!(
+            c.ledger
+                .gov
+                .governance
+                .vote_delegations
+                .get(&first_account().to_typed_hash32()),
+            Some(&DRep::Abstain),
+            "the reward account abstains in both cases"
+        );
+        c.assert_silent_stake_counts();
+        assert_eq!(c.planned(&id), !retires, "frozen at 1->2");
+        c.enter(3);
+        assert_eq!(c.body_size() == 80_000, !retires, "applied at 2->3");
+        if retires {
+            // The next mark has no stake for it, and pool A alone passes the action.
+            assert_eq!(c.frozen().total, 1_000_000 * ADA);
+            assert!(c.planned(&id), "frozen at 2->3");
+            c.enter(4);
+            assert_eq!(c.body_size(), 80_000, "applied at 3->4");
+        }
+    }
+}
+
+/// `ConwayUnRegCert` removes the account state and the DRep delegation in it
+/// (`Conway/Rules/Deleg.hs` L243-244, `Conway/State/Account.hs` L335-338). An account
+/// unregistered in epoch 2 still abstains at 2->3, whose decision was frozen before; from
+/// then on the pool's silence is a No. Registering it again does not bring the delegation
+/// back.
+#[test]
+fn an_unregistered_reward_account_makes_the_silence_a_no_from_the_next_freeze() {
+    let mut c = silent_pool_chain(vec![
+        register(first_account()),
+        abstain_by_default(first_account()),
+    ]);
+    let first = c.propose_and_vote(None, 80_000);
+    c.enter(2);
+    c.assert_silent_stake_counts();
+    assert!(c.planned(&first), "frozen at 1->2 with the account");
+    c.certify(vec![deregister(first_account())]);
+    let second = c.propose_and_vote(Some(&first), 81_000);
+    c.enter(3);
+    assert_eq!(c.body_size(), 80_000, "2->3 applies the frozen Abstain");
+    c.assert_silent_stake_counts();
+    assert!(!c.planned(&second), "frozen at 2->3 without the account");
+    c.certify(vec![register(first_account())]);
+    c.enter(4);
+    assert_eq!(c.body_size(), 80_000, "3->4 applies the No");
+    assert!(!c.planned(&second), "registered again, but not delegated");
+    // Nothing but the missing delegation holds the second action back.
+    c.certify(vec![abstain_by_default(first_account())]);
+    c.enter(5);
+    assert_eq!(c.body_size(), 80_000, "4->5 applies the No");
+    assert!(c.planned(&second), "frozen at 4->5 after it delegated");
+    c.enter(6);
+    assert_eq!(c.body_size(), 81_000);
+}
+
 // ── Which accounts count ────────────────────────────────────────────────────
 
 /// `stakePool <- accountState ^. stakePoolDelegationAccountStateL` is `Nothing`:
