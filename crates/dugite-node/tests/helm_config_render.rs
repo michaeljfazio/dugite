@@ -522,6 +522,34 @@ fn the_metrics_server_listens_where_the_probes_reach_it() {
     }
 }
 
+/// The init container runs at every start of the pod. It must not import over a database that is
+/// there, and its download belongs on the volume of the database.
+#[test]
+fn the_import_skips_a_database_with_blocks_and_downloads_to_its_volume() {
+    let deployment = |network: &str, sets: &[&str]| {
+        let text = helm(network, sets, Some("templates/deployment.yaml"))?.unwrap();
+        // Without the comments.
+        let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+        let words = lines.flat_map(str::split_whitespace);
+        Some(words.collect::<Vec<_>>().join(" "))
+    };
+    let Some(default) = deployment("preview", &[]) else {
+        return;
+    };
+    let import = "args: - mithril-import - --network-magic - \"2\" - --database-path - /data/db \
+                  - --temp-dir - /data/db/mithril-tmp - --skip-if-present - --include-ancillary \
+                  volumeMounts: - name: data mountPath: /data/db ";
+    assert!(default.contains(import), "{default}");
+    let off = deployment("preview", &["mithril.enabled=false"]).unwrap();
+    assert!(!off.contains("mithril"), "{off}");
+    // Another network, without the ledger state.
+    let mainnet = deployment("mainnet", &["mithril.includeAncillary=false"]).unwrap();
+    let import = import
+        .replace("\"2\"", "\"764824073\"")
+        .replace("--include-ancillary", "--no-include-ancillary");
+    assert!(mainnet.contains(&import), "{mainnet}");
+}
+
 /// The opt-out works on a developer machine and is refused under CI.
 #[test]
 fn the_skip_opt_out_is_refused_under_ci() {

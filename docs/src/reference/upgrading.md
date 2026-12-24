@@ -436,6 +436,20 @@ limits ledger snapshots during a bulk sync is `SnapshotMinIntervalBulkSync` unde
 `LowLevelGenesisOptions` in the node configuration (seconds, default 1800). The Helm
 chart, the compose files and the scripts of this repository never passed them.
 
+**Helm: use the chart of this release, or set `mithril.enabled: false` now.** Up to v2.8.0
+the chart imports a Mithril snapshot at every start of the pod: it downloads the chain again
+and replaces the database, although its documentation said otherwise. The chart of this
+release imports only if there are no blocks on the volume, so the first `helm upgrade` to it
+keeps your database and the node replays it, as described above. Two cases need you:
+
+- *You want a new import instead of the replay:* delete the volume claim before the upgrade,
+  with the Deployment scaled to 0.
+- *The old init container was interrupted during its last import:* the volume can hold a part
+  of the blocks, and nothing marks it. Delete the claim here too.
+
+An `image.tag` of v2.8.0 or older does not work with the new chart unless you set
+`mithril.enabled: false`. See [Mithril import](../running/kubernetes.md#mithril-import).
+
 **Give the node 300 seconds to stop, wherever it is supervised:** `TimeoutStopSec=300` in
 systemd, `terminationGracePeriodSeconds: 300` in Kubernetes, `--stop-timeout 300` for
 `docker run`, `stop_grace_period: 300s` in Compose. Docker and Compose kill it after 10

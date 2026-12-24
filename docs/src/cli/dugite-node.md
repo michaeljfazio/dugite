@@ -153,6 +153,7 @@ dugite-node mithril-import [OPTIONS]
 | `--network-magic` | `764824073` | Network magic value |
 | `--database-path` | `db` | Path to the database directory |
 | `--temp-dir` | system temp | Folder for the download and the unpacked files. Use one on the disk of the database: see [Disk Space Requirements](../running/mithril.md#disk-space-requirements) |
+| `--skip-if-present` | `false` | End successfully, without a download, if the database has blocks already. See [Skipping an import](../running/mithril.md#skipping-an-import) |
 | `--mithril-genesis-vkey` | | Override the Mithril genesis verification key (JSON hex-encoded Ed25519 verification key string), for private networks |
 | `--skip-certificate-verification` | `false` | Skip Mithril STM certificate chain verification (UNSAFE — testing only) |
 | `--allow-stale-pparams` | `false` | Continue the import even if the ancillary archive can't be downloaded, falling back to genesis-default protocol parameters at the imported tip. Not recommended for production |
@@ -196,6 +197,6 @@ The import process:
 2. Verifies the snapshot digest (SHA256)
 3. Extracts and parses immutable chunk files
 4. Imports blocks into ChainDB with CRC32 verification
-5. Supports resume — skips blocks already in the database
+5. Replaces the database in `--database-path`, unless `--skip-if-present` is given and it has blocks
 
 On preview testnet, importing ~4M blocks takes approximately 2 minutes.

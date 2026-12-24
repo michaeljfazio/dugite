@@ -273,3 +273,31 @@ async fn an_unmarked_database_that_does_not_tell_gets_no_marker() {
     drop(start().expect("it starts"));
     assert_eq!(std::fs::read_to_string(&marker).expect("marker"), "42");
 }
+
+/// An import that was interrupted while it replaced the database leaves blocks and a ledger that
+/// may not belong together. The start is refused before anything is opened, whatever is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_with_an_interrupted_import_is_refused_before_it_is_opened() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("shelley-genesis.json"),
+        genesis_json(86_400, 432),
+    )
+    .expect("write genesis");
+    let db = dir.path().join("db");
+    std::fs::create_dir(&db).expect("create db");
+    dugite_storage::import_marker::begin(&db).expect("mark");
+    let start =
+        || try_build_node_for_magic(dir.path(), dugite_storage::StorageConfig::default(), 2);
+
+    let err = format!("{:#}", start().err().expect("refused"));
+    assert!(
+        err.contains("has not ended") && err.contains("`dugite-node mithril-import` again"),
+        "{err}"
+    );
+    let left = std::fs::read_dir(&db).expect("read").count();
+    assert_eq!(left, 1, "nothing was opened or written");
+
+    dugite_storage::import_marker::finish(&db, &[]).expect("unmark");
+    start().expect("control: without the mark it starts");
+}
