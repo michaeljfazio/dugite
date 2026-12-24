@@ -11,23 +11,40 @@
 //!
 //! Not as there yet: a connection that we opened and the peer uses too counts there as
 //! well (`DuplexState`), and if that exceeds the limit, connections are pruned.
+//!
+//! dugite only: one address can hold no more than `MaxInboundPerIp` of the places.
+//! cardano-node has no such limit, and there one address can take them all.
 
+use std::collections::hash_map::{Entry, HashMap};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dugite_network::accept::limit_key;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::config::AcceptedConnectionsLimit;
 
-/// The number of inbound connections.
+/// The inbound connections that are open.
 #[derive(Clone, Debug)]
-pub struct InboundConnections(Arc<watch::Sender<usize>>);
+pub struct InboundConnections(Arc<Counts>);
+
+#[derive(Debug)]
+struct Counts {
+    all: watch::Sender<usize>,
+    /// By [`limit_key`]. No entry is 0, so there are no more than connections.
+    by_holder: Mutex<HashMap<IpAddr, usize>>,
+}
 
 /// One inbound connection, counted until this is dropped.
 #[derive(Debug)]
-pub struct InboundSlot(InboundConnections);
+pub struct InboundSlot {
+    inbound: InboundConnections,
+    holder: IpAddr,
+}
 
 /// `RateLimitDelay`.
 #[derive(Debug, PartialEq)]
@@ -59,27 +76,41 @@ fn max_delay(limit: &AcceptedConnectionsLimit) -> Duration {
 
 impl Default for InboundConnections {
     fn default() -> Self {
-        Self(Arc::new(watch::Sender::new(0)))
+        Self(Arc::new(Counts {
+            all: watch::Sender::new(0),
+            by_holder: Mutex::default(),
+        }))
     }
 }
 
 impl InboundConnections {
-    /// Count a connection that has just been accepted.
-    pub fn slot(&self) -> InboundSlot {
-        self.0.send_modify(|n| *n += 1);
-        InboundSlot(self.clone())
+    /// Count a connection from `ip` that has just been accepted.
+    pub fn slot(&self, ip: IpAddr) -> InboundSlot {
+        let holder = limit_key(ip);
+        *self.0.by_holder.lock().entry(holder).or_default() += 1;
+        self.0.all.send_modify(|n| *n += 1);
+        InboundSlot {
+            inbound: self.clone(),
+            holder,
+        }
+    }
+
+    /// How many connections `ip` holds.
+    pub fn held_by(&self, ip: IpAddr) -> usize {
+        let by_holder = self.0.by_holder.lock();
+        by_holder.get(&limit_key(ip)).copied().unwrap_or(0)
     }
 
     /// How many count now.
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        *self.0.borrow()
+        *self.0.all.borrow()
     }
 
     /// Returns when the next connection may be accepted (`runConnectionRateLimits`,
     /// L113-150).
     pub async fn before_accept(&self, limit: &AcceptedConnectionsLimit) {
-        let mut count = self.0.subscribe();
+        let mut count = self.0.all.subscribe();
         let connections = *count.borrow_and_update();
         match decide(connections, limit) {
             Decision::Accept => {}
@@ -115,7 +146,14 @@ impl InboundConnections {
 
 impl Drop for InboundSlot {
     fn drop(&mut self) {
-        self.0 .0.send_modify(|n| *n -= 1);
+        let counts = &self.inbound.0;
+        if let Entry::Occupied(mut held) = counts.by_holder.lock().entry(self.holder) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+        counts.all.send_modify(|n| *n -= 1);
     }
 }
 
@@ -155,6 +193,44 @@ mod tests {
         }
     }
 
+    const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+
+    /// Each address holds its own, and gives back what it holds.
+    #[test]
+    fn places_are_counted_by_address() {
+        let inbound = InboundConnections::default();
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let mut slots = vec![inbound.slot(PEER), inbound.slot(PEER)];
+        let other = inbound.slot(ip("192.0.2.2"));
+        assert_eq!(inbound.held_by(PEER), 2);
+        assert_eq!(
+            inbound.held_by(ip("::ffff:192.0.2.1")),
+            2,
+            "the same address"
+        );
+        assert_eq!(inbound.held_by(ip("192.0.2.2")), 1);
+        assert_eq!(inbound.held_by(ip("::ffff:192.0.2.3")), 0);
+        slots.pop();
+        assert_eq!(inbound.held_by(PEER), 1);
+        drop((slots, other));
+        assert_eq!(inbound.held_by(PEER), 0);
+        assert!(
+            inbound.0.by_holder.lock().is_empty(),
+            "nothing is left behind"
+        );
+        assert_eq!(inbound.count(), 0);
+    }
+
+    /// A host with an IPv6 /64 has 2^64 addresses.
+    #[test]
+    fn an_ipv6_network_of_64_bits_is_one_holder() {
+        let inbound = InboundConnections::default();
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let _slots = ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"].map(|a| inbound.slot(ip(a)));
+        assert_eq!(inbound.held_by(ip("2001:db8:1:2:3:4:5:6")), 2);
+        assert_eq!(inbound.held_by(ip("2001:db8:1:3::1")), 0);
+    }
+
     /// How long the next accept waits, with nothing else happening.
     async fn waits(inbound: &InboundConnections, limit: &AcceptedConnectionsLimit) -> Duration {
         let start = Instant::now();
@@ -165,9 +241,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn open_connections_delay_the_next_accept() {
         let inbound = InboundConnections::default();
-        let mut slots: Vec<_> = (0..383).map(|_| inbound.slot()).collect();
+        let mut slots: Vec<_> = (0..383).map(|_| inbound.slot(PEER)).collect();
         assert_eq!(waits(&inbound, &LIMIT).await, Duration::ZERO);
-        slots.extend((383..448).map(|_| inbound.slot()));
+        slots.extend((383..448).map(|_| inbound.slot(PEER)));
         let waited = waits(&inbound, &LIMIT).await;
         assert!(
             waited >= Duration::from_millis(2500) && waited < Duration::from_millis(2510),
@@ -181,7 +257,7 @@ mod tests {
     async fn at_the_hard_limit_the_accept_waits_for_an_end_and_at_least_the_delay() {
         let inbound = InboundConnections::default();
         for (ends_after, expected) in [(60, 60), (1, 5)] {
-            let mut slots: Vec<_> = (0..512).map(|_| inbound.slot()).collect();
+            let mut slots: Vec<_> = (0..512).map(|_| inbound.slot(PEER)).collect();
             let waiting = tokio::spawn({
                 let inbound = inbound.clone();
                 async move { waits(&inbound, &LIMIT).await }

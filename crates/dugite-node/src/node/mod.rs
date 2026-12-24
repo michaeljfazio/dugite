@@ -6506,16 +6506,14 @@ impl Node {
             // their end, and is applied before each accept (see `crate::accept_limit`).
             let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
             let n2n_inbound = crate::accept_limit::InboundConnections::default();
-            // Per-IP concurrent-connection limit, now driven by the
-            // `PerIpRateLimitN2n` config field (default 5, matching Haskell
-            // maxAcceptedConnectionsPerHost) instead of a hardcoded constant.
+            // How many of them one address may hold; 0 is no limit.
+            let n2n_max_per_ip = self.config.max_inbound_per_ip;
+            // How many it may open in a minute; 0 is no limit.
             let n2n_per_ip_limit: usize = self.config.per_ip_rate_limit_n2n;
 
             // Shared ConnectionManager for per-IP rate limiting.
             let n2n_conn_mgr = std::sync::Arc::new(dugite_network::ConnectionManager::new(
                 dugite_network::ConnectionManagerConfig {
-                    // The global limit is not kept here.
-                    max_inbound: usize::MAX,
                     max_outbound: 20,
                     per_ip_rate_limit: n2n_per_ip_limit,
                     network_magic: n2n_network_magic,
@@ -6529,8 +6527,6 @@ impl Node {
             tasks.spawn("node-to-node server", &shutdown_rx, async move {
                 let mut shutdown = n2n_shutdown_rx;
                 let mut accept_failures = dugite_network::accept::AcceptFailures::new("N2N");
-                // Per-IP rate limiting (G1 sliding-window + A-002 concurrent-count)
-                // is enforced via the shared ConnectionManager (n2n_conn_mgr).
                 loop {
                     tokio::select! {
                         accept_result = async {
@@ -6539,6 +6535,7 @@ impl Node {
                         } => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
+                                    let ip = peer_addr.ip().to_canonical();
                                     // G1 (#547): per-IP sliding-window rate limit
                                     // (catches tight reconnect loops). 60-second window.
                                     //
@@ -6555,12 +6552,26 @@ impl Node {
                                     // cardano-bp out of the chain. The window still
                                     // applies to every IP the operator has not declared,
                                     // which is where the DoS concern actually lives.
+                                    // The same goes for how many an address may hold.
                                     let is_local_root = pm_for_accept
                                         .read()
                                         .await
-                                        .is_static_topology_ip(peer_addr.ip());
+                                        .is_static_topology_ip(ip);
                                     if !is_local_root
-                                        && !n2n_conn_mgr.check_and_record_inbound_ip(peer_addr.ip()).await {
+                                        && n2n_max_per_ip != 0
+                                        && n2n_inbound.held_by(ip) >= n2n_max_per_ip
+                                    {
+                                        debug!(
+                                            %peer_addr,
+                                            limit = n2n_max_per_ip,
+                                            "N2N inbound rejected: the address holds as many \
+                                             connections as one may"
+                                        );
+                                        drop(stream);
+                                        continue;
+                                    }
+                                    if !is_local_root
+                                        && !n2n_conn_mgr.check_and_record_inbound_ip(ip).await {
                                         debug!(
                                             %peer_addr,
                                             "N2N inbound rejected: per-IP sliding-window rate limit exceeded"
@@ -6569,27 +6580,8 @@ impl Node {
                                         continue;
                                     }
 
-                                    // A-002 (#541): the per-IP concurrent count.
-                                    match n2n_conn_mgr.accept_inbound(peer_addr).await {
-                                        Ok(()) => {}
-                                        Err(dugite_network::ConnectionError::RateLimited(_)) => {
-                                            debug!(
-                                                %peer_addr,
-                                                per_ip_limit = n2n_per_ip_limit,
-                                                "N2N inbound rejected: per-IP concurrent limit"
-                                            );
-                                            drop(stream);
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            debug!(%peer_addr, error = %e, "N2N inbound rejected by connection manager");
-                                            drop(stream);
-                                            continue;
-                                        }
-                                    }
-
                                     // Counts from here to the end of the connection.
-                                    let slot = n2n_inbound.slot();
+                                    let slot = n2n_inbound.slot(ip);
 
                                     // A-007 (security audit 2026-05-19): downgrade to debug.
                                     // One INFO log per TCP SYN at 100 conn/s = ~50 KB/s of
@@ -6604,7 +6596,6 @@ impl Node {
                                     let magic = n2n_network_magic;
                                     let ps = n2n_peer_sharing;
                                     let tx = n2n_inbound_tx.clone();
-                                    let cm = n2n_conn_mgr.clone();
                                     #[cfg(test)]
                                     let panics = panic_for_test.clone();
 
@@ -6633,7 +6624,7 @@ impl Node {
                                                     let _ =
                                                         tx.send(Ok((peer_addr, conn, rtt_ms))).await;
                                                 }
-                                                // Answered and closed.
+                                                // Answered and closed; its slot is free.
                                                 Ok(Err(PeerConnectionError::Queried(_))) => {}
                                                 Ok(Err(e)) => {
                                                     let _ = tx
@@ -6654,8 +6645,6 @@ impl Node {
                                         let _ = std::panic::AssertUnwindSafe(handshake)
                                             .catch_unwind()
                                             .await;
-                                        // Decrement per-IP counter on task exit.
-                                        cm.remove_connection(&peer_addr).await;
                                     });
                                 }
                                 Err(e) => accept_failures.note(&e),

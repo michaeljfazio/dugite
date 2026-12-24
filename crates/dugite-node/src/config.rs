@@ -717,17 +717,20 @@ pub struct NodeConfig {
     pub chain_sync_idle_timeout: Option<f64>,
 
     // ── Inbound rate limiting (G1) ─────────────────────────────────────
-    /// Maximum N2N inbound connections per source IP within a 60-second window.
+    /// How many inbound N2N connections one address may open within 60 seconds.
     ///
-    /// Set to 0 to disable per-IP rate limiting entirely (not recommended).
-    /// Default: 5 — matches Haskell ouroboros-network `InboundGovernor`
-    /// `connectionRateLimit`.  Prevents a single source IP from exhausting all
-    /// inbound connection slots with stalled half-open connections.
-    ///
-    /// Wired into the N2N accept loop as the per-IP concurrent-connection limit
-    /// (the `ConnectionManager` `per_ip_rate_limit`).
+    /// 0 is no limit. Addresses of local roots are exempt. cardano-node has no
+    /// such limit.
     #[serde(default = "default_per_ip_rate_limit_n2n")]
     pub per_ip_rate_limit_n2n: usize,
+
+    /// How many inbound N2N connections one IPv4 address, or one IPv6 /64, may
+    /// hold at the same time.
+    ///
+    /// 0 is no limit. Addresses of local roots are exempt. cardano-node has no
+    /// such limit.
+    #[serde(default = "default_max_inbound_per_ip")]
+    pub max_inbound_per_ip: usize,
 
     /// Maximum concurrent N2C (Unix socket) connections.
     ///
@@ -1089,10 +1092,14 @@ fn default_requires_network_magic() -> String {
 }
 
 /// Default N2N per-IP rate limit: 5 connections per 60-second window.
-///
-/// Matches Haskell ouroboros-network's `InboundGovernor` `connectionRateLimit`.
 fn default_per_ip_rate_limit_n2n() -> usize {
     5
+}
+
+/// A sixteenth of the default hard limit of 512: room for many nodes behind one
+/// address (NAT), and no address can take more than a small part of the places.
+fn default_max_inbound_per_ip() -> usize {
+    32
 }
 
 /// Default maximum concurrent N2C connections (G3).
@@ -1687,6 +1694,7 @@ impl Default for NodeConfig {
             egress_poll_interval: default_egress_poll_interval(),
             chain_sync_idle_timeout: None,
             per_ip_rate_limit_n2n: default_per_ip_rate_limit_n2n(),
+            max_inbound_per_ip: default_max_inbound_per_ip(),
             max_n2c_connections: default_max_n2c_connections(),
             blockfetch_max_range: None,
             allow_non_public_ledger_peers: false,

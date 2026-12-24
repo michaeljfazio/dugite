@@ -47,7 +47,7 @@ impl LogLimit {
 
 /// What a limit on the connections from one address counts by. With IPv6 it is the /64:
 /// a host usually has a whole one, and could take a new address for each connection.
-/// Not for the limits on peers, which count as cardano-node does.
+/// Not for the limit on all peers, which counts as cardano-node does.
 pub fn limit_key(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(v6) if !v6.is_loopback() => {

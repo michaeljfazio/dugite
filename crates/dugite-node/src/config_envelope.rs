@@ -283,6 +283,7 @@ pub const DUGITE_EXTENSION_KEYS: &[&str] = &[
     "ChurnIntervalNormalSecs",
     "ChurnIntervalSyncSecs",
     "PerIpRateLimitN2n",
+    "MaxInboundPerIp",
     "MaxN2cConnections",
     "BlockFetchMaxRange",
     "AllowNonPublicLedgerPeers",

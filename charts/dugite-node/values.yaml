@@ -42,6 +42,14 @@ network:
   # -- Peer sharing — set to `true` (relay default), `false` (BP default),
   # or null (auto: enabled for relays, disabled when producer keys present).
   peerSharing: null
+  # -- Limits per peer address (dugite only): how many inbound connections one address may
+  # hold (`MaxInboundPerIp`) and open in a minute (`PerIpRateLimitN2n`). 0 is no limit.
+  # null = the node's defaults, 32 and 5. With service.type LoadBalancer or NodePort,
+  # null = 0 unless service.externalTrafficPolicy is Local: otherwise the node sees the
+  # addresses of the cluster's nodes and not those of the peers. Set both to 0 as well if
+  # peers come through a proxy or an ingress.
+  maxInboundPerIp: null
+  perIpRateLimitN2n: null
   # -- Peer target counts. null = not written to the config, so the node's cardano-node
   # 11.2.4 defaults apply (defaultDeadlineTargets for the node's role: a producer's root and
   # known targets are 100/100, a relay's 60/150). A value set here overrides them.
@@ -253,6 +261,10 @@ networkPolicy:
 # -- Service configuration
 service:
   type: ClusterIP
+  # -- externalTrafficPolicy of a LoadBalancer or NodePort Service: "" (Kubernetes'
+  # default, Cluster), Cluster, or Local. Local keeps the addresses of the peers, but only
+  # the cluster node on which the pod runs answers.
+  externalTrafficPolicy: ""
   # -- Annotations for the service
   annotations: {}
 

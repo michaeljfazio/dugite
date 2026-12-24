@@ -95,7 +95,7 @@ pub(super) fn assert_reply(reply: std::io::Result<Vec<u8>>, expected: &[u8]) {
 }
 
 /// Whether the connection is still open after `time`.
-async fn open_after<S: AsyncRead + Unpin>(stream: &mut S, time: Duration) -> bool {
+pub(super) async fn open_after<S: AsyncRead + Unpin>(stream: &mut S, time: Duration) -> bool {
     tokio::time::timeout(time, stream.read(&mut [0]))
         .await
         .is_err()
