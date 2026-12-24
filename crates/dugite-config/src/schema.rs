@@ -734,11 +734,11 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         default: "InitiatorAndResponder",
         description: "Controls inbound connection acceptance. 'InitiatorAndResponder' \
                       (default) opens a listening port and accepts inbound N2N connections — \
-                      the correct mode for relay nodes. 'InitiatorOnly' makes only outbound \
-                      connections, suitable for block producers behind a firewall.",
-        tuning_hint: "Use 'InitiatorAndResponder' for relays and public-facing nodes. \
-                      Use 'InitiatorOnly' for block producers that should never accept \
-                      unsolicited inbound connections.",
+                      the correct mode for relays and block producers. 'InitiatorOnly' makes \
+                      only outbound connections, for a node that only follows the chain.",
+        tuning_hint: "Use 'InitiatorAndResponder' for relays and block producers. \
+                      Never use 'InitiatorOnly' for a block producer: relays cannot fetch \
+                      its blocks. Protect it with a firewall that lets in only its relays.",
         reloadability: Reloadability::Restart,
     },
     ParamDef {

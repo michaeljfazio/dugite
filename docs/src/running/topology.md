@@ -110,6 +110,9 @@ Peers the node should always maintain connections with. Typically used for:
 | `behindFirewall` | boolean | `false` | If `true`, the node waits for inbound connections from these peers instead of connecting outbound |
 | `diffusionMode` | string | `"InitiatorAndResponder"` | Per-group diffusion mode. `"InitiatorOnly"` for unidirectional connections |
 
+Over an `InitiatorOnly` connection these peers cannot fetch blocks from this node. A block
+producer must not set it for its relays.
+
 Dugite's peer governor drives root-peer connectivity from these per-group
 valencies, not from the aggregate `TargetNumberOfRootPeers` config field — so
 `hotValency` / `warmValency` are the levers that actually change behaviour here.

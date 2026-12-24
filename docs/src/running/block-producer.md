@@ -192,6 +192,9 @@ Key points:
 - **No public roots** — No connections to unknown peers.
 - **Ledger peers disabled** — `useLedgerAfterSlot: -1` disables ledger-based peer discovery.
 - **Only local roots** — All connections are to your own relay nodes.
+- **`DiffusionMode` stays `InitiatorAndResponder`**, the default. Relays fetch blocks from the producer. With `InitiatorOnly` they cannot: the producer follows the chain and forges, but its blocks do not reach the network. The node then logs `relays cannot fetch the blocks it forges` when it starts. Keep strangers out with a firewall instead, which lets only your relays connect to the N2N port.
+- **Each relay lists the producer** as a local root too, with an address and port at which the relay can reach it; see [Relay Topology](./relay.md#relay-topology).
+- **Peer sharing is off** by default on a node with forging keys. Leave it off.
 
 ## Leader Schedule
 

@@ -239,8 +239,8 @@ Dugite implements the full Ouroboros P2P peer selection governor, enabled by def
 
 The `DiffusionMode` config field controls how the node participates in the network:
 
-- **`InitiatorAndResponder`** (default) — Full relay mode. The node opens a listening port and accepts inbound N2N connections from other peers, in addition to making outbound connections. This is the correct mode for relay nodes.
-- **`InitiatorOnly`** — Block producer mode. The node only makes outbound connections to its configured relays and never opens a listening port. This prevents direct internet exposure of block producers.
+- **`InitiatorAndResponder`** (default) — The node opens a listening port and accepts inbound N2N connections from other peers, in addition to making outbound connections. This is the correct mode for relays and for block producers.
+- **`InitiatorOnly`** — The node only makes outbound connections and never opens a listening port. This is for a node that only follows the chain, such as one behind a wallet. **Do not use it for a block producer.** Blocks are pulled: a relay fetches them from the producer as a client, and a node in this mode tells its peers that they cannot do that. cardano-node then never fetches from it. See [how to protect a block producer](../running/block-producer.md#block-producer-topology) instead.
 
 ### Peer Sharing
 
@@ -390,7 +390,7 @@ The P2P subsystem exports the following metrics:
 
 | Metric | Description |
 |--------|-------------|
-| `dugite_diffusion_mode` | Current diffusion mode (0=InitiatorOnly, 1=InitiatorAndResponder) |
+| `dugite_diffusion_mode` | Current diffusion mode (0=InitiatorAndResponder, 1=InitiatorOnly) |
 | `dugite_peer_sharing_enabled` | Whether peer sharing is active (gauge: 0 or 1) |
 | `dugite_peers_cold` | Number of cold (known, unconnected) peers |
 | `dugite_peers_warm` | Number of warm (established) peers |

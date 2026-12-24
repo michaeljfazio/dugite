@@ -377,8 +377,8 @@ ON_OFF_MAP = [
 ]
 
 DIFFUSION_MAP = [
-    {"options": {"0": {"color": "blue", "index": 0, "text": "Initiator"},
-                 "1": {"color": "green", "index": 1, "text": "InitiatorAndResponder"}},
+    {"options": {"0": {"color": "green", "index": 0, "text": "InitiatorAndResponder"},
+                 "1": {"color": "blue", "index": 1, "text": "InitiatorOnly"}},
      "type": "value"},
 ]
 
@@ -461,7 +461,8 @@ panels.append(stat(
     expr="dugite_diffusion_mode",
     w=4, h=3, mappings=DIFFUSION_MAP,
     color_mode="background",
-    desc="0 = Initiator-only (client), 1 = Initiator-and-Responder (relay/BP).",
+    desc="0 = InitiatorAndResponder (relays and block producers), "
+         "1 = InitiatorOnly (only follows the chain).",
 ))
 panels.append(stat(
     title="Peer Sharing",

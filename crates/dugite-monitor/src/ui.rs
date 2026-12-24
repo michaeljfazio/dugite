@@ -781,7 +781,7 @@ fn render_connections_panel(frame: &mut Frame, app: &App, theme: &Theme, area: R
     let conn_unidirectional = app.metrics.get_u64("dugite_conn_unidirectional");
 
     // P2P governor always runs (matching Haskell cardano-node). Show
-    // diffusion mode instead: InitiatorAndResponder (relay) vs InitiatorOnly (BP).
+    // diffusion mode instead: InitiatorAndResponder (the default) vs InitiatorOnly.
     let diffusion_initiator_only = app.metrics.get_u64("dugite_diffusion_mode") == 1;
     let p2p_color = theme.success;
     let p2p_label = if diffusion_initiator_only {

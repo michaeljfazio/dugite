@@ -235,6 +235,7 @@ impl ForgingReloader {
             self.slots_per_kes_period,
             self.max_kes_evolutions,
         );
+        warn_if_initiator_only(self.config.diffusion_mode);
         let (pool, opcert_seq, kes_period) = (
             credentials.pool_id,
             credentials.opcert_sequence,
@@ -297,6 +298,21 @@ fn reread_genesis_files(config: &NodeConfig, dir: &Path) -> Result<()> {
         genesis::ConwayGenesis::load_with_hash(p).map(drop)
     })?;
     super::load_configured_dijkstra_genesis(config, dir).map(drop)
+}
+
+/// Warn a block producer whose blocks no relay can fetch. Blocks are pulled, and with
+/// `InitiatorOnly` the node does not listen, and tells its peers that it serves nothing on
+/// the connections it opens. As a relay cardano-node 11.2.4 refuses to use such a connection
+/// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1710-1712, L1735-1736). It
+/// starts a producer in this mode without a word; so do we, but for this line.
+pub(crate) fn warn_if_initiator_only(mode: crate::config::DiffusionMode) {
+    if mode == crate::config::DiffusionMode::InitiatorOnly {
+        warn!(
+            "This node has forging keys, but DiffusionMode is InitiatorOnly: relays cannot \
+             fetch the blocks it forges. Set DiffusionMode to InitiatorAndResponder and \
+             restart the node; keep strangers out with a firewall that lets in only your relays"
+        );
+    }
 }
 
 /// Warn if the operational certificate is not usable at `tip_slot`, or soon will

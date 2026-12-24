@@ -186,6 +186,18 @@ peer either it is alone and does not catch up.** A relay whose block producer is
   `topology.bootstrapPeers: false`, since null stands for the release's list there. A
   SIGHUP applies a changed topology.
 
+**Check now that no block producer runs with `DiffusionMode` `InitiatorOnly`.** Our guides
+recommended it for producers by mistake: with this mode no relay fetches the producer's
+blocks, as with cardano-node. The producer goes on forging. You can recognise it by a warning
+for each forged block, `Forged block announced but NO peers are subscribed`, and by the metric
+`dugite_forge_announce_no_subscribers_total`, which grows with each of them. If its
+configuration file has `"DiffusionMode": "InitiatorOnly"`, or your Helm values set
+`network.diffusionMode` to it, change that. First let only your relays connect to its N2N
+port, with a firewall or the chart's NetworkPolicy, because the producer listens there
+afterwards. Then remove the line, restart the producer, and list it in each relay's
+`localRoots`. This release logs a warning when a node with forging keys
+starts in that mode.
+
 **Before you upgrade a block producer: check the VRF key file's permissions.** The node
 does not start if users other than the owner and the group have any permission on it
 (for example mode `0644`). Run `chmod 600 vrf.skey`; in your own Kubernetes manifests
