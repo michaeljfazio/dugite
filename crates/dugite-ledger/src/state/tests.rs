@@ -18510,9 +18510,9 @@ fn test_from_haskell_snapshot_live_preview_committee_issue_485() {
 // ────────────────────────────────────────────────────────────────────────────
 // Issue #668 — Mithril ancillary import backfills snapshot pool owners.
 //
-// cardano-node ≥ 11.0.1 uses the new `StakePoolSnapShot` wire layout that
-// OMITS owners/relays/metadata (they live in `psStakePools` per Haskell
-// ledger architecture).  Before the fix, `convert_stake_snapshot` propagated
+// cardano-node ≥ 11.0.1 uses the `StakePoolSnapShot` wire layout, which has the
+// owners that delegate to the pool (`spssSelfDelegatedOwners`), and neither
+// relays nor metadata.  Before the fix, `convert_stake_snapshot` propagated
 // empty owners into dugite's mark/set/go snapshots, which made the pledge
 // check at `compute_reward_update` fail for every pool — silently routing
 // ~99.9% of the reward pot to undistributed for the first three boundaries
@@ -18521,9 +18521,10 @@ fn test_from_haskell_snapshot_live_preview_committee_issue_485() {
 //
 // This test injects a Haskell ancillary state with a pool that:
 //   - has owners + relays + metadata populated in `pstate.stake_pools`
-//   - has owners = [] in `snapshots.{mark,set,go}.pool_params`
-// and asserts that after `from_haskell_snapshot` the snapshot pool_reg
-// owners list is backfilled from the live registration.
+//   - has its owners as `self_delegated_owners` in
+//     `snapshots.{mark,set,go}.pool_params`
+// and asserts that after `from_haskell_snapshot` the snapshot pool_reg has
+// them, and the relays and metadata of the live registration.
 // ────────────────────────────────────────────────────────────────────────────
 #[test]
 fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
@@ -18569,8 +18570,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         },
     );
 
-    // Snapshot pool_params: owners/relays/metadata OMITTED, matching the
-    // cardano-node ≥ 11.0.1 `StakePoolSnapShot` wire format.  Every snapshot
+    // Snapshot pool_params in the form of `StakePoolSnapShot`.  Every snapshot
     // gets the same stripped entry so we can verify the backfill applies to
     // mark / set / go uniformly.
     let stripped = || HaskellSnapShotPool {
@@ -18583,8 +18583,9 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         owners: vec![],
         relays: vec![],
         metadata: None,
-        self_delegated_owners: vec![],
-        num_delegators: None,
+        self_delegated_owners: vec![owner_a, owner_b],
+        self_delegated_owners_stake: Some(0),
+        num_delegators: Some(2),
     };
     hs.new_epoch_state
         .snapshots
@@ -18615,8 +18616,8 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
     assert!(live.metadata_url.is_some());
     assert_eq!(live.metadata_hash, Some(vec![0x48; 20]));
 
-    // The critical invariant: every snapshot's pool_reg.owners must be the
-    // SAME as the live registration.  This is what `compute_reward_update`
+    // The critical invariant: every snapshot's pool_reg.owners must be those
+    // the snapshot holds.  This is what `compute_reward_update`
     // reads when running the pledge check at boundary E → E+1, and is the
     // root cause of issue #668 when missing.
     for (name, snap) in [
@@ -18632,7 +18633,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         assert_eq!(
             snap_reg.owners,
             vec![owner_a, owner_b],
-            "{name}: owners must be backfilled from live psStakePools after Mithril ancillary import"
+            "{name}: owners must be those of the snapshot after Mithril ancillary import"
         );
         assert_eq!(
             snap_reg.relays.len(),
@@ -18644,6 +18645,260 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
             "{name}: metadata must be backfilled"
         );
         assert_eq!(snap_reg.metadata_hash, live.metadata_hash, "{name}");
+    }
+}
+
+/// A pool as the snapshots hold it, and the owners registered now.
+struct ImportedPool {
+    id: Hash28,
+    account: u8,
+    pledge: u64,
+    stake: Vec<(u8, u64)>,
+    owners_then: Vec<Hash28>,
+    /// `None`: the pool has retired since.
+    owners_now: Option<Vec<Hash28>>,
+}
+
+const ADA: u64 = 1_000_000;
+
+/// A state whose three snapshots hold `pools`, each with 10 blocks in the previous epoch.
+fn state_with_pools(
+    pools: &[ImportedPool],
+) -> dugite_serialization::haskell_snapshot::types::HaskellLedgerState {
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellSnapShot, HaskellSnapShotPool, HaskellStakePoolState,
+    };
+    let h = |b: u8| Hash28::from_bytes([b; 28]);
+    let account = |b: u8| [vec![0xe0], vec![b; 28]].concat();
+    let snapshot = || {
+        let mut snap = HaskellSnapShot {
+            stake: HashMap::new(),
+            delegations: HashMap::new(),
+            pool_params: HashMap::new(),
+        };
+        for p in pools {
+            for (cred, coin) in &p.stake {
+                snap.stake.insert((0, h(*cred)), *coin);
+                snap.delegations.insert((0, h(*cred)), p.id);
+            }
+            let owners_stake = p
+                .stake
+                .iter()
+                .filter(|(cred, _)| p.owners_then.contains(&h(*cred)))
+                .map(|(_, coin)| coin)
+                .sum();
+            snap.pool_params.insert(
+                p.id,
+                HaskellSnapShotPool {
+                    vrf_hash: Hash32::from_bytes([0x83; 32]),
+                    pledge: p.pledge,
+                    cost: 340 * ADA,
+                    margin_num: 1,
+                    margin_den: 20,
+                    reward_account: account(p.account),
+                    owners: vec![],
+                    relays: vec![],
+                    metadata: None,
+                    self_delegated_owners: p.owners_then.clone(),
+                    self_delegated_owners_stake: Some(owners_stake),
+                    num_delegators: Some(p.stake.len() as u64),
+                },
+            );
+        }
+        snap
+    };
+
+    let mut hs = gov_import::base_hs();
+    let nes = &mut hs.new_epoch_state;
+    nes.snapshots.mark = snapshot();
+    nes.snapshots.set = snapshot();
+    nes.snapshots.go = snapshot();
+    for p in pools {
+        nes.blocks_made_prev.insert(p.id, 10);
+        // What is registered now differs from the snapshot in every field.
+        if let Some(owners) = &p.owners_now {
+            nes.cert_state.pstate.stake_pools.insert(
+                p.id,
+                HaskellStakePoolState {
+                    vrf_hash: Hash32::from_bytes([0x84; 32]),
+                    pledge: 7,
+                    cost: 170 * ADA,
+                    margin_num: 1,
+                    margin_den: 2,
+                    reward_account: account(0xcc),
+                    owners: owners.clone(),
+                    relays: vec![],
+                    metadata: None,
+                    deposit: 500 * ADA,
+                },
+            );
+        }
+    }
+    hs
+}
+
+/// The rewards after an import are those of the owners the snapshot holds, whatever is registered
+/// now. They were worked out from `startStep`, `mkPoolRewardInfo`, `maxPool'` and
+/// `rewardOnePoolMember` of cardano-ledger 8af7a3a915 with exact fractions, outside dugite.
+#[test]
+fn rewards_after_an_import_use_the_owners_of_the_snapshot() {
+    let h = |b: u8| Hash28::from_bytes([b; 28]);
+    let pool = |id: u8, pledge, stake, owners_then, owners_now| ImportedPool {
+        id: h(id),
+        account: id + 0x10,
+        pledge,
+        stake,
+        owners_then,
+        owners_now,
+    };
+    let pools = [
+        // Retired, and its pledge was met.
+        pool(
+            0xa1,
+            100_000 * ADA,
+            vec![(0x11, 150_000 * ADA), (0x12, 9_850_000 * ADA)],
+            vec![h(0x11)],
+            None,
+        ),
+        // Retired and without a pledge: its owner is still no member.
+        pool(
+            0xa2,
+            0,
+            vec![(0x21, 150_000 * ADA), (0x22, 9_850_000 * ADA)],
+            vec![h(0x21)],
+            None,
+        ),
+        // The owners of the snapshot meet the pledge, that of now would not.
+        pool(
+            0xa3,
+            100_000 * ADA,
+            vec![
+                (0x31, 90_000 * ADA),
+                (0x32, 60_000 * ADA),
+                (0x33, 50_000 * ADA),
+                (0x34, 9_800_000 * ADA),
+            ],
+            vec![h(0x31), h(0x32)],
+            Some(vec![h(0x33)]),
+        ),
+        // The owner of now would meet it, that of the snapshot does not.
+        pool(
+            0xa4,
+            100_000 * ADA,
+            vec![
+                (0x41, 50_000 * ADA),
+                (0x42, 150_000 * ADA),
+                (0x43, 9_800_000 * ADA),
+            ],
+            vec![h(0x41)],
+            Some(vec![h(0x42)]),
+        ),
+        // No owner delegated to it.
+        pool(
+            0xa5,
+            ADA,
+            vec![(0x51, 200_000 * ADA), (0x52, 9_800_000 * ADA)],
+            vec![],
+            Some(vec![h(0x51)]),
+        ),
+    ];
+    let state = LedgerState::from_haskell_snapshot(&state_with_pools(&pools));
+    let mut blocks = StakeSnapshot::empty(EpochNo(6));
+    blocks.epoch_blocks_by_pool = Arc::clone(&state.epochs.snapshots.bprev_blocks_by_pool);
+
+    let want: HashMap<Hash32, Lovelace> = [
+        (0xb1, 428_020_344),
+        (0x12, 1_281_946_100),
+        (0xb2, 427_984_059),
+        (0x22, 1_281_417_649),
+        (0xb3, 428_020_344),
+        (0x33, 6_507_340),
+        (0x34, 1_275_438_760),
+    ]
+    .into_iter()
+    .map(|(b, coin)| (h(b).to_hash32_padded(), Lovelace(coin)))
+    .collect();
+    let snapshots = &state.epochs.snapshots;
+    for (name, snap) in [
+        ("mark", &snapshots.mark),
+        ("set", &snapshots.set),
+        ("go", &snapshots.go),
+    ] {
+        let snap = snap.as_ref().expect(name);
+        for p in &pools {
+            assert_eq!(snap.pool_params[&p.id].owners, p.owners_then, "{name}");
+        }
+        // Reserves are 0, so the pot is the fees less the treasury's fifth.
+        let update = state.calculate_rewards_full(snap, &blocks, Lovelace(12_500_000 * ADA));
+        assert_eq!(update.rewards, want, "{name}");
+        assert_eq!(update.delta_treasury, 2_500_000 * ADA, "{name}");
+    }
+}
+
+/// `spssSelfDelegatedOwnersStake` is the sum of the owners' stake in the same snapshot. A file in
+/// which it is not is refused, in each of the three.
+#[test]
+fn an_import_whose_owners_stake_does_not_add_up_is_refused() {
+    let id = Hash28::from_bytes([0xa1; 28]);
+    let pools = || {
+        [ImportedPool {
+            id,
+            account: 0xb1,
+            pledge: ADA,
+            stake: vec![(0x11, 5 * ADA), (0x12, 7 * ADA)],
+            owners_then: vec![Hash28::from_bytes([0x11; 28])],
+            owners_now: None,
+        }]
+    };
+    LedgerState::try_from_haskell_snapshot(&state_with_pools(&pools())).unwrap();
+    for (i, name) in ["mark", "set", "go"].into_iter().enumerate() {
+        let mut hs = state_with_pools(&pools());
+        let snapshots = &mut hs.new_epoch_state.snapshots;
+        let snap = [&mut snapshots.mark, &mut snapshots.set, &mut snapshots.go]
+            .into_iter()
+            .nth(i)
+            .unwrap();
+        let pool = snap.pool_params.get_mut(&id).unwrap();
+        pool.self_delegated_owners_stake = Some(5 * ADA + 1);
+        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        assert!(
+            e.starts_with(&format!("{name} snapshot: the owners of pool a1a1"))
+                && e.contains("hold 5000000 lovelace, but the file says 5000001"),
+            "{e}"
+        );
+    }
+}
+
+/// The older layout (cardano-node up to 10.6.2) has the full pool parameters. They are used as
+/// they are; a pool without owners there is not given those registered now.
+#[test]
+fn an_import_of_the_older_layout_uses_its_own_pool_parameters() {
+    let h = |b: u8| Hash28::from_bytes([b; 28]);
+    let pool = |id: u8| ImportedPool {
+        id: h(id),
+        account: id + 0x10,
+        pledge: ADA,
+        stake: vec![(id + 0x20, 5 * ADA)],
+        owners_then: vec![],
+        owners_now: Some(vec![h(id + 0x20)]),
+    };
+    let mut hs = state_with_pools(&[pool(0x11), pool(0x12)]);
+    let snapshots = &mut hs.new_epoch_state.snapshots;
+    for snap in [&mut snapshots.mark, &mut snapshots.set, &mut snapshots.go] {
+        for (id, pool) in &mut snap.pool_params {
+            pool.num_delegators = None;
+            pool.self_delegated_owners_stake = None;
+            if *id == h(0x12) {
+                pool.owners = vec![h(0x77)];
+            }
+        }
+    }
+    let state = LedgerState::from_haskell_snapshot(&hs);
+    let snapshots = &state.epochs.snapshots;
+    for snap in [&snapshots.mark, &snapshots.set, &snapshots.go] {
+        let pools = &snap.as_ref().unwrap().pool_params;
+        assert_eq!(pools[&h(0x11)].owners, vec![]);
+        assert_eq!(pools[&h(0x12)].owners, vec![h(0x77)]);
     }
 }
 
@@ -18694,6 +18949,7 @@ fn an_import_keeps_pool_metadata_hashes_of_any_length() {
                 relays: vec![],
                 metadata: metadata(len + 2),
                 self_delegated_owners: vec![],
+                self_delegated_owners_stake: None,
                 num_delegators: None,
             },
         );
@@ -22333,6 +22589,7 @@ fn haskell_snapshot_import_carries_delegator_facts() {
         relays: vec![],
         metadata: None,
         self_delegated_owners: owners,
+        self_delegated_owners_stake: num.map(|_| 0),
         num_delegators: num,
     };
     let mut pool_params = std::collections::HashMap::new();
@@ -22343,7 +22600,7 @@ fn haskell_snapshot_import_carries_delegator_facts() {
         delegations: Default::default(),
         pool_params,
     };
-    let snap = convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new());
+    let snap = convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new()).unwrap();
     assert_eq!(snap.pool_num_delegators.get(&pool_q), Some(&1));
     assert_eq!(
         snap.pool_self_delegated_owners.get(&pool_q),

@@ -24,6 +24,9 @@
 //!
 //! And for version 52 -> 53, whose layouts are the same: the era record of an imported ledger
 //! lacked the hard forks before the import.
+//!
+//! And for version 53 -> 54, with that layout too: the stake snapshots of an imported ledger had
+//! the pool owners registered at the import in place of their own.
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -244,13 +247,15 @@ fn a_version_51_snapshot_is_refused_and_quarantined() {
     assert!(load_as_current(&v51_payload()).is_err());
 }
 
-/// Version 52 has the current layout, so the version byte alone refuses it.
+/// Versions 52 and 53 have the current layout, so the version byte alone refuses them.
 #[test]
-fn a_version_52_snapshot_is_refused_and_quarantined() {
+fn snapshots_of_versions_52_and_53_are_refused_and_quarantined() {
     use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let payload = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
-    refused_quarantined_and_replayed(52, payload.clone());
+    for version in [52, 53] {
+        refused_quarantined_and_replayed(version, payload.clone());
+    }
     load_as_current(&payload).expect("nothing but the version byte refuses it");
 }
 

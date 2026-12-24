@@ -826,7 +826,14 @@ impl LedgerState {
     //     has them nowhere, and once it has crossed a fork itself nothing tells its
     //     record from a whole one, so it cannot be filled on load. The ledger is
     //     rebuilt by replay. No release has written version 39 to 52.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 53;
+    //
+    // 54 (#2221): NO layout change; the values of stored fields change. A ledger that
+    //     version 53 or older imported from a cardano-node snapshot holds the pool
+    //     owners registered at the import in its mark, set and go snapshots, not those
+    //     of the snapshots, and after a boundary perhaps wrong reward balances. Nothing
+    //     in it tells that. It is not used, and the ledger is rebuilt by replaying the
+    //     node's own blocks. No release has written version 53.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 54;
 
     /// The current on-disk snapshot layout version.
     ///

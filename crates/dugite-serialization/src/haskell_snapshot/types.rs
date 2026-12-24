@@ -280,6 +280,9 @@ pub struct HaskellSnapShotPool {
     /// delegate to the pool, zero-stake ones included. Empty in the legacy
     /// `StakePoolParams` layout, which does not carry it.
     pub self_delegated_owners: Vec<Hash28>,
+    /// `spssSelfDelegatedOwnersStake` (`StakePoolSnapShot` field [3]): what those
+    /// owners hold in this snapshot. `None` in the legacy layout.
+    pub self_delegated_owners_stake: Option<u64>,
     /// `spssNumDelegators` (`StakePoolSnapShot` field [8]), counted from the
     /// pool's unfiltered delegator set. `None` in the legacy layout.
     pub num_delegators: Option<u64>,

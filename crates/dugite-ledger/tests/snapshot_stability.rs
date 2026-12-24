@@ -228,6 +228,9 @@ fn snapshot_format_hash_stability() {
     // `blocks_after_voting` (`Option<u32>`, after `era_starts`): the blocks of the
     // epoch from the voting deadline on.
     //
+    // #2221 — SNAPSHOT_VERSION 53 -> 54. The layout and this hash do not change:
+    // the pool owners in the snapshots of an imported ledger do.
+    //
     // #2142 — SNAPSHOT_VERSION 52 -> 53. The layout and this hash do not change:
     // `era_starts` of an imported ledger holds the forks before the import.
     const EXPECTED_HASH: &str = "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5";
@@ -281,7 +284,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 53;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 54;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -383,6 +386,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     // #2142: the layout of 52. `era_starts` of an imported ledger is complete.
     (
         53,
+        "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
+    ),
+    // #2221: the layout of 52. The stake snapshots of an imported ledger keep their own pool owners.
+    (
+        54,
         "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
     ),
 ];
