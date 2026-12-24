@@ -160,6 +160,41 @@ async fn a_producer_with_two_relays_is_told_of_its_wrong_state() {
     assert_eq!(errors_after(900), "", "a block of a peer was applied");
 }
 
+/// Two relays whose sessions our own state ended: a header that passes does not hold the
+/// notice back, for each new session begins with some. A block that is applied does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_that_ends_the_sessions_is_told_until_a_block_is_applied() {
+    for applied in [false, true] {
+        let (mut h, tip, _) = node().await;
+        let (block, header) = chain(&h, tip, 2, 1).await.remove(0);
+        let shadow = h.node.header_shadow.clone();
+        let relays: [std::net::SocketAddr; 2] = [1u8, 2].map(|n| ([192, 0, 2, n], 3001).into());
+        let start = tokio::time::Instant::now();
+        let look = |secs: u64| {
+            let now = start + std::time::Duration::from_secs(secs);
+            shadow.tell_if_our_state_ends_every_session(relays.iter(), now);
+        };
+        for secs in [0, 420] {
+            let now = start + std::time::Duration::from_secs(secs);
+            relays.iter().for_each(|relay| shadow.stalled(*relay, now));
+        }
+        let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, relays[0]);
+        peer.anchor(&at(tip));
+        assert_eq!(send(&mut peer, &header).await, Finding::Passed);
+        if applied {
+            h.deliver(&block).await;
+        }
+        let (log, _guard) = Log::start();
+        look(420);
+        look(700);
+        let logged = log.take();
+        let told = logged
+            .matches("cannot judge the headers of its peers")
+            .count();
+        assert_eq!(told, usize::from(!applied), "applied {applied}: {logged}");
+    }
+}
+
 /// A forger beside an honest peer raises no alarm: not while the honest headers come, and
 /// not while the chain stands still and the honest peer has nothing to send.
 #[tokio::test(flavor = "multi_thread")]

@@ -74,6 +74,7 @@ use super::header_check::{
 use super::header_refusal::{class_of, Blame, Refusal, RefusedPeers};
 use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
+use super::stalled_sessions::StalledSessions;
 use super::wire_header::WireHeader;
 use crate::metrics::NodeMetrics;
 
@@ -298,6 +299,7 @@ struct Suspicion {
     /// for our state.
     judged: Option<Hash32>,
     refused: RefusedPeers,
+    stalled: StalledSessions,
 }
 
 pub(crate) struct HeaderShadow {
@@ -675,6 +677,35 @@ impl HeaderShadow {
         }
     }
 
+    /// The session with `peer` ended because our own state could not judge its header.
+    pub(crate) fn stalled(&self, peer: SocketAddr, now: tokio::time::Instant) {
+        self.shared.suspicion.lock().stalled.ended(peer, now);
+    }
+
+    /// Tell the operator when our own state ends the sessions and nothing moves
+    /// ([`StalledSessions::look`]). `sessions` are the peers we follow now.
+    pub(crate) fn tell_if_our_state_ends_every_session<'a>(
+        &self,
+        sessions: impl Iterator<Item = &'a SocketAddr>,
+        now: tokio::time::Instant,
+    ) {
+        let stalled = self.shared.suspicion.lock().stalled.look(sessions, now);
+        if let Some((ended, peers, time)) = stalled {
+            let own = self.shared.own.load_full();
+            let tip = own.map_or(Point::Origin, |own| own.history.current().point());
+            error!(
+                sessions = ended,
+                peers,
+                minutes = time.as_secs() / 60,
+                ledger_tip = %tip,
+                "This node cannot judge the headers of its peers, and its ledger has applied no \
+                 block in that time: the node stands still by its own state, and no peer is at \
+                 fault. The warnings before this name what each header waited for. Restart the \
+                 node; if this comes again, {MAKE_THE_STATE_AGAIN}"
+            );
+        }
+    }
+
     fn publish_from(&self, ls: &LedgerState, recomputed: bool) {
         let clock = HeaderClock::of(ls);
         let history = ls.header_history();
@@ -713,6 +744,9 @@ impl HeaderShadow {
             {
                 suspicion.judged = None;
                 suspicion.refused.block_applied();
+            }
+            if !applied.is_empty() {
+                suspicion.stalled.block_applied();
             }
         }
         self.changed.send_replace(());

@@ -152,17 +152,17 @@ pub(crate) struct Refusal {
 const LEADER_VALUE_TOO_BIG: &str = "VRF leader eligibility check failed";
 
 /// Peers on so many addresses are more likely right than our own state is.
-const SEVERAL: usize = 3;
+pub(super) const SEVERAL: usize = 3;
 
 /// The operator is told again after this long.
-const TELL_AGAIN: Duration = Duration::from_secs(600);
+pub(super) const TELL_AGAIN: Duration = Duration::from_secs(600);
 
 /// So long without a block of a peer, and with nothing but refused peers, is too long for a
 /// node with one or two peers.
-const NOBODY_LEFT: Duration = Duration::from_secs(300);
+pub(super) const NOBODY_LEFT: Duration = Duration::from_secs(300);
 
 /// Many more peers than a node has. A forger can come from ever new ports.
-const MOST: usize = 1_024;
+pub(super) const MOST: usize = 1_024;
 
 /// The addresses whose headers our state refused since we last applied a block that
 /// another pool made. Several of them say that the state may be wrong, and so does one, if
@@ -230,7 +230,10 @@ impl RefusedPeers {
     pub(crate) fn followed(&mut self, peer: SocketAddr, now: Instant) {
         // Nothing is kept once the operator was told.
         if let Some(episode) = self.episode.as_mut().filter(|e| !e.told) {
-            episode.peers.insert(peer, (Last::Followed, now));
+            // One that finds no room is among the sessions of `nobody_left`.
+            if episode.peers.len() < MOST || episode.peers.contains_key(&peer) {
+                episode.peers.insert(peer, (Last::Followed, now));
+            }
         }
     }
 
