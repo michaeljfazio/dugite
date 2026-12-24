@@ -78,6 +78,8 @@ impl Reason {
 /// L345-382), `HeaderEnvelopeError` (`HeaderValidation.hs` L262-282) and
 /// `HardForkEnvelopeErr` (`HardFork/Combinator/Ledger.hs` L385-390). There is no
 /// catch-all arm: a new error has to be classed.
+///
+/// [`LEADER_VALUE_TOO_BIG`] is how the Praos check begins its refusal of a leader value.
 pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
     use Blame::{Nobody, Peer, PeerByOurState};
     use ConsensusError::*;
@@ -108,7 +110,11 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
         InvalidVrfProof | VrfVerification(_) => (Reason::VrfProof, PeerByOurState),
         // `VRFLeaderValueTooBig`: the stake.
         NotSlotLeader => (Reason::Leader, PeerByOurState),
-        // `VRFLeaderValueTooBig` again, and what else has no variant of its own.
+        // `VRFLeaderValueTooBig` as the Praos check gives it, which has no variant for it.
+        InvalidBlock(why) if why.starts_with(LEADER_VALUE_TOO_BIG) => {
+            (Reason::Leader, PeerByOurState)
+        }
+        // What else has no variant of its own.
         InvalidBlock(_) => (Reason::Other, PeerByOurState),
         // `CounterTooSmallOCERT`, `CounterOverIncrementedOCERT`: the counters.
         OpcertSequenceRegression { .. } | OpcertCounterOverIncremented { .. } => {
@@ -140,6 +146,10 @@ pub(crate) struct Refusal {
     /// Whether it is held against the peer: its connection is closed, as a failure.
     pub(crate) blames: bool,
 }
+
+/// The first words of `OuroborosPraos`'s refusal of a leader value over the threshold
+/// (`dugite_consensus::praos`, in an `InvalidBlock`).
+const LEADER_VALUE_TOO_BIG: &str = "VRF leader eligibility check failed";
 
 /// Peers on so many addresses are more likely right than our own state is.
 const SEVERAL: usize = 3;
@@ -222,6 +232,19 @@ mod tests {
             [Blame::PeerByOurState; 5]
         );
         assert_eq!(ours.map(|e| class_of(&e).1), [Blame::Nobody; 2]);
+    }
+
+    /// A leader value over the threshold is counted as that, and another `InvalidBlock`
+    /// is not. That the Praos check words it so: `era_tag_tests`,
+    /// `a_peers_first_header_of_the_next_epoch_is_elected_by_the_stake_of_mark`.
+    #[test]
+    fn a_leader_value_over_the_threshold_has_its_own_reason() {
+        let over = ConsensusError::InvalidBlock(
+            "VRF leader eligibility check failed: slot=7, sigma=1/2, proto=10".into(),
+        );
+        assert_eq!(class_of(&over), (Reason::Leader, Blame::PeerByOurState));
+        let other = ConsensusError::InvalidBlock("the body is not the header's".into());
+        assert_eq!(class_of(&other), (Reason::Other, Blame::PeerByOurState));
     }
 
     /// One peer cannot raise the alarm however often it comes. Three addresses do, once in

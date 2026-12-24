@@ -2065,6 +2065,8 @@ async fn a_peers_first_header_of_the_next_epoch_is_elected_by_the_stake_of_mark(
             Verdict::Passed if passes => {}
             Verdict::Refused(refusal) if !passes => {
                 assert!(is_leader_value_refusal(&refusal.error), "{found:?}");
+                let line = "dugite_chainsync_headers_refused_total{reason=\"leader\"} 1\n";
+                assert!(h.node.metrics.to_prometheus().contains(line), "{line}");
             }
             _ => panic!("set {set}, mark {mark}: {found:?}"),
         }
