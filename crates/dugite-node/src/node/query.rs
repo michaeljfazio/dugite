@@ -699,12 +699,14 @@ fn pool_params_snapshot(
 /// What `DebugEpochState`/`DebugNewEpochState` report that no other query
 /// does: `DState.dsAccounts`, `PState.psStakePools`/`psVRFKeyHashes`/
 /// `psFutureStakePoolParams`, `utxosInstantStake`, `utxosDeposited`,
-/// `utxosFees`, `utxosDonation`, `vsNumDormantEpochs` and `dsIRewards`.
+/// `utxosFees`, `utxosDonation`, `vsNumDormantEpochs`,
+/// `dsFutureGenDelegs` and `dsIRewards`.
 pub(crate) fn build_ledger_state_detail(
     ls: &dugite_ledger::LedgerState,
 ) -> crate::node::n2c_query::LedgerStateDetail {
     use crate::node::n2c_query::{
-        InstantaneousRewardsSnapshot, LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail,
+        FutureGenDelegSnapshot, InstantaneousRewardsSnapshot, LedgerAccountEntry,
+        LedgerStakePoolState, LedgerStateDetail,
     };
     use dugite_primitives::transaction::DRep;
     use std::collections::HashMap;
@@ -816,6 +818,18 @@ pub(crate) fn build_ledger_state_detail(
         fees: ls.utxo.epoch_fees.0,
         donation: ls.utxo.pending_donations.0,
         num_dormant_epochs: ls.gov.governance.num_dormant_epochs,
+        future_gen_delegs: ls
+            .future_gen_delegs
+            .iter()
+            .map(
+                |((slot, genesis), (delegate, vrf))| FutureGenDelegSnapshot {
+                    slot: *slot,
+                    genesis_key_hash: genesis.0,
+                    delegate_key_hash: delegate.0,
+                    vrf_key_hash: vrf.0,
+                },
+            )
+            .collect(),
         instantaneous_rewards,
     }
 }
@@ -2730,6 +2744,24 @@ mod tests {
         assert_eq!(
             reply(&LedgerState::new(ProtocolParameters::mainnet_defaults())),
             vec![]
+        );
+    }
+
+    /// A delegation that waits for its slot is in the answer, each part in its place.
+    #[test]
+    fn the_ledger_state_detail_has_the_future_genesis_delegations() {
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let [genesis, delegate] = [1, 2].map(|byte| Hash28::from_bytes([byte; 28]));
+        let vrf = Hash32::from_bytes([3; 32]);
+        ls.future_gen_delegs.insert((777, genesis), (delegate, vrf));
+        assert_eq!(
+            super::build_ledger_state_detail(&ls).future_gen_delegs,
+            [crate::node::n2c_query::FutureGenDelegSnapshot {
+                slot: 777,
+                genesis_key_hash: [1; 28],
+                delegate_key_hash: [2; 28],
+                vrf_key_hash: [3; 32],
+            }]
         );
     }
 

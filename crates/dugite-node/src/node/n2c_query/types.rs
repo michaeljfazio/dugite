@@ -1072,8 +1072,20 @@ pub struct LedgerStateDetail {
     pub donation: u64,
     /// `vsNumDormantEpochs`.
     pub num_dormant_epochs: u64,
+    /// `DState.dsFutureGenDelegs`.
+    pub future_gen_delegs: Vec<FutureGenDelegSnapshot>,
     /// `DState.dsIRewards`.
     pub instantaneous_rewards: InstantaneousRewardsSnapshot,
+}
+
+/// An entry of `dsFutureGenDelegs`: a genesis key delegation that waits for its slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FutureGenDelegSnapshot {
+    /// The slot it is adopted at.
+    pub slot: u64,
+    pub genesis_key_hash: [u8; 28],
+    pub delegate_key_hash: [u8; 28],
+    pub vrf_key_hash: [u8; 32],
 }
 
 /// `InstantaneousRewards`: the MIR certificates that no epoch boundary has paid.
