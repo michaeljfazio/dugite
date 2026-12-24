@@ -3,22 +3,16 @@
 //!
 //! In every case the header stays out and the session ends. cardano-node disconnects on
 //! any of these errors (`checkValid`, ouroboros-consensus 5.5.0.0
-//! `MiniProtocol/ChainSync/Client.hs` L1914-1932) and has no other case. We do: the state
-//! we judge by can come from an import, and a part of it that no block has used yet can be
-//! wrong. Every honest peer would then be blamed for it.
-//!
-//! The epoch nonce and the `set` distribution judge the epoch of the start tip, the
-//! candidate nonce and `mark` the one after it, and the evolving nonce, once the candidate
-//! is frozen, the one after that. So each of the three epochs is proven by an applied block
-//! of its own whose header passed. A block of our own pool proves nothing: we made it by the
-//! same state.
+//! `MiniProtocol/ChainSync/Client.hs` L1914-1932) and has no other case, and so do we for
+//! every header that is wrong by what we know. That includes our own ledger state, which can
+//! come from an import and be wrong: every honest peer is then disconnected, and the
+//! operator is told that the state is the likely cause ([`RefusedPeers`]).
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use dugite_consensus::praos::ConsensusError;
-use dugite_primitives::time::EpochNo;
 use tokio::time::Instant;
 
 /// Who answers for a refusal.
@@ -27,8 +21,9 @@ pub(crate) enum Blame {
     /// The peer: the header is wrong by itself, by its predecessor or by the genesis
     /// configuration.
     Peer,
-    /// The peer, once the state of the header's epoch is proven ([`ProvenEpochs`]).
-    PeerOnceProven,
+    /// The peer: the header is wrong by what our ledger state says. Refusals of several
+    /// peers point at that state ([`RefusedPeers`]).
+    PeerByOurState,
     /// Nobody: this is about our clock, our reading of the bytes or our record of the
     /// peer's chain.
     Nobody,
@@ -84,7 +79,7 @@ impl Reason {
 /// `HardForkEnvelopeErr` (`HardFork/Combinator/Ledger.hs` L385-390). There is no
 /// catch-all arm: a new error has to be classed.
 pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
-    use Blame::{Nobody, Peer, PeerOnceProven};
+    use Blame::{Nobody, Peer, PeerByOurState};
     use ConsensusError::*;
     match error {
         // The session compares the number with its own copy of the peer's chain first, and
@@ -107,31 +102,31 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
         BodyHashMismatch { .. } | BodyExtractionFailed => (Reason::Other, Peer),
 
         // `VRFKeyUnknown`, `VRFKeyWrongVRFKey`: the pool distribution.
-        UnregisteredPool { .. } | UnknownBlockIssuer(_) => (Reason::UnknownPool, PeerOnceProven),
-        VrfKeyMismatch => (Reason::VrfKey, PeerOnceProven),
+        UnregisteredPool { .. } | UnknownBlockIssuer(_) => (Reason::UnknownPool, PeerByOurState),
+        VrfKeyMismatch => (Reason::VrfKey, PeerByOurState),
         // `VRFKeyBadProof`: the epoch nonce.
-        InvalidVrfProof | VrfVerification(_) => (Reason::VrfProof, PeerOnceProven),
+        InvalidVrfProof | VrfVerification(_) => (Reason::VrfProof, PeerByOurState),
         // `VRFLeaderValueTooBig`: the stake.
-        NotSlotLeader => (Reason::Leader, PeerOnceProven),
+        NotSlotLeader => (Reason::Leader, PeerByOurState),
         // `VRFLeaderValueTooBig` again, and what else has no variant of its own.
-        InvalidBlock(_) => (Reason::Other, PeerOnceProven),
+        InvalidBlock(_) => (Reason::Other, PeerByOurState),
         // `CounterTooSmallOCERT`, `CounterOverIncrementedOCERT`: the counters.
         OpcertSequenceRegression { .. } | OpcertCounterOverIncremented { .. } => {
-            (Reason::OpcertCounter, PeerOnceProven)
+            (Reason::OpcertCounter, PeerByOurState)
         }
         // `envelopeChecks` reads the limits and the version from the ledger view
         // (`Shelley/Protocol/Praos.hs` L59-78).
-        BlockHeaderTooLarge { .. } | BlockBodyTooLarge { .. } => (Reason::Size, PeerOnceProven),
+        BlockHeaderTooLarge { .. } | BlockBodyTooLarge { .. } => (Reason::Size, PeerByOurState),
         ObsoleteNode { .. } | HeaderProtVerTooHigh { .. } => {
-            (Reason::ProtocolVersion, PeerOnceProven)
+            (Reason::ProtocolVersion, PeerByOurState)
         }
         // `HardForkEnvelopeErrWrongEra`: the era is forecast from our ledger.
-        WrongEra(_) => (Reason::Era, PeerOnceProven),
+        WrongEra(_) => (Reason::Era, PeerByOurState),
         // The overlay schedule: `d` and the genesis delegates.
         NotActiveOverlaySlot { .. }
         | WrongGenesisDelegate { .. }
         | UnknownGenesisKey(_)
-        | GenesisVrfKeyMismatch { .. } => (Reason::Overlay, PeerOnceProven),
+        | GenesisVrfKeyMismatch { .. } => (Reason::Overlay, PeerByOurState),
 
         FutureBlock { .. } | OutsideForecast(_) | HeaderUnmeasurable(_) => (Reason::Other, Nobody),
     }
@@ -142,52 +137,8 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
 #[must_use]
 pub(crate) struct Refusal {
     pub(crate) error: ConsensusError,
-    /// Whether it is held against the peer.
+    /// Whether it is held against the peer: its connection is closed, as a failure.
     pub(crate) blames: bool,
-}
-
-/// The epochs of which we have applied a block whose header we judged. Kept in memory
-/// only, so every start begins again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ProvenEpochs {
-    start: EpochNo,
-    /// The start tip's epoch and the two after it. One flag each: a block of the second
-    /// says nothing about the first, in which a peer on a fork can still have headers.
-    judged: [bool; 3],
-}
-
-impl ProvenEpochs {
-    pub(crate) fn starting_in(start: EpochNo) -> Self {
-        Self {
-            start,
-            judged: [false; 3],
-        }
-    }
-
-    /// A block of `epoch` was applied after its header passed. Not for a block we forged,
-    /// nor for one that was applied unjudged.
-    pub(crate) fn applied(&mut self, epoch: EpochNo) {
-        if let Some(judged) = self.index(epoch).and_then(|i| self.judged.get_mut(i)) {
-            *judged = true;
-        }
-    }
-
-    /// Whether a refusal of a header in `epoch` may be held against its sender.
-    pub(crate) fn may_blame(&self, epoch: EpochNo, blame: Blame) -> bool {
-        match blame {
-            Blame::Peer => true,
-            Blame::Nobody => false,
-            Blame::PeerOnceProven => self
-                .index(epoch)
-                .and_then(|i| self.judged.get(i))
-                .copied()
-                .unwrap_or(epoch > self.start),
-        }
-    }
-
-    fn index(&self, epoch: EpochNo) -> Option<usize> {
-        usize::try_from(epoch.0.checked_sub(self.start.0)?).ok()
-    }
 }
 
 /// Peers on so many addresses are more likely right than our own state is.
@@ -196,9 +147,8 @@ const SEVERAL: usize = 3;
 /// The operator is told again after this long.
 const TELL_AGAIN: Duration = Duration::from_secs(600);
 
-/// The addresses whose headers our state refused since it was last proven. It says that
-/// the state may be wrong, also after the epochs above are proven: a pool's opcert counter
-/// is only used by that pool's next block.
+/// The addresses whose headers our state refused since we last applied a block that
+/// another pool made. Several of them say that the state may be wrong.
 #[derive(Debug, Default)]
 pub(crate) struct RefusedPeers {
     addresses: HashSet<IpAddr>,
@@ -222,8 +172,8 @@ impl RefusedPeers {
         Some(self.addresses.len())
     }
 
-    /// We applied a block whose header passed.
-    pub(crate) fn proven(&mut self) {
+    /// We applied a block whose header passed, and which our own pool did not make.
+    pub(crate) fn block_applied(&mut self) {
         self.addresses.clear();
     }
 }
@@ -232,97 +182,46 @@ impl RefusedPeers {
 mod tests {
     use super::*;
 
-    const E: u64 = 7;
-
-    fn blames(proven: &ProvenEpochs, epoch: u64) -> bool {
-        proven.may_blame(EpochNo(epoch), Blame::PeerOnceProven)
-    }
-
-    /// What is wrong in an import shows in the epoch that first uses it: the epoch nonce
-    /// in the start tip's, the candidate nonce in the next, the evolving one in the third.
-    /// Each is proven by a block of its own epoch and by no other.
+    /// What our state says is the peer's fault as much as what the header shows by itself.
+    /// What is about our clock or our own records never is.
     #[test]
-    fn each_of_the_first_three_epochs_is_proven_by_its_own_block() {
-        for proven_epoch in E..E + 3 {
-            let mut proven = ProvenEpochs::starting_in(EpochNo(E));
-            for epoch in E..E + 3 {
-                assert!(!blames(&proven, epoch), "{epoch} at the start");
-            }
-            proven.applied(EpochNo(proven_epoch));
-            for epoch in E..E + 3 {
-                assert_eq!(blames(&proven, epoch), epoch == proven_epoch, "{epoch}");
-            }
-        }
-    }
-
-    /// The start tip is the last block of its epoch, and we apply one of the next. An
-    /// honest peer on a fork that still has a block in the start tip's epoch is judged by
-    /// a nonce that nothing has proven.
-    #[test]
-    fn a_block_of_the_next_epoch_does_not_prove_the_start_tips() {
-        let mut proven = ProvenEpochs::starting_in(EpochNo(E));
-        proven.applied(EpochNo(E + 1));
-        assert!(!blames(&proven, E));
-        assert!(blames(&proven, E + 1));
-        assert!(!blames(&proven, E + 2));
-    }
-
-    /// From the fourth epoch on the nonce was made by blocks we applied. That is not so for
-    /// what a header check reads of a single pool: the rewards of an imported snapshot are in
-    /// the leader distribution up to the fifth epoch, and a pool's opcert counter and VRF key
-    /// hash stay as imported until it uses them. For these no block of another pool is a
-    /// proof, and the error of [`RefusedPeers`] is what tells. Nothing is known of an epoch
-    /// before the start.
-    #[test]
-    fn later_epochs_blame_and_earlier_ones_do_not() {
-        let mut proven = ProvenEpochs::starting_in(EpochNo(E));
-        proven.applied(EpochNo(E - 1));
-        proven.applied(EpochNo(E + 3));
-        assert_eq!(proven, ProvenEpochs::starting_in(EpochNo(E)));
-        assert!(blames(&proven, E + 3));
-        assert!(!blames(&proven, E - 1));
-    }
-
-    /// What does not come from our state is the peer's fault from the first header on, and
-    /// what is about our clock or our own records never is.
-    #[test]
-    fn only_what_our_state_says_waits_for_a_proof() {
+    fn only_what_is_ours_blames_nobody() {
         let hash = dugite_primitives::hash::Hash32::ZERO;
-        let mut proven = ProvenEpochs::starting_in(EpochNo(E));
-        let refusals = |proven: &ProvenEpochs| {
-            [
-                ConsensusError::InvalidKesSignature,
-                ConsensusError::InvalidOperationalCert,
-                ConsensusError::CheckpointMismatch {
-                    block_no: 1,
-                    expected: hash,
-                    got: hash,
-                },
-                ConsensusError::InvalidVrfProof,
-                ConsensusError::VrfKeyMismatch,
-                ConsensusError::WrongEra(String::new()),
-                ConsensusError::BlockHeaderTooLarge {
-                    header_size: 2,
-                    max_block_header_size: 1,
-                },
-                ConsensusError::FutureBlock {
-                    current: 1,
-                    block: 9,
-                },
-                ConsensusError::UnexpectedBlockNo {
-                    expected: 1,
-                    actual: 2,
-                },
-            ]
-            .map(|e| proven.may_blame(EpochNo(E), class_of(&e).1))
-        };
-        let (yes, no) = (true, false);
-        assert_eq!(refusals(&proven), [yes, yes, yes, no, no, no, no, no, no]);
-        proven.applied(EpochNo(E));
+        let by_itself = [
+            ConsensusError::InvalidKesSignature,
+            ConsensusError::InvalidOperationalCert,
+            ConsensusError::CheckpointMismatch {
+                block_no: 1,
+                expected: hash,
+                got: hash,
+            },
+        ];
+        let by_our_state = [
+            ConsensusError::InvalidVrfProof,
+            ConsensusError::VrfKeyMismatch,
+            ConsensusError::NotSlotLeader,
+            ConsensusError::WrongEra(String::new()),
+            ConsensusError::BlockHeaderTooLarge {
+                header_size: 2,
+                max_block_header_size: 1,
+            },
+        ];
+        let ours = [
+            ConsensusError::FutureBlock {
+                current: 1,
+                block: 9,
+            },
+            ConsensusError::UnexpectedBlockNo {
+                expected: 1,
+                actual: 2,
+            },
+        ];
+        assert_eq!(by_itself.map(|e| class_of(&e).1), [Blame::Peer; 3]);
         assert_eq!(
-            refusals(&proven),
-            [yes, yes, yes, yes, yes, yes, yes, no, no]
+            by_our_state.map(|e| class_of(&e).1),
+            [Blame::PeerByOurState; 5]
         );
+        assert_eq!(ours.map(|e| class_of(&e).1), [Blame::Nobody; 2]);
     }
 
     /// One peer cannot raise the alarm however often it comes. Three addresses do, once in
@@ -340,7 +239,7 @@ mod tests {
         tokio::time::advance(TELL_AGAIN).await;
         assert_eq!(refused.add(ip(4), Instant::now()), Some(4));
         tokio::time::advance(TELL_AGAIN).await;
-        refused.proven();
+        refused.block_applied();
         assert_eq!(refused.add(ip(1), Instant::now()), None);
     }
 }

@@ -1538,15 +1538,13 @@ impl NodeMetrics {
     /// an arm here and an entry in [`ChainSyncClientResult::ALL`].
     fn count_of(&self, result: ChainSyncClientResult) -> &AtomicU64 {
         use ChainSyncClientResult::*;
-        let [asked, too_deep, none_left, rolled_back, stalled, unproven] =
-            &self.chainsync_sessions_ended;
+        let [asked, too_deep, none_left, rolled_back, stalled] = &self.chainsync_sessions_ended;
         match result {
             AskedToTerminate => asked,
             ForkTooDeep => too_deep,
             NoMoreIntersection => none_left,
             RolledBackPastIntersection => rolled_back,
             OwnChainStalled => stalled,
-            RefusedUnproven => unproven,
         }
     }
 

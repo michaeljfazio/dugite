@@ -786,7 +786,6 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         ("no_more_intersection", 1),
         ("rolled_back_past_intersection", 7),
         ("own_chain_stalled", 0),
-        ("refused_unproven", 0),
     ] {
         let line =
             format!("dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n");
@@ -804,7 +803,6 @@ fn every_end_of_a_session_is_counted() {
         NoMoreIntersection,
         RolledBackPastIntersection,
         OwnChainStalled,
-        RefusedUnproven,
     ];
     let metrics = crate::metrics::NodeMetrics::new();
     for (n, end) in ends.into_iter().enumerate() {
