@@ -1,4 +1,9 @@
+use std::fmt;
 use std::sync::Arc;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::field::{MakeVisitor, VisitFmt, VisitOutput};
+use tracing_subscriber::fmt::format::{DefaultVisitor, Writer};
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -163,6 +168,143 @@ impl LogHandle {
     }
 }
 
+/// The layer that writes lines of text.
+fn text_layer<W>(writer: W, ansi: bool) -> impl Layer<Registry> + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .compact()
+        .fmt_fields(EscapedFields)
+        .with_target(true)
+        .with_ansi(ansi)
+        .with_writer(writer)
+}
+
+/// The layer that writes one JSON object per line.
+fn json_layer<W>(writer: W) -> impl Layer<Registry> + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .with_target(true)
+        .with_ansi(false)
+        .with_writer(EscapedJson(writer))
+}
+
+/// Whether a character of a logged value could act on the reader's terminal or change how
+/// the line reads: the control characters, C1 and the line feed included, and those that
+/// change the direction of the text. Values can hold text that a peer has sent.
+fn acts_on_the_reader(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Writes the fields of an event and of a span as tracing-subscriber does, with the
+/// characters of [`acts_on_the_reader`] escaped. tracing-subscriber 0.3.24 leaves them in a
+/// field given with `%`, and the line feed in the message as well, so that a peer could
+/// write escape sequences or a whole line of its own into the log.
+struct EscapedFields;
+
+impl<'a> MakeVisitor<Writer<'a>> for EscapedFields {
+    type Visitor = EscapedVisitor<'a>;
+
+    fn make_visitor(&self, target: Writer<'a>) -> Self::Visitor {
+        EscapedVisitor(DefaultVisitor::new(target, true))
+    }
+}
+
+struct EscapedVisitor<'a>(DefaultVisitor<'a>);
+
+impl Visit for EscapedVisitor<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0.record_debug(field, &Escaped(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.record_debug(field, &format_args!("{value}"));
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+}
+
+impl VisitOutput<fmt::Result> for EscapedVisitor<'_> {
+    fn finish(self) -> fmt::Result {
+        self.0.finish()
+    }
+}
+
+impl VisitFmt for EscapedVisitor<'_> {
+    fn writer(&mut self) -> &mut dyn fmt::Write {
+        self.0.writer()
+    }
+}
+
+struct Escaped<'a>(&'a dyn fmt::Debug);
+
+impl fmt::Debug for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write as _;
+        struct Escaping<'a, 'b>(&'a mut fmt::Formatter<'b>);
+        impl fmt::Write for Escaping<'_, '_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                for part in s.split_inclusive(acts_on_the_reader) {
+                    match part.chars().next_back().filter(|c| acts_on_the_reader(*c)) {
+                        Some(c) => {
+                            self.0.write_str(&part[..part.len() - c.len_utf8()])?;
+                            write!(self.0, "{}", c.escape_default())?;
+                        }
+                        None => self.0.write_str(part)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+        write!(Escaping(f), "{:?}", self.0)
+    }
+}
+
+/// Escapes in a line of JSON what serde_json leaves as it is: DEL, C1 and the characters
+/// that change the direction of the text. Outside its strings JSON has none of them.
+struct EscapedJson<W>(W);
+
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for EscapedJson<W> {
+    type Writer = EscapedJson<W::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        EscapedJson(self.0.make_writer())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for EscapedJson<W> {
+    /// The layer writes each line in one call.
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(line);
+        let escape = |c: char| c != '\n' && acts_on_the_reader(c);
+        if text.contains(escape) {
+            let mut escaped = String::with_capacity(line.len() + 16);
+            for c in text.chars() {
+                if escape(c) {
+                    escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
+                } else {
+                    escaped.push(c);
+                }
+            }
+            self.0.write_all(escaped.as_bytes())?;
+        } else {
+            self.0.write_all(line)?;
+        }
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Initialize the logging system with the given options.
 ///
 /// Returns a [`LogHandle`] that must be held until program exit to ensure
@@ -195,22 +337,10 @@ pub fn init(opts: &LoggingOpts) -> anyhow::Result<LogHandle> {
                 reload_handles.push(handle);
                 match opts.format {
                     LogFormat::Text => {
-                        let layer = tracing_subscriber::fmt::layer()
-                            .compact()
-                            .with_target(true)
-                            .with_ansi(ansi)
-                            .with_writer(non_blocking)
-                            .with_filter(filter);
-                        layers.push(Box::new(layer));
+                        layers.push(Box::new(text_layer(non_blocking, ansi).with_filter(filter)));
                     }
                     LogFormat::Json => {
-                        let layer = tracing_subscriber::fmt::layer()
-                            .json()
-                            .with_target(true)
-                            .with_ansi(false)
-                            .with_writer(non_blocking)
-                            .with_filter(filter);
-                        layers.push(Box::new(layer));
+                        layers.push(Box::new(json_layer(non_blocking).with_filter(filter)));
                     }
                 }
             }
@@ -234,22 +364,12 @@ pub fn init(opts: &LoggingOpts) -> anyhow::Result<LogHandle> {
                 reload_handles.push(handle);
                 match opts.format {
                     LogFormat::Text => {
-                        let layer = tracing_subscriber::fmt::layer()
-                            .compact()
-                            .with_target(true)
-                            .with_ansi(false)
-                            .with_writer(non_blocking)
-                            .with_filter(filter);
-                        layers.push(Box::new(layer));
+                        layers.push(Box::new(
+                            text_layer(non_blocking, false).with_filter(filter),
+                        ));
                     }
                     LogFormat::Json => {
-                        let layer = tracing_subscriber::fmt::layer()
-                            .json()
-                            .with_target(true)
-                            .with_ansi(false)
-                            .with_writer(non_blocking)
-                            .with_filter(filter);
-                        layers.push(Box::new(layer));
+                        layers.push(Box::new(json_layer(non_blocking).with_filter(filter)));
                     }
                 }
             }
@@ -445,6 +565,90 @@ fn build_non_blocking_with_policy<W: std::io::Write + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything that a layer writes.
+    #[derive(Clone, Default)]
+    struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for Written {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Colour, a carriage return, a forged line, BEL, DEL, C1 CSI, right-to-left override.
+    const HOSTILE: &str = "a\x1b[31m\r\nERROR forged\x07\x7f\u{9b}2J\u{202e}\0\tz é";
+
+    /// What the layer writes when a peer's text is logged in each of the ways we have.
+    fn log_hostile_text(layer: impl Layer<Registry> + Send + Sync, written: &Written) -> String {
+        crate::test_log::keep_callsites_live();
+        tracing::subscriber::with_default(Registry::default().with(layer), || {
+            let error = std::io::Error::other(HOSTILE);
+            let span = tracing::info_span!("peer", said = %HOSTILE);
+            let _in_span = span.enter();
+            tracing::warn!("refused: {HOSTILE}");
+            tracing::warn!(
+                display = %HOSTILE,
+                debug = ?HOSTILE,
+                text = HOSTILE,
+                custom = ?format_args!("{HOSTILE}"),
+                error = &error as &dyn std::error::Error,
+                "refused"
+            );
+        });
+        String::from_utf8(written.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn a_peers_text_cannot_act_on_the_terminal_or_forge_a_line() {
+        let written = Written::default();
+        let text = log_hostile_text(text_layer(written.clone(), false), &written);
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        assert!(
+            !text.contains(|c| c != '\n' && acts_on_the_reader(c)),
+            "{text:?}"
+        );
+        // It can still be read, in the message and in each field.
+        assert_eq!(text.matches("ERROR forged").count(), 8, "{text}");
+        let escaped = "a\\u{1b}[31m\\r\\nERROR forged\\u{7}\\u{7f}\\u{9b}2J\\u{202e}\\u{0}\\tz é";
+        assert!(text.contains(&format!("refused: {escaped}")), "{text}");
+        assert!(text.contains(&format!("display={escaped}")), "{text}");
+
+        let written = Written::default();
+        let json = log_hostile_text(json_layer(written.clone()), &written);
+        assert_eq!(json.lines().count(), 2, "{json:?}");
+        assert!(
+            !json.contains(|c| c != '\n' && acts_on_the_reader(c)),
+            "{json:?}"
+        );
+        // A reader of the JSON gets the text as it was.
+        let last: serde_json::Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
+        assert_eq!(last["fields"]["display"], HOSTILE);
+        assert_eq!(last["fields"]["text"], HOSTILE);
+    }
+
+    /// Our own colours stay.
+    #[test]
+    fn the_colours_of_the_log_are_not_escaped() {
+        let written = Written::default();
+        let text = log_hostile_text(text_layer(written.clone(), true), &written);
+        assert!(text.contains("\x1b[33m WARN\x1b[0m"), "{text:?}");
+        assert!(!text.contains("\x1b[31m"), "{text:?}");
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+    }
 
     #[test]
     fn test_log_output_from_str() {
