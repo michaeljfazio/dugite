@@ -2140,6 +2140,11 @@ impl NodeMetrics {
                 &self.n2n_connections_refused_total,
             ),
             (
+                "dugite_stranger_events_total",
+                "Failures and slow reads caused by peers that this node did not choose",
+                &dugite_network::accept::CAUSED_BY_STRANGERS,
+            ),
+            (
                 "dugite_n2c_connections_total",
                 "Total N2C connections accepted",
                 &self.n2c_connections_total,

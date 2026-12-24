@@ -41,6 +41,7 @@ use tracing::{debug, error, info, warn};
 use crate::accept_limit::{Counts, InboundConnections, InboundSlot};
 use dugite_network::handshake::n2n::N2NVersionData;
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
+use dugite_network::log_for_peer;
 use dugite_network::mux::channel::MuxChannel;
 use dugite_network::mux::segment::Direction;
 use dugite_network::mux::{Mux, MuxHandle};
@@ -424,6 +425,8 @@ pub struct PeerConnection {
 
 /// Who uses a connection. It is changed with [`InUse::change`] only.
 struct InUse {
+    /// The peer has opened it, and is no local root.
+    by_stranger: bool,
     /// Our governor has taken this connection: we dialled it, or promoted the
     /// peer to hot on it (`acquireOutboundConnection` in Haskell). It is then
     /// the governor's to give up, whether or not the peer uses it.
@@ -451,6 +454,7 @@ struct InUse {
 impl InUse {
     fn new(ours: bool) -> Arc<watch::Sender<Self>> {
         Arc::new(watch::Sender::new(Self {
+            by_stranger: !ours,
             ours,
             outbound_idle: false,
             given_up_for_room: false,
@@ -460,6 +464,11 @@ impl InUse {
             slot: None,
             pruned: None,
         }))
+    }
+
+    /// A peer that this node did not choose. See [`dugite_network::log_for_peer!`].
+    fn is_stranger(&self) -> bool {
+        self.by_stranger && !self.ours
     }
 
     fn counts(&self) -> Counts {
@@ -576,6 +585,7 @@ pub struct ConnectionTeardown {
     cancel: CancellationToken,
     mux_abort: tokio::task::AbortHandle,
     addr: SocketAddr,
+    in_use: Arc<watch::Sender<InUse>>,
 }
 
 impl ConnectionTeardown {
@@ -607,7 +617,9 @@ impl ConnectionTeardown {
     fn client_failed(&self, protocol: &'static str, reason: &str) {
         // Already being torn down: this is a consequence, not a cause.
         if !self.cancel.is_cancelled() {
-            warn!(
+            log_for_peer!(
+                WARN,
+                stranger = self.in_use.borrow().is_stranger(),
                 addr = %self.addr,
                 protocol,
                 reason,
@@ -826,7 +838,14 @@ impl PeerConnection {
         let mux_addr_for_log = addr;
         let mux_cancel = server_cancel.clone();
         let mux_ended = CancellationToken::new();
-        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel, mux_ended.clone());
+        let in_use = InUse::new(true);
+        let mux_handle = supervise_mux(
+            mux_addr_for_log,
+            mux.run(),
+            mux_cancel,
+            mux_ended.clone(),
+            in_use.clone(),
+        );
 
         // Abort the mux task (and so close the socket) if the handshake below
         // fails — see `MuxAbortGuard` (#924).
@@ -872,7 +891,7 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            in_use: InUse::new(true),
+            in_use,
         })
     }
 
@@ -958,7 +977,14 @@ impl PeerConnection {
         let mux_addr_for_log = addr;
         let mux_cancel = server_cancel.clone();
         let mux_ended = CancellationToken::new();
-        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel, mux_ended.clone());
+        let in_use = InUse::new(false);
+        let mux_handle = supervise_mux(
+            mux_addr_for_log,
+            mux.run(),
+            mux_cancel,
+            mux_ended.clone(),
+            in_use.clone(),
+        );
 
         // Abort the mux task (and so close the socket) on any early return
         // below — see `MuxAbortGuard` (#924). This is the inbound path, so a
@@ -1032,7 +1058,7 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            in_use: InUse::new(false),
+            in_use,
         })
     }
 
@@ -1041,6 +1067,7 @@ impl PeerConnection {
             cancel: self.cancel.clone(),
             mux_abort: self.mux_handle.abort_handle(),
             addr: self.addr,
+            in_use: self.in_use.clone(),
         }
     }
 
@@ -1485,7 +1512,9 @@ impl PeerConnection {
                         // mux." Reject loudly beats going quiet — a peer that
                         // sees a disconnect reconnects; a peer that sees
                         // silence waits forever.
-                        warn!(
+                        log_for_peer!(
+                            WARN,
+                            stranger = connection.in_use.borrow().is_stranger(),
                             %addr,
                             protocol = label,
                             reason = %reason,
@@ -1506,7 +1535,9 @@ impl PeerConnection {
                         }
                         restarts_in_window += 1;
                         if restarts_in_window > SERVER_RESTART_BURST {
-                            warn!(
+                            log_for_peer!(
+                                WARN,
+                                stranger = connection.in_use.borrow().is_stranger(),
                                 %addr,
                                 protocol = label,
                                 restarts = restarts_in_window,
@@ -1620,6 +1651,17 @@ impl PeerConnection {
         // Abort the mux task (drops the bearer, closing the TCP connection).
         self.mux_handle.abort();
         let _ = (&mut self.mux_handle).await;
+    }
+
+    /// The peer has opened it, but the topology names its address. Before the protocols
+    /// are started.
+    pub fn comes_from_local_root(&mut self) {
+        InUse::change(&self.in_use, |now| now.by_stranger = false);
+    }
+
+    /// Whether the peer has opened it, is no local root, and our governor does not have it.
+    pub fn is_by_stranger(&self) -> bool {
+        self.in_use.borrow().is_stranger()
     }
 
     /// The place of this connection, which the peer has opened, among the inbound ones.
@@ -1989,6 +2031,7 @@ impl PeerConnection {
         let server_cancel = cancel.child_token();
         let mux_cancel = server_cancel.clone();
         let mux_ended = CancellationToken::new();
+        let in_use = InUse::new(false);
         let mux_task = supervise_mux(
             addr,
             async move {
@@ -2003,6 +2046,7 @@ impl PeerConnection {
             },
             mux_cancel,
             mux_ended.clone(),
+            in_use.clone(),
         );
         Self {
             addr,
@@ -2033,7 +2077,7 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            in_use: InUse::new(false),
+            in_use,
         }
     }
 
@@ -2154,6 +2198,7 @@ fn supervise_mux<F>(
     mux_run: F,
     mux_cancel: CancellationToken,
     mux_ended: CancellationToken,
+    in_use: Arc<watch::Sender<InUse>>,
 ) -> JoinHandle<Result<(), MuxError>>
 where
     F: Future<Output = Result<(), MuxError>> + Send + 'static,
@@ -2166,7 +2211,10 @@ where
         let result = mux_run.await;
         match &result {
             Ok(()) => debug!(%addr, "mux exited cleanly"),
-            Err(e) => warn!(%addr, error = %e, "mux exited with error"),
+            Err(e) => {
+                let stranger = in_use.borrow().is_stranger();
+                log_for_peer!(WARN, stranger = stranger, %addr, error = %e, "mux exited with error");
+            }
         }
         result
     })

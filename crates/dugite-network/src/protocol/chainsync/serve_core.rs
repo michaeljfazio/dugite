@@ -174,7 +174,7 @@ impl ServeCore {
         mut rollback_rx: broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
         let task_id = self as *const _ as usize;
-        tracing::info!(
+        tracing::debug!(
             task_id,
             protocol = self.protocol,
             "chainsync server: task started"
@@ -211,7 +211,7 @@ impl ServeCore {
                 }
             };
             let msg_bytes = received.map_err(|e| {
-                tracing::info!(
+                tracing::debug!(
                     task_id,
                     protocol = self.protocol,
                     error = %e,
@@ -364,7 +364,9 @@ impl ServeCore {
                             channel.send(response).await.map_err(ProtocolError::from)?;
                             return Ok(());
                         }
-                        tracing::warn!(
+                        crate::log_for_peer!(
+                            WARN,
+                            stranger = true,
                             protocol = self.protocol,
                             claimed_slot = slot,
                             actual_slot,
@@ -465,7 +467,7 @@ impl ServeCore {
         }
 
         // We're at the tip — send MsgAwaitReply and wait for announcement.
-        tracing::info!(
+        tracing::debug!(
             task_id,
             protocol = self.protocol,
             cursor_slot = self.cursor_slot,
@@ -473,7 +475,7 @@ impl ServeCore {
         );
         let await_msg = encode_message(&ChainSyncMessage::MsgAwaitReply);
         channel.send(await_msg).await.map_err(|e| {
-            tracing::warn!(
+            tracing::debug!(
                 task_id,
                 protocol = self.protocol,
                 error = %e,
@@ -531,7 +533,7 @@ impl ServeCore {
                     }
                 }
                 announcement = announcement_rx.recv() => {
-                    tracing::info!(
+                    tracing::debug!(
                         task_id,
                         protocol = self.protocol,
                         cursor_slot = self.cursor_slot,
@@ -556,7 +558,9 @@ impl ServeCore {
                                 .await?
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(
+                            crate::log_for_peer!(
+                                WARN,
+                                stranger = true,
                                 n,
                                 protocol = self.protocol,
                                 "chainsync server: announcement channel lagged; catching up from tip"
@@ -570,7 +574,9 @@ impl ServeCore {
                     }
                 }
                 _ = tokio::time::sleep(timeout) => {
-                    tracing::warn!(
+                    crate::log_for_peer!(
+                        WARN,
+                        stranger = true,
                         task_id,
                         protocol = self.protocol,
                         cursor_slot = self.cursor_slot,
@@ -633,7 +639,7 @@ impl ServeCore {
             if self.cursor_at_origin {
                 Self::follow_cuts(&mut cursor, rollback_rx);
             } else if let Some(to) = self.displaced(cursor, block_provider, rollback_rx)? {
-                tracing::info!(
+                tracing::debug!(
                     task_id,
                     protocol = self.protocol,
                     cursor_slot = self.cursor_slot,
@@ -666,7 +672,9 @@ impl ServeCore {
         };
         let lookup_elapsed = lookup_start.elapsed();
         if lookup_elapsed.as_millis() > 50 {
-            tracing::warn!(
+            crate::log_for_peer!(
+                WARN,
+                stranger = true,
                 task_id,
                 protocol = self.protocol,
                 cursor_slot = self.cursor_slot,
@@ -717,7 +725,9 @@ impl ServeCore {
         let send_result = channel.send(response).await;
         let send_elapsed = send_start.elapsed();
         if send_elapsed.as_millis() > 100 {
-            tracing::warn!(
+            crate::log_for_peer!(
+                WARN,
+                stranger = true,
                 task_id,
                 protocol = self.protocol,
                 cursor_slot = self.cursor_slot,
@@ -728,7 +738,7 @@ impl ServeCore {
             );
         }
         send_result.map_err(ProtocolError::from)?;
-        tracing::info!(
+        tracing::debug!(
             task_id,
             protocol = self.protocol,
             cursor_slot = self.cursor_slot,
@@ -794,7 +804,7 @@ impl ServeCore {
         let at = cut_to.unwrap_or((self.cursor_slot, self.cursor_hash));
         let to = self.displaced(at, block_provider, rollback_rx)?;
         if let Some(to) = to.or(cut_to) {
-            tracing::info!(
+            tracing::debug!(
                 protocol = self.protocol,
                 cursor_slot = self.cursor_slot,
                 rewind_slot = to.0,
@@ -840,7 +850,9 @@ impl ServeCore {
                 return Ok(Some((slot, hash)));
             }
             if !Self::follow_cuts(&mut at, rollback_rx) {
-                tracing::warn!(
+                crate::log_for_peer!(
+                    WARN,
+                    stranger = true,
                     protocol = self.protocol,
                     slot = at.0,
                     "chainsync server: the client's position was on a branch that is \
@@ -870,7 +882,7 @@ impl ServeCore {
             Point::Specific(slot, hash)
         };
 
-        tracing::info!(
+        tracing::debug!(
             protocol = self.protocol,
             rollback_slot = slot,
             cursor_slot = self.cursor_slot,

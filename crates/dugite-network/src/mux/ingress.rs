@@ -148,7 +148,8 @@ impl IngressTask {
                     return Ok(());
                 }
                 Err(e) => {
-                    tracing::warn!("mux ingress: bearer read error: {e}");
+                    // The caller of `Mux::run` logs the error; so below.
+                    tracing::debug!("mux ingress: bearer read error: {e}");
                     return Err(MuxError::Bearer(e));
                 }
             };
@@ -293,7 +294,7 @@ impl IngressTask {
                     //
                     // Haskell `Ouroboros.Network.Mux.Ingress` terminates the bearer on
                     // any unknown protocol ID. We match that behaviour.
-                    tracing::warn!(
+                    tracing::debug!(
                         protocol_id = header.protocol_id,
                         direction = ?local_direction,
                         payload_len = header.payload_length,

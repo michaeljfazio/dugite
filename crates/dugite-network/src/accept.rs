@@ -13,6 +13,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, error};
@@ -42,6 +43,58 @@ impl LogLimit {
         }
         self.last = Some(Instant::now());
         Some(std::mem::take(&mut self.left_out))
+    }
+}
+
+/// What strangers have caused that is worth a log line, whether it was written or not.
+/// [`crate::log_for_peer!`] counts here.
+pub static CAUSED_BY_STRANGERS: AtomicU64 = AtomicU64::new(0);
+
+/// The [`LogLimit`] of one place in the code, for all peers together. For
+/// [`crate::log_for_peer!`].
+#[doc(hidden)]
+pub struct StrangerLimit(parking_lot::Mutex<LogLimit>);
+
+impl StrangerLimit {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self(parking_lot::Mutex::new(LogLimit {
+            last: None,
+            left_out: 0,
+        }))
+    }
+
+    pub fn note(&self) -> Option<u64> {
+        CAUSED_BY_STRANGERS.fetch_add(1, Ordering::Relaxed);
+        self.0.lock().due()
+    }
+}
+
+/// Log what a peer has caused. A stranger decides how often that is, so of what strangers
+/// cause at one place in the code, one line a minute has the level given and the number
+/// left out; the others are Debug. What `stranger = false` causes is logged each time: a
+/// peer that we have chosen, or that the topology names.
+#[macro_export]
+macro_rules! log_for_peer {
+    ($level:ident, stranger = $stranger:expr, $($line:tt)+) => {{
+        static LIMIT: $crate::accept::StrangerLimit = $crate::accept::StrangerLimit::new();
+        let left_out = if $stranger { LIMIT.note() } else { Some(0) };
+        match left_out {
+            Some(0) => ::tracing::event!(::tracing::Level::$level, $($line)+),
+            Some(left_out) => {
+                ::tracing::event!(::tracing::Level::$level, left_out, $($line)+)
+            }
+            None => ::tracing::debug!($($line)+),
+        }
+    }};
+}
+
+/// The start of a text that a peer has sent, for the log.
+pub fn shortened(text: &str) -> &str {
+    const LONGEST: usize = 200;
+    match text.char_indices().nth(LONGEST) {
+        Some((end, _)) => &text[..end],
+        None => text,
     }
 }
 
@@ -137,6 +190,13 @@ impl AcceptFailures {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_from_a_peer_is_cut_between_two_characters() {
+        assert_eq!(shortened("refused"), "refused");
+        assert_eq!(shortened(&"\u{e9}".repeat(200)).chars().count(), 200);
+        assert_eq!(shortened(&"\u{e9}".repeat(5760)).chars().count(), 200);
+    }
 
     #[test]
     fn an_ipv6_address_counts_as_its_64_and_any_other_as_itself() {

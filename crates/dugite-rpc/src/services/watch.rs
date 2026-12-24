@@ -241,7 +241,9 @@ async fn spawn_watch_tx_stream_beta(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!(
+                            dugite_network::log_for_peer!(
+                                WARN,
+                                stranger = true,
                                 lagged = n,
                                 "WatchTx: apply broadcast lagged; client may have missed blocks"
                             );

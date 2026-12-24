@@ -257,7 +257,9 @@ async fn spawn_follow_tip_stream_beta(
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!(
+                            dugite_network::log_for_peer!(
+                                WARN,
+                                stranger = true,
                                 lagged = n,
                                 "FollowTip: apply broadcast lagged; client may have missed blocks"
                             );
