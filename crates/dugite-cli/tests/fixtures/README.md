@@ -31,6 +31,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |
 | `collection_sizes/cardano-cli-11.7.json` | `collection_sizes.rs` |
 | `script_witnesses/cardano-cli-11.7.json` | `transactions.rs` |
+| `tx_fields/cardano-cli-11.7.json` | `transactions.rs` |
 
 ## Upstream goldens
 

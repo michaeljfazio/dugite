@@ -144,25 +144,27 @@ pub type TxMetadata = BTreeMap<u64, Metadatum>;
 
 // ─── Reading metadata files (cardano-cli `readTxMetadata`) ────────────────
 
-/// Read and merge the metadata files and build the auxiliary data, as
+/// Read and merge the metadata files and build the auxiliary data, with the native scripts in
+/// `scripts`, as
 /// [`read_tx_metadata`] and [`auxiliary_data_cbor`] do, on a thread whose
 /// stack holds [`MAX_DEPTH`] levels of nesting. cardano-cli accepts metadata
 /// nested far deeper than the default stack allows a recursive reader.
 pub fn build_auxiliary_data(
     schema: JsonSchema,
     files: &[MetadataFileArg],
+    scripts: &[Vec<u8>],
 ) -> anyhow::Result<Option<Vec<u8>>> {
     // No metadata, no auxiliary data, and no worker: reserving the big stack
     // can itself fail (`ulimit -v` below it, or strict overcommit), and that
     // must never break a build that carries no metadata.
     if files.is_empty() {
-        return Ok(None);
+        return Ok(auxiliary_data_cbor(&TxMetadata::new(), scripts));
     }
     #[cfg(test)]
     WORKER_SPAWNS.with(|n| n.set(n.get() + 1));
     with_nesting_stack(|| {
         read_tx_metadata(schema, files)
-            .map(|md| auxiliary_data_cbor(&md))
+            .map(|md| auxiliary_data_cbor(&md, scripts))
             .map_err(|e| anyhow::anyhow!("{e:#}"))
     })?
 }
@@ -238,17 +240,28 @@ fn read_metadata_file(
 // ─── Auxiliary data ────────────────────────────────────────────────────────
 
 /// The auxiliary data cardano-api builds for this metadata in the Alonzo and
-/// later eras: `#6.259({0: metadata})`, or nothing when the metadata is
-/// empty (`guard (not (Map.null ms && null ss))` in `toAuxiliaryData`).
-pub fn auxiliary_data_cbor(md: &TxMetadata) -> Option<Vec<u8>> {
-    if md.is_empty() {
+/// later eras: `#6.259({0: metadata, 1: [native script]})` without what is empty, or nothing when
+/// both are (`guard (not (Map.null ms && null ss))` in `toAuxiliaryData`). The scripts keep their
+/// order, also one that is given twice.
+pub fn auxiliary_data_cbor(md: &TxMetadata, scripts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if md.is_empty() && scripts.is_empty() {
         return None;
     }
     let mut out = Vec::new();
     head(&mut out, 6, 259);
-    head(&mut out, 5, 1);
-    head(&mut out, 0, 0);
-    encode_metadata_map(&mut out, md);
+    head(
+        &mut out,
+        5,
+        u64::from(!md.is_empty()) + u64::from(!scripts.is_empty()),
+    );
+    if !md.is_empty() {
+        head(&mut out, 0, 0);
+        encode_metadata_map(&mut out, md);
+    }
+    if !scripts.is_empty() {
+        head(&mut out, 0, 1);
+        super::transaction::write_var_len_list(&mut out, scripts);
+    }
     Some(out)
 }
 
@@ -1301,7 +1314,7 @@ mod tests {
 
     fn aux_hex(schema: JsonSchema, json: &str) -> String {
         let md = metadata_from_json(schema, &parse_json(json).unwrap()).unwrap();
-        hex::encode(auxiliary_data_cbor(&md).unwrap())
+        hex::encode(auxiliary_data_cbor(&md, &[]).unwrap())
     }
 
     /// The labels sit at the top level of the metadata map, inside the
@@ -1322,7 +1335,7 @@ mod tests {
     #[test]
     fn no_metadata_files_start_no_worker() {
         let before = WORKER_SPAWNS.with(|n| n.get());
-        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[])
+        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[], &[])
             .unwrap()
             .is_none());
         assert_eq!(WORKER_SPAWNS.with(|n| n.get()), before);
@@ -1337,7 +1350,7 @@ mod tests {
         std::fs::write(&f, r#"{"1": 1}"#).unwrap();
         let before = WORKER_SPAWNS.with(|n| n.get());
         let arg = parse_metadata_json_file_arg(f.to_str().unwrap()).unwrap();
-        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[arg])
+        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[arg], &[])
             .unwrap()
             .is_some());
         assert_eq!(WORKER_SPAWNS.with(|n| n.get()), before + 1);
@@ -1347,7 +1360,7 @@ mod tests {
     #[test]
     fn empty_metadata_produces_no_auxiliary_data() {
         let md = metadata_from_json(JsonSchema::NoSchema, &parse_json("{}").unwrap()).unwrap();
-        assert!(auxiliary_data_cbor(&md).is_none());
+        assert!(auxiliary_data_cbor(&md, &[]).is_none());
     }
 
     #[test]

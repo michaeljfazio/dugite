@@ -5,60 +5,153 @@
 //! can never be spent, so what is not clear is refused. `INDEX:VALUE` names the output instead,
 //! counted from 0.
 
-use clap::{ArgMatches, Args, Command, FromArgMatches};
+use super::script_options::Data;
+use clap::builder::ArgAction;
+use clap::{Arg, ArgMatches, Args, Command, FromArgMatches};
 use std::path::PathBuf;
 
-#[derive(Args, Debug)]
-struct RawTxOuts {
-    /// Transaction outputs (format: address+amount)
-    #[arg(long, num_args = 1..)]
-    tx_out: Vec<String>,
-    /// Inline datum (CIP-32) of the --tx-out before it, as JSON without a schema.
-    ///
-    /// `42` is a number and `{"int": 42}` a map, as in cardano-cli.
-    /// `INDEX:JSON` names the output, counted from 0.
-    #[arg(long, value_name = "[INDEX:]JSON", allow_hyphen_values = true)]
-    tx_out_inline_datum_value: Vec<String>,
-    /// File with the inline datum (CIP-32) of the --tx-out before it, in the detailed JSON schema:
-    /// `{"int": 42}`.
-    ///
-    /// `INDEX:FILE` names the output, counted from 0.
-    #[arg(long, value_name = "[INDEX:]FILE")]
-    tx_out_inline_datum_file: Vec<String>,
-    /// Plutus script text envelope that the --tx-out before it carries as reference script
-    /// (CIP-33).
-    ///
-    /// `INDEX:FILE` names the output, counted from 0.
-    #[arg(long, value_name = "[INDEX:]FILE")]
-    tx_out_reference_script_file: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Datum {
-    /// JSON without a schema
-    Value(String),
-    /// a file in the detailed schema
-    File(PathBuf),
+pub(super) enum Datum {
+    /// In the output (CIP-32)
+    Inline(Data),
+    /// Only its hash is in the output
+    HashOf(Data),
+    /// Its hash is in the output, and the transaction has the datum
+    Embedded(Data),
+    /// The hash in hex
+    Hash(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TxOut {
+pub(super) struct TxOut {
     /// `address+amount`
     pub text: String,
-    pub inline_datum: Option<Datum>,
+    pub datum: Option<Datum>,
     pub reference_script_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
-pub(crate) struct TxOuts(pub Vec<TxOut>);
+pub(super) struct TxOuts(pub Vec<TxOut>);
+
+/// What the argument of an option is.
+enum Kind {
+    Datum(fn(String) -> Datum),
+    ReferenceScript,
+}
+
+struct OutOption {
+    name: &'static str,
+    value: &'static str,
+    kind: Kind,
+    help: &'static str,
+}
+
+const OWNER: &str = "tx-out";
+
+macro_rules! data {
+    ($datum:ident, $form:ident) => {
+        Kind::Datum(|text| Datum::$datum(Data::$form(text.into())))
+    };
+}
+
+const OPTIONS: &[OutOption] = &[
+    OutOption {
+        name: "tx-out-inline-datum-value",
+        value: "[INDEX:]JSON",
+        kind: data!(Inline, Value),
+        help:
+            "Inline datum (CIP-32) of the --tx-out before it, as JSON without a schema: `42` is a \
+               number and `{\"int\": 42}` a map, as in cardano-cli. `INDEX:JSON` names the output, \
+               counted from 0",
+    },
+    OutOption {
+        name: "tx-out-inline-datum-file",
+        value: "[INDEX:]FILE",
+        kind: data!(Inline, File),
+        help:
+            "File with the inline datum (CIP-32) of the --tx-out before it, in the detailed JSON \
+               schema: `{\"int\": 42}`. `INDEX:FILE` names the output, counted from 0",
+    },
+    OutOption {
+        name: "tx-out-inline-datum-cbor-file",
+        value: "[INDEX:]FILE",
+        kind: data!(Inline, CborFile),
+        help: "File with the CBOR of the inline datum (CIP-32) of the --tx-out before it",
+    },
+    OutOption {
+        name: "tx-out-datum-hash",
+        value: "[INDEX:]HASH",
+        kind: Kind::Datum(Datum::Hash),
+        help:
+            "Hash of the datum of the --tx-out before it. Whoever spends the output needs the datum",
+    },
+    OutOption {
+        name: "tx-out-datum-hash-value",
+        value: "[INDEX:]JSON",
+        kind: data!(HashOf, Value),
+        help: "Like --tx-out-datum-hash, with the hash of this datum, JSON without a schema",
+    },
+    OutOption {
+        name: "tx-out-datum-hash-file",
+        value: "[INDEX:]FILE",
+        kind: data!(HashOf, File),
+        help: "Like --tx-out-datum-hash, with the hash of the datum in this file, in the detailed \
+               JSON schema",
+    },
+    OutOption {
+        name: "tx-out-datum-hash-cbor-file",
+        value: "[INDEX:]FILE",
+        kind: data!(HashOf, CborFile),
+        help: "Like --tx-out-datum-hash, with the hash of the datum in this file with CBOR",
+    },
+    OutOption {
+        name: "tx-out-datum-embed-value",
+        value: "[INDEX:]JSON",
+        kind: data!(Embedded, Value),
+        help: "Like --tx-out-datum-hash-value, and the transaction has the datum too",
+    },
+    OutOption {
+        name: "tx-out-datum-embed-file",
+        value: "[INDEX:]FILE",
+        kind: data!(Embedded, File),
+        help: "Like --tx-out-datum-hash-file, and the transaction has the datum too",
+    },
+    OutOption {
+        name: "tx-out-datum-embed-cbor-file",
+        value: "[INDEX:]FILE",
+        kind: data!(Embedded, CborFile),
+        help: "Like --tx-out-datum-hash-cbor-file, and the transaction has the datum too",
+    },
+    OutOption {
+        name: "tx-out-reference-script-file",
+        value: "[INDEX:]FILE",
+        kind: Kind::ReferenceScript,
+        help: "Script file that the --tx-out before it carries as reference script (CIP-33). \
+               `INDEX:FILE` names the output, counted from 0",
+    },
+];
 
 impl Args for TxOuts {
     fn augment_args(command: Command) -> Command {
-        RawTxOuts::augment_args(command)
+        let owner = Arg::new(OWNER)
+            .long(OWNER)
+            .action(ArgAction::Append)
+            .num_args(1..)
+            .value_name("TX_OUT")
+            .help("Transaction outputs (format: address+amount)");
+        let options = OPTIONS.iter().map(|option| {
+            Arg::new(option.name)
+                .long(option.name)
+                .action(ArgAction::Append)
+                .value_name(option.value)
+                .allow_hyphen_values(option.value.ends_with("JSON"))
+                .help(option.help)
+        });
+        command.arg(owner).args(options)
     }
 
     fn augment_args_for_update(command: Command) -> Command {
-        RawTxOuts::augment_args_for_update(command)
+        Self::augment_args(command)
     }
 }
 
@@ -68,31 +161,14 @@ impl FromArgMatches for TxOuts {
     }
 
     fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
-        let positions =
-            |id: &str| -> Vec<usize> { matches.indices_of(id).into_iter().flatten().collect() };
-        let at = [
-            positions("tx_out"),
-            positions("tx_out_inline_datum_value"),
-            positions("tx_out_inline_datum_file"),
-            positions("tx_out_reference_script_file"),
-        ];
-        let raw = RawTxOuts::from_arg_matches_mut(matches)?;
-        let texts = [
-            raw.tx_out,
-            raw.tx_out_inline_datum_value,
-            raw.tx_out_inline_datum_file,
-            raw.tx_out_reference_script_file,
-        ];
-        let mut placed = at
-            .into_iter()
-            .zip(texts)
-            .map(|(at, texts)| at.into_iter().zip(texts).collect::<Vec<Placed>>());
-        let mut next = || placed.next().unwrap_or_default();
-        group(next(), next(), next(), next())
-            .map(Self)
-            .map_err(|message| {
-                clap::Error::raw(clap::error::ErrorKind::ValueValidation, message + "\n")
-            })
+        let outs = take(matches, OWNER);
+        let options = OPTIONS
+            .iter()
+            .map(|option| (option, take(matches, option.name)))
+            .collect();
+        group(outs, options).map(Self).map_err(|message| {
+            clap::Error::raw(clap::error::ErrorKind::ValueValidation, message + "\n")
+        })
     }
 
     fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
@@ -104,11 +180,16 @@ impl FromArgMatches for TxOuts {
 /// An argument and its place on the command line.
 pub(super) type Placed = (usize, String);
 
+/// The arguments of an option, each with its place on the command line.
+pub(super) fn take(matches: &mut ArgMatches, id: &str) -> Vec<Placed> {
+    let places: Vec<usize> = matches.indices_of(id).into_iter().flatten().collect();
+    let texts = matches.remove_many::<String>(id).into_iter().flatten();
+    places.into_iter().zip(texts).collect()
+}
+
 fn group(
     tx_outs: Vec<Placed>,
-    datum_values: Vec<Placed>,
-    datum_files: Vec<Placed>,
-    script_files: Vec<Placed>,
+    options: Vec<(&OutOption, Vec<Placed>)>,
 ) -> Result<Vec<TxOut>, String> {
     let (places, mut outs): (Vec<usize>, Vec<TxOut>) = tx_outs
         .into_iter()
@@ -120,27 +201,24 @@ fn group(
             (place, out)
         })
         .unzip();
-    type ToDatum = fn(String) -> Datum;
-    let datums: [(&str, Vec<Placed>, ToDatum); 2] = [
-        ("--tx-out-inline-datum-value", datum_values, Datum::Value),
-        ("--tx-out-inline-datum-file", datum_files, |text| {
-            Datum::File(text.into())
-        }),
-    ];
-    for (option, arguments, datum) in datums {
+    for (option, arguments) in options {
+        let name = format!("--{}", option.name);
         for argument in arguments {
-            let (index, text) = owner(option, argument, ("--tx-out", "output"), &places)?;
-            if outs[index].inline_datum.replace(datum(text)).is_some() {
-                return Err(format!("{option}: output {index} has a datum already"));
+            let (index, text) = owner(&name, argument, ("--tx-out", "output"), &places)?;
+            let out = &mut outs[index];
+            let (taken, noun) = match &option.kind {
+                Kind::Datum(datum) => (out.datum.replace(datum(text)).is_some(), "datum"),
+                Kind::ReferenceScript => {
+                    let file = Some(text.into());
+                    (
+                        std::mem::replace(&mut out.reference_script_file, file).is_some(),
+                        "script",
+                    )
+                }
+            };
+            if taken {
+                return Err(format!("{name}: output {index} has a {noun} already"));
             }
-        }
-    }
-    let option = "--tx-out-reference-script-file";
-    for argument in script_files {
-        let (index, text) = owner(option, argument, ("--tx-out", "output"), &places)?;
-        let script = &mut outs[index].reference_script_file;
-        if script.replace(text.into()).is_some() {
-            return Err(format!("{option}: output {index} has a script already"));
         }
     }
     Ok(outs)
@@ -148,26 +226,39 @@ fn group(
 
 /// The index of the owner that the argument belongs to, and the argument without its `INDEX:`.
 /// `owners` has the places of the option `owner_option`, `noun` names one of them.
-pub(super) fn owner(
+fn owner(
     option: &str,
     (place, text): Placed,
     (owner_option, noun): (&str, &str),
     owners: &[usize],
 ) -> Result<(usize, String), String> {
-    if let Some((index, rest)) = text.split_once(':') {
-        if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
-            return match index.parse() {
-                Ok(index) if index < owners.len() => Ok((index, rest.to_owned())),
-                _ => Err(format!(
-                    "{option}: there is no {noun} {index}; {} are given, counted from 0",
-                    owners.len()
-                )),
-            };
-        }
+    if let Some(named) = named_owner(option, &text, noun, owners.len())? {
+        return Ok(named);
     }
     match owners.iter().rposition(|owner| *owner < place) {
         Some(index) => Ok((index, text)),
         None => Err(format!("{option} has no {owner_option} before it")),
+    }
+}
+
+/// The `INDEX` of an argument `INDEX:VALUE`, and the value. None for an argument without one.
+pub(super) fn named_owner(
+    option: &str,
+    text: &str,
+    noun: &str,
+    owners: usize,
+) -> Result<Option<(usize, String)>, String> {
+    let Some((index, rest)) = text.split_once(':') else {
+        return Ok(None);
+    };
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    match index.parse() {
+        Ok(index) if index < owners => Ok(Some((index, rest.to_owned()))),
+        _ => Err(format!(
+            "{option}: there is no {noun} {index}; {owners} are given, counted from 0"
+        )),
     }
 }
 
@@ -196,10 +287,11 @@ mod tests {
         let cli = Cli::try_parse_from(["test"].into_iter().chain(words))
             .map_err(|error| error.to_string())?;
         let show = |out: TxOut| {
-            let datum = match out.inline_datum {
+            let datum = match out.datum {
                 None => String::new(),
-                Some(Datum::Value(text)) => format!(" d={text}"),
-                Some(Datum::File(path)) => format!(" f={}", path.display()),
+                Some(Datum::Inline(Data::Value(text))) => format!(" d={text}"),
+                Some(Datum::Inline(Data::File(path))) => format!(" f={}", path.display()),
+                Some(other) => format!(" {other:?}"),
             };
             let script = out
                 .reference_script_file
@@ -207,6 +299,11 @@ mod tests {
             out.text + &datum + &script
         };
         Ok(cli.outs.0.into_iter().map(show).collect())
+    }
+
+    #[test]
+    fn the_definitions_are_right_for_clap() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
     }
 
     #[test]
@@ -222,6 +319,15 @@ mod tests {
             ("-o a -d 1 --fee 5 -s x -o b", vec!["a d=1 s=x", "b"]),
             ("-o a b -d 1 -o c", vec!["a", "b d=1", "c"]),
             (r#"-o a -d {"1":2}"#, vec![r#"a d={"1":2}"#]),
+            (
+                "-o a --tx-out-datum-hash 5a -o b --tx-out-datum-hash-value -1 -o c \
+                 --tx-out-datum-embed-cbor-file x",
+                vec![
+                    "a Hash(\"5a\")",
+                    "b HashOf(Value(\"-1\"))",
+                    "c Embedded(CborFile(\"x\"))",
+                ],
+            ),
             ("--fee 5", vec![]),
         ] {
             assert_eq!(parse(line).unwrap(), expected, "{line}");
@@ -249,6 +355,10 @@ mod tests {
             ("-o a -d 1 -d 2 -o b", "output 0 has a datum already"),
             ("-o a -d 1 -f x", "output 0 has a datum already"),
             ("-o a -o b -d 1 -f 1:x", "output 1 has a datum already"),
+            (
+                "-o a -d 1 --tx-out-datum-hash 5a",
+                "output 0 has a datum already",
+            ),
             ("-o a -s x -s y", "output 0 has a script already"),
             ("-o a -d 1:1", "there is no output 1"),
             ("-o a -d 99999999999999999999:1", "there is no output 999"),

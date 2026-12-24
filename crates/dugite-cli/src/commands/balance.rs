@@ -79,7 +79,7 @@ impl Amounts {
             address: address.to_string(),
             lovelace: u64::try_from(self.lovelace).context("the change is too large")?,
             tokens,
-            inline_datum_cbor: None,
+            datum: None,
             script_ref: None,
         }))
     }

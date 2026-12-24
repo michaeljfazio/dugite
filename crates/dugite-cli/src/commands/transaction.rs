@@ -56,6 +56,9 @@ struct BuildArgs {
     /// Without `--socket-path` it is required.
     #[arg(long, value_parser = digits)]
     fee: Option<u64>,
+    /// The first slot in which the transaction is valid
+    #[arg(long, value_parser = whole_number)]
+    invalid_before: Option<u64>,
     /// Time-to-live (slot number)
     #[arg(long, visible_alias = "invalid-hereafter", value_parser = whole_number)]
     ttl: Option<u64>,
@@ -86,9 +89,37 @@ struct BuildArgs {
     /// Collateral inputs for Plutus scripts (format: tx_hash#index)
     #[arg(long)]
     tx_in_collateral: Vec<String>,
+    /// Output that gets back what is left of the collateral if a Plutus script fails (format as
+    /// --tx-out)
+    #[arg(long, value_name = "TX_OUT")]
+    tx_out_return_collateral: Option<String>,
+    /// Lovelace that the transaction loses if a Plutus script fails
+    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
+    tx_total_collateral: Option<u64>,
+    /// The Plutus scripts succeed (the default)
+    #[arg(long, conflicts_with = "script_invalid")]
+    script_valid: bool,
+    /// A Plutus script fails. If a node takes the transaction, the collateral is lost
+    #[arg(long)]
+    script_invalid: bool,
+    /// Signing key file of a required signer: a payment, stake pool or genesis delegate key. May be
+    /// repeated. The transaction gets the hash of its verification key, no signature
+    #[arg(long, value_name = "FILE")]
+    required_signer: Vec<PathBuf>,
     /// Required signers (key hash hex)
     #[arg(long)]
     required_signer_hash: Vec<String>,
+    /// Script file for the auxiliary data. May be repeated. Only native scripts are written, as in
+    /// cardano-cli
+    #[arg(long, value_name = "FILE")]
+    auxiliary_script_file: Vec<PathBuf>,
+    /// The lovelace in the treasury, which Plutus scripts can see. If it is not the right one, a
+    /// node refuses the transaction
+    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
+    current_treasury_value: Option<u64>,
+    /// Lovelace that the transaction gives to the treasury
+    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
+    treasury_donation: Option<u64>,
     /// Reference inputs visible to Plutus scripts but not consumed (CIP-31).
     /// Format: tx_hash#index (repeatable).
     #[arg(long)]
@@ -101,6 +132,9 @@ struct BuildArgs {
     /// taken from the node instead.
     #[arg(long, value_name = "FILEPATH")]
     protocol_params_file: Option<PathBuf>,
+    /// Write canonical CBOR (RFC 7049, section 3.9)
+    #[arg(long)]
+    out_canonical_cbor: bool,
     /// Output file for the transaction, which has no signatures yet
     #[arg(long)]
     out_file: PathBuf,
@@ -292,10 +326,17 @@ pub(crate) struct ParsedTxOutput {
     pub(crate) lovelace: u64,
     /// Native tokens: Vec<(policy_hex, asset_name_hex, quantity)>
     pub(crate) tokens: Vec<(String, String, u64)>,
-    /// Inline datum CBOR bytes (CIP-32), set via --tx-out-inline-datum-value/file
-    pub(crate) inline_datum_cbor: Option<Vec<u8>>,
+    pub(crate) datum: Option<OutputDatum>,
     /// Reference script (CIP-33)
     pub(crate) script_ref: Option<Script>,
+}
+
+/// The datum of an output.
+#[derive(Clone, Debug)]
+pub(crate) enum OutputDatum {
+    /// Its CBOR (CIP-32)
+    Inline(Vec<u8>),
+    Hash(Hash32),
 }
 
 /// Parse `address+value`. The value is what cardano-cli takes: terms with a `+` between them, each
@@ -362,25 +403,33 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
         address: address.to_string(),
         lovelace: lovelace.with_context(|| format!("no lovelace in '{s}'"))?,
         tokens,
-        inline_datum_cbor: None,
+        datum: None,
         script_ref: None,
     })
 }
 
-/// A `--tx-out` with its datum and its script.
-fn read_output(out: &TxOut) -> Result<ParsedTxOutput> {
+/// A `--tx-out` with its datum and its script, and the datum that the transaction gets with it.
+fn read_output(out: &TxOut) -> Result<(ParsedTxOutput, Option<Vec<u8>>)> {
     let mut output = parse_tx_output(&out.text)?;
-    output.inline_datum_cbor = match &out.inline_datum {
+    let hash = |datum: &[u8]| OutputDatum::Hash(dugite_primitives::hash::blake2b_256(datum));
+    let mut embedded = None;
+    output.datum = match &out.datum {
         None => None,
-        Some(Datum::Value(text)) => Some(script_data::from_value(text)?),
-        Some(Datum::File(path)) => Some(script_data::from_json_file(path)?),
+        Some(Datum::Inline(data)) => Some(OutputDatum::Inline(data.read()?)),
+        Some(Datum::HashOf(data)) => Some(hash(&data.read()?)),
+        Some(Datum::Embedded(data)) => Some(hash(embedded.insert(data.read()?))),
+        Some(Datum::Hash(text)) => {
+            let hash = Hash32::from_hex(text)
+                .with_context(|| format!("--tx-out-datum-hash '{text}' is not a hash"))?;
+            Some(OutputDatum::Hash(hash))
+        }
     };
     output.script_ref = out
         .reference_script_file
         .as_ref()
         .map(|path| Script::read(path))
         .transpose()?;
-    Ok(output)
+    Ok((output, embedded))
 }
 
 /// Load a Conway proposal file (text envelope) and return the raw CBOR bytes.
@@ -578,12 +627,13 @@ fn encode_output(output: &ParsedTxOutput) -> Result<Vec<u8>> {
     let value = dugite_serialization::encode_value(&output_value(output)?);
     let addr_bytes = payment_address("--tx-out", &output.address)?.to_bytes();
 
-    let needs_map_format = output.inline_datum_cbor.is_some() || output.script_ref.is_some();
+    let is_inline = matches!(output.datum, Some(OutputDatum::Inline(_)));
+    let needs_map_format = is_inline || output.script_ref.is_some();
 
     if needs_map_format {
         // Post-Alonzo map format: {0: address, 1: value, ?2: datum_option, ?3: script_ref}
         let mut map_count = 2u64; // 0: address, 1: value (always present)
-        if output.inline_datum_cbor.is_some() {
+        if output.datum.is_some() {
             map_count += 1;
         }
         if output.script_ref.is_some() {
@@ -599,13 +649,21 @@ fn encode_output(output: &ParsedTxOutput) -> Result<Vec<u8>> {
         enc.u32(1)?;
         enc.writer_mut().extend_from_slice(&value);
 
-        // Key 2: inline datum — [1, #6.24(datum_cbor)]
-        if let Some(ref datum_cbor) = output.inline_datum_cbor {
+        // Key 2: [0, hash] or, for an inline datum, [1, #6.24(datum_cbor)]
+        if let Some(datum) = &output.datum {
             enc.u32(2)?;
             enc.array(2)?;
-            enc.u64(1)?; // 1 = inline datum (0 would be datum hash)
-            enc.tag(minicbor::data::Tag::new(24))?;
-            enc.bytes(datum_cbor)?;
+            match datum {
+                OutputDatum::Hash(hash) => {
+                    enc.u64(0)?;
+                    enc.bytes(hash.as_bytes())?;
+                }
+                OutputDatum::Inline(datum_cbor) => {
+                    enc.u64(1)?;
+                    enc.tag(minicbor::data::Tag::new(24))?;
+                    enc.bytes(datum_cbor)?;
+                }
+            }
         }
 
         // Key 3: script_ref — #6.24([script_type, script])
@@ -615,12 +673,29 @@ fn encode_output(output: &ParsedTxOutput) -> Result<Vec<u8>> {
             enc.bytes(&script.reference_cbor())?;
         }
     } else {
-        // [address, value]
-        enc.array(2)?;
+        // [address, value], or [address, value, datum hash]
+        let hash = match &output.datum {
+            Some(OutputDatum::Hash(hash)) => Some(hash),
+            _ => None,
+        };
+        enc.array(2 + u64::from(hash.is_some()))?;
         enc.bytes(&addr_bytes)?;
         enc.writer_mut().extend_from_slice(&value);
+        if let Some(hash) = hash {
+            minicbor::Encoder::new(&mut encoded).bytes(hash.as_bytes())?;
+        }
     }
     Ok(encoded)
+}
+
+/// The fields that few transactions have.
+#[derive(Debug, Default)]
+struct RareFields {
+    collateral_return: Option<ParsedTxOutput>,
+    total_collateral: Option<u64>,
+    invalid_before: Option<u64>,
+    current_treasury_value: Option<u64>,
+    treasury_donation: Option<u64>,
 }
 
 /// Build a CBOR transaction body, byte for byte as cardano-cli 11.7 does.
@@ -648,7 +723,10 @@ fn build_tx_body_cbor(
     reference_inputs: &[(Hash32, u32)],
     votes: &[Vec<u8>],
     proposals: &[Vec<u8>],
+    rare: &RareFields,
 ) -> Result<Vec<u8>> {
+    // The ledger leaves out a donation of 0, but not a treasury of 0.
+    let donation = rare.treasury_donation.filter(|donation| *donation > 0);
     let mut buf = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut buf);
 
@@ -690,6 +768,16 @@ fn build_tx_body_cbor(
     if !proposals.is_empty() {
         field_count += 1;
     }
+    field_count += [
+        rare.collateral_return.is_some(),
+        rare.total_collateral.is_some(),
+        rare.invalid_before.is_some(),
+        rare.current_treasury_value.is_some(),
+        donation.is_some(),
+    ]
+    .into_iter()
+    .map(u64::from)
+    .sum::<u64>();
     enc.map(field_count)?;
 
     // Field 0: inputs — `Set TxIn`
@@ -720,6 +808,16 @@ fn build_tx_body_cbor(
         encoded_outputs.push(encode_output(output)?);
     }
     write_var_len_list(enc.writer_mut(), &encoded_outputs);
+
+    // Field 16: collateral return, field 17: total collateral (optional)
+    if let Some(output) = &rare.collateral_return {
+        enc.u32(16)?;
+        enc.writer_mut().extend_from_slice(&encode_output(output)?);
+    }
+    if let Some(lovelace) = rare.total_collateral {
+        enc.u32(17)?;
+        enc.u64(lovelace)?;
+    }
 
     // Field 2: fee
     enc.u32(2)?;
@@ -760,6 +858,12 @@ fn build_tx_body_cbor(
         if long {
             enc.end()?;
         }
+    }
+
+    // Field 8: the first valid slot (optional)
+    if let Some(slot) = rare.invalid_before {
+        enc.u32(8)?;
+        enc.u64(slot)?;
     }
 
     // Field 14: required signers (optional) — `Set (KeyHash Guard)`
@@ -810,6 +914,14 @@ fn build_tx_body_cbor(
     if !proposals.is_empty() {
         enc.u32(20)?;
         write_tagged_set(enc.writer_mut(), &ordered_set(proposals));
+    }
+
+    // Field 21: current treasury value, field 22: treasury donation (optional)
+    for (key, lovelace) in [(21, rare.current_treasury_value), (22, donation)] {
+        if let Some(lovelace) = lovelace {
+            enc.u32(key)?;
+            enc.u64(lovelace)?;
+        }
     }
 
     Ok(buf)
@@ -1167,7 +1279,8 @@ fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
     buf
 }
 
-/// Encode the datums witness term (key 4) as the ledger writes `TxDats`.
+/// Encode the datums witness term (key 4) as the ledger writes `TxDats`: those of the witnesses and
+/// those that the outputs only have the hash of.
 ///
 /// cardano-ledger rev 95b369053fd3,
 /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L313-314:
@@ -1176,10 +1289,11 @@ fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
 /// a datum given twice appears once, and `encodeWithSetTag` (L793-798) puts
 /// `tag(258)` before the list at PV >= 9. The script-integrity hash is taken
 /// over these same bytes.
-fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
+fn conway_datums_term(witnesses: &[ScriptWitness], embedded: &[Vec<u8>]) -> Vec<u8> {
     let datums: std::collections::BTreeMap<Hash32, &[u8]> = witnesses
         .iter()
         .filter_map(|w| w.datum_cbor.as_deref())
+        .chain(embedded.iter().map(Vec::as_slice))
         .map(|datum| (dugite_primitives::hash::blake2b_256(datum), datum))
         .collect();
     let elems: Vec<Vec<u8>> = datums.values().map(|d| d.to_vec()).collect();
@@ -1210,12 +1324,13 @@ fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
 /// error here: the ledger would hash a null for it, and the node could not
 /// run the script.
 ///
-/// Returns `Ok(None)` when no Plutus scripts are attached.
+/// Returns `Ok(None)` when there are neither Plutus scripts nor `embedded` datums.
 pub(crate) fn compute_script_data_hash_offline(
     witnesses: &[ScriptWitness],
+    embedded: &[Vec<u8>],
     cost_models: &dugite_primitives::transaction::CostModels,
 ) -> Result<Option<Hash32>> {
-    if witnesses.is_empty() {
+    if witnesses.is_empty() && embedded.is_empty() {
         return Ok(None);
     }
 
@@ -1242,13 +1357,14 @@ pub(crate) fn compute_script_data_hash_offline(
     let redeemers_term = conway_redeemers_term(witnesses);
 
     // Datums: the tagged set of the raw datum bytes, shared with key 4.
-    let datums_term = conway_datums_term(witnesses);
+    let datums_term = conway_datums_term(witnesses, embedded);
     // Decoded datums only serve to satisfy the "datums present" gate in
     // `compute_script_data_hash`; the raw `datums_term` bytes drive the hash so
     // the original datum encoding (and therefore each datum hash) is preserved.
     let plutus_data: Vec<PlutusData> = witnesses
         .iter()
         .filter_map(|w| w.datum_cbor.as_deref())
+        .chain(embedded.iter().map(Vec::as_slice))
         .map(decode_script_data)
         .collect();
 
@@ -1289,6 +1405,7 @@ async fn fetch_protocol_params_json(
 pub(crate) fn build_plutus_witness_set_cbor(
     witnesses: &[ScriptWitness],
     native: &[Vec<u8>],
+    embedded: &[Vec<u8>],
 ) -> Vec<u8> {
     // `Map ScriptHash` too: ascending by hash, each script once.
     let native_scripts: std::collections::BTreeMap<Hash28, &Vec<u8>> = native
@@ -1323,7 +1440,7 @@ pub(crate) fn build_plutus_witness_set_cbor(
     let v2_scripts = scripts(PlutusVersion::V2, 2);
     let v3_scripts = scripts(PlutusVersion::V3, 3);
 
-    let has_datums = witnesses.iter().any(|w| w.datum_cbor.is_some());
+    let has_datums = !embedded.is_empty() || witnesses.iter().any(|w| w.datum_cbor.is_some());
 
     // Keys in the ledger's order (`TxWits.hs` L535-549): 1, 3, 6, 7, then
     // datums 4 and redeemers 5. What there is none of is left out.
@@ -1356,7 +1473,7 @@ pub(crate) fn build_plutus_witness_set_cbor(
     // Key 4: datums — shared with the script_data_hash preimage.
     if has_datums {
         minicbor::Encoder::new(&mut buf).u32(4).expect("infallible");
-        buf.extend_from_slice(&conway_datums_term(witnesses));
+        buf.extend_from_slice(&conway_datums_term(witnesses, embedded));
     }
 
     // Key 5: redeemers — Conway **map** form `{ [tag, index] => [data, ex_units] }`
@@ -1589,15 +1706,25 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         tx_outs,
         change_address,
         fee: explicit_fee,
+        invalid_before,
         ttl,
         json_metadata_no_schema: _,
         json_metadata_detailed_schema,
         metadata_json_file,
         metadata_cbor_file,
         tx_in_collateral,
+        tx_out_return_collateral,
+        tx_total_collateral,
+        script_valid: _,
+        script_invalid,
+        required_signer,
         required_signer_hash,
+        auxiliary_script_file,
+        current_treasury_value,
+        treasury_donation,
         read_only_tx_in_reference,
         protocol_params_file,
+        out_canonical_cbor,
         out_file,
         socket,
         network,
@@ -1642,8 +1769,21 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .iter()
         .map(|tx_in| parse_tx_input(&tx_in.text))
         .collect::<Result<_>>()?;
-    let mut outputs: Vec<ParsedTxOutput> =
-        tx_outs.0.iter().map(read_output).collect::<Result<_>>()?;
+    let (mut outputs, mut embedded_datums) = (Vec::new(), Vec::new());
+    for out in &tx_outs.0 {
+        let (output, embedded) = read_output(out)?;
+        outputs.push(output);
+        embedded_datums.extend(embedded);
+    }
+    let rare = RareFields {
+        collateral_return: tx_out_return_collateral
+            .map(|output| parse_tx_output(&output).context("--tx-out-return-collateral"))
+            .transpose()?,
+        total_collateral: tx_total_collateral,
+        invalid_before,
+        current_treasury_value,
+        treasury_donation,
+    };
 
     let collateral_inputs: Vec<(Hash32, u32)> = tx_in_collateral
         .iter()
@@ -1655,10 +1795,13 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .map(|s| parse_tx_input(s))
         .collect::<Result<_>>()?;
 
-    let required_signers: Vec<Vec<u8>> = required_signer_hash
+    let mut required_signers: Vec<Vec<u8>> = required_signer_hash
         .iter()
         .map(|hash| key_file::parse_hash28(hash, None, "--required-signer-hash"))
         .collect::<Result<_>>()?;
+    for file in &required_signer {
+        required_signers.push(key_file::read_required_signer(file)?.as_bytes().to_vec());
+    }
 
     let mint_texts: Vec<String> = mints.iter().map(|mint| mint.text.clone()).collect();
     let parsed_mint = parse_mint_args(&mint_texts)?;
@@ -1722,10 +1865,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     reference_inputs.append(&mut witnesses.reference_inputs);
 
     // Compute the script_data_hash (tx body field 11) for all Plutus witnesses.
-    // This is None when no script witnesses are present. The cost models come
+    // This is None when there are neither script witnesses nor datums. The cost models come
     // from `--protocol-params-file`, else from the node; cardano-cli refuses
     // to build a Plutus transaction with neither.
-    let script_data_hash = if witnesses.plutus.is_empty() {
+    let script_data_hash = if witnesses.plutus.is_empty() && embedded_datums.is_empty() {
         None
     } else {
         let (parameters, source) = if let Some(file) = &protocol_params_file {
@@ -1749,6 +1892,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         };
         compute_script_data_hash_offline(
             &witnesses.plutus,
+            &embedded_datums,
             &cost_models::from_parameters(&parameters).context(source)?,
         )?
     };
@@ -1764,7 +1908,19 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .into_iter()
         .chain(metadata_cbor_file)
         .collect();
-    let auxiliary_data = tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files)?;
+    let mut auxiliary_scripts = Vec::new();
+    for file in &auxiliary_script_file {
+        match Script::read(file)? {
+            Script::Native(cbor) => auxiliary_scripts.push(cbor),
+            // cardano-cli 11.7 leaves it out and says nothing.
+            Script::Plutus(..) => eprintln!(
+                "Warning: '{}' has a Plutus script, which is not written to the auxiliary data.",
+                file.display()
+            ),
+        }
+    }
+    let auxiliary_data =
+        tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files, &auxiliary_scripts)?;
 
     // ── Determine the effective fee ─────────────────────────────────────────
 
@@ -1784,6 +1940,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
             &reference_inputs,
             &votes,
             &proposals,
+            &rare,
         )
     };
 
@@ -1799,10 +1956,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         let change_address = change_address
             .as_deref()
             .context("--change-address is required when --fee is not given")?;
-        if with_scripts {
+        if with_scripts || !embedded_datums.is_empty() {
             bail!(
-                "a script is not supported yet when `build` calculates the fee and the \
-                 change: give the fee with --fee"
+                "a script or an embedded datum is not supported yet when `build` calculates the \
+                 fee and the change: give the fee with --fee"
             );
         }
         // As in cardano-cli: the ledger would ignore them, but they have to stay unspent.
@@ -1841,8 +1998,15 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     let tx_body_cbor = body(&outputs, fee)?;
 
-    let witness_set = build_plutus_witness_set_cbor(&witnesses.plutus, &witnesses.native);
-    TxFile::new(tx_body_cbor, &witness_set, auxiliary_data)?.write(&out_file)?;
+    let witness_set =
+        build_plutus_witness_set_cbor(&witnesses.plutus, &witnesses.native, &embedded_datums);
+    let mut file = TxFile::new(tx_body_cbor, &witness_set, auxiliary_data)?;
+    file.set_valid(!script_invalid);
+    if out_canonical_cbor {
+        file.write_canonical(&out_file)?;
+    } else {
+        file.write(&out_file)?;
+    }
     println!("Transaction body written to: {}", out_file.display());
 
     Ok(())
@@ -1980,7 +2144,7 @@ impl TransactionCmd {
                 };
                 let coins_per_utxo_byte =
                     Parameters::read(&protocol_params_file)?.coins_per_utxo_byte()?;
-                let output = read_output(out)?;
+                let (output, _) = read_output(out)?;
                 // cardano-cli takes no Byron address here.
                 shelley_payment_address("--tx-out", &output.address)?;
                 println!("Coin {}", min_lovelace(&output, coins_per_utxo_byte)?);
@@ -2149,6 +2313,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
         let mut dec = minicbor::Decoder::new(&body);
@@ -2193,6 +2358,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         );
         assert!(result.is_ok());
     }
@@ -2209,7 +2375,7 @@ mod tests {
             .unwrap(),
             lovelace: 2_000_000,
             tokens: vec![(policy, "deadbeef".to_string(), 100)],
-            inline_datum_cbor: None,
+            datum: None,
             script_ref: None,
         }];
         let result = build_tx_body_cbor(
@@ -2227,6 +2393,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         );
         assert!(result.is_ok());
     }
@@ -2253,6 +2420,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         );
         assert!(result.is_ok());
         let cbor = result.unwrap();
@@ -2559,7 +2727,7 @@ mod tests {
 
     #[test]
     fn test_script_data_hash_none_for_empty_witnesses() {
-        let hash = compute_script_data_hash_offline(&[], &test_cost_models()).unwrap();
+        let hash = compute_script_data_hash_offline(&[], &[], &test_cost_models()).unwrap();
         assert!(hash.is_none(), "No witnesses → no script data hash");
     }
 
@@ -2620,11 +2788,12 @@ mod tests {
     #[test]
     fn test_script_data_hash_language_views_follow_languages_used() {
         let w = spend_witness(PlutusVersion::V1);
-        let hash = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
-            .unwrap()
-            .unwrap();
+        let hash =
+            compute_script_data_hash_offline(std::slice::from_ref(&w), &[], &test_cost_models())
+                .unwrap()
+                .unwrap();
         let mut preimage = conway_redeemers_term(&[w]);
-        preimage.extend(conway_datums_term(&[spend_witness(PlutusVersion::V1)]));
+        preimage.extend(conway_datums_term(&[spend_witness(PlutusVersion::V1)], &[]));
         preimage.extend_from_slice(&[0xa1, 0x41, 0x00, 0x44, 0x9f, 0x07, 0x08, 0xff]);
         assert_eq!(hash, dugite_primitives::hash::blake2b_256(&preimage));
     }
@@ -2634,7 +2803,7 @@ mod tests {
         let w = spend_witness(PlutusVersion::V2);
         let mut cm = test_cost_models();
         cm.plutus_v2 = None;
-        let err = compute_script_data_hash_offline(&[w], &cm).unwrap_err();
+        let err = compute_script_data_hash_offline(&[w], &[], &cm).unwrap_err();
         assert!(err.to_string().contains("PlutusV2 cost model"), "{err}");
     }
 
@@ -2655,7 +2824,7 @@ mod tests {
             purpose: Purpose::Spend,
             redeemer_index: 0,
         };
-        let hash = compute_script_data_hash_offline(&[w], &test_cost_models()).unwrap();
+        let hash = compute_script_data_hash_offline(&[w], &[], &test_cost_models()).unwrap();
         assert!(
             hash.is_some(),
             "One witness → script data hash must be Some"
@@ -2680,10 +2849,12 @@ mod tests {
             purpose: Purpose::Spend,
             redeemer_index: 0,
         };
-        let h1 = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
-            .unwrap();
-        let h2 = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
-            .unwrap();
+        let h1 =
+            compute_script_data_hash_offline(std::slice::from_ref(&w), &[], &test_cost_models())
+                .unwrap();
+        let h2 =
+            compute_script_data_hash_offline(std::slice::from_ref(&w), &[], &test_cost_models())
+                .unwrap();
         assert_eq!(h1, h2, "Hash must be deterministic");
     }
 
@@ -2722,7 +2893,7 @@ mod tests {
         // Rebuild the preimage the ledger would hash: extract key 4 and key 5
         // values straight out of the witness-set CBOR the CLI emits, then append
         // the language views, and confirm the hash matches.
-        let ws_cbor = build_plutus_witness_set_cbor(&witnesses, &[]);
+        let ws_cbor = build_plutus_witness_set_cbor(&witnesses, &[], &[]);
         let entries = super::super::min_fee::entries(&ws_cbor).expect("witness set must parse");
         let mut redeemers_from_ws = None;
         let mut datums_from_ws = None;
@@ -2743,7 +2914,7 @@ mod tests {
         );
         assert_eq!(
             datums_from_ws,
-            conway_datums_term(&witnesses),
+            conway_datums_term(&witnesses, &[]),
             "witness-set key 4 must equal the hash's datums term"
         );
 
@@ -2756,7 +2927,7 @@ mod tests {
         ]);
         let expected = dugite_primitives::hash::blake2b_256(&preimage);
 
-        let actual = compute_script_data_hash_offline(&witnesses, &test_cost_models())
+        let actual = compute_script_data_hash_offline(&witnesses, &[], &test_cost_models())
             .unwrap()
             .expect("hash present");
         assert_eq!(
@@ -2770,7 +2941,7 @@ mod tests {
 
     #[test]
     fn test_build_plutus_witness_set_empty() {
-        let cbor = build_plutus_witness_set_cbor(&[], &[]);
+        let cbor = build_plutus_witness_set_cbor(&[], &[], &[]);
         // Must be empty CBOR map: 0xa0
         assert_eq!(cbor, vec![0xa0]);
     }
@@ -2791,7 +2962,7 @@ mod tests {
             purpose: Purpose::Spend,
             redeemer_index: 0,
         };
-        let cbor = build_plutus_witness_set_cbor(&[w], &[]);
+        let cbor = build_plutus_witness_set_cbor(&[w], &[], &[]);
 
         // Must be a valid CBOR map with at least key 4 (datums), 5 (redeemers), 6 (v2 scripts)
         let mut dec = minicbor::Decoder::new(&cbor);
@@ -2823,6 +2994,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
@@ -2864,6 +3036,7 @@ mod tests {
             &ref_inputs,
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
@@ -2908,7 +3081,7 @@ mod tests {
             address: addr,
             lovelace: 2_000_000,
             tokens: vec![],
-            inline_datum_cbor: Some(datum_cbor.clone()),
+            datum: Some(OutputDatum::Inline(datum_cbor.clone())),
             script_ref: None,
         }];
         let cbor = build_tx_body_cbor(
@@ -2926,6 +3099,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
@@ -2980,7 +3154,7 @@ mod tests {
             address: addr,
             lovelace: 5_000_000,
             tokens: vec![],
-            inline_datum_cbor: None,
+            datum: None,
             script_ref: Some(Script::Plutus(PlutusVersion::V2, script_bytes.clone())),
         }];
         let cbor = build_tx_body_cbor(
@@ -2998,6 +3172,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
@@ -3055,7 +3230,7 @@ mod tests {
             address: addr,
             lovelace: 3_000_000,
             tokens: vec![(policy, "cafe".to_string(), 500)],
-            inline_datum_cbor: Some(datum_cbor),
+            datum: Some(OutputDatum::Inline(datum_cbor)),
             script_ref: None,
         }];
         let cbor = build_tx_body_cbor(
@@ -3073,6 +3248,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
@@ -3119,7 +3295,7 @@ mod tests {
             address: addr,
             lovelace: 10_000_000,
             tokens: vec![],
-            inline_datum_cbor: Some(datum_cbor),
+            datum: Some(OutputDatum::Inline(datum_cbor)),
             script_ref: Some(Script::Plutus(PlutusVersion::V3, vec![0xff; 16])),
         }];
         let cbor = build_tx_body_cbor(
@@ -3137,6 +3313,7 @@ mod tests {
             &ref_inputs,
             &[],
             &[],
+            &RareFields::default(),
         )
         .unwrap();
 
