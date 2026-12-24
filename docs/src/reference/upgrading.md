@@ -115,11 +115,11 @@ Its duration on mainnet is not measured either.
 # --temp-dir on the disk of the database: the files are then moved, not copied.
 dugite-node mithril-import --network-magic 764824073 \
   --database-path ./db-mainnet-new --temp-dir ./mithril-tmp
-
-# Then stop the old node, wait until it has ended, and start the new version with
-# --database-path ./db-mainnet-new
-kill $(pidof dugite-node)
 ```
+
+Then stop the old node: through its service, or with `kill <PID>` of that one process. `kill`
+does not wait, so check that the process has ended. Then start the new version with
+`--database-path ./db-mainnet-new`.
 
 For a block producer, let the new node reach the tip first, without its forging keys and
 on another port. Then stop both and start the new one with the keys. Never let two nodes
