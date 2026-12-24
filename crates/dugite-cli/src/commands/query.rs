@@ -4,11 +4,12 @@ use dugite_primitives::genesis::ratio::{parse_bounded_ratio_word64, RatioBounds}
 use std::path::PathBuf;
 
 use super::envelope::{NodeNetwork, NodeSocket, MAINNET_MAGIC};
-use super::friendly::{json_value, json_yaml};
+use super::friendly::{json_value, json_yaml, write_yaml};
 use super::tx_metadata::{parse_json, Json};
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
-    leadership, ledger_json, ledger_peers, pool_state, stake_address_info, utxo_output,
+    leadership, ledger_json, ledger_peers, ledger_state, pool_state, stake_address_info,
+    utxo_output,
 };
 
 #[derive(Args, Debug)]
@@ -489,18 +490,26 @@ enum QuerySubcommand {
         #[arg(long)]
         output_yaml: bool,
     },
-    /// Query the ledger state (debug endpoint)
+    /// Dump the node's current ledger state.
+    ///
+    /// Matches `cardano-cli query ledger-state`.
     LedgerState {
         #[command(flatten)]
         socket: NodeSocket,
+        /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
         #[command(flatten)]
         network: QueryNode,
-        /// Write the CBOR of the node's `NewEpochState` as it is, as cardano-cli does. Without it, the
-        /// whole reply is written, to stdout in hex.
-        #[arg(long)]
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
+        output_json: bool,
+        /// Write the CBOR of the node's `NewEpochState` as it is.
+        #[arg(long, conflicts_with = "output_yaml")]
         output_text: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
     },
     /// Query the protocol state: the epoch's nonces and the operational certificate counters.
     ///
@@ -2260,6 +2269,19 @@ fn write_output(out_file: Option<&std::path::Path>, output: impl AsRef<[u8]>) ->
     Ok(())
 }
 
+/// [`write_output`] of a text that is too large to be made as a whole.
+fn stream_output(
+    out_file: Option<&std::path::Path>,
+    text: impl FnOnce(&mut String, &mut ledger_json::Drain<'_>) -> std::io::Result<()>,
+) -> Result<()> {
+    match out_file {
+        Some(path) => std::fs::File::create(path)
+            .and_then(|mut file| ledger_json::stream(&mut file, text))
+            .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display())),
+        None => Ok(ledger_json::stream(&mut std::io::stdout().lock(), text)?),
+    }
+}
+
 /// `GetNonMyopicMemberRewards`: `Map (Either Coin (Credential Staking)) (Map pool reward)`, a key
 /// being `[0, coin]` (a stake that was asked for) or `[1, credential]`. The pools of a key are
 /// in descending order of their reward.
@@ -3248,9 +3270,12 @@ impl QueryCmd {
                 socket,
                 out_file,
                 network,
+                output_json: _,
                 output_text,
+                output_yaml,
             } => {
                 let mut client = acquire_tip(&socket, &network).await?;
+                require_supported_era(&mut client).await?;
 
                 // Shelley tag 12 (`DebugNewEpochState`) — the query that
                 // carries `NewEpochState`, and the one `cardano-cli query
@@ -3269,14 +3294,26 @@ impl QueryCmd {
                     ledger_json::whole(enter_msg_result(&raw)?, |d| Ok(d.skip()?))?;
                     return write_output(out_file.as_deref(), &raw[start..]);
                 }
-                if let Some(out) = out_file {
-                    std::fs::write(&out, &raw)?;
-                    println!("Ledger state written to: {}", out.display());
-                } else {
-                    // Print as hex if no out_file
-                    println!("{}", hex::encode(&raw));
-                }
-                Ok(())
+                let state = ledger_json::whole(enter_msg_result(&raw)?, ledger_state::ledger_state)
+                    .map_err(|e| {
+                        let e = e.to_string();
+                        anyhow::anyhow!(
+                            "Cannot read the ledger state: {}\n\
+                             --output-text writes its CBOR.",
+                            super::terminal::printable_line(&e)
+                        )
+                    })?;
+                // The reply is as large as the state, and is not needed any more.
+                drop(raw);
+                stream_output(out_file.as_deref(), |out, drain| {
+                    if output_yaml {
+                        return write_yaml(&state, out, drain);
+                    }
+                    ledger_json::write(&state, 0, out, drain)?;
+                    // Unlike the other queries, this one ends its JSON with a line end.
+                    out.push('\n');
+                    Ok(())
+                })
             }
             QuerySubcommand::ProtocolState {
                 socket,

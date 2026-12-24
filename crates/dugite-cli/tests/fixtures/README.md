@@ -57,6 +57,7 @@ These have the same fields, in a list `cases` beside `cardano_cli`:
 - `n2c_chained_replies.json`: commands that ask again with the first reply. `then` has the later queries and replies.
 - `n2c_ledger_peers.json`: `ledger-peer-snapshot`, also with replies that cardano-cli refuses.
 - `n2c_committee_state/filters.json`: the query of `committee-state` for each selection of members. The reply is always that of `golden`.
+- `ledger_state`: the reply to `ledger-state` without its frame, and what cardano-cli printed. `devnet` is the state of a cardano-node 11.2.4 on a private devnet with two pools and no governance actions. `hand` is `devnet` with parts made by hand where it is empty: DReps, votes of accounts, committee members, a VRF key, changed and retiring pools, genesis delegations, MIR and a finished reward update with infinite likelihoods and one that is no number. An anchor URL, a relay's name and a metadata URL have an escape sequence, U+009B and a line break; cardano-cli escapes them in YAML, but leaves U+009B as it is in JSON. No node wrote such a state.
 - `n2c_utxo_eras.json`: `utxo` for a node in the era with the hard-fork index `era`, from Shelley (1) to Babbage (5).
 
 `n2c_command_lines.json` holds what cardano-cli sent or wrote for a command line:

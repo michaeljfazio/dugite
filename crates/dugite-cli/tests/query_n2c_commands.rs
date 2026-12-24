@@ -1215,6 +1215,112 @@ fn ledger_state_text_is_the_cbor_of_the_node() {
     }
 }
 
+fn ledger_state(era: Vec<u8>, state: &[u8], args: &[&str]) -> std::process::Output {
+    let query = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x0c];
+    let reply = [&[0x82, 0x04, 0x81], state].concat();
+    let script = Script(vec![(query_bytes("era"), era), (query, reply)]);
+    run(&[&["ledger-state"], args].concat(), script).0
+}
+
+/// `fixtures/ledger_state`: what cardano-cli 11.7.0.0 printed for the state of a cardano-node, and
+/// for one with parts made by hand.
+#[test]
+fn ledger_state_prints_what_cardano_cli_prints() {
+    let devnet: &[u8] = include_bytes!("fixtures/ledger_state/devnet.cbor");
+    let hand: &[u8] = include_bytes!("fixtures/ledger_state/hand.cbor");
+    // An anchor URL (twice), a relay's name and a metadata URL (of two pools each) hold U+009B.
+    // cardano-cli prints it as it is in JSON, where a terminal takes it for an escape sequence.
+    let hand_json = include_str!("fixtures/ledger_state/hand.json");
+    assert_eq!(hand_json.matches('\u{9b}').count(), 6);
+    let hand_json = &hand_json.replace('\u{9b}', "\\u009b");
+    for (state, args, printed) in [
+        (
+            devnet,
+            &[][..],
+            include_str!("fixtures/ledger_state/devnet.json"),
+        ),
+        (hand, &[], hand_json),
+        (hand, &["--output-json"], hand_json),
+        (
+            hand,
+            &["--output-yaml"],
+            include_str!("fixtures/ledger_state/hand.yaml"),
+        ),
+    ] {
+        let output = ledger_state(tip_fixture("era"), state, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        let stdout = stdout(&output);
+        let raw = |c: char| c.is_control() && c != '\n';
+        assert!(!stdout.contains(raw), "{args:?}: a control character");
+        // All lines that differ, not only the first.
+        let lines = stdout.lines().zip(printed.lines()).enumerate();
+        let differ: Vec<_> = lines.filter(|(_, (ours, theirs))| ours != theirs).collect();
+        assert!(
+            differ.is_empty(),
+            "{args:?}: ours, cardano-cli's: {differ:#?}"
+        );
+        assert!(stdout == printed, "{args:?}: not the same length");
+    }
+}
+
+/// Nothing is printed for a state that cannot be read, and the error names the field. cardano-cli
+/// prints the CBOR in an annotated form then.
+#[test]
+fn ledger_state_refuses_what_it_cannot_read() {
+    let devnet: &[u8] = include_bytes!("fixtures/ledger_state/devnet.cbor");
+    let refused = |era: Vec<u8>, state: &[u8], why: &str| {
+        let output = ledger_state(era, state, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(stdout(&output), "");
+        assert!(stderr.contains(why), "{stderr}");
+    };
+    refused(
+        tip_fixture("era"),
+        &[0x82, 0x01, 0x02],
+        "Cannot read the ledger state: NewEpochState: expected 7 fields",
+    );
+    // A DRep that is a number. The message is whole: of a part of one the client gives nothing to
+    // the command.
+    refused(
+        tip_fixture("era"),
+        &[
+            0x87, 0x02, 0xa0, 0xa0, 0x84, 0x82, 0x00, 0x00, 0x82, 0x83, 0x83, 0xa1, 0x00, 0x00,
+            0xa0, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00,
+        ],
+        "stateBefore: esLState: delegationState: vstate: dreps:",
+    );
+    refused(
+        tip_fixture("era"),
+        &[devnet, &[0x00]].concat(),
+        "the node sent more than its reply",
+    );
+    // The hash of an anchor is a byte short. The error does not quote the URL before it, which has
+    // an escape sequence and a line break.
+    let mut hand = include_bytes!("fixtures/ledger_state/hand.cbor").to_vec();
+    let url_end = b"\x1b[31m\xc2\x9b2J\nlastEpoch: 9\x58\x20\xaa";
+    let at = hand.windows(url_end.len()).position(|w| w == url_end);
+    let hash = at.unwrap() + url_end.len() - 1;
+    hand[hash - 1] = 31;
+    hand.remove(hash);
+    let output = ledger_state(tip_fixture("era"), &hand, &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let wanted = "Error: Cannot read the ledger state: stateBefore: esLState: delegationState: \
+                  vstate: dreps: a hash of 31 bytes instead of 32\n--output-text writes its CBOR.\n";
+    assert!(stderr.starts_with(wanted), "{stderr:?}");
+    assert!(!stderr.contains("example.com"), "{stderr:?}");
+    // Babbage, era 5.
+    let mut babbage = tip_fixture("era");
+    *babbage.last_mut().unwrap() = 5;
+    refused(
+        babbage,
+        devnet,
+        "This query is not supported in the era: Babbage",
+    );
+}
+
 /// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.
 /// The ID of a transaction goes with its era.
 #[test]

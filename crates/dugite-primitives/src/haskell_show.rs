@@ -3,11 +3,41 @@
 
 /// Haskell `show :: Double -> String`.
 pub fn haskell_show_double(x: f64) -> String {
-    // Rust's `{:e}` prints the shortest digits that round-trip. Haskell's
-    // `floatToDigits` does too, but does not take a number that lies exactly
-    // on the edge of what rounds to `x`: for 1e23 Rust prints 1e23 and
-    // Haskell 9.999999999999999e22.
-    show_float(x, &format!("{:e}", x.abs()))
+    show_float(x, &double_digits(x.abs()))
+}
+
+/// The shortest digits that round-trip, as `{:e}` prints them. Haskell's `floatToDigits` does not
+/// take a number that lies exactly on the edge of what rounds to `x`: for 1e23 Rust prints 1e23 and
+/// Haskell 9.999999999999999e22.
+fn double_digits(x: f64) -> String {
+    let shortest = format!("{x:e}");
+    // Outside of this range a number on the edge has more than the 17 digits that are enough.
+    let edges = 9_007_199_254_740_992.0..1e40;
+    if !edges.contains(&x) || is_inside(&shortest, x) {
+        return shortest;
+    }
+    (0..17)
+        .map(|decimals| format!("{x:.decimals$e}"))
+        .find(|digits| is_inside(digits, x))
+        .unwrap_or(shortest)
+}
+
+/// Whether the numbers just below and just above the integer `digits` round to `x` too.
+fn is_inside(digits: &str, x: f64) -> bool {
+    let read = || {
+        let (mantissa, exponent) = digits.split_once('e')?;
+        let decimals = mantissa.split_once('.').map_or(0, |(_, d)| d.len());
+        let integer: u64 = mantissa.replace('.', "").parse().ok()?;
+        let exponent = exponent.parse::<i64>().ok()? - decimals as i64 - 41;
+        // `x` is below 10^40, so this moves the integer by less than 1.
+        let above: f64 = format!("{integer}{:040}1e{exponent}", 0).parse().ok()?;
+        let below = integer.checked_sub(1)?;
+        let below: f64 = format!("{below}{}e{exponent}", "9".repeat(41))
+            .parse()
+            .ok()?;
+        Some(above == x && below == x)
+    };
+    read().unwrap_or(false)
 }
 
 /// Haskell `show :: Float -> String`: the digits that are enough for a `Float`.
@@ -110,6 +140,12 @@ mod tests {
         assert_eq!(haskell_show_double(12345678.5), "1.23456785e7");
         assert_eq!(haskell_show_double(1234567.5), "1234567.5");
         assert_eq!(haskell_show_double(f64::NAN), "NaN");
+        // On the edge: Rust prints 1e23, 5e22 and -1e23.
+        assert_eq!(haskell_show_double(1e23), "9.999999999999999e22");
+        assert_eq!(haskell_show_double(5e22), "4.9999999999999996e22");
+        assert_eq!(haskell_show_double(-1e23), "-9.999999999999999e22");
+        assert_eq!(haskell_show_double(1e22), "1.0e22");
+        assert_eq!(haskell_show_double(1e24), "1.0e24");
         assert_eq!(haskell_show_double(f64::NEG_INFINITY), "-Infinity");
     }
 

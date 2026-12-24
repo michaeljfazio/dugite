@@ -191,7 +191,7 @@ fn votes(
     Ok(Json::Object(votes))
 }
 
-fn account_json((mainnet, credential): &(bool, Credential)) -> Json {
+pub(super) fn account_json((mainnet, credential): &(bool, Credential)) -> Json {
     let network = if *mainnet { "Mainnet" } else { "Testnet" };
     object([
         ("network", string(network)),
