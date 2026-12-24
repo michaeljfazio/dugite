@@ -71,6 +71,7 @@ impl SsTableReader {
     /// Read all pages from the SSTable file sequentially.
     ///
     /// This holds the whole file in memory: see [`SsTableReader::pages`].
+    #[cfg(test)]
     pub fn read_all_pages(&self) -> Result<Vec<Page>> {
         self.pages()?.collect()
     }

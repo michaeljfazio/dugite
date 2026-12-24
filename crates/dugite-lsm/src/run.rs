@@ -142,8 +142,13 @@ impl Run {
         let file_len = fs::metadata(&data_path)?.len();
         let page_count = (file_len / page_size as u64) as usize;
 
-        // Count entries by reading all pages (only done at open time)
-        let pages = reader.read_all_pages()?;
+        // Read every page, which checks its checksum, and count the entries (only
+        // done at open time). One page is held at a time.
+        let (mut pages, mut entry_count) = (0usize, 0usize);
+        for page in reader.pages()? {
+            entry_count += page?.entries.len();
+            pages += 1;
+        }
 
         // The fence index names one page per fence entry, at an offset inside
         // the file. A data file cut at a page boundary (or to nothing) still
@@ -155,10 +160,9 @@ impl Run {
                 format!("{}: {what}", data_path.display()),
             ))
         };
-        if pages.len() != fence.len() {
+        if pages != fence.len() {
             return Err(invalid(format!(
-                "data file holds {} pages, the fence index names {}",
-                pages.len(),
+                "data file holds {pages} pages, the fence index names {}",
                 fence.len()
             )));
         }
@@ -169,7 +173,6 @@ impl Run {
                 )));
             }
         }
-        let entry_count: usize = pages.iter().map(|p| p.entries.len()).sum();
 
         Ok(Run {
             id,

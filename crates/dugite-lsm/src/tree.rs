@@ -2180,6 +2180,46 @@ mod tests {
         }
     }
 
+    /// A bad checksum on any page of a run is found when the store is opened, and
+    /// a snapshot with such a run is refused.
+    #[test]
+    fn test_open_checks_every_page_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let path = {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_multi_page(&mut tree);
+            // Links the run: what is damaged below is damaged in both.
+            tree.save_snapshot("s", "").unwrap();
+            data_file_of(&db, &tree)
+        };
+        let good = fs::read(&path).unwrap();
+        let page = quiet_config().page_size;
+        let pages = good.len() / page;
+        assert!(pages > 2, "{pages} pages");
+        for n in 0..pages {
+            let mut bad = good.clone();
+            bad[n * page + 100] ^= 1;
+            fs::write(&path, bad).unwrap();
+            let opened = [
+                LsmTree::open(&db, quiet_config()),
+                LsmTree::open_snapshot_read_only(&db, "s"),
+                LsmTree::open_snapshot(&db, "s"),
+            ];
+            for (how, opened) in opened.into_iter().enumerate() {
+                let Err(Error::RunUnavailable { source, .. }) = opened else {
+                    panic!("page {n}, way {how}: opened, or another error");
+                };
+                assert!(
+                    matches!(*source, Error::ChecksumMismatch { .. }),
+                    "{source}"
+                );
+            }
+        }
+        fs::write(&path, good).unwrap();
+        assert_eq!(LsmTree::open(&db, quiet_config()).unwrap().runs.len(), 1);
+    }
+
     /// A run that goes bad after open makes `range` fail, not shrink.
     #[test]
     fn test_range_over_a_truncated_run_is_an_error() {
