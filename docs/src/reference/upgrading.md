@@ -166,6 +166,12 @@ with their own addresses, all of them share that. The
 Helm chart sets both to `0` for a `LoadBalancer` or `NodePort` Service, unless
 `service.externalTrafficPolicy` is `Local`. The node logs the two limits when it starts.
 
+**Before you upgrade a relay whose block producer is behind NAT: check the producer's address
+and port in the relay's topology.** A producer that arrives from another address or port was
+used at once; now the relay takes its blocks after 15 minutes at the earliest, or never if
+peer sharing is off, as in cardano-node. See
+[Producers behind NAT](../running/topology.md#producers-behind-nat).
+
 **Before you upgrade a node in Praos mode: check `trustable` in its topology.** A node
 with `bootstrapPeers` now follows cardano-node's rule: while its chain is too old it
 connects only to the bootstrap peers and to local roots with `trustable: true`. That is

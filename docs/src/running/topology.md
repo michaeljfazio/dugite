@@ -130,7 +130,24 @@ relay's blocks in that time, but its own blocks reach the relay only afterwards.
 relays one at a time and not shortly before a scheduled block. If the relay can reach the
 producer, leave `behindFirewall` at `false`.
 
-The peer has to connect from the address and port that the group lists.
+The peer has to connect from the address and port that the group lists; see the next section.
+
+#### Producers behind NAT
+
+A relay knows its block producer by address and port. A dugite or cardano-node producer
+connects from the port it listens on, but NAT can change the address and the port. A
+producer that arrives from any other address or port than the topology lists is a stranger
+to the relay, as in cardano-node: the relay takes its blocks after 15 minutes at the
+earliest, and never if peer sharing is off on the relay. Use one of these:
+
+- Let the relay dial the producer: list an address and port at which the relay reaches it,
+  if need be with a forwarded port, and leave `behindFirewall` at `false`.
+- List the producer's address and port as the relay sees them. That works only if the NAT
+  gives the producer the same port each time. At log level Debug the relay writes `N2N
+  inbound connection accepted` with the address of each connection.
+
+The producer needs `DiffusionMode` `InitiatorAndResponder` for both: a relay cannot take
+blocks over a connection that a node with `InitiatorOnly` has opened.
 
 ### Public Roots
 
