@@ -5002,6 +5002,7 @@ impl Node {
             topology.log_notices(
                 self.consensus_mode == "genesis",
                 self.has_forging_credentials,
+                self.config.diffusion_mode,
             );
             if topology.discard_bootstrap_peers_in_genesis(self.consensus_mode == "genesis") {
                 warn!("{}", crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS);
@@ -5037,6 +5038,7 @@ impl Node {
         self.topology.log_notices(
             self.consensus_mode == "genesis",
             self.has_forging_credentials,
+            self.config.diffusion_mode,
         );
 
         // cardano-node discards `bootstrapPeers` in Genesis mode (TopologyP2P
@@ -6093,6 +6095,7 @@ impl Node {
             // `isBlockProducer = hasProtocolFile ncProtocolFiles`
             // (`TopologyP2P.hs` L143) over the `nc` of the start (`Run.hs` L629).
             let producer_for_sighup = self.has_forging_credentials;
+            let mode_for_sighup = self.config.diffusion_mode;
             let metrics_for_sighup = self.metrics.clone();
             let runtime_config_tx_for_sighup = runtime_config_tx;
             let worker_for_sighup = ledger_peers_worker.clone();
@@ -6158,8 +6161,11 @@ impl Node {
                             };
                             if let Some(new_topology) = reread {
                                 if let Some(mut new_topology) = new_topology {
-                                    new_topology
-                                        .log_notices(genesis_for_sighup, producer_for_sighup);
+                                    new_topology.log_notices(
+                                        genesis_for_sighup,
+                                        producer_for_sighup,
+                                        mode_for_sighup,
+                                    );
                                     if new_topology
                                         .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
                                     {

@@ -361,7 +361,12 @@ impl Topology {
     /// do not suit a block producer or a Genesis relay, and a `peerSnapshotFile` that
     /// is not used. The warning about `bootstrapPeers` comes after these, see
     /// [`Self::discard_bootstrap_peers_in_genesis`].
-    pub(crate) fn log_notices(&self, genesis_mode: bool, block_producer: bool) {
+    pub(crate) fn log_notices(
+        &self,
+        genesis_mode: bool,
+        block_producer: bool,
+        diffusion_mode: crate::config::DiffusionMode,
+    ) {
         const PREFIX: &str = "Cardano.Node.Configuration.Topology.readTopologyFile: ";
         let ledger_peers =
             crate::ledger_peers::UseLedgerPeers::from_topology(self.use_ledger_after_slot)
@@ -404,6 +409,11 @@ impl Topology {
         }
         if block_producer {
             self.warn_of_relays_dropped_when_behind(genesis_mode);
+            // With the global setting the node does not listen at all, and removing the
+            // groups' setting would not help.
+            if diffusion_mode == crate::config::DiffusionMode::InitiatorAndResponder {
+                self.warn_of_one_way_relays();
+            }
         }
     }
 
@@ -434,6 +444,30 @@ impl Topology {
                  topology has bootstrapPeers, and then only those and trustable local roots are \
                  used. If they are your relays, set \"trustable\": true on their group, and \
                  \"bootstrapPeers\": null if the producer is to connect to your relays only"
+            );
+        }
+    }
+
+    /// Whether no local root can fetch blocks over a connection that this node opens: every
+    /// group that has peers is `InitiatorOnly`.
+    fn all_local_roots_are_one_way(&self) -> bool {
+        let mut groups = self
+            .local_roots
+            .iter()
+            .filter(|group| !group.access_points.is_empty())
+            .peekable();
+        groups.peek().is_some()
+            && groups.all(|group| group.diffusion_mode.as_deref() == Some("InitiatorOnly"))
+    }
+
+    /// Our own warning, cardano-node has none. The node still listens, and whether its
+    /// relays can dial it we cannot know, so this says what it depends on.
+    fn warn_of_one_way_relays(&self) {
+        if self.all_local_roots_are_one_way() {
+            warn!(
+                "Every local root group of this block producer has \"diffusionMode\": \
+                 \"InitiatorOnly\": relays get its blocks only if they can dial it. If they \
+                 cannot, remove the setting"
             );
         }
     }
