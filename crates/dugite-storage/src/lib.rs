@@ -7,6 +7,7 @@ pub mod config;
 pub mod db_lock;
 pub mod immutable_db;
 pub mod immutable_validation;
+pub mod import_marker;
 pub mod loe_trim;
 #[cfg(test)]
 mod praos_fixtures;

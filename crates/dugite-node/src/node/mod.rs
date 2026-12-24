@@ -2576,6 +2576,9 @@ impl Node {
             chunk_size,
             shelley_transition_epoch,
         );
+        // First of all: what is there may be the blocks of one chain, or a part of them, and the
+        // ledger of another.
+        crate::mithril::refuse_unfinished_import(&args.database_path)?;
         let is_our_network = dugite_storage::chain_db::check_network(
             &args.database_path,
             network_magic,

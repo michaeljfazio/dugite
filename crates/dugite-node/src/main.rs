@@ -413,6 +413,13 @@ struct MithrilImportArgs {
     #[arg(long)]
     temp_dir: Option<PathBuf>,
 
+    /// Import nothing and end successfully if the database has blocks already, from
+    /// an import or from a sync. Nothing is downloaded then. An import that was
+    /// interrupted while it replaced the database is done again, and the database
+    /// of another network is refused as without this option.
+    #[arg(long)]
+    skip_if_present: bool,
+
     /// Override the Mithril genesis verification key (for private networks).
     /// The key must be a JSON hex-encoded Ed25519 verification key string.
     #[arg(long)]
@@ -2696,15 +2703,16 @@ async fn run_mithril_import(args: MithrilImportArgs) -> Result<()> {
         );
     }
 
-    mithril::import_snapshot(
-        args.network_magic,
-        &args.database_path,
-        args.temp_dir.as_deref(),
-        args.mithril_genesis_vkey.as_deref(),
-        args.skip_certificate_verification,
-        args.allow_stale_pparams,
+    mithril::import_snapshot(mithril::Import {
+        network_magic: args.network_magic,
+        database_path: &args.database_path,
+        temp_dir: args.temp_dir.as_deref(),
+        genesis_vkey_override: args.mithril_genesis_vkey.as_deref(),
+        skip_verification: args.skip_certificate_verification,
+        allow_stale_pparams: args.allow_stale_pparams,
         include_ancillary,
-    )
+        skip_if_present: args.skip_if_present,
+    })
     .await
 }
 
@@ -3043,6 +3051,23 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // must be gone whether or not they end. Its last save has ended by now.
     node::stop_limits::end_process(stopped.is_ok());
     stopped
+}
+
+#[cfg(test)]
+mod import_option_tests {
+    use clap::Parser;
+
+    /// Without the option an import replaces what is there, as it always did.
+    #[test]
+    fn an_import_skips_a_database_only_when_asked() {
+        for (args, expected) in [(&[][..], false), (&["--skip-if-present"][..], true)] {
+            let line = ["dugite-node", "mithril-import"].iter().chain(args);
+            match super::Cli::try_parse_from(line).unwrap().command {
+                super::Command::MithrilImport(args) => assert_eq!(args.skip_if_present, expected),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

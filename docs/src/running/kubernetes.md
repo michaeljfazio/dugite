@@ -95,21 +95,35 @@ Soak-test RSS on preview is ~2.6 GiB; mainnet steady state is 8–10 GiB. Raise 
 
 ```yaml
 mithril:
-  enabled: true              # runs at every start of the pod, see below
+  enabled: true              # import if there are no blocks on the volume yet
   includeAncillary: true     # download Haskell ledger state: no replay of the chain
 ```
 
-**Set `mithril.enabled: false` once the first import is done.** The init container does not
-look for an existing database. Whenever the pod is created again, by an upgrade, a new
-configuration or a drained node, it downloads the whole snapshot again and replaces the
-database with it. This change of the value creates the pod again too, then without an import.
+The init container runs whenever the pod is created again: by an upgrade, a new configuration
+or a drained node. It passes `--skip-if-present`, so with blocks on the volume it ends at once
+and downloads nothing. If an import was interrupted while it replaced the database, the next
+one does it again. With `mithril.enabled: false` in between, the node refuses to start on such
+a volume. See [Skipping an import](./mithril.md#skipping-an-import).
+
+If the import fails, Kubernetes starts the init container again by itself. As long as there are
+no blocks on the volume, each attempt downloads the snapshot from the beginning. So look at the
+log of the init container if the pod does not get past it. To stop the downloads, scale the
+Deployment to 0, or set `mithril.enabled: false`: without blocks on the volume the node then
+syncs from genesis. The files of an unfinished download stay in `mithril-tmp` and take up room
+until you delete that folder or an import runs again.
+
+To import again on purpose, scale the Deployment to 0, delete the volume claim and run
+`helm upgrade`. This deletes the database.
+
+The option needs an image that has it. If you set `image.tag` to an older version, the init
+container ends with an error and the node does not start: set `mithril.enabled: false` for it.
 
 Set `mithril.includeAncillary: false` to fall back to chunk-by-chunk replay. Trust model is documented in [Mithril Ancillary](./mithril-ancillary.md).
 
-The init container downloads to `/tmp/mithril`, in the `emptyDir` volume `tmp`, not on the
-volume of the database. So the import always copies the files: the node's disk for `emptyDir`
-needs room for the whole unpacked snapshot too, and the first start checks every stored
-block. See [Disk Space Requirements](./mithril.md#disk-space-requirements).
+The init container downloads to `mithril-tmp` on the volume of the database, so the files are
+moved into place and not copied. The volume needs no room for a second copy of the chain. An
+interrupted download stays there until the next import begins; the node ignores it. See
+[Disk Space Requirements](./mithril.md#disk-space-requirements).
 
 ### Storage profile
 
@@ -537,7 +551,7 @@ grpcurl -plaintext localhost:50051 list
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
 | `network.maxInboundPerIp` / `network.perIpRateLimitN2n` | `null` | See [Limits per address](#limits-per-address) |
 | `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
-| `mithril.enabled` | `true` | Run a Mithril import at every start of the pod. Set it to `false` after the first: see [Mithril import](#mithril-import) |
+| `mithril.enabled` | `true` | Import a Mithril snapshot before the node starts, if there are no blocks on the volume yet: see [Mithril import](#mithril-import) |
 | `mithril.includeAncillary` | `true` | Download Haskell ledger state, so that the node does not have to replay the chain |
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
 | `ledger.pipelineDepth` | `150` | ChainSync pipeline depth |

@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use dugite_primitives::hash::Hash32;
 #[cfg(test)]
 use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_storage::import_marker;
 #[cfg(test)]
 use memmap2::Mmap;
 use std::fs;
@@ -370,6 +371,21 @@ pub fn aggregator_url(network_magic: u64) -> &'static str {
     }
 }
 
+/// What `dugite-node mithril-import` is asked to do.
+#[derive(Clone, Copy)]
+pub struct Import<'a> {
+    pub network_magic: u64,
+    pub database_path: &'a Path,
+    pub temp_dir: Option<&'a Path>,
+    pub genesis_vkey_override: Option<&'a str>,
+    pub skip_verification: bool,
+    pub allow_stale_pparams: bool,
+    pub include_ancillary: bool,
+    /// End successfully, before any network access, if the database has blocks and no import
+    /// into it was interrupted.
+    pub skip_if_present: bool,
+}
+
 /// Run the Mithril snapshot import.
 ///
 /// Downloads the latest Mithril-certified **Cardano Database (V2)** snapshot via
@@ -381,15 +397,19 @@ pub fn aggregator_url(network_magic: u64) -> &'static str {
 /// All networks use the V2 `/artifact/cardano-database` API. The legacy V1
 /// `/artifact/snapshots` endpoint has been retired by the Mithril aggregators
 /// (preview first) and is no longer queried.
-pub async fn import_snapshot(
-    network_magic: u64,
-    database_path: &Path,
-    temp_dir: Option<&Path>,
-    genesis_vkey_override: Option<&str>,
-    skip_verification: bool,
-    allow_stale_pparams: bool,
-    include_ancillary: bool,
-) -> Result<()> {
+///
+/// With [`Import::skip_if_present`] it ends before all that if `database_path` has blocks.
+pub async fn import_snapshot(import: Import<'_>) -> Result<()> {
+    let Import {
+        network_magic,
+        database_path,
+        temp_dir,
+        genesis_vkey_override,
+        skip_verification,
+        allow_stale_pparams,
+        include_ancillary,
+        skip_if_present,
+    } = import;
     // Before anything is changed or downloaded: the import replaces the database, and
     // `--network-magic` has a default.
     refuse_another_network(database_path, network_magic)?;
@@ -399,6 +419,27 @@ pub async fn import_snapshot(
     fs::create_dir_all(database_path)?;
     let _dir_lock = dugite_storage::db_lock::DbDirLock::acquire(database_path)
         .context("the database directory is in use")?;
+
+    let work_dir = temp_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("dugite-mithril"));
+    let target_dir = work_dir.join("cardano-database");
+    let unfinished = import_marker::is_unfinished(database_path).with_context(|| {
+        format!(
+            "cannot tell whether an import into {} was interrupted",
+            database_path.display()
+        )
+    })?;
+    if unfinished {
+        remove_interrupted_import(database_path);
+    } else if skip_if_present && holds_blocks(database_path)? {
+        remove_own_download(database_path, &target_dir);
+        info!(
+            path = %database_path.display(),
+            "The database has blocks already: nothing is imported (--skip-if-present)"
+        );
+        return Ok(());
+    }
 
     let aggregator = aggregator_url(network_magic);
     info!(aggregator = %aggregator, "Fetching latest Mithril Cardano Database (V2) snapshot");
@@ -493,10 +534,6 @@ pub async fn import_snapshot(
     // the chunk files (0..=N, plus the ancillary tip chunk N+1 when ancillary is
     // included) and `ledger/` holds the Haskell ledger-state snapshot. Immutable
     // files are fetched per-file in parallel (`max_parallel_downloads`).
-    let work_dir = temp_dir
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::env::temp_dir().join("dugite-mithril"));
-    let target_dir = work_dir.join("cardano-database");
     // Start from a clean target so chunk files from a prior (different) snapshot
     // cannot leak into this import. An interrupted download therefore restarts
     // from scratch rather than resuming.
@@ -569,6 +606,40 @@ pub async fn import_snapshot(
         info!("Database content verified against certificate");
     }
 
+    // Steps 6 to 10.
+    put_in_place(
+        database_path,
+        network_magic,
+        &target_dir,
+        has_ledger_state,
+        allow_stale_pparams,
+        certificate.is_some(),
+        |from, to| fs::rename(from, to),
+    )?;
+
+    // Step 11: Clean up the temporary download directory. The database is whole by now: an
+    // import that is killed here need not be repeated.
+    info!("Cleaning up temporary files");
+    if let Err(e) = fs::remove_dir_all(&target_dir) {
+        warn!(error = %e, "Failed to remove temporary download directory");
+    }
+
+    info!("Mithril import complete");
+    Ok(())
+}
+
+/// Replace the database with the import in `target_dir`, steps 6 to 10. Before the first change
+/// the database gets a mark that it is not whole, see [`import_marker`], and only after the last
+/// one it goes. An error leaves the mark there, as a kill does.
+fn put_in_place(
+    database_path: &Path,
+    network_magic: u64,
+    target_dir: &Path,
+    has_ledger_state: bool,
+    allow_stale_pparams: bool,
+    verified: bool,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     // Step 6: Move immutable chunk files into permanent ImmutableDB storage.
     // ChainDB reads historical blocks directly from these chunk files; the
     // directory is NOT deleted after replay — it is the permanent immutable store.
@@ -581,20 +652,29 @@ pub async fn import_snapshot(
     }
     let dest_immutable = database_path.join("immutable");
     refuse_another_chain(database_path, network_magic, &src_immutable)?;
+    // Not only in step 7: ending there leaves the mark, and every later import would delete the
+    // blocks and download the chain again.
+    require_ledger_state(
+        &target_dir.join("ledger"),
+        has_ledger_state,
+        allow_stale_pparams,
+    )?;
+    import_marker::begin(database_path)
+        .context("marking the database as not whole before it is replaced")?;
+    #[cfg(test)]
+    tests_kill::point()?;
+    // From here on only an import of this network can make the database usable again, so it is
+    // marked for the network already: an interrupted import of another one is refused too. If
+    // that fails, nothing has been replaced yet, and the mark above makes the import run again.
+    dugite_storage::chain_db::write_db_marker(database_path, network_magic)
+        .context("marking the database for its network before it is replaced")?;
+
+    #[cfg(test)]
+    tests_kill::point()?;
     info!("Moving chunk files to permanent storage");
-    let only_verified_files = replace_immutable(&src_immutable, &dest_immutable, |from, to| {
-        fs::rename(from, to)
-    })?;
-    // From here on the stored chain is that of this network. The import goes on without
-    // the marker: ending here would leave out the ledger state, and the node would replay
-    // the whole chain for a file that its next start can write.
-    if let Err(e) = dugite_storage::chain_db::write_db_marker(database_path, network_magic) {
-        warn!(
-            error = %e,
-            "The network marker of the database could not be written; the node compares the \
-             stored chain with its genesis at the next start"
-        );
-    }
+    let only_verified_files = replace_immutable(&src_immutable, &dest_immutable, rename)?;
+    #[cfg(test)]
+    tests_kill::point()?;
 
     // Step 7: Replace the Haskell ledger state, which Node::new deserialises directly to
     // skip the full block-replay path.
@@ -604,6 +684,9 @@ pub async fn import_snapshot(
         has_ledger_state,
         allow_stale_pparams,
     )?;
+
+    #[cfg(test)]
+    tests_kill::point()?;
 
     // Step 8: Clear stale dugite ledger snapshots, then the UTxO store.
     //
@@ -625,6 +708,8 @@ pub async fn import_snapshot(
             })?;
         }
     }
+    #[cfg(test)]
+    tests_kill::point()?;
     let utxo_store_path = database_path.join("utxo-store");
     if utxo_store_path.exists() {
         info!("Removing stale UTxO store (will be rebuilt during replay)");
@@ -632,25 +717,95 @@ pub async fn import_snapshot(
             .with_context(|| format!("removing stale UTxO store {}", utxo_store_path.display()))?;
     }
 
-    // Step 9: Clean up the temporary download directory.
-    info!("Cleaning up temporary files");
-    if let Err(e) = fs::remove_dir_all(&target_dir) {
-        warn!(error = %e, "Failed to remove temporary download directory");
+    #[cfg(test)]
+    tests_kill::point()?;
+
+    // Step 9: The clean marker. Without it the first start checks every stored block. The
+    // Mithril client writes one for cardano-node too (into the directory above `immutable/`,
+    // and before the verification). Chunks 0..=N were verified in Step 5 against the
+    // certificate; the chunk after them comes with the signed ancillary archive, and as the
+    // last chunk it is checked block by block at every start.
+    let clean = verified && only_verified_files;
+    mark_if_verified(&dest_immutable, clean)?;
+    #[cfg(test)]
+    tests_kill::point()?;
+
+    // Step 10: The database is whole. The clean marker has written the blocks through already.
+    let ledger_state = database_path.join(crate::node::start_point::MITHRIL_STATE);
+    let mut to_write: Vec<&Path> = vec![&ledger_state];
+    if !clean {
+        to_write.push(&dest_immutable);
     }
+    import_marker::finish(database_path, &to_write)
+        .context("the import could not be written through to the disk; run it again")
+}
 
-    // Step 10: The clean marker, last of all. Without it the first start checks
-    // every stored block. The Mithril client writes one for cardano-node too (into
-    // the directory above `immutable/`, and before the verification). Chunks 0..=N
-    // were verified in Step 5 against the certificate; the chunk after them comes
-    // with the signed ancillary archive, and as the last chunk it is checked block by
-    // block at every start.
-    mark_if_verified(
-        &dest_immutable,
-        certificate.is_some() && only_verified_files,
-    )?;
-
-    info!("Mithril import complete");
+/// Refuse to start a node on a database that an import was replacing when it was interrupted.
+///
+/// A node could cut the chain at the first missing block, or replay what it finds, which can take
+/// very long, and neither is what the operator asked for. It cannot finish the import either:
+/// that needs the download. Deleting the rest and syncing from genesis is left to the operator.
+pub(crate) fn refuse_unfinished_import(database_path: &Path) -> Result<()> {
+    let marker = database_path.join(import_marker::UNFINISHED_IMPORT);
+    let unfinished = import_marker::is_unfinished(database_path)
+        .with_context(|| format!("cannot look for {}", marker.display()))?;
+    anyhow::ensure!(
+        !unfinished,
+        "The start stops: a Mithril import into {} has not ended. It is still running, or it was \
+         interrupted while it replaced the database, and a part of the blocks or of the ledger \
+         state may be missing or old. Nothing was changed. Run `dugite-node mithril-import` again \
+         with this --database-path, or delete everything in that directory to sync from genesis. \
+         Do not delete only {}",
+        database_path.display(),
+        marker.display(),
+    );
     Ok(())
+}
+
+/// Whether there is a block in the ImmutableDB of `database_path`, or a damaged file where the
+/// first one should be: a node checks its blocks at the start, and says what is wrong with them.
+fn holds_blocks(database_path: &Path) -> Result<bool> {
+    use dugite_storage::immutable_validation::FirstBlock;
+    Ok(first_block_of(&database_path.join("immutable"))? != FirstBlock::NoBlock)
+}
+
+/// Delete the blocks of a database that an import was replacing when it was interrupted. No node
+/// starts on them. A volume that is sized for one chain has no room for them beside the next
+/// download.
+fn remove_interrupted_import(database_path: &Path) {
+    warn!(
+        path = %database_path.display(),
+        "An earlier import was interrupted while it replaced the database: importing again"
+    );
+    let immutable = database_path.join("immutable");
+    match fs::remove_dir_all(&immutable) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(
+            error = %e,
+            path = %immutable.display(),
+            "The blocks of the interrupted import cannot be deleted yet; the disk needs room for \
+             them and for the download"
+        ),
+    }
+}
+
+/// Delete the download that an import left which was killed after its last step.
+///
+/// Only inside the database directory, whose lock is held: another temporary folder may be in
+/// use by an import into another database.
+fn remove_own_download(database_path: &Path, target_dir: &Path) {
+    let (Ok(database), Ok(target)) = (database_path.canonicalize(), target_dir.canonicalize())
+    else {
+        return;
+    };
+    if !target.starts_with(&database) {
+        return;
+    }
+    info!(path = %target.display(), "Removing the temporary files of an earlier import");
+    if let Err(e) = fs::remove_dir_all(&target) {
+        warn!(error = %e, "Failed to remove the temporary files of an earlier import");
+    }
 }
 
 /// Run `download`, which is told whether to fetch the ancillary archive too. The answer is
@@ -687,6 +842,18 @@ where
     }
 }
 
+/// End the import if the ancillary archive was fetched and no ledger state was unpacked to `new`,
+/// unless the caller opted into the stale-PParams path.
+fn require_ledger_state(new: &Path, has_new: bool, allow_stale_pparams: bool) -> Result<()> {
+    anyhow::ensure!(
+        !has_new || allow_stale_pparams || new.is_dir(),
+        "Ancillary requested but no ledger/ directory was unpacked. Without it the \
+         imported ledger state would use genesis-default protocol parameters \
+         (issue #335). Re-run with --allow-stale-pparams to override (NOT recommended)."
+    );
+    Ok(())
+}
+
 /// Put the unpacked ledger state `new` where the next start looks for one, and delete that of
 /// an earlier import. The stored chain is the new one already.
 ///
@@ -700,6 +867,7 @@ fn replace_ledger_state(
     allow_stale_pparams: bool,
 ) -> Result<()> {
     use crate::node::start_point;
+    require_ledger_state(new, has_new, allow_stale_pparams)?;
     let new = (has_new && new.is_dir()).then_some(new);
     if new.is_none() {
         if !has_new {
@@ -707,16 +875,10 @@ fn replace_ledger_state(
                 "Imported without the ancillary archive; the next `dugite-node run` will derive \
                  the ledger state by replaying the certified chunks from genesis"
             );
-        } else if allow_stale_pparams {
+        } else {
             warn!(
                 "No ledger/ directory was unpacked; proceeding with genesis-default \
                  protocol parameters because --allow-stale-pparams was set (issue #335)."
-            );
-        } else {
-            anyhow::bail!(
-                "Ancillary requested but no ledger/ directory was unpacked. Without it the \
-                 imported ledger state would use genesis-default protocol parameters \
-                 (issue #335). Re-run with --allow-stale-pparams to override (NOT recommended)."
             );
         }
     }
@@ -871,6 +1033,8 @@ fn mark_if_verified(immutable: &Path, verified: bool) -> Result<()> {
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
+        #[cfg(test)]
+        tests_kill::point()?;
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
@@ -1662,6 +1826,41 @@ pub(crate) fn write_test_chunk_with_crc(
         fs::write(dir.join(format!("{chunk_number:05}.secondary")), secondary).unwrap();
     }
 }
+
+/// Test seam: the import ends at one of its points, as if it was killed there. Thread-local.
+#[cfg(test)]
+mod tests_kill {
+    thread_local! {
+        /// How many points it passes before.
+        static AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn arm(after: usize) {
+        AFTER.set(Some(after));
+    }
+
+    /// Whether the point was not met. Disarms it.
+    pub(super) fn disarm() -> bool {
+        AFTER.take().is_some()
+    }
+
+    pub(super) fn point() -> std::io::Result<()> {
+        match AFTER.get() {
+            None => Ok(()),
+            Some(0) => {
+                AFTER.set(None);
+                Err(std::io::Error::other("killed"))
+            }
+            Some(after) => {
+                AFTER.set(Some(after - 1));
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod skip_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2910,14 +3109,27 @@ mod tests {
         assert_eq!(seen.len(), 1);
     }
 
+    /// An import for an unknown network without a key, so that nothing is fetched in any case.
+    pub(super) fn unknown_network(database_path: &Path) -> Import<'_> {
+        Import {
+            network_magic: 0xdead,
+            database_path,
+            temp_dir: None,
+            genesis_vkey_override: None,
+            skip_verification: true,
+            allow_stale_pparams: false,
+            include_ancillary: false,
+            skip_if_present: false,
+        }
+    }
+
     /// An import into the directory of a running node is refused before anything is
     /// fetched or removed.
     #[tokio::test]
     async fn an_import_into_a_database_in_use_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let _node = dugite_storage::db_lock::DbDirLock::acquire(dir.path()).unwrap();
-        // An unknown network without a key, so that nothing is fetched in any case.
-        let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
+        let import = import_snapshot(unknown_network(dir.path()));
         let err = format!("{:#}", import.await.unwrap_err());
         assert!(err.contains("in use"), "{err}");
     }
@@ -3022,7 +3234,7 @@ mod tests {
     }
 
     /// The first block of preprod, which follows the genesis, and the one after it.
-    fn first_preprod_blocks() -> Vec<Vec<u8>> {
+    pub(super) fn first_preprod_blocks() -> Vec<Vec<u8>> {
         fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../dugite-storage/tests/fixtures/preprod_chunk0/blocks.txt"
@@ -3041,8 +3253,7 @@ mod tests {
     async fn an_import_over_the_database_of_another_network_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("protocolMagicId"), "1").unwrap();
-        // An unknown network without a key, so that nothing is fetched in any case.
-        let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
+        let import = import_snapshot(unknown_network(dir.path()));
         let err = format!("{:#}", import.await.unwrap_err());
         assert!(
             err.contains("holds network magic 1") && err.contains("57005"),
@@ -3085,10 +3296,7 @@ mod tests {
             let other = refuse_another_network(db.path(), 764_824_073);
             assert_eq!(other.is_err(), tells, "{what}: {other:?}");
             let marker = db.path().join("protocolMagicId");
-            assert!(
-                !marker.exists(),
-                "{what}: marked after the replacement only"
-            );
+            assert!(!marker.exists(), "{what}: the comparison marks nothing");
         }
     }
 

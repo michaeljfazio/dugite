@@ -45,6 +45,7 @@ command above.
 | `--network-magic` | `764824073` | Network magic (764824073=mainnet, 2=preview, 1=preprod) |
 | `--database-path` | `db` | Path to the database directory |
 | `--temp-dir` | system temp | Folder for the download and the unpacked files. It should be on the disk of the database: see [Disk Space Requirements](#disk-space-requirements) |
+| `--skip-if-present` | `false` | End successfully, without a download, if the database has blocks already. See [Skipping an import](#skipping-an-import) |
 | `--include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip). When enabled, the node does not have to replay the chain. See [Mithril Ancillary — Trust Model](./mithril-ancillary.md) |
 | `--no-include-ancillary` | — | Skip the ancillary download. Equivalent to `--include-ancillary=false`, provided because the negated form reads better in scripts. Conflicts with `--include-ancillary` |
 | `--allow-stale-pparams` | `false` | Continue even if the ancillary download fails — falls back to genesis-default protocol parameters at the imported tip (issue #335). NOT recommended for production |
@@ -100,13 +101,51 @@ directory is cleared at the start of every run so chunk files from a different
 snapshot cannot leak into the new one, and the Mithril client re-fetches
 everything. There is no partial-download resume.
 
-Importing into a directory that is in use before **replaces the database there**. After the
+Importing into a directory that is in use before **replaces the database there**, unless you
+give `--skip-if-present`. After the
 download is complete and checked, `mithril-import` deletes `immutable/`, every
 `ledger-snapshot*` file, `utxo-store/` and an older `haskell-ledger/`. To keep the old
 database, give a new directory with `--database-path`.
 
 It is refused while a node runs on the directory (both take the lock `<db>/lock`), and for
 the database of another network. Stop the node with SIGTERM first.
+
+### An import that was interrupted while it replaced the database
+
+Before its first change to the database, the import writes the file
+`mithril-import-unfinished` there, and it deletes that file after the last one. If the import
+is killed in between, blocks or ledger state may be missing or old. So
+
+- `dugite-node run` refuses to start on that directory and changes nothing;
+- the next `mithril-import` does the whole import again, also with `--skip-if-present`. It
+  deletes the blocks that are there before the download, so that the disk needs no room for
+  both. If the import was killed just after it had written the file, these are all the blocks
+  of the old database, and they are deleted too.
+
+Do not delete the file by hand. To sync from genesis instead, delete everything in the
+directory. An import that is killed during the download has not changed the database. Neither
+has one that ends with `Ancillary requested but no ledger/ directory was unpacked`: it stops
+before the file is written. In both cases the next import downloads everything again, unless
+`--skip-if-present` finds the old blocks.
+
+### Skipping an import
+
+With `--skip-if-present` the command ends successfully, before any network access, if there
+are blocks in `<db>/immutable`, from an import or from a sync. It logs
+`The database has blocks already: nothing is imported`. This is for a script or an init
+container that runs at every start.
+
+- It does not look at how old the blocks are, or whether they are damaged. The node checks
+  that at its start.
+- A database that is marked for another network, or whose first block names another one, is
+  refused and not skipped. If neither tells, it is skipped, and the node compares the first
+  block with its genesis at the start.
+- It is refused while a node runs on the directory, as without the option.
+- If an earlier import was killed while it deleted its temporary files, they are deleted now,
+  provided that `--temp-dir` is the same folder and is inside the database directory.
+
+An import by a version without this option left no `mithril-import-unfinished`. If such an
+import was interrupted, run the import once without `--skip-if-present`.
 
 Download concurrency is tunable via `DUGITE_MITHRIL_DOWNLOAD_PARALLELISM`
 (per-immutable-file, default 20, clamped to 1–32).

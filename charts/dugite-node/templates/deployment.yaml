@@ -49,7 +49,10 @@ spec:
             - --database-path
             - /data/db
             - --temp-dir
-            - /tmp/mithril
+            # On the volume of the database, so that the files are moved and not copied. Inside
+            # the mount: a rename does not cross from one mount to another, even of one volume.
+            - /data/db/mithril-tmp
+            - --skip-if-present
             {{- if hasKey .Values.mithril "includeAncillary" }}
             {{- if .Values.mithril.includeAncillary }}
             - --include-ancillary
