@@ -24997,23 +24997,55 @@ pub(super) mod gov_import {
         String::from_utf8(logs).unwrap()
     }
 
-    /// Each of the four parts is enough, and a state without any is imported in silence.
+    /// A file can hold MIR that the last Babbage epoch left pending. It stays pending, and
+    /// a delta is what the pot gains.
     #[test]
-    fn an_import_reports_instantaneous_rewards_it_leaves_out() {
-        const MESSAGE: &str = "instantaneous rewards from before Conway";
-        assert!(!import_warnings(&base_hs()).contains(MESSAGE));
-        let credential = (0, Hash28::from_bytes([1; 28]));
-        for part in 0..4 {
+    fn an_import_keeps_the_instantaneous_rewards() {
+        let key = Hash28::from_bytes([1; 28]);
+        let script = Hash28::from_bytes([2; 28]);
+        for (deltas, by_direction) in [((-5, 5), (5, 0)), ((5, -5), (0, 5)), ((0, 0), (0, 0))] {
             let mut hs = base_hs();
             let dstate = &mut hs.new_epoch_state.cert_state.dstate;
-            match part {
-                0 => dstate.i_rewards_reserves = [(credential, 5)].into(),
-                1 => dstate.i_rewards_treasury = [(credential, 5)].into(),
-                2 => dstate.delta_reserves = -5,
-                _ => dstate.delta_treasury = 5,
-            }
-            let logs = import_warnings(&hs);
-            assert!(logs.contains(MESSAGE), "part {part}: {logs}");
+            dstate.i_rewards_reserves = [((0, key), 3), ((1, script), 4)].into();
+            dstate.i_rewards_treasury = [((1, key), 6)].into();
+            (dstate.delta_reserves, dstate.delta_treasury) = deltas;
+            let certs = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet)
+                .expect("imports")
+                .certs;
+            let typed = |c: Credential| c.to_typed_hash32();
+            assert_eq!(
+                certs.pending_mir_reserves,
+                [
+                    (typed(Credential::VerificationKey(key)), 3),
+                    (typed(Credential::Script(script)), 4)
+                ]
+                .into()
+            );
+            assert_eq!(
+                certs.pending_mir_treasury,
+                [(typed(Credential::Script(key)), 6)].into()
+            );
+            assert_eq!(
+                (
+                    certs.pending_mir_delta_reserves,
+                    certs.pending_mir_delta_treasury
+                ),
+                by_direction
+            );
+            let (reserves, treasury) = deltas;
+            assert_eq!(certs.mir_pot_deltas(), (reserves.into(), treasury.into()));
+        }
+    }
+
+    /// Every transfer takes from one pot what it gives the other, so no sound file holds this.
+    #[test]
+    fn pot_deltas_that_do_not_cancel_refuse_the_import() {
+        for (reserves, treasury) in [(-5, 0), (0, 5), (5, 5), (i64::MIN, i64::MIN)] {
+            let mut hs = base_hs();
+            let dstate = &mut hs.new_epoch_state.cert_state.dstate;
+            (dstate.delta_reserves, dstate.delta_treasury) = (reserves, treasury);
+            let e = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).unwrap_err();
+            assert!(e.contains("do not add up to zero"), "{e}");
         }
     }
 
@@ -25394,5 +25426,175 @@ mod gov_import_forest {
             .unwrap()
             .children
             .contains(&id(0xF9)));
+    }
+}
+
+/// MIR that is pending when the chain forks (#2233).
+mod mir_at_a_fork {
+    use super::*;
+    use crate::ledger_seq::LedgerSeq;
+
+    const FROM_RESERVES: i128 = 300;
+    const FROM_TREASURY: i128 = 200;
+    const TO_TREASURY: i128 = 70;
+    const TO_RESERVES: i128 = 20;
+
+    fn credential() -> Credential {
+        Credential::VerificationKey(Hash28::from_bytes([0x5c; 28]))
+    }
+
+    /// A ledger in `from` whose first block pays `credential` from both pots and, where the era
+    /// allows it, moves money both ways between them. `mir: false` leaves that block empty.
+    fn before_the_fork(from: Era, pv: u64, mir: bool) -> (LedgerState, LedgerSeq, Block) {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        state.era = from;
+        state.epochs.protocol_params.protocol_version_major = pv;
+        state.epochs.treasury = Lovelace(1_000_000);
+        state.epochs.reserves = Lovelace(1_000_000_000);
+        state.shelley_transition_epoch = 0;
+        state.epoch_length = 100;
+        let key = credential_to_hash(&credential());
+        state.certs.reward_accounts.insert(key, Lovelace(10));
+        state.certs.stake_key_deposits.insert(key, 0);
+
+        let mut certs = vec![];
+        if mir {
+            let mut push = |source, target| {
+                certs.push(Certificate::MoveInstantaneousRewards { source, target })
+            };
+            let pay = |coin: i128| MIRTarget::StakeCredentials(vec![(credential(), coin as i64)]);
+            push(MIRSource::Reserves, pay(FROM_RESERVES));
+            push(MIRSource::Treasury, pay(FROM_TREASURY));
+            if pv > 4 {
+                let move_all = |coin: i128| MIRTarget::OtherAccountingPot(coin as u64);
+                push(MIRSource::Reserves, move_all(TO_TREASURY));
+                push(MIRSource::Treasury, move_all(TO_RESERVES));
+            }
+        }
+        let mut block = make_certs_block(5, 1, Hash32::ZERO, certs);
+        block.era = from;
+        block.transactions[0].era = from;
+        let mut seq = LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+        apply(&mut state, &mut seq, &block);
+        (state, seq, block)
+    }
+
+    fn apply(state: &mut LedgerState, seq: &mut LedgerSeq, block: &Block) {
+        let delta = state
+            .apply_block_with_delta(block, BlockValidationMode::ApplyOnly)
+            .expect("the block applies");
+        seq.push(delta);
+    }
+
+    /// The first block of the epoch after `previous`, in `era`.
+    fn next_epoch(previous: &Block, era: Era) -> Block {
+        let slot = (previous.slot().0 / 100 + 1) * 100;
+        let mut block = make_empty_block(slot, previous.block_number().0 + 1, *previous.hash());
+        block.era = era;
+        block
+    }
+
+    /// Treasury, reserves and the account.
+    fn money(state: &LedgerState) -> [i128; 3] {
+        let account = state.certs.reward_accounts[&credential_to_hash(&credential())];
+        [state.epochs.treasury, state.epochs.reserves, account].map(|coin| coin.0.into())
+    }
+
+    fn assert_pending(state: &LedgerState, what: &str) {
+        let key = credential_to_hash(&credential());
+        let certs = &state.certs;
+        assert_eq!(
+            certs.pending_mir_reserves,
+            [(key, FROM_RESERVES)].into(),
+            "{what}"
+        );
+        assert_eq!(
+            certs.pending_mir_treasury,
+            [(key, FROM_TREASURY)].into(),
+            "{what}"
+        );
+        assert_eq!(certs.pending_mir_delta_reserves, TO_TREASURY, "{what}");
+        assert_eq!(certs.pending_mir_delta_treasury, TO_RESERVES, "{what}");
+    }
+
+    fn nothing_pending(state: &LedgerState) -> bool {
+        let certs = &state.certs;
+        certs.pending_mir_reserves.is_empty()
+            && certs.pending_mir_treasury.is_empty()
+            && certs.mir_pot_deltas() == (0, 0)
+    }
+
+    /// Up to Babbage the new era's NEWEPOCH has the MIR rule and pays.
+    #[test]
+    fn it_is_paid_at_each_fork_up_to_babbage() {
+        for (from, pv, to) in [
+            (Era::Shelley, 2, Era::Allegra),
+            (Era::Allegra, 3, Era::Mary),
+            (Era::Mary, 4, Era::Alonzo),
+            (Era::Alonzo, 6, Era::Babbage),
+        ] {
+            let [with, without] = [true, false].map(|mir| {
+                let (mut state, mut seq, block) = before_the_fork(from, pv, mir);
+                assert_eq!(nothing_pending(&state), !mir, "{from:?}");
+                apply(&mut state, &mut seq, &next_epoch(&block, to));
+                assert!(nothing_pending(&state), "{from:?}");
+                assert_eq!(state.era, to);
+                money(&state)
+            });
+            let moved = if pv > 4 { TO_TREASURY - TO_RESERVES } else { 0 };
+            let [treasury, reserves, account] = without;
+            assert_eq!(
+                with,
+                [
+                    treasury - FROM_TREASURY + moved,
+                    reserves - FROM_RESERVES - moved,
+                    account + FROM_RESERVES + FROM_TREASURY,
+                ],
+                "{from:?} to {to:?}"
+            );
+        }
+    }
+
+    /// Conway has no such rule: the MIR stays pending and pays nothing, at the fork and at the
+    /// boundary after it, over a restart from a snapshot and over a rollback.
+    #[test]
+    fn it_stays_pending_in_conway() {
+        let (mut state, mut seq, last_babbage) = before_the_fork(Era::Babbage, 8, true);
+        let (mut control, mut control_seq, _) = before_the_fork(Era::Babbage, 8, false);
+        assert_pending(&state, "before the fork");
+        let fork = next_epoch(&last_babbage, Era::Conway);
+        let after = next_epoch(&fork, Era::Conway);
+        for (what, block) in [("the fork", &fork), ("the boundary after it", &after)] {
+            apply(&mut state, &mut seq, block);
+            apply(&mut control, &mut control_seq, block);
+            assert_eq!(state.era, Era::Conway);
+            assert_pending(&state, what);
+            assert_eq!(money(&state), money(&control), "{what}");
+        }
+        assert_pending(&seq.tip_state(), "rebuilt from the deltas");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger-snapshot.bin");
+        state.save_snapshot(&path).unwrap();
+        assert_pending(&LedgerState::load_snapshot(&path).unwrap(), "loaded");
+
+        for block in [&fork, &last_babbage] {
+            let point = Point::Specific(block.slot(), *block.hash());
+            assert_eq!(state.rollback_via_seq(&mut seq, &point), Some(1));
+            assert_pending(&state, "rolled back");
+        }
+        assert_eq!(state.rollback_via_seq(&mut seq, &Point::Origin), Some(1));
+        assert!(nothing_pending(&state));
+    }
+
+    /// The boundary that tests call directly has the same rule.
+    #[test]
+    fn the_direct_boundary_pays_before_conway_only() {
+        for (era, paid) in [(Era::Babbage, true), (Era::Conway, false)] {
+            let (mut state, _, _) = before_the_fork(Era::Babbage, 8, true);
+            state.era = era;
+            state.process_epoch_transition(EpochNo(1));
+            assert_eq!(nothing_pending(&state), paid, "{era:?}");
+        }
     }
 }

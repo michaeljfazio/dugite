@@ -32,12 +32,13 @@ use tracing::debug;
 pub use types::{
     CommitteeMemberSnapshot, CommitteeSnapshot, DRepDelegationGroup, DRepKey, DRepSnapshot,
     DRepStakeEntry, EraBound, EraSummary, GenesisConfigSnapshot, GovActionId, GovStateSnapshot,
-    LedgerAccountEntry, LedgerPeerSnapshotPools, LedgerStakePoolState, LedgerStateDetail,
-    MultiAssetSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, PoolParamsSnapshot,
-    PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry, ProposalSnapshot,
-    ProtocolParamsSnapshot, QueryResult, RelaySnapshot, RewardParamsSnapshot, ShelleyBasedEra,
-    ShelleyPParamsSnapshot, SnapshotStakeData, StakeAddressSnapshot, StakeDelegDepositEntry,
-    StakePoolSnapshot, StakeSnapshotsResult, UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
+    InstantaneousRewardsSnapshot, LedgerAccountEntry, LedgerPeerSnapshotPools,
+    LedgerStakePoolState, LedgerStateDetail, MultiAssetSnapshot, NodeStateSnapshot, NonMyopicKey,
+    NonMyopicRewardEntry, PoolParamsSnapshot, PoolRewardInfo, PoolSnapshotEntry,
+    PoolStakeSnapshotEntry, ProposalSnapshot, ProtocolParamsSnapshot, QueryResult, RelaySnapshot,
+    RewardParamsSnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot, SnapshotStakeData,
+    StakeAddressSnapshot, StakeDelegDepositEntry, StakePoolSnapshot, StakeSnapshotsResult,
+    UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
 };
 
 #[allow(unused_imports)]

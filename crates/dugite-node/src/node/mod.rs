@@ -18822,8 +18822,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ledger_state_reply_carries_accounts_pools_and_scalars_over_the_real_server() {
         use crate::node::n2c_query::types::{
-            LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail, NodeStateSnapshot,
-            PoolParamsSnapshot,
+            InstantaneousRewardsSnapshot, LedgerAccountEntry, LedgerStakePoolState,
+            LedgerStateDetail, NodeStateSnapshot, PoolParamsSnapshot,
         };
         let pool_id = [0x44u8; 28];
         let mut reward_account = vec![0xe0u8];
@@ -18871,6 +18871,12 @@ mod tests {
             fees: 777,
             donation: 5,
             num_dormant_epochs: 2,
+            instantaneous_rewards: InstantaneousRewardsSnapshot {
+                reserves: vec![(0, [0x11; 28], 300), (1, [0x12; 28], 1 << 70)],
+                treasury: vec![(0, [0x13; 28], 200)],
+                delta_reserves: -50,
+                delta_treasury: 50,
+            },
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut client, server) = connect_to_lsq_state(
@@ -18955,8 +18961,26 @@ mod tests {
         assert_eq!(d.u8().unwrap(), 2);
         d.skip().unwrap(); // dsFutureGenDelegs
         d.skip().unwrap(); // dsGenDelegs
-        d.skip().unwrap(); // dsIRewards
-                           // UTxOState
+
+        // `dsIRewards`, written out by hand from `State/CertState.hs` L409-411. Script
+        // credentials come first; an amount beyond 64 bits, which no pot holds, is a bignum.
+        let start = d.position();
+        d.skip().unwrap();
+        let credential = |kind: u8, byte: u8| format!("820{kind}581c{}", hex::encode([byte; 28]));
+        let expected = [
+            "84a2".to_string(),
+            credential(1, 0x12),
+            "c249400000000000000000".to_string(),
+            credential(0, 0x11),
+            "19012c".to_string(),
+            "a1".to_string(),
+            credential(0, 0x13),
+            "18c8".to_string(),
+            "3831".to_string(),
+            "1832".to_string(),
+        ];
+        assert_eq!(hex::encode(&reply[start..d.position()]), expected.concat());
+        // UTxOState
         assert_eq!(d.array().unwrap(), Some(6));
         d.skip().unwrap(); // utxosUtxo
         assert_eq!(d.u64().unwrap(), 1_040_000_000, "utxosDeposited");

@@ -241,8 +241,8 @@ pub struct LedgerDelta {
     /// `reward_accounts_snapshot`'s unconditional imbl clone).
     pub total_stake_key_deposits_snapshot: Option<u64>,
     /// Post-block snapshot of `certs.pending_mir_reserves` (Haskell
-    /// `dsIRewards.irwdSrcReserves`). Pre-Conway only; drained to zero at
-    /// every epoch boundary by `apply_pending_mir`. Content-diffed — MIR
+    /// `dsIRewards.irwdSrcReserves`). Drained by `apply_pending_mir` at
+    /// every epoch boundary before Conway, kept from Conway on. Content-diffed — MIR
     /// certs are rare, so this is `None` on almost every block.
     pub pending_mir_reserves_snapshot: Option<HashMap<Hash32, i128>>,
     /// Post-block snapshot of `certs.pending_mir_treasury`. See

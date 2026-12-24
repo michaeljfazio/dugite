@@ -3218,14 +3218,7 @@ fn encode_ledger_state(
                      // A real cardano-node answers with the full map (7 entries on preview);
                      // this was previously hardcoded `map(0)`.
     encode_gen_delegs(enc, gen_delegs);
-    // InstantaneousRewards = array(4)[reserves_map, treasury_map, delta_reserves, delta_treasury].
-    // Structurally always-present even though MIR certificates were removed
-    // from Conway's own CDDL (#1023) — always empty/zero on a real Conway chain.
-    enc.array(4).ok();
-    enc.map(0).ok();
-    enc.map(0).ok();
-    enc.i64(0).ok(); // DeltaCoin delta_reserves
-    enc.i64(0).ok(); // DeltaCoin delta_treasury
+    encode_instantaneous_rewards(enc, &detail.instantaneous_rewards); // dsIRewards
 
     // ── [1] UTxOState = array(6)[utxosUtxo, utxosDeposited, utxosFees, utxosGovState, utxosInstantStake, utxosDonation] ──
     enc.array(6).ok();
@@ -3235,6 +3228,48 @@ fn encode_ledger_state(
     encode_gov_state(enc, gov); // utxosGovState = ConwayGovState = array(7) — REAL data (#1027), shared with GetGovState (tag 24)
     encode_instant_stake(enc, &detail.instant_stake); // utxosInstantStake
     enc.u64(detail.donation).ok(); // utxosDonation
+}
+
+/// `InstantaneousRewards = array(4)[iRReserves, iRTreasury, deltaReserves, deltaTreasury]`
+/// (`State/CertState.hs` L409-411, cardano-ledger 8af7a3a915). Conway has no MIR certificates
+/// but keeps what the last Babbage epoch left pending.
+fn encode_instantaneous_rewards(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pending: &crate::node::n2c_query::types::InstantaneousRewardsSnapshot,
+) {
+    enc.array(4).ok();
+    for rewards in [&pending.reserves, &pending.treasury] {
+        write_ledger_map(
+            enc,
+            rewards,
+            |a, b| cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1),
+            |enc, (credential_type, hash, coin)| {
+                enc.array(2).ok();
+                enc.u8(*credential_type).ok();
+                enc.bytes(hash).ok();
+                encode_integer(enc, *coin);
+            },
+        );
+    }
+    encode_integer(enc, pending.delta_reserves);
+    encode_integer(enc, pending.delta_treasury);
+}
+
+/// An `Integer`, as `encodeInteger` writes it: a bignum only beyond 64 bits.
+fn encode_integer(enc: &mut minicbor::Encoder<&mut Vec<u8>>, value: i128) {
+    if let Ok(int) = minicbor::data::Int::try_from(value) {
+        enc.int(int).ok();
+        return;
+    }
+    let (tag, magnitude) = if value < 0 {
+        (3, (-1 - value).unsigned_abs())
+    } else {
+        (2, value.unsigned_abs())
+    };
+    enc.tag(minicbor::data::Tag::new(tag)).ok();
+    let bytes = magnitude.to_be_bytes();
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    enc.bytes(&bytes[start..]).ok();
 }
 
 /// `DState.dsAccounts :: ConwayAccounts` — `Map (Credential Staking) ConwayAccountState`.

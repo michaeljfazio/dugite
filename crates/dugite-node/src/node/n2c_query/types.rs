@@ -1072,6 +1072,21 @@ pub struct LedgerStateDetail {
     pub donation: u64,
     /// `vsNumDormantEpochs`.
     pub num_dormant_epochs: u64,
+    /// `DState.dsIRewards`.
+    pub instantaneous_rewards: InstantaneousRewardsSnapshot,
+}
+
+/// `InstantaneousRewards`: the MIR certificates that no epoch boundary has paid.
+#[derive(Debug, Clone, Default)]
+pub struct InstantaneousRewardsSnapshot {
+    /// `iRReserves` — `(credential_type, credential_hash, lovelace)`.
+    pub reserves: Vec<(u8, [u8; 28], i128)>,
+    /// `iRTreasury`, likewise.
+    pub treasury: Vec<(u8, [u8; 28], i128)>,
+    /// `deltaReserves`: what the reserves gain from the transfers between the pots.
+    pub delta_reserves: i128,
+    /// `deltaTreasury`.
+    pub delta_treasury: i128,
 }
 
 /// DRep stake distribution entry for GetDRepStakeDistr (tag 26)

@@ -1019,12 +1019,11 @@ impl EraRules for ConwayRules {
             .pending_retirements
             .retain(|_, epoch| *epoch > new_epoch);
 
-        // MIR rule (Haskell EPOCH ordering: SNAP → POOLREAP → MIR → NEWPP).
-        // Conway has no MIR certs so the pending maps stay empty and this
-        // is a no-op; included only so a Babbage-loaded snapshot with
-        // pending MIR is drained on the first Conway-era boundary.  See
-        // issue #631.
-        crate::state::certificates::apply_pending_mir(certs, epochs);
+        // Conway has no MIR rule. Shelley's NEWEPOCH runs MIR between the reward update
+        // and EPOCH; Conway's goes straight to EPOCH (cardano-ledger 8af7a3a915,
+        // `Conway/Rules/NewEpoch.hs` L168-187). The fork translates the state before it
+        // ticks, and keeps `dsIRewards` (`Conway/Translation.hs` L132-134), so what the last
+        // Babbage epoch left pending is never paid and never cleared (#2233).
 
         // === Step 3: DRep pulser completion ===
         // The DRep distribution (voting power) is computed live within
