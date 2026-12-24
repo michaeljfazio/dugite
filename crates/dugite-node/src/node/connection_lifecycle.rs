@@ -1801,6 +1801,9 @@ pub enum LifecycleError {
     TrustedOnlyClamp(SocketAddr),
     /// The connection ended while it waited to be registered.
     AlreadyClosed(SocketAddr),
+    /// The peer has connected to us as initiator only, so its connection does not serve us
+    /// (cardano-node's `ForbiddenConnection`).
+    Unidirectional(SocketAddr),
 }
 
 impl std::fmt::Display for LifecycleError {
@@ -1815,6 +1818,9 @@ impl std::fmt::Display for LifecycleError {
             ),
             Self::AlreadyClosed(addr) => {
                 write!(f, "the connection to {addr} ended before it was registered")
+            }
+            Self::Unidirectional(addr) => {
+                write!(f, "{addr} has connected to us as initiator only")
             }
         }
     }
@@ -2044,7 +2050,7 @@ impl ConnectionLifecycleManager {
     ///
     /// # Errors
     ///
-    /// Returns `LifecycleError::AlreadyConnected` if a connection already exists,
+    /// Returns `LifecycleError::AlreadyConnected` if our governor has a connection already,
     /// or `LifecycleError::Connection` on TCP/handshake failure.
     pub async fn promote_to_warm(
         &mut self,
@@ -2053,29 +2059,16 @@ impl ConnectionLifecycleManager {
     ) -> Result<(), LifecycleError> {
         use super::networking::DiffusionMode;
 
-        // Reject only when an OUTBOUND already exists for this remote — an
-        // inbound from the same peer is fine (they coexist as separate
-        // ConnectionIds, matching Haskell ConnMap's `(local, remote)` keying).
-        if self.has_outbound_to(addr) {
-            return Err(LifecycleError::AlreadyConnected(addr));
-        }
-
         // Sync-time trusted-only clamp — see the `sync_trusted_clamp` field
         // docs. Refuse OUTBOUND establishment of untrusted peers while the
         // clamp holds, no matter which driver asked.
-        {
-            let clamp = self.sync_trusted_clamp.load();
-            if let Some(trusted) = (**clamp).as_ref() {
-                if !trusted.contains(&addr) {
-                    debug!(
-                        %addr,
-                        trusted_total = trusted.len(),
-                        "sync trusted-only clamp: refusing outbound \
-                         establishment of untrusted peer"
-                    );
-                    return Err(LifecycleError::TrustedOnlyClamp(addr));
-                }
-            }
+        if self.refused_by_clamp(&addr) {
+            debug!(%addr, "sync trusted-only clamp: untrusted peer not established");
+            return Err(LifecycleError::TrustedOnlyClamp(addr));
+        }
+
+        if self.has_any_to(addr) {
+            return self.acquire_connection(addr, peer_manager);
         }
 
         info!(%addr, "promoting cold -> warm: connecting");
@@ -2299,6 +2292,9 @@ impl ConnectionLifecycleManager {
 
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
+        } else {
+            // The peer has dialled us meanwhile.
+            peer_manager.peer_established(&addr);
         }
         peer_manager.inner.peer_reached(&addr);
 
@@ -2363,9 +2359,13 @@ impl ConnectionLifecycleManager {
             }
         }
 
+        // Only one that our governor has: `promote_to_warm` comes first.
         let cid = self
-            .find_outbound_cid(addr)
-            .or_else(|| self.find_any_cid(addr))
+            .connections
+            .iter()
+            .filter(|(c, conn)| c.remote == addr && conn.is_in_our_use())
+            .max_by_key(|(_, conn)| conn.direction == PeerConnectionDirection::Outbound)
+            .map(|(cid, _)| *cid)
             .ok_or(LifecycleError::NotConnected(addr))?;
 
         // One run of the hot protocols per peer: its candidate chain, its state
@@ -2409,13 +2409,6 @@ impl ConnectionLifecycleManager {
 
         let conn = self.connections.get_mut(&cid).unwrap();
         conn.start_hot_protocols(chainsync_fn, blockfetch_fn, txsubmission_fn)?;
-        // One that we dialled, and had left to the peer.
-        let taken_back =
-            conn.direction == PeerConnectionDirection::Outbound && !conn.is_in_our_use();
-        conn.take_into_use();
-        if taken_back {
-            self.connections_changed(addr, peer_manager);
-        }
 
         // Update peer manager: warm -> hot, the failure count cleared 120 s
         // from now unless it fails first.
@@ -2556,6 +2549,50 @@ impl ConnectionLifecycleManager {
         self.close_peer(addr, peer_manager, self.time_wait).await
     }
 
+    /// Take a connection that this peer holds with us for our governor's promotion of the
+    /// peer, instead of dialling it.
+    ///
+    /// `acquireOutboundConnection` looks the peer up by its address first (ouroboros-network
+    /// 2.1.1.0 `ConnectionManager/Core.hs` L1267-1372): `InboundIdleState Duplex` becomes
+    /// `OutboundDupState` and `InboundState Duplex` becomes `DuplexState`. If the
+    /// connection is unidirectional that is a `ForbiddenConnection`, a failed promotion;
+    /// the peer is not dialled then either. It can also be one that we dialled, and had left
+    /// to the peer ([`Self::release_outbound`]).
+    fn acquire_connection(
+        &mut self,
+        addr: SocketAddr,
+        peer_manager: &mut NodePeerManager,
+    ) -> Result<(), LifecycleError> {
+        let to_peer = || {
+            self.connections
+                .iter()
+                .filter(move |(c, _)| c.remote == addr)
+        };
+        if to_peer().any(|(_, conn)| conn.is_in_our_use()) {
+            return Err(LifecycleError::AlreadyConnected(addr));
+        }
+        let cid = to_peer()
+            .filter(|(_, conn)| conn.negotiated_duplex)
+            .max_by_key(|(_, conn)| conn.is_alive())
+            .map(|(cid, _)| *cid)
+            .ok_or(LifecycleError::Unidirectional(addr))?;
+        let Some(conn) = self.connections.get_mut(&cid) else {
+            return Err(LifecycleError::NotConnected(addr));
+        };
+        conn.take_into_use();
+        if conn.direction == PeerConnectionDirection::Inbound {
+            peer_manager.connection_acquired(&addr);
+        } else {
+            peer_manager.peer_established(&addr);
+        }
+        if self.peersharing_request_txs.contains_key(&cid) {
+            peer_manager.inner.peer_shares(&addr);
+        }
+        self.connections_changed(addr, peer_manager);
+        info!(%cid, "cold -> warm complete: using the connection that the peer has with us");
+        Ok(())
+    }
+
     /// Whether the trusted-only clamp is on and does not allow this peer.
     fn refused_by_clamp(&self, addr: &SocketAddr) -> bool {
         (**self.sync_trusted_clamp.load())
@@ -2574,7 +2611,8 @@ impl ConnectionLifecycleManager {
     ///
     /// Hot protocols are asked to stop first, as in [`Self::demote_to_warm`]. Until
     /// they have, the peer counts as established, and this has to be called again;
-    /// the governor does so at each tick while the clamp holds.
+    /// the governor does so at each tick while the clamp holds, and otherwise when it
+    /// picks the peer again.
     ///
     /// # Errors
     ///
@@ -2733,15 +2771,23 @@ impl ConnectionLifecycleManager {
         peer_manager: &mut NodePeerManager,
     ) {
         match action {
-            // The run loop does not pass this one on: it dials in the background.
+            // The run loop passes this one on only for a peer that has a connection with
+            // us: it dials in the background.
             GovernorAction::PromoteToWarm(addr) => {
                 match self.promote_to_warm(addr, peer_manager).await {
                     Ok(()) => {}
-                    // Our own rule: no failure of the peer.
-                    Err(e @ LifecycleError::TrustedOnlyClamp(_)) => debug!("{e}"),
+                    // Our own rule, or nothing to do: no failure of the peer.
+                    Err(
+                        e @ (LifecycleError::TrustedOnlyClamp(_)
+                        | LifecycleError::AlreadyConnected(_)),
+                    ) => debug!("{e}"),
                     Err(e) => {
                         warn!(%addr, error = %e, "failed to promote cold -> warm");
-                        peer_manager.peer_failed(&addr);
+                        if self.has_any_to(addr) {
+                            peer_manager.acquisition_failed(&addr);
+                        } else {
+                            peer_manager.peer_failed(&addr);
+                        }
                     }
                 }
             }
@@ -2770,15 +2816,8 @@ impl ConnectionLifecycleManager {
                 }
             }
             GovernorAction::DemoteToCold(addr) => {
-                // An established peer that the clamp does not allow may be a
-                // node that follows us.
-                let demoted =
-                    if self.refused_by_clamp(&addr) && peer_manager.is_outbound_conn(&addr) {
-                        self.release_outbound(addr, peer_manager).await
-                    } else {
-                        self.demote_to_cold(addr, peer_manager).await
-                    };
-                if let Err(e) = demoted {
+                // The peer may be a node that follows us.
+                if let Err(e) = self.release_outbound(addr, peer_manager).await {
                     warn!(%addr, error = %e, "failed to demote warm -> cold");
                     // #880: same reconciliation — a warm peer with no connection
                     // must be moved to cold rather than left dangling.
@@ -2792,24 +2831,10 @@ impl ConnectionLifecycleManager {
                 debug!("governor requested peer discovery (handled externally)");
             }
             GovernorAction::ForgetPeer(addr) => {
-                // Remove every connection to this peer (covers duplex pairs).
-                // Cold churn evicts lowest-reputation non-topology peers.
+                // Cold churn evicts lowest-reputation non-topology peers. A cold peer may
+                // have a connection of its own with us, which is not ours to close:
+                // `KnownPeers.delete` does not reach the connection manager.
                 debug!(%addr, "governor forgetting low-reputation cold peer");
-                let cids: Vec<ConnectionId> = self
-                    .connections
-                    .keys()
-                    .filter(|c| c.remote == addr)
-                    .copied()
-                    .collect();
-                // #870: offload the shutdown awaits off the held pm write lock.
-                let mut closing: Vec<PeerConnection> = Vec::with_capacity(cids.len());
-                for cid in cids {
-                    if let Some(conn) = self.take_connection(&cid) {
-                        closing.push(conn);
-                    }
-                }
-                self.spawn_shutdown(closing, Duration::ZERO);
-                self.clean_ends.remove(&addr);
                 peer_manager.inner.remove_peer(&addr);
             }
             GovernorAction::PeerShareRequest(addr) => {
@@ -2829,23 +2854,14 @@ impl ConnectionLifecycleManager {
     /// `releaseInboundConnection` in `ConnectionManager/Core.hs`). It is not a
     /// failure of the peer.
     ///
-    /// We count an accepted duplex peer as warm and ping it, which Haskell does
-    /// only once its governor promotes the peer; that alone is not a use of
-    /// ours. A local root is: Haskell's governor promotes it at once, unless only
-    /// trusted peers are allowed and it is none.
+    /// We ping an accepted duplex peer, which Haskell does only once its governor
+    /// promotes the peer; that alone is not a use of ours. A local root is no
+    /// exception: its connection is in our use once our governor has promoted it.
     pub async fn close_idle_connections(&mut self, peer_manager: &mut NodePeerManager) {
         let idle: Vec<ConnectionId> = self
             .connections
             .iter()
-            .filter(|(cid, conn)| {
-                let local_root = conn.negotiated_duplex
-                    && !self.refused_by_clamp(&cid.remote)
-                    && peer_manager
-                        .local_root_groups()
-                        .iter()
-                        .any(|group| group.addrs.contains(&cid.remote));
-                !local_root && conn.unused_for(self.idle_timeout)
-            })
+            .filter(|(_, conn)| conn.unused_for(self.idle_timeout))
             .map(|(cid, _)| *cid)
             .collect();
         for cid in idle {
@@ -3151,11 +3167,13 @@ impl ConnectionLifecycleManager {
         let addr = cid.remote;
 
         let mut was_hot = false;
+        let mut was_ours = false;
         let mut pruned_inbound = false;
         let mut stranger = false;
         if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
-            pruned_inbound = conn.is_pruned() && !conn.is_in_our_use();
+            was_ours = conn.is_in_our_use();
+            pruned_inbound = conn.is_pruned() && !was_ours;
             stranger = conn.is_by_stranger();
             // The mux is dead; its tasks are stopped off the held peer-manager
             // lock, as in `demote_to_cold`.
@@ -3225,6 +3243,16 @@ impl ConnectionLifecycleManager {
                     peer_manager.count_failure(&addr);
                 }
             }
+            // The peer stays warm on the other one: that is in our use now, if it can be.
+            if was_ours {
+                match self.acquire_connection(addr, peer_manager) {
+                    Ok(()) | Err(LifecycleError::AlreadyConnected(_)) => {}
+                    Err(e) => {
+                        debug!(%addr, "cold, its other connection is not for us: {e}");
+                        peer_manager.outbound_released(&addr);
+                    }
+                }
+            }
             self.connections_changed(addr, peer_manager);
             if was_hot && peer_manager.failed_too_often(&addr) {
                 // We have no connection with a peer that we do not know.
@@ -3240,8 +3268,9 @@ impl ConnectionLifecycleManager {
     /// The peer has got or lost a connection, and has at least one. One that we
     /// opened and left to the peer counts as the peer's.
     fn connections_changed(&self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
-        let (mut ours, mut theirs) = (false, false);
+        let (mut ours, mut theirs, mut duplex) = (false, false, false);
         for (_, conn) in self.connections.iter().filter(|(c, _)| c.remote == addr) {
+            duplex |= conn.negotiated_duplex;
             if conn.direction == PeerConnectionDirection::Outbound && conn.is_in_our_use() {
                 ours = true;
             } else {
@@ -3249,6 +3278,9 @@ impl ConnectionLifecycleManager {
             }
         }
         peer_manager.connections_changed(&addr, ours, theirs);
+        if !ours && !duplex {
+            peer_manager.inbound_is_unidirectional(&addr);
+        }
     }
 
     /// Get the number of active physical connections.
@@ -5446,7 +5478,7 @@ impl ConnectionLifecycleManager {
     /// connection for one pair of addresses. The peer has connected again from
     /// the same port, which cardano-node and dugite both do (they bind the
     /// listen port). The old one is settled as the sweep would have done, and
-    /// the peer starts as warm on the new one.
+    /// our governor has to promote the peer again to use the new one.
     ///
     /// # Errors
     ///
@@ -5500,13 +5532,6 @@ impl ConnectionLifecycleManager {
             debug!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
-            if duplex {
-                peer_manager.inbound_is_duplex(&addr);
-            }
-            // It listens where the topology says it does, and serves us.
-            if duplex && peer_manager.is_local_root(&addr) {
-                peer_manager.inner.peer_reached(&addr);
-            }
         }
 
         // Start the PeerSharing client task for inbound duplex connections.
@@ -5516,13 +5541,12 @@ impl ConnectionLifecycleManager {
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
             self.peersharing_request_txs.insert(cid, ps_tx);
-            peer_manager.inner.peer_shares(&addr);
         }
 
         self.watch_connection(&conn);
         self.connections.insert(cid, conn);
         self.connections_changed(addr, peer_manager);
-        debug!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound cold -> warm complete");
+        debug!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound connection complete");
         Ok(())
     }
 }

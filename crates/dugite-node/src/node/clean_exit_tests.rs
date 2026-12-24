@@ -191,6 +191,8 @@ impl Us {
                     .register_inbound_connection(peer, accepted, 1.0, &mut self.pm)
                     .await
                     .unwrap();
+                assert_eq!(self.state(peer), PeerState::Cold);
+                self.lc.promote_to_warm(peer, &mut self.pm).await.unwrap();
                 (peer, dialled)
             }
         }
@@ -1193,7 +1195,7 @@ async fn the_direction_of_a_peer_is_that_of_its_connections() {
                     us.pair_with(addr).await
                 }
                 Opened::ByThem => {
-                    assert_eq!(directions(&us), (0, 1));
+                    assert_eq!(directions(&us), (1, 1), "our governor has taken it");
                     let ((_, ours), (_, theirs)) = Us::connect().await;
                     us.lc
                         .register_warm_connection(addr, ours, 1.0, &mut us.pm)
@@ -1220,7 +1222,8 @@ async fn the_direction_of_a_peer_is_that_of_its_connections() {
             }
             assert!(lives.is_alive());
             let left = match lost {
-                Opened::ByUs => (0, 1),
+                // The peer's own serves us too now.
+                Opened::ByUs => (1, 1),
                 Opened::ByThem => (1, 0),
             };
             assert_eq!(directions(&us), left, "{case}");
@@ -1329,14 +1332,18 @@ async fn a_relay_that_the_clamp_refuses_goes_on_following_us() {
             us.clamp_tick().await;
         }
         us.clamp_tick().await;
-        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(us.lc.has_connection(&addr) && remote.conn.is_alive());
+        assert_eq!(us.state(addr), PeerState::Cold);
+        assert_eq!(us.failures_of(addr), 0);
         assert_eq!(directions(&us), (0, 1), "{opened:?}");
         for n in 2..=OUR_LEN {
             assert_eq!(next_header(&mut sync).await, n);
         }
 
         us.lc.store_sync_trusted_clamp(None);
+        us.lc.promote_to_warm(addr, &mut us.pm).await.unwrap();
         us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        assert_eq!(us.lc.connection_count(), 1, "not dialled");
         remote.expect_find_intersect().await;
         assert_eq!(us.pm.untrusted_established_outbound(), [addr], "{opened:?}");
     }
@@ -1361,7 +1368,7 @@ async fn the_clamp_closes_what_the_peer_does_not_use() {
         "the one that we opened is closed"
     );
     assert_eq!(us.lc.inbound_connection_count(), 1);
-    assert_eq!(us.state(addr), PeerState::Warm);
+    assert_eq!(us.state(addr), PeerState::Cold);
     assert_eq!(directions(&us), (0, 1));
     assert!(us.pm.untrusted_established_outbound().is_empty());
 
@@ -1598,10 +1605,10 @@ enum Was {
 }
 
 /// The old connection is settled as if it had been swept: whatever the peer was,
-/// it is warm on the new connection, nothing of the old client is left, and the
-/// new connection takes the next run of the hot protocols.
+/// it is cold, nothing of the old client is left, and the new connection takes the
+/// next run of the hot protocols once our governor promotes the peer again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_peer_that_connects_again_from_the_same_port_starts_as_warm() {
+async fn a_peer_that_connects_again_from_the_same_port_starts_as_cold() {
     for opened in [Opened::ByUs, Opened::ByThem] {
         for was in [Was::Warm, Was::Hot, Was::Demoted, Was::ForkTooDeep] {
             let case = format!("{was:?}, opened by us: {}", opened == Opened::ByUs);
@@ -1634,7 +1641,7 @@ async fn a_peer_that_connects_again_from_the_same_port_starts_as_warm() {
 
             // Also after whatever the old protocols report.
             for _ in 0..2 {
-                assert_eq!(us.state(addr), PeerState::Warm, "{case}");
+                assert_eq!(us.state(addr), PeerState::Cold, "{case}");
                 assert_eq!(us.pm.hot_peer_count(), 0, "{case}");
                 assert!(!has_candidate(&us.lc, addr).await, "{case}");
                 us.client_is_gone(addr, &csj).await;
@@ -1645,6 +1652,7 @@ async fn a_peer_that_connects_again_from_the_same_port_starts_as_warm() {
             let failures = u32::from(was != Was::Demoted);
             assert_eq!(us.failures_of(addr), failures, "as in the sweep: {case}");
 
+            us.lc.promote_to_warm(addr, &mut us.pm).await.unwrap();
             assert!(us.promotes_after(addr, Duration::ZERO), "{case}");
             us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
             assert_eq!(us.pm.hot_peer_count(), 1, "{case}");

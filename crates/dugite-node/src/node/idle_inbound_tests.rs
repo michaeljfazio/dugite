@@ -607,7 +607,8 @@ async fn stays(local_root: bool, initiator_only: bool, promoted: bool) -> bool {
         pm.add_local_root_group(neighbour(peer));
     }
     if promoted {
-        lc.promote_to_hot(peer, &mut pm).await.unwrap();
+        let warm = lc.promote_to_warm(peer, &mut pm).await;
+        assert_eq!(warm.is_err(), initiator_only, "{warm:?}");
     }
     lc.close_idle_connections(&mut pm).await;
     assert_eq!(
@@ -618,14 +619,15 @@ async fn stays(local_root: bool, initiator_only: bool, promoted: bool) -> bool {
 }
 
 /// A connection our own governor uses is its to give up (`CommitRemote`
-/// answers `KeepTr`): one it promoted, or a duplex one to a local root.
+/// answers `KeepTr`), once it has promoted the peer. A local root is no exception.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_idle_connection_that_we_use_stays() {
     assert!(!stays(false, false, false).await, "nobody uses it");
-    assert!(stays(false, false, true).await, "promoted to hot");
-    assert!(stays(true, false, false).await, "a local root");
+    assert!(stays(false, false, true).await, "promoted to warm");
+    assert!(stays(true, false, true).await, "a local root");
+    assert!(!stays(true, false, false).await, "one not promoted yet");
     assert!(
-        !stays(true, true, false).await,
+        !stays(true, true, true).await,
         "our clients cannot run on an initiator-only connection"
     );
 }
@@ -675,8 +677,9 @@ async fn a_connection_we_opened_counts_while_the_peer_uses_it_or_we_do_not() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(inbound.count(), 1, "InboundIdleState");
-    lc.promote_to_hot(addr, &mut pm).await.unwrap();
+    lc.promote_to_warm(addr, &mut pm).await.unwrap();
     assert_eq!(inbound.count(), 0, "OutboundDupState, taken back");
+    lc.promote_to_hot(addr, &mut pm).await.unwrap();
 
     ping(&mut keepalive).await;
     counted(&inbound, 1, "DuplexState at last").await;
@@ -700,7 +703,7 @@ async fn a_connection_the_peer_opened_does_not_count_while_only_we_use_it() {
         .await
         .unwrap();
     assert_eq!(lc.inbound_tally(), [1; 3], "InboundIdleState");
-    lc.promote_to_hot(peer, &mut pm).await.unwrap();
+    lc.promote_to_warm(peer, &mut pm).await.unwrap();
     assert_eq!(lc.inbound_tally(), [0; 3], "OutboundDupState");
     let mut keepalive = remote.keepalive_client_channel.take().unwrap();
     ping(&mut keepalive).await;
@@ -1010,7 +1013,7 @@ impl RawPeer {
 }
 
 /// As [`accepted`], for a peer that writes its frames itself. The connection is
-/// duplex; `ours` makes the peer a local root. We share peers; `sharing` says
+/// duplex; `ours` makes the peer a local root that our governor has taken. We share peers; `sharing` says
 /// whether the peer does too.
 async fn accepted_raw(ours: bool, sharing: bool) -> Accepted<RawPeer> {
     let mut data = n2n_data(MAGIC, false);
@@ -1049,6 +1052,7 @@ async fn accepted_raw(ours: bool, sharing: bool) -> Accepted<RawPeer> {
     let mut net = registered(RawPeer { write, received }, peer, conn.unwrap()).await;
     if ours {
         net.pm.add_local_root_group(neighbour(peer));
+        net.lc.promote_to_warm(peer, &mut net.pm).await.unwrap();
     }
     net
 }

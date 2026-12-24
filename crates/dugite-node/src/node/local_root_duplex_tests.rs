@@ -102,15 +102,17 @@ impl TestNode {
         )
     }
 
-    /// Carry out `actions` on connections this node already has. The peer it
-    /// would dial is returned for the test to dial.
+    /// Carry out `actions` on connections this node already has, as the run loop does.
+    /// The peer it would dial is returned for the test to dial.
     async fn carry_out(&mut self, actions: Vec<GovernorAction>) -> Option<SocketAddr> {
         let mut to_dial = None;
         for action in actions {
             match action {
                 GovernorAction::PromoteToWarm(a) => {
                     self.governor.promotion_cold_completed(&a);
-                    if !self.lc.has_connection(&a) {
+                    if self.lc.has_connection(&a) {
+                        self.lc.handle_governor_action(action, &mut self.pm).await;
+                    } else {
                         to_dial = Some(a);
                     }
                 }

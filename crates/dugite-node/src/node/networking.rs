@@ -285,9 +285,9 @@ pub struct NodePeerManager {
     /// Tracks the lifecycle state of each connection. Used to compute
     /// `ConnectionManagerCounters` via `to_counters()`.
     conn_states: HashMap<SocketAddr, ConnectionState>,
-    /// The peers that our governor has promoted over a connection which they
-    /// opened, for as long as they are connected. See [`Self::connection_state`].
-    promoted_inbound: std::collections::HashSet<SocketAddr>,
+    /// The peers whose own connection our governor has taken for its promotion to warm,
+    /// until it gives them up or they are gone. See [`Self::connection_state`].
+    acquired: std::collections::HashSet<SocketAddr>,
     /// Our own listen address (to prevent self-connections).
     local_addr: Option<SocketAddr>,
     /// Configured local root peer groups.
@@ -325,11 +325,6 @@ pub struct NodePeerManager {
     /// Peers that are known only for having been bootstrap peers. They are forgotten when
     /// they have no connection any more, unless something else names them before.
     forget_when_closed: std::collections::HashSet<SocketAddr>,
-    /// Peers in the table only for a connection that they opened, and whether that is
-    /// duplex. cardano-node's governor does not know them. They leave the table with
-    /// their last connection, unless something names them or
-    /// [`Self::adopt_inbound_peers`] takes them before.
-    inbound_only: HashMap<SocketAddr, bool>,
     /// When [`Self::adopt_inbound_peers`] may take the next ones.
     next_adoption: Option<std::time::Instant>,
     /// Whether the topology's bootstrap peers are peers now. See
@@ -448,7 +443,7 @@ impl NodePeerManager {
             sync_trusted_clamp_active: std::sync::atomic::AtomicBool::new(false),
             genesis_mode: std::sync::atomic::AtomicBool::new(false),
             conn_states: HashMap::new(),
-            promoted_inbound: std::collections::HashSet::new(),
+            acquired: std::collections::HashSet::new(),
             local_addr: None,
             local_root_groups: Vec::new(),
             local_root_flags: Vec::new(),
@@ -461,7 +456,6 @@ impl NodePeerManager {
             bootstrap_peer_addrs: std::collections::HashSet::new(),
             former_bootstrap_peers: std::collections::HashSet::new(),
             forget_when_closed: std::collections::HashSet::new(),
-            inbound_only: HashMap::new(),
             next_adoption: None,
             bootstrap_peers_in_use: true,
             bootstrap_peers_changes: 0,
@@ -628,7 +622,6 @@ impl NodePeerManager {
             return;
         }
         self.big_ledger_peers.remove(&addr);
-        self.inbound_only.remove(&addr);
         self.inner.add_peer(addr, PeerSource::Topology);
         if let Some(p) = self.inner.get_peer_mut(&addr) {
             if matches!(p.source, PeerSource::Ledger | PeerSource::PeerSharing) {
@@ -847,11 +840,6 @@ impl NodePeerManager {
             return false;
         }
         self.inner.add_peer(addr, PeerSource::Ledger);
-        if self.inbound_only.remove(&addr).is_some() {
-            if let Some(p) = self.inner.get_peer_mut(&addr) {
-                p.source = PeerSource::Ledger;
-            }
-        }
         true
     }
 
@@ -878,7 +866,6 @@ impl NodePeerManager {
             return;
         }
         self.inner.add_peer(addr, PeerSource::PeerSharing);
-        self.inbound_only.remove(&addr);
         self.named_by(&addr, PeerSource::PeerSharing);
     }
 
@@ -1256,18 +1243,38 @@ impl NodePeerManager {
     /// The peer has no connection any more.
     fn forget_connections(&mut self, addr: &SocketAddr) {
         self.conn_states.remove(addr);
-        self.promoted_inbound.remove(addr);
+        self.acquired.remove(addr);
         self.forget_former_bootstrap_peer(addr);
-        if self.forget_when_closed.contains(addr) || self.inbound_only.contains_key(addr) {
+        if self.forget_when_closed.contains(addr) {
             self.forget_failed(addr);
         }
     }
 
-    /// The connection that this peer opened is duplex: it may be adopted.
-    pub fn inbound_is_duplex(&mut self, addr: &SocketAddr) {
-        if let Some(duplex) = self.inbound_only.get_mut(addr) {
-            *duplex = true;
+    /// The connections that this peer has with us serve the peer only: they cannot be
+    /// acquired, and the peer is not adopted.
+    pub fn inbound_is_unidirectional(&mut self, addr: &SocketAddr) {
+        if let Some(state) = self.conn_states.get_mut(addr) {
+            *state = ConnectionState::InboundIdle(DataFlow::Unidirectional);
         }
+    }
+
+    /// Our governor has this peer from now on, over whichever connection. One that is not
+    /// known was forgotten while it was dialled, and does not come back as a root.
+    pub fn peer_established(&mut self, addr: &SocketAddr) {
+        if self.inner.get_peer(addr).is_none() {
+            self.inner.add_peer(*addr, PeerSource::PeerSharing);
+        }
+        self.inner.promote_to_warm(addr);
+        self.fresh_inbound.remove(addr);
+    }
+
+    /// Our governor has taken the connection that this peer opened. The peer can be had at
+    /// its address: `setSuccessfulConnectionFlag` (ouroboros-network 2.1.1.0
+    /// `Governor/EstablishedPeers.hs` L607).
+    pub fn connection_acquired(&mut self, addr: &SocketAddr) {
+        self.peer_established(addr);
+        self.inner.peer_reached(addr);
+        self.acquired.insert(*addr);
     }
 
     /// Keep some of the peers that dialled us, also once their connection has ended.
@@ -1278,7 +1285,8 @@ impl NodePeerManager {
     /// `target` peers are known, every 60 s up to 10 of those whose duplex connection is
     /// 15 minutes old. So they never take another peer's place. It tosses a coin between
     /// this and asking peers for addresses, and tosses again at its next step; here both
-    /// go on side by side.
+    /// go on side by side. A peer that is adopted is cold: whether we use its connection
+    /// is the governor's choice, as for any peer it knows.
     pub fn adopt_inbound_peers(&mut self, now: std::time::Instant, target: usize) -> usize {
         use rand::seq::IteratorRandom as _;
         if !self.config.peer_sharing_enabled || self.next_adoption.is_some_and(|at| now < at) {
@@ -1287,17 +1295,25 @@ impl NodePeerManager {
         let known = self
             .inner
             .total_peers()
-            .saturating_sub(self.inbound_only.len() + self.big_ledger_peers.len());
+            .saturating_sub(self.big_ledger_peers.len());
         let room = target.saturating_sub(known).min(MAX_ADOPTED_AT_ONCE);
         let fresh = self.fresh_inbound_set(now);
         let adopted = self
-            .inbound_only
+            .conn_states
             .iter()
-            .filter(|(addr, duplex)| **duplex && !fresh.contains(*addr))
+            .filter(|(_, state)| {
+                matches!(
+                    state,
+                    ConnectionState::InboundIdle(DataFlow::Duplex)
+                        | ConnectionState::InboundState(DataFlow::Duplex)
+                )
+            })
             .map(|(addr, _)| *addr)
+            .filter(|addr| self.inner.get_peer(addr).is_none() && !fresh.contains(addr))
             .choose_multiple(&mut rand::rng(), room);
         for addr in &adopted {
-            self.inbound_only.remove(addr);
+            self.inner.add_peer(*addr, PeerSource::PeerSharing);
+            self.inner.peer_reached(addr);
         }
         if !adopted.is_empty() {
             self.next_adoption = Some(now + ADOPTION_INTERVAL);
@@ -1312,20 +1328,13 @@ impl NodePeerManager {
     /// ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1335-1367:
     /// `InboundState Duplex` becomes `DuplexState`), and the peer is in the
     /// governor's established set from then on.
-    ///
-    /// This holds for local roots only. The same is true in cardano-node of any peer
-    /// that its governor knows and promotes; those are not counted here.
     fn connection_state(&self, addr: &SocketAddr) -> Option<ConnectionState> {
         let state = *self.conn_states.get(addr)?;
         let acquired = matches!(
             state,
             ConnectionState::InboundIdle(DataFlow::Duplex)
                 | ConnectionState::InboundState(DataFlow::Duplex)
-        ) && self.promoted_inbound.contains(addr)
-            && self
-                .local_root_groups
-                .iter()
-                .any(|g| g.addrs.contains(addr));
+        ) && self.acquired.contains(addr);
         Some(if acquired {
             ConnectionState::DuplexConn
         } else {
@@ -1342,17 +1351,18 @@ impl NodePeerManager {
     /// Mark a peer as connected.
     ///
     /// Sets the connection state to `OutboundIdle(Duplex)` or
-    /// `InboundIdle(Duplex)` depending on direction. All N2N P2P
-    /// connections negotiate `Duplex` data flow.
+    /// `InboundIdle(Duplex)` depending on direction; see
+    /// [`Self::inbound_is_unidirectional`].
+    ///
+    /// Only a peer that we dialled is established by it. One that dialled us stays what it
+    /// was to our governor: unknown, or cold. cardano-node's governor learns of an inbound
+    /// connection in two ways only, [`Self::adopt_inbound_peers`] and its own promotion of
+    /// a peer it knows, which then takes that connection
+    /// ([`Self::connection_acquired`]).
     pub fn peer_connected(&mut self, addr: &SocketAddr, direction: ConnectionDirection) {
-        if self.inner.get_peer(addr).is_none() {
-            // Not a root: those stay known. One that we dialled was forgotten since.
-            self.inner.add_peer(*addr, PeerSource::PeerSharing);
-            if direction == ConnectionDirection::Inbound {
-                self.inbound_only.insert(*addr, false);
-            }
+        if direction == ConnectionDirection::Outbound {
+            self.peer_established(addr);
         }
-        self.inner.promote_to_warm(addr);
         let state = match direction {
             ConnectionDirection::Outbound => ConnectionState::OutboundIdle(DataFlow::Duplex),
             ConnectionDirection::Inbound => ConnectionState::InboundIdle(DataFlow::Duplex),
@@ -1431,6 +1441,16 @@ impl NodePeerManager {
         self.record_end(addr, None);
     }
 
+    /// The peer could not be promoted because of the connection that it has with us. That
+    /// counts like a failed dial, and the connection stays the peer's.
+    pub fn acquisition_failed(&mut self, addr: &SocketAddr) {
+        let state = self.conn_states.get(addr).copied();
+        self.peer_failed(addr);
+        if let Some(state) = state {
+            self.conn_states.insert(*addr, state);
+        }
+    }
+
     /// The connection of an established peer has failed. That counts like a failed
     /// dial, but the delay before the next one does not grow: 10 s
     /// (`repromoteErrorDelay`) plus 0.1 to 4 s, however often it has happened
@@ -1488,7 +1508,6 @@ impl NodePeerManager {
         self.bootstrap_peer_addrs.remove(addr);
         self.former_bootstrap_peers.remove(addr);
         self.forget_when_closed.remove(addr);
-        self.inbound_only.remove(addr);
         self.last_failure_at.remove(addr);
         self.clear_fail_count_at.remove(addr);
     }
@@ -1535,7 +1554,6 @@ impl NodePeerManager {
         }
         // As a peer that we dialled first.
         if ours {
-            self.inbound_only.remove(addr);
             self.fresh_inbound.remove(addr);
         } else {
             self.forget_former_bootstrap_peer(addr);
@@ -1544,9 +1562,11 @@ impl NodePeerManager {
 
     /// Our governor has given the peer up and the peer keeps its connection:
     /// `DuplexState` becomes `InboundState Duplex` (`ConnectionManager/Core.hs`
-    /// L1968-1986). It counts as outbound again when it is promoted again.
+    /// L1968-1986), and the peer is cold. It counts as outbound again when it is promoted
+    /// again.
     pub fn outbound_released(&mut self, addr: &SocketAddr) {
-        self.promoted_inbound.remove(addr);
+        self.acquired.remove(addr);
+        self.inner.demote_to_cold(addr);
         self.connections_changed(addr, false, true);
     }
 
@@ -1571,12 +1591,8 @@ impl NodePeerManager {
     /// Transition an inbound idle connection to active (responder protocols running).
     ///
     /// Called when promoting warm → hot on an inbound connection.
-    /// `InboundIdle(df)` → `InboundState(df)`. While it is connected the peer counts
-    /// as outbound too, see [`Self::connection_state`].
+    /// `InboundIdle(df)` → `InboundState(df)`.
     pub fn mark_inbound_active(&mut self, addr: &SocketAddr) {
-        if self.conn_states.contains_key(addr) {
-            self.promoted_inbound.insert(*addr);
-        }
         if let Some(state) = self.conn_states.get(addr) {
             let new_state = match state {
                 ConnectionState::InboundIdle(df) => ConnectionState::InboundState(*df),
@@ -1678,6 +1694,11 @@ impl NodePeerManager {
     }
     pub fn hot_peer_count(&self) -> usize {
         self.inner.count_by_state(PeerState::Hot)
+    }
+    /// The peers with a connection, whoever opened it. Those that dialled us and that our
+    /// governor does not have are not among the warm and hot ones.
+    pub fn connected_peer_count(&self) -> usize {
+        self.conn_states.len()
     }
     /// Count outbound connections (including DuplexConn, which counts as both).
     pub fn outbound_peer_count(&self) -> usize {
@@ -2676,12 +2697,12 @@ mod tests {
         assert!(!pm2.haa_satisfied(5));
     }
 
-    /// A trustable local root that dialled us, and that our governor promoted over
-    /// that connection, is an established peer for the HAA while it is connected,
-    /// also when it is warm again or loses a second connection. Any other peer that
-    /// dialled us is not one, and the clamp does not touch it.
+    /// A peer that dialled us, and that our governor promoted over that connection, is an
+    /// established peer for the HAA and the clamp while it is connected, a local root or
+    /// not, also when it is warm again or loses a second connection. Until it is promoted
+    /// it is not one, and after it was given up neither.
     #[test]
-    fn a_local_root_promoted_over_its_own_connection_counts_as_outbound() {
+    fn a_peer_promoted_over_its_own_connection_counts_as_outbound() {
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
         let root = add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
         pm.peer_disconnected(&root);
@@ -2691,14 +2712,22 @@ mod tests {
         }
         assert!(pm.view_established_peers().is_empty(), "not promoted yet");
         assert_eq!((pm.outbound_peer_count(), pm.inbound_peer_count()), (0, 2));
+        assert_eq!((pm.warm_peer_count(), pm.hot_peer_count()), (0, 0));
+        assert_eq!(pm.connected_peer_count(), 2);
 
         for addr in [root, follower] {
+            pm.connection_acquired(&addr);
             pm.inner.promote_to_hot(&addr);
             pm.mark_inbound_active(&addr);
         }
-        assert_eq!(pm.view_established_peers(), vec![root]);
+        assert_eq!(pm.view_established_peers().len(), 2);
+        assert_eq!((pm.outbound_peer_count(), pm.inbound_peer_count()), (2, 2));
+        assert_eq!(pm.untrusted_established_outbound(), [follower]);
+
+        pm.outbound_released(&follower);
+        assert!(pm.untrusted_established_outbound().is_empty());
+        assert_eq!(pm.inner.get_peer(&follower).unwrap().state, PeerState::Cold);
         assert_eq!((pm.outbound_peer_count(), pm.inbound_peer_count()), (1, 2));
-        assert!(!pm.untrusted_established_outbound().contains(&follower));
 
         pm.inner.demote_to_warm(&root);
         pm.connections_changed(&root, true, true);
@@ -4000,9 +4029,9 @@ mod tests {
                 let connected: Vec<_> = (0..300).map(|i| stranger(round * 300 + i)).collect();
                 for addr in &connected {
                     pm.peer_connected(addr, ConnectionDirection::Inbound);
-                    pm.inbound_is_duplex(addr);
                 }
-                assert_eq!(pm.inner.total_peers(), 450);
+                assert_eq!(pm.connected_peer_count(), 300);
+                assert_eq!(pm.inner.total_peers(), 150);
                 for (i, addr) in connected.iter().enumerate() {
                     pm.peer_disconnected(addr);
                     if i % 2 == 0 {
@@ -4014,7 +4043,7 @@ mod tests {
             }
         }
         assert!(known.iter().all(|a| pm.inner.get_peer(a).is_some()));
-        assert!(pm.inbound_only.is_empty());
+        assert_eq!(pm.connected_peer_count(), 0);
     }
 
     /// A peer that something else names stays known without its connection.
@@ -4051,8 +4080,9 @@ mod tests {
             for i in 0..30 {
                 let addr = format!("203.0.113.{i}:3001").parse().unwrap();
                 pm.peer_connected(&addr, ConnectionDirection::Inbound);
-                if duplex {
-                    pm.inbound_is_duplex(&addr);
+                pm.connections_changed(&addr, false, true);
+                if !duplex {
+                    pm.inbound_is_unidirectional(&addr);
                 }
             }
             pm
@@ -4068,6 +4098,7 @@ mod tests {
         assert_eq!(pm.adopt_inbound_peers(after(890), 16), 0, "fresh");
         assert_eq!(pm.adopt_inbound_peers(after(1000), 1), 0, "at the target");
         assert_eq!(pm.adopt_inbound_peers(after(1000), 16), 10);
+        assert_eq!((pm.cold_peer_count(), pm.warm_peer_count()), (11, 0));
         assert_eq!(pm.adopt_inbound_peers(after(1059), 16), 0, "too soon");
         assert_eq!(
             pm.adopt_inbound_peers(after(1060), 16),

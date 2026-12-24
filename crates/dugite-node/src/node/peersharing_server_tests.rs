@@ -30,7 +30,7 @@ use dugite_network::MuxChannel;
 use super::connection_lifecycle::tests::servers_peer_manager;
 use super::connection_lifecycle::ConnectionLifecycleManager;
 use super::networking::NodePeerManager;
-use super::peer_connection::PeerConnection;
+use super::peer_connection::{PeerConnection, PeerConnectionDirection};
 use super::topology_roots::TopologyRoots;
 use crate::topology::Topology;
 
@@ -133,6 +133,14 @@ async fn net(outbound: bool, ours: bool, theirs: bool) -> Net {
     }
 }
 
+/// A connection that this peer has opened, not taken by our governor yet.
+fn opened_by(peer: SocketAddr) -> PeerConnection {
+    let mut conn = PeerConnection::fake_with_hot_channels(peer);
+    conn.direction = PeerConnectionDirection::Inbound;
+    conn.release_from_use(Duration::ZERO);
+    conn
+}
+
 impl Net {
     async fn pm<R>(&self, f: impl FnOnce(&mut NodePeerManager) -> R) -> R {
         let shared = servers_peer_manager(&self.lc);
@@ -157,7 +165,7 @@ impl Net {
         let peer = addr(peer);
         let shared = servers_peer_manager(&self.lc);
         let mut pm = shared.write().await;
-        let conn = PeerConnection::fake_with_hot_channels(peer);
+        let conn = opened_by(peer);
         self.lc
             .register_inbound_connection(peer, conn, 1.0, &mut pm)
             .await
@@ -291,7 +299,7 @@ async fn an_advertised_local_root_that_dialled_us_is_shared() {
         .await;
     net.dialled_by("1.2.3.4:3001").await;
     // This one would not serve us, and from here we have not reached it.
-    let mut conn = PeerConnection::fake_with_hot_channels(addr("1.2.3.5:3001"));
+    let mut conn = opened_by(addr("1.2.3.5:3001"));
     conn.negotiated_duplex = false;
     let shared = servers_peer_manager(&net.lc);
     let mut pm = shared.write().await;
@@ -299,6 +307,10 @@ async fn an_advertised_local_root_that_dialled_us_is_shared() {
         .register_inbound_connection(addr("1.2.3.5:3001"), conn, 1.0, &mut pm)
         .await
         .unwrap();
+    let serves = net.lc.promote_to_warm(addr("1.2.3.4:3001"), &mut pm).await;
+    serves.expect("our governor takes its connection");
+    let does_not = net.lc.promote_to_warm(addr("1.2.3.5:3001"), &mut pm).await;
+    assert!(does_not.is_err());
     drop(pm);
     assert_eq!(net.ask().await, addrs(["1.2.3.4:3001"]));
 }

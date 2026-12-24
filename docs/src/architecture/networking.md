@@ -343,6 +343,10 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 - One address may open 5 connections a minute (`PerIpRateLimitN2n`) and hold 32 (`MaxInboundPerIp`), local
   roots excepted. cardano-node has neither limit. This makes it harder to take all inbound places, not
   impossible: at the defaults 16 addresses are enough
+- A peer that connects to us takes no place among the peers we choose: it does not count towards the targets
+  for known, established and active peers, as in cardano-node. If we promote a peer that has a duplex
+  connection with us already, that connection is used and the peer is not dialled. When we give the peer up,
+  its connection stays open for it
 - N2N server handles handshake, ChainSync, BlockFetch, KeepAlive, TxSubmission2, and PeerSharing
 - `DiffusionMode` controls whether inbound connections are accepted
 

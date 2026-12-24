@@ -653,7 +653,7 @@ pub(crate) fn apply_peer_metrics(
 
     metrics
         .peers_connected
-        .store((pm.warm_peer_count() + pm.hot_peer_count()) as u64, Relaxed);
+        .store(pm.connected_peer_count() as u64, Relaxed);
     metrics
         .peers_cold
         .store(pm.cold_peer_count() as u64, Relaxed);
@@ -7662,8 +7662,8 @@ impl Node {
                             };
                             for action in &actions {
                                 if let dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) = action {
-                                    // Skip peers that are already connected or
-                                    // already have an in-flight background task.
+                                    // Not dialled: a peer that has a connection with us,
+                                    // which is taken below, and one that is being dialled.
                                     if lifecycle.has_connection(addr)
                                         || in_flight_connects.contains(addr)
                                     {
@@ -7696,7 +7696,12 @@ impl Node {
                             let mut pm = peer_manager.write().await;
                             for action in actions {
                                 match action {
-                                    dugite_network::peer::governor::GovernorAction::PromoteToWarm(_) => {} // handled above
+                                    // Dialled above, unless it has a connection with us.
+                                    dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) => {
+                                        if lifecycle.has_connection(&addr) {
+                                            lifecycle.handle_governor_action(action, &mut pm).await;
+                                        }
+                                    }
                                     dugite_network::peer::governor::GovernorAction::PromoteToHot(addr) => {
                                         // Dispatch the promotion, then unconditionally clear
                                         // in_progress_promote_warm so the governor can re-evaluate
@@ -15328,6 +15333,8 @@ mod header_wait_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
 #[cfg(test)]
+mod inbound_peer_tests;
+#[cfg(test)]
 mod intersection_tests;
 #[cfg(test)]
 mod kes_hot_key_tests;
@@ -17127,6 +17134,9 @@ mod tests {
             1,
             "peers_inbound must reflect the registered inbound peer"
         );
+        // Connected, but no peer of our governor.
+        assert_eq!(metrics.peers_connected.load(Relaxed), 1);
+        assert_eq!(metrics.peers_warm.load(Relaxed), 0);
         assert_eq!(
             metrics.conn_inbound.load(Relaxed),
             1,
