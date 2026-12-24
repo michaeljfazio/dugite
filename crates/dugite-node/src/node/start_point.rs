@@ -283,6 +283,70 @@ pub(crate) fn not_a_start_point(depth: Depth, immutable_db_is_empty: bool) -> Op
     }
 }
 
+/// The reason for a snapshot above the end of the chain the start goes on from.
+pub(crate) const NEWER_THAN_THE_CHAIN: &str = "it is newer than the end of the selected chain";
+
+/// The reason for a snapshot of a block that is stored and follows the end of the chain the
+/// start goes on from: a Genesis start cut the selection there, the ledger refused a block
+/// after it, or a node that cut its chain back was killed before the new blocks came.
+pub(crate) const AFTER_THE_CHAIN: &str = "its block is stored after the end of the selected chain";
+
+/// [`AFTER_THE_CHAIN`], when this start made the cut.
+pub(crate) const ABOVE_THE_GENESIS_CUT: &str =
+    "in Genesis mode a start goes on from at most k blocks past the immutable tip, and this \
+     snapshot is above that. Nothing has to be done: the stored blocks up to it are applied \
+     again";
+
+/// This start cut the selected chain ([`dugite_storage::ChainDB::truncate_selection_to_depth`]):
+/// that is why a snapshot is after its end.
+pub(crate) fn name_the_genesis_cut(passed_over: &mut [PassedOver]) {
+    for p in passed_over {
+        if p.reason == AFTER_THE_CHAIN {
+            p.reason = ABOVE_THE_GENESIS_CUT;
+        }
+    }
+}
+
+/// Whether `hash` is a stored block whose chain goes through the end of the selected chain.
+fn follows_the_selected_chain(chain_db: &dugite_storage::ChainDB, hash: &Hash32) -> bool {
+    let end = chain_db.get_tip().point;
+    let mut at = *hash;
+    while let Some((_, _, parent)) = chain_db.get_volatile_block_link(&at) {
+        if end.hash() == Some(&parent) {
+            return true;
+        }
+        at = parent;
+    }
+    false
+}
+
+/// Before a replay from genesis: say so if there is a snapshot that would do, were the
+/// chain, whose last block is `end`, long enough. An imported ledger state can be newer
+/// than the blocks that came with it, and only another import helps then.
+pub(crate) fn warn_if_newer_than_the_chain(
+    passed_over: &[PassedOver],
+    end: &dugite_primitives::block::Point,
+) {
+    let newer = passed_over
+        .iter()
+        .filter(|p| p.reason == NEWER_THAN_THE_CHAIN);
+    let Some(oldest) = newer.min_by_key(|p| p.slot) else {
+        return;
+    };
+    let meta = dugite_ledger::SnapshotMeta::read_own(&oldest.path);
+    warn!(
+        snapshot = %oldest.path.display(),
+        snapshot_slot = oldest.slot,
+        snapshot_hash = %sidecar_tip_hash(meta.ok().flatten().as_ref())
+            .map_or_else(|| "unknown".into(), |h| h.to_hex()),
+        chain_end = %end,
+        "The ledger snapshot is LATER than the last block of the chain this start goes on \
+         from, so it cannot be used, and the ledger is replayed from genesis. On mainnet \
+         that can take days. If the snapshot came with a Mithril import, stop the node and \
+         import a LATER Mithril snapshot instead"
+    );
+}
+
 /// Log, at info, every passed-over snapshot newer than the one the node
 /// starts from, with the reason. Without it an operator cannot tell why an
 /// older snapshot was restored. (A start from genesis: see
@@ -442,7 +506,15 @@ pub(crate) fn candidates_and_passed_over(
                 snapshot = %file.path.display(),
                 "ledger snapshot tip is not on the selected chain"
             );
-            pass(&file.path, slot, "its tip is not on the selected chain");
+            let end = chain_db.get_tip().point.slot().map_or(0, |s| s.0);
+            let reason = if follows_the_selected_chain(chain_db, &hash) {
+                AFTER_THE_CHAIN
+            } else if slot > end {
+                NEWER_THAN_THE_CHAIN
+            } else {
+                "its tip is not on the selected chain"
+            };
+            pass(&file.path, slot, reason);
             continue;
         }
         let depth = match chain_db.get_volatile_block_meta(&hash) {

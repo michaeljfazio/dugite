@@ -215,6 +215,84 @@ fn import(dir: &Path) -> anyhow::Result<LedgerState> {
     Ok(ledger)
 }
 
+/// The ledger state of a Mithril import comes from the database of a running node, so it can
+/// be newer than the last block that came with it. The start imports it and passes it over,
+/// as cardano-node does (`InitFailureTooRecent`, ouroboros-consensus 5.5.0.0
+/// `LedgerDB/API.hs`): the ledger is never ahead of the ChainDB. With its block stored it is
+/// the start point.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_state_newer_than_the_stored_blocks_is_passed_over() {
+    use dugite_primitives::block::Point;
+    let mut blocks = Vec::new();
+    let mut d = Decoder::new(BLOCKS);
+    while d.position() < BLOCKS.len() {
+        let start = d.position();
+        d.skip().unwrap();
+        blocks.push(BLOCKS[start..d.position()].to_vec());
+    }
+    let (at, _, state, tables, meta) = REAL[1];
+    let slot_of = |cbor: &Vec<u8>| dugite_serialization::decode_block(cbor).unwrap().slot().0;
+    let holds_it = blocks.iter().position(|b| slot_of(b) == at).unwrap() + 1;
+    let hash = *dugite_serialization::decode_block(&blocks[holds_it - 1])
+        .unwrap()
+        .hash();
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (logs, _guard) = super::forge_clock_tests::capture_logs();
+
+    for backend in [
+        dugite_storage::UtxoBackend::InMemory,
+        dugite_storage::UtxoBackend::Lsm,
+    ] {
+        for (stored, used) in [
+            (holds_it - 1, false),
+            (holds_it, true),
+            (holds_it + 9, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("shelley-genesis.json"), GENESIS).unwrap();
+            std::fs::create_dir_all(dir.path().join("db/immutable")).unwrap();
+            let end = super::start_sequence_tests::append_to_the_immutable_db(
+                dir.path(),
+                &blocks[..stored],
+            );
+            // As `mithril-import` leaves it.
+            let import = dir.path().join("db/haskell-ledger");
+            let files = import.join(at.to_string());
+            std::fs::create_dir_all(&files).unwrap();
+            for (name, bytes) in [("state", state), ("tables", tables), ("meta", meta)] {
+                std::fs::write(files.join(name), bytes).unwrap();
+            }
+
+            let mut storage = super::startup_replay_tests::lsm_storage();
+            storage.utxo.backend = backend;
+            let before = logs.lines_with("LATER Mithril snapshot").len();
+            let node = super::era_tag_tests::build_node(dir.path(), storage);
+            assert!(!import.exists(), "control: the state was imported");
+            let said = &logs.lines_with("LATER Mithril snapshot")[before..];
+            if used {
+                assert!(said.is_empty(), "{said:?}");
+            } else {
+                assert_eq!(said.len(), 1, "{said:?}");
+                for part in [
+                    format!("snapshot_slot={at} "),
+                    format!("snapshot_hash={} ", hash.to_hex()),
+                    format!("chain_end={end}"),
+                ] {
+                    assert!(said[0].contains(&part), "no {part} in {}", said[0]);
+                }
+            }
+            let tip = node.chain_db.read().await.get_tip().point;
+            assert_eq!(tip, end, "control: the stored blocks");
+            let ledger = node.ledger_state.read().await.tip.point.clone();
+            if used {
+                assert_eq!(ledger.slot().map(|s| s.0), Some(at));
+            } else {
+                assert_eq!(ledger, Point::Origin);
+            }
+        }
+    }
+}
+
 /// The leaves in which two CBOR values differ, with their paths.
 fn differences(got: &[u8], want: &[u8]) -> Vec<String> {
     fn elements<'a>(d: &mut Decoder<'a>, n: Option<u64>, per: u64) -> Vec<&'a [u8]> {

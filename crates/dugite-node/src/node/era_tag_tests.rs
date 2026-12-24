@@ -181,6 +181,15 @@ thread_local! {
     static VOLATILE_RETAIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static GENESIS_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the nodes the calling test builds from here on run in Genesis mode.
+pub(super) fn build_in_genesis_mode(on: bool) {
+    GENESIS_MODE.set(on);
+}
+
 /// Every node the calling test builds from here on, restarted ones included,
 /// keeps `blocks` blocks volatile. It stands in for `DUGITE_VOLATILE_RETAIN`,
 /// which is process-wide: `cargo test` and `cargo llvm-cov` run a crate's tests
@@ -357,7 +366,12 @@ pub(super) fn try_build_node_as_configured(
         mempool_max_bytes: None,
         snapshot_max_retained: 2,
         storage_config: storage,
-        consensus_mode: "praos".into(),
+        consensus_mode: if GENESIS_MODE.get() {
+            "genesis"
+        } else {
+            "praos"
+        }
+        .into(),
         log_handle: None,
     })?;
     node.volatile_retain_override = VOLATILE_RETAIN.get();
