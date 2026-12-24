@@ -201,9 +201,43 @@ impl TxFile {
         cbor
     }
 
-    pub fn write(&self, path: &Path) -> Result<()> {
-        write_envelope(path, "Tx ConwayEra", "Ledger Cddl Format", &self.cbor())
+    /// Say that a Plutus script fails, or that none does.
+    pub fn set_valid(&mut self, valid: bool) {
+        self.valid = valid;
     }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        write_transaction(path, &self.cbor())
+    }
+
+    /// With all map keys sorted and no open lengths (RFC 7049, section 3.9).
+    ///
+    /// As in cardano-cli 11.7 the hashes in the body stay those over the bytes before that. If the
+    /// new form changes what one of them covers, no node takes the transaction.
+    pub fn write_canonical(&self, path: &Path) -> Result<()> {
+        let hashed = self
+            .witnesses
+            .iter()
+            .filter(|(key, _)| matches!(key, 4 | 5));
+        for value in hashed.map(|(_, value)| value).chain([&self.auxiliary_data]) {
+            if canonical(value)? != *value {
+                eprintln!(
+                    "Warning: --out-canonical-cbor changes the datums, redeemers or auxiliary data, \
+                     but not their hash in the transaction body. A node refuses this transaction."
+                );
+                break;
+            }
+        }
+        write_transaction(path, &canonical(&self.cbor())?)
+    }
+}
+
+fn canonical(cbor: &[u8]) -> Result<Vec<u8>> {
+    super::sub_transaction::reencode(cbor, true, false)
+}
+
+fn write_transaction(path: &Path, cbor: &[u8]) -> Result<()> {
+    write_envelope(path, "Tx ConwayEra", "Ledger Cddl Format", cbor)
 }
 
 /// `[verification key, signature]`, as in a witness set and in a witness file.

@@ -484,6 +484,26 @@ pub(crate) fn read_signing_key(
     Ok((kind, PaymentSigningKey::from_bytes(&key)?))
 }
 
+/// The hash of the public key that belongs to the signing key in a `--required-signer` file.
+/// cardano-cli 11.7 takes these five types, and no key as text.
+pub(crate) fn read_required_signer(path: &Path) -> Result<Hash28> {
+    const TYPES: &[&str] = &[
+        "PaymentSigningKeyShelley_ed25519",
+        "PaymentExtendedSigningKeyShelley_ed25519_bip32",
+        "StakePoolSigningKey_ed25519",
+        "StakePoolExtendedSigningKey_ed25519_bip32",
+        "GenesisDelegateSigningKey_ed25519",
+    ];
+    let (_, key) = read_key(path, TYPES)?;
+    if key.len() == 32 {
+        let key = PaymentSigningKey::from_bytes(&key)?.verification_key();
+        return Ok(blake2b_224(&key.to_bytes()));
+    }
+    // An extended one has 64 bytes that sign, the public key and a chain code.
+    let public = key.get(64..96).context("the extended key is too short")?;
+    Ok(blake2b_224(public))
+}
+
 impl KeyKind {
     /// The public key and the type of its file. An extended key is the public key and a 32-byte
     /// chain code; only the public key counts, for its hash too.

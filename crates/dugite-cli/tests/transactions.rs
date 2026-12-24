@@ -83,7 +83,7 @@ fn compare(
 }
 
 /// What cardano-cli takes and dugite-cli refuses.
-const REFUSED_BY_US: [&str; 7] = [
+const REFUSED_BY_US: [&str; 6] = [
     // cardano-cli counts the redeemers of an account for each time it is given, and the body has
     // the account once: a node takes at most one of the two orders.
     "--withdrawal R:s1+5 --withdrawal-script-file s1 --withdrawal-redeemer-file j1 \
@@ -93,9 +93,6 @@ const REFUSED_BY_US: [&str; 7] = [
      --withdrawal-execution-units (11,12) --withdrawal R:s2+6",
     "--withdrawal R:s2+5 --withdrawal R:s2+6 --withdrawal-script-file s2 \
      --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)",
-    // cardano-cli gives options without an owner to the next one, as for inputs and outputs
-    "--withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units \
-     (11,12) --withdrawal R:s2+5",
     // numbers that the ledger has no room for
     "--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 \
      --withdrawal-execution-units (11,18446744073709551616)",
@@ -151,5 +148,14 @@ const OTHER_INDEX: [(&str, &str); 3] = [
 fn a_transaction_with_scripts_is_that_of_cardano_cli() {
     let recorded = include_str!("fixtures/script_witnesses/cardano-cli-11.7.json");
     let (same, refused) = compare(recorded, &REFUSED_BY_US, &TAKEN_BY_US, &OTHER_INDEX);
-    assert_eq!((same, refused), (141, 57));
+    assert_eq!((same, refused), (142, 57));
+}
+
+#[test]
+fn a_transaction_with_rare_fields_is_that_of_cardano_cli() {
+    let recorded = include_str!("fixtures/tx_fields/cardano-cli-11.7.json");
+    // the ledger has no room for it, cardano-cli writes a big number that no node takes
+    let refused_by_us = ["--tx-total-collateral 18446744073709551616"];
+    let (same, refused) = compare(recorded, &refused_by_us, &[], &[]);
+    assert_eq!((same, refused), (69, 63));
 }

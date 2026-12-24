@@ -2,12 +2,12 @@
 //! the options that give the script of each.
 //!
 //! They belong to the one before them, as in cardano-cli: `--withdrawal A --withdrawal-script-file S
-//! --withdrawal B` has a script for A. A redeemer that points to something else makes a transaction
-//! that no node takes, so what is not clear is refused.
+//! --withdrawal B` has a script for A. What has no room there, or has none before it, belongs to the
+//! next one: [`by_owner`].
 
 use super::script_data;
 use super::transaction::PlutusVersion;
-use super::tx_outs::{owner, Placed};
+use super::tx_outs::{named_owner, take, Placed};
 use clap::builder::ArgAction;
 use clap::{Arg, ArgMatches, Args, Command, FromArgMatches};
 use std::path::PathBuf;
@@ -505,69 +505,150 @@ impl FromArgMatches for ScriptOptions {
     }
 }
 
-/// The arguments of an option, each with its place on the command line.
-fn take(matches: &mut ArgMatches, id: &str) -> Vec<Placed> {
-    let places: Vec<usize> = matches.indices_of(id).into_iter().flatten().collect();
-    let texts = matches.remove_many::<String>(id).into_iter().flatten();
-    places.into_iter().zip(texts).collect()
-}
+/// The options of one group, by their place on the command line.
+type Options = Vec<(&'static ScriptOption, Placed)>;
 
 fn group_scripts(
     group: &Group,
     owners: Vec<Placed>,
-    mut options: Vec<(&'static ScriptOption, Placed)>,
+    mut options: Options,
 ) -> Result<Vec<Scripted>, String> {
     let (places, texts): (Vec<usize>, Vec<String>) = owners.into_iter().unzip();
-    let mut scripts: Vec<Vec<Slots>> = vec![Vec::new(); texts.len()];
-    let who = |index: usize| format!("{} {index} ({})", group.noun, texts[index]);
     options.sort_by_key(|(_, (place, _))| *place);
-    for (option, argument) in options {
-        let name = format!("--{}", option.name);
-        let (index, text) = if group.indexed && !option.is_flag() {
-            let owner_option = format!("--{}", group.owner);
-            owner(&name, argument, (&owner_option, group.noun), &places)?
-        } else {
-            let (place, text) = argument;
-            let before = places.iter().rposition(|owner| *owner < place);
-            // The scripts of the only --mint can also stand before it
-            let index = before.or((group.mint && places.len() == 1).then_some(0));
-            let index =
-                index.ok_or_else(|| format!("{name} has no --{} before it", group.owner))?;
-            (index, text)
-        };
-        let of_owner = &mut scripts[index];
-        let taken = of_owner.last().map(|script| &script[option.slot()]);
-        match taken {
-            Some(Some((other, _))) if !group.mint => {
-                return Err(if *other == option {
-                    format!(
-                        "{name}: {} {index} has one already; each belongs to the --{} before it",
-                        group.noun, group.owner
-                    )
-                } else {
-                    format!("{} has --{} and {name}", who(index), other.name)
-                });
-            }
-            Some(None) => {}
-            // The first option, or the first one of the next minting script
-            _ => of_owner.push(Slots::default()),
+    let scripts = if group.mint {
+        by_mint(group, &places, options)?
+    } else {
+        by_owner(group, &places, &texts, options)?
+    };
+    let mut scripted = Vec::new();
+    for (index, (text, slots)) in texts.into_iter().zip(scripts).enumerate() {
+        let scripts = slots
+            .into_iter()
+            .map(|slots| {
+                script_args(group, slots)
+                    .map_err(|e| format!("{} {index} ({text}) {e}", group.noun))
+            })
+            .collect::<Result<_, _>>()?;
+        scripted.push(Scripted { text, scripts });
+    }
+    Ok(scripted)
+}
+
+/// The scripts of each `--mint`: every option that a script has already begins the next one.
+fn by_mint(group: &Group, places: &[usize], options: Options) -> Result<Vec<Vec<Slots>>, String> {
+    let mut scripts: Vec<Vec<Slots>> = vec![Vec::new(); places.len()];
+    for (option, (place, text)) in options {
+        let before = places.iter().rposition(|owner| *owner < place);
+        // The scripts of the only --mint can also stand before it
+        let index = before.or((places.len() == 1).then_some(0));
+        let index =
+            index.ok_or_else(|| format!("--{} has no --{} before it", option.name, group.owner))?;
+        let of_mint = &mut scripts[index];
+        let is_full = |script: &Slots| script[option.slot()].is_some();
+        if of_mint.last().is_none_or(is_full) {
+            of_mint.push(Slots::default());
         }
-        if let Some(script) = of_owner.last_mut() {
+        if let Some(script) = of_mint.last_mut() {
             script[option.slot()] = Some((option, text));
         }
     }
-    let mut scripted = Vec::new();
-    for (index, slots) in scripts.into_iter().enumerate() {
-        let scripts = slots
-            .into_iter()
-            .map(|slots| script_args(group, slots).map_err(|e| format!("{} {e}", who(index))))
-            .collect::<Result<_, _>>()?;
-        scripted.push(scripts);
+    Ok(scripts)
+}
+
+/// The options of each owner, as cardano-cli gives them. Its parser is `many` of an owner with the
+/// options of one script, which come in any order. It goes on to the next owner at the first
+/// option that has no room (`searchParser` for `BindP`, optparse-applicative 0.19.0.0
+/// `Options/Applicative/Common.hs`). So the options before the first owner are those of that one,
+/// and of two scripts after an owner the second one is that of the next owner. `INDEX:` is
+/// dugite-cli's own and names the owner.
+fn by_owner(
+    group: &Group,
+    places: &[usize],
+    texts: &[String],
+    options: Options,
+) -> Result<Vec<Vec<Slots>>, String> {
+    let who = |index: usize| format!("{} {index} ({})", group.noun, texts[index]);
+    let mut scripts = vec![Slots::default(); places.len()];
+    let mut named = Vec::new();
+    // The owners so far, and the options that are for the next one, with the reason if there is none
+    let mut owners = 0;
+    let mut waiting = Slots::default();
+    let mut no_owner = String::new();
+    for (option, (place, text)) in options {
+        let name = format!("--{}", option.name);
+        while places.get(owners).is_some_and(|owner| *owner < place) {
+            scripts[owners] = std::mem::take(&mut waiting);
+            owners += 1;
+        }
+        if group.indexed && !option.is_flag() {
+            if let Some((index, text)) = named_owner(&name, &text, group.noun, places.len())? {
+                named.push((option, index, text));
+                continue;
+            }
+        }
+        let is_waiting = waiting.iter().any(Option::is_some);
+        let open = match owners.checked_sub(1) {
+            Some(last) if !is_waiting && in_the_way(&scripts[last], option).is_none() => {
+                &mut scripts[last]
+            }
+            last => {
+                if let Some(other) = in_the_way(&waiting, option) {
+                    return Err(format!(
+                        "{name} has no --{0}: --{other} before it has none either",
+                        group.owner
+                    ));
+                }
+                if !is_waiting {
+                    let other = last
+                        .and_then(|last| Some((who(last), in_the_way(&scripts[last], option)?)));
+                    no_owner = match other {
+                        Some((who, other)) => format!(
+                            "{name}: {who} has --{other} already, and no --{} follows",
+                            group.owner
+                        ),
+                        None => format!("{name} has no --{}", group.owner),
+                    };
+                }
+                &mut waiting
+            }
+        };
+        open[option.slot()] = Some((option, text));
     }
-    let scripted = texts.into_iter().zip(scripted);
-    Ok(scripted
-        .map(|(text, scripts)| Scripted { text, scripts })
-        .collect())
+    if let Some(next) = scripts.get_mut(owners) {
+        *next = waiting;
+    } else if waiting.iter().any(Option::is_some) {
+        return Err(no_owner);
+    }
+    for (option, index, text) in named {
+        let slot = &mut scripts[index][option.slot()];
+        if let Some((other, _)) = slot {
+            return Err(format!(
+                "--{}: {} has --{} already",
+                option.name,
+                who(index),
+                other.name
+            ));
+        }
+        *slot = Some((option, text));
+    }
+    let script = |slots: Slots| match slots.iter().any(Option::is_some) {
+        true => vec![slots],
+        false => Vec::new(),
+    };
+    Ok(scripts.into_iter().map(script).collect())
+}
+
+/// The option of a script that leaves no room for `option`: one of the same kind, or one of a
+/// script that is somewhere else.
+fn in_the_way(slots: &Slots, option: &ScriptOption) -> Option<&'static str> {
+    let same = slots[option.slot()].as_ref();
+    let elsewhere = || {
+        slots
+            .iter()
+            .flatten()
+            .find(|(other, _)| other.at != option.at)
+    };
+    same.or_else(elsewhere).map(|(other, _)| other.name)
 }
 
 /// One script out of its options.
@@ -775,6 +856,30 @@ mod tests {
     }
 
     #[test]
+    fn what_the_input_before_has_no_room_for_is_of_the_next_one() {
+        for (line, expected) in [
+            ("w1 -i a", vec!["a s1 d1 r1 1"]),
+            ("w1 -i a -i b", vec!["a s1 d1 r1 1", "b"]),
+            ("-s s -i a -d d -r r -u 1", vec!["a s d r 1"]),
+            ("w1 -i a w2 -i b", vec!["a s1 d1 r1 1", "b s2 d2 r2 2"]),
+            ("-i a w1 w2 -i b", vec!["a s1 d1 r1 1", "b s2 d2 r2 2"]),
+            (
+                "-i a w1 w2 -i b -i c",
+                vec!["a s1 d1 r1 1", "b s2 d2 r2 2", "c"],
+            ),
+            ("-p -s s -i a -r r -u 1", vec!["a s inline r 1"]),
+            (
+                "-i a w1 --simple-script-tx-in-reference x -i b",
+                vec!["a s1 d1 r1 1", "b x simple -"],
+            ),
+        ] {
+            assert_eq!(show(&options(line).unwrap().tx_ins), expected, "{line}");
+        }
+        let options = options("--withdrawal-script-file s @ a @ b").unwrap();
+        assert_eq!(show(&options.withdrawals), ["a s", "b"]);
+    }
+
+    #[test]
     fn a_script_in_an_output_has_options_of_its_own() {
         let line = "-i a --spending-tx-in-reference x --spending-plutus-script-v3 \
                     --spending-reference-tx-in-redeemer-value [1] \
@@ -828,13 +933,33 @@ mod tests {
     #[test]
     fn what_is_not_clear_or_not_complete_is_refused() {
         for (line, message) in [
-            ("w1 -i a", "--tx-in-script-file has no --tx-in before it"),
-            ("-i a w1 w2 -i b", "input 0 has one already"),
+            ("w1", "--tx-in-script-file has no --tx-in"),
+            (
+                "w1 w2 -i a -i b",
+                "--tx-in-script-file has no --tx-in: --tx-in-script-file before it has none either",
+            ),
+            (
+                "-i a w1 w2",
+                "--tx-in-script-file: input 0 (a) has --tx-in-script-file already, and no --tx-in \
+                 follows",
+            ),
             (
                 "-i a w1 -d d2",
-                "--tx-in-datum-file: input 0 has one already",
+                "--tx-in-datum-file: input 0 (a) has --tx-in-datum-file already",
             ),
-            ("-i a -i b -s s1 -s s2", "input 1 has one already"),
+            (
+                "-i a -i b -s s1 -s s2",
+                "input 1 (b) has --tx-in-script-file already",
+            ),
+            (
+                "-i a w1 0:w2",
+                "input 0 (a) has --tx-in-script-file already",
+            ),
+            // cardano-cli too goes on to the next input only when this one is complete
+            (
+                "-i a -s s1 -d d1 w2 -i b",
+                "input 0 (a) needs --tx-in-redeemer-file, --tx-in-execution-units too",
+            ),
             ("-i a 1:w1", "there is no input 1"),
             (
                 "-i a -s s -i b -d d -r r -u 1",
@@ -842,14 +967,14 @@ mod tests {
             ),
             (
                 "-i a w1 -p",
-                "(a) has --tx-in-datum-file and --tx-in-inline-datum-present",
+                "--tx-in-inline-datum-present: input 0 (a) has --tx-in-datum-file already",
             ),
             ("-i a -p", "(a) needs --tx-in-script-file too"),
-            ("-i a -s s -p -p -r r -u 1", "input 0 has one already"),
             (
-                "-p -i a",
-                "--tx-in-inline-datum-present has no --tx-in before it",
+                "-i a -s s -p -p -r r -u 1",
+                "input 0 (a) has --tx-in-inline-datum-present already",
             ),
+            ("-p -i a", "(a) needs --tx-in-script-file too"),
             (
                 "-i a -s s -d d",
                 "(a) needs --tx-in-redeemer-file, --tx-in-execution-units too",
@@ -863,11 +988,11 @@ mod tests {
             ("-i a -u 1", "(a) needs --tx-in-script-file too"),
             (
                 "-i a w1 --simple-script-tx-in-reference x",
-                "(a) has --tx-in-script-file and --simple-script-tx-in-reference",
+                "--simple-script-tx-in-reference: input 0 (a) has --tx-in-script-file already",
             ),
             (
                 "-i a --spending-tx-in-reference x -r r -u 1",
-                "--tx-in-redeemer-file, which does not go with --spending-tx-in-reference",
+                "--tx-in-redeemer-file: input 0 (a) has --spending-tx-in-reference already",
             ),
             (
                 "-i a --spending-tx-in-reference x",
@@ -884,8 +1009,8 @@ mod tests {
             ),
             ("--mint-script-file s", "has no --mint before it"),
             (
-                "--withdrawal-script-file s @ a",
-                "--withdrawal-script-file has no --withdrawal before it",
+                "--withdrawal-script-file s",
+                "--withdrawal-script-file has no --withdrawal",
             ),
         ] {
             let error = options(line).unwrap_err();

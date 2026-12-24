@@ -475,10 +475,11 @@ builds a **different transaction**:
   before an input with one; that the script directly follows its input is not enough. A list of all
   inputs followed by several scripts is refused.
 
-  In two cases dugite-cli refuses what cardano-cli 11.7 accepts. An option before the first `--tx-in`:
-  cardano-cli gives it to the first input, although options elsewhere belong to the input before
-  them. The same input twice with a script each: cardano-cli writes the input once but a redeemer for
-  index 0 and one for index 1, and no node accepts that transaction.
+  Options that have no input before them, or one that has these options already, belong to the next
+  `--tx-in`, as in cardano-cli. The same holds for the scripts of certificates, withdrawals, votes and
+  proposals. dugite-cli refuses the same input twice with a script each, which cardano-cli 11.7
+  accepts: it writes the input once but a redeemer for index 0 and one for index 1, and no node accepts
+  that transaction.
 
 Funds are at risk: an output at a PlutusV1 or V2 script address that has no datum, or not the one
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug

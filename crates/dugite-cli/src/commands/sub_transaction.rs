@@ -827,7 +827,7 @@ fn stake_address_bytes(s: &str) -> Result<Vec<u8>> {
 /// `sort_maps`, also sort map keys in RFC 7049 §3.9 order. `strings_definite`
 /// joins indefinite byte/text strings (the ledger's decoders do; cardano-api's
 /// `canonicaliseTerm` does not).
-fn reencode(cbor: &[u8], sort_maps: bool, strings_definite: bool) -> Result<Vec<u8>> {
+pub(super) fn reencode(cbor: &[u8], sort_maps: bool, strings_definite: bool) -> Result<Vec<u8>> {
     let mut d = Decoder::new(cbor);
     let mut out = Vec::new();
     term(&mut d, &mut out, sort_maps, strings_definite)?;
