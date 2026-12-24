@@ -675,3 +675,30 @@ async fn a_folder_without_an_import_is_named_in_a_warning() {
     }
     assert_eq!(logs.lines_with("holds no Mithril import").len(), 1);
 }
+
+/// The disk fails after the folder of an imported state was renamed. The start stops, and does
+/// not tell the operator to delete a folder that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_after_the_import_does_not_name_a_folder_that_is_gone() {
+    use super::start_point::{tests_failed_read, MITHRIL_STATE_TRIED};
+    let dir = database();
+    to_import(dir.path(), NEW.3);
+    let db = dir.path().join("db");
+    let folder = db.join("haskell-ledger");
+    {
+        // A folder of that name is renamed to `haskell-ledger` after the import.
+        let (tried, folder) = (db.join(MITHRIL_STATE_TRIED), folder.clone());
+        at_step(ImportStep::BeforeLedgerSnapshot, move || {
+            std::fs::create_dir(&tried).unwrap();
+            tests_failed_read::arm(&folder, libc::EIO, 0);
+        });
+    }
+    let error = start(dir.path()).err().expect("refused").to_string();
+    assert_step_was_met();
+    assert!(!tests_failed_read::disarm(), "control");
+    assert!(!folder.exists(), "control");
+    assert!(error.contains("is imported and saved"), "{error}");
+    assert!(error.contains("is gone already"), "{error}");
+    assert!(!error.contains("Delete the folder"), "{error}");
+    assert_eq!(start_of(dir.path()).await.0, NEW.0);
+}

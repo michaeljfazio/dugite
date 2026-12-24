@@ -998,17 +998,17 @@ pub(crate) fn newest_ledger_snapshot(
 /// Rename a folder in the database folder, durably.
 fn rename_folder(database_path: &Path, from: &str, to: &str) -> std::io::Result<()> {
     let (from, to) = (database_path.join(from), database_path.join(to));
+    let (old, new) = (from.display(), to.display());
     let rename = || {
         #[cfg(test)]
         tests_failed_read::check(&to)?;
-        std::fs::rename(&from, &to)?;
-        sync_dir(database_path)
+        std::fs::rename(&from, &to)
     };
-    rename().map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("cannot rename {} to {}: {e}", from.display(), to.display()),
-        )
+    rename()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("cannot rename {old} to {new}: {e}")))?;
+    sync_dir(database_path).map_err(|e| {
+        let what = format!("{old} is renamed to {new}, but the disk did not confirm it: {e}");
+        std::io::Error::new(e.kind(), what)
     })
 }
 
@@ -1046,7 +1046,8 @@ pub(crate) fn try_to_rename_mithril_state(database_path: &Path) -> std::io::Resu
 }
 
 /// [`MITHRIL_STATE`] is imported: no later start may import it again. It is renamed, which
-/// is one step, and then deleted. Only a failed rename is an error.
+/// is one step, and then deleted. That it cannot be deleted is no error. After one the folder
+/// may be gone all the same: the rename came first.
 pub(crate) fn finish_mithril_state(database_path: &Path) -> std::io::Result<()> {
     rename_folder(database_path, MITHRIL_STATE, MITHRIL_STATE_DONE)?;
     tidy_mithril_state(database_path)
