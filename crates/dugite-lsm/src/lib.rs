@@ -8,7 +8,8 @@
 //! - **Fence pointer indexes** for binary search over SSTable pages
 //! - **LRU block cache** for SSTable page caching
 //! - **Persistent snapshots** via hard links (zero-copy)
-//! - **CRC32 checksums** on SSTable pages
+//! - **CRC32 checksums** on SSTable pages, on every file of a run, and on the
+//!   metadata of a snapshot and of the store, compared at every open
 //! - **Exclusive session lock** to prevent concurrent access corruption
 //!
 //! ## Quick start
@@ -31,11 +32,13 @@
 
 pub(crate) mod bloom;
 pub(crate) mod cache;
+pub(crate) mod checksums;
 pub(crate) mod compaction;
 pub(crate) mod config;
 pub(crate) mod error;
 pub(crate) mod fault;
 pub(crate) mod fence;
+pub mod fsync;
 pub(crate) mod key;
 pub(crate) mod level;
 pub(crate) mod memtable;

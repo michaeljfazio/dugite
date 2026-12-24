@@ -10,6 +10,8 @@ pub(crate) enum Step {
     RunBloom,
     /// Creating a run's index file, after the other two.
     RunIndex,
+    /// Creating a run's checksums file, last.
+    RunChecksums,
     /// fsync of a new run's files.
     RunSync,
     /// Reading a run that a compaction merges.
@@ -24,8 +26,12 @@ pub(crate) enum Step {
     SnapshotLink,
     /// Writing a snapshot's metadata.
     SnapshotMeta,
+    /// fsync of a finished snapshot's files, before its rename.
+    SnapshotSync,
     /// Renaming a finished snapshot into place.
     SnapshotRename,
+    /// fsync of the directory of the snapshots after the rename.
+    SnapshotDirSync,
     /// Opening a restored run.
     RestoreOpen,
 }
@@ -74,6 +80,22 @@ pub(crate) fn point(step: Step) -> std::io::Result<()> {
         a.fired += 1;
         Err(std::io::Error::from_raw_os_error(28))
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIR_SYNCS: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// From now on every sync of a directory fails on this thread with this error code.
+#[cfg(test)]
+pub(crate) fn fail_dir_syncs(code: Option<i32>) {
+    DIR_SYNCS.set(code);
+}
+
+#[cfg(test)]
+pub(crate) fn dir_sync_error() -> Option<std::io::Error> {
+    DIR_SYNCS.get().map(std::io::Error::from_raw_os_error)
 }
 
 #[cfg(not(test))]

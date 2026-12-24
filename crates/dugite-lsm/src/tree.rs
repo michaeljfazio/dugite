@@ -20,11 +20,12 @@ use crate::compaction::{compact_level, find_compaction_level, CompactParams, Com
 use crate::config::LsmConfig;
 use crate::error::{Error, Result};
 use crate::fault::{point, Step};
+use crate::fsync::{sync_dir, sync_file};
 use crate::key::Key;
 use crate::level::Level;
 use crate::memtable::MemTable;
 use crate::read_view::{lookup, scan, RangeIter, ReadView};
-use crate::run::{run_file_id, sync_dir, Run};
+use crate::run::{run_file_id, Run};
 use crate::session_lock::SessionLock;
 use crate::snapshot::{self, SnapshotMetadata};
 use crate::value::Value;
@@ -102,7 +103,7 @@ fn check_key_len(key: &Key) -> Result<()> {
 fn write_restore_marker(db_path: &Path, fsync: bool) -> Result<()> {
     let f = fs::File::create(db_path.join(RESTORE_MARKER_FILE))?;
     if fsync {
-        f.sync_all()?;
+        sync_file(&f)?;
         sync_dir(db_path)?;
     }
     Ok(())
@@ -584,7 +585,14 @@ impl LsmTree {
             next_run_id: self.next_run_id,
         };
 
-        snapshot::save_snapshot(&self.active_dir, &snapshots_dir, name, label, &metadata)
+        snapshot::save_snapshot(
+            &self.active_dir,
+            &snapshots_dir,
+            name,
+            label,
+            &metadata,
+            self.config.fsync,
+        )
     }
 
     /// Delete a named snapshot.
@@ -1006,7 +1014,7 @@ impl LsmTree {
         let mut f = fs::File::create(self.db_path.join(MANIFEST_TMP_FILE))?;
         f.write_all(&bytes)?;
         if self.config.fsync {
-            f.sync_all()?;
+            sync_file(&f)?;
         }
         Ok(())
     }
@@ -2257,6 +2265,183 @@ mod tests {
         assert_eq!(LsmTree::open(&db, quiet_config()).unwrap().runs.len(), 1);
     }
 
+    /// A store of one run with a small page and one of two page sizes, and the
+    /// snapshot "s" of it. A file of the run is the same file in both.
+    fn a_store_to_damage(base: &Path) -> (PathBuf, u64) {
+        let db = base.join("db");
+        let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+        for i in 0u8..20 {
+            tree.insert(&Key::from([i]), &Value::from([i])).unwrap();
+        }
+        let large = vec![7u8; quiet_config().page_size + 100];
+        tree.insert(&Key::from([200]), &Value::from(large)).unwrap();
+        tree.save_snapshot("s", "label").unwrap();
+        (db, *tree.runs.keys().next().unwrap())
+    }
+
+    /// No way to open the store takes the damage for good.
+    fn assert_damage_is_found(db: &Path, ways: &[&str], label: &str) {
+        for way in ways {
+            let opened = match *way {
+                "store" => LsmTree::open(db, quiet_config()),
+                "snapshot" => LsmTree::open_snapshot(db, "s"),
+                _ => LsmTree::open_snapshot_read_only(db, "s"),
+            };
+            let Err(e) = opened else {
+                panic!("{label}: opened as {way}");
+            };
+            assert!(
+                matches!(
+                    e,
+                    Error::RunUnavailable { .. } | Error::Manifest(_) | Error::FileDamaged { .. }
+                ),
+                "{label}, {way}: {e:?}"
+            );
+        }
+    }
+
+    /// One changed byte in a file of a run, a cut, or a missing file is found when
+    /// the store is opened, and when its snapshot is.
+    #[test]
+    fn test_open_finds_damage_in_every_file_of_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, id) = a_store_to_damage(dir.path());
+        let all = ["store", "snapshot", "read only"];
+        let live = crate::run::run_file_paths(&db.join("active"), id);
+        let linked = crate::run::run_file_paths(&db.join("snapshots").join("s"), id);
+        for (file, link) in live.iter().zip(&linked) {
+            let name = file.extension().unwrap().to_str().unwrap();
+            let good = fs::read(file).unwrap();
+            let places: Vec<usize> = if name == "data" {
+                let page = quiet_config().page_size;
+                assert_eq!(good.len(), 3 * page, "control: one page, one of two");
+                assert_eq!(good[good.len() - 1], 0, "control: it ends in padding");
+                // The header, an entry, the padding, and the same in the last page.
+                let mut places: Vec<usize> = (0..14).collect();
+                places.extend([page - 1, page, page + 1, page + 50]);
+                places.extend([2 * page + 50, good.len() - 1]);
+                places
+            } else {
+                (0..good.len()).collect()
+            };
+            assert!(!places.is_empty());
+            for at in places {
+                let mut bad = good.clone();
+                bad[at] ^= 1;
+                // In place: the link sees it too.
+                fs::write(file, bad).unwrap();
+                assert_damage_is_found(&db, &all, &format!("{name}, byte {at}"));
+            }
+            for len in [good.len() - 1, good.len() / 2, 0] {
+                fs::write(file, &good[..len]).unwrap();
+                assert_damage_is_found(&db, &all, &format!("{name}, cut to {len}"));
+            }
+            fs::remove_file(file).unwrap();
+            assert_damage_is_found(&db, &["store"], &format!("{name}, gone"));
+            fs::remove_file(link).unwrap();
+            assert_damage_is_found(&db, &all[1..], &format!("{name}, link gone"));
+            fs::write(file, &good).unwrap();
+            fs::hard_link(file, link).unwrap();
+        }
+        // Control: with every file as it was, all three open.
+        assert_eq!(
+            contents(&LsmTree::open(&db, quiet_config()).unwrap()).len(),
+            21
+        );
+        drop(LsmTree::open_snapshot_read_only(&db, "s").unwrap());
+        drop(LsmTree::open_snapshot(&db, "s").unwrap());
+    }
+
+    /// What the checksums are for: a bloom filter of zeros is well formed, and
+    /// under checksums of its own the store opens and denies a key it holds.
+    #[test]
+    fn test_a_zeroed_bloom_filter_would_hide_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, id) = a_store_to_damage(dir.path());
+        let active = db.join("active");
+        let bloom = crate::run::run_bloom_path(&active, id);
+        let len = fs::metadata(&bloom).unwrap().len() as usize;
+        fs::write(&bloom, vec![0; len]).unwrap();
+        assert_damage_is_found(&db, &["store", "snapshot", "read only"], "zeros");
+        crate::run::rewrite_checksums(&active, id);
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        // Not `contents`: it looks up every key it scans, and fails here.
+        let scan = tree.range(&Key::from([0]), &Key::from([200])).unwrap();
+        let hidden = scan.filter(|(k, _)| tree.get(k).unwrap().is_none());
+        assert_eq!(hidden.count(), 21, "a scan finds the keys, a lookup none");
+    }
+
+    /// The same for the metadata of a snapshot and for the manifest.
+    #[test]
+    fn test_open_finds_damage_in_the_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = a_store_to_damage(dir.path());
+        let meta = snapshot::metadata_path(&db.join("snapshots"), "s");
+        let ways: [(PathBuf, &[&str]); 2] = [
+            (meta, &["snapshot", "read only"]),
+            (db.join(MANIFEST_FILE), &["store"]),
+        ];
+        for (file, ways) in ways {
+            let good = fs::read(&file).unwrap();
+            for at in 0..good.len() {
+                let mut bad = good.clone();
+                bad[at] ^= 1;
+                fs::write(&file, bad).unwrap();
+                assert_damage_is_found(&db, ways, &format!("{}, byte {at}", file.display()));
+                fs::write(&file, &good[..at]).unwrap();
+                assert_damage_is_found(&db, ways, &format!("{}, cut to {at}", file.display()));
+            }
+            fs::write(&file, vec![0; good.len()]).unwrap();
+            assert_damage_is_found(&db, ways, &format!("{}, zeros", file.display()));
+            fs::write(&file, good).unwrap();
+        }
+        drop(LsmTree::open(&db, quiet_config()).unwrap());
+        drop(LsmTree::open_snapshot(&db, "s").unwrap());
+    }
+
+    /// A snapshot whose last sync fails is reported, though it is in place: its
+    /// caller must not go on as if it would survive a power loss.
+    #[test]
+    fn test_a_snapshot_that_cannot_be_made_durable_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut tree, model) = tree_before_a_flush(&db);
+        tree.save_snapshot("s", "old").unwrap();
+        crate::fault::arm(Step::SnapshotDirSync, 0);
+        assert!(tree.save_snapshot("s", "new").is_err());
+        assert_eq!(crate::fault::disarm(), 1);
+        assert_eq!(tree.list_snapshots(), ["s"]);
+        assert_eq!(tree.snapshot_label("s").unwrap(), "new");
+        assert_eq!(contents(&tree), model);
+        tree.save_snapshot("s", "again").unwrap();
+        assert_eq!(fs::read_dir(db.join("snapshots")).unwrap().count(), 1);
+    }
+
+    /// Where the file system cannot sync a directory, everything goes on. A directory
+    /// sync that fails is an error everywhere.
+    #[test]
+    fn test_a_file_system_that_cannot_sync_a_directory_is_no_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut tree, model) = tree_before_a_flush(&db);
+        assert!(tree.config.fsync, "control");
+
+        crate::fault::fail_dir_syncs(Some(libc::EINVAL));
+        tree.flush().unwrap();
+        tree.save_snapshot("s", "old").unwrap();
+        tree.save_snapshot("s", "new").unwrap();
+        assert_eq!(tree.snapshot_label("s").unwrap(), "new");
+        assert_eq!(fs::read_dir(db.join("snapshots")).unwrap().count(), 1);
+        drop(tree);
+        let mut tree = LsmTree::open_snapshot(&db, "s").unwrap();
+        assert_eq!(contents(&tree), model);
+
+        crate::fault::fail_dir_syncs(Some(libc::EIO));
+        assert!(tree.save_snapshot("s", "failed").is_err());
+        crate::fault::fail_dir_syncs(None);
+        tree.save_snapshot("s", "again").unwrap();
+    }
+
     /// A run that goes bad after open makes `range` fail, not shrink.
     #[test]
     fn test_range_over_a_truncated_run_is_an_error() {
@@ -3106,7 +3291,7 @@ mod tests {
     /// were gone, and the next successful flush made that durable.
     #[test]
     fn test_a_flush_that_cannot_create_its_files_loses_nothing() {
-        for obstacle in ["data", "bloom", "index", "MANIFEST.tmp"] {
+        for obstacle in ["data", "bloom", "index", "checksums", "MANIFEST.tmp"] {
             let label = obstacle;
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("db");
@@ -3144,7 +3329,7 @@ mod tests {
                 *on_disk.entry(id).or_default() += 1;
             }
         }
-        let held = tree.runs.keys().map(|&id| (id, 3)).collect();
+        let held = tree.runs.keys().map(|&id| (id, 4)).collect();
         assert_eq!(on_disk, held, "{label}: run files");
         let mut named: Vec<u64> = tree.levels.iter().flat_map(|l| l.run_ids.clone()).collect();
         named.sort_unstable();
@@ -3195,6 +3380,7 @@ mod tests {
             Step::RunData,
             Step::RunBloom,
             Step::RunIndex,
+            Step::RunChecksums,
             Step::RunSync,
             Step::CompactionRead,
             Step::ManifestWrite,
@@ -3202,6 +3388,7 @@ mod tests {
             Step::ManifestDirSync,
             Step::SnapshotLink,
             Step::SnapshotMeta,
+            Step::SnapshotSync,
             Step::SnapshotRename,
         ];
         let mut failures: std::collections::BTreeMap<String, usize> = Default::default();
@@ -3264,6 +3451,7 @@ mod tests {
             ("RunData", 2),
             ("RunBloom", 2),
             ("RunIndex", 2),
+            ("RunChecksums", 2),
             ("RunSync", 2),
             ("CompactionRead", 4),
             ("ManifestWrite", 2),
@@ -3271,7 +3459,13 @@ mod tests {
             ("ManifestDirSync", 2),
         ];
         if op == Op::Snapshot {
-            expected.extend(["SnapshotLink", "SnapshotMeta", "SnapshotRename"].map(|s| (s, 1)));
+            let steps = [
+                "SnapshotLink",
+                "SnapshotMeta",
+                "SnapshotSync",
+                "SnapshotRename",
+            ];
+            expected.extend(steps.map(|s| (s, 1)));
         }
         for (step, at_least) in expected {
             let n = failures.get(step).copied();
@@ -3312,6 +3506,7 @@ mod tests {
             Step::RunData,
             Step::RunBloom,
             Step::RunIndex,
+            Step::RunChecksums,
             Step::RunSync,
             Step::ManifestWrite,
         ] {
@@ -3448,7 +3643,7 @@ mod tests {
     fn test_a_run_file_that_cannot_be_deleted_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         Run::delete_files(dir.path(), 7).unwrap();
-        let [data, bloom, _] = snapshot::run_file_paths(dir.path(), 7);
+        let [data, bloom, ..] = snapshot::run_file_paths(dir.path(), 7);
         fs::create_dir(&data).unwrap();
         fs::write(&bloom, b"x").unwrap();
         assert!(Run::delete_files(dir.path(), 7).is_err());

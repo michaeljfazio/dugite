@@ -13,6 +13,14 @@ pub enum Error {
     #[error("checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
 
+    /// A file of the store is not what was written: its checksum differs, or it
+    /// has none.
+    #[error("{} is damaged: {what}", path.display())]
+    FileDamaged {
+        path: std::path::PathBuf,
+        what: String,
+    },
+
     /// Page data exceeds the configured page size.
     #[error("page overflow: entry requires {needed} bytes, page has {available} bytes free")]
     PageOverflow { needed: usize, available: usize },

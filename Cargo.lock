@@ -1635,6 +1635,7 @@ dependencies = [
  "criterion",
  "fs2",
  "imbl",
+ "libc",
  "parking_lot",
  "proptest",
  "tempfile",

@@ -889,6 +889,7 @@ dependencies = [
  "crc32fast",
  "fs2",
  "imbl",
+ "libc",
  "parking_lot",
  "thiserror",
  "tracing",

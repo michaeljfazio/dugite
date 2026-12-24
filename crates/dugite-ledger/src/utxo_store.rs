@@ -11,7 +11,7 @@
 //!
 //! # Schema version
 //!
-//! The value layout is versioned by [`UTXO_STORE_SCHEMA_VERSION`], recorded in
+//! The layout is versioned by [`UTXO_STORE_SCHEMA_VERSION`], recorded in
 //! a [`SCHEMA_FILE`] marker in the store's root directory. A store created
 //! before the marker existed (schema 1: a native reference script was stored
 //! without its original bytes) has none.
@@ -289,7 +289,7 @@ fn decode_key(key: &Key) -> Option<TransactionInput> {
     })
 }
 
-/// Layout version of the values in this store.
+/// Layout version of this store: of its values, and of the files they are in.
 ///
 /// * 1 (implicit, no marker file): bincode of `TransactionOutput` with
 ///   `ScriptRef::NativeScript` holding the script tree only.
@@ -297,7 +297,10 @@ fn decode_key(key: &Key) -> Option<TransactionInput> {
 ///   (#1275), which its hash and its reference-script fee are taken over.
 /// * 3: the threshold of a native `n of k` script is an `i64`, not a `u32`
 ///   (#1163): a v2 value holding such a script would mis-deserialize.
-pub const UTXO_STORE_SCHEMA_VERSION: u32 = 3;
+/// * 4: every run has a file with the checksums of its other files, and the
+///   manifest and a snapshot's metadata end in one. An older store has none, and
+///   adding them would declare damage that is already there to be good.
+pub const UTXO_STORE_SCHEMA_VERSION: u32 = 4;
 
 /// Marker file in the store root holding [`UTXO_STORE_SCHEMA_VERSION`].
 pub const SCHEMA_FILE: &str = "UTXO_SCHEMA_VERSION";
@@ -412,17 +415,13 @@ impl UtxoStore {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(format!("{UTXO_STORE_SCHEMA_VERSION}\n").as_bytes())?;
-            file.sync_all()?;
+            dugite_lsm::fsync::sync_file(&file)?;
         }
         std::fs::rename(&tmp, path.join(SCHEMA_FILE))?;
-        // A directory cannot be opened as a file on Windows.
-        #[cfg(unix)]
-        {
-            std::fs::File::open(path)?.sync_all()?;
-            // The store directory's own entry, when `create_dir_all` made it.
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
+        dugite_lsm::fsync::sync_dir(path)?;
+        // The store directory's own entry, when `create_dir_all` made it.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dugite_lsm::fsync::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -1266,6 +1265,7 @@ impl UtxoStoreError {
                         | dugite_lsm::Error::RestoreInProgress
                         | dugite_lsm::Error::Manifest(_)
                         | dugite_lsm::Error::ChecksumMismatch { .. }
+                        | dugite_lsm::Error::FileDamaged { .. }
                 )
             )
     }
@@ -2498,13 +2498,16 @@ mod tests {
             .unwrap();
         store.save_snapshot("s").unwrap();
         drop(store);
-        std::fs::write(path.join(SCHEMA_FILE), "2\n").unwrap();
-        for opened in [
-            UtxoStore::open(&path),
-            UtxoStore::open_from_snapshot(&path, "s"),
-        ] {
-            let e = opened.expect_err("refused");
-            assert!(matches!(e, UtxoStoreError::SchemaMismatch { .. }), "{e}");
+        // 3 is the last one without checksums.
+        for older in ["2\n", "3\n"] {
+            std::fs::write(path.join(SCHEMA_FILE), older).unwrap();
+            for opened in [
+                UtxoStore::open(&path),
+                UtxoStore::open_from_snapshot(&path, "s"),
+            ] {
+                let e = opened.expect_err("refused");
+                assert!(matches!(e, UtxoStoreError::SchemaMismatch { .. }), "{e}");
+            }
         }
     }
 

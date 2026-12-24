@@ -85,7 +85,16 @@ impl SsTableReader {
             reader: self,
             file_len: self.file.metadata()?.len(),
             offset: 0,
+            crc: None,
         })
+    }
+
+    /// As [`SsTableReader::pages`], with the CRC32 of the whole file, padding
+    /// included, once the last page is read ([`Pages::file_crc`]).
+    pub fn pages_with_crc(&self) -> Result<Pages<'_>> {
+        let mut pages = self.pages()?;
+        pages.crc = Some(crc32fast::Hasher::new());
+        Ok(pages)
     }
 
     /// Record another path of the file this reader has open.
@@ -105,9 +114,31 @@ pub struct Pages<'a> {
     file_len: u64,
     /// Where the next page starts.
     offset: u64,
+    /// Of every byte before `offset`, where it is asked for.
+    crc: Option<crc32fast::Hasher>,
 }
 
 impl Pages<'_> {
+    /// The CRC32 of the file. Only right after the last page.
+    pub fn file_crc(self) -> u32 {
+        self.crc.map_or(0, crc32fast::Hasher::finalize)
+    }
+
+    /// Add the bytes from `from` to `to`, which hold no entries, to the CRC.
+    fn add_padding(&mut self, mut from: u64, to: u64) -> Result<()> {
+        let Some(crc) = self.crc.as_mut() else {
+            return Ok(());
+        };
+        let mut buf = vec![0u8; self.reader.page_size];
+        while from < to {
+            let n = (to - from).min(buf.len() as u64) as usize;
+            read_exact_at(&self.reader.file, &mut buf[..n], from)?;
+            crc.update(&buf[..n]);
+            from += n as u64;
+        }
+        Ok(())
+    }
+
     fn read_next(&mut self) -> Result<Option<Page>> {
         let SsTableReader {
             file, page_size, ..
@@ -121,6 +152,9 @@ impl Pages<'_> {
         read_exact_at(file, &mut buf, self.offset)?;
 
         if buf.len() < PAGE_HEADER_SIZE {
+            if let Some(crc) = self.crc.as_mut() {
+                crc.update(&buf);
+            }
             return Ok(None); // Not enough data for a page header
         }
 
@@ -139,7 +173,12 @@ impl Pages<'_> {
 
         // Advance to next page boundary (rounded up to page_size alignment)
         let actual_size = buf.len().max(*page_size);
+        let read_to = self.offset + buf.len() as u64;
         self.offset += (actual_size.div_ceil(*page_size) * page_size) as u64;
+        if let Some(crc) = self.crc.as_mut() {
+            crc.update(&buf);
+            self.add_padding(read_to, self.offset.min(self.file_len))?;
+        }
         Ok(Some(page))
     }
 }

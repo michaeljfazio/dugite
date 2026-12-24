@@ -414,13 +414,12 @@ mod tests {
         prop::collection::btree_map(key, value, 0..60)
     }
 
-    fn files(dir: &Path, id: u64) -> [Vec<u8>; 3] {
-        use crate::run::{run_bloom_path, run_data_path, run_index_path};
-        [run_data_path, run_bloom_path, run_index_path].map(|path| fs::read(path(dir, id)).unwrap())
+    fn files(dir: &Path, id: u64) -> [Vec<u8>; 4] {
+        crate::run::run_file_paths(dir, id).map(|path| fs::read(path).unwrap())
     }
 
     proptest! {
-        /// The run of a compaction is, byte for byte in all three files, the one
+        /// The run of a compaction is, byte for byte in all its files, the one
         /// that comes of reading the inputs whole, merging them in memory with
         /// `merge_entries` and writing the result, as compactions did before.
         #[test]

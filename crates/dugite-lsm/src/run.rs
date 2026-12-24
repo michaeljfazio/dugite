@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCache, CacheKey};
+use crate::checksums::{self, RunChecksums};
 use crate::error::{Error, Result};
 use crate::fault::{point, Step};
 use crate::fence::FenceIndex;
+use crate::fsync::{sync_dir, sync_file};
 use crate::key::Key;
 use crate::merge::Entry;
 use crate::sstable::reader::{Pages, SsTableReader};
@@ -52,9 +54,9 @@ impl Run {
 
     /// Write a new sorted run from the given entries.
     ///
-    /// Creates three files: `run-{id:06}.data`, `.bloom`, `.index`. On an
-    /// error some of them may exist: the caller removes them with
-    /// [`Run::delete_files`].
+    /// Creates four files: `run-{id:06}.data`, `.bloom`, `.index` and
+    /// `.checksums`. On an error some of them may exist: the caller removes them
+    /// with [`Run::delete_files`].
     pub fn write_from<'a>(
         dir: &Path,
         id: u64,
@@ -84,7 +86,7 @@ impl Run {
         })
     }
 
-    /// Write the data file with `write_data`, then the other two.
+    /// Write the data file with `write_data`, then the others.
     fn write_with(
         dir: &Path,
         id: u64,
@@ -100,11 +102,22 @@ impl Run {
 
         // Write bloom filter
         point(Step::RunBloom)?;
-        fs::write(&bloom_path, result.bloom.to_bytes())?;
+        let bloom_bytes = result.bloom.to_bytes();
+        fs::write(&bloom_path, &bloom_bytes)?;
 
         // Write fence index
         point(Step::RunIndex)?;
-        fs::write(&index_path, result.fence.to_bytes()?)?;
+        let index_bytes = result.fence.to_bytes()?;
+        fs::write(&index_path, &index_bytes)?;
+
+        // The checksums are of what was meant to be written, not of what is on disk.
+        let sums = RunChecksums {
+            data: result.data_crc,
+            bloom: crc32fast::hash(&bloom_bytes),
+            index: crc32fast::hash(&index_bytes),
+        };
+        point(Step::RunChecksums)?;
+        fs::write(run_checksums_path(dir, id), sums.to_text())?;
 
         let reader = SsTableReader::open(&data_path, page_size)?;
 
@@ -119,7 +132,8 @@ impl Run {
         })
     }
 
-    /// Open an existing run from disk.
+    /// Open an existing run from disk. Every byte of its files is read and compared
+    /// with the checksums written with it: [`Error::FileDamaged`].
     pub fn open(dir: &Path, id: u64, page_size: usize) -> Result<Self> {
         #[cfg(test)]
         OPENED.with(|n| n.set(n.get() + 1));
@@ -127,7 +141,10 @@ impl Run {
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
 
+        let sums = RunChecksums::read(&run_checksums_path(dir, id))?;
+
         let bloom_data = fs::read(&bloom_path)?;
+        checksums::check(&bloom_path, sums.bloom, crc32fast::hash(&bloom_data))?;
         let bloom = BloomFilter::from_bytes(&bloom_data).ok_or_else(|| {
             crate::error::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -136,6 +153,7 @@ impl Run {
         })?;
 
         let index_data = fs::read(&index_path)?;
+        checksums::check(&index_path, sums.index, crc32fast::hash(&index_data))?;
         let fence = FenceIndex::from_bytes(&index_data)?;
 
         let reader = SsTableReader::open(&data_path, page_size)?;
@@ -145,10 +163,12 @@ impl Run {
         // Read every page, which checks its checksum, and count the entries (only
         // done at open time). One page is held at a time.
         let (mut pages, mut entry_count) = (0usize, 0usize);
-        for page in reader.pages()? {
+        let mut file = reader.pages_with_crc()?;
+        for page in &mut file {
             entry_count += page?.entries.len();
             pages += 1;
         }
+        let data_crc = file.file_crc();
 
         // The fence index names one page per fence entry, at an offset inside
         // the file. A data file cut at a page boundary (or to nothing) still
@@ -173,6 +193,9 @@ impl Run {
                 )));
             }
         }
+        // The checksum of a page covers neither its number of entries nor the
+        // bytes after them.
+        checksums::check(&data_path, sums.data, data_crc)?;
 
         Ok(Run {
             id,
@@ -307,14 +330,10 @@ impl Run {
     /// before a manifest that names it is saved.
     pub fn sync_files(dir: &Path, id: u64) -> Result<()> {
         point(Step::RunSync)?;
-        for path in [
-            run_data_path(dir, id),
-            run_bloom_path(dir, id),
-            run_index_path(dir, id),
-        ] {
-            fs::File::open(&path)?.sync_all()?;
+        for path in run_file_paths(dir, id) {
+            sync_file(&fs::File::open(&path)?)?;
         }
-        sync_dir(dir)
+        Ok(sync_dir(dir)?)
     }
 
     /// The run in `dir`, where its files are the same files: it goes on reading
@@ -329,11 +348,7 @@ impl Run {
     /// is one no manifest names, and the next open removes it.
     pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
         let mut result = Ok(());
-        for path in [
-            run_data_path(dir, id),
-            run_bloom_path(dir, id),
-            run_index_path(dir, id),
-        ] {
+        for path in run_file_paths(dir, id) {
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     result = result.and(Err(e.into()));
@@ -351,27 +366,12 @@ thread_local! {
     pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// fsync a directory, making the entries created or renamed in it durable.
-///
-/// A directory cannot be opened as a file on Windows, so there this is a no-op.
-#[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-/// See the unix version.
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
-    Ok(())
-}
-
-/// The id of a run file name (`run-<id>.data|bloom|index`), or `None` for any
+/// The id of a run file name (`run-<id>.data|bloom|index|checksums`), or `None` for any
 /// other file.
 pub(crate) fn run_file_id(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("run-")?;
     let (id, ext) = rest.split_once('.')?;
-    if !matches!(ext, "data" | "bloom" | "index") {
+    if !matches!(ext, "data" | "bloom" | "index" | "checksums") {
         return None;
     }
     id.parse().ok()
@@ -390,6 +390,36 @@ pub fn run_bloom_path(dir: &Path, id: u64) -> PathBuf {
 /// Generate the fence index file path for a run.
 pub fn run_index_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("run-{id:06}.index"))
+}
+
+/// Generate the checksums file path for a run.
+pub fn run_checksums_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("run-{id:06}.checksums"))
+}
+
+/// The files of run `id` in `dir`, all of them.
+pub(crate) fn run_file_paths(dir: &Path, id: u64) -> [PathBuf; 4] {
+    [
+        run_data_path(dir, id),
+        run_bloom_path(dir, id),
+        run_index_path(dir, id),
+        run_checksums_path(dir, id),
+    ]
+}
+
+/// Write the checksums of run `id` again, of its files as they are now: for a
+/// test of a check behind the one of the checksums.
+#[cfg(test)]
+pub(crate) fn rewrite_checksums(dir: &Path, id: u64) {
+    let [data, bloom, index, sums] = run_file_paths(dir, id);
+    let crc = |path: &Path| crc32fast::hash(&fs::read(path).unwrap());
+    let text = RunChecksums {
+        data: crc(&data),
+        bloom: crc(&bloom),
+        index: crc(&index),
+    }
+    .to_text();
+    fs::write(sums, text).unwrap();
 }
 
 /// See [`Run::stream`].
