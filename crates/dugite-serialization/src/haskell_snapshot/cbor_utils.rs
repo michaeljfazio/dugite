@@ -614,52 +614,15 @@ pub fn decode_array_len_or_indef(
 /// array above it. A real ledger state with a pool of 24 or more owners
 /// therefore carries the indefinite form, which a definite-only reader refuses.
 ///
-/// `max_len` bounds the element count in both forms: the definite form is
-/// checked up front by [`bounded_alloc_capacity`], the indefinite form as
-/// elements arrive.
-pub fn decode_hash28_set(
-    data: &[u8],
-    max_len: usize,
-) -> Result<(Vec<Hash28>, usize), SerializationError> {
-    let mut off = if data.starts_with(&[0xd9, 0x01, 0x02]) {
+/// The count has no limit of its own, see [`decode_seq`].
+pub fn decode_hash28_set(data: &[u8]) -> Result<(Vec<Hash28>, usize), SerializationError> {
+    let tag = if data.starts_with(&[0xd9, 0x01, 0x02]) {
         3
     } else {
         0
     };
-    let (len, n) = decode_array_len_or_indef(&data[off..])?;
-    off += n;
-    let mut out = Vec::new();
-    match len {
-        Some(len) => {
-            let cap = bounded_alloc_capacity(len, max_len, data.len().saturating_sub(off))?;
-            out.reserve_exact(cap);
-            for _ in 0..len {
-                let (hash, n) = decode_hash28(&data[off..])?;
-                off += n;
-                out.push(hash);
-            }
-        }
-        None => loop {
-            match data.get(off) {
-                None => return Err(eof()),
-                Some(0xff) => {
-                    off += 1;
-                    break;
-                }
-                Some(_) => {
-                    if out.len() >= max_len {
-                        return Err(SerializationError::CborDecode(format!(
-                            "indefinite set exceeds protocol-spec max {max_len}"
-                        )));
-                    }
-                    let (hash, n) = decode_hash28(&data[off..])?;
-                    off += n;
-                    out.push(hash);
-                }
-            }
-        },
-    }
-    Ok((out, off))
+    let (hashes, n) = decode_seq(&data[tag..], decode_hash28)?;
+    Ok((hashes, tag + n))
 }
 
 /// Decode a Haskell `StrictSeq`/`Seq` (no set tag) as `encodeSeq` writes it,
@@ -672,20 +635,18 @@ pub fn decode_hash28_set(
 /// written at L724) is one, so a pool with 24 or more relays carries the
 /// indefinite form, which a definite-only reader refuses.
 ///
-/// `max_len` bounds the element count in both forms: the definite form is
-/// checked up front by [`bounded_alloc_capacity`], the indefinite form as
-/// elements arrive.
+/// The count has no limit of its own: what a transaction can put on the chain, or the ledger
+/// rules allow, must not make the import fail (#2201). The size of the input bounds it, as
+/// every element takes at least one byte, and [`list_capacity`] what is reserved in advance.
 pub fn decode_seq<T>(
     data: &[u8],
-    max_len: usize,
     mut decode_elem: impl FnMut(&[u8]) -> Result<(T, usize), SerializationError>,
 ) -> Result<(Vec<T>, usize), SerializationError> {
     let (len, mut off) = decode_array_len_or_indef(data)?;
     let mut out = Vec::new();
     match len {
         Some(len) => {
-            let cap = bounded_alloc_capacity(len, max_len, data.len().saturating_sub(off))?;
-            out.reserve_exact(cap);
+            out.reserve(list_capacity(len, data.len().saturating_sub(off))?);
             for _ in 0..len {
                 let (elem, n) = decode_elem(&data[off..])?;
                 off += n;
@@ -700,11 +661,6 @@ pub fn decode_seq<T>(
                     break;
                 }
                 Some(_) => {
-                    if out.len() >= max_len {
-                        return Err(SerializationError::CborDecode(format!(
-                            "indefinite sequence exceeds protocol-spec max {max_len}"
-                        )));
-                    }
                     let (elem, n) = decode_elem(&data[off..])?;
                     off += n;
                     out.push(elem);
@@ -807,6 +763,14 @@ impl MapReader {
 /// beyond that is rejected and the decoder falls back to organic growth.
 pub const MAP_SIZE_HINT_CAP: usize = 8 * 1024 * 1024;
 
+/// What to reserve for a list or map that declares `declared` entries, with `remaining` bytes
+/// of input left. More entries than bytes is an error, as each takes at least one byte. The
+/// rest grows as the entries come: a false count cannot ask for more memory than this.
+pub fn list_capacity(declared: usize, remaining: usize) -> Result<usize, SerializationError> {
+    const MAX_RESERVED: usize = 1024;
+    Ok(bounded_alloc_capacity(declared, usize::MAX, remaining)?.min(MAX_RESERVED))
+}
+
 /// Compute a safe `Vec::with_capacity` value for an array whose declared
 /// length came from peer-controlled / untrusted CBOR.
 ///
@@ -890,6 +854,15 @@ mod cap_tests {
     fn bounded_alloc_rejects_over_remaining() {
         let err = bounded_alloc_capacity(100, 1000, 50).unwrap_err();
         assert!(format!("{err:?}").contains("exceeds remaining input bytes"));
+    }
+
+    /// A count that the input could hold is not refused, but does not reserve memory for it.
+    #[test]
+    fn a_declared_count_reserves_little() {
+        assert_eq!(list_capacity(100, 100).unwrap(), 100);
+        assert_eq!(list_capacity(1 << 31, 1 << 31).unwrap(), 1024);
+        assert!(list_capacity(101, 100).is_err());
+        assert!(list_capacity(usize::MAX, 100).is_err());
     }
 
     #[test]

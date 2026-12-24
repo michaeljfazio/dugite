@@ -1356,6 +1356,10 @@ fn telescope_length_names_the_snapshot_era() {
 // above. A pool with 24 or more owners is therefore written in the indefinite
 // form, and the importer must read it.
 
+/// Lengths of a pool's owners and relays. A transaction of 16 KB has room for 546 owners of 30
+/// bytes and for 5,461 relays of 3 bytes, and the limit of 16 KB is a parameter (#2201).
+const LIST_SIZES: [usize; 7] = [1, 23, 24, 300, 1_024, 1_025, 5_461];
+
 /// The i-th synthetic owner hash.
 fn owner_1441(i: usize) -> [u8; 28] {
     let mut h = [0x3c; 28];
@@ -1403,7 +1407,7 @@ fn splice_owner_set_1441(fixture: &[u8], n: usize) -> (Vec<u8>, Vec<[u8; 28]>) {
 #[test]
 fn certstate_pool_owner_set_of_any_size_imports() {
     let fixture = include_bytes!("../../test_fixtures/preview_certstate_e1259.cbor");
-    for n in [1usize, 23, 24, 300] {
+    for n in LIST_SIZES {
         let (data, owners) = splice_owner_set_1441(fixture, n);
         let (cert, consumed) = decode_certstate(&data)
             .unwrap_or_else(|e| panic!("CertState with a {n}-owner pool: {e}"));
@@ -1425,7 +1429,7 @@ fn certstate_pool_owner_set_of_any_size_imports() {
 #[test]
 fn snapshots_pool_owner_set_of_any_size_imports() {
     let fixture = include_bytes!("../../test_fixtures/preview_snapshots_e1259.cbor");
-    for n in [1usize, 23, 24, 300] {
+    for n in LIST_SIZES {
         let (data, owners) = splice_owner_set_1441(fixture, n);
         let (snaps, consumed) = decode_snapshots(&data)
             .unwrap_or_else(|e| panic!("SnapShots with a {n}-owner pool: {e}"));
@@ -1440,26 +1444,23 @@ fn snapshots_pool_owner_set_of_any_size_imports() {
 }
 
 #[test]
-fn decode_hash28_set_reads_both_length_forms_and_bounds_them() {
+fn decode_hash28_set_reads_both_length_forms() {
     for n in [0usize, 23, 24, 300] {
         let owners: Vec<[u8; 28]> = (0..n).map(owner_1441).collect();
         let tagged = haskell_owner_set_1441(&owners);
         // Pre-Conway `encodeSet` (2 <= PV < 9) has no tag; same length rule.
         let untagged = tagged[3..].to_vec();
         for bytes in [tagged, untagged] {
-            let (got, consumed) = decode_hash28_set(&bytes, 1024).unwrap();
+            let (got, consumed) = decode_hash28_set(&bytes).unwrap();
             assert_eq!(consumed, bytes.len(), "{n}: consumed");
             let got: Vec<[u8; 28]> = got.iter().map(|h| *h.as_bytes()).collect();
             assert_eq!(got, owners, "{n}: owners");
         }
     }
-    // The cap holds for the indefinite form too.
     let owners: Vec<[u8; 28]> = (0..30).map(owner_1441).collect();
     let bytes = haskell_owner_set_1441(&owners);
-    assert!(decode_hash28_set(&bytes, 29).is_err(), "30 > cap 29");
-    assert!(decode_hash28_set(&bytes, 30).is_ok(), "30 == cap 30");
     // A missing break is an error, not a silent truncation.
-    assert!(decode_hash28_set(&bytes[..bytes.len() - 1], 1024).is_err());
+    assert!(decode_hash28_set(&bytes[..bytes.len() - 1]).is_err());
 }
 
 // ── Pool-relay Seqs above lengthThreshold ────────────────────────────────────
@@ -1513,7 +1514,7 @@ fn splice_relay_seq_1486(fixture: &[u8], n: usize) -> (Vec<u8>, [u8; 28]) {
 #[test]
 fn certstate_pool_relay_seq_of_any_size_imports() {
     let fixture = include_bytes!("../../test_fixtures/preview_certstate_e1259.cbor");
-    for n in [0usize, 1, 23, 24, 300] {
+    for n in LIST_SIZES {
         let (data, owner) = splice_relay_seq_1486(fixture, n);
         let (cert, consumed) = decode_certstate(&data)
             .unwrap_or_else(|e| panic!("CertState with a {n}-relay pool: {e}"));
@@ -1530,7 +1531,7 @@ fn certstate_pool_relay_seq_of_any_size_imports() {
 #[test]
 fn snapshots_pool_relay_seq_of_any_size_imports() {
     let fixture = include_bytes!("../../test_fixtures/preview_snapshots_e1259.cbor");
-    for n in [0usize, 1, 23, 24, 300] {
+    for n in LIST_SIZES {
         let (data, owner) = splice_relay_seq_1486(fixture, n);
         let (snaps, consumed) = decode_snapshots(&data)
             .unwrap_or_else(|e| panic!("SnapShots with a {n}-relay pool: {e}"));
@@ -1545,7 +1546,7 @@ fn snapshots_pool_relay_seq_of_any_size_imports() {
 }
 
 #[test]
-fn decode_seq_reads_both_length_forms_and_bounds_them() {
+fn decode_seq_reads_both_length_forms() {
     let one = |d: &[u8]| -> Result<(u8, usize), crate::error::SerializationError> {
         let (v, n) = decode_uint(d)?;
         Ok((v as u8, n))
@@ -1561,21 +1562,17 @@ fn decode_seq_reads_both_length_forms_and_bounds_them() {
         if n > 23 {
             bytes.push(0xff);
         }
-        let (got, consumed) = decode_seq(&bytes, 1024, one).unwrap();
+        let (got, consumed) = decode_seq(&bytes, one).unwrap();
         assert_eq!(consumed, bytes.len(), "{n}: consumed");
         assert_eq!(got, vec![7u8; n], "{n}: elements");
     }
-    // The cap holds for both forms.
-    let mut bytes = vec![0x9f];
-    bytes.extend(std::iter::repeat_n(0x07u8, 30));
-    bytes.push(0xff);
-    assert!(decode_seq(&bytes, 29, one).is_err(), "30 > cap 29");
-    assert!(decode_seq(&bytes, 30, one).is_ok(), "30 == cap 30");
-    let mut definite = vec![0x98, 30];
-    definite.extend(std::iter::repeat_n(0x07u8, 30));
-    assert!(decode_seq(&definite, 29, one).is_err());
+    // More entries declared than there are, or could be in the input.
+    let mut bytes = vec![0x98, 30];
+    bytes.extend(std::iter::repeat_n(0x07u8, 29));
+    assert!(decode_seq(&bytes, one).is_err());
+    assert!(decode_seq(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], one).is_err());
     // A missing break is an error, not a silent truncation.
-    assert!(decode_seq(&bytes[..bytes.len() - 1], 1024, one).is_err());
+    assert!(decode_seq(&[0x9f, 0x07, 0x07], one).is_err());
 }
 
 /// `StakePoolSnapShot` carries `spssSelfDelegatedOwners` [2] and

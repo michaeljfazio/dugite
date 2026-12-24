@@ -27,16 +27,6 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
 use std::collections::HashMap;
 
-/// Maximum pool owners — #554 cap, see snapshots.rs for rationale.
-const MAX_POOL_OWNERS: usize = 1024;
-
-/// Maximum pool relays — #554 cap, see snapshots.rs for rationale.
-const MAX_POOL_RELAYS: usize = 1024;
-
-/// Maximum delegators of one DRep: an allocation bound, far above any network's
-/// number of stake credentials.
-const MAX_DREP_DELEGATORS: usize = 16_000_000;
-
 /// Decode a complete `CertState = array(3) [VState, PState, DState]`.
 ///
 /// Returns `(cert_state, bytes_consumed)`.
@@ -159,7 +149,7 @@ pub(super) fn decode_drep_state(
     if data[off..].starts_with(&[0xd9, 0x01, 0x02]) {
         off += 3;
     }
-    let (delegators, n) = decode_seq(&data[off..], MAX_DREP_DELEGATORS, decode_credential)?;
+    let (delegators, n) = decode_seq(&data[off..], decode_credential)?;
     off += n;
 
     Ok((
@@ -387,15 +377,13 @@ fn decode_stake_pool_state(
 
     // [5] owners: set (tag 258) or plain array of bytes(28)
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
-    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
-    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
+    let (owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
     // [6] relays: array of relay encodings
     // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
-    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
-    // bomb via a tampered snapshot.
-    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
+    // (Haskell `encodeSeq`).
+    let (relays, n) = decode_seq(&data[off..], decode_relay)?;
     off += n;
 
     // [7] metadata: null | array(2) [url, bytes]
@@ -548,14 +536,12 @@ fn decode_legacy_pool_state_array9(
     };
 
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
-    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
-    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
+    let (owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
     // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
-    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
-    // bomb via a tampered snapshot.
-    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
+    // (Haskell `encodeSeq`).
+    let (relays, n) = decode_seq(&data[off..], decode_relay)?;
     off += n;
 
     let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
@@ -642,15 +628,13 @@ fn decode_pool_params_array9(
 
     // [6] owners: set (tag 258) or plain array of bytes(28)
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
-    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
-    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
+    let (owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
     // [7] relays: array of relay encodings
     // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
-    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
-    // bomb via a tampered snapshot.
-    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
+    // (Haskell `encodeSeq`).
+    let (relays, n) = decode_seq(&data[off..], decode_relay)?;
     off += n;
 
     // [8] metadata: null | array(2) [url, bytes]

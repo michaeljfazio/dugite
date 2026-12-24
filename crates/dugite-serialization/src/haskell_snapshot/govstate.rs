@@ -40,8 +40,8 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 
 use super::cbor_utils::{
-    bounded_alloc_capacity, decode_array_len, decode_bytes, decode_credential, decode_hash28,
-    decode_hash32, decode_rational, decode_seq, decode_text, decode_uint, skip_cbor_value,
+    decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash32,
+    decode_rational, decode_seq, decode_text, decode_uint, list_capacity, skip_cbor_value,
     MapReader,
 };
 use super::certstate::{decode_drep, decode_drep_state};
@@ -50,13 +50,6 @@ use super::types::{
     HaskellConstitution, HaskellDRepPulsingState, HaskellEnactState, HaskellGovActionId,
     HaskellGovActionState, HaskellGovState, HaskellVote,
 };
-
-/// Maximum constitutional committee members we accept on snapshot decode.
-/// CIP-1694 caps the committee at `committeeMaxTermLength`-many members; the
-/// largest realistic value is in the hundreds. 4096 is generous headroom.
-///
-/// #554: prevents allocation-bomb attacks via tampered gov-state.
-const MAX_COMMITTEE_MEMBERS: usize = 4096;
 
 // ── Public entry point ──────────────────────────────────────────────────────
 
@@ -381,12 +374,6 @@ pub struct HaskellCommittee {
 /// Returns `(HaskellCommittee, bytes_consumed)` so callers that decode within
 /// a larger CBOR stream can advance their cursor; production callers consume
 /// the whole `committee_raw` slice and ignore the length.
-/// Maximum proposals we accept on snapshot decode. CIP-1694 imposes no
-/// hard cap, but `govActionLifetime` × max-per-block bounds the practical
-/// maximum at low thousands. 16384 is generous headroom; we cap to
-/// prevent allocation-bomb attacks via tampered gov-state.
-const MAX_PROPOSALS: usize = 16384;
-
 /// Decode the Haskell `Proposals` raw CBOR captured from `proposals_raw`
 /// (position [0] of the `ConwayGovState array(7)` wrapper).
 ///
@@ -498,15 +485,8 @@ pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, Seri
     // and an indefinite-length array (`0x9f … 0xff`) otherwise; the
     // `for_each_array_item` helper transparently handles both.
     let mut actions: Vec<HaskellGovActionState> = Vec::new();
-    let mut count = 0usize;
     r.for_each_array_item(|r| {
-        if count >= MAX_PROPOSALS {
-            return Err(SerializationError::CborDecode(format!(
-                "Proposals: more than {MAX_PROPOSALS} entries (allocation bomb?)"
-            )));
-        }
         actions.push(decode_gov_action_state(r)?);
-        count += 1;
         Ok(())
     })?;
     Ok(HaskellProposals { roots, actions })
@@ -625,10 +605,6 @@ fn decode_gov_action_id(
     Ok(HaskellGovActionId { tx_hash, index })
 }
 
-/// Upper bound on the votes of one kind on one action: headroom against a tampered
-/// snapshot, not a protocol limit.
-const MAX_VOTES: usize = 4_000_000;
-
 /// Read a `Map` as cardano-ledger writes and reads it, its entries in wire order.
 ///
 /// cardano-ledger-binary rev 8af7a3a915: `encodeMap` (`Encoding/Encoder.hs` L397-407) writes
@@ -636,11 +612,10 @@ const MAX_VOTES: usize = 4_000_000;
 /// `bf .. ff` map above it. `decodeMapByKey` (`Decoding/Decoder.hs` L800-820) reads both forms
 /// at any size, and refuses a repeated key from version 9 on, the version of a Conway state.
 ///
-/// `max_len` bounds the count of entries in both forms.
-fn read_bounded_map<'b, K: Ord, V>(
+/// The count has no limit of its own, see [`decode_seq`].
+fn read_whole_map<'b, K: Ord, V>(
     r: &mut Reader<'b>,
     what: &str,
-    max_len: usize,
     mut entry: impl FnMut(&mut Reader<'b>) -> Result<(K, V), SerializationError>,
 ) -> Result<Vec<(K, V)>, SerializationError> {
     let error = |why: String| SerializationError::CborDecode(format!("{what}: {why}"));
@@ -648,16 +623,13 @@ fn read_bounded_map<'b, K: Ord, V>(
     match r.read_map_header()? {
         Some(len) => {
             let len = usize::try_from(len).unwrap_or(usize::MAX);
-            out.reserve_exact(bounded_alloc_capacity(len, max_len, r.remaining())?);
+            out.reserve(list_capacity(len, r.remaining())?);
             for _ in 0..len {
                 out.push(entry(r)?);
             }
         }
         None => {
             while r.peek_major()? != Type::Break {
-                if out.len() >= max_len {
-                    return Err(error(format!("more than {max_len} entries")));
-                }
                 out.push(entry(r)?);
             }
             r.expect_break()?;
@@ -714,7 +686,7 @@ type CredentialVoteRow = ((u8, Hash28), HaskellVote);
 fn decode_credential_vote_map(
     r: &mut Reader<'_>,
 ) -> Result<Vec<CredentialVoteRow>, SerializationError> {
-    read_bounded_map(r, "votes by credential", MAX_VOTES, |r| {
+    read_whole_map(r, "votes by credential", |r| {
         Ok((read_credential(r)?, decode_vote(r)?))
     })
 }
@@ -723,7 +695,7 @@ fn decode_credential_vote_map(
 fn decode_pool_vote_map(
     r: &mut Reader<'_>,
 ) -> Result<Vec<(Hash28, HaskellVote)>, SerializationError> {
-    read_bounded_map(r, "votes by pool", MAX_VOTES, |r| {
+    read_whole_map(r, "votes by pool", |r| {
         Ok((read_hash28(r)?, decode_vote(r)?))
     })
 }
@@ -757,10 +729,9 @@ pub fn decode_committee(data: &[u8]) -> Result<(HaskellCommittee, usize), Serial
     // [0] committeeMembers: `Map (Credential ColdCommitteeRole) EpochNo`
     // (`Conway/Governance/Procedures.hs` L611-616, written at L649-654).
     let mut r = Reader::new(&data[off..]);
-    let members: Vec<CommitteeMember> =
-        read_bounded_map(&mut r, "Committee.members", MAX_COMMITTEE_MEMBERS, |r| {
-            Ok((read_credential(r)?, r.read_uint()?))
-        })?;
+    let members: Vec<CommitteeMember> = read_whole_map(&mut r, "Committee.members", |r| {
+        Ok((read_credential(r)?, r.read_uint()?))
+    })?;
     off += r.position();
 
     // [1] committeeThreshold — tag(30) array(2) [uint, uint].  `decode_rational`
@@ -773,11 +744,6 @@ pub fn decode_committee(data: &[u8]) -> Result<(HaskellCommittee, usize), Serial
 }
 
 // ── DRepPulsingState (cgsDRepPulsingState) ──────────────────────────────────
-
-/// Upper bound on entries in any single pulser collection. Mainnet's DRep
-/// distribution and pool distribution are in the low tens of thousands; this is
-/// generous headroom against a tampered snapshot, not a protocol limit.
-const MAX_PULSER_ENTRIES: usize = 4_000_000;
 
 /// Decode `DRepPulsingState`, always the `DRComplete` form:
 ///
@@ -815,11 +781,6 @@ pub fn decode_drep_pulsing_state(
     let (mut map, n) = MapReader::new(&data[off..])?;
     off += n;
     while map.has_next(&data[off..])? {
-        if ps_drep_distr.len() >= MAX_PULSER_ENTRIES {
-            return Err(SerializationError::CborDecode(
-                "psDRepDistr: too many entries".into(),
-            ));
-        }
         let (drep, n) = decode_drep(&data[off..])?;
         off += n;
         let (stake, n) = decode_uint(&data[off..])?;
@@ -832,11 +793,6 @@ pub fn decode_drep_pulsing_state(
     let (mut map, n) = MapReader::new(&data[off..])?;
     off += n;
     while map.has_next(&data[off..])? {
-        if ps_drep_state.len() >= MAX_PULSER_ENTRIES {
-            return Err(SerializationError::CborDecode(
-                "psDRepState: too many entries".into(),
-            ));
-        }
         let (cred, n) = decode_credential(&data[off..])?;
         off += n;
         let (state, n) = decode_drep_state(&data[off..])?;
@@ -849,11 +805,6 @@ pub fn decode_drep_pulsing_state(
     let (mut map, n) = MapReader::new(&data[off..])?;
     off += n;
     while map.has_next(&data[off..])? {
-        if ps_pool_distr.len() >= MAX_PULSER_ENTRIES {
-            return Err(SerializationError::CborDecode(
-                "psPoolDistr: too many entries".into(),
-            ));
-        }
         let (pool, n) = decode_hash28(&data[off..])?;
         off += n;
         let (stake, n) = decode_uint(&data[off..])?;
@@ -881,7 +832,7 @@ pub fn decode_drep_pulsing_state(
     if data[p..].starts_with(&[0xd9, 0x01, 0x02]) {
         p += 3;
     }
-    let (rs_expired, n) = decode_seq(&data[p..], MAX_PROPOSALS, |d| {
+    let (rs_expired, n) = decode_seq(&data[p..], |d| {
         let mut r = crate::decode::reader::Reader::new(d);
         let id = decode_gov_action_id(&mut r)?;
         Ok((id, r.position()))
@@ -918,7 +869,7 @@ pub fn decode_drep_pulsing_state(
 fn decode_gov_action_state_seq(
     data: &[u8],
 ) -> Result<(Vec<HaskellGovActionState>, usize), SerializationError> {
-    decode_seq(data, MAX_PROPOSALS, |d| {
+    decode_seq(data, |d| {
         let mut r = crate::decode::reader::Reader::new(d);
         let gas = decode_gov_action_state(&mut r)?;
         Ok((gas, r.position()))
@@ -965,11 +916,6 @@ fn decode_enact_state(data: &[u8]) -> Result<(HaskellEnactState, usize), Seriali
     let (mut map, n) = MapReader::new(&data[off..])?;
     off += n;
     while map.has_next(&data[off..])? {
-        if withdrawals.len() >= MAX_PULSER_ENTRIES {
-            return Err(SerializationError::CborDecode(
-                "ensWithdrawals: too many entries".into(),
-            ));
-        }
         let (cred, n) = decode_credential(&data[off..])?;
         off += n;
         let (coin, n) = decode_uint(&data[off..])?;
@@ -1200,28 +1146,16 @@ mod proposals_roots_tests {
         }
     }
 
-    /// The same bound holds for a declared count and for entries as they come.
+    /// The number of entries has no limit but the input: a committee can grow with every
+    /// action, and votes with every DRep and pool (#2201).
     #[test]
-    fn a_map_with_more_entries_than_the_bound_is_refused_in_both_forms() {
-        let read = |bytes: &[u8]| {
-            let mut r = Reader::new(bytes);
-            read_bounded_map(&mut r, "test", 30, |r| Ok((r.read_uint()?, r.read_uint()?)))
-                .map(|entries| entries.len())
-        };
-        for form in [definite, indefinite] {
-            let entries: Vec<_> = (0..31).map(|i| [head(0, i), vec![0]].concat()).collect();
-            assert_eq!(read(&form(&entries[..30])).unwrap(), 30);
-            assert!(read(&form(&entries)).is_err());
-        }
-
-        let member = |i| [credential_bytes((0, hash(i))), vec![7]].concat();
-        let members: Vec<_> = (0..=MAX_COMMITTEE_MEMBERS).map(member).collect();
-        for form in [definite, indefinite] {
-            assert_eq!(
-                read_whole(2, &form(&members[1..])),
-                Ok(MAX_COMMITTEE_MEMBERS)
-            );
-            assert!(read_whole(2, &form(&members)).is_err());
+    fn a_map_of_any_length_is_read() {
+        for n in [4096, 4097, 20_000] {
+            for (which, entries) in entries(n).iter().enumerate() {
+                for form in [definite, indefinite] {
+                    assert_eq!(read_whole(which, &form(entries)), Ok(n));
+                }
+            }
         }
     }
 
