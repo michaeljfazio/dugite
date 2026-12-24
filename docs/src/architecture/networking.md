@@ -133,9 +133,11 @@ N2C connections use Unix domain sockets and serve local clients (wallets, CLI to
 
 Supports all 39 Shelley BlockQuery tags (0-38) plus cross-era queries, providing full compatibility with cardano-node. The query protocol uses an acquire/query/release pattern:
 
-1. `MsgAcquire` — Lock the ledger state at the current tip
+1. `MsgAcquire` — Lock the ledger state at the current tip, at the immutable tip, or at another block of the volatile window (the last *k* blocks and the one before them)
 2. `MsgQuery` — Execute queries against the locked state
 3. `MsgRelease` — Release the lock
+
+A point before the window is refused as too old, any other point that is not in it as not on the chain, and the client can acquire again. The immutable tip can be acquired at any time, except after a rollback deeper than the window: until *k* blocks have followed, it is refused as too old, where cardano-node would answer.
 
 A client may have to wait for `MsgAcquired`. The state is built when a client asks for it, and only between two blocks: at an epoch boundary the client waits until the boundary's block is applied, which takes several seconds on mainnet, and during a fork switch until the ledger is on the new chain. A client that has waited 30 seconds for the ledger to arrive at a block is refused: the node closes its connection, and it can connect and try again.
 

@@ -16,9 +16,9 @@
 //! ```
 //!
 //! ## Acquire targets
-//! - `[0, point]` → SpecificPoint
+//! - `[0, point]` → SpecificPoint (a block of the volatile window)
 //! - `[8]` → VolatileTip (always succeeds)
-//! - `[10]` → ImmutableTip (V16+, always succeeds)
+//! - `[10]` → ImmutableTip (V16+)
 //!
 //! ## Query wrapping
 //! BlockQuery results are wrapped in HFC `QueryIfCurrent` success envelope: `[1, result]`.
@@ -43,7 +43,7 @@ pub enum AcquireTarget {
 pub enum AcquireFailure {
     /// The requested point is too old (before the immutable tip).
     PointTooOld,
-    /// The requested point is not on the current chain.
+    /// The requested point is not on the current chain, and not older than the immutable tip.
     PointNotOnChain,
 }
 

@@ -18,22 +18,32 @@
 //! cardano-node changes its chain and ledger together, after the new chain is validated
 //! (`ChainSel.hs`, `switchTo`). It can answer with the old chain while it validates; dugite,
 //! whose ledger is on its way then, lets the client wait.
+//!
+//! A client may ask for an older block of the volatile window as well, or for the immutable
+//! tip, which is the window's oldest state. Its ledger state is rebuilt from the `LedgerSeq`
+//! ([`LedgerSeq::rebuild_before`]) and walked in the same way. It is kept only as long as a
+//! client holds it; whoever acquires the same block meanwhile is given the same state.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use dugite_consensus::era_history::EraHistory;
 use dugite_ledger::ledger_seq::LedgerSeq;
 use dugite_ledger::LedgerState;
+use dugite_network::codec::Point as CodecPoint;
 use dugite_network::protocol::local_state_query::server::{failed_query, refused_query};
+use dugite_network::protocol::local_state_query::{AcquireFailure, AcquireTarget};
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
 use dugite_primitives::time::EpochNo;
+use dugite_storage::SharedChainDb;
 use tokio::sync::{watch, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 use tokio::task::JoinError;
 use tracing::{debug, info, warn};
 
 use super::n2c_query::types::NodeStateSnapshot;
-use super::n2c_query::QueryHandler;
+use super::n2c_query::{chain_point, not_in_window, slot_of, QueryHandler};
 use super::query::QueryConstants;
 use super::serve::{same_block, COHERENCE_WAIT};
 use crate::metrics::NodeMetrics;
@@ -64,11 +74,97 @@ struct Build {
     generation: u64,
 }
 
-/// Gives local clients the state of the node's tip, and builds it when there is none.
+/// The block a client's target is.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Found {
+    /// How many blocks the tip is ahead of it.
+    pub(super) before_tip: usize,
+    pub(super) point: Point,
+}
+
+/// Why a client's target cannot be given.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct NotFound {
+    pub(super) failure: AcquireFailure,
+    /// cardano-node would have it: see [`find`].
+    pub(super) window_restarted: bool,
+}
+
+/// The block that `target` is in `seq`, where `immutable` is the tip of the ImmutableDB.
+///
+/// `openStateRefAtTarget` (ouroboros-consensus 5.5.0.0 `Storage/LedgerDB/V2.hs` L635-665): the
+/// immutable tip is the window's anchor, a point is one of the window's or is refused
+/// ([`not_in_window`]). The window holds the last `k` states and the anchor before them
+/// (`getVolatileLedgerSeq`, L590-599). After a start the anchor can be older than the
+/// ImmutableDB's tip; the window then begins at that tip, as cardano-node's does.
+///
+/// One state is dugite's own: a window restarted at a block that is not immutable
+/// (`Node::reanchor_ledger_seq`, after a rollback below the window or a ledger found apart
+/// from its deltas). cardano-node cannot get there: its LedgerDB never loses the states of
+/// the last `k` blocks, so its immutable tip can always be acquired. Here the immutable
+/// block's state is gone until the window is full again. It is refused as too old, which is
+/// what a client is told that asks for a block before the window; the anchor would be the
+/// state of another block than the client asked for.
+pub(super) fn find(
+    seq: &LedgerSeq,
+    target: &AcquireTarget,
+    immutable: &Point,
+) -> Result<Found, NotFound> {
+    let whole = seq.len();
+    let (oldest, oldest_point) = match seq.find_rollback_n(immutable) {
+        Some(n) => (n, immutable),
+        None => (whole, seq.anchor_point()),
+    };
+    let restarted =
+        oldest == whole && !seq.anchor_was_k_deep() && slot_of(oldest_point) > slot_of(immutable);
+    let found = |before_tip, point: &Point| Found {
+        before_tip,
+        point: point.clone(),
+    };
+    match target {
+        AcquireTarget::VolatileTip => Ok(found(0, &seq.tip_point())),
+        AcquireTarget::ImmutableTip if restarted => Err(NotFound {
+            failure: AcquireFailure::PointTooOld,
+            window_restarted: true,
+        }),
+        AcquireTarget::ImmutableTip => Ok(found(oldest, oldest_point)),
+        AcquireTarget::SpecificPoint(asked) => {
+            let point = chain_point(asked);
+            // Slot 0 with a hash of zeros is another spelling of the origin inside the node,
+            // but as a client's point it is a block that does not exist.
+            let is_a_block = matches!(asked, CodecPoint::Origin) || !point.denotes_origin();
+            match seq.find_rollback_n(&point).filter(|n| *n <= oldest) {
+                Some(n) if is_a_block => Ok(found(n, &point)),
+                _ => {
+                    let failure = not_in_window(asked, oldest_point);
+                    Err(NotFound {
+                        window_restarted: restarted
+                            && failure == AcquireFailure::PointTooOld
+                            && slot_of(&point) >= slot_of(immutable),
+                        failure,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// A state that a client may still hold.
+struct Given {
+    /// [`LocalStates::generation`] when its ledger was copied.
+    generation: u64,
+    point: Point,
+    state: Weak<NodeStateSnapshot>,
+}
+
+/// Gives local clients the state of a block of the volatile window, mostly the node's tip, and
+/// builds it when there is none.
 pub(crate) struct LocalStates {
     ledger: Arc<RwLock<LedgerState>>,
     ledger_seq: Arc<RwLock<LedgerSeq>>,
     era_history: Arc<RwLock<EraHistory>>,
+    /// Asked for the immutable tip.
+    chain_db: Arc<SharedChainDb>,
     /// Holds the last state; it changes only as a whole, to a finished one.
     handler: Arc<RwLock<QueryHandler>>,
     constants: QueryConstants,
@@ -84,6 +180,10 @@ pub(crate) struct LocalStates {
     epoch: AtomicU64,
     /// Held while a state is built, so that the clients that ask meanwhile wait for that one.
     last_build: Arc<Mutex<Option<Build>>>,
+    /// The states given out, for the next client that acquires the same block.
+    given: std::sync::Mutex<Vec<Given>>,
+    /// Whether the refusal for a restarted window ([`find`]) has been logged.
+    said_restarted: AtomicBool,
     /// Runs in each build, between the copy of the ledger and the walk.
     #[cfg(test)]
     pub(crate) before_walk: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -95,6 +195,7 @@ impl LocalStates {
         ledger: Arc<RwLock<LedgerState>>,
         ledger_seq: Arc<RwLock<LedgerSeq>>,
         era_history: Arc<RwLock<EraHistory>>,
+        chain_db: Arc<SharedChainDb>,
         handler: Arc<RwLock<QueryHandler>>,
         constants: QueryConstants,
         at_tip: Arc<AtomicBool>,
@@ -106,6 +207,7 @@ impl LocalStates {
             ledger,
             ledger_seq,
             era_history,
+            chain_db,
             handler,
             constants,
             at_tip,
@@ -115,6 +217,8 @@ impl LocalStates {
             generation: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             last_build: Arc::default(),
+            given: Default::default(),
+            said_restarted: AtomicBool::new(false),
             #[cfg(test)]
             before_walk: std::sync::Mutex::new(None),
         }
@@ -150,6 +254,75 @@ impl LocalStates {
         }
     }
 
+    /// The state of `target`, or why there is none.
+    ///
+    /// The outer `Err` as [`Self::current`]'s, and also while the deltas of the window do not
+    /// chain ([`LedgerSeq::is_incoherent`]): blocks are missing between them then.
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        target: &AcquireTarget,
+    ) -> Result<Result<Arc<NodeStateSnapshot>, AcquireFailure>, String> {
+        if *target == AcquireTarget::VolatileTip {
+            return Ok(Ok(self.current().await?.shared_state()));
+        }
+        let started = Instant::now();
+        let last = Arc::clone(&self.last_build).lock_owned().await;
+        // Before the ledger is locked. A tip that moves on meanwhile does so because the
+        // window is full, and `find` does not ask for it then.
+        let immutable = self.chain_db.read().await.get_immutable_tip_point();
+        let immutable = immutable.unwrap_or(Point::Origin);
+        let ledger = self.ledger_at_one_block(started, true).await?;
+        // The ledger's lock keeps the window at the ledger's tip.
+        let seq = Arc::clone(&self.ledger_seq).read_owned().await;
+        let found = match find(&seq, target, &immutable) {
+            Ok(found) => found,
+            Err(not) => {
+                if not.window_restarted && !self.said_restarted.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        ?target,
+                        window_start = %seq.anchor_point(),
+                        immutable_tip = %immutable,
+                        "Local state query: refusing a block as too old that is not: the \
+                         ledger's window was started anew at a later block. It can be \
+                         acquired again when the window is full. Not logged again"
+                    );
+                }
+                return Ok(Err(not.failure));
+            }
+        };
+        if found.before_tip == 0 {
+            drop(seq);
+            return Ok(Ok(self.of_the_tip(ledger, last).await?.shared_state()));
+        }
+        if let Some(state) = self.given(&found.point) {
+            return Ok(Ok(state));
+        }
+        self.build_older(ledger, seq, found.before_tip, last)
+            .await
+            .map(Ok)
+            .map_err(|e| failed_query(format!("the ledger state was not built: {e}")))
+    }
+
+    /// The state of the block `point`, if a client holds it.
+    fn given(&self, point: &Point) -> Option<Arc<NodeStateSnapshot>> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given
+            .iter()
+            .filter(|g| g.generation == generation && same_block(&g.point, point))
+            .find_map(|g| g.state.upgrade())
+    }
+
+    fn remember(&self, generation: u64, state: &Arc<NodeStateSnapshot>) {
+        let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
+        given.retain(|g| g.state.strong_count() > 0);
+        given.push(Given {
+            generation,
+            point: state.tip.point.clone(),
+            state: Arc::downgrade(state),
+        });
+    }
+
     /// A query handler with the state of the node's tip (see [`max_age`] for catch-up).
     ///
     /// `Err` when the ledger was not at one block of the node's chain for
@@ -174,7 +347,16 @@ impl LocalStates {
                 return Ok(cached);
             }
         }
-        let ledger = self.ledger_at_one_block(started).await?;
+        let ledger = self.ledger_at_one_block(started, false).await?;
+        self.of_the_tip(ledger, last).await
+    }
+
+    /// The last state if it is that of the ledger's tip, or a new one.
+    async fn of_the_tip(
+        self: &Arc<Self>,
+        ledger: OwnedRwLockReadGuard<LedgerState>,
+        last: OwnedMutexGuard<Option<Build>>,
+    ) -> Result<QueryHandler, String> {
         if let Some(build) = *last {
             let cached = self.handler.read().await.detached();
             if build.generation == self.generation.load(Ordering::SeqCst)
@@ -214,9 +396,13 @@ impl LocalStates {
     /// On a node that halts the ledger may stay between two blocks of the chain for good, so
     /// the client is refused at once. A switch that halts does so before it clears the flag:
     /// hence the order of the two looks.
+    ///
+    /// With `window`, the deltas of the `LedgerSeq` must chain as well: an older state is
+    /// rebuilt from them. The next re-anchor ends a time where they do not.
     async fn ledger_at_one_block(
         &self,
         started: Instant,
+        window: bool,
     ) -> Result<OwnedRwLockReadGuard<LedgerState>, String> {
         let mut said = false;
         loop {
@@ -227,9 +413,11 @@ impl LocalStates {
                     "no state to acquire: the node is stopping".to_string(),
                 ));
             }
-            if !switching
-                && same_block(&ledger.tip.point, &self.ledger_seq.read().await.tip_point())
-            {
+            let at_one_block = !switching && {
+                let seq = self.ledger_seq.read().await;
+                same_block(&ledger.tip.point, &seq.tip_point()) && !(window && seq.is_incoherent())
+            };
+            if at_one_block {
                 if said {
                     info!(
                         waited_ms = started.elapsed().as_millis() as u64,
@@ -290,12 +478,7 @@ impl LocalStates {
             let copied_in = locked.elapsed();
 
             #[cfg(test)]
-            {
-                let hook = states.before_walk.lock().unwrap().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+            states.run_before_walk();
 
             let state = states.constants.state_of(&copy, utxo_count, &eras);
             // While the copy lives, the ledger copies what it changes and shares with it.
@@ -314,22 +497,83 @@ impl LocalStates {
                 at: Instant::now(),
                 generation,
             });
-            let built_in = locked.elapsed();
-            let metrics = &states.metrics;
-            metrics.query_state_locked.record(copied_in);
-            metrics.query_state_build.record(built_in);
-            metrics
-                .query_state_builds_total
-                .fetch_add(1, Ordering::Relaxed);
-            debug!(
-                tip = %handler.state().tip,
-                locked_ms = copied_in.as_millis() as u64,
-                total_ms = built_in.as_millis() as u64,
-                "Local state query: state built"
-            );
+            let state = handler.shared_state();
+            states.remember(generation, &state);
+            states.count_build(&state, copied_in, locked.elapsed());
             handler
         })
         .await
+    }
+
+    /// Build the state of the block `before_tip` blocks before the tip, as [`Self::build`]
+    /// does the tip's: copy what it is made from, release the ledger, and make it on a blocking
+    /// thread. `last` is only held, so that one state is built at a time. The last state stays
+    /// the tip's.
+    async fn build_older(
+        self: &Arc<Self>,
+        ledger: OwnedRwLockReadGuard<LedgerState>,
+        seq: OwnedRwLockReadGuard<LedgerSeq>,
+        before_tip: usize,
+        last: OwnedMutexGuard<Option<Build>>,
+    ) -> Result<Arc<NodeStateSnapshot>, JoinError> {
+        let states = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _one_at_a_time = last;
+            let locked = Instant::now();
+            // All of one moment, as in `build`.
+            let generation = states.generation.load(Ordering::SeqCst);
+            let (mut spent, mut created) = (0, 0);
+            for delta in seq.deltas().iter().rev().take(before_tip) {
+                spent += delta.utxo_diff.deletes.len();
+                created += delta.utxo_diff.inserts.len();
+            }
+            let utxo_count = (ledger.utxo.utxo_set.len() + spent).saturating_sub(created);
+            let eras = states.era_history.blocking_read().clone();
+            let rebuild = seq.rebuild_before(before_tip);
+            drop(seq);
+            drop(ledger);
+            let copied_in = locked.elapsed();
+
+            #[cfg(test)]
+            states.run_before_walk();
+
+            let copy = rebuild.build();
+            // A ledger without a block is in no era: its history is the one a chain begins
+            // with (`reconcile_era_history`).
+            let eras = eras.up_to(if copy.tip.point.denotes_origin() {
+                Era::Byron
+            } else {
+                copy.era
+            });
+            let state = Arc::new(states.constants.state_of(&copy, utxo_count, &eras));
+            drop(copy);
+            states.remember(generation, &state);
+            states.count_build(&state, copied_in, locked.elapsed());
+            state
+        })
+        .await
+    }
+
+    fn count_build(&self, state: &NodeStateSnapshot, copied_in: Duration, built_in: Duration) {
+        self.metrics.query_state_locked.record(copied_in);
+        self.metrics.query_state_build.record(built_in);
+        self.metrics
+            .query_state_builds_total
+            .fetch_add(1, Ordering::Relaxed);
+        debug!(
+            tip = %state.tip,
+            locked_ms = copied_in.as_millis() as u64,
+            total_ms = built_in.as_millis() as u64,
+            "Local state query: state built"
+        );
+    }
+
+    #[cfg(test)]
+    fn run_before_walk(&self) {
+        let hook = self.before_walk.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 

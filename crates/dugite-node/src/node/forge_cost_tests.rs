@@ -360,6 +360,19 @@ const KINDS: [Kind; 11] = [
     ("largest DRep + payments", largest_drep_leaves_then_payments),
 ];
 
+/// The bytes the process has allocated and not freed.
+fn heap_in_use() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a null zone means all zones, and `stats` is a valid place to write to.
+        unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+        Some(stats.size_in_use)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 fn median(mut v: Vec<Duration>) -> f64 {
     v.sort();
     v[v.len() / 2].as_secs_f64() * 1000.0
@@ -436,25 +449,15 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
 /// Per block of the window: this many outputs created and spent, a full mainnet block's order.
 const BLOCK_OUTPUTS: u32 = 600;
 
-/// What a slot battle pays for the state before the newest block: with a new checkpoint, an
-/// interval after the last one, and at the bound of `LedgerSeq::state_before_newest`. Then what
-/// that bound keeps out of the forge: a whole window without a checkpoint. A rollback right after
-/// catching up, and the first checkpoint after it, still pay that.
-#[test]
-#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
-fn parent_state_cost_on_a_mainnet_sized_ledger() {
+/// `blocks` blocks on `ls`, which is at a slot before `slot`.
+fn window_of(
+    ls: &LedgerState,
+    slot: u64,
+    blocks: u32,
+    catch_up: bool,
+) -> dugite_ledger::ledger_seq::LedgerSeq {
     use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
-    use dugite_ledger::state::ledger_view::ParentState;
     use dugite_primitives::time::BlockNo;
-    let mut ls = mainnet_sized_ledger();
-    let slot = with_tip_in_epoch_4(&mut ls);
-    // The per-account maps that are not persistent, so that every rebuild copies them.
-    let accounts: Vec<_> = ls.certs.reward_accounts.keys().copied().collect();
-    assert_eq!(accounts.len(), ACCOUNTS as usize);
-    let stake = &mut ls.certs.stake_distribution.stake_map;
-    stake.extend(accounts.iter().map(|a| (*a, Lovelace(REWARD))));
-    let scripts = accounts.iter().take(accounts.len() / 10).copied();
-    ls.certs.script_stake_credentials.extend(scripts);
     let staked = |block: u32, i: u32| {
         // Staked, so that it moves the stake of an account.
         let address = Address::Base(BaseAddress {
@@ -471,30 +474,51 @@ fn parent_state_cost_on_a_mainnet_sized_ledger() {
         };
         (input, output(address, Value::lovelace(FUND)))
     };
+    let mut seq = LedgerSeq::with_defaults(ls.clone_without_utxos(), 2160);
+    seq.set_catchup_mode(catch_up);
+    for block in 0..blocks {
+        let mut hash = [0xB0; 32];
+        hash[..4].copy_from_slice(&block.to_be_bytes());
+        let mut delta = LedgerDelta::new(
+            SlotNo(slot + u64::from(block)),
+            Hash32::from_bytes(hash),
+            BlockNo(u64::from(block)),
+        );
+        let created = (0..BLOCK_OUTPUTS).map(|i| staked(block, i));
+        delta.utxo_diff.inserts = created.collect();
+        if let Some(previous) = block.checked_sub(1) {
+            let spent = (0..BLOCK_OUTPUTS).map(|i| staked(previous, i));
+            delta.utxo_diff.deletes = spent.collect();
+        }
+        seq.push(delta);
+    }
+    seq
+}
+
+/// What a slot battle pays for the state before the newest block: with a new checkpoint, an
+/// interval after the last one, and at the bound of `LedgerSeq::state_before_newest`. Then what
+/// that bound keeps out of the forge: a whole window without a checkpoint. A rollback right after
+/// catching up, and the first checkpoint after it, still pay that.
+#[test]
+#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
+fn parent_state_cost_on_a_mainnet_sized_ledger() {
+    use dugite_ledger::state::ledger_view::ParentState;
+    let mut ls = mainnet_sized_ledger();
+    let slot = with_tip_in_epoch_4(&mut ls);
+    // The per-account maps that are not persistent, so that every rebuild copies them.
+    let accounts: Vec<_> = ls.certs.reward_accounts.keys().copied().collect();
+    assert_eq!(accounts.len(), ACCOUNTS as usize);
+    let stake = &mut ls.certs.stake_distribution.stake_map;
+    stake.extend(accounts.iter().map(|a| (*a, Lovelace(REWARD))));
+    let scripts = accounts.iter().take(accounts.len() / 10).copied();
+    ls.certs.script_stake_credentials.extend(scripts);
     for (name, blocks, catch_up) in [
         ("1 delta", 2u32, false),
         ("99 deltas", 100, true),
         ("300 deltas", 301, true),
         ("2159 deltas, refused by the forge", 2160, true),
     ] {
-        let mut seq = LedgerSeq::with_defaults(ls.clone_without_utxos(), 2160);
-        seq.set_catchup_mode(catch_up);
-        for block in 0..blocks {
-            let mut hash = [0xB0; 32];
-            hash[..4].copy_from_slice(&block.to_be_bytes());
-            let mut delta = LedgerDelta::new(
-                SlotNo(slot + u64::from(block)),
-                Hash32::from_bytes(hash),
-                BlockNo(u64::from(block)),
-            );
-            let created = (0..BLOCK_OUTPUTS).map(|i| staked(block, i));
-            delta.utxo_diff.inserts = created.collect();
-            if let Some(previous) = block.checked_sub(1) {
-                let spent = (0..BLOCK_OUTPUTS).map(|i| staked(previous, i));
-                delta.utxo_diff.deletes = spent.collect();
-            }
-            seq.push(delta);
-        }
+        let seq = window_of(&ls, slot, blocks, catch_up);
         let times = (0..5).map(|_| {
             let start = Instant::now();
             let (elapsed, tip) = if blocks == 2160 {
@@ -526,6 +550,9 @@ fn parent_state_cost_on_a_mainnet_sized_ledger() {
 /// way. There the first query for `nesRu` computes the reward update, which the build leaves
 /// out. And with 1.4 M and 4 M credentials that hold stake (`stake_map` is copied whole, and
 /// has entries for credentials that are not registered).
+///
+/// First an older block of a full window: its oldest state, one far from every checkpoint, and
+/// the one before the tip; and the memory of one state and of four different ones.
 #[test]
 #[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
 fn acquire_cost_on_a_mainnet_sized_ledger() {
@@ -537,7 +564,7 @@ fn acquire_cost_on_a_mainnet_sized_ledger() {
 
     const K: u64 = 2160;
     let mut ls = mainnet_sized_ledger();
-    with_tip_in_epoch_4(&mut ls);
+    let slot = with_tip_in_epoch_4(&mut ls);
     let delegations: HashMap<Hash32, Hash28> =
         ls.certs.delegations.iter().map(|(c, p)| (*c, *p)).collect();
     let stake: HashMap<Hash32, Lovelace> =
@@ -604,6 +631,55 @@ fn acquire_cost_on_a_mainnet_sized_ledger() {
     let eras = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
     let holders = &mut ls.certs.stake_distribution.stake_map;
     holders.extend(accounts.iter().map(|a| (*a, Lovelace(FUND))));
+    let seq = window_of(&ls, slot, K as u32, false);
+    for (name, before_tip) in [
+        ("the oldest", K as usize),
+        ("400 blocks back", 400),
+        ("1 block back", 1),
+    ] {
+        let [mut locked, mut replay, mut walk] = [(); 3].map(|()| Vec::new());
+        for _ in 0..5 {
+            let start = Instant::now();
+            let rebuild = seq.rebuild_before(before_tip);
+            locked.push(start.elapsed());
+            let start = Instant::now();
+            let copy = rebuild.build();
+            replay.push(start.elapsed());
+            let start = Instant::now();
+            std::hint::black_box(constants.state_of(&copy, 0, &eras));
+            walk.push(start.elapsed());
+        }
+        println!(
+            "COST acquire, {name}: under the ledger lock {:.1} ms; replay {:.1} ms; walk {:.1} ms",
+            median(locked),
+            median(replay),
+            median(walk)
+        );
+    }
+
+    // What a held state costs in memory: the first, and four of different blocks, which share
+    // nothing with each other.
+    let mut held = Vec::new();
+    let empty = heap_in_use();
+    for before_tip in [0, 1, 400, K as usize] {
+        let start = Instant::now();
+        let copy = seq.rebuild_before(before_tip).build();
+        held.push(constants.state_of(&copy, 0, &eras));
+        drop(copy);
+        println!(
+            "COST acquire, {} held: built in {:.1} ms; heap {}",
+            held.len(),
+            start.elapsed().as_secs_f64() * 1e3,
+            match (empty, heap_in_use()) {
+                (Some(empty), Some(now)) =>
+                    format!("+{} MB", now.saturating_sub(empty) / 1_000_000),
+                _ => "not measured on this system".to_string(),
+            }
+        );
+    }
+    drop(held);
+    drop(seq);
+
     for total in [ACCOUNTS, 4_000_000] {
         let more = ACCOUNTS..total;
         let holders = &mut ls.certs.stake_distribution.stake_map;

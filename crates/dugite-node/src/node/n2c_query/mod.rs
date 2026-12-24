@@ -21,7 +21,6 @@ pub mod types;
 mod utxo;
 
 use dugite_primitives::block::Point;
-use dugite_storage::SharedChainDb;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::debug;
@@ -57,12 +56,6 @@ pub struct QueryHandler {
     /// reflects the running configuration (PV11 by default, PV12 when
     /// `experimental_hard_forks_enabled` is set) rather than a stale constant.
     max_major_prot_ver: u32,
-    /// ChainDB reference for `validate_acquire` point-on-chain checks (C1).
-    ///
-    /// When `None` (tests that don't wire up storage), `VolatileTip` and
-    /// `ImmutableTip` always succeed and `SpecificPoint` always fails with
-    /// `PointNotOnChain` — the safest default.
-    chain_db: Option<Arc<SharedChainDb>>,
     /// A permit for each query that may run at the same time, shared by every handler
     /// made from this one. See [`Self::set_max_running_queries`].
     running: Arc<tokio::sync::Semaphore>,
@@ -87,7 +80,6 @@ impl QueryHandler {
             state: Arc::new(NodeStateSnapshot::default()),
             utxo_provider: None,
             max_major_prot_ver,
-            chain_db: None,
             running: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_RUNNING_QUERIES)),
             abandoned: Arc::new(AtomicBool::new(false)),
             pieces: None,
@@ -136,14 +128,6 @@ impl QueryHandler {
         self
     }
 
-    /// Wire up the ChainDB reference for `validate_acquire` (C1 fix).
-    ///
-    /// Must be called before the handler is exposed to N2C clients. Without
-    /// this, `SpecificPoint` acquires always fail with `PointNotOnChain`.
-    pub fn set_chain_db(&mut self, chain_db: Arc<SharedChainDb>) {
-        self.chain_db = Some(chain_db);
-    }
-
     /// Returns the configured max major protocol version. Exposed for tests.
     #[allow(dead_code)]
     pub fn max_major_prot_ver(&self) -> u32 {
@@ -184,21 +168,19 @@ impl QueryHandler {
             state: pinned_state,
             utxo_provider: self.utxo_provider.clone(),
             max_major_prot_ver: self.max_major_prot_ver,
-            chain_db: self.chain_db.clone(),
             running: Arc::clone(&self.running),
             abandoned: Arc::clone(&self.abandoned),
             pieces: self.pieces.clone(),
         }
     }
 
-    /// A handler of the caller's own that shares this one's provider and chain database
-    /// and has its current state: a few `Arc` clones. For a caller that holds this
-    /// handler behind a lock and must not keep the lock while a query runs.
+    /// A handler of the caller's own that shares this one's provider and has its current
+    /// state: a few `Arc` clones. For a caller that holds this handler behind a lock and must
+    /// not keep the lock while a query runs.
     pub(crate) fn detached(&self) -> QueryHandler {
         self.with_pinned_state(Arc::clone(&self.state))
     }
 
-    #[cfg(test)]
     pub(crate) fn shared_state(&self) -> Arc<NodeStateSnapshot> {
         Arc::clone(&self.state)
     }
@@ -840,6 +822,49 @@ fn validate_shelley_query(
     }
 }
 
+/// A client's point as the node writes it.
+pub(crate) fn chain_point(point: &dugite_network::codec::Point) -> dugite_primitives::block::Point {
+    use dugite_network::codec::Point as CodecPoint;
+    use dugite_primitives::block::Point;
+    match point {
+        CodecPoint::Origin => Point::Origin,
+        CodecPoint::Specific(slot, hash) => Point::Specific(
+            dugite_primitives::time::SlotNo(*slot),
+            dugite_primitives::hash::Hash32::from_bytes(*hash),
+        ),
+    }
+}
+
+/// `pointSlot`: the origin is before every slot.
+pub(crate) fn slot_of(point: &dugite_primitives::block::Point) -> Option<u64> {
+    if point.denotes_origin() {
+        return None;
+    }
+    point.slot().map(|slot| slot.0)
+}
+
+/// Why a point that is none of a window's states cannot be acquired: too old if its slot is
+/// before that of the window's `oldest` state, and otherwise not on the chain, whatever the
+/// databases hold (ouroboros-consensus 5.5.0.0 `Storage/LedgerDB/V2.hs` L655-660). So another
+/// block in the oldest state's own slot is not on the chain, and a block of the ImmutableDB is
+/// too old.
+pub(crate) fn not_in_window(
+    asked: &dugite_network::codec::Point,
+    oldest: &dugite_primitives::block::Point,
+) -> dugite_network::protocol::local_state_query::AcquireFailure {
+    use dugite_network::codec::Point as CodecPoint;
+    use dugite_network::protocol::local_state_query::AcquireFailure;
+    let slot = match asked {
+        CodecPoint::Origin => None,
+        CodecPoint::Specific(slot, _) => Some(*slot),
+    };
+    if slot < slot_of(oldest) {
+        AcquireFailure::PointTooOld
+    } else {
+        AcquireFailure::PointNotOnChain
+    }
+}
+
 impl dugite_network::QueryHandler for QueryHandler {
     /// Pinned ledger-state snapshot for a single MsgAcquire..MsgRelease session
     /// (issue #867): `acquire()` resolves the target to one of these ONCE, and
@@ -853,79 +878,24 @@ impl dugite_network::QueryHandler for QueryHandler {
         target: &dugite_network::protocol::local_state_query::AcquireTarget,
     ) -> Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure> {
         use dugite_network::codec::Point as CodecPoint;
-        use dugite_network::protocol::local_state_query::{AcquireFailure, AcquireTarget};
+        use dugite_network::protocol::local_state_query::AcquireTarget;
 
+        // The one state of this handler is all its window: the tip, and the immutable tip.
+        // The node's clients acquire from the ledger's (`LocalStates::acquire`).
+        let tip = &self.state.tip.point;
         match target {
-            // VolatileTip and ImmutableTip always refer to the CURRENT chain
-            // tip — pin the current state snapshot (a cheap Arc clone).
             AcquireTarget::VolatileTip | AcquireTarget::ImmutableTip => Ok(Arc::clone(&self.state)),
-
-            // SpecificPoint: the client has requested a point. There is no
-            // machinery to rewind ledger state to an arbitrary past point
-            // (only destructive rollbacks), so the only point we can honestly
-            // materialise a snapshot for is the CURRENT tip. If the requested
-            // point equals the current tip, pin the current state. Otherwise:
-            // mirror Haskell `ouroboros-consensus` by checking whether the
-            // point exists anywhere on our chain (VolatileDB/ImmutableDB) to
-            // choose the right failure — `PointTooOld` (it exists, but we
-            // cannot rewind to it) vs `PointNotOnChain` (it never existed on
-            // our chain at all).
-            AcquireTarget::SpecificPoint(point) => match point {
-                CodecPoint::Origin => {
-                    if matches!(
-                        self.state.tip.point,
-                        dugite_primitives::block::Point::Origin
-                    ) {
-                        Ok(Arc::clone(&self.state))
-                    } else {
-                        debug!(
-                            "acquire: SpecificPoint(Origin) requested but current tip has \
-                             moved past genesis — cannot materialise a non-tip snapshot"
-                        );
-                        Err(AcquireFailure::PointTooOld)
-                    }
+            AcquireTarget::SpecificPoint(point) => {
+                let is_the_tip = match point {
+                    CodecPoint::Origin => tip.denotes_origin(),
+                    CodecPoint::Specific(..) => !tip.denotes_origin() && chain_point(point) == *tip,
+                };
+                if is_the_tip {
+                    Ok(Arc::clone(&self.state))
+                } else {
+                    Err(not_in_window(point, tip))
                 }
-                CodecPoint::Specific(slot, hash_arr) => {
-                    let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash_arr);
-                    let matches_current_tip = matches!(
-                        &self.state.tip.point,
-                        dugite_primitives::block::Point::Specific(tip_slot, tip_hash)
-                            if tip_slot.0 == *slot && tip_hash == &block_hash
-                    );
-                    if matches_current_tip {
-                        return Ok(Arc::clone(&self.state));
-                    }
-
-                    match &self.chain_db {
-                        None => {
-                            // No ChainDB wired (tests without storage) — refuse specific-point
-                            // acquires defensively rather than silently accepting a fabricated point.
-                            debug!("acquire: no chain_db wired, refusing SpecificPoint");
-                            Err(AcquireFailure::PointNotOnChain)
-                        }
-                        Some(chain_db) => {
-                            let on_chain = tokio::task::block_in_place(|| {
-                                let db = chain_db.blocking_read();
-                                db.has_block(&block_hash)
-                            });
-                            if on_chain {
-                                debug!(
-                                    hash = hex::encode(hash_arr),
-                                    "acquire: SpecificPoint is on chain but not the current tip \
-                                     — cannot materialise a historical snapshot (PointTooOld)"
-                                );
-                                Err(AcquireFailure::PointTooOld)
-                            } else {
-                                debug!(
-                                    hash = hex::encode(hash_arr),
-                                    "acquire: SpecificPoint not on chain — refusing"
-                                );
-                                Err(AcquireFailure::PointNotOnChain)
-                            }
-                        }
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -2088,33 +2058,33 @@ mod tests {
     use dugite_network::codec::Point as CodecPoint;
     use dugite_network::protocol::local_state_query::{AcquireFailure, AcquireTarget};
 
-    /// C1: VolatileTip and ImmutableTip always succeed regardless of chain_db.
+    /// C1: VolatileTip and ImmutableTip always succeed.
     #[test]
     fn c1_volatile_tip_always_succeeds() {
         use dugite_network::QueryHandler as _;
-        let handler = super::QueryHandler::new(11); // no chain_db
+        let handler = super::QueryHandler::new(11);
         assert!(handler.acquire(&AcquireTarget::VolatileTip).is_ok());
     }
 
     #[test]
     fn c1_immutable_tip_always_succeeds() {
         use dugite_network::QueryHandler as _;
-        let handler = super::QueryHandler::new(11); // no chain_db
+        let handler = super::QueryHandler::new(11);
         assert!(handler.acquire(&AcquireTarget::ImmutableTip).is_ok());
     }
 
-    /// C1: SpecificPoint with no chain_db must return PointNotOnChain (defensive default).
+    /// A block after the only state there is, the origin's, is not on the chain.
     #[test]
-    fn c1_specific_point_no_chain_db_returns_not_on_chain() {
+    fn c1_specific_point_after_the_tip_is_not_on_chain() {
         use dugite_network::QueryHandler as _;
-        let handler = super::QueryHandler::new(11); // no chain_db
+        let handler = super::QueryHandler::new(11);
         let point = AcquireTarget::SpecificPoint(CodecPoint::Specific(1000, [0xAA; 32]));
         assert!(
             matches!(
                 handler.acquire(&point),
                 Err(AcquireFailure::PointNotOnChain)
             ),
-            "SpecificPoint with no chain_db must refuse (defensive default)"
+            "a point after the tip"
         );
     }
 
@@ -2122,7 +2092,7 @@ mod tests {
     #[test]
     fn c1_origin_point_valid_at_genesis() {
         use dugite_network::QueryHandler as _;
-        let handler = super::QueryHandler::new(11); // no chain_db, default state == Origin tip
+        let handler = super::QueryHandler::new(11); // default state == Origin tip
         let point = AcquireTarget::SpecificPoint(CodecPoint::Origin);
         assert!(
             handler.acquire(&point).is_ok(),
@@ -2131,8 +2101,7 @@ mod tests {
     }
 
     /// #867: Origin point is REJECTED (PointTooOld) once the chain has moved
-    /// past genesis, because there is no machinery to rewind ledger state
-    /// back to Origin — we can only materialise a snapshot of the CURRENT tip.
+    /// past genesis and the origin's state is not in the window any more.
     #[test]
     fn issue_867_origin_point_too_old_once_tip_advances() {
         use dugite_network::QueryHandler as _;
@@ -2171,29 +2140,11 @@ mod tests {
         );
     }
 
-    /// #867: a SpecificPoint that IS on our chain (VolatileDB/ImmutableDB) but
-    /// is NOT the current tip must return `PointTooOld` — we have no way to
-    /// rewind ledger state to serve that historical snapshot.
+    /// A point that is none of the handler's states is judged by its slot alone.
     #[test]
-    fn issue_867_specific_point_on_chain_but_not_tip_returns_point_too_old() {
+    fn a_point_outside_the_window_is_judged_by_its_slot() {
         use dugite_network::QueryHandler as _;
-
-        let tmp_dir = tempfile::tempdir().expect("tempdir");
-        let mut chain_db = dugite_storage::ChainDB::open(tmp_dir.path()).expect("open chain_db");
-        let old_hash = Hash32::from_bytes([0x11; 32]);
-        chain_db
-            .add_block(
-                old_hash,
-                SlotNo(50),
-                BlockNo(1),
-                Hash32::from_bytes([0u8; 32]),
-                vec![0xAAu8; 4],
-            )
-            .expect("add_block");
-
         let mut handler = super::QueryHandler::new(11);
-        // Advance the handler's current tip PAST that block, so the point is
-        // on-chain but no longer the tip.
         handler.update_state(NodeStateSnapshot {
             tip: Tip {
                 point: Point::Specific(SlotNo(999), Hash32::from_bytes([0x22; 32])),
@@ -2201,14 +2152,15 @@ mod tests {
             },
             ..Default::default()
         });
-        handler.set_chain_db(Arc::new(dugite_storage::SharedChainDb::new(chain_db)));
-
-        let point = AcquireTarget::SpecificPoint(CodecPoint::Specific(50, old_hash.0));
-        let result = handler.acquire(&point);
-        assert!(
-            matches!(result, Err(AcquireFailure::PointTooOld)),
-            "on-chain point that is not the current tip must return PointTooOld, got {result:?}"
-        );
+        for (slot, failure) in [
+            (0, AcquireFailure::PointTooOld),
+            (998, AcquireFailure::PointTooOld),
+            (999, AcquireFailure::PointNotOnChain),
+            (1000, AcquireFailure::PointNotOnChain),
+        ] {
+            let point = AcquireTarget::SpecificPoint(CodecPoint::Specific(slot, [0; 32]));
+            assert_eq!(handler.acquire(&point).err(), Some(failure), "slot {slot}");
+        }
     }
 
     /// #867: torn-read regression at the node QueryHandler level. Two queries
