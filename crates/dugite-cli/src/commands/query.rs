@@ -4793,6 +4793,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reply_with_more_behind_it_is_refused() {
+        let read = |raw: &[u8]| ledger_json::whole(minicbor::Decoder::new(raw), |d| Ok(d.u8()?));
+        assert_eq!(read(&[0x05]).unwrap(), 5);
+        let error = read(&[0x05, 0x00]).unwrap_err().to_string();
+        assert_eq!(error, "the reply goes on after its end");
+    }
+
     // ── parse_drep_state ─────────────────────────────────────────────────────
 
     #[test]
