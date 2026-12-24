@@ -404,11 +404,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::ReferenceInputsNotDisjointFromInputs { inputs } => {
             let parsed: Vec<([u8; 32], u32)> =
                 inputs.iter().filter_map(|s| parse_tx_input(s)).collect();
-            if parsed.is_empty() {
-                {
-                    tracing::debug!(err = ?err, "LocalTxSubmission: partial encode fallback");
-                    encode_mempool_fallback(enc, "transaction validation failed");
-                }
+            if parsed.len() != inputs.len() || parsed.is_empty() {
+                partial_fallback(enc, err);
             } else {
                 encode_utxo_failure(enc, 0, |enc| {
                     // ConwayUtxosPredFailure: [1, CollectErrors-payload]
@@ -423,13 +420,14 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                     //   = [15, NonEmpty TxIn]
                     enc.array(2).expect("infallible");
                     enc.u8(15).expect("infallible");
-                    // NonEmpty TxIn encoded as definite-length CBOR list of [hash, ix].
-                    enc.array(parsed.len() as u64).expect("infallible");
+                    // `NonEmpty TxIn`: a list of [hash, ix], indefinite above 23.
+                    list_open(enc, parsed.len());
                     for (hash, ix) in &parsed {
                         enc.array(2).expect("infallible");
                         enc.bytes(hash).expect("infallible");
                         enc.u32(*ix).expect("infallible");
                     }
+                    list_close(enc, parsed.len());
                 });
             }
         }
@@ -827,84 +825,40 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
 
         // Tag 0: GovActionsDoNotExist
         TxValidationError::GovActionsDoNotExist { action_ids } => {
-            encode_gov_failure(enc, 0, |enc| {
-                let parsed: Vec<([u8; 32], u32)> = action_ids
-                    .iter()
-                    .filter_map(|s| parse_tx_input(s))
-                    .collect();
-                // `NonEmpty GovActionId`: a list in the order given (duplicates kept),
-                // indefinite above 23 members.
-                list_open(enc, parsed.len());
-                for (hash, idx) in &parsed {
-                    enc.array(2).expect("infallible");
-                    enc.bytes(hash).expect("infallible");
-                    enc.u32(*idx).expect("infallible");
-                }
-                list_close(enc, parsed.len());
-            });
+            let parsed: Vec<([u8; 32], u32)> = action_ids
+                .iter()
+                .filter_map(|s| parse_tx_input(s))
+                .collect();
+            if parsed.len() != action_ids.len() || parsed.is_empty() {
+                partial_fallback(enc, err);
+            } else {
+                encode_gov_failure(enc, 0, |enc| {
+                    // `NonEmpty GovActionId`: a list in the order given (duplicates kept),
+                    // indefinite above 23 members.
+                    list_open(enc, parsed.len());
+                    for (hash, idx) in &parsed {
+                        enc.array(2).expect("infallible");
+                        enc.bytes(hash).expect("infallible");
+                        enc.u32(*idx).expect("infallible");
+                    }
+                    list_close(enc, parsed.len());
+                });
+            }
         }
 
         // Tag 5: DisallowedVoters
         TxValidationError::DisallowedVoters { violations } => {
-            encode_gov_failure(enc, 5, |enc| {
-                enc.array(violations.len() as u64).expect("infallible");
-                for (voter_disc, cred_hex, action_id) in sorted_vote_pairs(violations) {
-                    if let (Some(cred_bytes), Some((hash, idx))) =
-                        (parse_hex_28(cred_hex), parse_tx_input(action_id))
-                    {
-                        // Each element: [(voter), (govActionId)]  → array(2)
-                        enc.array(2).expect("infallible");
-                        // voter: array(2)[disc, hash28_bytes]
-                        enc.array(2).expect("infallible");
-                        enc.u8(*voter_disc).expect("infallible");
-                        enc.bytes(&cred_bytes).expect("infallible");
-                        // govActionId: array(2)[txhash_32, action_idx]
-                        enc.array(2).expect("infallible");
-                        enc.bytes(&hash).expect("infallible");
-                        enc.u32(idx).expect("infallible");
-                    }
-                }
-            });
+            encode_votes_gov(enc, err, 5, violations);
         }
 
         // Tag 9: VotingOnExpiredGovAction
         TxValidationError::VotingOnExpiredGovAction { expired_votes } => {
-            encode_gov_failure(enc, 9, |enc| {
-                enc.array(expired_votes.len() as u64).expect("infallible");
-                for (voter_disc, cred_hex, action_id) in sorted_vote_pairs(expired_votes) {
-                    if let (Some(cred_bytes), Some((hash, idx))) =
-                        (parse_hex_28(cred_hex), parse_tx_input(action_id))
-                    {
-                        enc.array(2).expect("infallible");
-                        enc.array(2).expect("infallible");
-                        enc.u8(*voter_disc).expect("infallible");
-                        enc.bytes(&cred_bytes).expect("infallible");
-                        enc.array(2).expect("infallible");
-                        enc.bytes(&hash).expect("infallible");
-                        enc.u32(idx).expect("infallible");
-                    }
-                }
-            });
+            encode_votes_gov(enc, err, 9, expired_votes);
         }
 
         // Tag 14: VotersDoNotExist
         TxValidationError::VotersDoNotExist { voters } => {
-            encode_gov_failure(enc, 14, |enc| {
-                enc.array(voters.len() as u64).expect("infallible");
-                // `Set Voter`, listed in ledger order.
-                let mut voters: Vec<&(u8, String)> = voters.iter().collect();
-                voters.sort_by(|a, b| {
-                    (voter_rank(a.0), parse_hex_28(&a.1))
-                        .cmp(&(voter_rank(b.0), parse_hex_28(&b.1)))
-                });
-                for (voter_disc, cred_hex) in voters {
-                    if let Some(cred_bytes) = parse_hex_28(cred_hex) {
-                        enc.array(2).expect("infallible");
-                        enc.u8(*voter_disc).expect("infallible");
-                        enc.bytes(&cred_bytes).expect("infallible");
-                    }
-                }
-            });
+            encode_credentials_gov(enc, err, 14, voters, voter_rank);
         }
 
         // Tag 16: ProposalReturnAccountDoesNotExist
@@ -927,22 +881,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
 
         // Tag 18: UnelectedCommitteeVoters
         TxValidationError::UnelectedCommitteeVoters { hot_credentials } => {
-            encode_gov_failure(enc, 18, |enc| {
-                enc.array(hot_credentials.len() as u64).expect("infallible");
-                // `Set (Credential HotCommitteeRole)`, listed in ledger order.
-                let mut hot: Vec<&(u8, String)> = hot_credentials.iter().collect();
-                hot.sort_by(|a, b| {
-                    (credential_rank(a.0), parse_hex_28(&a.1))
-                        .cmp(&(credential_rank(b.0), parse_hex_28(&b.1)))
-                });
-                for (disc, cred_hex) in hot {
-                    if let Some(cred_bytes) = parse_hex_28(cred_hex) {
-                        enc.array(2).expect("infallible");
-                        enc.u8(*disc).expect("infallible");
-                        enc.bytes(&cred_bytes).expect("infallible");
-                    }
-                }
-            });
+            encode_credentials_gov(enc, err, 18, hot_credentials, credential_rank);
         }
 
         // Tag 8: InvalidPrevGovActionId — [8, <the whole ProposalProcedure>]
@@ -1529,31 +1468,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::DisallowedVotesDuringBootstrap { violations } => {
-            let parsed: Vec<(u8, [u8; 28], [u8; 32], u32)> = sorted_vote_pairs(violations)
-                .into_iter()
-                .filter_map(|(d, c, a)| {
-                    let cred = parse_hex_28(c)?;
-                    let (h, i) = parse_tx_input(a)?;
-                    Some((*d, cred, h, i))
-                })
-                .collect();
-            if parsed.len() != violations.len() || parsed.is_empty() {
-                partial_fallback(enc, err);
-            } else {
-                encode_gov_failure(enc, 13, |e| {
-                    list_open(e, parsed.len());
-                    for (disc, cred, hash, ix) in &parsed {
-                        e.array(2).expect("infallible");
-                        e.array(2).expect("infallible");
-                        e.u8(*disc).expect("infallible");
-                        e.bytes(cred).expect("infallible");
-                        e.array(2).expect("infallible");
-                        e.bytes(hash).expect("infallible");
-                        e.u32(*ix).expect("infallible");
-                    }
-                    list_close(e, parsed.len());
-                });
-            }
+            encode_votes_gov(enc, err, 13, violations);
         }
         TxValidationError::TreasuryWithdrawalReturnAccountsDoNotExist { accounts } => {
             // Built from `Map.keys` of the proposal's withdrawals: ledger order.
@@ -1972,6 +1887,70 @@ fn encode_validation_tag_mismatch(
                 list_close(enc, msgs.len());
             }
         }
+    });
+}
+
+/// A GOV failure whose payload is `NonEmpty (Voter, GovActionId)`: a list of
+/// `[[disc, hash28], [tx hash, index]]` in ledger order, indefinite above 23 votes.
+fn encode_votes_gov(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    err: &TxValidationError,
+    gov_tag: u8,
+    votes: &[(u8, String, String)],
+) {
+    let parsed: Vec<(u8, [u8; 28], [u8; 32], u32)> = sorted_vote_pairs(votes)
+        .into_iter()
+        .filter_map(|(disc, voter, action)| {
+            let voter = parse_hex_28(voter)?;
+            let (hash, ix) = parse_tx_input(action)?;
+            Some((*disc, voter, hash, ix))
+        })
+        .collect();
+    if parsed.len() != votes.len() || parsed.is_empty() {
+        partial_fallback(enc, err);
+        return;
+    }
+    encode_gov_failure(enc, gov_tag, |e| {
+        list_open(e, parsed.len());
+        for (disc, voter, hash, ix) in &parsed {
+            e.array(2).expect("infallible");
+            e.array(2).expect("infallible");
+            e.u8(*disc).expect("infallible");
+            e.bytes(voter).expect("infallible");
+            e.array(2).expect("infallible");
+            e.bytes(hash).expect("infallible");
+            e.u32(*ix).expect("infallible");
+        }
+        list_close(e, parsed.len());
+    });
+}
+
+/// A GOV failure whose payload is a `NonEmpty` of voters or credentials: a list of
+/// `[disc, hash28]` in ledger order, which `rank` gives, indefinite above 23.
+fn encode_credentials_gov<R: Ord>(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    err: &TxValidationError,
+    gov_tag: u8,
+    credentials: &[(u8, String)],
+    rank: impl Fn(u8) -> R,
+) {
+    let mut parsed: Vec<(u8, [u8; 28])> = credentials
+        .iter()
+        .filter_map(|(disc, hash)| Some((*disc, parse_hex_28(hash)?)))
+        .collect();
+    if parsed.len() != credentials.len() || parsed.is_empty() {
+        partial_fallback(enc, err);
+        return;
+    }
+    parsed.sort_by_key(|(disc, hash)| (rank(*disc), *hash));
+    encode_gov_failure(enc, gov_tag, |e| {
+        list_open(e, parsed.len());
+        for (disc, hash) in &parsed {
+            e.array(2).expect("infallible");
+            e.u8(*disc).expect("infallible");
+            e.bytes(hash).expect("infallible");
+        }
+        list_close(e, parsed.len());
     });
 }
 
@@ -6483,6 +6462,118 @@ mod typed_utxo_failures {
             )
             .replace(' ', "")
         );
+    }
+
+    /// The failures with a `NonEmpty` list: definite up to 23 entries and indefinite above
+    /// (`encodeList`, cardano-ledger-binary `Encoding/Encoder.hs` L492-507, rev 8af7a3a915;
+    /// `Conway/Rules/Gov.hs` L262-298, `Conway/TxInfo.hs` L269). An entry that does not parse
+    /// gives the generic failure, never a list with another count than its head.
+    #[test]
+    fn lists_of_failures_go_indefinite_above_23_entries() {
+        let bytes32 = |i: usize| [i as u8; 32];
+        let bytes28 = |i: usize| [i as u8; 28];
+        let action = |i: usize| format!("{}#5", hex::encode(bytes32(i)));
+        let key = |i: usize| (2u8, hex::encode(bytes28(i)));
+        let vote = |i: usize| (2u8, hex::encode(bytes28(i)), action(i));
+
+        // The entries on the wire.
+        let action_wire = |i| [&[0x82, 0x58, 0x20][..], &bytes32(i), &[5]].concat();
+        let key_wire = |i| [&[0x82, 2, 0x58, 0x1c][..], &bytes28(i)].concat();
+        let vote_wire = |i| [&[0x82][..], &key_wire(i), &action_wire(i)].concat();
+
+        type Failure<'a> = &'a dyn Fn(usize) -> TxValidationError;
+        type Wire<'a> = &'a dyn Fn(usize) -> Vec<u8>;
+        let cases: [(&[u8], Failure, Wire); 6] = [
+            (
+                &[0x82, 3, 0x82, 0],
+                &|n| TxValidationError::GovActionsDoNotExist {
+                    action_ids: (0..n).map(action).collect(),
+                },
+                &action_wire,
+            ),
+            (
+                &[0x82, 3, 0x82, 5],
+                &|n| TxValidationError::DisallowedVoters {
+                    violations: (0..n).map(vote).collect(),
+                },
+                &vote_wire,
+            ),
+            (
+                &[0x82, 3, 0x82, 9],
+                &|n| TxValidationError::VotingOnExpiredGovAction {
+                    expired_votes: (0..n).map(vote).collect(),
+                },
+                &vote_wire,
+            ),
+            (
+                &[0x82, 3, 0x82, 14],
+                &|n| TxValidationError::VotersDoNotExist {
+                    voters: (0..n).map(key).collect(),
+                },
+                &key_wire,
+            ),
+            (
+                &[0x82, 3, 0x82, 18],
+                &|n| TxValidationError::UnelectedCommitteeVoters {
+                    // A hot credential has the tags 0 and 1; the tag is written as it is.
+                    hot_credentials: (0..n).map(key).collect(),
+                },
+                &key_wire,
+            ),
+            (
+                &[0x82, 1, 0x82, 0, 0x82, 0, 0x82, 1, 0x81, 0x82, 3, 0x82, 15],
+                &|n| TxValidationError::ReferenceInputsNotDisjointFromInputs {
+                    inputs: (0..n).map(action).collect(),
+                },
+                &action_wire,
+            ),
+        ];
+        for (before, failure, wire) in cases {
+            for n in [1usize, 23, 24, 100] {
+                let entries = (0..n).map(wire).collect::<Vec<_>>().concat();
+                let want = if n <= 23 {
+                    [before, &[0x80 | n as u8], &entries].concat()
+                } else {
+                    [before, &[0x9f], &entries, &[0xff]].concat()
+                };
+                let err = failure(n);
+                assert_eq!(ledger_failure_hex(&err), hex::encode(want), "{n}: {err:?}");
+
+                // The client shows each of them.
+                let whole = encode_apply_tx_err(&err, 6);
+                let text =
+                    crate::n2c_client::decode_reject_reason(&mut Decoder::new(&whole)).unwrap();
+                for i in 0..n {
+                    let hash = hex::encode(bytes28(i));
+                    assert!(text.contains(&hash), "{n}, {i}: {text}");
+                }
+            }
+        }
+
+        let bad = "not-hex".to_string();
+        for err in [
+            TxValidationError::GovActionsDoNotExist {
+                action_ids: vec![action(1), bad.clone()],
+            },
+            TxValidationError::DisallowedVoters {
+                violations: vec![vote(1), (2, bad.clone(), action(2))],
+            },
+            TxValidationError::VotingOnExpiredGovAction {
+                expired_votes: vec![vote(1), (2, key(2).1, bad.clone())],
+            },
+            TxValidationError::VotersDoNotExist {
+                voters: vec![key(1), (2, bad.clone())],
+            },
+            TxValidationError::UnelectedCommitteeVoters {
+                hot_credentials: vec![key(1), (0, bad.clone())],
+            },
+            TxValidationError::ReferenceInputsNotDisjointFromInputs {
+                inputs: vec![action(1), bad.clone()],
+            },
+        ] {
+            let got = ledger_failure_hex(&err);
+            assert!(got.starts_with("8207"), "{err:?} is ConwayMempoolFailure");
+        }
     }
 
     /// More than 23 failures: the top-level `[ConwayLedgerPredFailure]` list is

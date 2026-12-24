@@ -99,8 +99,9 @@ pub fn run(
     }
 
     // The ledger decodes the certificate and re-encodes it; the margin,
-    // relays and metadata are re-encoded with definite lengths and minimal
-    // integer heads, the owners as a sorted tag-258 set.
+    // each relay and the metadata are re-encoded with definite lengths and
+    // minimal integer heads, the owners as a sorted tag-258 set. The lists of
+    // owners and relays are indefinite above 23 entries.
     let out = super::sub_transaction::encode_pool_registration(&params, Some((&pk, &pop)))?;
 
     let text = format!(

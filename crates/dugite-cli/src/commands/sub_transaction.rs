@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::cert_view::{decode_pool_registration, view_certificate, CertEra, PoolParams};
+use super::transaction::{write_tagged_set, write_var_len_list};
 
 pub const UNSIGNED_TYPE: &str = "Unwitnessed SubTx DijkstraEra";
 pub const SIGNED_TYPE: &str = "Witnessed SubTx DijkstraEra";
@@ -987,13 +988,18 @@ pub fn encode_pool_registration(p: &PoolParams, bls: Option<(&[u8], &[u8])>) -> 
         let mut owners = p.owners.clone();
         owners.sort();
         owners.dedup();
-        e.tag(minicbor::data::Tag::new(258))?;
-        e.array(owners.len() as u64)?;
-        for o in &owners {
-            e.bytes(o)?;
-        }
+        let owners: Vec<Vec<u8>> = owners
+            .iter()
+            .map(|o| dugite_serialization::encode_bytes(o))
+            .collect();
+        write_tagged_set(&mut out, &owners);
     }
-    out.extend_from_slice(&reencode(&p.relays_raw, false, true)?);
+    let relays: Vec<Vec<u8>> = p
+        .relays_raw
+        .iter()
+        .map(|relay| reencode(relay, false, true))
+        .collect::<Result<_>>()?;
+    write_var_len_list(&mut out, &relays);
     out.extend_from_slice(&reencode(&p.metadata_raw, false, true)?);
     Ok(out)
 }

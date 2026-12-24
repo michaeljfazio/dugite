@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 use super::friendly::{encode_json, encode_yaml};
+use super::ledger_json::list;
 
 /// Which ledger era's certificate decoder read the bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +50,8 @@ pub struct PoolParams {
     pub reward_account: Vec<u8>,
     /// Owners as decoded (the ledger holds them in a `Set`).
     pub owners: Vec<Vec<u8>>,
-    pub relays_raw: Vec<u8>,
+    /// Raw CBOR of each relay.
+    pub relays_raw: Vec<Vec<u8>>,
     pub relays: Vec<Value>,
     pub metadata_raw: Vec<u8>,
     pub metadata: Option<(String, Vec<u8>)>,
@@ -304,23 +306,18 @@ fn pool_params(d: &mut Decoder<'_>, remaining: u64, era: CertEra) -> Result<Pool
     };
     let reward_account = d.bytes()?.to_vec();
     reward_account_bech32(&reward_account)?;
-    let mut owners = Vec::new();
     if d.datatype()? == Type::Tag && d.tag()?.as_u64() != 258 {
         bail!("pool owners: unexpected tag");
     }
-    let n = d
-        .array()?
-        .ok_or_else(|| anyhow!("pool owners: indefinite"))?;
-    for _ in 0..n {
-        owners.push(bytes_len(d, 28, "pool owner")?);
-    }
-    let relays_start = d.position();
-    let mut relays = Vec::new();
-    let rn = d.array()?.ok_or_else(|| anyhow!("relays: indefinite"))?;
-    for _ in 0..rn {
-        relays.push(relay_json(d)?);
-    }
-    let relays_raw = d.input()[relays_start..d.position()].to_vec();
+    // Both lists are indefinite above 23 entries.
+    let owners = list(d, |d| bytes_len(d, 28, "pool owner"))?;
+    let (relays, relays_raw) = list(d, |d| {
+        let start = d.position();
+        let relay = relay_json(d)?;
+        Ok((relay, d.input()[start..d.position()].to_vec()))
+    })?
+    .into_iter()
+    .unzip();
     let md_start = d.position();
     let metadata = if d.datatype()? == Type::Null {
         d.null()?;
@@ -638,5 +635,70 @@ mod tests {
         assert!(view_certificate(&cbor).is_err());
         assert!(decode_pool_registration(&cbor, CertEra::Conway).is_err());
         assert!(decode_pool_registration(&cbor, CertEra::Dijkstra).is_err());
+    }
+
+    /// A pool registration with `n` owners and `n` relays, their lists definite or not.
+    fn registration(n: usize, indefinite: bool) -> Vec<u8> {
+        let list = |entries: Vec<u8>| {
+            if indefinite {
+                [&[0x9f][..], &entries, &[0xff]].concat()
+            } else {
+                [&[0x98, n as u8][..], &entries].concat()
+            }
+        };
+        let owner = |i: usize| [&[0x58, 0x1c][..], &[i as u8; 28]].concat();
+        let relay = |i: usize| [&[0x82, 2, 0x63][..], format!("{i:03}").as_bytes()].concat();
+        [
+            &[0x8a, 3, 0x58, 0x1c][..],
+            &[2; 28],
+            &[0x58, 0x20],
+            &[3; 32],
+            &[0, 0, 0xd8, 0x1e, 0x82, 1, 2, 0x58, 0x1d, 0xe0],
+            &[4; 28],
+            &[0xd9, 1, 2],
+            &list((0..n).flat_map(owner).collect()),
+            &list((0..n).flat_map(relay).collect()),
+            &[0xf6],
+        ]
+        .concat()
+    }
+
+    /// The ledger writes owners and relays with an indefinite length above 23. Both forms are
+    /// read, and a certificate is written again in the form of its size.
+    #[test]
+    fn a_pool_with_more_than_23_owners_and_relays_is_shown() {
+        for n in [1usize, 23, 24, 100] {
+            for indefinite in [false, true] {
+                let cbor = registration(n, indefinite);
+                for era in [CertEra::Conway, CertEra::Dijkstra] {
+                    let pool = decode_pool_registration(&cbor, era).unwrap().unwrap();
+                    let shown = pool_params_json(&pool).unwrap();
+                    let owners = shown["owners"].as_array().unwrap();
+                    let relays = shown["relays"].as_array().unwrap();
+                    assert_eq!((owners.len(), relays.len()), (n, n));
+                    let last = format!("{:03}", n - 1);
+                    assert_eq!(relays[n - 1]["multi host name"]["dnsName"], json!(last));
+
+                    let written =
+                        super::super::sub_transaction::encode_pool_registration(&pool, None)
+                            .unwrap();
+                    let mut want = registration(n, n > 23);
+                    if n <= 23 {
+                        // The shortest head, `80 + n` for `98 n`.
+                        let head = [0x98, n as u8];
+                        for before in [&[0xd9, 1, 2][..], &[n as u8 - 1; 28]] {
+                            let at = (0..want.len())
+                                .find(|&i| want[i..].starts_with(&[before, &head].concat()))
+                                .unwrap()
+                                + before.len();
+                            drop(want.splice(at..at + 2, [0x80 | n as u8]));
+                        }
+                    }
+                    assert_eq!(hex::encode(written), hex::encode(want), "{n}, {indefinite}");
+                }
+            }
+        }
+        let cut = registration(24, true);
+        assert!(decode_pool_registration(&cut[..cut.len() - 2], CertEra::Conway).is_err());
     }
 }
