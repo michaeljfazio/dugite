@@ -2,13 +2,13 @@ use super::envelope::NodeNetwork;
 use super::key_file;
 use super::op_cert_counter::IssueCounter;
 use super::pool_args;
+use super::pool_relays::{PoolRelay, PoolRelays};
 use super::transaction::{cbor_bytes, ledger_set, write_tagged_set, write_var_len_list};
 use super::tx_metadata::{parse_json, Json};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::network::NetworkId;
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -104,15 +104,8 @@ enum StakePoolSubcommand {
         reward_account_verification_key_file: PathBuf,
         #[arg(long, required = true)]
         pool_owner_verification_key_file: Vec<PathBuf>,
-        /// Pool relay: IP address with port (e.g., "1.2.3.4:3001")
-        #[arg(long, value_parser = pool_args::ipv4_relay)]
-        pool_relay_ipv4: Vec<(Ipv4Addr, u16)>,
-        /// Pool relay: DNS hostname with port (e.g., "relay.example.com:3001")
-        #[arg(long, value_parser = pool_args::host_relay)]
-        single_host_pool_relay: Vec<(String, u16)>,
-        /// Pool relay: DNS SRV record name (e.g., "_cardano._tcp.example.com")
-        #[arg(long, value_parser = pool_args::dns_name)]
-        multi_host_pool_relay: Vec<String>,
+        #[command(flatten)]
+        relays: PoolRelays,
         /// Pool metadata URL
         #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
         metadata_url: Option<String>,
@@ -320,9 +313,7 @@ impl StakePoolCmd {
                 margin,
                 reward_account_verification_key_file,
                 pool_owner_verification_key_file,
-                pool_relay_ipv4,
-                single_host_pool_relay,
-                multi_host_pool_relay,
+                relays: PoolRelays(relays),
                 network,
                 testnet,
                 metadata_url,
@@ -349,20 +340,6 @@ impl StakePoolCmd {
                     .iter()
                     .map(|f| Ok::<_, anyhow::Error>(key_file::STAKE.read_hash(f)?.to_vec()))
                     .collect::<Result<_>>()?;
-
-                let mut relays: Vec<RelaySpec> = Vec::new();
-                for (address, port) in pool_relay_ipv4 {
-                    relays.push(RelaySpec::SingleHostAddr {
-                        port,
-                        ipv4: address.octets(),
-                    });
-                }
-                for (dns_name, port) in single_host_pool_relay {
-                    relays.push(RelaySpec::SingleHostName { port, dns_name });
-                }
-                for dns_name in multi_host_pool_relay {
-                    relays.push(RelaySpec::MultiHostName { dns_name });
-                }
 
                 // Build registration certificate CBOR
                 // Certificate type 3 = PoolRegistration
@@ -392,11 +369,7 @@ impl StakePoolCmd {
                 write_tagged_set(enc.writer_mut(), &owners);
                 let relays: Vec<Vec<u8>> = relays
                     .iter()
-                    .map(|relay| {
-                        let mut out = Vec::new();
-                        encode_relay(&mut minicbor::Encoder::new(&mut out), relay)?;
-                        Ok(out)
-                    })
+                    .map(PoolRelay::to_cbor)
                     .collect::<Result<_>>()?;
                 write_var_len_list(enc.writer_mut(), &relays);
                 // pool metadata
@@ -475,41 +448,6 @@ fn check_metadata(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Relay specification for pool registration
-enum RelaySpec {
-    SingleHostAddr { port: u16, ipv4: [u8; 4] },
-    SingleHostName { port: u16, dns_name: String },
-    MultiHostName { dns_name: String },
-}
-
-/// Encode a relay as CBOR for the pool registration certificate
-fn encode_relay(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySpec) -> Result<()> {
-    match relay {
-        RelaySpec::SingleHostAddr { port, ipv4 } => {
-            // [0, port, ipv4, null(ipv6)]
-            enc.array(4)?;
-            enc.u32(0)?;
-            enc.u16(*port)?;
-            enc.bytes(ipv4)?;
-            enc.null()?;
-        }
-        RelaySpec::SingleHostName { port, dns_name } => {
-            // [1, port, dns_name]
-            enc.array(3)?;
-            enc.u32(1)?;
-            enc.u16(*port)?;
-            enc.str(dns_name)?;
-        }
-        RelaySpec::MultiHostName { dns_name } => {
-            // [2, dns_name]
-            enc.array(2)?;
-            enc.u32(2)?;
-            enc.str(dns_name)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,70 +482,6 @@ mod tests {
         let declared = u16::from_be_bytes([w[1], w[2]]) as usize;
         assert_eq!(declared, 300);
         assert_eq!(&w[3..], data.as_slice());
-    }
-
-    // ── encode_relay ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_encode_relay_single_host_addr() {
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_relay(
-            &mut enc,
-            &RelaySpec::SingleHostAddr {
-                port: 3001,
-                ipv4: [1, 2, 3, 4],
-            },
-        )
-        .unwrap();
-
-        // Expected: array(4)[0, 3001, bytes(4), null]
-        let mut dec = minicbor::Decoder::new(&buf);
-        assert_eq!(dec.array().unwrap(), Some(4));
-        assert_eq!(dec.u32().unwrap(), 0); // type tag
-        assert_eq!(dec.u16().unwrap(), 3001); // port
-        assert_eq!(dec.bytes().unwrap(), &[1, 2, 3, 4]); // ipv4
-        assert_eq!(dec.datatype().unwrap(), minicbor::data::Type::Null);
-    }
-
-    #[test]
-    fn test_encode_relay_single_host_name() {
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_relay(
-            &mut enc,
-            &RelaySpec::SingleHostName {
-                port: 6000,
-                dns_name: "relay.example.com".to_string(),
-            },
-        )
-        .unwrap();
-
-        // Expected: array(3)[1, 6000, "relay.example.com"]
-        let mut dec = minicbor::Decoder::new(&buf);
-        assert_eq!(dec.array().unwrap(), Some(3));
-        assert_eq!(dec.u32().unwrap(), 1);
-        assert_eq!(dec.u16().unwrap(), 6000);
-        assert_eq!(dec.str().unwrap(), "relay.example.com");
-    }
-
-    #[test]
-    fn test_encode_relay_multi_host_name() {
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_relay(
-            &mut enc,
-            &RelaySpec::MultiHostName {
-                dns_name: "_cardano._tcp.example.com".to_string(),
-            },
-        )
-        .unwrap();
-
-        // Expected: array(2)[2, "_cardano._tcp.example.com"]
-        let mut dec = minicbor::Decoder::new(&buf);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u32().unwrap(), 2);
-        assert_eq!(dec.str().unwrap(), "_cardano._tcp.example.com");
     }
 
     // ── pool registration certificate: CBOR structure ───────────────────────

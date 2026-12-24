@@ -4,10 +4,11 @@
 //! understood is an error, and nothing is filled in that the operator did not give.
 
 use num_bigint::BigUint;
-use std::net::Ipv4Addr;
 
 /// The ledger's limit for DNS names and metadata URLs, in bytes (protocol version 9 on).
 const MAX_NAME_BYTES: usize = 128;
+
+pub(crate) const ITS_PORT: &str = "the port of a relay is an option of its own, --pool-relay-port";
 
 /// An exact fraction in `[0, 1]`, in lowest terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,37 +104,20 @@ fn decimal(text: &str) -> Result<(BigUint, BigUint), String> {
     Ok((value, BigUint::from(10u8).pow(places)))
 }
 
-/// `1.2.3.4:3001`
-pub(crate) fn ipv4_relay(text: &str) -> Result<(Ipv4Addr, u16), String> {
-    let (host, port) = host_and_port(text)?;
-    let address = host
-        .parse()
-        .map_err(|_| format!("{host:?} is not an IPv4 address"))?;
-    Ok((address, port))
-}
-
-/// `relay.example.com:3001`
-pub(crate) fn host_relay(text: &str) -> Result<(String, u16), String> {
-    let (host, port) = host_and_port(text)?;
-    Ok((dns_name(host)?, port))
-}
-
-fn host_and_port(text: &str) -> Result<(&str, u16), String> {
-    let (host, port) = text
-        .rsplit_once(':')
-        .ok_or("the port is missing: give the relay as HOST:PORT")?;
-    let port = port
-        .parse()
-        .map_err(|_| format!("{port:?} is not a port (0 to 65535)"))?;
-    Ok((host, port))
-}
-
+/// In ASCII: cardano-cli and the ledger take no other name. cardano-cli takes a name with a colon,
+/// which no DNS name has: `relay.example.com:3001` is a relay that nobody can reach.
 pub(crate) fn dns_name(text: &str) -> Result<String, String> {
     if text.len() > MAX_NAME_BYTES {
         return Err(format!(
             "a DNS name has at most {MAX_NAME_BYTES} bytes, this one has {}",
             text.len()
         ));
+    }
+    if !text.is_ascii() {
+        return Err("a DNS name is ASCII text (Punycode for other letters)".into());
+    }
+    if text.contains(':') {
+        return Err(format!("a DNS name has no colon; {ITS_PORT}"));
     }
     Ok(text.to_string())
 }
@@ -233,47 +217,11 @@ mod tests {
     }
 
     #[test]
-    fn a_relay_is_exactly_an_address_and_a_port() {
-        assert_eq!(
-            ipv4_relay("1.2.3.4:3001"),
-            Ok((Ipv4Addr::new(1, 2, 3, 4), 3001))
-        );
-        assert_eq!(
-            host_relay("a.example.com:1"),
-            Ok(("a.example.com".into(), 1))
-        );
-        for text in [
-            "10.0.0.256:3001",
-            "010.0.0.1:1",
-            "1.2.3:1",
-            "1.2.3.4.5:1",
-            "1.2.3.4",
-            "1.2.3.4:",
-            "1.2.3.4:x",
-            "1.2.3.4:60001x",
-            "1.2.3.4:70000",
-            "1.2.3.4:-1",
-            " 1.2.3.4:1",
-            ":1",
-            "",
-        ] {
-            assert!(ipv4_relay(text).is_err(), "{text:?}");
-        }
-        for text in [
-            "a.example.com",
-            "a.example.com:",
-            "a.example.com:60001x",
-            "a:65536",
-        ] {
-            assert!(host_relay(text).is_err(), "{text:?}");
-        }
-    }
-
-    #[test]
     fn names_and_hashes_have_the_ledgers_sizes() {
         assert!(dns_name(&"a".repeat(128)).is_ok());
         assert!(dns_name(&"a".repeat(129)).is_err());
-        assert!(host_relay(&format!("{}:1", "a".repeat(129))).is_err());
+        assert!(dns_name("\u{e9}.example.com").is_err());
+        assert!(dns_name("relay.example.com:3001").is_err());
         assert!(metadata_url(&"u".repeat(128)).is_ok());
         assert!(metadata_url(&"u".repeat(129)).is_err());
         assert_eq!(metadata_hash(&"ab".repeat(32)), Ok([0xab; 32]));

@@ -295,6 +295,12 @@ needs `--fee`; `calculate-min-required-utxo` prints `Coin N`;
 `--calculate-plutus-script-cost` is refused. The `governance action create-*` commands
 take a stake address for `--return-addr`, and no payment address.
 
+**Pool relays have a port option of their own.** In `dugite-cli stake-pool
+registration-certificate`, write `--pool-relay-ipv4 1.2.3.4 --pool-relay-port 3001` for
+`--pool-relay-ipv4 1.2.3.4:3001`, and the same for `--single-host-pool-relay`. The old
+form is an error. The relays now stand in the certificate in the order of the command
+line, as with cardano-cli.
+
 **Upgrade `dugite-cli` together with the node.** The node now refuses requests that
 cardano-node refuses, and it closes the connection. The `dugite-cli` of v2.8.0
 sends such requests for `query stake-snapshot`, `leadership-schedule`, `pool-params` and

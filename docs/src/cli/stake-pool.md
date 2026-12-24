@@ -99,7 +99,7 @@ dugite-cli stake-pool registration-certificate \
   --margin 0.02 \
   --reward-account-verification-key-file stake.vkey \
   --pool-owner-verification-key-file stake.vkey \
-  --single-host-pool-relay "relay.example.com:3001" \
+  --single-host-pool-relay relay.example.com --pool-relay-port 3001 \
   --metadata-url "https://example.com/pool-metadata.json" \
   --metadata-hash "a1b2c3d4..." \
   --testnet-magic 2 \
@@ -115,13 +115,26 @@ dugite-cli stake-pool registration-certificate \
 | `--margin` | Yes | Pool margin from 0 to 1, kept as an exact fraction: `0.02`, `2e-2` or `1/50` |
 | `--reward-account-verification-key-file` | Yes | Stake key for the reward account |
 | `--pool-owner-verification-key-file` | Yes | Pool owner stake key (can be repeated) |
-| `--pool-relay-ipv4` | No | Relay IPv4 address and port (e.g., `1.2.3.4:3001`; the port has no default) |
-| `--single-host-pool-relay` | No | Relay DNS hostname and port (e.g., `relay.example.com:3001`; the port has no default) |
-| `--multi-host-pool-relay` | No | Relay DNS SRV record (e.g., `_cardano._tcp.example.com`) |
+| `--pool-relay-ipv4` | No | IPv4 address of a relay |
+| `--pool-relay-ipv6` | No | IPv6 address of a relay |
+| `--pool-relay-port` | With an address or a single host | Port of that relay; there is no default |
+| `--single-host-pool-relay` | No | DNS name of a relay with an A or AAAA record |
+| `--multi-host-pool-relay` | No | DNS name with an SRV record (e.g., `_cardano._tcp.example.com`); it has no port |
 | `--metadata-url` | With `--metadata-hash` | URL to pool metadata JSON, at most 128 bytes |
 | `--metadata-hash` | With `--metadata-url` | Blake2b-256 hash of the metadata file (64 hex digits) |
 | `--mainnet` or `--testnet-magic` | Yes, or `CARDANO_NODE_NETWORK_ID` | Network of the reward account |
 | `--out-file` | Yes | Output path for the certificate |
+
+The relay options can be repeated and work as in cardano-cli. The certificate has the relays in
+the order of the command line. A relay with an address has `--pool-relay-ipv4`,
+`--pool-relay-ipv6` or both, and one `--pool-relay-port`. After `--single-host-pool-relay` comes
+its `--pool-relay-port`:
+
+```bash
+  --pool-relay-ipv4 203.0.113.7 --pool-relay-ipv6 2001:db8::7 --pool-relay-port 3001 \
+  --single-host-pool-relay relay.example.com --pool-relay-port 3001 \
+  --multi-host-pool-relay _cardano._tcp.example.com \
+```
 
 ## metadata-hash
 
@@ -202,7 +215,7 @@ dugite-cli stake-pool registration-certificate \
   --margin 0.02 \
   --reward-account-verification-key-file stake.vkey \
   --pool-owner-verification-key-file stake.vkey \
-  --single-host-pool-relay "relay.example.com:3001" \
+  --single-host-pool-relay relay.example.com --pool-relay-port 3001 \
   --metadata-url "https://example.com/pool.json" \
   --metadata-hash "a1b2c3..." \
   --testnet-magic 2 \

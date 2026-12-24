@@ -26,6 +26,7 @@ pub mod node;
 pub(crate) mod op_cert_counter;
 pub mod ping;
 pub(crate) mod pool_args;
+mod pool_relays;
 mod pool_state;
 pub mod query;
 mod script_data;
