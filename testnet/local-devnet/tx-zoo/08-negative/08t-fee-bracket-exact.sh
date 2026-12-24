@@ -21,7 +21,7 @@ ZOO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="$(zoo_name)"
 zoo_require_devnet
 ADDR=$(cat "$ZOO_PAY_ADDR_FILE")
-UTXO=$(zoo_largest_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
+UTXO=$(zoo_largest_ada_only_utxo "$ADDR") || { zoo_record "$NAME" FAIL "" "no-utxo"; exit 1; }
 TXIN=${UTXO%% *}
 AMT=${UTXO##* }
 TIP=$(zoo_tip_slot)

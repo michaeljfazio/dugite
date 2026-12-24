@@ -42,5 +42,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --tx-body-file  "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file      "$SIGNED"
-# The rule as cardano-node 11.2.4 named it for 18c.
+# The rule as cardano-node 11.2.4 named it. Its answer also has CollectErrors when the TTL is past the horizon.
 zoo_expect_failure "$NAME" "insufficient-collateral submit" "$SIGNED" "IncorrectTotalCollateralField"

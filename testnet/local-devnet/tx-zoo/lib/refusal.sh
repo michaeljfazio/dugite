@@ -22,6 +22,8 @@ zoo_signed_tx_problem() { # <file>
 #   not-measured      a ledger refused it; there is no recorded reason to compare with
 #   named <text>      refused, and the refusal names the expected rule
 #   other-reason      refused for something else
+# The rule may stand anywhere in the answer. Failures that come on top of it, or that cardano-node
+# gives and dugite does not, are not noticed here.
 zoo_refusal_verdict() {
     local rc="$1" want="$2" out="$3" got
     if [ "$rc" -eq 0 ]; then echo accepted; return; fi
