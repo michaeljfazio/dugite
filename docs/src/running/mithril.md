@@ -90,18 +90,13 @@ directory is cleared at the start of every run so chunk files from a different
 snapshot cannot leak into the new one, and the Mithril client re-fetches
 everything. There is no partial-download resume.
 
-Re-running the import is also **destructive to the target database**: before
-moving the new chunk files into place, `mithril-import` deletes any existing
-`<database-path>/immutable/` directory, plus the Haskell `ledger/` directory and
-stale ledger snapshots. It is refused while a node
-runs on the directory.
+Importing into a directory that is in use before **replaces the database there**. After the
+download is complete and checked, `mithril-import` deletes `immutable/`, every
+`ledger-snapshot*` file and `utxo-store/`. To keep the old database, give a new directory with
+`--database-path`.
 
-> **Stop the node before importing.** `mithril-import` writes to the database
-> directory with plain filesystem operations and does not acquire the
-> `<db>/lock` flock that `dugite-node run` holds, so it will not detect a
-> running node and will delete the immutable directory out from under it. Stop
-> the node with SIGTERM first, and point `--database-path` at a fresh directory
-> if you want to keep the old one.
+It is refused while a node runs on the directory (both take the lock `<db>/lock`), and for
+the database of another network. Stop the node with SIGTERM first.
 
 Download concurrency is tunable via `DUGITE_MITHRIL_DOWNLOAD_PARALLELISM`
 (per-immutable-file, default 20, clamped to 1–32).
@@ -127,15 +122,15 @@ ImmutableDB chunk's index. See
 ## When a Re-Import Is Required
 
 The on-disk ledger snapshot carries a `SNAPSHOT_VERSION`. When a release bumps
-it, the old snapshot is rejected on load and the node replays chunks from the
-last compatible point; when the *import* format itself changed, a full
+it, the old snapshot is rejected on load and the node replays the stored blocks from
+genesis; when the *import* format itself changed, a full
 `mithril-import` is required instead.
 
 | Upgrading from | Action needed |
 |----------------|---------------|
 | Before v2.1.0 | **Full `mithril-import` required.** Pre-v2.1.0 imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation — see issue #898. Re-import; a replay will not repair it |
-| v2.1.0 – v2.2.x | Chunk replay on first restart (SNAPSHOT_VERSION reached 31 in v2.3.0) |
-| v2.3.0 or later | **Drop-in.** SNAPSHOT_VERSION has been unchanged at 31 since v2.3.0, including the current v2.4.3 release. No re-import and no re-sync |
+| Synced from genesis before v2.0.1 | **Full `mithril-import`**, or a new sync: Byron epoch boundary blocks can be missing |
+| v2.1.0 to v2.8.0, to the first release after v2.8.0 | None is needed. But the node replays the whole chain from genesis at the first start, which can take days on mainnet. See [Upgrading](../reference/upgrading.md#release-after-v280) |
 
 v2.4.0 additionally introduced two new files inside the database directory —
 `lock` and `immutable/clean`. Both are created automatically; no operator action

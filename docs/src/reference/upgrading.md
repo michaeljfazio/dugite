@@ -20,7 +20,7 @@ upgrade costs you:
 | UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **52**, defined at
+The current value is **54**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
 
 The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
@@ -94,6 +94,25 @@ cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
 bytes from the Haskell snapshot.
+
+**Work through these steps in this order.** Steps 2 to 8 are explained below, under words
+like those here.
+
+1. *Keep a way back:* stop the node and copy the database, or import into a new directory.
+   Do not expect the older version to open the database afterwards.
+2. *Block producer:* make the VRF key file private, and check the counter of the
+   operational certificate.
+3. *Block producer and its relays:* no `InitiatorOnly` on the producer; behind NAT, check
+   the address and port that the relay lists. **Do this before you upgrade the relays.**
+4. *Relay behind NAT, a proxy or a load balancer:* set the two limits per address to `0`.
+5. *Node configuration:* the hard fork lines (preview and networks of your own), then
+   `dugite-config validate`.
+6. *Topology file:* the check with `jq`, and `trustable` in Praos mode.
+7. *Service file:* take out the options that are refused, and give the node 300 seconds to
+   stop.
+8. *Metrics, dashboards, scripts:* the metrics address, the renamed metric, and every
+   script that calls `dugite-cli`.
+9. Upgrade one node at a time, with the [procedure](#upgrade-procedure) below.
 
 **Preview, sanchonet and networks of your own: check the node configuration before you
 upgrade.** The chain now starts in the era that the configuration gives, as with
@@ -178,22 +197,38 @@ interface. Until now it dialled them a second time from any port. Listen on `0.0
 cardano-node has the same rule. A local root that cannot be reached is logged at Info: `could not
 connect to a local root: ... (dialled from <address>)`.
 
-**Before you upgrade the relays of a block producer: check that the producer does not use
-`InitiatorOnly`.** Behind dugite relays such a producer could work until now, late and by
-chance. From this release on its blocks reach nobody: like cardano-node, a relay no longer
-fetches blocks over a connection that was opened in this mode. Two setups are affected:
+**Check now that no block producer uses `InitiatorOnly`, before you upgrade its relays.** Our
+guides recommended it for producers by mistake. A cardano-node relay gets none of the blocks
+of such a producer. A dugite relay got some of them until now, late and by chance: with a version
+shortly before this release, none in the first 15 minutes, and 378 of 461 after 40 minutes, with
+long gaps. **From this release on a dugite relay gets none either:** like cardano-node, it no
+longer fetches blocks over a connection that was opened in this mode.
 
-- The producer's configuration has `DiffusionMode` `InitiatorOnly`.
-- The producer's topology has `"diffusionMode": "InitiatorOnly"` in the group of its relays,
-  and the relays cannot dial the producer, for example because it is behind NAT.
+*How to recognise it.* The producer goes on forging, and v2.8.0 shows this too:
 
-Change them in this order:
+- The log has the warning `Forged block announced but NO peers are subscribed` for most or all
+  of the blocks it makes, and `dugite_forge_announce_no_subscribers_total` grows with each
+  warning. While an older dugite relay fetches its blocks, the warning is not there.
+- `dugite_blocks_announced_total` and `dugite_peers_hot` look healthy all the same.
+- This release also logs a warning at the start of a node with forging keys whose
+  configuration has `DiffusionMode` `InitiatorOnly`.
 
-1. Let only your relays connect to the producer's N2N port, with a firewall. With
-   `DiffusionMode` `InitiatorOnly` the port was closed; the next step opens it.
-2. Set `InitiatorAndResponder` on the producer, in both places, and restart it. If it is
-   behind NAT, see [Producers behind NAT](../running/topology.md#producers-behind-nat).
-3. Upgrade the relays.
+*Look for the setting in two places*, whether you see these signs or not:
+
+- The producer's configuration has `"DiffusionMode": "InitiatorOnly"`, or your Helm values set
+  `network.diffusionMode` to it.
+- The producer's topology has `"diffusionMode": "InitiatorOnly"` in the group of its relays.
+  That does harm if the relays cannot dial the producer, for example because it is behind NAT.
+
+*Change it in this order:*
+
+1. **Firewall:** let only your relays connect to the producer's N2N port, with a firewall or
+   the chart's NetworkPolicy. With `DiffusionMode` `InitiatorOnly` the port was closed; the
+   next step opens it.
+2. **Producer:** set `InitiatorAndResponder`, the default, in both places, and restart it.
+3. **Relays:** list the producer in the `localRoots` of each relay, and only then upgrade them.
+   If the producer is behind NAT, see
+   [Producers behind NAT](../running/topology.md#producers-behind-nat).
 
 **Before you upgrade a node in Praos mode: check `trustable` in its topology.** A node
 with `bootstrapPeers` now follows cardano-node's rule: while its chain is too old it
@@ -221,18 +256,6 @@ peer either it is alone and does not catch up.** A relay whose block producer is
   `"bootstrapPeers": null` and `"useLedgerAfterSlot": -1`. In the Helm chart that is
   `topology.bootstrapPeers: false`, since null stands for the release's list there. A
   SIGHUP applies a changed topology.
-
-**Check now that no block producer runs with `DiffusionMode` `InitiatorOnly`.** Our guides
-recommended it for producers by mistake: with this mode no relay fetches the producer's
-blocks, as with cardano-node. The producer goes on forging. You can recognise it by a warning
-for each forged block, `Forged block announced but NO peers are subscribed`, and by the metric
-`dugite_forge_announce_no_subscribers_total`, which grows with each of them. If its
-configuration file has `"DiffusionMode": "InitiatorOnly"`, or your Helm values set
-`network.diffusionMode` to it, change that. First let only your relays connect to its N2N
-port, with a firewall or the chart's NetworkPolicy, because the producer listens there
-afterwards. Then remove the line, restart the producer, and list it in each relay's
-`localRoots`. This release logs a warning when a node with forging keys
-starts in that mode.
 
 **Before you upgrade a block producer: check the VRF key file's permissions.** The node
 does not start if users other than the owner and the group have any permission on it
@@ -368,6 +391,12 @@ of going on without it. Take them out of your service file before you upgrade. W
 limits ledger snapshots during a bulk sync is `SnapshotMinIntervalBulkSync` under
 `LowLevelGenesisOptions` in the node configuration (seconds, default 1800). The Helm
 chart, the compose files and the scripts of this repository never passed them.
+
+**Give the node 300 seconds to stop, wherever it is supervised:** `TimeoutStopSec=300` in
+systemd, `terminationGracePeriodSeconds: 300` in Kubernetes, `--stop-timeout 300` for
+`docker run`, `stop_grace_period: 300s` in Compose. Docker and Compose kill it after 10
+seconds otherwise. Our unit files and the chart have the value. A stop that is stuck ends by
+itself before that.
 
 **`--skip-eagerly-validated-header-crypto` will be removed.** The option never had
 an effect: the only code that read it was never called. A node started with it
@@ -703,7 +732,8 @@ stamps the `immutable/clean` marker, and saves a final ledger snapshot.
 `kill -9` skips all of that. The active chunk's index and the clean marker are
 left in an unknown state, so the next start pays for an index rebuild and
 possibly a chunk reconciliation. Wait for the process to actually exit — the
-final snapshot can take minutes on large databases.
+final snapshot can take minutes on large databases. Your supervisor has to allow for that:
+give it 300 seconds.
 
 A second SIGTERM during shutdown forces an immediate exit (`exit 143`), so do
 not spam the signal.
@@ -769,6 +799,9 @@ lines are the ones that matter:
 | Log line | Meaning |
 |---|---|
 | `Quarantined unreadable ledger snapshot` | `SNAPSHOT_VERSION` changed — replay is running, this is expected on a version bump |
+| `STORED CHAIN DAMAGED` with `there is a gap` | Blocks are missing in the stored chain, as v2.8.0 left it on mainnet after a Mithril import. The node removes those after the gap and fetches them again |
+| `This node's own ledger state may be wrong` | Headers of several peers do not fit this node's ledger. The message says how to make the state again |
+| `Failed to import Haskell ledger snapshot` | The ledger state of a Mithril import could not be used, and the node replays from genesis. Stop it and import again |
 | `UTxO store cannot be used with this node` | The UTxO store schema changed — the store is wiped and the ledger replays from genesis, expected on a schema bump |
 | `ImmutableDB: unclean shutdown detected (no clean marker)` | Previous stop was not graceful; the block index is being rebuilt |
 | `Ledger tip is BELOW the ImmutableDB tip after replay` | Ledger/immutable seam — see [Troubleshooting](./troubleshooting.md#ledger-tip-is-below-the-immutabledb-tip) |
@@ -818,11 +851,15 @@ Never delete `immutable/` for this.
 ## Re-import (only when the matrix says so)
 
 ```bash
-# Stop the node FIRST: mithril-import is refused while it runs.
+# Stop the node FIRST: mithril-import is refused while it runs on this directory.
 kill $(pidof dugite-node)
 
 dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
 ```
+
+**This replaces the database in that directory.** The import downloads and checks
+everything first. Then it deletes `immutable/`, every `ledger-snapshot*` and `utxo-store/`.
+Into a new, empty directory it deletes nothing, and the old node can run on meanwhile.
 
 Network magic: mainnet `764824073`, preview `2`, preprod `1`. See
 [Mithril Snapshot Import](../running/mithril.md).
