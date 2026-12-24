@@ -19,7 +19,7 @@ dugite-cli stake-address key-gen \
 
 ## build
 
-Build a stake (reward) address from a stake verification key:
+Build a stake (reward) address from a stake verification key or a script:
 
 ```bash
 dugite-cli stake-address build \
@@ -29,7 +29,7 @@ dugite-cli stake-address build \
 
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
-| `--stake-verification-key-file` | Yes | | Path to the stake verification key |
+| `--stake-verification-key`, `--stake-verification-key-file`, `--stake-key-hash` or `--stake-script-file` | Yes, one | | The key, its file, its hash, or a script |
 | `--mainnet` or `--testnet-magic` | Yes, or `CARDANO_NODE_NETWORK_ID` | | Network of the address |
 | `--out-file` | No | | Output file (prints to stdout if omitted) |
 
@@ -52,7 +52,7 @@ dugite-cli stake-address registration-certificate \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--stake-verification-key-file` | Yes | Path to the stake verification key |
+| Stake credential | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
 | `--key-reg-deposit-amt` | No | Deposit amount in lovelace (Conway era; omit for legacy Shelley cert) |
 | `--out-file` | Yes | Output path for the certificate |
 
@@ -71,7 +71,7 @@ dugite-cli stake-address deregistration-certificate \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--stake-verification-key-file` | Yes | Path to the stake verification key |
+| Stake credential | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
 | `--key-reg-deposit-amt` | No | Deposit refund amount (Conway era; omit for legacy Shelley cert) |
 | `--out-file` | Yes | Output path for the certificate |
 
@@ -88,8 +88,8 @@ dugite-cli stake-address delegation-certificate \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--stake-verification-key-file` | Yes | Path to the stake verification key |
-| `--stake-pool-id` | Yes | Pool ID to delegate to (bech32 or hex) |
+| Stake credential | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
+| Stake pool | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
 | `--out-file` | Yes | Output path for the certificate |
 
 ## vote-delegation-certificate
@@ -118,11 +118,20 @@ dugite-cli stake-address vote-delegation-certificate \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--stake-verification-key-file` | Yes | Path to the stake verification key |
-| `--drep-verification-key-file` | No | DRep verification key file (mutually exclusive with --always-abstain/--always-no-confidence) |
-| `--always-abstain` | No | Use the special always-abstain DRep |
-| `--always-no-confidence` | No | Use the special always-no-confidence DRep |
+| Stake credential | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
+| DRep | Yes | One of the [options below](#naming-a-credential-a-pool-or-a-drep) |
 | `--out-file` | Yes | Output path for the certificate |
+
+## Naming a credential, a pool or a DRep
+
+The certificate commands take exactly one option of each kind they need. Without one, or with two of a
+kind, they fail, as in `cardano-cli`.
+
+| Kind | Options |
+|------|---------|
+| Stake credential | `--stake-verification-key` (bech32 or hex), `--stake-verification-key-file`, `--stake-key-hash`, `--stake-script-file`, `--stake-address` |
+| Stake pool | `--stake-pool-id` (bech32 or hex), `--stake-pool-verification-key`, `--stake-pool-verification-extended-key`, `--cold-verification-key-file` |
+| DRep | `--drep-verification-key`, `--drep-verification-key-file`, `--drep-key-hash`, `--drep-script-hash`, `--always-abstain`, `--always-no-confidence` |
 
 ## key-hash
 
@@ -135,7 +144,8 @@ dugite-cli stake-address key-hash \
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--stake-verification-key-file` | Yes | Path to the stake verification key |
+| `--stake-verification-key` or `--stake-verification-key-file` | Yes, one | The key (bech32 or hex) or its file |
+| `--out-file` | No | Output file (prints to stdout if omitted) |
 
 This is the cardano-cli-compatible equivalent of `dugite-cli key
 verification-key-hash --verification-key-file stake.vkey` (see
