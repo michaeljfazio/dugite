@@ -29,6 +29,11 @@
 //! so they can be decoded on-demand or passed through to consumers that need
 //! the full fidelity wire format.
 
+use std::collections::BTreeSet;
+
+use minicbor::data::Type;
+
+use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::hash::Hash28;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -36,8 +41,8 @@ use dugite_primitives::time::EpochNo;
 
 use super::cbor_utils::{
     bounded_alloc_capacity, decode_array_len, decode_bytes, decode_credential, decode_hash28,
-    decode_hash32, decode_map_len, decode_rational, decode_seq, decode_text, decode_uint,
-    skip_cbor_value, MapReader,
+    decode_hash32, decode_rational, decode_seq, decode_text, decode_uint, skip_cbor_value,
+    MapReader,
 };
 use super::certstate::{decode_drep, decode_drep_state};
 use super::pparams::decode_pparams;
@@ -450,8 +455,6 @@ pub struct HaskellProposals {
 /// ultimately every reward until an exact-drain withdrawal failed and chain
 /// advance halted permanently.
 pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, SerializationError> {
-    use crate::decode::reader::Reader;
-
     let mut r = Reader::new(data);
 
     // ── Outer `array(2) [roots, omap]` wrapper ──────────────────────────
@@ -622,87 +625,107 @@ fn decode_gov_action_id(
     Ok(HaskellGovActionId { tx_hash, index })
 }
 
-/// Result row from [`decode_credential_vote_map`]: `((credential_tag,
-/// hash28), vote)` where `credential_tag` is `0` for key-credentials
-/// and `1` for script-credentials. Lifted into a `type` alias to
-/// silence clippy::type_complexity on the return type.
-type CredentialVoteRow = ((u8, Hash28), HaskellVote);
+/// Upper bound on the votes of one kind on one action: headroom against a tampered
+/// snapshot, not a protocol limit.
+const MAX_VOTES: usize = 4_000_000;
 
-fn decode_credential_vote_map(
-    r: &mut crate::decode::reader::Reader<'_>,
-) -> Result<Vec<CredentialVoteRow>, SerializationError> {
-    let map_len = r.read_map_header()?;
-    let len = map_len.ok_or_else(|| {
-        SerializationError::CborDecode(
-            "credential→vote map: expected definite-length, got indefinite".into(),
-        )
-    })?;
-    // The declared length is untrusted CBOR: refuse one larger than the bytes
-    // left (each entry is at least one byte) before sizing the vector from it.
-    let cap = bounded_alloc_capacity(
-        usize::try_from(len).unwrap_or(usize::MAX),
-        usize::MAX,
-        r.remaining(),
-    )?;
-    let mut out = Vec::with_capacity(cap);
-    for _ in 0..len {
-        // Credential = array(2) [tag(0=key,1=script), hash28]
-        let arr_len = r.read_array_header()?;
-        if arr_len != Some(2) {
-            return Err(SerializationError::CborDecode(format!(
-                "credential: expected array(2), got {arr_len:?}"
-            )));
+/// Read a `Map` as cardano-ledger writes and reads it, its entries in wire order.
+///
+/// cardano-ledger-binary rev 8af7a3a915: `encodeMap` (`Encoding/Encoder.hs` L397-407) writes
+/// a definite map up to `lengthThreshold = 23` entries (L442-443) and an indefinite
+/// `bf .. ff` map above it. `decodeMapByKey` (`Decoding/Decoder.hs` L800-820) reads both forms
+/// at any size, and refuses a repeated key from version 9 on, the version of a Conway state.
+///
+/// `max_len` bounds the count of entries in both forms.
+fn read_bounded_map<'b, K: Ord, V>(
+    r: &mut Reader<'b>,
+    what: &str,
+    max_len: usize,
+    mut entry: impl FnMut(&mut Reader<'b>) -> Result<(K, V), SerializationError>,
+) -> Result<Vec<(K, V)>, SerializationError> {
+    let error = |why: String| SerializationError::CborDecode(format!("{what}: {why}"));
+    let mut out = Vec::new();
+    match r.read_map_header()? {
+        Some(len) => {
+            let len = usize::try_from(len).unwrap_or(usize::MAX);
+            out.reserve_exact(bounded_alloc_capacity(len, max_len, r.remaining())?);
+            for _ in 0..len {
+                out.push(entry(r)?);
+            }
         }
-        let tag = r.read_uint()? as u8;
-        let hash_bytes = r.read_bytes()?;
-        if hash_bytes.len() != 28 {
-            return Err(SerializationError::CborDecode(format!(
-                "credential hash: expected 28 bytes, got {}",
-                hash_bytes.len()
-            )));
+        None => {
+            while r.peek_major()? != Type::Break {
+                if out.len() >= max_len {
+                    return Err(error(format!("more than {max_len} entries")));
+                }
+                out.push(entry(r)?);
+            }
+            r.expect_break()?;
         }
-        let mut h = [0u8; 28];
-        h.copy_from_slice(hash_bytes);
-        let cred = Hash28::from_bytes(h);
-        let vote = decode_vote(r)?;
-        out.push(((tag, cred), vote));
+    }
+    let distinct = out.iter().map(|(k, _)| k).collect::<BTreeSet<_>>().len();
+    if distinct != out.len() {
+        return Err(error(format!(
+            "{} entries with {distinct} different keys",
+            out.len()
+        )));
     }
     Ok(out)
 }
 
-fn decode_pool_vote_map(
-    r: &mut crate::decode::reader::Reader<'_>,
-) -> Result<Vec<(Hash28, HaskellVote)>, SerializationError> {
-    let map_len = r.read_map_header()?;
-    let len = map_len.ok_or_else(|| {
-        SerializationError::CborDecode(
-            "pool→vote map: expected definite-length, got indefinite".into(),
-        )
-    })?;
-    // The declared length is untrusted CBOR: refuse one larger than the bytes
-    // left (each entry is at least one byte) before sizing the vector from it.
-    let cap = bounded_alloc_capacity(
-        usize::try_from(len).unwrap_or(usize::MAX),
-        usize::MAX,
-        r.remaining(),
-    )?;
-    let mut out = Vec::with_capacity(cap);
-    for _ in 0..len {
-        // KeyHash 'StakePool = bytes(28) — direct bytestring, no wrapper.
-        let hash_bytes = r.read_bytes()?;
-        if hash_bytes.len() != 28 {
-            return Err(SerializationError::CborDecode(format!(
-                "pool key hash: expected 28 bytes, got {}",
-                hash_bytes.len()
-            )));
-        }
-        let mut h = [0u8; 28];
-        h.copy_from_slice(hash_bytes);
-        let pool_id = Hash28::from_bytes(h);
-        let vote = decode_vote(r)?;
-        out.push((pool_id, vote));
+/// A `KeyHash` or `ScriptHash`: 28 bytes.
+fn read_hash28(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
+    let bytes = r.read_bytes()?;
+    let bytes: [u8; 28] = bytes
+        .try_into()
+        .map_err(|_| SerializationError::InvalidLength {
+            expected: 28,
+            got: bytes.len(),
+        })?;
+    Ok(Hash28::from_bytes(bytes))
+}
+
+/// A `Credential`: `array(2) [0 = key | 1 = script, hash28]`.
+fn read_credential(r: &mut Reader<'_>) -> Result<(u8, Hash28), SerializationError> {
+    let len = r.read_array_header()?;
+    if len != Some(2) {
+        return Err(SerializationError::CborDecode(format!(
+            "credential: expected array(2), got {len:?}"
+        )));
     }
-    Ok(out)
+    let tag = match r.read_uint()? {
+        0 => 0,
+        1 => 1,
+        other => {
+            return Err(SerializationError::CborDecode(format!(
+                "credential: unknown tag {other}"
+            )))
+        }
+    };
+    Ok((tag, read_hash28(r)?))
+}
+
+/// An entry of [`decode_credential_vote_map`]: `((credential tag, hash28), vote)`, tag 0 for a
+/// key and 1 for a script.
+type CredentialVoteRow = ((u8, Hash28), HaskellVote);
+
+/// `gasCommitteeVotes` and `gasDRepVotes`: `Map (Credential r) Vote`
+/// (`Conway/Governance/Procedures.hs` L234-235).
+fn decode_credential_vote_map(
+    r: &mut Reader<'_>,
+) -> Result<Vec<CredentialVoteRow>, SerializationError> {
+    read_bounded_map(r, "votes by credential", MAX_VOTES, |r| {
+        Ok((read_credential(r)?, decode_vote(r)?))
+    })
+}
+
+/// `gasStakePoolVotes`: `Map (KeyHash StakePool) Vote` (`Procedures.hs` L236).
+fn decode_pool_vote_map(
+    r: &mut Reader<'_>,
+) -> Result<Vec<(Hash28, HaskellVote)>, SerializationError> {
+    read_bounded_map(r, "votes by pool", MAX_VOTES, |r| {
+        Ok((read_hash28(r)?, decode_vote(r)?))
+    })
 }
 
 fn decode_vote(
@@ -731,29 +754,14 @@ pub fn decode_committee(data: &[u8]) -> Result<(HaskellCommittee, usize), Serial
         )));
     }
 
-    // [0] committeeMembers — definite-length map
-    let (map_len, n) = decode_map_len(&data[off..])?;
-    off += n;
-    let map_len = map_len.ok_or_else(|| {
-        SerializationError::CborDecode(
-            "Committee.members: expected definite-length map, got indefinite".into(),
-        )
-    })?;
-
-    // #554: cap declared length to prevent allocation bomb via tampered gov-state.
-    let members_cap = bounded_alloc_capacity(
-        map_len,
-        MAX_COMMITTEE_MEMBERS,
-        data.len().saturating_sub(off),
-    )?;
-    let mut members: Vec<CommitteeMember> = Vec::with_capacity(members_cap);
-    for _ in 0..map_len {
-        let (cred, n) = decode_credential(&data[off..])?;
-        off += n;
-        let (expiry, n) = decode_uint(&data[off..])?;
-        off += n;
-        members.push((cred, expiry));
-    }
+    // [0] committeeMembers: `Map (Credential ColdCommitteeRole) EpochNo`
+    // (`Conway/Governance/Procedures.hs` L611-616, written at L649-654).
+    let mut r = Reader::new(&data[off..]);
+    let members: Vec<CommitteeMember> =
+        read_bounded_map(&mut r, "Committee.members", MAX_COMMITTEE_MEMBERS, |r| {
+            Ok((read_credential(r)?, r.read_uint()?))
+        })?;
+    off += r.position();
 
     // [1] committeeThreshold — tag(30) array(2) [uint, uint].  `decode_rational`
     // accepts both tagged and untagged forms; Conway's `Committee` always tags
@@ -1003,6 +1011,229 @@ mod proposals_roots_tests {
         assert!(decode_credential_vote_map(&mut r).is_err());
         let mut r = crate::decode::reader::Reader::new(&bytes);
         assert!(decode_pool_vote_map(&mut r).is_err());
+    }
+
+    /// `n` as the head of a CBOR item of `major`.
+    fn head(major: u8, n: usize) -> Vec<u8> {
+        match n {
+            0..=23 => vec![(major << 5) | n as u8],
+            24..=0xff => vec![(major << 5) | 24, n as u8],
+            _ => [&[(major << 5) | 25][..], &(n as u16).to_be_bytes()].concat(),
+        }
+    }
+
+    /// The `i`-th hash in ascending order.
+    fn hash(i: usize) -> Hash28 {
+        let mut bytes = [0xa5; 28];
+        bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        Hash28::from_bytes(bytes)
+    }
+
+    /// The `i`-th of `n` credentials in Haskell's order, `ScriptHashObj` first.
+    fn credential(i: usize, n: usize) -> (u8, Hash28) {
+        (u8::from(i < n / 3), hash(i))
+    }
+
+    fn credential_bytes((tag, hash): (u8, Hash28)) -> Vec<u8> {
+        [&[0x82, tag, 0x58, 0x1c][..], hash.as_bytes()].concat()
+    }
+
+    /// The three maps with `n` entries: votes by credential, votes by pool, and members.
+    fn entries(n: usize) -> [Vec<Vec<u8>>; 3] {
+        let key = |i| credential_bytes(credential(i, n));
+        let vote = |i: usize| vec![(i % 3) as u8];
+        [
+            (0..n).map(|i| [key(i), vote(i)].concat()).collect(),
+            (0..n)
+                .map(|i| [&[0x58, 0x1c][..], hash(i).as_bytes(), &vote(i)].concat())
+                .collect(),
+            (0..n)
+                .map(|i| [key(i), head(0, 500 + i)].concat())
+                .collect(),
+        ]
+    }
+
+    fn definite(entries: &[Vec<u8>]) -> Vec<u8> {
+        [head(5, entries.len()), entries.concat()].concat()
+    }
+
+    fn indefinite(entries: &[Vec<u8>]) -> Vec<u8> {
+        [&[0xbf][..], &entries.concat(), &[0xff]].concat()
+    }
+
+    /// `encodeMap` from version 2 on: definite up to 23 entries, indefinite above.
+    fn encode_map(entries: &[Vec<u8>]) -> Vec<u8> {
+        if entries.len() <= 23 {
+            definite(entries)
+        } else {
+            indefinite(entries)
+        }
+    }
+
+    fn committee_of(members: &[u8]) -> Vec<u8> {
+        [&[0x82][..], members, &[0xd8, 0x1e, 0x82, 2, 3]].concat()
+    }
+
+    /// Read `map` with the `which`-th of the three readers. All of the bytes must be read, and
+    /// the number of entries is returned.
+    fn read_whole(which: usize, map: &[u8]) -> Result<usize, String> {
+        let (count, read, len) = if which == 2 {
+            let bytes = committee_of(map);
+            let (committee, read) = decode_committee(&bytes).map_err(|e| e.to_string())?;
+            (committee.members.len(), read, bytes.len())
+        } else {
+            let mut r = Reader::new(map);
+            let count = if which == 0 {
+                decode_credential_vote_map(&mut r).map(|v| v.len())
+            } else {
+                decode_pool_vote_map(&mut r).map(|v| v.len())
+            };
+            (count.map_err(|e| e.to_string())?, r.position(), map.len())
+        };
+        if read != len {
+            return Err(format!("read {read} of {len} bytes"));
+        }
+        Ok(count)
+    }
+
+    /// Votes and committee members are read whole and in order, in the form cardano-ledger
+    /// writes for their number and in the other form, which its decoder takes too.
+    #[test]
+    fn votes_and_members_are_read_in_both_forms_of_a_map() {
+        for n in [0, 1, 22, 23, 24, 25, 255, 256, 300] {
+            let votes = [HaskellVote::No, HaskellVote::Yes, HaskellVote::Abstain];
+            let vote = |i: usize| votes[i % 3];
+            let [by_credential, by_pool, members] = entries(n);
+            assert_eq!(encode_map(&by_pool)[0] == 0xbf, n > 23);
+            for form in [encode_map, definite, indefinite] {
+                let bytes = form(&by_credential);
+                let mut r = Reader::new(&bytes);
+                assert_eq!(
+                    decode_credential_vote_map(&mut r).unwrap(),
+                    (0..n)
+                        .map(|i| (credential(i, n), vote(i)))
+                        .collect::<Vec<_>>(),
+                    "{n} votes by credential"
+                );
+                assert_eq!(r.position(), bytes.len());
+
+                let bytes = form(&by_pool);
+                let mut r = Reader::new(&bytes);
+                assert_eq!(
+                    decode_pool_vote_map(&mut r).unwrap(),
+                    (0..n).map(|i| (hash(i), vote(i))).collect::<Vec<_>>(),
+                    "{n} votes by pool"
+                );
+                assert_eq!(r.position(), bytes.len());
+
+                let bytes = committee_of(&form(&members));
+                let (committee, read) = decode_committee(&bytes).unwrap();
+                assert_eq!(
+                    committee.members,
+                    (0..n)
+                        .map(|i| (credential(i, n), 500 + i as u64))
+                        .collect::<Vec<_>>(),
+                    "{n} members"
+                );
+                assert_eq!(committee.threshold, (2, 3));
+                assert_eq!(read, bytes.len());
+            }
+        }
+    }
+
+    /// A map without its end, with an end in the wrong place, or with another number of
+    /// entries than it declares is refused.
+    #[test]
+    fn a_map_with_a_missing_or_wrong_end_is_refused() {
+        for n in [1, 23, 24, 300] {
+            for (which, entries) in entries(n).iter().enumerate() {
+                assert_eq!(read_whole(which, &indefinite(entries)), Ok(n));
+                assert_eq!(read_whole(which, &definite(entries)), Ok(n));
+
+                let body = entries.concat();
+                let value = if which == 2 { 3 } else { 1 };
+                let bad = [
+                    // No break: for the committee, its threshold follows.
+                    [&[0xbf][..], &body].concat(),
+                    // Another "simple" value in the place of the break.
+                    [&[0xbf][..], &body, &[0xf6]].concat(),
+                    // The break in the place of the last value.
+                    [&[0xbf][..], &body[..body.len() - value], &[0xff]].concat(),
+                    // Two breaks, and a break after a definite map.
+                    [&[0xbf][..], &body, &[0xff, 0xff]].concat(),
+                    [&definite(entries)[..], &[0xff]].concat(),
+                    // One entry more and one entry less than declared.
+                    [head(5, n + 1), body.clone()].concat(),
+                    [head(5, n - 1), body.clone()].concat(),
+                    // An array.
+                    [&[0x9f][..], &body, &[0xff]].concat(),
+                ];
+                for (i, bytes) in bad.iter().enumerate() {
+                    assert!(read_whole(which, bytes).is_err(), "{which}, {n}, {i}");
+                }
+                // Cut short anywhere. A committee has its threshold after the map.
+                if which < 2 {
+                    let whole = indefinite(entries);
+                    for end in 0..whole.len() {
+                        assert!(
+                            read_whole(which, &whole[..end]).is_err(),
+                            "{which}, {n}, {end}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// From version 9 on `decodeMap` refuses a repeated key, also with the same value.
+    #[test]
+    fn a_repeated_key_is_refused_in_both_forms() {
+        for n in [2, 23, 24, 300] {
+            for (which, mut entries) in entries(n).into_iter().enumerate() {
+                entries[n - 1] = entries[0].clone();
+                for form in [definite, indefinite] {
+                    let error = read_whole(which, &form(&entries)).unwrap_err();
+                    let want = format!("{n} entries with {} different keys", n - 1);
+                    assert!(error.contains(&want), "{which}, {n}: {error}");
+                }
+            }
+        }
+    }
+
+    /// The same bound holds for a declared count and for entries as they come.
+    #[test]
+    fn a_map_with_more_entries_than_the_bound_is_refused_in_both_forms() {
+        let read = |bytes: &[u8]| {
+            let mut r = Reader::new(bytes);
+            read_bounded_map(&mut r, "test", 30, |r| Ok((r.read_uint()?, r.read_uint()?)))
+                .map(|entries| entries.len())
+        };
+        for form in [definite, indefinite] {
+            let entries: Vec<_> = (0..31).map(|i| [head(0, i), vec![0]].concat()).collect();
+            assert_eq!(read(&form(&entries[..30])).unwrap(), 30);
+            assert!(read(&form(&entries)).is_err());
+        }
+
+        let member = |i| [credential_bytes((0, hash(i))), vec![7]].concat();
+        let members: Vec<_> = (0..=MAX_COMMITTEE_MEMBERS).map(member).collect();
+        for form in [definite, indefinite] {
+            assert_eq!(
+                read_whole(2, &form(&members[1..])),
+                Ok(MAX_COMMITTEE_MEMBERS)
+            );
+            assert!(read_whole(2, &form(&members)).is_err());
+        }
+    }
+
+    /// `Credential` has the tags 0 and 1. 256 is not 0.
+    #[test]
+    fn a_credential_with_another_tag_is_refused() {
+        for tag in [&[0x02][..], &[0x19, 0x01, 0x00]] {
+            let entry = [&[0x82][..], tag, &[0x58, 0x1c], &[7; 28], &[1]].concat();
+            for which in [0, 2] {
+                assert!(read_whole(which, &definite(std::slice::from_ref(&entry))).is_err());
+            }
+        }
     }
 
     /// Build `array(1) [ array(2) [ bytes(32), uint ] ]` — a `SJust GovPurposeId`.
