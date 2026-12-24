@@ -133,6 +133,9 @@ async fn a_wrong_nonce_in_an_import_blames_nobody_and_tells_the_operator() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_honest_peer_passes_over_forks_and_rollbacks() {
     let (mut h, tip, _) = node().await;
+    // The harness puts its pool into the live ledger only. Going back to `tip` has to
+    // find it too.
+    h.node.reanchor_ledger_seq("the state with the pool").await;
     let first = chain(&h, tip, 2, 3).await;
     let slot = header_of(&first[0].1).slot.0;
     // From a later slot on, so with other blocks, and one more.

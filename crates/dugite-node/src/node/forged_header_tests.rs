@@ -434,11 +434,18 @@ async fn a_keyless_forger_is_cut_off_and_the_honest_peer_kept_in_genesis_mode() 
     let honest_addr: SocketAddr = "127.0.0.1:39801".parse().unwrap();
     let forger_addr: SocketAddr = "127.0.0.1:39802".parse().unwrap();
     // Fragments are read through handles taken here: a killed peer leaves the
-    // registry.
+    // registry. So neither peer serves a header before both are taken.
+    let pace = Arc::new(tokio::sync::Semaphore::new(0));
     let mut sessions = Vec::new();
     let mut fragments = HashMap::new();
     for (addr, headers) in [(honest_addr, &honest), (forger_addr, &forged)] {
-        sessions.push(start(&mut lc, addr, tip, headers.clone()));
+        sessions.push(start_paced(
+            &mut lc,
+            addr,
+            tip,
+            headers.clone(),
+            pace.clone(),
+        ));
         let registry = lc.peer_registry.clone();
         eventually("the peer registers", || match registry.get(&addr) {
             Some(state) => {
@@ -449,6 +456,8 @@ async fn a_keyless_forger_is_cut_off_and_the_honest_peer_kept_in_genesis_mode() 
         })
         .await;
     }
+
+    pace.add_permits(honest.len() + forged.len());
 
     // Both sessions run out: the honest peer has served its chain, and the
     // forger has either served its own or been ended.
