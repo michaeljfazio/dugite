@@ -257,13 +257,11 @@ async fn a_protocol_fault_is_a_failure_only_if_we_had_taken_the_connection() {
             let fault = PeerFailureKind::ProtocolFault(number);
             net.lc.peer_reported(net.peer, fault, &mut net.pm).await;
         } else {
-            // BlockFetch has no message 99.
+            // BlockFetch has no message 99. Nothing else ends the connection: idle ones are
+            // closed by the loop of the node (`close_idle_connections`), which does not run here.
             let blockfetch = net.remote.blockfetch_client_channel.take().unwrap();
-            let sent = Instant::now();
             blockfetch.send(vec![0x81, 0x18, 0x63]).await.unwrap();
             net.wait_for_connections(0).await;
-            // The message ended it, not a limit on idle connections (5 s).
-            assert!(sent.elapsed() < Duration::from_secs(3), "{case}");
         }
         assert_eq!(net.connections(), (0, 0), "{case}");
         let expected = Some((PeerState::Cold, u32::from(taken)));
