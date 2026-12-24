@@ -125,6 +125,10 @@ fn telescope(e: &mut Cbor, current: impl FnOnce(&mut Cbor)) {
 /// The `state` file. `peras` is the encoded third element, which cardano-node 11.1 does not
 /// write (`encodeExtLedgerState`, `Ledger/Extended.hs` L411-438).
 fn state_file(peras: Option<&[u8]>) -> Vec<u8> {
+    state_file_of(NEW_EPOCH_STATE, peras)
+}
+
+fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut e = Encoder::new(&mut out);
     e.array(2).unwrap().u8(1).unwrap(); // snapshotEncodingVersion1
@@ -136,7 +140,7 @@ fn state_file(peras: Option<&[u8]>) -> Vec<u8> {
         e.array(1).unwrap().array(3).unwrap();
         e.u64(TIP_SLOT).unwrap().u64(TIP_BLOCK).unwrap();
         e.bytes(&TIP_HASH).unwrap();
-        e.writer_mut().extend_from_slice(NEW_EPOCH_STATE);
+        e.writer_mut().extend_from_slice(new_epoch_state);
         e.u8(0).unwrap(); // shelleyAfterVoting
     });
     // `encodeHeaderState`, `HeaderValidation.hs` L728-740. The tip names its era.
@@ -533,6 +537,10 @@ async fn an_imported_ledger_goes_on_as_cardano_node_does() {
 /// `utxosInstantStake` from the UTxOs, and here these are of another chain than the recorded
 /// state. So that one map has to be the stake of the 400 outputs, and the rest the recording.
 fn assert_recorded_state_with_the_stake_of_the_tables(ledger: LedgerState, reply: &[u8]) {
+    assert_state_with_the_stake_of_the_tables(ledger, reply, NEW_EPOCH_STATE);
+}
+
+fn assert_state_with_the_stake_of_the_tables(ledger: LedgerState, reply: &[u8], state: &[u8]) {
     let mut stake = std::collections::BTreeMap::new();
     for (_, output) in ledger.utxo.utxo_set.iter() {
         let address = output.address.to_bytes();
@@ -558,7 +566,7 @@ fn assert_recorded_state_with_the_stake_of_the_tables(ledger: LedgerState, reply
     assert!(stake.len() > 10);
     assert_eq!(got, stake.into_iter().collect::<Vec<_>>());
 
-    let differences = differences(reply, NEW_EPOCH_STATE);
+    let differences = differences(reply, state);
     assert_eq!(differences.len(), 1, "{}", differences.join("\n"));
     assert!(differences[0].starts_with("/3/1/1/4: "), "{differences:?}");
 }
@@ -591,6 +599,126 @@ async fn a_snapshot_without_a_peras_state_is_imported() {
     let reply = ask(import(dir.path()).unwrap(), DEBUG_NEW_EPOCH_STATE).await;
     let ledger = import(dir.path()).unwrap();
     assert_recorded_state_with_the_stake_of_the_tables(ledger, &reply);
+}
+
+/// A list (major type 4) or a map (5) as cardano-ledger writes it: definite up to 23 elements,
+/// indefinite above (`variableListLenEncoding` and `variableMapLenEncoding`,
+/// cardano-ledger-binary `Encoding/Encoder.hs` L431-467, rev 8af7a3a915).
+fn collection(major: u8, elements: &[Vec<u8>]) -> Vec<u8> {
+    let all = elements.concat();
+    if elements.len() <= 23 {
+        [&[(major << 5) | elements.len() as u8][..], &all].concat()
+    } else {
+        [&[(major << 5) | 31][..], &all, &[0xff]].concat()
+    }
+}
+
+/// The recorded `NewEpochState` with `n` committee members and `n` proposals, of which the
+/// first has `n` votes of each kind. The members and the proposals are also in the pulser, and
+/// the deposits of the proposals in `utxosDeposited`.
+/// `voter` gives the number of the `i`-th voter.
+fn new_epoch_state_with(n: usize, voter: impl Fn(usize) -> usize) -> Vec<u8> {
+    let hash = |kind: u8, i: usize| {
+        let mut bytes = [kind; 28];
+        bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        bytes
+    };
+    // Haskell's order: scripts first.
+    let credential = |kind, i: usize| {
+        let is_script = u8::from(i < n / 3);
+        [&[0x82, is_script, 0x58, 0x1c][..], &hash(kind, i)].concat()
+    };
+    let votes = |kind| {
+        let vote = |i| [credential(kind, voter(i)), vec![(i % 3) as u8]].concat();
+        collection(5, &(0..n).map(vote).collect::<Vec<_>>())
+    };
+    let pool_vote = |i| [&[0x58, 0x1c][..], &hash(3, voter(i)), &[(i % 3) as u8]].concat();
+    let pool_votes = collection(5, &(0..n).map(pool_vote).collect::<Vec<_>>());
+    let proposal = |i: usize| {
+        let votes = if i == 0 {
+            [votes(1), votes(2), pool_votes.clone()].concat()
+        } else {
+            vec![0xa0; 3]
+        };
+        let mut id = [0x44; 32];
+        id[..2].copy_from_slice(&(i as u16).to_be_bytes());
+        [
+            &[0x87, 0x82, 0x58, 0x20][..],
+            &id,
+            &[0],
+            &votes,
+            // An `InfoAction` with a deposit of 1 lovelace.
+            &[0x84, 1, 0x58, 0x1d, 0xe0],
+            &[0x77; 28],
+            &[0x81, 6, 0x82, 0x61, b'x', 0x58, 0x20],
+            &[0x55; 32],
+            // From epoch 3 to 10.
+            &[3, 10],
+        ]
+        .concat()
+    };
+    let proposals = collection(4, &(0..n).map(proposal).collect::<Vec<_>>());
+    let member = |i| [credential(4, i), vec![20]].concat();
+    let members = collection(5, &(0..n).map(member).collect::<Vec<_>>());
+    let committee = [&[0x81, 0x82][..], &members, &[0xd8, 0x1e, 0x82, 2, 3]].concat();
+
+    // `utxosDeposited` is the sum of all deposits, of proposals too (`obligationGovState`,
+    // cardano-ledger 8af7a3a915 `Conway/Governance.hs` L418-424). dugite keeps the deposits and
+    // no sum, and answers with theirs.
+    let recorded_deposits = [0x1a, 0x20, 0x2f, 0xbf, 0x00];
+    let sum = 0x202f_bf00 + u32::try_from(n).unwrap();
+    let deposits = [&[0x1a][..], &sum.to_be_bytes()].concat();
+
+    // The recording has no proposal and an empty committee.
+    let no_members = [0x81, 0x82, 0xa0, 0xd8, 0x1e, 0x82, 0, 1];
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (path, recorded, new) in [
+        (&[1][..], &recorded_deposits[..], &deposits),
+        (&[3, 0, 1][..], &[0x80][..], &proposals),
+        (&[3, 1][..], &no_members[..], &committee),
+        (&[3, 6, 0, 0][..], &[0x80][..], &proposals),
+        (&[3, 6, 1, 0, 0][..], &no_members[..], &committee),
+    ] {
+        // In the `UTxOState`.
+        let old = at(NEW_EPOCH_STATE, &[&[3, 1, 1][..], path].concat());
+        assert_eq!(old, recorded, "{path:?}");
+        let start = old.as_ptr() as usize - NEW_EPOCH_STATE.as_ptr() as usize;
+        out.extend_from_slice(&NEW_EPOCH_STATE[from..start]);
+        out.extend_from_slice(new);
+        from = start + old.len();
+    }
+    out.extend_from_slice(&NEW_EPOCH_STATE[from..]);
+    out
+}
+
+/// A state with more than 23 votes, proposals or committee members, where cardano-ledger writes
+/// indefinite maps and lists, is imported whole: dugite's reply to `query ledger-state` has
+/// every one of them, in the same bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_with_any_number_of_votes_and_members_is_imported_whole() {
+    let tables = tables_file().0;
+    for n in [23, 24, 300] {
+        let state = new_epoch_state_with(n, |i| i);
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &state_file_of(&state, Some(&NO_PERAS)), &tables);
+        let reply = ask(import(dir.path()).unwrap(), DEBUG_NEW_EPOCH_STATE).await;
+        let ledger = import(dir.path()).unwrap();
+        assert_state_with_the_stake_of_the_tables(ledger, &reply, &state);
+    }
+}
+
+/// A state in which one voter has two votes on a proposal is refused, as cardano-node refuses it.
+#[test]
+fn a_state_with_a_repeated_voter_is_refused() {
+    let tables = tables_file().0;
+    for n in [23, 24] {
+        let state = new_epoch_state_with(n, |i| i.min(n - 2));
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &state_file_of(&state, Some(&NO_PERAS)), &tables);
+        let error = format!("{:#}", import(dir.path()).err().unwrap());
+        assert!(error.contains("different keys"), "{n}: {error}");
+    }
 }
 
 /// The imported outputs are the ones Koios shows for preview (looked up on 2026-12-23), one
