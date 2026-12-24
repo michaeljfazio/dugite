@@ -57,7 +57,8 @@ pub(crate) use governance::{
     pp_change_spo_threshold, prev_action_as_expected, DRepPPGroup, StakePoolPPGroup,
 };
 pub use non_myopic::{
-    leader_probability, performance_estimate, Likelihood, NonMyopic, DECAY_FACTOR, SAMPLE_SIZE,
+    leader_probability, performance_estimate, pool_desirability, Likelihood, NonMyopic,
+    DECAY_FACTOR, SAMPLE_SIZE,
 };
 pub use rewards::{
     compute_reward_update, forced_reward_update, pulsing_wire_view, ForcedRewardUpdate,

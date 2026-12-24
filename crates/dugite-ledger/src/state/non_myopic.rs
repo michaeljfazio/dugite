@@ -333,6 +333,52 @@ pub fn performance_estimate(likelihood: &[f32]) -> f64 {
     1.0
 }
 
+/// `calcStakePoolDesirability` (cardano-ledger 8af7a3a915 `Shelley/PoolRank.hs`), by which
+/// `getTopRankedPools` ranks the pools:
+///
+/// ```haskell
+/// if fTilde <= cost then 0 else (fTilde - cost) * (1 - margin)
+///   where
+///     fTilde = fTildeNumer / fTildeDenom
+///     fTildeNumer = p * fromRational (coinToRational r * (z0 + min s z0 * unboundRational a0))
+///     fTildeDenom = fromRational $ 1 + unboundRational a0
+///     s = toInteger pledge % max 1 (unCoin totalStake)
+///     z0 = 1 %. toIntegerNonZero nOpt
+/// ```
+///
+/// The argument of each `fromRational` is exact and rounded once; all else is `Double`. Two
+/// pools whose values differ in the last bit only change places, so the steps are Haskell's.
+///
+/// `n_opt` 0 counts as 1, as `getTopRankedPools` passes it.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_desirability(
+    total_stake: u64,
+    a0: (u64, u64),
+    n_opt: u64,
+    reward_pot: u64,
+    cost: u64,
+    margin: (u64, u64),
+    pledge: u64,
+    performance: f64,
+) -> f64 {
+    let ratio = |n: u64, d: u64| {
+        BigRational::new(BigInt::from(n), BigInt::from(if d == 0 { 1 } else { d }))
+    };
+    let from_rational = |r: BigRational| r.to_f64().unwrap_or(0.0);
+    let z0 = ratio(1, n_opt);
+    let s = ratio(pledge, total_stake);
+    let a0 = ratio(a0.0, a0.1);
+
+    let pot = ratio(reward_pot, 1) * (&z0 + s.min(z0.clone()) * &a0);
+    let f_tilde = performance * from_rational(pot) / from_rational(ratio(1, 1) + a0);
+    let cost = cost as f64;
+    if f_tilde <= cost {
+        0.0
+    } else {
+        (f_tilde - cost) * (1.0 - from_rational(ratio(margin.0, margin.1)))
+    }
+}
+
 /// Haskell `NonMyopic`, the fourth field of `EpochState`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NonMyopic {
@@ -676,6 +722,35 @@ mod tests {
         assert_eq!(performance_estimate(&normalised(0)), 0.035);
         assert_eq!(performance_estimate(&normalised(300)), 0.285);
         assert_eq!(performance_estimate(&normalised(1000)), 0.895);
+    }
+
+    /// `calcStakePoolDesirability` to the last bit, against a separate port of cardano-ledger
+    /// 8af7a3a915 to Python (exact fractions, rounded once by each `fromRational`).
+    #[test]
+    fn pool_desirability_is_the_haskell_double() {
+        const T: u64 = 1_000_000_000_000;
+        let value = |margin, pledge, performance| {
+            pool_desirability(
+                37_000 * T,
+                (3, 10),
+                3,
+                9 * T + 7,
+                340_000_000,
+                margin,
+                pledge,
+                performance,
+            )
+        };
+        assert_eq!(value((1, 100), 20 * T, 0.935), 2136817975885.238);
+        assert_eq!(value((0, 1), 50 * T, 0.935), 2159976528068.2083);
+        assert_eq!(value((3, 100), T, 0.915), 2047912328587.8716);
+        assert_eq!(value((1, 50), 3 * T, 0.515), 1164444098753.5046);
+        assert_eq!(value((9, 10), 30 * T, 0.935), 215892683991.85193);
+        // `fTilde <= cost` is 0, not negative.
+        assert_eq!(
+            pool_desirability(37_000 * T, (3, 10), 3, 1_000, 340_000_000, (0, 1), T, 0.9),
+            0.0
+        );
     }
 
     #[test]

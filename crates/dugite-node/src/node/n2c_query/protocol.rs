@@ -6,8 +6,8 @@ use tracing::{debug, warn};
 use super::encoding::cmp_non_myopic_key;
 use super::filter::{err, FilterArgError, OnEmptySet};
 use crate::node::n2c_query::types::{
-    GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, QueryResult,
-    ShelleyBasedEra, ShelleyPParamsSnapshot,
+    GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, PoolRewardInfo,
+    QueryResult, RewardParamsSnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot,
 };
 
 // ---------------------------------------------------------------------------
@@ -101,6 +101,14 @@ impl Rat {
         }
     }
 
+    fn max_rat(&self, other: &Rat) -> Rat {
+        if &self.n * &other.d >= &other.n * &self.d {
+            self.clone()
+        } else {
+            other.clone()
+        }
+    }
+
     fn floor_u64(&self) -> u64 {
         if self.d == BigInt::from(0) || self.n <= BigInt::from(0) {
             return 0;
@@ -125,7 +133,7 @@ impl Rat {
 //   a0    — pledge influence (protocol param, rational)
 //   n_opt — desired number of pools (protocol param)
 //   r     — reward pot available for this epoch
-//   sigma — pool stake / total stake (rational, pool WITH hypothetical delegator)
+//   sigma — pool stake / total stake (rational)
 //   p     — pledge / total stake (rational, capped at z0)
 // ---------------------------------------------------------------------------
 fn max_pool_prime(a0_num: u64, a0_den: u64, n_opt: u64, r: u64, sigma: &Rat, p_raw: &Rat) -> u64 {
@@ -175,33 +183,105 @@ fn read_non_myopic_key(
     }
 }
 
+/// The pools that `getTopRankedPools` picks (cardano-ledger 8af7a3a915 `Shelley/PoolRank.hs`),
+/// by their place in `pools`: the first `nOpt` by desirability, the highest first and equal ones
+/// by pool id (`sortBy` is stable, over `Map.toList`). Only a pool with a likelihood history is
+/// ranked (`Map.intersectionWith` in `getNonMyopicMemberRewards`), and one below its pledge is
+/// ranked as any other.
+fn top_ranked_pools(
+    state: &NodeStateSnapshot,
+    params: &RewardParamsSnapshot,
+    pools: &[PoolRewardInfo],
+) -> std::collections::HashSet<usize> {
+    let with_history: std::collections::HashSet<&[u8]> = state
+        .non_myopic
+        .likelihoods
+        .iter()
+        .map(|(pool, _)| pool.as_slice())
+        .collect();
+    let mut rankings: Vec<(f64, usize)> = pools
+        .iter()
+        .enumerate()
+        .filter(|(_, pool)| with_history.contains(pool.pool_id.as_slice()))
+        .map(|(place, pool)| {
+            let desirability = dugite_ledger::state::pool_desirability(
+                params.total_stake,
+                params.a0,
+                u64::from(params.n_opt),
+                params.r_pot,
+                pool.cost,
+                pool.margin,
+                pool.owner_pledge,
+                pool.performance,
+            );
+            (desirability, place)
+        })
+        .collect();
+    rankings.sort_by(|(a, i), (b, j)| {
+        b.total_cmp(a)
+            .then_with(|| pools[*i].pool_id.cmp(&pools[*j].pool_id))
+    });
+    rankings.truncate(usize::from(params.n_opt));
+    rankings.into_iter().map(|(_, place)| place).collect()
+}
+
+/// `calcNonMyopicMemberReward` (cardano-ledger 8af7a3a915 `Shelley/PoolRank.hs`), what a member
+/// with the share `t` of the total stake can expect from `pool`:
+///
+/// ```haskell
+/// let nm = nonMyopicStake pp s sigma t poolId topPools  -- top: max (sigma + t) z0, else s + t
+///     f = maxPool pp rPot (unStakeShare nm) (unStakeShare s)
+///     fHat = floor (p * fromRational (coinToRational f))
+///  in calcStakePoolMemberReward (Coin fHat) cost margin t nm
+/// ```
+///
+/// `s` is the pledge's share, `sigma` the pool's and `p` its performance estimate.
+/// `calcStakePoolMemberReward` (`Shelley/Rewards.hs`) is
+/// `floor ((fHat - cost) * (1 - margin) * t / nm)`, and 0 when `fHat <= cost`. The product with
+/// `p` is `Double`, all else exact.
+fn non_myopic_member_reward(
+    params: &RewardParamsSnapshot,
+    pool: &PoolRewardInfo,
+    is_top: bool,
+    t: &Rat,
+) -> u64 {
+    let n_opt = u64::from(params.n_opt).max(1);
+    let s = Rat::from_u64(pool.owner_pledge, params.total_stake);
+    let nm = if is_top {
+        Rat::from_u64(pool.stake, params.total_stake)
+            .add(t)
+            .max_rat(&Rat::from_u64(1, n_opt))
+    } else {
+        s.add(t)
+    };
+    let f = max_pool_prime(params.a0.0, params.a0.1, n_opt, params.r_pot, &nm, &s);
+    let f_hat = (pool.performance * f as f64).floor() as u64;
+    if f_hat <= pool.cost {
+        return 0;
+    }
+    let (margin_num, margin_den) = pool.margin;
+    Rat::from_u64(f_hat - pool.cost, 1)
+        .mul(&Rat::from_u64(
+            margin_den.saturating_sub(margin_num),
+            margin_den,
+        ))
+        .mul(t)
+        .div(&nm)
+        .floor_u64()
+}
+
 /// Handle GetNonMyopicMemberRewards (tag 2).
 ///
-/// This is dugite's OWN approximation of cardano-ledger's `getNonMyopicMemberRewards`
-/// (`Shelley/API/Wallet.hs`), NOT its formula: it assumes ideal performance (no
-/// `percentile'` of the pool's likelihood history), takes the reward pot from the reserves
-/// rather than `rewardPotNM`, ranks no `getTopRankedPools` and applies no
-/// `spssPledge <= spssSelfDelegatedOwnersStake` gate. Only the wire shape (request and reply
-/// keys) is Haskell's; the values stay open.
+/// `getNonMyopicMemberRewards` (cardano-ledger 8af7a3a915 `Shelley/API/Wallet.hs` L217-254) for
+/// each requested amount or credential and each registered pool. It reads the CURRENT snapshot
+/// (`currentSnapshot`: the live stake, not mark/set/go) and the non-myopic state:
 ///
-/// For each requested stake amount `t` and each registered pool:
-///
-/// 1. Compute the epoch reward pot:
-///    `R = floor(rho * reserves) * (1 - tau)`
-///    (Uses eta = 1, the non-myopic / ideal-performance assumption.)
-/// 2. Compute total stake (circulation):
-///    `total_stake = max_lovelace_supply - reserves`
-/// 3. For each pool (active stake `s`, pledge `pledge`):
-///    `sigma_hyp = (s + t) / total_stake` — pool stake with hypothetical delegator
-///    `p_raw     = pledge / total_stake`
-///    `max_pool  = maxPool'(a0, nOpt, R, sigma_hyp, p_raw)`
-/// 4. Hypothetical delegator share (assuming ideal performance, perf = 1):
-///    If `max_pool > cost`:
-///    `member_reward = floor((max_pool - cost) * (1 - margin) * t / (s + t))`
-///    Otherwise: `member_reward = 0`
-///
-/// The result is a map from pool_id to expected lovelace reward for each
-/// requested stake amount, suitable for the cardano-wallet delegation advisor.
+/// * the total stake is `circulation`: `maxLovelaceSupply - reserves`;
+/// * the reward pot is the stored `rewardPotNM`;
+/// * the performance estimate is `percentile'` of the pool's likelihood history, or of `mempty`
+///   for a pool that has none;
+/// * a pool whose own delegating owners hold less than its pledge pays 0;
+/// * the rest is [`top_ranked_pools`] and [`non_myopic_member_reward`].
 ///
 /// The cost is requested keys times pools, in cardano-node too. `abandoned` is asked before
 /// each key: once it says that nobody waits for the answer, the rest is not computed.
@@ -267,54 +347,8 @@ pub fn handle_non_myopic_rewards_unless(
         })
         .collect();
 
-    // --- reward pot (eta = 1: non-myopic ideal-performance assumption) ---
-    //
-    // R_gross = floor(rho * reserves)
-    // R_net   = R_gross - floor(tau * R_gross)
-    //         = R_gross * (1 - tau)
-    let rho_num = state.protocol_params.rho_num;
-    let rho_den = state.protocol_params.rho_den.max(1);
-    let tau_num = state.protocol_params.tau_num;
-    let tau_den = state.protocol_params.tau_den.max(1);
-
-    let r_gross = Rat::from_u64(rho_num, rho_den)
-        .mul(&Rat::new(BigInt::from(state.reserves), BigInt::from(1)))
-        .floor_u64();
-    let treasury_cut = Rat::from_u64(tau_num, tau_den)
-        .mul(&Rat::new(BigInt::from(r_gross), BigInt::from(1)))
-        .floor_u64();
-    let reward_pot = r_gross.saturating_sub(treasury_cut);
-
-    // --- total stake (circulation = max_supply - reserves) ---
-    //
-    // This is sigma's denominator in maxPool', matching calculate_rewards().
-    let total_stake = state.max_lovelace_supply.saturating_sub(state.reserves);
-    if total_stake == 0 || reward_pot == 0 {
-        // No rewards computable — return empty maps for each requested amount.
-        let result = stake_amounts
-            .into_iter()
-            .map(|(key, _)| NonMyopicRewardEntry {
-                key,
-                pool_rewards: Vec::new(),
-            })
-            .collect();
-        return QueryResult::NonMyopicMemberRewards(result);
-    }
-
-    // --- protocol params needed for maxPool' ---
-    let a0_num = state.protocol_params.a0_num;
-    let a0_den = state.protocol_params.a0_den.max(1);
-    let n_opt = state.protocol_params.n_opt.max(1);
-
-    // --- pool-params lookup: pool_id -> (pledge, cost, margin_num, margin_den) ---
-    let pool_params_map: std::collections::HashMap<
-        &[u8],
-        &crate::node::n2c_query::types::PoolParamsSnapshot,
-    > = state
-        .pool_params_entries
-        .iter()
-        .map(|pp| (pp.pool_id.as_slice(), pp))
-        .collect();
+    let (params, pools) = super::stake::current_pools(state);
+    let top_pools = top_ranked_pools(state, &params, &pools);
 
     // --- compute per-amount results ---
     let mut result = Vec::new();
@@ -323,53 +357,19 @@ pub fn handle_non_myopic_rewards_unless(
         if abandoned() {
             return QueryResult::refused("GetNonMyopicMemberRewards: stopped, the client has left");
         }
-        let mut pool_rewards: Vec<(Vec<u8>, u64)> = Vec::new();
-
-        for pool in &state.stake_pools {
-            let pool_active_stake = pool.stake;
-
-            // Retrieve registered params; use conservative defaults if missing.
-            let (pledge, cost, margin_num, margin_den) =
-                if let Some(pp) = pool_params_map.get(pool.pool_id.as_slice()) {
-                    (pp.pledge, pp.cost, pp.margin_num, pp.margin_den.max(1))
+        let t = Rat::from_u64(myopic_stake, params.total_stake);
+        let pool_rewards = pools
+            .iter()
+            .enumerate()
+            .map(|(place, pool)| {
+                let reward = if pool.owner_pledge <= pool.owner_stake {
+                    non_myopic_member_reward(&params, pool, top_pools.contains(&place), &t)
                 } else {
-                    // Pool has stake distribution entry but no registered params
-                    // (unusual, but handle gracefully with zero reward).
-                    continue;
+                    0
                 };
-
-            // Hypothetical pool stake: current active stake + the candidate amount.
-            // This is the core of the non-myopic model — the delegator is added
-            // to this pool, increasing sigma by t/total_stake.
-            let hyp_pool_stake = pool_active_stake.saturating_add(myopic_stake);
-
-            // sigma_hyp = (pool_active_stake + t) / total_stake
-            let sigma_hyp = Rat::from_u64(hyp_pool_stake, total_stake);
-
-            // p_raw = pledge / total_stake
-            let p_raw = Rat::from_u64(pledge, total_stake);
-
-            // maxPool'(sigma_hyp, p_raw) — assumes ideal performance (perf = 1)
-            let max_pool = max_pool_prime(a0_num, a0_den, n_opt, reward_pot, &sigma_hyp, &p_raw);
-
-            // Hypothetical member reward for `myopic_stake`:
-            //   if max_pool > cost:
-            //     member_reward = floor((max_pool - cost) * (1 - margin) * t / (s + t))
-            let member_reward = if max_pool > cost && hyp_pool_stake > 0 {
-                let remainder = max_pool - cost;
-                let one_minus_margin =
-                    Rat::from_u64(margin_den - margin_num.min(margin_den), margin_den);
-                let delegator_fraction = Rat::from_u64(myopic_stake, hyp_pool_stake);
-                Rat::new(BigInt::from(remainder), BigInt::from(1))
-                    .mul(&one_minus_margin)
-                    .mul(&delegator_fraction)
-                    .floor_u64()
-            } else {
-                0
-            };
-
-            pool_rewards.push((pool.pool_id.clone(), member_reward));
-        }
+                (pool.pool_id.clone(), reward)
+            })
+            .collect();
 
         result.push(NonMyopicRewardEntry { key, pool_rewards });
     }
@@ -1032,120 +1032,61 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_non_myopic_rewards_basic() {
-        let state = make_nm_state();
-
-        // Request 1B lovelace hypothetical stake
-        let myopic = 1_000_000_000u64;
-        let buf = coin_request(&[myopic]);
-        let mut dec = minicbor::Decoder::new(&buf);
-
-        let result = handle_non_myopic_rewards(&state, &mut dec);
-        let entries = match result {
-            QueryResult::NonMyopicMemberRewards(e) => e,
-            _ => panic!("Expected NonMyopicMemberRewards"),
-        };
-
-        assert_eq!(entries.len(), 1, "one entry per requested amount");
-        assert_eq!(entries[0].key, NonMyopicKey::Coin(myopic));
-
-        // Both pools have registered params — both should appear.
-        assert_eq!(
-            entries[0].pool_rewards.len(),
-            2,
-            "rewards for both registered pools"
-        );
-
-        // Verify the formula manually for Pool A.
-        //   total_stake      = 1T - 900B = 100B
-        //   reward_pot       = floor(3/1000 * 900B) * (1 - 2/10) = 2_700_000_000 * 0.8 = 2_160_000_000
-        //   nOpt = 10  => z0 = 1/10
-        //   hyp_pool_stake   = 50B + 1B = 51B
-        //   sigma_hyp        = 51B/100B = 0.51  > z0(0.1) => capped at 0.1
-        //   p_raw            = 10B/100B = 0.10 == z0 => capped at 0.1
-        //
-        // maxPool'(sigma=0.1, p=0.1):
-        //   f4 = (z0 - sigma') / z0  = (0.1-0.1)/0.1 = 0
-        //   f3 = (sigma' - p'*f4)/z0 = (0.1 - 0)/0.1 = 1
-        //   f2 = sigma' + p'*a0*f3   = 0.1 + 0.1*(3/10)*1 = 0.1 + 0.03 = 0.13
-        //   f1 = R/(1+a0)            = 2_160_000_000 / 1.3 = 1_661_538_461.5... => floor = 1_661_538_461
-        //   max_pool = floor(f1*f2)  = floor(1_661_538_461 * 0.13) = floor(216_000_000) = 216_000_000
-        //
-        // delegator_fraction = 1B / 51B
-        // member_reward = floor((216M - 340M) * ...) but 216M < cost(340M) => 0
-        //
-        // Pool A cost (340M) > max_pool (216M) => member_reward = 0.
-        let pool_a_entry = entries[0]
-            .pool_rewards
-            .iter()
-            .find(|(id, _)| id == &vec![0xAAu8; 28])
-            .expect("Pool A entry missing");
-        assert_eq!(
-            pool_a_entry.1, 0,
-            "Pool A max_pool < cost, member reward must be 0"
-        );
-
-        // Pool B is smaller and should yield positive reward.
-        //   hyp_pool_stake = 30B + 1B = 31B
-        //   sigma_hyp = 31B/100B = 0.31 > z0(0.1) => capped at 0.1
-        //   p_raw = 1B/100B = 0.01 < z0 => p = 0.01
-        //
-        // maxPool'(sigma=0.1, p=0.01):
-        //   f4 = (0.1-0.1)/0.1 = 0
-        //   f3 = (0.1 - 0.01*0)/0.1 = 1
-        //   f2 = 0.1 + 0.01*(3/10)*1 = 0.1 + 0.003 = 0.103
-        //   f1 = 2_160_000_000 / 1.3 = 1_661_538_461
-        //   max_pool = floor(1_661_538_461 * 0.103) = floor(171_138_461) = 171_138_461
-        //
-        // 171M < cost(340M) => member_reward = 0 for Pool B too.
-        // Both pools are over-saturated: their individual stakes alone already
-        // hit z0 = 10%, so adding the hypothetical delegator doesn't change
-        // sigma and the small reward_pot yields max_pool < cost.
-        // This is expected behaviour: the delegator would earn nothing in either pool.
-        let pool_b_entry = entries[0]
-            .pool_rewards
-            .iter()
-            .find(|(id, _)| id == &vec![0xBBu8; 28])
-            .expect("Pool B entry missing");
-        assert_eq!(
-            pool_b_entry.1, 0,
-            "Pool B max_pool < cost, member reward must be 0"
-        );
+    /// The pool rewards of each requested key, in the reply's order.
+    fn nm_rewards(state: &NodeStateSnapshot, request: &[u8]) -> Vec<Vec<(u8, u64)>> {
+        match handle_non_myopic_rewards(state, &mut minicbor::Decoder::new(request)) {
+            QueryResult::NonMyopicMemberRewards(entries) => entries
+                .into_iter()
+                .map(|entry| {
+                    let mut pools: Vec<(u8, u64)> = entry
+                        .pool_rewards
+                        .into_iter()
+                        .map(|(id, reward)| (id[0], reward))
+                        .collect();
+                    pools.sort_unstable();
+                    pools
+                })
+                .collect(),
+            other => panic!("Expected NonMyopicMemberRewards, got {other:?}"),
+        }
     }
 
+    /// A pool whose delegating owners hold less than its pledge pays nothing, but it is in the
+    /// reply: `Map.mapWithKey` over every registered pool, with `mempty` where
+    /// `spssPledge <= spssSelfDelegatedOwnersStake` does not hold.
+    #[test]
+    fn test_non_myopic_rewards_basic() {
+        let mut state = make_nm_state();
+        state.non_myopic = crate::node::n2c_query::types::NonMyopicSnapshot {
+            likelihoods: vec![],
+            reward_pot: 100_000_000_000,
+        };
+        let request = coin_request(&[1_000_000_000]);
+        // No owner delegates to either pool.
+        assert_eq!(nm_rewards(&state, &request), [[(0xAA, 0), (0xBB, 0)]]);
+        // Without a pledge the same pools pay, so the zeros above are the pledge's.
+        for pool in &mut state.pool_params_entries {
+            pool.pledge = 0;
+            pool.cost = 0;
+        }
+        assert!(nm_rewards(&state, &request)[0].iter().all(|(_, r)| *r > 0));
+    }
+
+    /// One pool and round numbers, by hand: total stake 500_000, `nOpt` 1 so `z0` is 1, `a0` 0
+    /// so `maxPool` is `floor (pot * nm)`, pledge and margin 0, cost 1_000, `t` 10_000/500_000.
+    /// The estimate for a history of zeros, or none, is 0.885, the median of the prior alone.
+    ///
+    /// * With no history the pool is not ranked: `nm = s + t` = 0.02, `f` = 10_000,
+    ///   `fHat = floor (0.885 * 10000)` = 8_850, and (8_850 - 1_000) * t / nm = 7_850.
+    /// * With one it is the top pool: `nm = max (sigma + t) z0` = 1, `f` = 500_000,
+    ///   `fHat` = 442_500, and (442_500 - 1_000) * 0.02 = 8_830.
+    /// * A history that rises by 0.5 a position is estimated at 0.955. As a `Double` that is a
+    ///   little less, but the product with 500_000 is rounded to 477_500 before the `floor`:
+    ///   (477_500 - 1_000) * 0.02 = 9_530, where an exact product would give 9_529.
     #[test]
     fn test_non_myopic_rewards_large_pot_yields_positive_reward() {
-        // Set reward_pot large enough that max_pool > cost.
-        //   reserves = 10  (tiny, so circulation = max_supply - 10 ≈ max_supply)
-        //   max_lovelace_supply = 45T
-        //   rho = 1/1 (100% expansion) => R_gross = reserves = 10
-        // That won't work — let's use a simple configuration where
-        // the arithmetic produces a positive member reward.
-        //
-        //   max_lovelace_supply = 1_000_000 (toy)
-        //   reserves            =   500_000
-        //   rho = 1/1  => R_gross = 500_000
-        //   tau = 0/1  => treasury = 0, reward_pot = 500_000
-        //   nOpt = 1   => z0 = 1  (no saturation cap)
-        //   a0   = 0   => no pledge influence
-        //
-        //   Pool: stake = 200_000, pledge = 0, cost = 1_000, margin = 0%
-        //   total_stake = 1M - 500K = 500_000
-        //   myopic = 10_000
-        //   sigma_hyp = (200_000 + 10_000) / 500_000 = 0.42 < z0(1) => sigma = 0.42
-        //   p_raw = 0
-        //   f4 = (1 - 0.42)/1 = 0.58
-        //   f3 = (0.42 - 0)/1 = 0.42
-        //   f2 = 0.42 + 0*0*0.42 = 0.42
-        //   f1 = 500_000 / (1+0) = 500_000
-        //   max_pool = floor(500_000 * 0.42) = 210_000
-        //
-        //   member_reward = floor((210_000 - 1_000) * (1-0) * 10_000 / 210_000)
-        //                 = floor(209_000 * 10_000 / 210_000)
-        //                 = floor(9_952.38...) = 9_952
-        use crate::node::n2c_query::types::PoolParamsSnapshot;
-        let state = NodeStateSnapshot {
+        use crate::node::n2c_query::types::{NonMyopicSnapshot, PoolParamsSnapshot};
+        let state = |history: Option<f32>, reward_pot: u64| NodeStateSnapshot {
             max_lovelace_supply: 1_000_000,
             reserves: 500_000,
             stake_pools: vec![StakePoolSnapshot {
@@ -1169,32 +1110,190 @@ mod tests {
                 metadata_hash: None,
             }],
             protocol_params: ProtocolParamsSnapshot {
-                rho_num: 1,
-                rho_den: 1,
-                tau_num: 0,
-                tau_den: 1,
                 a0_num: 0,
                 a0_den: 1,
                 n_opt: 1,
                 ..ProtocolParamsSnapshot::default()
             },
+            non_myopic: NonMyopicSnapshot {
+                likelihoods: history
+                    .map(|step| {
+                        let weights = (0..100u8).map(|i| f32::from(i) * step).collect();
+                        (vec![0xCC; 28], weights)
+                    })
+                    .into_iter()
+                    .collect(),
+                reward_pot,
+            },
+            ..NodeStateSnapshot::default()
+        };
+        let request = coin_request(&[0, 10_000]);
+        assert_eq!(
+            nm_rewards(&state(None, 500_000), &request),
+            [[(0xCC, 0)], [(0xCC, 7_850)]]
+        );
+        assert_eq!(
+            nm_rewards(&state(Some(0.0), 500_000), &request),
+            [[(0xCC, 0)], [(0xCC, 8_830)]]
+        );
+        assert_eq!(
+            nm_rewards(&state(Some(0.5), 500_000), &request),
+            [[(0xCC, 0)], [(0xCC, 9_530)]]
+        );
+        // The pot is the stored `rewardPotNM`, not one worked out from the reserves.
+        assert_eq!(
+            nm_rewards(&state(Some(0.0), 0), &request),
+            [[(0xCC, 0)], [(0xCC, 0)]]
+        );
+    }
+
+    /// Seven pools and `nOpt` 3, for amounts and credentials. The expected values come from a
+    /// separate port of cardano-ledger 8af7a3a915 to Python (exact fractions, `Double` and
+    /// `Float` where the Haskell has them), not from this code. Each pool is there for one rule:
+    ///
+    /// * E1: a top pool;
+    /// * C3: one lovelace short of its pledge: pays 0, yet takes a place among the top pools;
+    /// * B5 and D4: equally desirable, and the last place goes to the lower pool id, although
+    ///   D4 comes first in the snapshot;
+    /// * A2: a history of missed blocks, estimated at 0.515;
+    /// * F6: no history: never a top pool, though its pledge would make it one;
+    /// * 97: a margin of 90 %, which keeps it out of the top pools.
+    #[test]
+    fn test_non_myopic_rewards_follow_the_ledgers_ranking_and_history() {
+        use crate::node::n2c_query::types::{
+            NonMyopicSnapshot, PoolParamsSnapshot, StakeAddressSnapshot,
+        };
+        const T: u64 = 1_000_000_000_000;
+        let rise = |step: f32| Some((0..100u8).map(|i| f32::from(i) * step).collect::<Vec<_>>());
+        let fall: Option<Vec<f32>> = Some((0..100u8).map(|i| f32::from(99 - i) * 0.5).collect());
+        // pool, stake, pledge, stake of its owner, margin in percent, history
+        let pools = [
+            (0xE1u8, 2_000 * T, 20 * T, 20 * T, 1, rise(0.25)),
+            (0xC3, 3_000 * T, 50 * T, 50 * T - 1, 0, rise(0.25)),
+            (0xD4, 1_000 * T, T, T, 3, rise(0.125)),
+            (0xB5, 12_000 * T, T, T, 3, rise(0.125)),
+            (0xA2, 1_500 * T, 3 * T, 3 * T, 2, fall),
+            (0xF6, 1_000 * T, 900 * T, 900 * T, 0, None),
+            (0x97, 600 * T, 30 * T, 30 * T, 90, rise(0.25)),
+        ];
+        let account = |credential_hash, credential_type, pool: Option<u8>, active_stake| {
+            StakeAddressSnapshot {
+                credential_hash,
+                credential_type,
+                delegated_pool: pool.map(|id| [id; 28]),
+                reward_balance: 0,
+                active_stake,
+            }
+        };
+        // The owner of pool E1 is the key E1.., and so on.
+        let mut stake_addresses: Vec<_> = pools
+            .iter()
+            .map(|(id, _, _, owner_stake, _, _)| account([*id; 28], 0, Some(*id), *owner_stake))
+            .collect();
+        stake_addresses.push(account([0x11; 28], 1, Some(0xB5), 500 * T));
+        let mut likelihoods: Vec<_> = pools
+            .iter()
+            .filter_map(|(id, .., history)| Some((vec![*id; 28], history.clone()?)))
+            .collect();
+        likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
+        let state = NodeStateSnapshot {
+            max_lovelace_supply: 45_000 * T,
+            reserves: 8_000 * T,
+            stake_pools: pools
+                .iter()
+                .map(|(id, stake, ..)| StakePoolSnapshot {
+                    pool_id: vec![*id; 28],
+                    stake: *stake,
+                    vrf_keyhash: vec![0u8; 32],
+                    total_circulation: 37_000 * T,
+                    delegator_count: 1,
+                })
+                .collect(),
+            pool_params_entries: pools
+                .iter()
+                .map(|(id, _, pledge, _, margin, _)| PoolParamsSnapshot {
+                    pool_id: vec![*id; 28],
+                    vrf_keyhash: vec![0u8; 32],
+                    pledge: *pledge,
+                    cost: 340_000_000,
+                    margin_num: *margin,
+                    margin_den: 100,
+                    reward_account: vec![0u8; 29],
+                    owners: vec![vec![*id; 28]],
+                    relays: vec![],
+                    metadata_url: None,
+                    metadata_hash: None,
+                })
+                .collect(),
+            stake_addresses,
+            protocol_params: ProtocolParamsSnapshot {
+                a0_num: 3,
+                a0_den: 10,
+                n_opt: 3,
+                ..ProtocolParamsSnapshot::default()
+            },
+            non_myopic: NonMyopicSnapshot {
+                likelihoods,
+                reward_pot: 9 * T + 7,
+            },
             ..NodeStateSnapshot::default()
         };
 
-        let myopic = 10_000u64;
-        let buf = coin_request(&[myopic]);
-        let mut dec = minicbor::Decoder::new(&buf);
+        let nothing: [(u8, u64); 7] = [0x97, 0xA2, 0xB5, 0xC3, 0xD4, 0xE1, 0xF6].map(|id| (id, 0));
+        let for_1_000_ada: [(u8, u64); 7] = [
+            (0x97, 16_361),
+            (0xA2, 0),
+            (0xB5, 166_046),
+            (0xC3, 0),
+            (0xD4, 0),
+            (0xE1, 173_255),
+            (0xF6, 165_479),
+        ];
+        let for_20_million_ada: [(u8, u64); 7] = [
+            (0x97, 336_398_802),
+            (0xA2, 1_599_070_977),
+            (0xB5, 3_320_938_911),
+            (0xC3, 0),
+            (0xD4, 3_007_374_642),
+            (0xE1, 3_465_110_231),
+            (0xF6, 3_311_325_887),
+        ];
+        let for_500_million_ada: [(u8, u64); 7] = [
+            (0x97, 8_721_363_225),
+            (0xA2, 46_889_468_864),
+            (0xB5, 81_916_493_143),
+            (0xC3, 0),
+            (0xD4, 82_707_697_465),
+            (0xE1, 86_627_755_779),
+            (0xF6, 83_454_442_866),
+        ];
+        assert_eq!(
+            nm_rewards(&state, &coin_request(&[0, 1_000_000_000, 20 * T, 500 * T])),
+            [
+                nothing,
+                for_1_000_ada,
+                for_20_million_ada,
+                for_500_million_ada
+            ]
+        );
 
-        let result = handle_non_myopic_rewards(&state, &mut dec);
-        let entries = match result {
-            QueryResult::NonMyopicMemberRewards(e) => e,
-            _ => panic!("Expected NonMyopicMemberRewards"),
-        };
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].pool_rewards.len(), 1);
-        let (_, reward) = &entries[0].pool_rewards[0];
-        assert_eq!(*reward, 9_952, "member reward should be 9_952 lovelace");
+        // A credential is asked with the stake it holds in the current snapshot, wherever it
+        // delegates: script 11.. 500 million ada, key E1.. 20 million. Script 22.. has none.
+        let mut request = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut request);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(3).ok();
+        for (kind, id) in [(1u8, 0x11u8), (1, 0x22), (0, 0xE1)] {
+            enc.array(2).ok();
+            enc.u8(1).ok();
+            enc.array(2).ok();
+            enc.u8(kind).ok();
+            enc.bytes(&[id; 28]).ok();
+        }
+        assert_eq!(
+            nm_rewards(&state, &request),
+            [for_500_million_ada, nothing, for_20_million_ada]
+        );
     }
 
     /// The handler for a client that waits for the whole answer.
@@ -1357,10 +1456,15 @@ mod tests {
     #[test]
     fn test_non_myopic_rewards_right_credential_uses_its_active_stake() {
         let mut state = make_nm_state();
-        // No fixed cost, so the small reward pot still pays something.
+        // No fixed cost and no pledge to miss, and a reward pot, so the pools pay something.
         for pool in &mut state.pool_params_entries {
             pool.cost = 0;
+            pool.pledge = 0;
         }
+        state.non_myopic = crate::node::n2c_query::types::NonMyopicSnapshot {
+            likelihoods: vec![],
+            reward_pot: 2_160_000_000,
+        };
         state
             .stake_addresses
             .push(crate::node::n2c_query::types::StakeAddressSnapshot {
@@ -1476,25 +1580,24 @@ mod tests {
         );
     }
 
+    /// With no reward pot, or no stake at all (`x %? 0` is 0), every registered pool is still in
+    /// the reply, with 0: `getNonMyopicMemberRewards` never leaves a pool out.
     #[test]
-    fn test_non_myopic_rewards_zero_reserves_returns_empty() {
+    fn test_non_myopic_rewards_without_pot_or_stake_are_zero_for_every_pool() {
+        let request = coin_request(&[1_000_000]);
         let mut state = make_nm_state();
-        state.reserves = 0; // No reserves => reward_pot = 0
-
-        let buf = coin_request(&[1_000_000u64]);
-        let mut dec = minicbor::Decoder::new(&buf);
-
-        let result = handle_non_myopic_rewards(&state, &mut dec);
-        match result {
-            QueryResult::NonMyopicMemberRewards(entries) => {
-                assert_eq!(entries.len(), 1);
-                assert!(
-                    entries[0].pool_rewards.is_empty(),
-                    "zero reserves => no rewards"
-                );
-            }
-            _ => panic!("Expected NonMyopicMemberRewards"),
+        for pool in &mut state.pool_params_entries {
+            pool.cost = 0;
+            pool.pledge = 0;
         }
+        assert_eq!(nm_rewards(&state, &request), [[(0xAA, 0), (0xBB, 0)]]);
+        state.non_myopic = crate::node::n2c_query::types::NonMyopicSnapshot {
+            likelihoods: vec![(vec![0xAA; 28], vec![0.0; 100])],
+            reward_pot: 2_160_000_000,
+        };
+        assert!(nm_rewards(&state, &request)[0].iter().all(|(_, r)| *r > 0));
+        state.reserves = state.max_lovelace_supply;
+        assert_eq!(nm_rewards(&state, &request), [[(0xAA, 0), (0xBB, 0)]]);
     }
 
     /// The `GetNonMyopicMemberRewards` request and reply, byte for byte against ouroboros-consensus'
