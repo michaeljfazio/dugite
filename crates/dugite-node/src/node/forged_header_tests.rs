@@ -1497,6 +1497,7 @@ fn a_header_nobody_could_check_does_not_go_on() {
 
 async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
     let mut lc = manager(h, tip.0).await;
+    let (log, _guard) = super::super::header_shadow_tests::Log::start();
     let permits = h.node.header_shadow.permits();
     let all = u32::try_from(permits.available_permits()).unwrap();
     let _held = permits.acquire_many_owned(all).await.unwrap();
@@ -1523,7 +1524,34 @@ async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
             .is_none_or(|c| c.pending_headers.is_empty()),
         "nothing is fetched from it"
     );
+    drop(queued);
     server.abort();
+
+    // Once can pass. When it is so again with our only peer, and our ledger has stood still,
+    // the operator is told that it is this node. Not while we follow another peer, which may have nothing to send.
+    let other: SocketAddr = "127.0.0.1:39862".parse().unwrap();
+    let follows = CandidateChainState {
+        intersected: true,
+        ..Default::default()
+    };
+    log.take();
+    let now = tokio::time::Instant::now() + Duration::from_secs(420);
+    lc.notice_if_our_state_ends_every_session(now).await;
+    assert_eq!(log.take(), "", "once");
+    lc.header_shadow.stalled(addr, now);
+    lc.candidate_chains.write().await.insert(other, follows);
+    lc.notice_if_our_state_ends_every_session(now).await;
+    assert_eq!(log.take(), "", "another peer is followed");
+    lc.candidate_chains.write().await.remove(&other);
+    lc.notice_if_our_state_ends_every_session(now).await;
+    let error = log.take();
+    for part in [
+        " ERROR ",
+        "sessions=2 peers=1 minutes=7",
+        "no peer is at fault",
+    ] {
+        assert!(error.contains(part), "no {part} in {error}");
+    }
 }
 
 /// While our own epoch change holds the ledger and the store for seconds, an honest

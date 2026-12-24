@@ -3019,6 +3019,14 @@ impl ConnectionLifecycleManager {
             .tell_if_every_peer_is_refused(followed.map(|(addr, _)| addr), now);
     }
 
+    /// Tell the operator when for minutes our own state has ended the sessions of our peers.
+    pub(crate) async fn notice_if_our_state_ends_every_session(&self, now: tokio::time::Instant) {
+        let chains = self.candidate_chains.read().await;
+        let followed = chains.iter().filter(|(_, c)| c.intersected);
+        self.header_shadow
+            .tell_if_our_state_ends_every_session(followed.map(|(addr, _)| addr), now);
+    }
+
     /// Raise [`Self::death_notice`] when `conn`'s mux ends.
     ///
     /// A teardown we chose raises it as well, and changes nothing: those
@@ -3598,6 +3606,7 @@ impl ConnectionLifecycleManager {
         let ledger_tip_rx = self.ledger_tip_slot_tx.subscribe();
         let consensus_seed = self.consensus_seed.clone();
         let header_shadow = self.header_shadow.clone();
+        let at_the_end = self.header_shadow.clone();
         let byron_epoch_length = self.byron_epoch_length;
         let security_param = self.security_param;
         let active_slots_coeff = self.active_slots_coeff;
@@ -3684,6 +3693,9 @@ impl ConnectionLifecycleManager {
                     Ok(result) => {
                         info!(%addr, ?result, "chainsync ended");
                         metrics.record_chainsync_session_ended(result);
+                        if result == ChainSyncClientResult::OwnChainStalled {
+                            at_the_end.stalled(addr, tokio::time::Instant::now());
+                        }
                         let _ = clean_end.result.set(result);
                         clean_end.one_is_done();
                         if !clean_end.stop.is_cancelled() {

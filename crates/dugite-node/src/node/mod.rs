@@ -61,6 +61,7 @@ mod refused;
 mod run_turns;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
+mod stalled_sessions;
 pub(crate) mod start_era;
 pub(crate) mod start_point;
 pub(crate) mod stop_limits;
@@ -7413,6 +7414,9 @@ impl Node {
                             .await;
                         lifecycle
                             .notice_if_every_peer_is_refused(tokio::time::Instant::now())
+                            .await;
+                        lifecycle
+                            .notice_if_our_state_ends_every_session(tokio::time::Instant::now())
                             .await;
                     }
 
