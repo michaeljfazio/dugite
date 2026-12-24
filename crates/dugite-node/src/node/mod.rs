@@ -25,6 +25,7 @@ mod current_chain;
 pub(crate) mod epoch;
 pub(crate) mod failure_dump;
 mod fetch_mode;
+mod fetch_turn;
 mod fetched_hashes;
 pub(crate) mod forge_check;
 pub(crate) mod forge_clock;

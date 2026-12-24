@@ -68,11 +68,13 @@ downloads and lock contention outweigh the extra bandwidth), so dugite concentra
 whichever peer is currently serving fastest.
 
 Peer workers contend for the slot via a lock-free `compare_exchange` on a shared atomic, polled
-every 10ms (matching Haskell's `bfcDecisionLoopIntervalPraos`). When the slot is free, only the
-top `K=2` peers ranked by measured fetch bandwidth (an EWMA of bytes/sec per completed range,
-tracked per peer as "GSV" / "fetchyness" in `PeerManager`) are allowed to claim it — a hot standby
-so a momentarily-busy best peer can't stall the slot, while fetching still concentrates on the
-fastest peers rather than round-robining fairly.
+every 10ms (matching Haskell's `bfcDecisionLoopIntervalPraos`). A free slot goes to the fastest
+peer that has something to fetch, by measured fetch bandwidth (an EWMA of bytes/sec per completed
+range, tracked per peer as "GSV" / "fetchyness" in `PeerManager`). A worker that takes the slot and
+gets no blocks, because its peer has nothing new or answers `MsgNoBlocks`, steps aside until a block
+has been fetched, and the next fastest is asked. So each faster peer without the better chain delays
+a slower one that has it by no more than one poll. A peer that has not been measured for 15 seconds
+may go first, to be measured.
 
 A peer is asked for blocks only while its chain is one that chain selection would prefer over
 ours: longer, or as long and winning the tiebreak of the era, and not forking off before our
@@ -132,7 +134,7 @@ This bypasses a serial ChainSync state machine in favor of a custom implementati
 ## Performance Characteristics
 
 - **Header collection** is pipelined per peer (up to 300 in-flight requests, configurable via `DUGITE_PIPELINE_DEPTH`) and runs concurrently across every hot peer
-- **Block body fetching** is deliberately single-peer at any instant (GSV-preferred, top-`K=2` hot standby) — measured faster in practice than concurrent multi-peer body fetching, which wasted bandwidth on duplicate/contended downloads
+- **Block body fetching** is deliberately single-peer at any instant (GSV-preferred) — measured faster in practice than concurrent multi-peer body fetching, which wasted bandwidth on duplicate/contended downloads
 - **Block processing** applies blocks one at a time as they are dequeued from the fetch channel, in slot order
 - **Throughput** depends on network latency, the current fetch peer's bandwidth, and block sizes — the sustained ceiling is set by whichever is slower: peer download bandwidth or ledger-apply throughput
 

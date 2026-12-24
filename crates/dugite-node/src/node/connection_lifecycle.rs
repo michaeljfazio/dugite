@@ -147,13 +147,6 @@ const BLOCKFETCH_INIT_AVG_BLOCK_BYTES: usize = 65_536;
 /// Real RTT-hiding throughput work is concurrent multi-peer fetch (deferred).
 const BLOCKFETCH_PIPELINE_WINDOW: usize = 2;
 
-/// GSV fetch-peer preference width (cardano-node `nPreferedPeers`). The single
-/// bulk-sync fetch slot is contested only by the top-K peers ranked by measured
-/// fetch bandwidth. Haskell uses `maxConcurrencyBulkSync = 1`; dugite keeps a
-/// hot standby (K=2) so a momentarily-busy best peer cannot stall the slot,
-/// while still concentrating fetching on the fastest peers.
-const GSV_FETCH_TOP_K: usize = 2;
-
 // Issue #747: compile-time invariant, referencing the REAL mux constant
 // directly (no hand-mirrored copy that could drift).
 // The total pipelined in-flight bytes (PIPELINE_WINDOW × RANGE_BYTE_BUDGET)
@@ -754,7 +747,7 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::SharedChainDb;
 
-use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay};
+use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay, OnTheWay};
 use super::networking::{ConnectionDirection, NodePeerManager};
 use super::peer_connection::{
     catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
@@ -1613,6 +1606,10 @@ pub struct ConnectionLifecycleManager {
     /// an `.await`, so a blocking lock is correct and cheaper than a tokio
     /// `Mutex`.
     active_fetch_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    /// Which BlockFetch worker may take the free `active_fetcher` slot.
+    fetch_turns: Arc<super::fetch_turn::FetchTurns>,
+    /// The fetched blocks that are not stored yet, of all workers.
+    blocks_on_the_way: Arc<OnTheWay>,
     /// Highest slot that has been fetched or is being fetched.
     /// Used to skip duplicate fetches from other peers.
     max_fetched_slot: Arc<std::sync::atomic::AtomicU64>,
@@ -1922,6 +1919,8 @@ impl ConnectionLifecycleManager {
             active_slots_coeff,
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
+            fetch_turns: Default::default(),
+            blocks_on_the_way: Default::default(),
             clean_ends: HashMap::new(),
             run_results: HashMap::new(),
             no_shared_chain: Default::default(),
@@ -3934,6 +3933,8 @@ impl ConnectionLifecycleManager {
         // so the governor can identify and protect the live downloader from
         // `aboveTargetOther` demotion (fetch-floor fix).
         let active_fetch_peer = self.active_fetch_peer.clone();
+        let fetch_turns = self.fetch_turns.clone();
+        let blocks_on_the_way = self.blocks_on_the_way.clone();
         let _max_fetched_slot = self.max_fetched_slot.clone();
         let metrics_clone = self.metrics.clone();
         // Operator-tunable upper clamp on the adaptive fetch-range size.
@@ -4055,6 +4056,7 @@ impl ConnectionLifecycleManager {
                 let mut last_genesis_warn_ms: Option<u64> = None;
                 let mut genesis_declines_since_warn: u64 = 0;
 
+                let turn = fetch_turns.join(addr);
                 info!(%addr, "blockfetch worker started (waiting for turn)");
 
                 // Per-peer worker poll cadence.
@@ -4124,6 +4126,9 @@ impl ConnectionLifecycleManager {
                         // Between batches: nothing is outstanding and the
                         // fetcher slot is not held.
                         _ = clean_end.stop.cancelled() => {
+                            // It fetches no more. The others do not wait for it
+                            // while its peer does not read.
+                            drop(turn);
                             if BlockFetchClient::done(&mut channel).await.is_ok() {
                                 clean_end.one_is_done();
                             }
@@ -4154,19 +4159,12 @@ impl ConnectionLifecycleManager {
                                 addr.hash(&mut hasher);
                                 hasher.finish() | 1
                             };
-                            // GSV gate (cardano-node prioritisePeerChains): when the
-                            // slot is FREE, only the fastest-serving peers contest it,
-                            // so the single fetcher converges on the best peer rather
-                            // than a fair race. A peer that already holds the slot
-                            // keeps it (re-claim) — the gate only filters NEW claims.
-                            // Wedge-safe: unmeasured / cold-start peers stay eligible
-                            // and the existing starvation rotation frees a stuck peer.
+                            // A free slot goes to the fastest peer that has
+                            // something to fetch. It is known to have nothing
+                            // once its worker has stepped aside.
                             if active_fetcher.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                                let preferred = peer_manager_for_fetch
-                                    .read()
-                                    .await
-                                    .should_claim_fetch_slot(&addr, GSV_FETCH_TOP_K);
-                                if !preferred {
+                                let pm = peer_manager_for_fetch.read().await;
+                                if !turn.is_next(|others| pm.is_fastest_fetch_peer(&addr, others)) {
                                     continue;
                                 }
                             }
@@ -4188,6 +4186,8 @@ impl ConnectionLifecycleManager {
                             // It is idempotent with the explicit post-batch /
                             // no-headers releases below (its `compare_exchange`
                             // is a no-op once the slot has already been cleared).
+                            // Without a block it was this peer's turn.
+                            turn.step_aside();
                             // Publish the SocketAddr companion so the governor can
                             // exclude this peer from aboveTargetOther demotion.
                             if claimed {
@@ -4249,7 +4249,8 @@ impl ConnectionLifecycleManager {
                             // of slot ordering.  `has_block` skips what is stored, in
                             // the VolatileDB or the ImmutableDB, and the worker's
                             // own `fetched_hashes` what is still on its way there or
-                            // was refused a moment ago.
+                            // was refused a moment ago. `on_the_way` is what the
+                            // other workers have fetched and is not stored yet.
                             //
                             // All this for a chain that is better than ours
                             // only. The headers of another one stay pending:
@@ -4258,6 +4259,8 @@ impl ConnectionLifecycleManager {
                             let candidate = peer_registry
                                 .get(&addr)
                                 .map(|peer| peer.fragment_snapshot());
+                            // Before the store is read, see `OnTheWay::hashes`.
+                            let on_the_way = blocks_on_the_way.hashes();
                             let fetch_runs = {
                                 let chains = candidate_chains.read().await;
                                 let cdb = chain_db.read().await;
@@ -4270,6 +4273,7 @@ impl ConnectionLifecycleManager {
                                             &state.pending_headers,
                                             |h| {
                                                 fetched_hashes.contains(&h.hash)
+                                                    || on_the_way.contains(&h.hash)
                                                     || h.key().is_settled(&cdb)
                                             },
                                         )
@@ -4457,7 +4461,8 @@ impl ConnectionLifecycleManager {
                                     // already-fetched / genesis cases stay
                                     // lock-free.
                                     let connects = if fetch_range_connects_fast(
-                                        fetched_hashes.contains(prev.as_bytes()),
+                                        fetched_hashes.contains(prev.as_bytes())
+                                            || on_the_way.contains(prev.as_bytes()),
                                     ) {
                                         true
                                     } else {
@@ -5140,10 +5145,10 @@ impl ConnectionLifecycleManager {
                                 // below for why this matters.
                                 for fetched in decoded_blocks {
                                     let slot = fetched.block.slot().0;
-                                    received_hashes.insert(
-                                        *fetched.block.header.header_hash.as_bytes(),
-                                        fetched.on_its_way.follow(),
-                                    );
+                                    let hash = *fetched.block.header.header_hash.as_bytes();
+                                    let way = fetched.on_its_way.follow();
+                                    blocks_on_the_way.insert(hash, way.clone());
+                                    received_hashes.insert(hash, way);
                                     // Per-peer chain tracking (issue #702): record each
                                     // delivered block as a successful delivery, resetting
                                     // the consecutive_failures counter and rehabilitating
@@ -5218,6 +5223,11 @@ impl ConnectionLifecycleManager {
                             // the missing blocks for re-request.
                             for (hash, on_its_way) in &received_hashes {
                                 fetched_hashes.insert(*hash, on_its_way.clone());
+                            }
+                            // Also for a block that the node goes on to refuse:
+                            // whether it does is known only later.
+                            if !received_hashes.is_empty() {
+                                turn.fetched();
                             }
                             // Not if we did not ask for the rest ourselves.
                             if received_hashes.len() < headers_to_fetch.len()
@@ -8082,6 +8092,288 @@ pub(crate) mod tests {
             "blockfetch task cancelled during the recv_batch inner loop",
         )
         .await;
+    }
+
+    // ── Which peer a free fetch slot goes to ─────────────────────────────────
+
+    /// A BlockFetch worker of the node, and the peer's side of it.
+    struct FetchPeer {
+        addr: std::net::SocketAddr,
+        to_node: tokio::sync::mpsc::Sender<tokio_util::bytes::Bytes>,
+        from_node: tokio::sync::mpsc::Receiver<(
+            u16,
+            dugite_network::mux::Direction,
+            tokio_util::bytes::Bytes,
+        )>,
+    }
+
+    impl FetchPeer {
+        /// The first and last slot of the next range the node asks for, `None`
+        /// if it asks for none within 5 s. The clock is paused, and a bandwidth
+        /// sample does not age on it.
+        async fn asked_for(&mut self) -> Option<(u64, u64)> {
+            use dugite_network::codec::Point;
+            use dugite_network::protocol::blockfetch::{decode_message, BlockFetchMessage};
+            let limit = std::time::Duration::from_secs(5);
+            let (_, _, data) = tokio::time::timeout(limit, self.from_node.recv())
+                .await
+                .ok()?
+                .expect("the worker runs");
+            match decode_message(&data).unwrap() {
+                BlockFetchMessage::MsgRequestRange {
+                    from: Point::Specific(from, _),
+                    to: Point::Specific(to, _),
+                } => Some((from, to)),
+                other => panic!("not a range: {other:?}"),
+            }
+        }
+
+        fn asked_already(&mut self) -> bool {
+            self.from_node.try_recv().is_ok()
+        }
+
+        async fn answers(
+            &self,
+            messages: &[dugite_network::protocol::blockfetch::BlockFetchMessage],
+        ) {
+            for message in messages {
+                let data = dugite_network::protocol::blockfetch::encode_message(message);
+                self.to_node.send(data.into()).await.unwrap();
+            }
+        }
+    }
+
+    /// An address whose worker looks at the slot `ms` after each 10 ms.
+    fn looks_at(ms: u64) -> std::net::SocketAddr {
+        use std::hash::{Hash, Hasher};
+        (3_000..4_000)
+            .map(|port| std::net::SocketAddr::from(([10, 0, 1, 1], port)))
+            .find(|addr| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                addr.hash(&mut h);
+                h.finish() % 10 == ms
+            })
+            .unwrap()
+    }
+
+    /// Hot peers, the fastest first. They look at the slot in the opposite order.
+    async fn fetch_peers(lc: &ConnectionLifecycleManager) -> [FetchPeer; 3] {
+        use dugite_network::peer::manager::PeerSource;
+        // Our ledger can start the test chain from genesis.
+        lc.ledger_can_reach_origin
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let peers = [(8, 9e6), (5, 6e6), (2, 3e6)].map(|(ms, speed)| (looks_at(ms), speed));
+        {
+            let mut pm = lc.peer_manager_for_servers.write().await;
+            for (addr, bytes_per_sec) in peers {
+                pm.inner.add_peer(addr, PeerSource::Topology);
+                assert!(pm.inner.promote_to_warm(&addr) && pm.inner.promote_to_hot(&addr));
+                pm.update_peer_fetch_bandwidth(&addr, bytes_per_sec);
+            }
+        }
+        peers.map(|(addr, _)| {
+            let (channel, to_node, from_node) = make_mux_channel_pair();
+            let task = lc.make_blockfetch_task(addr, ConnectionNumber::NONE);
+            tokio::spawn(task(channel, tokio_util::sync::CancellationToken::new()));
+            FetchPeer {
+                addr,
+                to_node,
+                from_node,
+            }
+        })
+    }
+
+    /// The peer has announced exactly these blocks.
+    async fn has(
+        lc: &ConnectionLifecycleManager,
+        peer: &FetchPeer,
+        blocks: &[super::super::fetch_test_net::TestBlock],
+    ) {
+        let headers: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.slot(), *b.hash().as_bytes()))
+            .collect();
+        peer_announced(lc, peer.addr, &headers);
+        let mut chains = lc.candidate_chains.write().await;
+        let state = chains.entry(peer.addr).or_default();
+        state.pending_headers.clear();
+        for b in blocks {
+            state.pending_headers.push(PendingHeader {
+                slot: b.slot(),
+                hash: *b.hash().as_bytes(),
+                header_cbor: b.wire_header.clone(),
+                body_size: None,
+                prev_hash: Some(*b.header.prev_hash.as_bytes()),
+                block_no: Some(b.number()),
+                is_ebb: false,
+            });
+        }
+    }
+
+    /// If only the slowest peer has the better chain, it is asked at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_only_peer_with_something_to_fetch_is_asked_at_once() {
+        use super::super::fetch_test_net::{chain, US};
+        let lc = ConnectionLifecycleManager::new_for_test();
+        let [mut fast, mut mid, mut slow] = fetch_peers(&lc).await;
+        // No candidate at all for `mid`.
+        has(&lc, &fast, &[]).await;
+        has(&lc, &slow, &chain(None, 2, US)).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(slow.asked_for().await, Some((20, 40)));
+        // One poll of 10 ms for each peer.
+        assert!(start.elapsed() <= Duration::from_millis(30));
+        assert!(!fast.asked_already() && !mid.asked_already());
+    }
+
+    /// Of the peers that have something to fetch, the fastest goes first, also if
+    /// the others look at the free slot before it.
+    #[tokio::test(start_paused = true)]
+    async fn the_fastest_peer_with_something_to_fetch_goes_first() {
+        use super::super::fetch_test_net::{chain, US};
+        let lc = ConnectionLifecycleManager::new_for_test();
+        let blocks = chain(None, 2, US);
+        let mut peers = fetch_peers(&lc).await;
+        for peer in &peers {
+            has(&lc, peer, &blocks).await;
+        }
+        let [fast, mid, slow] = &mut peers;
+        assert_eq!(fast.asked_for().await, Some((20, 40)));
+        assert!(!mid.asked_already() && !slow.asked_already());
+    }
+
+    /// Two fast peers that no longer have the blocks do not keep the slot between
+    /// them.
+    #[tokio::test(start_paused = true)]
+    async fn peers_without_the_blocks_let_a_slower_one_have_its_turn() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::MsgNoBlocks;
+        let lc = ConnectionLifecycleManager::new_for_test();
+        let blocks = chain(None, 2, US);
+        let mut peers = fetch_peers(&lc).await;
+        for peer in &peers {
+            has(&lc, peer, &blocks).await;
+        }
+        let [fast, mid, slow] = &mut peers;
+        assert_eq!(fast.asked_for().await, Some((20, 40)));
+        fast.answers(&[MsgNoBlocks]).await;
+        assert_eq!(mid.asked_for().await, Some((20, 40)));
+        mid.answers(&[MsgNoBlocks]).await;
+        assert_eq!(slow.asked_for().await, Some((20, 40)));
+        assert!(!fast.asked_already() && !mid.asked_already());
+    }
+
+    /// A worker that has been asked to stop does not fetch any more. It keeps
+    /// nobody waiting while it cannot send its `MsgClientDone`, because its peer,
+    /// the fastest of all, does not read.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_is_stopping_leaves_the_slot_to_the_others() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::mux::{channel::MuxChannel, Direction};
+        use dugite_network::peer::manager::PeerSource;
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let mut peers = fetch_peers(&lc).await;
+
+        let stopping = looks_at(9);
+        {
+            let mut pm = lc.peer_manager_for_servers.write().await;
+            pm.inner.add_peer(stopping, PeerSource::Topology);
+            assert!(pm.inner.promote_to_warm(&stopping) && pm.inner.promote_to_hot(&stopping));
+            pm.update_peer_fetch_bandwidth(&stopping, 1e9);
+        }
+        let (egress_tx, _unread) = mpsc::channel(1);
+        egress_tx
+            .try_send((3, Direction::InitiatorDir, Default::default()))
+            .unwrap();
+        let (_to_node, ingress_rx) = mpsc::channel(1);
+        let channel = MuxChannel::new(
+            3,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            1_000_000,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let clean_end = CleanEnd::default();
+        lc.clean_ends.insert(stopping, clean_end.clone());
+        clean_end.stop.cancel();
+        let task = lc.make_blockfetch_task(stopping, ConnectionNumber::NONE);
+        let worker = tokio::spawn(task(channel, CancellationToken::new()));
+
+        // All others have looked at the slot in vain by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let slow = &mut peers[2];
+        has(&lc, slow, &chain(None, 2, US)).await;
+        assert_eq!(slow.asked_for().await, Some((20, 40)));
+        assert!(!worker.is_finished(), "it still waits for its peer");
+    }
+
+    /// A slower peer that had its turn does not keep it: once it has delivered,
+    /// the fastest peer that has something goes first again.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_delivery_the_fastest_peer_goes_first_again() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{
+            MsgBatchDone, MsgBlock, MsgStartBatch,
+        };
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let (fetched_tx, mut fetched) = mpsc::channel(8);
+        set_fetched_blocks_tx(&mut lc, fetched_tx);
+        let blocks = chain(None, 2, US);
+        let mut peers = fetch_peers(&lc).await;
+        has(&lc, &peers[2], &blocks[..1]).await;
+        assert_eq!(peers[2].asked_for().await, Some((20, 20)));
+
+        for peer in &peers {
+            has(&lc, peer, &blocks).await;
+        }
+        let [fast, mid, slow] = &mut peers;
+        slow.answers(&[
+            MsgStartBatch,
+            MsgBlock(blocks[0].cbor.clone()),
+            MsgBatchDone,
+        ])
+        .await;
+        // Not the first block again, which waits to be stored.
+        assert_eq!(fast.asked_for().await, Some((40, 40)));
+        assert!(!mid.asked_already() && !slow.asked_already());
+        assert_eq!(fetched.recv().await.unwrap().peer, slow.addr);
+    }
+
+    /// A block that one peer delivered is not fetched from the others while it waits to
+    /// be stored, though each of them has its turn. If we refuse it, they are asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_on_its_way_is_not_fetched_from_another_peer() {
+        use super::super::fetch_test_net::{chain, US};
+        use dugite_network::protocol::blockfetch::BlockFetchMessage::{
+            MsgBatchDone, MsgBlock, MsgStartBatch,
+        };
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let (fetched_tx, mut fetched) = mpsc::channel(8);
+        set_fetched_blocks_tx(&mut lc, fetched_tx);
+        let blocks = chain(None, 1, US);
+        let mut peers = fetch_peers(&lc).await;
+        for peer in &peers {
+            has(&lc, peer, &blocks).await;
+        }
+        let [fast, mid, slow] = &mut peers;
+        assert_eq!(fast.asked_for().await, Some((20, 20)));
+        fast.answers(&[
+            MsgStartBatch,
+            MsgBlock(blocks[0].cbor.clone()),
+            MsgBatchDone,
+        ])
+        .await;
+        let waits = fetched.recv().await.unwrap();
+        assert_eq!(mid.asked_for().await, None);
+        assert!(!fast.asked_already() && !slow.asked_already());
+
+        drop(waits);
+        let asked = tokio::select! {
+            asked = mid.asked_for() => asked,
+            asked = slow.asked_for() => asked,
+        };
+        assert_eq!(asked, Some((20, 20)));
     }
 
     // ── KeepAlive task prompt-cancellation tests ──────────────────────────────

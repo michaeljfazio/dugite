@@ -1680,13 +1680,10 @@ impl NodePeerManager {
         self.inner.get_fetchyness_bytes(addr)
     }
 
-    /// Whether `addr` should contest the single fetch slot right now, ranking it
-    /// against the current HOT peers by GSV (fetch bandwidth). Self-contained
-    /// candidate derivation for the BlockFetch worker's claim loop.
-    pub fn should_claim_fetch_slot(&self, addr: &SocketAddr, top_k: usize) -> bool {
-        use dugite_network::peer::PeerState;
-        let candidates = self.inner.peers_in_state(PeerState::Hot);
-        self.inner.is_preferred_fetch_peer(addr, &candidates, top_k)
+    /// Whether no peer in `others` is known to serve blocks faster
+    /// than `addr`.
+    pub fn is_fastest_fetch_peer(&self, addr: &SocketAddr, others: &[SocketAddr]) -> bool {
+        self.inner.is_fastest_fetch_peer(addr, others)
     }
 
     /// Collect current EWMA latency values (ms) for all connected peers
