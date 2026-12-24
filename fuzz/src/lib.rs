@@ -45,8 +45,10 @@
 //! fixtures remain the oracle.
 
 pub mod handshake;
+pub mod local_protocols;
 /// Node modules compiled directly into this crate — see `node::n2c_query`.
 pub mod node;
+pub mod peer;
 
 /// The types of `ledger_peers` that the query encoder uses.
 #[path = "../../crates/dugite-node/src/ledger_peers/pools.rs"]
