@@ -47,6 +47,89 @@ impl StakeOfOutputs {
             StakeRouting::None => {}
         }
     }
+
+    /// Where the stake `ledger` holds is not this one, if anywhere. No entry and an entry
+    /// of 0 are the same.
+    pub(super) fn difference_from(&self, ledger: &LedgerState) -> Option<StakeDifference> {
+        let mut found = StakeDifference::default();
+        let held = &ledger.certs.stake_distribution.stake_map;
+        for_each_difference(
+            held,
+            &self.credentials,
+            |coin| coin.0,
+            |key, held, added| {
+                found.credentials += 1;
+                found.note(held, added, || format!("credential {}", key.to_hex()));
+            },
+        );
+        let held = &ledger.epochs.ptr_stake;
+        for_each_difference(
+            held,
+            &self.pointers,
+            |coin| *coin,
+            |key, held, added| {
+                found.pointers += 1;
+                found.note(held, added, || {
+                    format!("pointer {}/{}/{}", key.slot, key.tx_index, key.cert_index)
+                });
+            },
+        );
+        (found.credentials + found.pointers > 0).then_some(found)
+    }
+}
+
+/// How the stake a ledger holds differs from that of its outputs.
+#[derive(Debug, Default)]
+pub(super) struct StakeDifference {
+    pub(super) credentials: usize,
+    pub(super) pointers: usize,
+    /// The sum of the differences, each without its sign.
+    pub(super) lovelace: u128,
+    /// The largest differences, the largest first, each with its size.
+    largest: Vec<(u64, String)>,
+}
+
+impl StakeDifference {
+    const EXAMPLES: usize = 3;
+
+    fn note(&mut self, held: u64, added: u64, name: impl Fn() -> String) {
+        let size = held.abs_diff(added);
+        self.lovelace += u128::from(size);
+        let full = self.largest.len() == Self::EXAMPLES;
+        if full && self.largest.last().is_some_and(|(least, _)| size < *least) {
+            return;
+        }
+        let text = format!("{}: held {held}, outputs {added}", name());
+        self.largest.push((size, text));
+        self.largest
+            .sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.largest.truncate(Self::EXAMPLES);
+    }
+
+    pub(super) fn examples(&self) -> String {
+        let texts: Vec<&str> = self.largest.iter().map(|(_, text)| text.as_str()).collect();
+        texts.join("; ")
+    }
+}
+
+/// Call `each` with the key and both amounts wherever `held` and `added` differ.
+fn for_each_difference<K: Eq + std::hash::Hash, V>(
+    held: &HashMap<K, V>,
+    added: &HashMap<K, V>,
+    coin: impl Fn(&V) -> u64,
+    mut each: impl FnMut(&K, u64, u64),
+) {
+    for (key, amount) in held {
+        let (held, added) = (coin(amount), added.get(key).map_or(0, &coin));
+        if held != added {
+            each(key, held, added);
+        }
+    }
+    for (key, amount) in added {
+        if !held.contains_key(key) && coin(amount) != 0 {
+            each(key, 0, coin(amount));
+        }
+    }
 }
 
 impl LedgerState {
@@ -873,6 +956,7 @@ impl LedgerState {
     pub(super) fn set_stake_of_outputs(&mut self, stake: StakeOfOutputs) {
         self.certs.stake_distribution.stake_map = stake.credentials;
         self.epochs.ptr_stake = stake.pointers;
+        self.epochs.needs_stake_rebuild = false;
     }
 
     /// Discard deferred pointer-addressed UTxO stake at the Conway HFC boundary.

@@ -4,7 +4,7 @@
 //! forger miss its slot. Run by hand, in release:
 //! `cargo nextest run --release -p dugite-node --run-ignored only -E 'test(_cost_on_a_mainnet)' --no-capture`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use dugite_ledger::state::{DRepRegistration, PoolRegistration, ProposalState};
@@ -533,7 +533,6 @@ fn acquire_cost_on_a_mainnet_sized_ledger() {
         FreeVars, PulsingRewUpdate, RewardEntry, RewardFold, RewardSnapShot,
     };
     use dugite_ledger::state::{PendingRewardUpdate, StakeSnapshot};
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     const K: u64 = 2160;
@@ -691,8 +690,10 @@ fn start_passes_cost_on_a_mainnet_sized_utxo_set() {
             }
             store.save_snapshot("cost").unwrap();
         }
-        let start = |one_pass: bool| {
+        // The one pass compares the stake with `stored`, as a start does with the snapshot's.
+        let start = |one_pass: bool, stored: &HashMap<Hash32, Lovelace>| {
             let mut ledger = LedgerState::new(params());
+            ledger.certs.stake_distribution.stake_map = stored.clone();
             // Opening reads the snapshot's files, not its entries.
             let mut store = open();
             store.restore_from_snapshot("cost").unwrap();
@@ -710,20 +711,20 @@ fn start_passes_cost_on_a_mainnet_sized_utxo_set() {
             assert_eq!(ledger.utxo.utxo_set.len(), outputs as usize);
             let stake = &ledger.certs.stake_distribution.stake_map;
             assert_eq!(stake.len(), ACCOUNTS.min(outputs) as usize);
-            (index, took)
+            (index, took, stake.clone())
         };
         // One round to warm the file cache, then in turns.
-        start(true);
+        let stored = start(false, &HashMap::new()).2;
         let [mut index, mut two, mut one]: [Vec<Duration>; 3] = [(); 3].map(|()| Vec::new());
         for _ in 0..3 {
-            let (first, both) = start(false);
+            let (first, both, _) = start(false, &stored);
             index.push(first);
             two.push(both);
-            one.push(start(true).1);
+            one.push(start(true, &stored).1);
         }
         println!(
             "COST start, {outputs} outputs: two passes {:.0} ms (the index {:.0} ms), one pass \
-             {:.0} ms",
+             with the comparison {:.0} ms",
             median(two),
             median(index),
             median(one)
