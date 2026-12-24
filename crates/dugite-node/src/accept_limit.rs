@@ -16,11 +16,12 @@
 //! cardano-node has no such limit, and there one address can take them all.
 
 use std::collections::hash_map::{Entry, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dugite_network::accept::limit_key;
+use dugite_network::accept::{limit_key, LogLimit};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -44,6 +45,32 @@ struct Counts {
 pub struct InboundSlot {
     inbound: InboundConnections,
     holder: IpAddr,
+}
+
+/// What an operator does whose peers do not come with their own addresses.
+pub const MANY_PEERS_BEHIND_ONE_ADDRESS: &str = "If many peers reach this node through one \
+     address (NAT, a proxy, a load balancer), set MaxInboundPerIp and PerIpRateLimitN2n to 0";
+
+/// The connections that a limit per address refuses. The remote party decides how
+/// many there are, so they are counted, and one a minute is logged.
+#[derive(Default)]
+pub struct Refusals(LogLimit);
+
+impl Refusals {
+    /// The connection of `peer` is refused by the limit with the config key `limit`.
+    /// `refused` counts them.
+    pub fn note(&mut self, peer: SocketAddr, limit: &'static str, refused: &AtomicU64) {
+        refused.fetch_add(1, Ordering::Relaxed);
+        if let Some(left_out) = self.0.due() {
+            warn!(
+                %peer,
+                limit,
+                left_out,
+                "Too many inbound connections from one address: refused one. {}",
+                MANY_PEERS_BEHIND_ONE_ADDRESS
+            );
+        }
+    }
 }
 
 /// `RateLimitDelay`.

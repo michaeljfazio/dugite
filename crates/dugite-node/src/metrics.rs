@@ -647,6 +647,8 @@ pub struct NodeMetrics {
     // socket accept loop likewise.  Both counters are safe to surface in
     // user-facing dashboards.
     pub n2n_connections_total: AtomicU64,
+    /// Closed before the handshake by a limit per address.
+    pub n2n_connections_refused_total: AtomicU64,
     pub n2c_connections_total: AtomicU64,
     pub n2n_connections_active: AtomicU64,
     pub n2c_connections_active: AtomicU64,
@@ -1029,6 +1031,7 @@ impl NodeMetrics {
             forge_deferred: AtomicU64::new(0),
             forge_announce_no_subscribers: AtomicU64::new(0),
             n2n_connections_total: AtomicU64::new(0),
+            n2n_connections_refused_total: AtomicU64::new(0),
             n2c_connections_total: AtomicU64::new(0),
             n2n_connections_active: AtomicU64::new(0),
             n2c_connections_active: AtomicU64::new(0),
@@ -2123,6 +2126,11 @@ impl NodeMetrics {
                 "dugite_n2n_connections_total",
                 "Total N2N connections accepted",
                 &self.n2n_connections_total,
+            ),
+            (
+                "dugite_n2n_connections_refused_total",
+                "Inbound N2N connections refused by a limit per address",
+                &self.n2n_connections_refused_total,
             ),
             (
                 "dugite_n2c_connections_total",

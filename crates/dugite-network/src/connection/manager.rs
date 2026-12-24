@@ -10,24 +10,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tracing::warn;
 
 use super::handler::ConnectionHandler;
 use super::state::{ConnectionState, DataFlow, Provenance};
-
-/// Duration of the per-IP rate-limit sliding window.
-///
-/// Connections from the same IP address are counted within this window.
-/// Connections accepted more than `PER_IP_WINDOW` ago are not counted.
-const PER_IP_WINDOW: Duration = Duration::from_secs(60);
-
-/// Per-IP connection window entry.
-struct IpWindowEntry {
-    /// Timestamps of accepted connections from this IP within the window.
-    timestamps: Vec<Instant>,
-}
+use super::window::Window;
 
 /// Connection manager configuration.
 #[derive(Debug, Clone)]
@@ -68,12 +55,8 @@ pub struct ConnectionManager {
     config: ConnectionManagerConfig,
     /// Active connections, keyed by peer address.
     connections: Arc<Mutex<HashMap<SocketAddr, ConnectionEntry>>>,
-    /// Per-IP sliding-window counters for inbound rate limiting (G1, #547).
-    ///
-    /// Keyed by the remote IP address.  Each entry holds a `Vec<Instant>` of
-    /// recent connection timestamps; entries older than `PER_IP_WINDOW` are
-    /// pruned on access so the Vec stays bounded to `per_ip_rate_limit` entries.
-    ip_window: Arc<Mutex<HashMap<IpAddr, IpWindowEntry>>>,
+    /// The connections of the last minute, for `per_ip_rate_limit`.
+    window: Arc<Mutex<Window>>,
 }
 
 impl ConnectionManager {
@@ -82,52 +65,16 @@ impl ConnectionManager {
         Self {
             config,
             connections: Arc::new(Mutex::new(HashMap::new())),
-            ip_window: Arc::new(Mutex::new(HashMap::new())),
+            window: Arc::default(),
         }
     }
 
-    /// Check whether a new inbound connection from `ip` is permitted under the
-    /// per-IP rate limit.
-    ///
-    /// Returns `true` if the connection is within the rate limit and the new
-    /// connection timestamp has been recorded.  Returns `false` if the IP has
-    /// exceeded `per_ip_rate_limit` connections within `PER_IP_WINDOW` — the
-    /// caller should drop the stream without spawning any task.
-    ///
-    /// This is the G1 per-IP gate that was previously defined in config but
-    /// never enforced.  The accept loop in `dugite-node` calls this method
-    /// immediately after TCP accept, before spawning any task.
+    /// Whether a connection from `ip` is within the limit of new ones in a minute. It
+    /// is then counted.
     pub async fn check_and_record_inbound_ip(&self, ip: IpAddr) -> bool {
         let limit = self.config.per_ip_rate_limit;
-        if limit == 0 {
-            // Rate limiting disabled.
-            return true;
-        }
-
-        let mut table = self.ip_window.lock().await;
-        let now = Instant::now();
-        let entry = table.entry(ip).or_insert_with(|| IpWindowEntry {
-            timestamps: Vec::new(),
-        });
-
-        // Prune timestamps older than the window.
-        entry
-            .timestamps
-            .retain(|t| now.duration_since(*t) < PER_IP_WINDOW);
-
-        if entry.timestamps.len() >= limit {
-            warn!(
-                %ip,
-                count = entry.timestamps.len(),
-                limit,
-                window_secs = PER_IP_WINDOW.as_secs(),
-                "G1: per-IP inbound rate limit exceeded, dropping connection"
-            );
-            return false;
-        }
-
-        entry.timestamps.push(now);
-        true
+        // 0 is no limit.
+        limit == 0 || self.window.lock().await.admit(ip, limit)
     }
 
     /// Reserve an outbound connection slot.
