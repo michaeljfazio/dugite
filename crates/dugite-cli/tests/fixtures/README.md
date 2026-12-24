@@ -28,6 +28,7 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `cost_models/cardano-cli-11.7.json` | `cost_models.rs` |
 | `byron_keys/cardano-cli-11.7.json` | `byron_keys.rs` |
 | `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |
+| `collection_sizes/cardano-cli-11.7.json` | `collection_sizes.rs` |
 
 ## Upstream goldens
 
@@ -78,3 +79,4 @@ These have the same fields, in a list `cases` beside `cardano_cli`:
 - `byron_keys`: `key` is the file of `byron key keygen`, made for this test, in hex. `legacy` is the same key in cardano-sl's form, made by hand; cardano-cli took it with `--byron-legacy-formats`. `vkey` is the file of `to-verification`. `public` is the hex line of `signing-key-public`, `addresses` are those of `signing-key-address`, `migrated` is the file of `migrate-delegate-key-from`, in hex. `converted` and `genesis_vkey` are the files of `key convert-byron-key` and `key convert-byron-genesis-vkey`. `forms` has files made from the two by hand, and the public key that cardano-cli printed for each without an option and with `--byron-legacy-formats`, `null` where it refused the file.
 - `min_fee`: `fees` has rows of transaction, key witnesses, Byron witnesses, reference script size and the fee that `transaction calculate-min-fee` printed. `b1` to `b4` were made with `transaction build-raw`, `b1s` is signed. The others are `b1` with a witness set made by hand.
 - `hash_strings/anchors-cardano-cli-11.7.json`: for each option the right hash (`5a..5a`) and others that are too short, too long or not hex, with the certificate, vote or proposal that cardano-cli wrote. The commands also had the credential `5a..5a`, the deposit 1, the stake address `test-stake14` of `addresses` and the URLs `https://a.b` and `https://c.d`. `half_an_anchor_or_action_id` has the errors when one of two options that go together is missing.
+- `collection_sizes`: `cborHex` is what cardano-cli wrote for a collection of the size in the name. `gen.py` made the file and can make it again. `args` has the names of dugite-cli's options. Where `body_only` is set only the transaction body can be the same: cardano-cli also takes the minting scripts.

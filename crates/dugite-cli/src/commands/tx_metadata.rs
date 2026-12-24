@@ -252,13 +252,19 @@ pub fn auxiliary_data_cbor(md: &TxMetadata) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The metadata map alone, as `serialiseToCBOR` writes `TxMetadata`.
-pub fn encode_metadata_map(out: &mut Vec<u8>, md: &TxMetadata) {
-    head(out, 5, md.len() as u64);
-    for (label, value) in md {
-        head(out, 0, *label);
-        encode_metadatum(out, value);
-    }
+/// The map of the labels, a `Map Word64 Metadatum`: indefinite above 23 labels, unlike the lists
+/// and maps inside a value.
+fn encode_metadata_map(out: &mut Vec<u8>, md: &TxMetadata) {
+    let entries: Vec<Vec<u8>> = md
+        .iter()
+        .map(|(label, value)| {
+            let mut entry = Vec::new();
+            head(&mut entry, 0, *label);
+            encode_metadatum(&mut entry, value);
+            entry
+        })
+        .collect();
+    super::transaction::write_var_len_map(out, &entries);
 }
 
 /// `encodeMetadatum` (cardano-ledger-core `Cardano.Ledger.Metadata`):

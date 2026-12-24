@@ -37,12 +37,8 @@ fn cbor_hex(path: &Path) -> String {
     envelope["cborHex"].as_str().unwrap().to_string()
 }
 
-/// The recorded certificate, but with the owners as a plain list: dugite writes the set without
-/// its tag 258 (known and tracked; the ledger reads both).
 fn recorded(name: &str) -> String {
-    let hex = cbor_hex(&golden().join("certs").join(name));
-    assert_eq!(hex.matches("d9010281581c").count(), 1, "{name}");
-    hex.replace("d9010281581c", "81581c")
+    cbor_hex(&golden().join("certs").join(name))
 }
 
 const OWNER: [&str; 2] = ["--pool-owner-verification-key-file", "keys/stake.vkey"];
