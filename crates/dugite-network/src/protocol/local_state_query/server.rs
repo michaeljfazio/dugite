@@ -260,22 +260,8 @@ impl LocalStateQueryServer {
                             channel.send(buf).await.map_err(ProtocolError::from)?;
                         }
                         Err(failure) => {
-                            // MsgFailure = [2, [tag]]
-                            let mut buf = Vec::new();
-                            let mut enc = Encoder::new(&mut buf);
-                            enc.array(2).expect("infallible");
-                            enc.u64(TAG_FAILURE).expect("infallible");
-                            match failure {
-                                AcquireFailure::PointTooOld => {
-                                    enc.array(1).expect("infallible");
-                                    enc.u8(0).expect("infallible");
-                                }
-                                AcquireFailure::PointNotOnChain => {
-                                    enc.array(1).expect("infallible");
-                                    enc.u8(1).expect("infallible");
-                                }
-                            }
-                            channel.send(buf).await.map_err(ProtocolError::from)?;
+                            let message = encode_failure(&failure);
+                            channel.send(message).await.map_err(ProtocolError::from)?;
                         }
                     }
                 }
@@ -297,21 +283,8 @@ impl LocalStateQueryServer {
                         }
                         Err(failure) => {
                             acquired = None; // Old state is also lost
-                            let mut buf = Vec::new();
-                            let mut enc = Encoder::new(&mut buf);
-                            enc.array(2).expect("infallible");
-                            enc.u64(TAG_FAILURE).expect("infallible");
-                            match failure {
-                                AcquireFailure::PointTooOld => {
-                                    enc.array(1).expect("infallible");
-                                    enc.u8(0).expect("infallible");
-                                }
-                                AcquireFailure::PointNotOnChain => {
-                                    enc.array(1).expect("infallible");
-                                    enc.u8(1).expect("infallible");
-                                }
-                            }
-                            channel.send(buf).await.map_err(ProtocolError::from)?;
+                            let message = encode_failure(&failure);
+                            channel.send(message).await.map_err(ProtocolError::from)?;
                         }
                     }
                 }
@@ -459,6 +432,21 @@ async fn run_acquire<H: QueryHandler>(
     acquired.map_err(query_failure)
 }
 
+/// MsgFailure = `[2, reason]`. The reason is a plain integer (`encodeFailure`, ouroboros-network
+/// f4bf3dd066 `LocalStateQuery/Codec.hs`; `failure` in `local-state-query.cddl`).
+fn encode_failure(failure: &AcquireFailure) -> Vec<u8> {
+    let reason = match failure {
+        AcquireFailure::PointTooOld => 0,
+        AcquireFailure::PointNotOnChain => 1,
+    };
+    let mut buf = Vec::new();
+    let mut enc = Encoder::new(&mut buf);
+    enc.array(2).expect("infallible");
+    enc.u64(TAG_FAILURE).expect("infallible");
+    enc.u8(reason).expect("infallible");
+    buf
+}
+
 /// Decode an acquire target from the message tag and remaining CBOR.
 ///
 /// The target is determined by the message tag:
@@ -504,6 +492,8 @@ mod tests {
                 AcquireTarget::SpecificPoint(codec::Point::Specific(slot, _)) => {
                     if *slot > 1000 {
                         Err(AcquireFailure::PointNotOnChain)
+                    } else if *slot == 1 {
+                        Err(AcquireFailure::PointTooOld)
                     } else {
                         Ok(())
                     }
@@ -1412,17 +1402,45 @@ mod tests {
         }
         ingress_tx.send(Bytes::from(buf)).await.unwrap();
 
-        // Expect MsgFailure = [2, [1]]  (tag 2, PointNotOnChain = [1])
+        // MsgFailure = [2, 1]
         let (_, _, resp) = egress_rx.recv().await.unwrap();
-        let mut dec = Decoder::new(&resp);
-        dec.array().unwrap();
-        let tag = dec.u64().unwrap();
-        assert_eq!(tag, TAG_FAILURE, "must send MsgFailure");
-        // Inner failure: array(1)[1] = PointNotOnChain
-        let inner_len = dec.array().unwrap().unwrap();
-        assert_eq!(inner_len, 1);
-        let code = dec.u8().unwrap();
-        assert_eq!(code, 1, "PointNotOnChain wire code must be 1");
+        assert_eq!(resp[..], [0x82, 0x02, 0x01]);
+
+        ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    /// The whole MsgFailure for both reasons, after MsgAcquire and after MsgReAcquire, as
+    /// cardano-node's `codecLocalStateQuery` writes it. A client that decodes the reason as
+    /// cardano-cli does ends the connection over any other form.
+    #[tokio::test]
+    async fn a_failed_acquire_is_answered_with_the_reason_as_an_integer() {
+        fn at_slot(tag: u64, slot: u64) -> Bytes {
+            let mut buf = Vec::new();
+            let mut enc = Encoder::new(&mut buf);
+            enc.array(2).expect("infallible");
+            enc.u64(tag).expect("infallible");
+            codec::encode_point(&mut enc, &codec::Point::Specific(slot, [0xAA; 32]));
+            Bytes::from(buf)
+        }
+
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let handle = tokio::spawn(async move {
+            LocalStateQueryServer::run(&mut channel, &MockQueryHandler).await
+        });
+
+        // MockQueryHandler has slot 1 too old, and slot 2000 not on its chain.
+        for (slot, failure) in [(1, [0x82_u8, 0x02, 0x00]), (2000, [0x82, 0x02, 0x01])] {
+            for (message, answer) in [
+                (at_slot(TAG_ACQUIRE_SPECIFIC, slot), &failure[..]),
+                (Bytes::from(encode_acquire_volatile()), &[0x81, 0x01][..]),
+                (at_slot(TAG_REACQUIRE_SPECIFIC, slot), &failure[..]),
+            ] {
+                ingress_tx.send(message.clone()).await.unwrap();
+                let (_, _, resp) = egress_rx.recv().await.unwrap();
+                assert_eq!(resp[..], *answer, "slot {slot}, after {message:02x?}");
+            }
+        }
 
         ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
         handle.await.unwrap().unwrap();

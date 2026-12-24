@@ -2310,8 +2310,8 @@ mod tests {
     /// C1: failure encoding — PointNotOnChain → wire tag 1.
     #[test]
     fn c1_failure_encoding_point_not_on_chain() {
-        // The server encodes AcquireFailure::PointNotOnChain as [2, [1]]
-        // (MsgFailure tag=2, failure = array(1)[1])
+        // The server encodes AcquireFailure::PointNotOnChain as [2, 1]
+        // (MsgFailure tag=2, failure = 1). Its own tests compare the bytes.
         // Verify our enum value matches the Haskell wire encoding.
         let failure = AcquireFailure::PointNotOnChain;
         assert_eq!(failure, AcquireFailure::PointNotOnChain); // round-trip through PartialEq
