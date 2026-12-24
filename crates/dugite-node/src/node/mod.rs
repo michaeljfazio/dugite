@@ -1609,6 +1609,9 @@ pub struct Node {
     /// be read (see [`Node::halt_if_unreadable`]). The run loop shuts down on it
     /// and `run` returns the reason as an error.
     ledger_halt: watch::Sender<Option<String>>,
+    /// The slot of the ledger snapshot this start loaded. `None` after a start from
+    /// genesis. See [`Node::halt_if_off_the_selected_chain`].
+    started_from: Option<u64>,
     /// Starts the long-running tasks; the end of one sets `ledger_halt`.
     linked_tasks: linked_task::LinkedTasks,
     /// Test hook: makes the block runner or a connection task panic.
@@ -2507,7 +2510,7 @@ impl Node {
             shelley_genesis_hash,
             shelley_transition_epoch,
         )?;
-        let opened_chain_db = ChainDB::open_with_genesis(
+        let mut opened_chain_db = ChainDB::open_with_genesis(
             &args.database_path,
             &args.storage_config.immutable,
             chain_db_k as usize,
@@ -2516,6 +2519,44 @@ impl Node {
             stored_body_bound_to_header,
         )?;
         dugite_storage::progress::mark();
+
+        // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
+        // default true). Genesis mode normally runs LoE (Limit on Eagerness)
+        // + GDD (Genesis Density Disconnect); an operator may explicitly
+        // disable both via EnableLoEAndGDD=false, in which case chain
+        // selection is unconstrained by LoE and no density disconnects fire
+        // (CSJ / LoP / GSM state tracking remain active). Default-neutral.
+        let loe_gdd_enabled = args.consensus_mode == "genesis"
+            && args
+                .config
+                .low_level_genesis_options
+                .clone()
+                .unwrap_or_default()
+                .enable_loe_and_gdd;
+        let mut cut_for_genesis = false;
+        if loe_gdd_enabled {
+            // Haskell initial-chain-selection k-cap (LoE enabled): never
+            // boot onto a >k-deep selection rebuilt from the volatile WAL
+            // — it may contain an adversarial chain the LoE was deferring
+            // when the node shut down.
+            //
+            // Before the start point is chosen: a ledger snapshot above the cut would
+            // give a ledger ahead of the ChainDB. The headers of the blocks between the
+            // two have no state to be judged by, so the node would stand still.
+            // cardano-node starts its ledger at or below the immutable tip
+            // (`snapshotTooRecent`, ouroboros-consensus 5.5.0.0 `LedgerDB/API.hs`).
+            // The pruner keeps such a snapshot (`start_point::Keep::older`).
+            let dropped = opened_chain_db.truncate_selection_to_depth(chain_db_k);
+            cut_for_genesis = dropped > 0;
+            if dropped > 0 {
+                info!(
+                    dropped,
+                    k = chain_db_k,
+                    "Genesis startup: capped rebuilt selection at k blocks past \
+                     the immutable tip (deferred blocks re-enter under the live LoE)"
+                );
+            }
+        }
 
         // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
         // decision further down needs it and cannot `blocking_read()` a tokio lock
@@ -3020,6 +3061,9 @@ impl Node {
                 &mut load,
                 &mut passed_over,
             );
+            if cut_for_genesis {
+                start_point::name_the_genesis_cut(&mut passed_over);
+            }
             for c in &all {
                 if let Some(reason) = start_point::not_a_start_point(c.depth, immutable_db_is_empty)
                 {
@@ -3058,12 +3102,12 @@ impl Node {
                 Self::unreadable_store_snapshot_error(&e, set_aside)
             })?
             .is_empty();
-        let chain_is_empty = chain_db
+        let chain_end = chain_db
             .try_read()
             .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?
             .get_tip()
-            .point
-            == Point::Origin;
+            .point;
+        let chain_is_empty = chain_end == Point::Origin;
         let configured_backend = epoch::snapshot_backend_of(args.storage_config.utxo.backend);
         let fixup = |state: &mut LedgerState| {
             Self::apply_genesis_config_to_loaded_snapshot(
@@ -3149,6 +3193,10 @@ impl Node {
             let start_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
             start_point::log_passed_over(&passed_over, start_slot);
         }
+        let started_from = started
+            .as_ref()
+            .and_then(|state| state.tip.point.slot())
+            .map(|slot| slot.0);
         let mut ledger = match started {
             Some(state) => state,
             None => {
@@ -3163,6 +3211,7 @@ impl Node {
                         "no ledger snapshot that can be used is on the selected chain and final \
                          enough (k blocks deep, or on the immutable chain)"
                     };
+                    start_point::warn_if_newer_than_the_chain(&passed_over, &chain_end);
                     let passed = start_point::list_passed_over(&passed_over);
                     warn!(
                         reason,
@@ -3900,13 +3949,6 @@ impl Node {
             loe_and_gdd_enabled: genesis_params.options.enable_loe_and_gdd,
             ..Default::default()
         };
-        // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
-        // default true). Genesis mode normally runs LoE (Limit on Eagerness)
-        // + GDD (Genesis Density Disconnect); an operator may explicitly
-        // disable both via EnableLoEAndGDD=false, in which case chain
-        // selection is unconstrained by LoE and no density disconnects fire
-        // (CSJ / LoP / GSM state tracking remain active). Default-neutral.
-        let loe_gdd_enabled = genesis_enabled && genesis_params.options.enable_loe_and_gdd;
         // The LoE handed to chain selection. Initial value mirrors Haskell's
         // pre-setGetLoEFragment conservative default: in genesis mode an
         // empty fragment anchored at the current immutable tip (≤ k blocks
@@ -3964,21 +4006,6 @@ impl Node {
                 .try_write()
                 .expect("ChainDB lock available during startup");
             db.set_loe_handle(loe_out.clone());
-            if loe_gdd_enabled {
-                // Haskell initial-chain-selection k-cap (LoE enabled): never
-                // boot onto a >k-deep selection rebuilt from the volatile WAL
-                // — it may contain an adversarial chain the LoE was deferring
-                // when the node shut down.
-                let dropped = db.truncate_selection_to_depth(genesis_params.security_param_k);
-                if dropped > 0 {
-                    info!(
-                        dropped,
-                        k = genesis_params.security_param_k,
-                        "Genesis startup: capped rebuilt selection at k blocks past \
-                         the immutable tip (deferred blocks re-enter under the live LoE)"
-                    );
-                }
-            }
         }
         // G12: increased from 1024 to 4096 to absorb rapid peer churn events.
         let (gsm_event_tx, gsm_event_rx) = tokio::sync::mpsc::channel(GSM_EVENT_CHANNEL_CAP);
@@ -4182,6 +4209,7 @@ impl Node {
             peer_failure_rx: None,
             peer_failure_tx: None,
             ledger_halt,
+            started_from,
             linked_tasks,
             #[cfg(test)]
             panic_for_test,
@@ -4718,6 +4746,9 @@ impl Node {
                 }
             }
         }
+        if self.halt_if_off_the_selected_chain().await {
+            return;
+        }
         // The header fragment mirrors the selected chain, and the replay itself
         // drops stored blocks (an undecodable or rejected copy) without touching
         // it: a header left behind would be doubled when its block is fetched
@@ -4736,6 +4767,87 @@ impl Node {
         self.start_reselection
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.reselect.request();
+    }
+
+    /// The last check of a start, whatever way it took: the ledger's tip is on the
+    /// selected chain, and so not above the store's tip. No header on a chain that lacks
+    /// it could be judged, and the node would stand still. If it is not there, the node
+    /// halts, and the next start goes further back: the snapshot this start loaded is set
+    /// aside, with every newer one. Those were passed over, or written by this replay, and
+    /// starting from one of them would go no further back. So a start that goes wrong each
+    /// time ends at the replay from genesis. Returns whether it halted.
+    async fn halt_if_off_the_selected_chain(&self) -> bool {
+        let ledger = self.ledger_state.read().await.tip.point.clone();
+        let chain = {
+            let db = self.chain_db.read().await;
+            let Some(hash) = ledger.hash() else {
+                return false; // Origin
+            };
+            match db.canonical_point_slot(hash) {
+                Ok(Some(_)) => return false,
+                Ok(None) => {}
+                // An index that cannot be read says nothing about the block.
+                Err(e) => {
+                    if !self.halt_if_storage_stopped(&db) {
+                        self.halt_ledger(
+                            &format!("The ledger tip {ledger} could not be looked up: {e}."),
+                            "Check the disk, then start the node again.",
+                        );
+                    }
+                    return true;
+                }
+            }
+            db.get_tip().point
+        };
+        let from = self.started_from;
+        let not_older: Vec<_> = start_point::list_ledger_snapshots(&self.database_path)
+            .unwrap_or_default()
+            .into_iter()
+            // After a start from genesis (`None`) every file. Else none without a slot in
+            // its name: `None` is less than any slot.
+            .filter(|file| file.slot >= from)
+            .collect();
+        let (mut moved, mut stuck) = (Vec::new(), Vec::new());
+        for file in &not_older {
+            let ok = Self::quarantine_with_alias(&self.database_path, &file.path);
+            let names = if ok { &mut moved } else { &mut stuck };
+            names.push(file.path.display().to_string());
+        }
+        let started = match from {
+            Some(slot) => format!("This start went on from the ledger snapshot at slot {slot}."),
+            None => "This start replayed the ledger from genesis.".into(),
+        };
+        let set_aside = match moved.is_empty() {
+            true => String::new(),
+            false => format!(" Set aside: {}.", moved.join(", ")),
+        };
+        let left = match stuck.is_empty() {
+            true => String::new(),
+            false => format!(
+                " Could not be renamed, move them out of the database folder: {}.",
+                stuck.join(", ")
+            ),
+        };
+        let remedy = match from {
+            Some(_) => {
+                "Start the node again, unless your service manager does: that start goes further \
+                 back by itself, to the next older ledger snapshot, or with none left to a replay \
+                 from genesis over the stored blocks."
+            }
+            None => {
+                "Another start will not help: there is nothing older to start from. The stored \
+                 chain is damaged, or this is a defect of the node. Keep the log and the database, \
+                 report it, and import again via `dugite-node mithril-import`."
+            }
+        };
+        self.halt_ledger(
+            &format!(
+                "At the end of the start the ledger tip ({ledger}) is not on the selected chain, \
+                 whose tip is {chain}. {started}{set_aside}{left}"
+            ),
+            remedy,
+        );
+        true
     }
 
     /// Convenience: re-publish the view by taking the read lock and
@@ -12845,6 +12957,23 @@ impl Node {
         true
     }
 
+    /// As [`Self::quarantine_with_sidecar`], and `ledger-snapshot.bin` with it if that is
+    /// the same snapshot: the next start would name it by its tip again.
+    fn quarantine_with_alias(database_path: &std::path::Path, path: &std::path::Path) -> bool {
+        let latest = database_path.join(start_point::LATEST_SNAPSHOT);
+        // In a copied database the alias is a file of its own.
+        let is_latest = std::fs::metadata(&latest)
+            .is_ok_and(|meta| start_point::same_file(path, &latest, &meta))
+            || dugite_ledger::SnapshotMeta::load(&latest)
+                .zip(dugite_ledger::SnapshotMeta::load(path))
+                .is_some_and(|(a, b)| a.state_checksum == b.state_checksum);
+        let moved = Self::quarantine_with_sidecar(path);
+        if is_latest {
+            Self::quarantine_with_sidecar(&latest);
+        }
+        moved
+    }
+
     /// Set aside the ledger snapshots that were passed over because the UTxO
     /// store has no snapshot at their tip. The store has just been wiped, so
     /// none of them can get its pair back. The alias `ledger-snapshot.bin` of
@@ -12856,23 +12985,11 @@ impl Node {
         database_path: &std::path::Path,
         passed_over: &[start_point::PassedOver],
     ) {
-        let latest = database_path.join(start_point::LATEST_SNAPSHOT);
-        let mut quarantined = 0usize;
-        for p in passed_over
+        let quarantined = passed_over
             .iter()
             .filter(|p| p.reason == start_point::NO_PAIR)
-        {
-            // In a copied database the alias is a file of its own.
-            let is_latest = std::fs::metadata(&latest)
-                .is_ok_and(|meta| start_point::same_file(&p.path, &latest, &meta))
-                || dugite_ledger::SnapshotMeta::load(&latest)
-                    .zip(dugite_ledger::SnapshotMeta::load(&p.path))
-                    .is_some_and(|(a, b)| a.state_checksum == b.state_checksum);
-            quarantined += usize::from(Self::quarantine_with_sidecar(&p.path));
-            if is_latest {
-                Self::quarantine_with_sidecar(&latest);
-            }
-        }
+            .filter(|p| Self::quarantine_with_alias(database_path, &p.path))
+            .count();
         if quarantined > 0 {
             warn!(
                 quarantined,

@@ -247,7 +247,7 @@ fn copy_of(dir: &Path) -> tempfile::TempDir {
 
 /// Append `blocks` to the ImmutableDB, as a copy leaves it whose blocks are still in the
 /// volatile log. Returns its tip.
-fn append_to_the_immutable_db(dir: &Path, blocks: &[Vec<u8>]) -> Point {
+pub(super) fn append_to_the_immutable_db(dir: &Path, blocks: &[Vec<u8>]) -> Point {
     let mut immutable = dugite_storage::ImmutableDB::open_for_writing(
         &dir.join("db/immutable"),
         immutable_chunk_size(DEFAULT_SECURITY_PARAM_K),

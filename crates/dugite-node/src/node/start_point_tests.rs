@@ -349,8 +349,169 @@ async fn a_snapshot_ahead_of_the_store_is_passed_over_with_its_reason() {
     let slots: Vec<_> = candidates.iter().map(|c| c.slot).collect();
     assert_eq!(slots, [within.0]);
     let reasons: Vec<_> = passed.iter().map(|p| (p.slot, p.reason)).collect();
-    assert_eq!(reasons, [(ahead.0, "its tip is not on the selected chain")]);
+    assert_eq!(
+        reasons,
+        [(ahead.0, super::start_point::NEWER_THAN_THE_CHAIN)]
+    );
     assert_eq!(node.ledger_state.read().await.tip.point, point(within));
+}
+
+/// In Genesis mode the chain a start goes on from ends k blocks past the immutable tip, and
+/// the ledger starts on that chain, from the snapshot the pruner keeps at or below the
+/// immutable tip. The newer snapshot is k blocks below the last stored block, but above that
+/// end. A start from it left the ledger ahead of the ChainDB.
+async fn a_genesis_mode_start_leaves_no_ledger_ahead(storage: dugite_storage::StorageConfig) {
+    const K: u64 = 2;
+    let mut c = Chain::new(&storage, K, K).await;
+    c.grow(1, true).await;
+    let low = c.snapshot().await;
+    c.grow(3, true).await;
+    c.h.node.volatile_retain_override = Some(1000);
+    c.grow(3, false).await;
+    let high = c.snapshot().await;
+    c.grow(K as usize, false).await;
+    let last = c.tip;
+    let immutable = c.h.node.chain_db.read().await.get_immutable_tip();
+    assert!(
+        immutable.point.slot().expect("blocks").0 >= low.0,
+        "control: the older snapshot is immutable"
+    );
+    let crash = c.crash().await;
+    for at in [low, high] {
+        assert!(!ledger_files_at(crash.path(), at.0).is_empty(), "control");
+    }
+    let praos = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(crash.path(), praos.path());
+    assert_eq!(
+        start(praos.path(), &storage).await.0,
+        point(high),
+        "control"
+    );
+
+    super::era_tag_tests::build_in_genesis_mode(true);
+    let (log, _guard) = super::header_shadow_tests::Log::start();
+    let mut node = build_node(crash.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, point(low));
+    let end = node.chain_db.read().await.get_tip();
+    assert_eq!(end.block_number.0, immutable.block_number.0 + K);
+    let logged = log.take();
+    assert!(
+        logged.contains(super::start_point::ABOVE_THE_GENESIS_CUT),
+        "{logged}"
+    );
+    // By itself the lookup does not know of the cut. Nor does it take the newer one for one
+    // that came with too few blocks.
+    let mut passed = Vec::new();
+    super::start_point::candidates_and_passed_over(
+        &node.database_path,
+        &*node.chain_db.read().await,
+        K,
+        &super::start_point::StorePairing::NotNeeded,
+        &mut |_| None,
+        &mut passed,
+    );
+    let of_high = passed.iter().find(|p| p.slot == high.0);
+    assert_eq!(
+        of_high.map(|p| p.reason),
+        Some(super::start_point::AFTER_THE_CHAIN)
+    );
+    let (_shutdown, rx) = tokio::sync::watch::channel(false);
+    node.replay_ledger_from_storage(rx.clone()).await;
+    node.settle_chain_db_with_ledger(&rx).await;
+    assert_eq!(node.ledger_halted(), None);
+    assert_eq!(node.ledger_state.read().await.tip.point, end.point);
+    let db = node.chain_db.read().await;
+    assert_eq!(db.get_tip().point, end.point);
+    assert!(db.has_block(&last.1), "the blocks after it stay stored");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genesis_mode_start_leaves_no_ledger_ahead_lsm() {
+    a_genesis_mode_start_leaves_no_ledger_ahead(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genesis_mode_start_leaves_no_ledger_ahead_in_memory() {
+    a_genesis_mode_start_leaves_no_ledger_ahead(in_memory()).await;
+}
+
+/// Whatever left the ledger ahead of the selected chain at the end of a start: the node
+/// does not go on. It names both tips, sets the snapshot aside and halts, and the next
+/// start takes the older one. With every start going wrong, the last one is a replay from
+/// genesis.
+async fn a_start_that_ends_off_the_selected_chain_halts_and_the_next_one_goes_further_back(
+    storage: dugite_storage::StorageConfig,
+) {
+    const K: u64 = 2;
+    let mut c = Chain::new(&storage, K, 1000).await;
+    c.h.node.snapshot_policy.max_snapshots = 100;
+    c.grow(1, false).await;
+    let low = c.snapshot().await;
+    c.grow(3, false).await;
+    let high = c.snapshot().await;
+    c.grow(K as usize, false).await;
+    let end_of_chain = c.tip;
+    // Not deep enough to start from.
+    let shallow = c.snapshot().await;
+    let first = c.crash().await;
+    let mut node = build_node(first.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, point(high));
+    let (_shutdown, rx) = tokio::sync::watch::channel(false);
+    // The replay goes past the shallow one, to the end of the chain.
+    node.replay_ledger_from_storage(rx.clone()).await;
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        point(end_of_chain)
+    );
+    node.settle_chain_db_with_ledger(&rx).await;
+    assert_eq!(node.ledger_halted(), None, "control: on the chain");
+
+    let end = {
+        let mut db = node.chain_db.write().await;
+        assert!(db.truncate_selection_to_depth(3) > 0, "control");
+        db.get_tip().point
+    };
+    assert!(end.slot().unwrap().0 < high.0, "control");
+    node.settle_chain_db_with_ledger(&rx).await;
+    let why = node.ledger_halted().expect("it halts");
+    for part in [
+        point(end_of_chain).to_string(),
+        end.to_string(),
+        format!("from the ledger snapshot at slot {}", high.0),
+        "Set aside: ".into(),
+        "goes further back by itself".into(),
+    ] {
+        assert!(why.contains(&part), "no {part} in {why}");
+    }
+    let files = |slot| ledger_files_at(first.path(), slot);
+    assert!(files(high.0).is_empty() && files(shallow.0).is_empty());
+    assert!(!files(low.0).is_empty());
+    close_node(node).await;
+
+    // The next start, on the same chain. It goes wrong too.
+    let node = build_node(first.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, point(low));
+    let left = node.chain_db.write().await.truncate_selection_to_depth(1);
+    assert!(left > 0, "control");
+    node.settle_chain_db_with_ledger(&rx).await;
+    assert!(node.ledger_halted().is_some());
+    assert!(files(low.0).is_empty());
+    close_node(node).await;
+
+    let node = build_node(first.path(), storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    node.settle_chain_db_with_ledger(&rx).await;
+    assert_eq!(node.ledger_halted(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_ends_off_the_selected_chain_halts_and_the_next_one_goes_further_back_lsm() {
+    a_start_that_ends_off_the_selected_chain_halts_and_the_next_one_goes_further_back(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_ends_off_the_selected_chain_halts_and_the_next_one_goes_further_back_in_memory(
+) {
+    a_start_that_ends_off_the_selected_chain_halts_and_the_next_one_goes_further_back(in_memory())
+        .await;
 }
 
 /// Which snapshots the pruner keeps for the ImmutableDB tip is read from the database:

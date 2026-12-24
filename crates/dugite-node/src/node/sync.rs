@@ -1747,20 +1747,18 @@ impl Node {
         let db_tip_slot = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
 
         if db_tip_slot <= ledger_slot {
-            // #768: ledger tip STRICTLY ahead of the ChainDB tip = the ledger
-            // snapshot is ahead of stored blocks (a Mithril import gap, or a
-            // pre-#762 stranded DB). Normal (gap fills as peers deliver) — but if
-            // it does NOT fill, the apply-stall watchdog (run loop) detects the
-            // wedge and exits with an actionable error. Surface the gap at
-            // startup so the condition is visible without waiting for the watchdog.
+            // No start leaves the ledger ahead (`start_point`: a snapshot whose tip is not
+            // on the selected chain is passed over). Peers could not fill the gap: a header
+            // is judged by the state at its parent, and there is none below the ledger tip.
             if ledger_slot > db_tip_slot {
                 warn!(
                     ledger_slot,
                     chaindb_tip_slot = db_tip_slot,
                     gap_slots = ledger_slot - db_tip_slot,
-                    "Ledger tip is ahead of the ChainDB tip — sync will not advance \
-                     until peers backfill the gap. If this persists (no apply progress), \
-                     the database is stranded; re-import via `dugite-node mithril-import` (#768)."
+                    "Ledger tip is ahead of the ChainDB tip: the node cannot follow a chain, \
+                     since the headers of the blocks between them have no ledger state to be \
+                     judged by. Restart the node; if this comes back, re-import via \
+                     `dugite-node mithril-import`."
                 );
             }
             return false; // Ledger is already caught up (or ahead — see warning above)
