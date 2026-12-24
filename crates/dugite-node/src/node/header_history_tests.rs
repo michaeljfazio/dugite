@@ -13,7 +13,7 @@ use dugite_primitives::time::SlotNo;
 
 use super::era_tag_tests::Harness;
 use super::header_check_tests::{wins, wire, CONWAY};
-use super::header_shadow::PeerShadow;
+use super::header_shadow::{Finding, LeftOut, PeerShadow, Unplaced};
 use super::header_shadow_tests::{send, Log};
 use super::restart_rollback_tests::{graceful_stop, node_config_with, reopen_with};
 use super::startup_replay_tests::{copy_crash_image, extend, lsm_storage};
@@ -210,6 +210,100 @@ async fn every_fork_is_judged_after_a_crash_in_memory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_fork_is_judged_after_a_crash_lsm() {
     every_fork_is_judged_after_a_restart(lsm_storage(), false).await;
+}
+
+/// A peer that we agreed with on our tip, after a restart, rolls back below that
+/// intersection, to blocks 1, 5 and k - 1 below our tip in turn, and sends another chain
+/// of the pool from each. cardano-node takes such a rollback while the point is on the
+/// peer's fragment, which starts k blocks below our tip (`attemptRollback`,
+/// ouroboros-consensus 5.5.0.0 `MiniProtocol/ChainSync/Client.hs` L2067-2079, called at
+/// L1549), and validates what follows. So here: every header is judged and passes, by
+/// the states that the start has made again.
+///
+/// A rollback to a block below those states is one that cardano-node ends as
+/// `RolledBackPastIntersection` (L1579). The session code ends it too
+/// (`intersection_tests`); the header check, asked all the same, has no state there and
+/// judges nothing: the header neither passes nor is its sender refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_below_the_intersection_is_judged_after_a_stop() {
+    let mut storage = dugite_storage::StorageConfig::default();
+    storage.utxo.backend = dugite_storage::UtxoBackend::InMemory;
+    let (h, blocks) = chain(&storage).await;
+    graceful_stop(&h).await;
+    let image = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(h.dir.path(), image.path());
+    drop(h);
+    let mut h = reopen_with(image, &storage, K).await;
+    h.node.consensus.set_strict_verification(true);
+    h.node
+        .publish_ledger_view(&*h.node.ledger_state.read().await);
+    let tip = blocks[TIP_BLOCK as usize - 1];
+    assert_eq!(h.ledger_tip_point().await, point(tip), "control");
+
+    // The next block on our tip, as the peer has it.
+    let mut on_tip = None;
+    for slot in tip.0 + 1.. {
+        let mut won = false;
+        let cbor = signed_block(&h, CONWAY, slot, TIP_BLOCK + 1, tip.1, |hd| won = wins(hd)).await;
+        if won {
+            on_tip = Some(wire(&h, &cbor).1);
+            break;
+        }
+    }
+    let mut peer = session(&h, tip);
+    let mut sent = 0;
+    assert_eq!(send(&mut peer, &on_tip.unwrap()).await, Finding::Passed);
+    sent += 1;
+    for depth in DEPTHS {
+        let fork = fork(&h, &blocks, depth).await;
+        peer.anchor(&point(fork.parent));
+        for (at, header, _) in &fork.blocks {
+            let found = send(&mut peer, header).await;
+            assert_eq!(found, Finding::Passed, "{depth} deep, slot {}", at.0);
+            sent += 1;
+        }
+        all_judged(
+            &h,
+            sent,
+            &format!("a rollback {depth} below the intersection"),
+        );
+    }
+
+    // Below the states of our last k blocks.
+    let deep = blocks[(TIP_BLOCK - K) as usize - 2];
+    peer.anchor(&point(deep));
+    let mut below = None;
+    for slot in deep.0 + 1.. {
+        let mut won = false;
+        let number = TIP_BLOCK - K;
+        let cbor = signed_block(&h, CONWAY, slot, number, deep.1, |hd| won = wins(hd)).await;
+        // In the slot of our own next block it would be that block.
+        if won && slot != blocks[(TIP_BLOCK - K) as usize - 1].0 {
+            below = Some((slot, wire(&h, &cbor).1));
+            break;
+        }
+    }
+    let (slot, below) = below.unwrap();
+    assert!(
+        matches!(peer.standing(SlotNo(slot)), Err(Unplaced::NoState)),
+        "nothing to judge by"
+    );
+    assert_eq!(
+        send(&mut peer, &below).await,
+        Finding::LeftOut(LeftOut::NoState)
+    );
+    let m = &h.node.metrics;
+    assert_eq!(read(&m.header_check_received_total), sent + 1);
+    assert_eq!(
+        read(&m.header_check_accepted_total) + read(&m.header_check_repeated_total),
+        sent,
+        "the header below our states has not passed"
+    );
+    assert_eq!(
+        read(&m.header_check_refused_total),
+        0,
+        "and nobody is refused"
+    );
 }
 
 const LOST: &str = "Header states of our own last k blocks are lost";

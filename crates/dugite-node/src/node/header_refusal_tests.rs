@@ -286,3 +286,55 @@ async fn a_relabelled_header_without_a_state_leaves_nothing_behind() {
         assert_eq!(send(&mut session(&h, &at(tip)), header).await, found);
     }
 }
+
+/// An import whose ledger state has no opcert counter for any pool. The pool is in the
+/// stake distribution, so its counter counts as 0 (`currentIssueNo`, ouroboros-consensus
+/// 5.5.0.0 `Protocol/Praos.hs` L664-672) and the header may carry certificate 0 or 1
+/// (`m <= n`, `n <= m + 1`, L652-653). A higher one is refused as by cardano-node, by
+/// our state: an old hot key with any number is not enough, and the honest pool that is
+/// really further on is refused too, which the operator is told as with a wrong nonce.
+/// The certificate each header carries is signed by the pool's cold key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_without_opcert_counters_takes_the_first_two_certificates_only() {
+    let (h, tip, slot) = node().await;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .consensus
+        .opcert_counters
+        .clear();
+    let imported = restarted_ledger(&h).await;
+    assert!(
+        imported.consensus.opcert_counters.is_empty(),
+        "control: the import has none"
+    );
+    let metrics = Arc::new(NodeMetrics::new());
+    let shadow = Arc::new(HeaderShadow::new(metrics.clone()));
+    shadow.publish(&imported);
+    let mut refused = 0;
+    for (issue, passes) in [(0, true), (1, true), (2, false), (464, false)] {
+        let (creds, _) = super::era_tag_tests::pool_credentials_with_counter(issue);
+        let header = second(&h, tip, slot, |hd| {
+            hd.operational_cert.sequence_number = issue;
+            hd.operational_cert.sigma = creds.opcert_sigma.clone();
+        })
+        .await;
+        let addr = format!("192.0.2.{}:1", refused + 1).parse().unwrap();
+        let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+        peer.anchor(&at(tip));
+        match verdict(&mut peer, &header).await {
+            Verdict::Refused(refusal) if !passes => {
+                refused += 1;
+                assert!(refusal.blames, "certificate {issue}: as cardano-node");
+            }
+            found => assert!(
+                passes && found.finding() == Finding::Passed,
+                "certificate {issue}: {found:?}"
+            ),
+        }
+    }
+    let line =
+        format!("dugite_chainsync_headers_refused_total{{reason=\"opcert_counter\"}} {refused}\n");
+    assert!(metrics.to_prometheus().contains(&line), "{line}");
+}

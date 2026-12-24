@@ -749,6 +749,156 @@ async fn a_header_from_the_future_ends_the_session() {
     assert_eq!(offer(&h, tip, 40_002, future).await, Err(()));
 }
 
+/// Our clock is 4.5 s slow, or the peer's 4.5 s fast: its fresh header comes more than 2 s
+/// before its slot begins by our clock, and the session fails, as cardano-node's does
+/// (`InFutureHeaderExceedsClockSkew`, ouroboros-consensus 5.5.0.0
+/// `MiniProtocol/ChainSync/Client.hs` L1781). What that costs the peer is the delay
+/// after an error, `REPROMOTE_ERROR_DELAY` = `repromoteErrorDelay` = 10 s
+/// (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L82), and nothing else: once the
+/// clock is right within the 2 s, the same peer with the same header is followed.
+/// Neither the header nor the address is remembered as refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cut_off_for_an_early_header_is_followed_once_the_clock_is_right() {
+    let begun = chrono::Utc::now() - chrono::Duration::seconds(40);
+    let mut h = Harness::new_with_genesis(
+        CONWAY.1,
+        K,
+        dugite_storage::StorageConfig::default(),
+        |genesis| genesis.replace("2020-01-01T00:00:00Z", &begun.to_rfc3339()),
+    )
+    .await;
+    let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
+    assert!(tip.0 < 30, "control: in the past");
+    // By the genesis as the node reads it: the text above may have lost a fraction.
+    let start = &h.node.shelley_genesis.as_ref().unwrap().system_start;
+    let start = chrono::DateTime::parse_from_rfc3339(start).unwrap();
+    let start = start.with_timezone(&chrono::Utc);
+    let early = |slot: u64| {
+        let onset = start + chrono::Duration::seconds(slot as i64);
+        (onset - chrono::Utc::now()).num_milliseconds()
+    };
+    // A slot that begins at least 9 s from now.
+    let from = (chrono::Utc::now() - start).num_seconds() as u64 + 10;
+    let (_, header) = won(&h, CONWAY, from, (2, tip.1), WIRE_CONWAY).await;
+    let slot = header.0;
+    assert!(slot < tip.0 + WINDOW, "control: in the forecast range");
+
+    // Until it is 4.5 s early: 2.5 s are left for the session to refuse it in.
+    assert!(early(slot) > 4_500, "control: the search took too long");
+    let wait = (early(slot) - 4_500).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(offer(&h, tip, 40_010, header.clone()).await, Err(()));
+    assert!(
+        early(slot) > 2_000,
+        "control: the session ended while the header was still too early"
+    );
+    assert!(
+        !h.is_marked_invalid(&Hash32::from_bytes(header.1)).await,
+        "the block is not held to be invalid"
+    );
+
+    // The clock is right within the tolerated skew: the same peer, the same header.
+    let wait = (early(slot) - 1_500).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(offer(&h, tip, 40_010, header).await, Ok(()));
+}
+
+/// A header is early or not by the time at which the client gets to it, not by the
+/// time its bytes came: `recordHeaderArrival` runs when the client takes the message
+/// up, after the header before it has been dealt with (ouroboros-consensus 5.5.0.0
+/// `MiniProtocol/ChainSync/Client.hs` L1495; judged at L1771-1781), and so does ours
+/// (`sync.rs`, `let arrived`). So an honest peer whose next header
+/// we read late, behind a wait of our own for the one before, is not cut off for it:
+/// the second header here is 2.5 s before its slot when both are sent, and is taken,
+/// because the client gets to it when the first one's slot begins, 1 s before its own.
+/// Sent alone 4.5 s before its slot, it ends the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_is_early_by_the_time_the_client_gets_to_it() {
+    let begun = chrono::Utc::now() - chrono::Duration::seconds(40);
+    let mut h = Harness::new_with_genesis(
+        CONWAY.1,
+        K,
+        dugite_storage::StorageConfig::default(),
+        |genesis| genesis.replace("2020-01-01T00:00:00Z", &begun.to_rfc3339()),
+    )
+    .await;
+    assert!(
+        h.node.header_shadow.slot_times().is_some(),
+        "a node with a Shelley genesis gives every slot its time"
+    );
+    let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
+    assert!(tip.0 < 30, "control: in the past");
+    let zero = &h.node.shelley_genesis.as_ref().unwrap().system_start;
+    let zero = chrono::DateTime::parse_from_rfc3339(zero).unwrap();
+    let zero = zero.with_timezone(&chrono::Utc);
+    let early = |slot: u64| {
+        let onset = zero + chrono::Duration::seconds(slot as i64);
+        (onset - chrono::Utc::now()).num_milliseconds()
+    };
+
+    // Two blocks of the pool in slots that follow each other, the first at least 9 s
+    // from now. One slot apart, the second is 1 s early when the first one's slot
+    // begins: well inside the 2 s, whenever the client's timer fires.
+    let mut from = (chrono::Utc::now() - zero).num_seconds() as u64 + 10;
+    let (first, second) = loop {
+        let (_, first) = won(&h, CONWAY, from, (2, tip.1), WIRE_CONWAY).await;
+        let parent = Hash32::from_bytes(first.1);
+        let (_, second) = won(&h, CONWAY, first.0 + 1, (3, parent), WIRE_CONWAY).await;
+        if second.0 == first.0 + 1 {
+            break (first, second);
+        }
+        from = first.0 + 1;
+    };
+    assert!(second.0 < tip.0 + WINDOW, "control: in the forecast range");
+    assert!(early(second.0) > 4_500, "control: the search took too long");
+
+    // Alone and 4.5 s early, the second header ends its session.
+    let wait = (early(second.0) - 4_500).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(
+        offer(&h, tip, 40_021, second.clone()).await,
+        Err(()),
+        "control: alone it is too early"
+    );
+    assert!(
+        early(second.0) > 2_500,
+        "control: the session ended while the header was still too early"
+    );
+
+    // 1.5 s before the first slot: that header is tolerated and waits for its slot,
+    // the second is 2.5 s early when its bytes come.
+    let wait = (early(first.0) - 1_500).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let mut lc = manager(&h, tip.0).await;
+    let addr: SocketAddr = ([127, 0, 0, 1], 40_020).into();
+    let hash = second.1;
+    let (server, task, cancel) = start(&mut lc, addr, tip, vec![first, second.clone()]);
+    assert!(
+        early(second.0) > 2_000,
+        "control: the second header was sent while it was too early"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let taken = lc
+            .candidate_chains
+            .read()
+            .await
+            .get(&addr)
+            .is_some_and(|c| c.pending_headers.iter().any(|p| p.hash == hash));
+        if taken {
+            break;
+        }
+        assert!(!task.is_finished(), "the session of the honest peer ended");
+        assert!(std::time::Instant::now() < deadline, "never taken");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(early(second.0) <= 0, "and not before its slot began");
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    server.abort();
+}
+
 /// A signed chain on `tip`: the second slot the pool wins, and one header past the
 /// forecast range and the Genesis window of `tip`.
 async fn thin_chain(h: &Harness, tip: (u64, Hash32), honest: &Served) -> Served {
@@ -830,6 +980,123 @@ async fn the_density_rule_ends_a_thin_peer_whose_next_header_waits() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     server.abort();
     genesis.task.abort();
+}
+
+/// While a header waits for our own chain, for as long as that takes, the client reads
+/// nothing and asks for nothing more. So the peer has at most one reply under way for
+/// each request that was in flight when the wait began, and those are never more than
+/// the pipeline is deep. The ingress limit of the ChainSync client is made for exactly
+/// that many replies of 1,400 bytes (`n2n_ingress_limit`, with cardano-diffusion's
+/// `chainSyncProtocolLimits`; `the_chainsync_limit_follows_the_pipeline_depth`), so an
+/// honest peer that answers all of them during our wait does not overrun our queue and
+/// is not cut off by our mux for a wait of ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_header_leaves_no_more_requests_open_than_the_mux_has_room_for() {
+    use std::sync::atomic::Ordering;
+
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let (honest, _) = honest_chain(&h, tip).await;
+    let thin = thin_chain(&h, tip, &honest).await;
+    let (near, far) = (thin[0].1, thin[1].0);
+    assert!(far > tip.0 + WINDOW, "control: past the forecast range");
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut lc = manager(&h, tip.0).await;
+    let addr: SocketAddr = "127.0.0.1:39821".parse().unwrap();
+    let server = {
+        let asked = asked.clone();
+        move |mut egress: mpsc::Receiver<(u16, Direction, Bytes)>, ingress: mpsc::Sender<Bytes>| async move {
+            let point = dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes());
+            // A peer that is far ahead: the client asks as far ahead as it ever does.
+            let (tip_slot, tip_hash, tip_block_number) = (far + 1_000_000, [0x77; 32], 1_000_000);
+            let mut headers = thin.into_iter();
+            while let Some((_, _, data)) = egress.recv().await {
+                let reply = match cs_decode(&data) {
+                    Ok(ChainSyncMessage::MsgFindIntersect(_)) => {
+                        ChainSyncMessage::MsgIntersectFound {
+                            point: point.clone(),
+                            tip_slot,
+                            tip_hash,
+                            tip_block_number,
+                        }
+                    }
+                    Ok(ChainSyncMessage::MsgRequestNext) => {
+                        match asked.fetch_add(1, Ordering::SeqCst) {
+                            0 => ChainSyncMessage::MsgRollBackward {
+                                point: point.clone(),
+                                tip_slot,
+                                tip_hash,
+                                tip_block_number,
+                            },
+                            _ => match headers.next() {
+                                Some((_, _, header)) => ChainSyncMessage::MsgRollForward {
+                                    header,
+                                    tip_slot,
+                                    tip_hash,
+                                    tip_block_number,
+                                },
+                                None => continue,
+                            },
+                        }
+                    }
+                    _ => continue,
+                };
+                if ingress.send(Bytes::from(cs_encode(&reply))).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    let (server, task, cancel) = connect(&mut lc, addr, server);
+
+    let candidates = lc.candidate_chains.clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let taken = candidates
+            .read()
+            .await
+            .get(&addr)
+            .is_some_and(|c| c.pending_headers.iter().any(|p| p.hash == near));
+        if taken {
+            break;
+        }
+        assert!(!task.is_finished(), "the session ended");
+        assert!(std::time::Instant::now() < deadline, "the near header");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The second header waits now. Until the client has asked for nothing in a second.
+    let mut seen = (asked.load(Ordering::SeqCst), std::time::Instant::now());
+    while seen.1.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = asked.load(Ordering::SeqCst);
+        if now != seen.0 {
+            seen = (now, std::time::Instant::now());
+        }
+        assert!(std::time::Instant::now() < deadline + Duration::from_secs(20));
+    }
+    assert!(
+        !task.is_finished(),
+        "the session waits, and nobody is blamed"
+    );
+    // Answered: the rollback and the two headers.
+    let open = seen
+        .0
+        .checked_sub(3)
+        .expect("the client asked for both headers");
+    let depth = super::super::peer_connection::chainsync_pipeline_depth();
+    assert!(open >= 1, "control: the client asks ahead");
+    assert!(
+        open <= depth,
+        "{open} requests are open, the pipeline is {depth} deep"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the wait ends")
+        .unwrap();
+    server.abort();
 }
 
 /// The dynamo's next header waits for our own chain, which moves only as far as the

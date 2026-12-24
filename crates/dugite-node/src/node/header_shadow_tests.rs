@@ -1297,6 +1297,42 @@ async fn a_check_that_does_not_end_is_not_a_pass() {
     assert_eq!(got, Err(Unfinished::Cancelled));
 }
 
+/// The time a check waits for room is [`OWN_CHAIN_STALL`] from when it began to wait,
+/// whatever our chain does meanwhile: unlike the wait for our own state it does not
+/// start again when our chain moves. A check takes milliseconds, so room that does
+/// not come in that time means our blocking pool hangs, and a chain that moves does not
+/// say otherwise. The session then ends as our own failure, never as a pass and never
+/// as a refusal. Room that comes one second before the end is taken.
+/// cardano-node has no such wait: its client validates on its own thread.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_room_ends_after_its_time_also_while_our_chain_moves() {
+    let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new())).with_permits(1);
+    let never = CancellationToken::new();
+    let late = OWN_CHAIN_STALL - Duration::from_secs(1);
+
+    let held = shadow.permits().acquire_owned().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let (got, ()) = tokio::join!(shadow.run(|| 7, &never, pending()), async {
+        // Our chain moves every 10 s.
+        while start.elapsed() < late {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            shadow.touch();
+        }
+    });
+    assert_eq!(
+        (got, start.elapsed()),
+        (Err(Unfinished::Stalled), OWN_CHAIN_STALL)
+    );
+
+    let start = tokio::time::Instant::now();
+    let (got, ()) = tokio::join!(shadow.run(|| 7, &never, pending()), async {
+        tokio::time::sleep(late).await;
+        drop(held);
+    });
+    assert_eq!((got, start.elapsed()), (Ok(7), late));
+    assert_eq!(shadow.permits().available_permits(), 1);
+}
+
 /// What the checks cost with 1, 2 and 20 peers that all send the same chain, for
 /// several limits. Prints; decides nothing.
 #[tokio::test(flavor = "multi_thread")]
