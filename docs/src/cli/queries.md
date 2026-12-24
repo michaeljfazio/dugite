@@ -12,6 +12,15 @@ The queries that print JSON print YAML with `--output-yaml`, and `--out-file` wr
 file. Exceptions: `slot-number`, `treasury`, `era-history`, `ledger-state` and `non-myopic-member-rewards`
 have no YAML.
 
+A text from the chain can hold control characters. They are escaped in every format, so they cannot
+control your terminal. There are two differences from cardano-cli, which writes these characters as they
+are:
+
+- In JSON, dugite-cli writes U+007F to U+009F as `\u007f` to `\u009f`. A JSON reader gets the same text
+  from both.
+- In an error message, which can quote a file or the node, dugite-cli writes a control character as
+  `\u{82}`. Line breaks and tabs stay.
+
 ## Chain Tip
 
 Query the current chain tip:

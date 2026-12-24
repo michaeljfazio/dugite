@@ -14,6 +14,7 @@
 //! `Data.Yaml.Pretty`, with a trailing newline.
 
 use super::tx_metadata::Json;
+use super::{terminal, yaml_text};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -69,8 +70,9 @@ fn write_json(value: &Value, indent: usize, out: &mut String) {
     }
 }
 
-/// aeson's string escaping: `"`, `\`, `\n`, `\r`, `\t`, `\b`, `\f`, and
-/// other control characters as `\u00xx`; everything else verbatim (UTF-8).
+/// aeson's string escaping: `"`, `\`, `\n`, `\r` and `\t`, and the other control
+/// characters below U+0020 as `\u00xx`; everything else verbatim (UTF-8), but for U+007F to
+/// U+009F: see [`terminal::printable_json`].
 pub(super) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -81,9 +83,7 @@ pub(super) fn json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() => out.push_str(&terminal::json_escape(c)),
             c => out.push(c),
         }
     }
@@ -122,10 +122,7 @@ pub(super) fn json_yaml(value: &Json) -> String {
     match value {
         Json::Object(m) => write_yaml_map(m, 0, &mut out),
         Json::Array(a) => write_yaml_seq(a, 0, &mut out),
-        other => {
-            out.push_str(&yaml_scalar(other));
-            out.push('\n');
-        }
+        other => write_yaml_scalar(other, 2, &mut out),
     }
     out
 }
@@ -145,7 +142,7 @@ fn write_yaml_map(map: &BTreeMap<String, Json>, indent: usize, out: &mut String)
         if i > 0 || !out.ends_with("- ") {
             out.push_str(&" ".repeat(indent));
         }
-        out.push_str(&yaml_string(k));
+        yaml_text::write(k, indent + 2, out);
         out.push(':');
         write_yaml_value_after_key(v, indent, out);
     }
@@ -171,15 +168,17 @@ fn write_yaml_value_after_key(v: &Json, indent: usize, out: &mut String) {
         }
         other => {
             out.push(' ');
-            out.push_str(&yaml_scalar(other));
-            out.push('\n');
+            write_yaml_scalar(other, indent + 2, out);
         }
     }
 }
 
 fn write_yaml_seq(items: &[Json], indent: usize, out: &mut String) {
-    for v in items {
-        out.push_str(&" ".repeat(indent));
+    for (i, v) in items.iter().enumerate() {
+        // "- - x": the first item of a nested sequence starts on the same line.
+        if i > 0 || !out.ends_with("- ") {
+            out.push_str(&" ".repeat(indent));
+        }
         out.push_str("- ");
         if let Some(e) = yaml_inline_empty(v) {
             out.push_str(e);
@@ -188,134 +187,36 @@ fn write_yaml_seq(items: &[Json], indent: usize, out: &mut String) {
         }
         match v {
             Json::Object(m) => write_yaml_map(m, indent + 2, out),
-            Json::Array(a) => {
-                // "- - x": the nested sequence starts on the same line.
-                let mut nested = String::new();
-                write_yaml_seq(a, indent + 2, &mut nested);
-                out.push_str(nested.trim_start());
-            }
-            other => {
-                out.push_str(&yaml_scalar(other));
-                out.push('\n');
-            }
+            Json::Array(a) => write_yaml_seq(a, indent + 2, out),
+            other => write_yaml_scalar(other, indent + 2, out),
         }
     }
 }
 
-fn yaml_scalar(v: &Json) -> String {
+fn write_yaml_scalar(v: &Json, indent: usize, out: &mut String) {
     match v {
-        Json::Null => "null".to_string(),
-        Json::Bool(b) => b.to_string(),
-        Json::Number(n) => n.clone(),
-        Json::String(s) => yaml_string(s),
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => out.push_str(n),
+        Json::String(s) => {
+            yaml_text::write(s, indent, out);
+            return yaml_text::end_line(s, out);
+        }
         _ => unreachable!("containers are handled by the callers"),
     }
-}
-
-/// `Data.Yaml` string style: a string that would read back as another type
-/// (`isSpecialString`: the YAML 1.1 booleans/nulls, or anything
-/// `textToScientific` parses) is single-quoted; otherwise libyaml decides,
-/// writing it plain when its scalar analysis allows that, else single-quoted.
-fn yaml_string(s: &str) -> String {
-    if s.is_empty() || is_special_string(s) || !libyaml_plain_allowed(s) {
-        format!("'{}'", s.replace('\'', "''"))
-    } else {
-        s.to_string()
-    }
-}
-
-fn is_special_string(s: &str) -> bool {
-    const SPECIAL: &[&str] = &[
-        "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "true", "True", "TRUE", "false",
-        "False", "FALSE", "on", "On", "ON", "off", "Off", "OFF", "null", "Null", "NULL", "~", "*",
-    ];
-    SPECIAL.contains(&s) || is_numeric(s)
-}
-
-/// `textToScientific`: `"0x" hexadecimal <|> "0o" octal <|> scientific`,
-/// followed by end of input.
-fn is_numeric(s: &str) -> bool {
-    if let Some(h) = s.strip_prefix("0x") {
-        return !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit());
-    }
-    if let Some(o) = s.strip_prefix("0o") {
-        return !o.is_empty() && o.chars().all(|c| ('0'..='7').contains(&c));
-    }
-    let b = s.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while *i < b.len() && b[*i].is_ascii_digit() {
-            *i += 1;
-        }
-        *i > start
-    };
-    if !digits(&mut i) {
-        return false;
-    }
-    if i < b.len() && b[i] == b'.' {
-        let mut j = i + 1;
-        if digits(&mut j) {
-            i = j;
-        } else {
-            return false;
-        }
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
-        }
-        if digits(&mut j) {
-            i = j;
-        } else {
-            return false;
-        }
-    }
-    i == b.len()
-}
-
-/// The block-context part of libyaml's `yaml_emitter_analyze_scalar`.
-fn libyaml_plain_allowed(s: &str) -> bool {
-    if s.starts_with("---") || s.starts_with("...") {
-        return false;
-    }
-    let chars: Vec<char> = s.chars().collect();
-    if chars.first().is_some_and(|c| *c == ' ') || chars.last().is_some_and(|c| *c == ' ') {
-        return false;
-    }
-    for (i, &c) in chars.iter().enumerate() {
-        let next_blank = chars.get(i + 1).is_none_or(|n| *n == ' ' || *n == '\t');
-        let prev_blank = i > 0 && (chars[i - 1] == ' ' || chars[i - 1] == '\t');
-        if c.is_control() || !(c.is_ascii() || c as u32 >= 0xa0) {
-            return false;
-        }
-        if i == 0 {
-            if "#,[]{}&*!|>'\"%@`".contains(c) {
-                return false;
-            }
-            if (c == '?' || c == ':' || c == '-') && next_blank {
-                return false;
-            }
-        } else {
-            if c == ':' && next_blank {
-                return false;
-            }
-            if c == '#' && prev_blank {
-                return false;
-            }
-        }
-    }
-    true
+    out.push('\n');
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn yaml_string(s: &str) -> String {
+        let mut out = String::new();
+        yaml_text::write(s, 2, &mut out);
+        out
+    }
 
     #[test]
     fn yaml_quotes_numeric_looking_hex() {

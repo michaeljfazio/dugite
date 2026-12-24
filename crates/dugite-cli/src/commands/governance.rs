@@ -49,6 +49,7 @@
 
 use super::key_file;
 use super::stake_address_info::StakeAddress;
+use super::terminal::printable_json;
 use super::transaction::{cbor_bytes, write_tagged_set, write_var_len_map};
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -934,7 +935,7 @@ impl GovernanceCmd {
                     let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(out))?;
                     match out_file {
                         Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{rendered}"),
+                        None => println!("{}", printable_json(&rendered)),
                     }
                     Ok(())
                 }
@@ -1636,7 +1637,7 @@ impl GovernanceCmd {
                     }))?;
                     match out_file {
                         Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{rendered}"),
+                        None => println!("{}", printable_json(&rendered)),
                     }
                     Ok(())
                 }

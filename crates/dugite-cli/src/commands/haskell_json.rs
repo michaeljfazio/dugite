@@ -1,6 +1,7 @@
 //! `Cardano.CLI.Json.Encode` (cardano-cli 11.7.0.0): JSON and YAML as cardano-cli prints them, for
 //! the values that `kes-period-info`, `protocol-state` and `stake-address-info` have. Object keys
-//! are in ascending order in both.
+//! are in ascending order in both. The texts in them are hashes, addresses and fixed words: for a text
+//! from the chain use `friendly` or `ledger_json`, which escape control characters.
 
 use serde_json::{Map, Value};
 

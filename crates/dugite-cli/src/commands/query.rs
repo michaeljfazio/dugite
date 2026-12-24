@@ -2430,7 +2430,10 @@ impl QueryCmd {
                                     ledger_json::string(format!("{progress:.2}")),
                                 ));
                             }
-                            Err(e) => eprintln!("Warning: Sync progress unavailable: {e}"),
+                            Err(e) => eprintln!(
+                                "Warning: Sync progress unavailable: {}",
+                                super::terminal::printable(&e.to_string())
+                            ),
                         }
                     }
                     None => {

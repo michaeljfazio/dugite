@@ -201,9 +201,19 @@ impl Commands {
     }
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // As `fn main() -> Result<()>` prints it. An error can quote a file or the node.
+        Err(error) => {
+            let text = format!("Error: {error:?}");
+            eprintln!("{}", commands::terminal::printable(&text));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
 
+fn run(cli: Cli) -> Result<()> {
     match cli.command {
         TopCommand::Flat(cmd)
         | TopCommand::Conway { command: cmd }

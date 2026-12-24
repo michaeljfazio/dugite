@@ -1,3 +1,4 @@
+use super::terminal::printable_line;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -32,9 +33,9 @@ impl TextViewCmd {
                     .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", file.display()))?;
                 let cbor_bytes = hex::decode(cbor_hex)?;
 
-                println!("Type: {}", type_str);
+                println!("Type: {}", printable_line(type_str));
                 if !description.is_empty() {
-                    println!("Description: {}", description);
+                    println!("Description: {}", printable_line(description));
                 }
                 println!(
                     "Hash: {}",
@@ -200,7 +201,7 @@ fn decode_cbor_item(data: &[u8], indent: usize) -> (usize, String) {
             }
             let bytes = &data[1..1 + len];
             match String::from_utf8(bytes.to_vec()) {
-                Ok(s) => (1 + len, format!("Text: \"{}\"", s)),
+                Ok(s) => (1 + len, format!("Text: \"{}\"", printable_line(&s))),
                 Err(_) => (
                     1 + len,
                     format!("Text (invalid UTF-8): {}", hex::encode(bytes)),
@@ -217,7 +218,10 @@ fn decode_cbor_item(data: &[u8], indent: usize) -> (usize, String) {
             }
             let bytes = &data[2..2 + len];
             match String::from_utf8(bytes.to_vec()) {
-                Ok(s) => (2 + len, format!("Text ({}): \"{}\"", len, s)),
+                Ok(s) => (
+                    2 + len,
+                    format!("Text ({}): \"{}\"", len, printable_line(&s)),
+                ),
                 Err(_) => (
                     2 + len,
                     format!("Text (invalid UTF-8): {}", hex::encode(bytes)),
@@ -234,7 +238,10 @@ fn decode_cbor_item(data: &[u8], indent: usize) -> (usize, String) {
             }
             let bytes = &data[3..3 + len];
             match String::from_utf8(bytes.to_vec()) {
-                Ok(s) => (3 + len, format!("Text ({}): \"{}\"", len, s)),
+                Ok(s) => (
+                    3 + len,
+                    format!("Text ({}): \"{}\"", len, printable_line(&s)),
+                ),
                 Err(_) => (
                     3 + len,
                     format!("Text (invalid UTF-8): {}", hex::encode(bytes)),
