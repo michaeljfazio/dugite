@@ -9,7 +9,7 @@
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -109,6 +109,29 @@ impl FetchedHashes {
     }
 }
 
+/// The blocks on their way to storage, whichever peer they came from: what
+/// `memberChainSelQueue` says to the decision about every peer. Without it each
+/// worker whose turn comes would fetch them once more.
+#[derive(Default)]
+pub(crate) struct OnTheWay(Mutex<HashMap<[u8; 32], Followed>>);
+
+impl OnTheWay {
+    pub(crate) fn insert(&self, hash: [u8; 32], way: Followed) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash, way);
+    }
+
+    /// The blocks that we are not done with. Read it before the store: a block that is
+    /// missing here because it has arrived is in the store then.
+    pub(crate) fn hashes(&self) -> HashSet<[u8; 32]> {
+        let mut blocks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        blocks.retain(|_, way| way.0.get().is_none());
+        blocks.keys().copied().collect()
+    }
+}
+
 /// The latest invalid blocks that were logged, with the peer that sent them. A peer is
 /// asked for such a block again and again, see [`REFUSED_PAUSE`].
 #[derive(Default)]
@@ -191,6 +214,22 @@ mod tests {
         let almost = REFUSED_PAUSE - Duration::from_millis(1);
         assert!(tick(&mut fetched, refused + almost, false));
         assert!(!tick(&mut fetched, refused + REFUSED_PAUSE, false));
+    }
+
+    #[test]
+    fn all_workers_know_a_block_until_we_are_done_with_it() {
+        let way = OnTheWay::default();
+        let [stored, put_off, waits] = [1, 2, 3].map(|n| {
+            let block = OnItsWay::default();
+            way.insert([n; 32], block.follow());
+            block
+        });
+        assert_eq!(way.hashes().len(), 3);
+        drop(stored);
+        put_off.put_off();
+        assert_eq!(way.hashes(), HashSet::from([[3; 32]]));
+        drop(waits);
+        assert!(way.hashes().is_empty());
     }
 
     #[test]

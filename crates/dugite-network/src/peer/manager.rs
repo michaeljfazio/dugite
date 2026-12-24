@@ -632,63 +632,25 @@ impl PeerManager {
             .unwrap_or(0)
     }
 
-    /// GSV peer prioritisation for the single bulk-sync fetcher — should `addr`
-    /// be allowed to claim the fetch slot right now?
+    /// Whether no peer in `others` is known to serve blocks faster than `addr`,
+    /// by the measured fetch bandwidth. As cardano-node's `prioritisePeerChains`
+    /// and `nPreferedPeers` (one peer in bulk sync), which rank by the PeerGSV.
     ///
-    /// Mirrors cardano-node's `prioritisePeerChains`: prefer the fastest-serving
-    /// peers. `addr` is preferred iff its measured fetch bandwidth ranks in the
-    /// top `top_k` among the `candidates` (the currently fetch-eligible / hot
-    /// peers). To stay wedge-safe and avoid a measurement chicken-and-egg:
-    ///
-    /// * a peer with NO bandwidth sample yet is always preferred (so every
-    ///   peer gets at least one range and a measurement);
-    /// * if fewer than `top_k` candidates have samples, all are preferred;
-    /// * if `addr` isn't among `candidates` (race vs a just-changed set), it
-    ///   is preferred (fail-open — never block progress).
-    ///
-    /// `top_k = 1` matches Haskell's `nPreferedPeers = maxConcurrencyBulkSync`;
-    /// using a small k > 1 keeps a hot standby so a momentarily-busy best peer
-    /// can't stall the slot.
-    pub fn is_preferred_fetch_peer(
-        &self,
-        addr: &SocketAddr,
-        candidates: &[SocketAddr],
-        top_k: usize,
-    ) -> bool {
-        // Fail-open if the caller's peer isn't in the candidate set.
-        if !candidates.contains(addr) {
+    /// A peer that has not been measured, or not for [`STALE_FETCH_SAMPLE`], is
+    /// taken for the fastest, so that it is measured.
+    pub fn is_fastest_fetch_peer(&self, addr: &SocketAddr, others: &[SocketAddr]) -> bool {
+        let Some(peer) = self.peers.get(addr) else {
             return true;
-        }
-        let info = match self.peers.get(addr) {
-            Some(i) => i,
-            None => return true,
         };
-        // This peer has no measurement yet → let it fetch once to bootstrap.
-        let my_bw = match info.fetch_bandwidth_bps {
-            Some(b) => b,
-            None => return true,
+        let (Some(bandwidth), Some(measured)) = (peer.fetch_bandwidth_bps, peer.fetch_sample_at)
+        else {
+            return true;
         };
-        // Explore: a peer whose sample has gone stale re-qualifies so it gets
-        // re-measured (prevents latching onto a now-degraded peer).
-        if info
-            .fetch_sample_at
-            .map(|t| t.elapsed() >= STALE_FETCH_SAMPLE)
-            .unwrap_or(true)
-        {
-            return true;
-        }
-        // Rank candidates that HAVE a measurement by bandwidth (desc).
-        let mut measured: Vec<f64> = candidates
-            .iter()
-            .filter_map(|a| self.get_fetch_bandwidth_bps(a))
-            .collect();
-        if measured.len() <= top_k.max(1) {
-            return true;
-        }
-        measured.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        // `addr` is preferred iff its bandwidth is >= the k-th best.
-        let threshold = measured[top_k.max(1) - 1];
-        my_bw >= threshold
+        measured.elapsed() >= STALE_FETCH_SAMPLE
+            || others
+                .iter()
+                .filter_map(|other| self.get_fetch_bandwidth_bps(other))
+                .all(|other| bandwidth >= other)
     }
 }
 
@@ -717,11 +679,18 @@ mod tests {
         for a in [fast, mid, slow, fresh] {
             pm.add_peer(a, PeerSource::Topology);
         }
-        let cands = vec![fast, mid, slow, fresh];
+        let others = |addr| {
+            [fast, mid, slow, fresh]
+                .into_iter()
+                .filter(move |a| *a != addr)
+        };
+        let is_fastest = |pm: &PeerManager, addr| {
+            pm.is_fastest_fetch_peer(&addr, &others(addr).collect::<Vec<_>>())
+        };
 
-        // Cold start: nobody measured → everyone preferred (no wedge).
-        assert!(pm.is_preferred_fetch_peer(&fast, &cands, 1));
-        assert!(pm.is_preferred_fetch_peer(&slow, &cands, 1));
+        // Nobody is measured yet: each may go first.
+        assert!(is_fastest(&pm, fast));
+        assert!(is_fastest(&pm, slow));
 
         // EWMA: first sample seeds, second blends (alpha=0.3).
         pm.update_fetch_bandwidth(&fast, 10_000_000.0);
@@ -731,31 +700,21 @@ mod tests {
         pm.update_fetch_bandwidth(&mid, 5_000_000.0);
         pm.update_fetch_bandwidth(&slow, 1_000_000.0);
 
-        // top_k=1: only the fastest measured peer is preferred...
-        assert!(pm.is_preferred_fetch_peer(&fast, &cands, 1));
-        assert!(!pm.is_preferred_fetch_peer(&mid, &cands, 1));
-        assert!(!pm.is_preferred_fetch_peer(&slow, &cands, 1));
-        // ...but an UNMEASURED peer is always preferred (bootstrap its sample).
-        assert!(pm.is_preferred_fetch_peer(&fresh, &cands, 1));
+        assert!(is_fastest(&pm, fast));
+        assert!(!is_fastest(&pm, mid));
+        assert!(!is_fastest(&pm, slow));
+        // Only the others that are asked about count.
+        assert!(pm.is_fastest_fetch_peer(&mid, &[slow, fresh]));
+        assert!(pm.is_fastest_fetch_peer(&slow, &[]));
+        // Not measured, or not known at all.
+        assert!(is_fastest(&pm, fresh));
+        assert!(is_fastest(&pm, test_addr(9999)));
 
-        // top_k=2: the two fastest measured peers are preferred.
-        assert!(pm.is_preferred_fetch_peer(&fast, &cands, 2));
-        assert!(pm.is_preferred_fetch_peer(&mid, &cands, 2));
-        assert!(!pm.is_preferred_fetch_peer(&slow, &cands, 2));
-
-        // Fail-open: a peer not in the candidate set is never blocked.
-        assert!(pm.is_preferred_fetch_peer(&test_addr(9999), &cands, 1));
-
-        // Explore: ageing a gated (slow) peer's sample past STALE_FETCH_SAMPLE
-        // re-qualifies it, so the gate can never latch out a peer forever.
-        assert!(!pm.is_preferred_fetch_peer(&slow, &cands, 1)); // fresh + slow → gated
+        // An old sample: the peer goes first again, to be measured.
         if let Some(info) = pm.peers.get_mut(&slow) {
             info.fetch_sample_at = Some(Instant::now() - std::time::Duration::from_secs(20));
         }
-        assert!(
-            pm.is_preferred_fetch_peer(&slow, &cands, 1),
-            "a stale-sample peer must re-qualify for exploration"
-        );
+        assert!(is_fastest(&pm, slow));
 
         // Non-finite / non-positive samples are ignored (no NaN poisoning).
         pm.update_fetch_bandwidth(&slow, f64::NAN);
