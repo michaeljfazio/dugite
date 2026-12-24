@@ -131,8 +131,8 @@ mithril:
   # init container skips if blocks already exist on the PVC.
   enabled: true
   # -- Download the Mithril ancillary archive (Haskell ledger state at the
-  # immutable tip) — drops bootstrap time from multi-hour replay to ~15min.
-  # See docs/src/operations/mithril-ancillary.md for the trust model.
+  # immutable tip), so that the node does not have to replay the chain.
+  # See docs/src/running/mithril-ancillary.md for the trust model.
   includeAncillary: true
 
 # -- Logging configuration
@@ -199,8 +199,8 @@ persistence:
   storageClass: ""
   accessMode: ReadWriteOnce
   # -- Preview snapshot: ~16 GiB; preprod: ~50 GiB; mainnet: the chain alone is 223 GiB (December 2026).
-  # Resize before deploying to mainnet — 200 GiB is too small for mainnet
-  # once Conway-era state and the LSM UTxO backend are accounted for.
+  # Resize before deploying to mainnet: 200 GiB is too small for the chain alone, and the UTxO
+  # store and the ledger snapshots come on top (not measured). Take at least 300 GiB.
   size: 100Gi
   # -- Existing PVC to use
   existingClaim: ""

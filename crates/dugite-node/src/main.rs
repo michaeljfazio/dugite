@@ -427,8 +427,7 @@ struct MithrilImportArgs {
 
     /// Download and import the Mithril ancillary archive (Haskell ledger
     /// state at the immutable tip). When enabled (default), the imported
-    /// state replaces the chain-from-genesis replay — bootstrap time
-    /// drops from multi-hour to ~15 minutes.
+    /// state replaces the replay of the chain from genesis.
     ///
     /// Pass `--no-include-ancillary` to skip the ancillary download and
     /// rely solely on chunk-by-chunk block replay. This is the

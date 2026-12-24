@@ -44,7 +44,7 @@ dugite-node mithril-import \
   --database-path ./db-preview
 ```
 
-This downloads the latest snapshot from the Mithril aggregator, verifies its certificate chain, extracts it, and bulk-imports the blocks into the ImmutableDB. The ancillary archive (the Haskell ledger state at the immutable tip) is downloaded by default, which cuts bootstrap from multi-hour to roughly 15 minutes; pass `--no-include-ancillary` to replay from blocks instead. See [Mithril Snapshot Import](./running/mithril.md) for snapshot sizes, disk requirements, and the [trust model](./running/mithril-ancillary.md).
+This downloads the latest snapshot from the Mithril aggregator, verifies its certificate chain, extracts it, and bulk-imports the blocks into the ImmutableDB. The ancillary archive (the Haskell ledger state at the immutable tip) is downloaded by default, so that the node does not have to replay the chain; pass `--no-include-ancillary` to replay from blocks instead. See [Mithril Snapshot Import](./running/mithril.md) for snapshot sizes, disk requirements, and the [trust model](./running/mithril-ancillary.md).
 
 Or via the justfile:
 

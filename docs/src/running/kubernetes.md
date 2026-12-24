@@ -32,7 +32,7 @@ helm install dugite-relay ./charts/dugite-node \
 ```
 
 This will:
-1. Run a Mithril snapshot import (init container) with the Haskell ancillary state — bootstrap time drops from a multi-hour replay to ~15 minutes.
+1. Run a Mithril snapshot import (init container) with the Haskell ancillary state, so that the node does not have to replay the chain.
 2. Start the node syncing with the preview testnet.
 3. Create a 100 GiB persistent volume for the chain database.
 4. Expose Prometheus metrics on port 12796.
@@ -75,7 +75,7 @@ persistence:
   existingClaim: ""          # use an existing PVC
 ```
 
-For mainnet, the chain alone is 223 GiB (December 2026, by the Mithril aggregator), and it grows. The UTxO store and the ledger snapshots come on top; their size on mainnet is not measured. A volume of 200 GiB is too small.
+For mainnet, the chain alone is 223 GiB (December 2026, by the Mithril aggregator), and it grows. The UTxO store and the ledger snapshots come on top; their size on mainnet is not measured. A volume of 200 GiB is too small. Take at least the 300 GiB of the examples below, and watch how full it gets.
 
 ### Resources
 
@@ -96,7 +96,7 @@ Soak-test RSS on preview is ~2.6 GiB; mainnet steady state is 8–10 GiB. Raise 
 ```yaml
 mithril:
   enabled: true              # run Mithril import on first start (idempotent)
-  includeAncillary: true     # download Haskell ledger state — drops bootstrap to ~15 min
+  includeAncillary: true     # download Haskell ledger state: no replay of the chain
 ```
 
 Set `mithril.includeAncillary: false` to fall back to chunk-by-chunk replay. Trust model is documented in [Mithril Ancillary](./mithril-ancillary.md).
@@ -528,7 +528,7 @@ grpcurl -plaintext localhost:50051 list
 | `network.maxInboundPerIp` / `network.perIpRateLimitN2n` | `null` | See [Limits per address](#limits-per-address) |
 | `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
 | `mithril.enabled` | `true` | Run Mithril import on first start |
-| `mithril.includeAncillary` | `true` | Download Haskell ledger state (~15 min bootstrap) |
+| `mithril.includeAncillary` | `true` | Download Haskell ledger state, so that the node does not have to replay the chain |
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
 | `ledger.pipelineDepth` | `150` | ChainSync pipeline depth |
 | `storageProfile` | `high-memory` | `ultra-memory` / `high-memory` / `low-memory` / `minimal` |

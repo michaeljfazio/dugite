@@ -156,7 +156,7 @@ dugite-node mithril-import [OPTIONS]
 | `--mithril-genesis-vkey` | | Override the Mithril genesis verification key (JSON hex-encoded Ed25519 verification key string), for private networks |
 | `--skip-certificate-verification` | `false` | Skip Mithril STM certificate chain verification (UNSAFE — testing only) |
 | `--allow-stale-pparams` | `false` | Continue the import even if the ancillary archive can't be downloaded, falling back to genesis-default protocol parameters at the imported tip. Not recommended for production |
-| `--include-ancillary` / `--no-include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip), dropping bootstrap time from multi-hour to ~15 minutes. `--no-include-ancillary` restores the pre-ancillary behavior of deriving ledger state entirely from chunk-by-chunk block replay — see [Mithril Ancillary](../running/mithril-ancillary.md) |
+| `--include-ancillary` / `--no-include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip), so that the node does not have to replay the chain. `--no-include-ancillary` restores the pre-ancillary behavior of deriving ledger state entirely from chunk-by-chunk block replay — see [Mithril Ancillary](../running/mithril-ancillary.md) |
 | `--log-output` | `stdout` | Log output target: `stdout`, `file`, or `journald`. Can be specified multiple times. |
 | `--log-format` | `text` | Log format: `text` (human-readable) or `json` (structured). |
 | `--log-level` | `info` | Log level (`trace`, `debug`, `info`, `warn`, `error`). Overridden by `RUST_LOG`. |

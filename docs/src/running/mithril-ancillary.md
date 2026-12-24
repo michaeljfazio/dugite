@@ -32,7 +32,7 @@ On disk the handoff is a two-stage one:
    `haskell-ledger.imported` after it, until it is deleted.
 
 One part of the state is not imported: a reward update that cardano-node had already begun
-for the epoch. dugite computes it again at the epoch boundary, with the same result. Until
+for the epoch. dugite computes it itself at the epoch boundary. Until
 then `query ledger-state` (`DebugNewEpochState`) shows no reward update where cardano-node
 shows one.
 
