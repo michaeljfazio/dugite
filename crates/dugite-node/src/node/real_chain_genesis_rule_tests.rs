@@ -32,18 +32,27 @@
 //! DUGITE_MAINNET_MIRS=<file> cargo nextest run --release -p dugite-node --run-ignored only \
 //!   --no-capture -E 'test(every_mainnet_mir_certificate)'
 //! ```
+//!
+//! [`every_mainnet_update_is_accepted_in_its_epoch_and_with_its_signatures_only`] does the same
+//! for mainnet's updates, from a file of the same form. It has the 62 transactions with an update
+//! and the two that changed the delegates of two genesis keys:
+//!
+//! ```text
+//! DUGITE_MAINNET_UPDATES=<file> cargo nextest run --release -p dugite-node --run-ignored only \
+//!   --no-capture -E 'test(every_mainnet_update)'
+//! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 use dugite_ledger::validation::checks_run::genesis_rule_counts;
-use dugite_ledger::validation::validate_transaction_with_context;
+use dugite_ledger::validation::{validate_transaction_with_context, VotingPeriod};
 use dugite_ledger::{BlockValidationMode, LedgerState, ValidationError};
 use dugite_primitives::block::{
     Block, BlockHeader, HeaderProtocol, OperationalCert, Point, ProtocolVersion, Tip, VrfOutput,
 };
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::Hash32;
+use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 use dugite_primitives::transaction::{Certificate, MIRSource, Transaction};
 use dugite_primitives::value::Lovelace;
@@ -430,17 +439,33 @@ async fn mainnet_mir_certificates_of_the_stored_blocks_are_accepted() {
     every_rule_ran(&replayed);
 }
 
-/// One line of the file in `DUGITE_MAINNET_MIRS`.
+/// One line of the file in `DUGITE_MAINNET_MIRS` or `DUGITE_MAINNET_UPDATES`.
 #[derive(serde::Deserialize)]
-struct StoredMir {
+struct StoredTx {
     epoch: u64,
     slot: u64,
     block: u64,
     cbor: String,
 }
 
-/// A block of `tx` alone, on the tip that [`stands_before`] gives.
-fn block_of(mir: &StoredMir, era: Era, protocol_major: u64, tx: Transaction) -> Block {
+/// The lines of the file that the environment variable `name` names.
+fn stored_transactions(name: &str) -> Vec<StoredTx> {
+    let file = std::env::var_os(name)
+        .unwrap_or_else(|| panic!("NOT RUN: set {name} to the file of the transactions"));
+    std::fs::read_to_string(file)
+        .expect("the file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a line of the file"))
+        .collect()
+}
+
+/// The block of `stored` with `transactions` alone, on the tip that [`stands_before`] gives.
+fn block_of(
+    stored: &StoredTx,
+    era: Era,
+    protocol_major: u64,
+    transactions: Vec<Transaction>,
+) -> Block {
     Block {
         header: BlockHeader {
             header_hash: Hash32::from_bytes([1; 32]),
@@ -459,8 +484,8 @@ fn block_of(mir: &StoredMir, era: Era, protocol_major: u64, tx: Transaction) -> 
                 HeaderProtocol::TPraos
             },
             prev_nonce: None,
-            block_number: BlockNo(mir.block),
-            slot: SlotNo(mir.slot),
+            block_number: BlockNo(stored.block),
+            slot: SlotNo(stored.slot),
             epoch_nonce: Hash32::ZERO,
             body_size: 0,
             body_hash: Hash32::ZERO,
@@ -476,18 +501,18 @@ fn block_of(mir: &StoredMir, era: Era, protocol_major: u64, tx: Transaction) -> 
             },
             kes_signature: vec![],
         },
-        transactions: vec![tx],
+        transactions,
         era,
         raw_cbor: None,
         byron: None,
     }
 }
 
-/// Make the tip of `ledger` the block before the one of `mir`.
-fn stands_before(ledger: &mut LedgerState, mir: &StoredMir) {
+/// Make the tip of `ledger` the block before the one of `stored`.
+fn stands_before(ledger: &mut LedgerState, stored: &StoredTx) {
     ledger.tip = Tip {
-        point: Point::Specific(SlotNo(mir.slot - 1), Hash32::ZERO),
-        block_number: BlockNo(mir.block - 1),
+        point: Point::Specific(SlotNo(stored.slot - 1), Hash32::ZERO),
+        block_number: BlockNo(stored.block - 1),
     };
 }
 
@@ -512,6 +537,17 @@ fn mir_verdict(
     tx: &Transaction,
     size: usize,
 ) -> Vec<ValidationError> {
+    verdict(ledger, slot, tx, size, is_mir_error)
+}
+
+/// The errors of `tx` on `ledger` as it is that are `of_the_rules`.
+fn verdict(
+    ledger: &LedgerState,
+    slot: u64,
+    tx: &Transaction,
+    size: usize,
+    of_the_rules: fn(&ValidationError) -> bool,
+) -> Vec<ValidationError> {
     let result = validate_transaction_with_context(
         tx,
         &ledger.utxo.utxo_set,
@@ -522,7 +558,7 @@ fn mir_verdict(
         ledger.mempool_validation_context(),
     );
     let mut errors = result.err().unwrap_or_default();
-    errors.retain(is_mir_error);
+    errors.retain(of_the_rules);
     errors
 }
 
@@ -573,11 +609,8 @@ fn the_pot_of_the_last_one_decides(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs mainnet's MIR transactions: set DUGITE_MAINNET_MIRS"]
 async fn every_mainnet_mir_certificate_is_accepted_with_the_pots_of_its_epoch() {
-    let file = std::env::var_os("DUGITE_MAINNET_MIRS")
-        .expect("NOT RUN: set DUGITE_MAINNET_MIRS to the file of the transactions");
-    let mut stored: BTreeMap<u64, Vec<StoredMir>> = BTreeMap::new();
-    for line in std::fs::read_to_string(file).expect("the file").lines() {
-        let mir: StoredMir = serde_json::from_str(line).expect("a line of the file");
+    let mut stored: BTreeMap<u64, Vec<StoredTx>> = BTreeMap::new();
+    for mir in stored_transactions("DUGITE_MAINNET_MIRS") {
         stored.entry(mir.epoch).or_default().push(mir);
     }
     let epochs: Vec<u64> = MAINNET_MIRS.iter().map(|known| known.epoch).collect();
@@ -618,7 +651,7 @@ async fn every_mainnet_mir_certificate_is_accepted_with_the_pots_of_its_epoch() 
                 probed += 1;
                 the_pot_of_the_last_one_decides(ledger, known, slot, &tx, cbor.len());
             }
-            let block = block_of(mir, era, known.protocol_major, tx.clone());
+            let block = block_of(mir, era, known.protocol_major, vec![tx.clone()]);
             ledger
                 .apply_block(&block, BlockValidationMode::ApplyOnly)
                 .unwrap_or_else(|e| panic!("slot {slot}: {e}"));
@@ -644,5 +677,338 @@ async fn every_mainnet_mir_certificate_is_accepted_with_the_pots_of_its_epoch() 
     assert_eq!(
         (counts.mir_quorum, counts.mir_deadline, counts.mir_pots),
         (verdicts, verdicts, verdicts)
+    );
+}
+
+/// The first epoch of each protocol version of mainnet before Conway, all with minor version 0:
+/// Koios `epoch_params`, read on 2026-12-24.
+const MAINNET_VERSIONS: [(u64, u64); 7] = [
+    (208, 2),
+    (236, 3),
+    (251, 4),
+    (290, 5),
+    (298, 6),
+    (365, 7),
+    (394, 8),
+];
+
+/// The first slot of `epoch` on mainnet in which an update is one for the next epoch: two
+/// stability windows of 3k/f slots before the end.
+fn mainnet_update_deadline(epoch: u64) -> u64 {
+    4_492_800 + (epoch - 208 + 1) * 432_000 - 2 * 129_600
+}
+
+/// A hash of 28 bytes from the padded form it has in a transaction.
+fn first_28_bytes(padded: &Hash32) -> Hash28 {
+    Hash28::try_from(&padded.as_bytes()[..28]).expect("28 bytes")
+}
+
+fn is_update_error(error: &ValidationError) -> bool {
+    matches!(
+        error,
+        ValidationError::NonGenesisUpdatePPUP { .. }
+            | ValidationError::PPUpdateWrongEpoch { .. }
+            | ValidationError::PVCannotFollowPPUP { .. }
+            | ValidationError::MissingGenesisDelegateWitness(_)
+    )
+}
+
+/// The delegates whose signature `errors` misses, or `None` if there is another error.
+fn missing_signatures(errors: &[ValidationError]) -> Option<Vec<String>> {
+    let mut missing = errors
+        .iter()
+        .map(|error| match error {
+            ValidationError::MissingGenesisDelegateWitness(delegate) => Some(delegate.clone()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    missing.sort();
+    Some(missing)
+}
+
+/// Whether `errors` is the one refusal of an update for epoch `of` at a slot of epoch `at`,
+/// in the voting period `during`.
+fn is_wrong_epoch(errors: &[ValidationError], at: u64, of: u64, during: VotingPeriod) -> bool {
+    matches!(
+        errors,
+        [ValidationError::PPUpdateWrongEpoch { current, target, period }]
+            if (*current, *target, *period) == (at, of, during)
+    )
+}
+
+/// The slots between the certificate that gives a genesis key another delegate and the first
+/// slot in which that one counts: 3k/f. `Shelley/Rules/Deleg.hs` L344-346 makes it due then,
+/// and `adoptGenesisDelegs` (`Rules/Tick.hs`) takes what is due at or before a block's slot.
+const DELEGATION_DELAY: u64 = 129_600;
+
+/// A delegation of a genesis key that waits for its slot.
+struct Delegation {
+    due: u64,
+    block: u64,
+    key: Hash28,
+    delegate: Hash28,
+}
+
+/// An empty block one slot before `delegation` is due leaves the delegates as they are, and one
+/// in its slot changes that key's alone. The ledger is still in the epoch of the certificate.
+fn is_adopted_in_its_slot(ledger: &mut LedgerState, delegation: &Delegation) {
+    let Delegation {
+        due,
+        block,
+        key,
+        delegate,
+    } = delegation;
+    let delegates = |ledger: &LedgerState| -> BTreeMap<Hash28, Hash28> {
+        let delegates = ledger.genesis_delegates.iter();
+        delegates
+            .map(|(key, (delegate, _))| (*key, *delegate))
+            .collect()
+    };
+    let mut expected = delegates(ledger);
+    assert_ne!(expected.get(key), Some(delegate), "slot {due}: no change");
+    for slot in [due - 1, *due] {
+        assert_eq!(ledger.epoch_of_slot(slot), ledger.epoch.0, "slot {slot}");
+        let line = StoredTx {
+            epoch: ledger.epoch.0,
+            slot,
+            block: *block,
+            cbor: String::new(),
+        };
+        stands_before(ledger, &line);
+        let major = ledger.epochs.protocol_params.protocol_version_major;
+        let empty = block_of(&line, ledger.era, major, vec![]);
+        ledger
+            .apply_block(&empty, BlockValidationMode::ApplyOnly)
+            .unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+        if slot == *due {
+            expected.insert(*key, *delegate);
+        }
+        assert_eq!(delegates(ledger), expected, "slot {slot}, due at {due}");
+    }
+}
+
+/// The 62 transactions of mainnet with an update, epochs 210 to 506. Each is accepted as it is,
+/// and refused without the signature of any one of its delegates, for the epoch before and after
+/// the one it names, on the other side of the voting deadline, with a proposing key that is no
+/// genesis key, and with a protocol version two major versions on.
+///
+/// Two genesis keys got other delegates in epoch 350. Those two transactions go through block
+/// application, which must change the delegate in the slot that it is due, and the updates from
+/// epoch 363 on must be refused with the delegates of the genesis file.
+///
+/// The updates themselves are judged outside of `apply_block`, with the function and the context
+/// that it uses to validate. The way through it is in dugite-ledger's
+/// `tests/genesis_delegate_rules_apply.rs`. Whether enough keys propose the same is not asked: it
+/// refuses no transaction, and decides at the epoch's end what is adopted.
+///
+/// The ledger is GIVEN the protocol version of the epoch and has the genesis file's delegates at
+/// the start. Only the update rules' verdicts count: it has none of the transactions' inputs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mainnet's update transactions: set DUGITE_MAINNET_UPDATES"]
+async fn every_mainnet_update_is_accepted_in_its_epoch_and_with_its_signatures_only() {
+    let stored = stored_transactions("DUGITE_MAINNET_UPDATES");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = node_of("mainnet", dir.path());
+    let mut guard = node.ledger_state.write().await;
+    let ledger: &mut LedgerState = &mut guard;
+    let of_the_file = ledger.genesis_delegates.clone();
+    assert_eq!(of_the_file.len(), 7, "genesis keys of mainnet");
+
+    let (mut updates, mut for_this_epoch, mut delegations, mut verdicts) = (0u64, 0u64, 0u64, 0u64);
+    let (mut signatures, mut after_redelegation) = (0u64, 0u64);
+    let mut wrong = Vec::new();
+    let mut waiting: VecDeque<Delegation> = VecDeque::new();
+    let mut adopted = 0u64;
+    for line in &stored {
+        let (epoch, slot) = (line.epoch, line.slot);
+        while waiting.front().is_some_and(|next| next.due < slot) {
+            let delegation = waiting.pop_front().expect("the front");
+            is_adopted_in_its_slot(ledger, &delegation);
+            adopted += 1;
+        }
+        let at = format!("epoch {epoch} slot {slot}");
+        let major = MAINNET_VERSIONS
+            .iter()
+            .rev()
+            .find(|(first, _)| *first <= epoch)
+            .map(|(_, major)| *major)
+            .expect("an epoch from 208 on");
+        let era = Era::from_protocol_major(major);
+        ledger.era = era;
+        ledger.epoch = EpochNo(epoch);
+        ledger.epochs.protocol_params.protocol_version_major = major;
+        ledger.epochs.protocol_params.protocol_version_minor = 0;
+        assert_eq!(ledger.epoch_of_slot(slot), epoch, "{at}");
+        let cbor = hex::decode(&line.cbor).expect("hex");
+        let tx = dugite_serialization::decode_transaction_for_era(era, &cbor)
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+
+        stands_before(ledger, line);
+        let Some(update) = tx.body.update.clone() else {
+            let [Certificate::GenesisKeyDelegation {
+                genesis_hash,
+                genesis_delegate_hash,
+                ..
+            }] = &tx.body.certificates[..]
+            else {
+                panic!("{at}: neither an update nor a delegation of a genesis key");
+            };
+            waiting.push_back(Delegation {
+                due: slot + DELEGATION_DELAY,
+                block: line.block,
+                key: first_28_bytes(genesis_hash),
+                delegate: first_28_bytes(genesis_delegate_hash),
+            });
+            let block = block_of(line, era, major, vec![tx]);
+            ledger
+                .apply_block(&block, BlockValidationMode::ApplyOnly)
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(ledger.genesis_delegates, of_the_file, "{at}: too early");
+            delegations += 1;
+            continue;
+        };
+        // An empty block brings the ledger to the slot, and with it the delegations that are due.
+        ledger
+            .apply_block(
+                &block_of(line, era, major, vec![]),
+                BlockValidationMode::ApplyOnly,
+            )
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+
+        let mut judge = |ledger: &LedgerState, slot: u64, tx: &Transaction| {
+            verdicts += 1;
+            verdict(ledger, slot, tx, cbor.len(), is_update_error)
+        };
+        updates += 1;
+        for error in judge(ledger, slot, &tx) {
+            wrong.push(format!("{at}: refused: {error}"));
+        }
+
+        // One signature less.
+        let keys: Vec<Hash28> = update
+            .proposed_updates
+            .iter()
+            .map(|(key, _)| first_28_bytes(key))
+            .collect();
+        for key in &keys {
+            let delegate = ledger.genesis_delegates[key].0;
+            let mut unsigned = tx.clone();
+            unsigned
+                .witness_set
+                .vkey_witnesses
+                .retain(|witness| blake2b_224(&witness.vkey) != delegate);
+            let errors = judge(ledger, slot, &unsigned);
+            if missing_signatures(&errors) != Some(vec![delegate.to_hex()]) {
+                wrong.push(format!("{at}: without {}: {errors:?}", delegate.to_hex()));
+            }
+            signatures += 1;
+        }
+
+        // A proposing key that is no genesis key, in the place of one that is.
+        let stranger = Hash28::from_bytes([0x77; 28]);
+        let mut other = tx.clone();
+        other
+            .body
+            .update
+            .as_mut()
+            .expect("an update")
+            .proposed_updates[0]
+            .0 = stranger.to_hash32_padded();
+        let errors = judge(ledger, slot, &other);
+        if !matches!(&errors[..], [ValidationError::NonGenesisUpdatePPUP { proposed, .. }]
+            if *proposed == [stranger.to_hex()])
+        {
+            wrong.push(format!("{at}: with a made-up key: {errors:?}"));
+        }
+
+        // A version that cannot follow.
+        let mut other = tx.clone();
+        let proposal = &mut other
+            .body
+            .update
+            .as_mut()
+            .expect("an update")
+            .proposed_updates[0]
+            .1;
+        proposal.protocol_version_major = Some(major + 2);
+        proposal.protocol_version_minor = Some(0);
+        let errors = judge(ledger, slot, &other);
+        if !matches!(&errors[..], [ValidationError::PVCannotFollowPPUP { bad_pv }]
+            if *bad_pv == (major as u32 + 2, 0))
+        {
+            wrong.push(format!("{at}: for version {}: {errors:?}", major + 2));
+        }
+
+        // Another epoch.
+        let this_epoch = update.epoch == epoch;
+        let (period, other_period) = if this_epoch {
+            (VotingPeriod::ForThisEpoch, VotingPeriod::ForNextEpoch)
+        } else {
+            (VotingPeriod::ForNextEpoch, VotingPeriod::ForThisEpoch)
+        };
+        for target in [update.epoch - 1, update.epoch + 1] {
+            let mut other = tx.clone();
+            other.body.update.as_mut().expect("an update").epoch = target;
+            let errors = judge(ledger, slot, &other);
+            if !is_wrong_epoch(&errors, epoch, target, period) {
+                wrong.push(format!("{at}: for epoch {target}: {errors:?}"));
+            }
+        }
+
+        // The two sides of the deadline.
+        let deadline = mainnet_update_deadline(epoch);
+        for_this_epoch += u64::from(this_epoch);
+        let (in_time, out_of_time) = if this_epoch {
+            (deadline - 1, deadline)
+        } else {
+            (deadline, deadline - 1)
+        };
+        let errors = judge(ledger, in_time, &tx);
+        if !errors.is_empty() {
+            wrong.push(format!("{at}: moved to slot {in_time}: {errors:?}"));
+        }
+        let errors = judge(ledger, out_of_time, &tx);
+        if !is_wrong_epoch(&errors, epoch, update.epoch, other_period) {
+            wrong.push(format!("{at}: moved to slot {out_of_time}: {errors:?}"));
+        }
+
+        // The delegates of the genesis file, where the chain has others by now.
+        let mut replaced: Vec<String> = keys
+            .iter()
+            .filter(|key| ledger.genesis_delegates[*key].0 != of_the_file[*key].0)
+            .map(|key| of_the_file[key].0.to_hex())
+            .collect();
+        if !replaced.is_empty() {
+            replaced.sort();
+            after_redelegation += 1;
+            let of_the_chain =
+                std::mem::replace(&mut ledger.genesis_delegates, of_the_file.clone());
+            let errors = judge(ledger, slot, &tx);
+            ledger.genesis_delegates = of_the_chain;
+            if missing_signatures(&errors) != Some(replaced) {
+                wrong.push(format!("{at}: with the file's delegates: {errors:?}"));
+            }
+        }
+    }
+
+    let counts = genesis_rule_counts();
+    eprintln!(
+        "{updates} updates accepted or listed below, {for_this_epoch} for their own epoch; \
+         {signatures} signatures left out; {delegations} delegations, {after_redelegation} \
+         updates that need them; {verdicts} verdicts; {counts:?}"
+    );
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    assert_eq!(adopted, delegations, "delegations seen to take effect");
+    // Koios `param_updates` lists 62 before Conway.
+    assert_eq!(
+        (updates, for_this_epoch, delegations, after_redelegation),
+        (62, 36, 2, 5)
+    );
+    // No rule was skipped for want of what it reads.
+    assert_eq!(counts.update_keys, verdicts);
+    assert_eq!(counts.update_witnesses, verdicts);
+    assert_eq!(
+        counts.update_this_epoch + counts.update_next_epoch,
+        verdicts
     );
 }
