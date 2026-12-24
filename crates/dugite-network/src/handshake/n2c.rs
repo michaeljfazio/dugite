@@ -11,6 +11,8 @@
 
 use minicbor::{Decoder, Encoder};
 
+use super::term;
+
 /// N2C protocol version number (logical value, before bit-15 encoding).
 pub const N2C_V23: u16 = 23;
 
@@ -74,16 +76,21 @@ impl N2CVersionData {
         enc.bool(self.query).expect("infallible");
     }
 
-    /// Decode from CBOR.
-    pub fn decode(dec: &mut Decoder<'_>) -> Result<Self, minicbor::decode::Error> {
-        if dec.array()? != Some(2) {
-            return Err(minicbor::decode::Error::message(
-                "N2C version data must be array(2)",
-            ));
-        }
+    /// Decode the version data, a list of definite length with the magic and the query flag.
+    /// It is the same in every version. An error is the text cardano-node gives, which is
+    /// what it refuses a client with (`nodeToClientCodecCBORTerm`, ouroboros-network
+    /// f4bf3dd066 `NodeToClient/Version.hs` L144-152).
+    pub fn decode(dec: &mut Decoder<'_>, _version: u16) -> Result<Self, String> {
+        let data = term::next_term(dec)?;
+        let fields = term::list(data).and_then(|fields| match fields.as_slice() {
+            [magic, query] => Some((term::int(magic)?, term::bool(query)?)),
+            _ => None,
+        });
+        let (magic, query) =
+            fields.ok_or_else(|| format!("unknown encoding: {}", term::show(data)))?;
         Ok(Self {
-            network_magic: super::decode_network_magic(dec)?,
-            query: dec.bool()?,
+            network_magic: super::decode_network_magic(magic)?,
+            query,
         })
     }
 
@@ -134,7 +141,7 @@ mod tests {
         let mut enc = Encoder::new(&mut buf);
         data.encode(&mut enc);
         let mut dec = Decoder::new(&buf);
-        let decoded = N2CVersionData::decode(&mut dec).unwrap();
+        let decoded = N2CVersionData::decode(&mut dec, 23).unwrap();
         assert_eq!(data, decoded);
     }
 
@@ -161,7 +168,7 @@ mod tests {
     /// `NodeToClient/Version.hs`) knows a list of two only.
     #[test]
     fn version_data_is_a_list_of_two() {
-        let decode = |bytes: &[u8]| N2CVersionData::decode(&mut Decoder::new(bytes));
+        let decode = |bytes: &[u8]| N2CVersionData::decode(&mut Decoder::new(bytes), 23);
         assert_eq!(decode(&[0x82, 0x02, 0xf4]).unwrap(), N2CVersionData::new(2));
         assert!(decode(&[0x81, 0x02]).is_err(), "[magic]");
         assert!(
@@ -195,7 +202,7 @@ mod tests {
         enc.u64(u32::MAX as u64).expect("infallible");
         enc.bool(false).expect("infallible");
         let mut dec = Decoder::new(&buf);
-        let data = N2CVersionData::decode(&mut dec).unwrap();
+        let data = N2CVersionData::decode(&mut dec, 23).unwrap();
         assert_eq!(data.network_magic, u32::MAX as u64);
     }
 
@@ -209,7 +216,7 @@ mod tests {
         enc.bool(false).expect("infallible");
         let mut dec = Decoder::new(&buf);
         assert!(
-            N2CVersionData::decode(&mut dec).is_err(),
+            N2CVersionData::decode(&mut dec, 23).is_err(),
             "network_magic > u32::MAX must be rejected"
         );
     }
@@ -223,7 +230,7 @@ mod tests {
         enc.u64(764_824_073u64).expect("infallible");
         enc.bool(false).expect("infallible");
         let mut dec = Decoder::new(&buf);
-        let data = N2CVersionData::decode(&mut dec).unwrap();
+        let data = N2CVersionData::decode(&mut dec, 23).unwrap();
         assert_eq!(data.network_magic, 764_824_073);
     }
 }

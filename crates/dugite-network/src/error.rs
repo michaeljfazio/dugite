@@ -284,7 +284,12 @@ impl fmt::Display for HandshakeError {
             }
             Self::DecodeError(msg) => write!(f, "handshake decode error: {msg}"),
             Self::UndecodableVersionData { version, reason } => {
-                write!(f, "undecodable version data (v{version}): {reason}")
+                // The reason quotes the peer's data, up to 75 kB of it. This ends in the log.
+                write!(f, "undecodable version data (v{version}): {reason:.200}")?;
+                if reason.chars().nth(200).is_some() {
+                    write!(f, "...")?;
+                }
+                Ok(())
             }
             Self::Refused { version, reason } => {
                 write!(f, "handshake refused (v{version}): {reason}")

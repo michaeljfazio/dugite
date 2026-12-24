@@ -15,6 +15,8 @@
 
 use minicbor::{Decoder, Encoder};
 
+use super::term;
+
 /// N2N protocol version numbers.
 pub const N2N_V14: u16 = 14;
 pub const N2N_V15: u16 = 15;
@@ -93,26 +95,40 @@ impl N2NVersionData {
         enc.bool(self.query).expect("infallible");
     }
 
-    /// Decode from CBOR.
-    pub fn decode(dec: &mut Decoder<'_>) -> Result<Self, minicbor::decode::Error> {
-        let len = dec.array()?;
-        if len != Some(4) {
-            return Err(minicbor::decode::Error::message(
-                "N2N version data must be array(4)",
+    /// Decode the version data of `version`. An error is the text cardano-node gives, which
+    /// is what it refuses a peer with (`nodeToNodeCodecCBORTerm`, ouroboros-network
+    /// f4bf3dd066 `NodeToNode/Version.hs` L191-227). In the versions we have, the data has
+    /// no `perasSupport`.
+    pub fn decode(dec: &mut Decoder<'_>, version: u16) -> Result<Self, String> {
+        let data = term::next_term(dec)?;
+        let fields = term::list(data).and_then(|fields| match fields.as_slice() {
+            [magic, mode, sharing, query, peras @ ..] => Some((
+                term::int(magic)?,
+                term::bool(mode)?,
+                term::int(sharing)?,
+                term::bool(query)?,
+                peras.to_vec(),
+            )),
+            _ => None,
+        });
+        let Some((magic, initiator_only, sharing, query, peras)) = fields else {
+            return Err(format!(
+                "unexpected encoding when decoding NodeToNodeVersionData: {}",
+                term::show(data)
             ));
-        }
-        let network_magic = super::decode_network_magic(dec)?;
-        let initiator_only = dec.bool()?;
-        let peer_sharing = match dec.u8()? {
+        };
+        let network_magic = super::decode_network_magic(magic)?;
+        let peer_sharing = match sharing {
             0 => false,
             1 => true,
-            other => {
-                return Err(minicbor::decode::Error::message(format!(
-                    "peerSharing is out of bound: {other}"
-                )))
-            }
+            other => return Err(format!("peerSharing is out of bound: {other}")),
         };
-        let query = dec.bool()?;
+        if !peras.is_empty() {
+            return Err(format!(
+                "invalid encoding for perasSupport given the version NodeToNodeV_{version}: {}",
+                term::show_list(&peras)
+            ));
+        }
         Ok(Self {
             network_magic,
             initiator_only,
@@ -155,8 +171,46 @@ mod tests {
         let mut enc = Encoder::new(&mut buf);
         data.encode(&mut enc);
         let mut dec = Decoder::new(&buf);
-        let decoded = N2NVersionData::decode(&mut dec).unwrap();
+        let decoded = N2NVersionData::decode(&mut dec, 15).unwrap();
         assert_eq!(data, decoded);
+    }
+
+    /// Texts of `decodeTerm` (cardano-diffusion 1.4.1.0 `NodeToNode/Version.hs` L200-225).
+    #[test]
+    fn what_is_wrong_is_said_as_cardano_node_says_it() {
+        for (data, version, text) in [
+            // The first field that is out of bound counts.
+            (
+                &[0x84, 0x20, 0xf4, 0x02, 0xf4][..],
+                14,
+                "networkMagic out of bound: -1",
+            ),
+            (
+                &[0x85, 0x02, 0xf4, 0x20, 0xf4, 0xf4],
+                14,
+                "peerSharing is out of bound: -1",
+            ),
+            (
+                &[0x85, 0x02, 0xf4, 0x00, 0xf4, 0xf4],
+                14,
+                "invalid encoding for perasSupport given the version NodeToNodeV_14: [TBool False]",
+            ),
+            (
+                &[0x86, 0x02, 0xf4, 0x00, 0xf4, 0xf5, 0x01],
+                15,
+                "invalid encoding for perasSupport given the version NodeToNodeV_15: \
+                 [TBool True,TInt 1]",
+            ),
+            (
+                &[0x9f, 0x02, 0xf4, 0x00, 0xf4, 0xff],
+                15,
+                "unexpected encoding when decoding NodeToNodeVersionData: \
+                 TListI [TInt 2,TBool False,TInt 0,TBool False]",
+            ),
+        ] {
+            let result = N2NVersionData::decode(&mut Decoder::new(data), version);
+            assert_eq!(result.unwrap_err(), text);
+        }
     }
 
     /// `decodePeerSharing` (cardano-diffusion 1.4.1.0 `NodeToNode/Version.hs`
@@ -165,7 +219,7 @@ mod tests {
     fn peer_sharing_is_zero_or_one() {
         let decode = |flag| {
             let bytes = [0x84, 0x02, 0xf4, flag, 0xf4];
-            N2NVersionData::decode(&mut Decoder::new(&bytes)).map(|data| data.peer_sharing)
+            N2NVersionData::decode(&mut Decoder::new(&bytes), 15).map(|data| data.peer_sharing)
         };
         assert!(!decode(0).unwrap());
         assert!(decode(1).unwrap());
@@ -181,7 +235,7 @@ mod tests {
             let mut bytes = vec![0x84, 0x1b];
             bytes.extend(magic.to_be_bytes());
             bytes.extend([0xf4, 0x00, 0xf4]);
-            N2NVersionData::decode(&mut Decoder::new(&bytes)).map(|data| data.network_magic)
+            N2NVersionData::decode(&mut Decoder::new(&bytes), 15).map(|data| data.network_magic)
         };
         assert_eq!(decode(0xffff_ffff).unwrap(), 0xffff_ffff);
         assert!(decode(0x1_0000_0000).is_err());

@@ -23,6 +23,7 @@
 
 pub mod n2c;
 pub mod n2n;
+mod term;
 
 use minicbor::{Decoder, Encoder};
 use std::collections::BTreeMap;
@@ -386,7 +387,7 @@ fn decode_query_reply_n2c(data: &[u8]) -> Result<QueriedVersions<N2CVersionData>
 fn decode_query_reply<T>(
     data: &[u8],
     known: fn(u16) -> Option<u16>,
-    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+    decode: DecodeData<T>,
 ) -> Result<QueriedVersions<T>, HandshakeError> {
     let mut dec = Decoder::new(data);
     match decode_head(&mut dec)? {
@@ -394,7 +395,7 @@ fn decode_query_reply<T>(
         // common version. Report that single version — see doc comment.
         (MSG_ACCEPT_VERSION, 3) => {
             let version = decode_accepted_version(&mut dec, known)?;
-            Ok(vec![(version, decode(&mut dec).map_err(|e| e.to_string()))])
+            Ok(vec![(version, decode(&mut dec, version))])
         }
         (MSG_REFUSE, 2) => Err(decode_refuse_reason(&mut dec)),
         (MSG_QUERY_REPLY, 2) => {
@@ -572,15 +573,15 @@ fn invalid(e: minicbor::decode::Error) -> HandshakeError {
     HandshakeError::DecodeError(e.to_string())
 }
 
+/// Decodes the version data of a version, or says with cardano-node's words why it cannot.
+type DecodeData<T> = fn(&mut Decoder<'_>, u16) -> Result<T, String>;
+
 /// `decodeNetworkMagic`: a `Word32`.
-fn decode_network_magic(dec: &mut Decoder<'_>) -> Result<u64, minicbor::decode::Error> {
-    let magic = dec.u64()?;
-    if magic > u64::from(u32::MAX) {
-        return Err(minicbor::decode::Error::message(format!(
-            "networkMagic out of bound: {magic}"
-        )));
+fn decode_network_magic(magic: i64) -> Result<u64, String> {
+    match u32::try_from(magic) {
+        Ok(magic) => Ok(u64::from(magic)),
+        Err(_) => Err(format!("networkMagic out of bound: {magic}")),
     }
-    Ok(magic)
 }
 
 /// The tag of a message and the length of its list. As in `codecHandshake`, each
@@ -616,11 +617,7 @@ fn decode_versions<'b>(
     // An entry takes two bytes or more, so the message ends this soon enough
     // whatever length the map claims.
     for _ in 0..map_len {
-        let mut item = || {
-            let start = dec.position();
-            dec.skip().map_err(invalid)?;
-            Ok::<_, HandshakeError>(&dec.input()[start..dec.position()])
-        };
+        let mut item = || term::next_term(dec).map_err(HandshakeError::DecodeError);
         let (key, data) = (item()?, item()?);
         let Some(version) = Decoder::new(key).u16().ok().and_then(known) else {
             continue;
@@ -642,15 +639,12 @@ fn decode_versions<'b>(
 fn decode_proposed<T>(
     dec: &mut Decoder<'_>,
     known: fn(u16) -> Option<u16>,
-    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+    decode: DecodeData<T>,
 ) -> Result<ProposedVersions<T>, HandshakeError> {
     let versions = decode_versions(dec, known)?;
     Ok(versions
         .into_iter()
-        .map(|(version, data)| {
-            let data = decode(&mut Decoder::new(data)).map_err(|e| e.to_string());
-            (version, data)
-        })
+        .map(|(version, data)| (version, decode(&mut Decoder::new(data), version)))
         .collect())
 }
 
@@ -681,7 +675,7 @@ fn known_n2c(wire_version: u16) -> Option<u16> {
 fn decode_propose_versions<T>(
     data: &[u8],
     known: fn(u16) -> Option<u16>,
-    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+    decode: DecodeData<T>,
 ) -> Result<ProposedVersions<T>, HandshakeError> {
     let mut dec = Decoder::new(data);
     match decode_head(&mut dec)? {
@@ -707,8 +701,23 @@ fn decode_propose_versions_n2c(
 /// Both decoders of a `MsgProposeVersions`, for the fuzz target.
 #[doc(hidden)]
 pub fn fuzz_propose_versions(data: &[u8]) {
-    let _ = decode_propose_versions_n2n(data);
-    let _ = decode_propose_versions_n2c(data);
+    // What a refusal would quote, see `term`. The text around it is shorter than 100.
+    let bounded = |reason: &String| {
+        assert!(reason.is_ascii());
+        assert!(reason.len() <= data.len() * term::MAX_SHOWN_PER_BYTE + 100);
+    };
+    if let Ok(versions) = decode_propose_versions_n2n(data) {
+        versions
+            .values()
+            .filter_map(|data| data.as_ref().err())
+            .for_each(bounded);
+    }
+    if let Ok(versions) = decode_propose_versions_n2c(data) {
+        versions
+            .values()
+            .filter_map(|data| data.as_ref().err())
+            .for_each(bounded);
+    }
 }
 
 /// Decode a RefuseReason from a CBOR decoder positioned after the `[2, ...]` tag.
@@ -777,12 +786,8 @@ fn decode_handshake_response(
             // real cardano-node) sends the AGREED (already-negotiated) data in
             // MsgAcceptVersion, never a raw echo. So `their_data` decoded here
             // already IS the negotiated value — no need to re-run `accept()`.
-            let their_data = N2NVersionData::decode(&mut dec).map_err(|e| {
-                HandshakeError::UndecodableVersionData {
-                    version,
-                    reason: e.to_string(),
-                }
-            })?;
+            let their_data = N2NVersionData::decode(&mut dec, version)
+                .map_err(|reason| HandshakeError::UndecodableVersionData { version, reason })?;
             if their_data.network_magic != our_data.network_magic {
                 return Err(HandshakeError::NetworkMagicMismatch {
                     ours: our_data.network_magic,
@@ -882,12 +887,8 @@ fn decode_handshake_response_n2c(
             let version = decode_accepted_version(&mut dec, known_n2c)?;
             // As in `decode_handshake_response`: another magic is another network,
             // and data that does not decode could hide it.
-            let their_data = N2CVersionData::decode(&mut dec).map_err(|e| {
-                HandshakeError::UndecodableVersionData {
-                    version,
-                    reason: e.to_string(),
-                }
-            })?;
+            let their_data = N2CVersionData::decode(&mut dec, version)
+                .map_err(|reason| HandshakeError::UndecodableVersionData { version, reason })?;
             if their_data.network_magic != our_data.network_magic {
                 return Err(HandshakeError::NetworkMagicMismatch {
                     ours: our_data.network_magic,
@@ -1202,7 +1203,7 @@ mod tests {
             let wire_version = dec.u16().unwrap();
             seen.insert(n2c::decode_n2c_version(wire_version));
             // Skip the version_data that follows each key.
-            let _ = N2CVersionData::decode(&mut dec).unwrap();
+            let _ = N2CVersionData::decode(&mut dec, 23).unwrap();
         }
         for &v in n2c::N2C_VERSIONS {
             assert!(seen.contains(&v), "query reply missing version {v}");
@@ -1368,7 +1369,7 @@ mod tests {
         assert_eq!(dec.array().unwrap(), Some(3));
         assert_eq!(dec.u64().unwrap(), MSG_ACCEPT_VERSION);
         let _version = dec.u16().unwrap();
-        let sent = N2NVersionData::decode(&mut dec).unwrap();
+        let sent = N2NVersionData::decode(&mut dec, 15).unwrap();
 
         // The value actually reachable via the real N2NVersionData::accept()
         // rule — this is what the wire MUST carry.
@@ -1452,7 +1453,7 @@ mod tests {
         assert_eq!(dec.array().unwrap(), Some(3));
         assert_eq!(dec.u64().unwrap(), MSG_ACCEPT_VERSION);
         let _wire_version = dec.u16().unwrap();
-        let sent = N2CVersionData::decode(&mut dec).unwrap();
+        let sent = N2CVersionData::decode(&mut dec, 23).unwrap();
 
         let expected = our_data_for_check.accept(&their_data).unwrap();
         assert_eq!(
@@ -1511,6 +1512,160 @@ mod tests {
             matches!(result, Err(HandshakeError::NetworkMagicMismatch { .. })),
             "expected NetworkMagicMismatch, got: {result:?}"
         );
+    }
+
+    // ── What cardano-node answers ────────────────────────────────────────────
+
+    /// Proposals and the answers of cardano-node 11.2.4 to them, recorded on a network with
+    /// magic 42. The texts are from `nodeToNodeCodecCBORTerm` (ouroboros-network f4bf3dd066
+    /// `NodeToNode/Version.hs` L203, L213, L225) and `nodeToClientCodecCBORTerm`
+    /// (`NodeToClient/Version.hs` L148, L152); `acceptOrRefuse` puts them into the refusal
+    /// (`Protocol/Handshake/Client.hs` L210).
+    #[tokio::test]
+    async fn the_answers_are_those_of_cardano_node_byte_for_byte() {
+        const N2N: &[(&str, &str, &str)] = &[
+            (
+                "query",
+                "8200a10f84182af500f5",
+                "8203a20e84182af400f40f84182af400f4",
+            ),
+            (
+                "peerSharing 2",
+                "8200a10f84182af502f4",
+                "820283010f781e7065657253686172696e67206973206f7574206f6620626f756e643a2032",
+            ),
+            (
+                "magic above 32 bits",
+                "8200a10f841b0000000100000000f500f4",
+                "820283010f78256e6574776f726b4d61676963206f7574206f6620626f756e643a203432393439\
+                 3637323936",
+            ),
+            (
+                "data without fields",
+                "8200a10f81182a",
+                "820283010f7848756e657870656374656420656e636f64696e67207768656e206465636f64696e\
+                 67204e6f6465546f4e6f646556657273696f6e446174613a20544c697374205b54496e74203432\
+                 5d",
+            ),
+        ];
+        const N2C: &[(&str, &str, &str)] = &[
+            ("query", "8200a119801782182af5", "8203a119801782182af4"),
+            (
+                "data without query",
+                "8200a119801781182a",
+                "820283011980177821756e6b6e6f776e20656e636f64696e673a20544c697374205b54496e7420\
+                 34325d",
+            ),
+            (
+                "magic above 32 bits",
+                "8200a1198017821b0000000100000000f4",
+                "8202830119801778256e6574776f726b4d61676963206f7574206f6620626f756e643a20343239\
+                 34393637323936",
+            ),
+        ];
+        for (n2n, cases) in [(true, N2N), (false, N2C)] {
+            for (what, sent, answer) in cases {
+                let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+                peer.send(hex::decode(sent).unwrap().into()).await.unwrap();
+                let result = if n2n {
+                    let ours = N2NVersionData::new(42, false, false);
+                    run_n2n_handshake_server(&mut channel, &ours).await
+                } else {
+                    run_n2c_handshake_server(&mut channel, &N2CVersionData::new(42)).await
+                };
+                assert_eq!(result.is_ok(), *what == "query", "{what}: {result:?}");
+                let reply = egress.recv().await.expect("an answer").2;
+                assert_eq!(hex::encode(&reply), *answer, "{what}");
+            }
+        }
+    }
+
+    /// The longest proposal there can be, with one term as its data.
+    fn longest_proposal(term: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+        let head = [0x82, 0x00, 0xa1, 0x0e];
+        let msg = [&head[..], &term(MAX_HANDSHAKE_MESSAGE - head.len())].concat();
+        assert_eq!(msg.len(), MAX_HANDSHAKE_MESSAGE);
+        msg
+    }
+
+    /// The deepest and the largest terms that a peer can get to the decoder: refused in full,
+    /// within the bound that `term` states.
+    #[tokio::test]
+    async fn the_deepest_and_the_largest_terms_are_refused_in_full() {
+        const BYTES: usize = MAX_HANDSHAKE_MESSAGE - 4;
+        // Inside the message's list and map.
+        const DEPTH: usize = crate::codec::MAX_CBOR_DEPTH - 2;
+        let deep = [&[0x82, 0x00, 0xa1, 0x0e][..], &[0xd7; DEPTH], &[0xf6]].concat();
+        let deep_text = format!(
+            "{}TTagged 23 TNull{}",
+            "TTagged 23 (".repeat(DEPTH - 1),
+            ")".repeat(DEPTH - 1)
+        );
+        let wide = longest_proposal(|n| {
+            let [high, low] = (n as u16 - 3).to_be_bytes();
+            [vec![0x99, high, low], vec![0x37; n - 3]].concat()
+        });
+        let wide_text = format!("TList [{}]", vec!["TInt (-24)"; BYTES - 3].join(","));
+        let bignum = longest_proposal(|n| {
+            let [high, low] = (n as u16 - 4).to_be_bytes();
+            [vec![0xc2, 0x59, high, low], vec![0xff; n - 4]].concat()
+        });
+        let value = (num_bigint::BigInt::from(1) << (8 * (BYTES - 4))) - 1;
+        let bignum_text = format!("TInteger {value}");
+        for (msg, shown) in [(deep, deep_text), (wide, wide_text), (bignum, bignum_text)] {
+            assert!(shown.len() <= BYTES * term::MAX_SHOWN_PER_BYTE);
+            let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+            peer.send(msg.into()).await.unwrap();
+            let ours = N2NVersionData::new(42, false, false);
+            let error = run_n2n_handshake_server(&mut channel, &ours)
+                .await
+                .unwrap_err();
+            let text = format!("unexpected encoding when decoding NodeToNodeVersionData: {shown}");
+            let reply = egress.recv().await.expect("a refusal").2;
+            assert!(reply == encode_refuse_with_reason(1, 14, &text));
+            // The log gets the beginning of it only.
+            assert!(error.to_string().len() < 300, "{error}");
+        }
+    }
+
+    /// One level deeper there is no answer, nor to a term without an end. The mux channel
+    /// knows neither for a message, and the handshake runs into its time limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_term_that_is_too_deep_or_has_no_end_gets_no_answer() {
+        let too_deep = [
+            &[0x82, 0x00, 0xa1, 0x0e][..],
+            &[0xd7; crate::codec::MAX_CBOR_DEPTH - 1],
+            &[0xf6],
+        ]
+        .concat();
+        let endless = |head| longest_proposal(|n| vec![head; n]);
+        for msg in [too_deep, endless(0xd7), endless(0x81), endless(0x9f)] {
+            let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+            peer.send(msg.into()).await.unwrap();
+            let ours = N2NVersionData::new(42, false, false);
+            let result = run_n2n_handshake_server(&mut channel, &ours).await;
+            assert!(matches!(result, Err(HandshakeError::Timeout)), "{result:?}");
+            assert!(egress.try_recv().is_err());
+        }
+    }
+
+    /// What `decodeTerm` does not read gets no answer, also in a version that is not ours.
+    /// cardano-node ends the connection at once (`DecodeFail`). Here it ends within the time
+    /// limit of the handshake, as the mux channel waits for the rest of such a message.
+    #[tokio::test(start_paused = true)]
+    async fn data_that_is_no_term_gets_no_answer() {
+        for version in [0x0e, 0x03] {
+            // A text that is not UTF-8.
+            let msg = [0x82, 0x00, 0xa1, version, 0x61, 0xff];
+            let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+            peer.send(msg.to_vec().into()).await.unwrap();
+            let ours = N2NVersionData::new(42, false, false);
+            let start = tokio::time::Instant::now();
+            let result = run_n2n_handshake_server(&mut channel, &ours).await;
+            assert!(result.is_err(), "version {version}: {result:?}");
+            assert!(start.elapsed().as_secs() <= 10, "version {version}");
+            assert!(egress.try_recv().is_err(), "version {version}");
+        }
     }
 
     // ── What bounds a handshake message ──────────────────────────────────────

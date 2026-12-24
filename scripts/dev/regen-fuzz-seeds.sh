@@ -226,6 +226,40 @@ seed_cli_text "bech32-pool-id.txt" \
     "pool1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8a7a2d"
 
 # ---------------------------------------------------------------------------
+# Handshake messages. The input is the message itself.
+# ---------------------------------------------------------------------------
+seed_handshake() {
+    local name="$1" hex="$2"
+    for target in propose_versions; do
+        declared "$target" || continue
+        mkdir -p "$SEEDS/$target"
+        printf '%s' "$hex" | xxd -r -p > "$SEEDS/$target/$name"
+    done
+}
+# `times <hex byte> <n>`
+times() { printf "$1%.0s" $(seq 1 "$2"); }
+seed_handshake n2n-propose "8200a20e84182af400f40f84182af500f4"
+seed_handshake n2n-query "8200a10f84182af500f5"
+seed_handshake n2n-peras "8200a10f85182af500f4f5"
+seed_handshake n2n-peer-sharing-2 "8200a10f84182af502f4"
+# Every kind of CBOR term, which the refusal quotes (crates/dugite-network/src/handshake/term.rs).
+seed_handshake n2n-every-term "8200a10e981a01201b80000000000000003b8000000000000000c2410fc3410fd802410f4300ff315f41614162ff62c3a97f6122ff81019f01ffa10102bf0102ffc5f6f4f6f7f820f93e00f98000fa3dcccccdfbc002000000000000f97e00f97c00"
+# The deepest and the widest term in the 5760 bytes of a message (0x1679 = 5753).
+seed_handshake n2n-deep "8200a10e$(times d7 5755)f6"
+seed_handshake n2n-wide "8200a10e991679$(times 37 5753)"
+seed_handshake n2c-propose "8200a119801782182af4"
+seed_handshake n2c-query "8200a119801782182af5"
+seed_handshake n2c-no-query "8200a119801781182a"
+# The answers a client reads.
+seed_handshake n2n-accept "83010f84182af400f4"
+seed_handshake n2c-accept "830119801782182af4"
+seed_handshake refuse-version "82028200820e0f"
+seed_handshake refuse-decode-error "820283010f781e7065657253686172696e67206973206f7574206f6620626f756e643a2032"
+seed_handshake refuse-refused "820283020f6178"
+seed_handshake n2n-query-reply "8203a20e84182af400f40f84182af400f4"
+seed_handshake n2c-query-reply "8203a119801782182af4"
+
+# ---------------------------------------------------------------------------
 # Committed crash fixtures: fuzz/tests/fixtures/<target>/<file> -> fuzz/seeds/<target>/<file>.
 #
 # A crash input that once failed a target is a regression test AND a seed, and it is not derivable

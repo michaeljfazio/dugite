@@ -221,20 +221,26 @@ impl Drop for CloseOnPanic {
     }
 }
 
-/// Wait until a handshake reply is on the socket, so that closing the
-/// connection does not lose it: cardano-node writes it with `sendAll`
-/// (network-mux 1.2.0.0 `Bearer/Socket.hs` L484) before it closes. The close is
-/// a reset, there as here, which can still overtake a reply that needs a
-/// retransmission.
+/// Close a connection whose handshake ended with a reply, once the reply is on the socket:
+/// cardano-node writes it with `sendAll` (network-mux 1.2.0.0 `Bearer/Socket.hs` L484)
+/// before it closes. A close with `SO_LINGER` 0 can be a reset (see `accept_n2n`), which can
+/// still overtake a reply that needs a retransmission.
 ///
-/// `written` is the mux's [`Mux::first_write`], `ended` is cancelled when the
-/// mux ends.
-pub(crate) async fn reply_written(written: &CancellationToken, ended: &CancellationToken) {
+/// `written` is the mux's [`Mux::first_write`], `close` its [`Mux::close_token`], and
+/// `ended` is cancelled when the mux ends. A refusal quotes what the peer sent, so it can
+/// take more than one SDU: the mux writes the rest before it closes.
+pub(crate) async fn close_after_reply(
+    written: &CancellationToken,
+    close: &CancellationToken,
+    ended: &CancellationToken,
+) {
     let _ = tokio::time::timeout(REPLY_WRITE_TIMEOUT, async {
         tokio::select! {
             () = written.cancelled() => {}
             () = ended.cancelled() => {}
         }
+        close.cancel();
+        ended.cancelled().await;
     })
     .await;
 }
@@ -872,7 +878,7 @@ impl PeerConnection {
 
         // Create mux (we are responder).
         let mut mux = Mux::new(bearer, false);
-        let replied = mux.first_write();
+        let (replied, close) = (mux.first_write(), mux.close_token());
 
         // Subscribe handshake channel on ResponderDir.
         let mut handshake_ch = subscribe_n2n(&mut mux, PROTOCOL_HANDSHAKE, Direction::ResponderDir);
@@ -930,7 +936,7 @@ impl PeerConnection {
             Ok(result) => result,
             Err(e) => {
                 if e.refused_the_peer() {
-                    reply_written(&replied, &server_cancel).await;
+                    close_after_reply(&replied, &close, &server_cancel).await;
                 }
                 return Err(PeerConnectionError::Handshake(addr, e));
             }
@@ -946,7 +952,7 @@ impl PeerConnection {
         // socket on that (`Server.hs` L246-248) while the handler sleeps.
         if handshake_result.query {
             info!(%addr, "N2N version query answered, closing");
-            reply_written(&replied, &server_cancel).await;
+            close_after_reply(&replied, &close, &server_cancel).await;
             return Err(PeerConnectionError::Queried(addr));
         }
 

@@ -12087,7 +12087,7 @@ impl Node {
 
         let bearer = dugite_network::UnixBearer::new(stream);
         let mut mux = dugite_network::Mux::new(bearer, false); // we are responder
-        let replied = mux.first_write();
+        let (replied, close) = (mux.first_write(), mux.close_token());
 
         // Subscribe protocol channels (responder direction for all)
         let mut hs_ch = mux.subscribe(
@@ -12138,14 +12138,14 @@ impl Node {
                 // Closed as soon as the reply is written, see `PeerConnection::accept`:
                 // cardano-node runs both kinds of connection with the same server.
                 debug!("N2C version query answered, closing");
-                peer_connection::reply_written(&replied, &mux_ended).await;
+                peer_connection::close_after_reply(&replied, &close, &mux_ended).await;
                 return Ok(());
             }
             Ok(r) => debug!(version = r.version, "N2C handshake accepted"),
             Err(e) => {
                 debug!("N2C handshake failed: {e}");
                 if e.refused_the_peer() {
-                    peer_connection::reply_written(&replied, &mux_ended).await;
+                    peer_connection::close_after_reply(&replied, &close, &mux_ended).await;
                 }
                 return Ok(());
             }

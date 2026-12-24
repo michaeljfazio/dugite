@@ -221,7 +221,7 @@ fn n2c_version_data_roundtrip_all_eras() {
             let mut enc = Encoder::new(&mut buf);
             data.encode(&mut enc);
             let mut dec = minicbor::Decoder::new(&buf);
-            let decoded = N2CVersionData::decode(&mut dec).unwrap();
+            let decoded = N2CVersionData::decode(&mut dec, 23).unwrap();
             assert_eq!(decoded, data);
         }
     }
