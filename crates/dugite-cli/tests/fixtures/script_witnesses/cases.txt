@@ -1,0 +1,213 @@
+--certificate-file reg-s1 --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file reg-k --certificate-file reg-s1 --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-value 1 --certificate-execution-units (11,12) --certificate-file reg-k
+--certificate-file reg-s1 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file reg-k --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file oldreg-s1 --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file oldreg-s1
+--certificate-file reg-n1 --certificate-script-file n1
+--certificate-file reg-n1 --certificate-script-file ne
+--certificate-file reg-n1 --certificate-script-file n1 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file reg-s1 --certificate-script-file s1
+--certificate-file reg-s1
+--certificate-file reg-s1 --certificate-tx-in-reference Ib#1 --certificate-plutus-script-v2 --certificate-reference-tx-in-redeemer-file j1 --certificate-reference-tx-in-execution-units (11,12)
+--certificate-file reg-s2 --certificate-tx-in-reference Ib#1 --certificate-plutus-script-v3 --certificate-reference-tx-in-redeemer-cbor-file c1 --certificate-reference-tx-in-execution-units (11,12)
+--certificate-file reg-s1 --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12) --certificate-file reg-s1 --certificate-script-file s1 --certificate-redeemer-file j2 --certificate-execution-units (13,14)
+--certificate-file reg-s1 --certificate-script-file s1 --certificate-redeemer-file j1 --certificate-execution-units (11,12) --certificate-file unreg-s1 --certificate-script-file s1 --certificate-redeemer-file j2 --certificate-execution-units (13,14)
+--certificate-file drep-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file hot-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--withdrawal R:s1+5 --withdrawal-script-file s1 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:k+5 --withdrawal R:s1+6 --withdrawal-script-file s1 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal R:s1+6 --withdrawal-script-file s1 --withdrawal-redeemer-file j2 --withdrawal-execution-units (13,14)
+--withdrawal R:s1+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:k+5 --withdrawal-script-file s1 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:n1+5 --withdrawal-script-file n1
+--withdrawal R:s1+5
+--withdrawal R:s1+5 --withdrawal-tx-in-reference Ib#1 --withdrawal-plutus-script-v2 --withdrawal-reference-tx-in-redeemer-value [1] --withdrawal-reference-tx-in-execution-units (11,12)
+--withdrawal R:s1+5 --withdrawal-script-file s1 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal R:s1+6 --withdrawal-script-file s1 --withdrawal-redeemer-file j2 --withdrawal-execution-units (13,14)
+--withdrawal R:k+5 --withdrawal R:k+6
+--vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vk --vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --vote-file vc-s1 --vote-script-file s1 --vote-redeemer-file j2 --vote-execution-units (13,14)
+--vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --vote-file vd0-s2 --vote-script-file s2 --vote-redeemer-file j2 --vote-execution-units (13,14)
+--vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --vote-file vd0-s2
+--vote-file vd-n1 --vote-script-file n1
+--vote-file vk --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vp --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vtwo --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vd-s2 --vote-tx-in-reference Ib#1 --vote-plutus-script-v3 --vote-reference-tx-in-redeemer-file j1 --vote-reference-tx-in-execution-units (11,12)
+--vote-file vd-s2 --vote-tx-in-reference Ib#1 --vote-plutus-script-v2 --vote-reference-tx-in-redeemer-file j1 --vote-reference-tx-in-execution-units (11,12)
+--proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12)
+--proposal-file pi --proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12)
+--proposal-file pi --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12)
+--proposal-file pt0 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12)
+--proposal-file pt-n1 --proposal-script-file n1
+--proposal-file pt-s2 --proposal-tx-in-reference Ib#1 --proposal-plutus-script-v3 --proposal-reference-tx-in-redeemer-file j1 --proposal-reference-tx-in-execution-units (11,12)
+--proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12) --proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j2 --proposal-execution-units (13,14)
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 5~H:n1.6161 --mint-script-file n1
+--mint 5~H:n1.6161
+--mint 5~H:s1.6161 --mint-script-file s2 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 5~H:s1.6161+3~H:n1.6262 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint-script-file n1
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint 3~H:n1.6262 --mint-script-file n1
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint 3~H:s1.6262 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint 3~H:s1.6262 --mint-script-file s1 --mint-redeemer-file j2 --mint-execution-units (13,14)
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint 3~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 5~H:s1.6161+3~H:s1.6262 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint -5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint=-5~H:s1 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 0~H:n1.6161 --mint-script-file n1
+--mint 5~H:n1.6161+-5~H:n1.6161 --mint-script-file n1
+--mint 5~lovelace --mint-script-file n1
+--mint 5 --mint-script-file n1
+--mint 5~H:n1.6161-3~H:n1.6161 --mint-script-file n1
+--mint 5~H:n1.6161~+~3~H:n1.6262 --mint-script-file n1
+--mint H:n1.6161~5 --mint-script-file n1
+--mint 9223372036854775808~H:n1.6161 --mint-script-file n1
+--mint 9223372036854775807~H:n1.6161 --mint-script-file n1
+--mint -9223372036854775808~H:n1.6161 --mint-script-file n1
+--mint -9223372036854775809~H:n1.6161 --mint-script-file n1
+--mint -(5~H:n1.6161) --mint-script-file n1
+--mint 5~H:n1.6161 --simple-minting-script-tx-in-reference Ib#1 --policy-id H:n1
+--mint 5~H:n1.6161 --simple-minting-script-tx-in-reference Ib#1 --policy-id H:n2
+--mint 5~H:n1.6161 --simple-minting-script-tx-in-reference Ib#1
+--mint 5~H:s1.6161 --mint-tx-in-reference Ib#1 --mint-plutus-script-v2 --mint-reference-tx-in-redeemer-file j1 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s1
+--mint 5~H:s1.6161 --mint-tx-in-reference Ib#1 --mint-plutus-script-v2 --mint-reference-tx-in-redeemer-file j1 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s2
+--mint 5~H:s1.6161 --mint-script-file s1 --mint-redeemer-file j1 --mint-execution-units (11,12) --policy-id H:s1
+--certificate-file ct1 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct4 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct7 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct8 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct9 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct10 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct11 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct12 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct13 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct14 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct15 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct16 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct17 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file ct18 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--vote-file vrev --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vrev2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--vote-file vd-s2 --vote-file vd0-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12)
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file ne --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ib#0 --tx-in-script-file n1 --tx-in Ia#0 --tx-in-script-file n1 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in Ib#0 --tx-in-script-file n2 --tx-in Ic#0 --tx-in-script-file n3 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in-datum-file j1 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --simple-script-tx-in-reference Ib#1 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --simple-script-tx-in-reference Ia#0 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --simple-script-tx-in-reference Ib#1 --tx-in Ic#0 --simple-script-tx-in-reference Ib#1 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-cbor-file c1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-value 1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-value {"int":1} --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-value [1] --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-cbor-file cl --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-cbor-file cx --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-inline-datum-present --tx-in-redeemer-cbor-file cl --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-inline-datum-present --tx-in-redeemer-value [1] --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-value 1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-inline-datum-present --tx-in-redeemer-value 1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v3 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2  --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v3  --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-datum-file j1 --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-datum-value 1 --spending-reference-tx-in-redeemer-value 2 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-datum-cbor-file c1 --spending-reference-tx-in-redeemer-cbor-file c1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in Ic#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --read-only-tx-in-reference Ib#1 --read-only-tx-in-reference Ia#5 --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --spending-tx-in-reference Ib#1  --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --spending-tx-in-reference Ib#1 --spending-plutus-script-v2 --spending-reference-tx-in-inline-datum-present --spending-reference-tx-in-redeemer-file j1 --spending-reference-tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--read-only-tx-in-reference Ia#0
+--invalid-hereafter 9 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12)
+--certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12) --certificate-file reg-s2
+--certificate-file reg-s2 --certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--certificate-file reg-s2 --certificate-tx-in-reference Ib#1 --certificate-plutus-script-v3 --certificate-reference-tx-in-redeemer-file j1 --certificate-reference-tx-in-execution-units (11,12) --certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j2 --certificate-execution-units (11,12)
+--certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12) --certificate-file reg-n1 --certificate-script-file n1 --certificate-file reg-s2 --certificate-script-file n2
+--certificate-file oldreg-n1 --certificate-script-file n1
+--certificate-file oldreg-s2 --certificate-tx-in-reference Ib#1 --certificate-plutus-script-v3 --certificate-reference-tx-in-redeemer-file j1 --certificate-reference-tx-in-execution-units (11,12)
+--certificate-file oldreg-k --certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12)
+--proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12) --proposal-file pt-s2
+--proposal-file pt-s2 --proposal-tx-in-reference Ib#1 --proposal-plutus-script-v3 --proposal-reference-tx-in-redeemer-file j1 --proposal-reference-tx-in-execution-units (11,12) --proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j2 --proposal-execution-units (11,12)
+--vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --vote-file vd0-s2 --vote-tx-in-reference Ib#1 --vote-plutus-script-v3 --vote-reference-tx-in-redeemer-file j2 --vote-reference-tx-in-execution-units (11,12)
+--vote-file vtwo --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --vote-file vk --vote-file vd0-n1 --vote-script-file n1
+--vote-file vtwo --vote-file vd0-n1 --vote-script-file n1
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal R:s2+6
+--withdrawal R:s2+5 --withdrawal R:s2+6 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:n1+5 --withdrawal-script-file n1 --withdrawal R:n1+6 --withdrawal-script-file n1
+--withdrawal R:n1+5 --withdrawal-script-file n1 --withdrawal R:n1+6
+--mint 5~H:s2.61 --mint-script-file s2 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint-script-file s2 --mint-redeemer-file j2 --mint-execution-units (11,12)
+--mint 5~H:s2.61+1~H:s1.61 --mint-script-file s1 --mint-redeemer-file j2 --mint-execution-units (13,14) --mint-script-file s2 --mint-redeemer-file j1 --mint-execution-units (11,12)
+--mint 5~H:n1.61 --mint-script-file n1 --mint-script-file n2
+--mint 5~H:s2.61+1~H:n1.61 --mint-script-file n1 --mint-tx-in-reference Ib#1 --mint-plutus-script-v3 --mint-reference-tx-in-redeemer-file j1 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s2
+--mint 5~H:s2.61+1~H:s1.61 --mint-tx-in-reference Ib#1 --mint-plutus-script-v3 --mint-reference-tx-in-redeemer-file j1 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s2 --mint-tx-in-reference Ib#2 --mint-plutus-script-v2 --mint-reference-tx-in-redeemer-file j2 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s1
+--mint 5~H:s2.61+1~H:s1.61 --policy-id H:s2 --mint-tx-in-reference Ib#1 --mint-plutus-script-v3 --mint-reference-tx-in-redeemer-file j1 --mint-reference-tx-in-execution-units (11,12) --mint-tx-in-reference Ib#2 --mint-plutus-script-v2 --mint-reference-tx-in-redeemer-file j2 --mint-reference-tx-in-execution-units (11,12) --policy-id H:s1
+--mint 5~H:n1.61 --simple-minting-script-tx-in-reference Ib#1 --policy-id H:n1 --read-only-tx-in-reference Ib#1
+--mint-script-file s2 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint 5~H:s2.61
+--mint 5~H:s2.61 --mint-redeemer-file j1 --mint-execution-units (11,12) --mint-script-file s2
+--mint-script-file n1
+--mint 5~H:n1.61 --fee 5 --mint-script-file n1
+--mint 5~H:s2.61 --mint-tx-in-reference Ib#1 --mint-plutus-script-v3 --mint-reference-tx-in-redeemer-file j1 --mint-execution-units (11,12) --policy-id H:s2
+--withdrawal R:s2+5 --withdrawal-execution-units (11,12) --withdrawal-redeemer-file j1 --withdrawal-script-file s2
+--withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal R:s2+5
+--withdrawal R:s2+5 --withdrawal-script-file s2
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1
+--withdrawal R:s2+5 --withdrawal-redeemer-file j1
+--withdrawal R:s2+5 --withdrawal-tx-in-reference Ib#1
+--withdrawal R:s2+5 --withdrawal-tx-in-reference Ib#1 --withdrawal-plutus-script-v3 --withdrawal-plutus-script-v2 --withdrawal-reference-tx-in-redeemer-file j1 --withdrawal-reference-tx-in-execution-units (11,12)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal-script-file s2
+--withdrawal R:s0+5 --withdrawal-script-file s0 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,-12)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (-11,12)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units 11,12
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,18446744073709551616)
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,9223372036854775808)
+--withdrawal R:n1+5 --withdrawal-script-file n1 --mint 5~H:n3.61 --mint-script-file n3 --certificate-file reg-n1 --certificate-script-file ne @@ --tx-in Ia#0 --tx-in-script-file n2
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) ##
+--withdrawal R:n1+5 --withdrawal-script-file n1 ##
+--mint 5~H:n1.6161+3~H:n1.61+-~2~H:n1.62+4~H:n1 --mint-script-file n1
+--mint 5~H:n1.6161+3~H:n1.61+0~lovelace --mint-script-file n1
+--mint 5~~~H:n1.61 --mint-script-file n1
+--mint ~5~H:n1.61~ --mint-script-file n1
+--mint +5~H:n1.61 --mint-script-file n1
+--mint 5H:n1.61 --mint-script-file n1
+--mint 5~H:n1. --mint-script-file n1
+--mint 5~H:n1.616 --mint-script-file n1
+--mint 5~H:n1.616161616161616161616161616161616161616161616161616161616161616161 --mint-script-file n1
+--withdrawal R:s1+5 --withdrawal-script-file bad --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12)
+--certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-value 1 --certificate-execution-units (1,2) --certificate-file unreg-s2 --certificate-script-file s2 --certificate-redeemer-value 2 --certificate-execution-units (1,2) --read-only-tx-in-reference Ib#1 --read-only-tx-in-reference Ia#2
+@@ --tx-in Ia#0 --tx-in Ia#0 --tx-in Ib#0 --tx-in-script-file s1 --tx-in-redeemer-value 1 --tx-in-datum-value 1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+@@ --tx-in Ib#0 --tx-in Ib#0 --tx-in-script-file s1 --tx-in-redeemer-value 1 --tx-in-datum-value 1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+@@ --tx-in Ib#0 --tx-in-script-file s1 --tx-in-redeemer-value 1 --tx-in-datum-value 1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+@@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in Ia#0 --tx-in Ib#0 --tx-in-script-file s1 --tx-in-redeemer-value 1 --tx-in-datum-value 1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+@@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in Ib#0 --tx-in-script-file s1 --tx-in-redeemer-value 1 --tx-in-datum-value 1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--withdrawal R:n1+5 --withdrawal R:n1+6 --withdrawal R:s0+7 --withdrawal-script-file s0 --withdrawal-redeemer-value 1 --withdrawal-execution-units (1,2)
+--withdrawal R:n1+6 --withdrawal R:s0+7 --withdrawal-script-file s0 --withdrawal-redeemer-value 1 --withdrawal-execution-units (1,2)
+--mint 0~H:n1.6161+5~H:n1.61 --mint-script-file n1
+--mint -~5~H:n1.61 --mint-script-file n1
+--mint -~~5~H:n1.61 --mint-script-file n1
+--mint 5~H:n1.61+~-~2~H:n1.62 --mint-script-file n1
+--mint 5~H:n1.61+-~-2~H:n1.62 --mint-script-file n1
+--mint -~-2~H:n1.62 --mint-script-file n1
+--mint -H:n1.62 --mint-script-file n1
+--mint 5~H:n1.61~-~2~H:n1.62 --mint-script-file n1
+--mint 5~H:n1.61~-2~H:n1.62 --mint-script-file n1
+--mint +~5~H:n1.61 --mint-script-file n1
+--mint 5~H:n1.61++~2~H:n1.62 --mint-script-file n1
+--mint 5~H:n1.61+ --mint-script-file n1
+--mint 5~H:n1.61~ --mint-script-file n1
+--mint ~-~5~H:n1.61 --mint-script-file n1
+--mint 5~H:n1.61+0 --mint-script-file n1
+--mint 0+5~H:n1.61 --mint-script-file n1
+--mint 5~H:n1.61+3~lovelace+-~3 --mint-script-file n1
+--mint -H:n1.61~5 --mint-script-file n1
+--mint -5H:n1.61 --mint-script-file n1
+--mint H:n1.61+5 --mint-script-file n1
+--mint H:n1.61-5 --mint-script-file n1
+--mint -|t5|tH:n1.61 --mint-script-file n1
+--mint -|n5|nH:n1.61 --mint-script-file n1
+--mint 5~H:n1.61|t+|n-|t2|tH:n1.62 --mint-script-file n1
+--mint |t5~H:n1.61 --mint-script-file n1
+--withdrawal R:n1+~5~ --withdrawal-script-file n1
