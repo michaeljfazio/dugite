@@ -1562,7 +1562,7 @@ pub struct ConnectionLifecycleManager {
     ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
 
     /// Fires on every change of our own chain. Each ChainSync client has a receiver.
-    ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+    ledger_tip_slot_tx: tokio::sync::watch::Sender<Option<dugite_primitives::time::SlotNo>>,
 
     /// The parameters of the header check and the checkpoints, for every ChainSync
     /// client. Never written.
@@ -1859,7 +1859,7 @@ impl ConnectionLifecycleManager {
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
-        ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+        ledger_tip_slot_tx: tokio::sync::watch::Sender<Option<dugite_primitives::time::SlotNo>>,
         consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
         header_shadow: Arc<super::header_shadow::HeaderShadow>,
         byron_epoch_length: u64,
@@ -5667,7 +5667,7 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(None);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
         let header_shadow = Arc::new(header_shadow.without_signatures());
@@ -5753,7 +5753,7 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(None);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
         let header_shadow = Arc::new(header_shadow.without_signatures());
@@ -8636,7 +8636,8 @@ pub(crate) mod tests {
     /// The ledger has a new tip: our own chain up to `slot`, or that and a peer's.
     pub(crate) fn ledger_moved_to(lc: &ConnectionLifecycleManager, slot: u64) {
         lc.header_shadow.show_chain(&applied_up_to(lc, Some(slot)));
-        lc.ledger_tip_slot_tx.send_replace(slot);
+        lc.ledger_tip_slot_tx
+            .send_replace(Some(dugite_primitives::time::SlotNo(slot)));
     }
 
     /// Put the clients in genesis mode, in `state`, with a Limit on Patience of
@@ -10569,7 +10570,7 @@ mod byron_intake_tests {
                         .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
                         .expect("a real block applies");
                     lc.header_shadow.publish(&ledger);
-                    tip_tx.send_replace(block.slot().0);
+                    tip_tx.send_replace(Some(block.slot()));
                 }
             }
             if slots.len() >= want || task.is_finished() {

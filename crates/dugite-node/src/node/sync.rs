@@ -289,12 +289,8 @@ impl Node {
     /// The slot of the ledger tip, `None` at Origin. Read from the watch the
     /// block-apply path publishes after every block, in both its at-tip and
     /// catch-up branches: no lock, so nothing the apply path holds can delay it.
-    /// The watch carries Origin as slot 0.
     pub(super) fn ledger_tip_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
-        match *self.ledger_tip_slot_tx.borrow() {
-            0 => None,
-            slot => Some(dugite_primitives::time::SlotNo(slot)),
-        }
+        *self.ledger_tip_slot_tx.borrow()
     }
 
     /// The wall-clock slot, saying WHY there is none: no system start is
@@ -3991,7 +3987,7 @@ pub(crate) async fn chainsync_client_task(
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
     chain_db: Arc<dugite_storage::SharedChainDb>,
     // Fires on every change of our own chain.
-    ledger_tip_rx: watch::Receiver<u64>,
+    ledger_tip_rx: watch::Receiver<Option<dugite_primitives::time::SlotNo>>,
     // The parameters of the header check and the checkpoints. Never written here.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
     // The full check of each header.

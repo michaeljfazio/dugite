@@ -324,7 +324,7 @@ fn start(scene: &Scene, storage: &dugite_storage::StorageConfig, until: Until) -
         let still = async {
             loop {
                 let quiet = tokio::time::timeout(Duration::from_secs(3), tip.changed()).await;
-                if quiet.is_err() && *tip.borrow() != 0 {
+                if quiet.is_err() && tip.borrow().is_some() {
                     break;
                 }
             }

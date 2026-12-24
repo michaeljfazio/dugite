@@ -189,7 +189,7 @@ pub(crate) struct ForgingReloader {
     /// The STARTUP configuration (Haskell's `nc`), never the reloaded one.
     pub(crate) config: NodeConfig,
     pub(crate) config_dir: PathBuf,
-    pub(crate) ledger_tip_slot: watch::Receiver<u64>,
+    pub(crate) ledger_tip_slot: watch::Receiver<Option<dugite_primitives::time::SlotNo>>,
     pub(crate) slots_per_kes_period: u64,
     pub(crate) max_kes_evolutions: u64,
 }
@@ -305,12 +305,12 @@ fn reread_genesis_files(config: &NodeConfig, dir: &Path) -> Result<()> {
 /// forge judges the period at every slot.
 pub(crate) fn log_kes_validity(
     creds: &BlockProducerCredentials,
-    tip_slot: u64,
+    tip_slot: Option<dugite_primitives::time::SlotNo>,
     slots_per_kes: u64,
     max_kes: u64,
 ) {
-    if tip_slot > 0 {
-        let current_kes_period = tip_slot / slots_per_kes;
+    if let Some(tip) = tip_slot {
+        let current_kes_period = tip.0 / slots_per_kes;
         let opcert_kes_period = creds.opcert_kes_period;
 
         if current_kes_period < opcert_kes_period {

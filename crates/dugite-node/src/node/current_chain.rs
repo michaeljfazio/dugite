@@ -203,7 +203,10 @@ impl CurrentChainCheck {
     /// Wait until our chain no longer meets the peer's. `changes` fires whenever our
     /// ledger has a new tip. Holds nothing across a wait, so it can be dropped. Our
     /// chain may need a block that is lost, so those are looked for too.
-    pub(super) async fn no_longer_intersects(&mut self, mut changes: watch::Receiver<u64>) {
+    pub(super) async fn no_longer_intersects(
+        &mut self,
+        mut changes: watch::Receiver<Option<dugite_primitives::time::SlotNo>>,
+    ) {
         // Most headers do not wait: nothing is looked for before the first tick.
         let mut look = lost_blocks_ticker();
         loop {

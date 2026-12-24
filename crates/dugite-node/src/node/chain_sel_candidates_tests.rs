@@ -721,6 +721,7 @@ fn the_run_loop_serves_a_reselection() {
         h.node.slot_clock_now_for_test = Some(Box::new(move || now));
         let (reselect, loe) = (h.node.reselect.clone(), h.node.loe_out.clone());
         let tip = h.node.ledger_tip_slot_tx.subscribe();
+        let best_slot = dugite_primitives::time::SlotNo(best.0);
         let drive = async {
             let pause = std::time::Duration::from_millis(20);
             reselect.request();
@@ -729,10 +730,10 @@ fn the_run_loop_serves_a_reselection() {
             }
             // The first slot has been handled by now.
             tokio::time::sleep(pause * 50).await;
-            assert_ne!(*tip.borrow(), best.0, "control: held back");
+            assert_ne!(*tip.borrow(), Some(best_slot), "control: held back");
             loe.store(Arc::new(LoeState::Disabled));
             reselect.request();
-            while *tip.borrow() != best.0 {
+            while *tip.borrow() != Some(best_slot) {
                 tokio::time::sleep(pause).await;
             }
         };

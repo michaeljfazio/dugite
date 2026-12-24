@@ -305,7 +305,7 @@ async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
     let mut lc = ConnectionLifecycleManager::new_for_test();
     lc.chain_db = h.node.chain_db.clone();
     lc.security_param = h.node.ledger_state.read().await.stability_window_3kf / 6;
-    lc.ledger_tip_slot_tx.send_replace(tip_slot);
+    lc.ledger_tip_slot_tx.send_replace(Some(SlotNo(tip_slot)));
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();
     lc.byron_epoch_length = h.node.byron_epoch_length;

@@ -1474,7 +1474,7 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
     // its receiver. Reproduce that with the wedged restart's snapshot tip, far
     // more than a stability window behind the ChainDB tip below.
     let snapshot_tip_slot = 56_497_980;
-    node.ledger_tip_slot_tx = tokio::sync::watch::channel(snapshot_tip_slot).0;
+    node.ledger_tip_slot_tx = tokio::sync::watch::channel(Some(SlotNo(snapshot_tip_slot))).0;
     assert_eq!(node.ledger_tip_slot_tx.receiver_count(), 0);
 
     // The post-replay publish, as `run` makes it before any peer is connected.
@@ -1503,13 +1503,17 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
         Ok(true),
         "a header just past the published tip is in range at once"
     );
-    assert_eq!(*rx.borrow(), tip_slot, "the published tip is kept");
+    assert_eq!(
+        *rx.borrow(),
+        Some(SlotNo(tip_slot)),
+        "the published tip is kept"
+    );
 
     // The other start-up seeds take the same path.
-    node.set_ledger_tip_watch(tip_slot + 1_000);
+    node.set_ledger_tip_watch(Some(SlotNo(tip_slot + 1_000)));
     assert_eq!(
         *node.ledger_tip_slot_tx.subscribe().borrow(),
-        tip_slot + 1_000
+        Some(SlotNo(tip_slot + 1_000))
     );
 }
 
