@@ -150,7 +150,7 @@ async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
     let inbound = crate::accept_limit::InboundConnections::default();
 
     let (remote, peer, mut conn) = connection(true).await;
-    conn.count_as_inbound(inbound.slot());
+    conn.count_as_inbound(inbound.slot(peer.ip()));
     drop(remote);
     let ended = conn.mux_ended();
     tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
@@ -163,9 +163,10 @@ async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
         .await
         .expect_err("a closed connection is not registered");
     assert_eq!(inbound.count(), 0, "refused");
+    assert_eq!(inbound.held_by(peer.ip()), 0, "refused");
 
     let (remote, peer, mut conn) = connection(true).await;
-    conn.count_as_inbound(inbound.slot());
+    conn.count_as_inbound(inbound.slot(peer.ip()));
     let ended = conn.mux_ended();
     let mut net = registered((), peer, conn).await;
     assert_eq!(inbound.count(), 1, "registered");
@@ -176,6 +177,78 @@ async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
     net.lc.cleanup_dead_connections(&mut net.pm).await;
     assert!(!net.lc.has_connection(&peer));
     assert_eq!(inbound.count(), 0, "dead");
+    assert_eq!(inbound.held_by(peer.ip()), 0, "dead");
+}
+
+/// An address holds its connections after the handshake too, and gets the place of one
+/// that has ended.
+#[test]
+fn an_address_holds_no_more_connections_than_the_limit() {
+    let two_each = |config: &mut NodeConfig| {
+        config.max_inbound_per_ip = 2;
+        config.per_ip_rate_limit_n2n = 1000;
+        // Longer than the test: only its own closes free a place.
+        config.protocol_idle_timeout = 600.0;
+    };
+    super::handshake_reply_tests::with_node("per_address", two_each, |node| async move {
+        // Whether the node leaves a new connection open, and does not close it unread.
+        let let_in = || async {
+            let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
+            super::handshake_reply_tests::open_after(&mut stream, Duration::from_secs(2)).await
+        };
+        let first = connect(node.n2n, node.magic, true).await;
+        let mut second = connect(node.n2n, node.magic, true).await;
+        for _ in 0..3 {
+            assert!(!let_in().await, "a third connection");
+        }
+        assert!(first.is_alive() && second.is_alive());
+
+        second.shutdown().await;
+        let start = Instant::now();
+        while !let_in().await {
+            assert!(start.elapsed() < CLOSE_LIMIT, "the place is not given back");
+        }
+        assert!(first.is_alive());
+    });
+}
+
+/// The address of a local root holds as many connections as it opens.
+#[test]
+fn a_local_root_is_exempt_from_the_limit_per_address() {
+    super::empty_topology_tests::with_hang_guard("local_root_per_address", || async {
+        let one_each = |config: &mut NodeConfig| {
+            config.max_inbound_per_ip = 1;
+            config.per_ip_rate_limit_n2n = 1;
+            config.protocol_idle_timeout = 600.0;
+        };
+        let (mut h, node) = super::handshake_reply_tests::node_without_peers(one_each).await;
+        // Nothing listens there: only the address matters.
+        let topology = r#"{ "localRoots": [ {
+            "accessPoints": [ { "address": "127.0.0.1", "port": 1 } ],
+            "advertise": false, "trustable": false, "valency": 1
+        } ], "publicRoots": [] }"#;
+        std::fs::write(&h.node.topology_path, topology).unwrap();
+        h.node.topology = crate::topology::Topology::load(&h.node.topology_path).unwrap();
+        let peer = async {
+            let _first = connect(node.n2n, node.magic, true).await;
+            let mut held = Vec::new();
+            let start = Instant::now();
+            // The first ones may come before the node has read its local roots.
+            while held.len() < 3 {
+                assert!(start.elapsed() < CLOSE_LIMIT, "{} are held", held.len());
+                let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
+                let time = Duration::from_secs(1);
+                if super::handshake_reply_tests::open_after(&mut stream, time).await {
+                    held.push(stream);
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = peer => {}
+        }
+    });
 }
 
 /// The timer starts again when the peer's last mini-protocol ends.

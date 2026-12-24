@@ -13,6 +13,8 @@
     logging.minSeverity / logging.rustLog, peerGovernor.*, rpc.*  -> dugite-only keys read
     from inside Configuration (config_envelope.rs DUGITE_EXTENSION_KEYS)
     metrics.port                                                  -> Configuration.MetricsPort
+    network.maxInboundPerIp, network.perIpRateLimitN2n            -> dugite-only keys too; 0
+    if not set and the Service hides the addresses of the peers
 */}}
 {{- $name := .Values.network.name -}}
 {{- $cfg := (.Files.Get (printf "files/%s-config.json" $name)) | fromJson -}}
@@ -50,6 +52,14 @@
       (list "churnIntervalSyncSecs" "ChurnIntervalSyncSecs") -}}
 {{- if hasKey $.Values.peerGovernor (index $pair 0) -}}{{- $_ := set $c (index $pair 1) (index $.Values.peerGovernor (index $pair 0)) -}}{{- end -}}
 {{- end -}}
+{{- end -}}
+{{- $hidden := and (has .Values.service.type (list "LoadBalancer" "NodePort")) (ne .Values.service.externalTrafficPolicy "Local") -}}
+{{- range $pair := list
+      (list "maxInboundPerIp" "MaxInboundPerIp")
+      (list "perIpRateLimitN2n" "PerIpRateLimitN2n") -}}
+{{- $v := index $.Values.network (index $pair 0) -}}
+{{- if ne (toString $v) "<nil>" -}}{{- $_ := set $c (index $pair 1) $v -}}
+{{- else if $hidden -}}{{- $_ := set $c (index $pair 1) 0 -}}{{- end -}}
 {{- end -}}
 {{- if and .Values.rpc .Values.rpc.enabled -}}
 {{- $_ := set $c "Rpc" (dict "Enabled" true "ListenAddr" (.Values.rpc.host | default "127.0.0.1") "Port" (.Values.rpc.port | default 50051)) -}}

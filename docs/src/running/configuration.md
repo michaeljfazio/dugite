@@ -242,7 +242,8 @@ the upstream defaults.
 | `AcceptedConnectionsLimit.hardLimit` | integer | 512 | Accept no new inbound connection while this many are open; new peers wait in the listen queue |
 | `AcceptedConnectionsLimit.softLimit` | integer | 384 | Start delaying new inbound connections when this many are open |
 | `AcceptedConnectionsLimit.delay` | float | 5.0 | Maximum delay in seconds applied above the soft limit |
-| `PerIpRateLimitN2n` | integer | 5 | Maximum concurrent N2N inbound connections per source IP. `0` disables per-IP limiting (not recommended) |
+| `PerIpRateLimitN2n` | integer | 5 | dugite only. How many inbound connections one address may open within 60 seconds. Local roots are exempt. `0` is no limit (not recommended) |
+| `MaxInboundPerIp` | integer | 32 | dugite only. How many inbound connections one IPv4 address, or one IPv6 /64 network, may hold at the same time. Further ones are closed before the handshake. Local roots are exempt. Raise it if more nodes than this reach yours through one address (NAT). `0` is no limit (not recommended) |
 | `ProtocolIdleTimeout` | float | 5.0 | Seconds an inbound connection may go unused by its peer (no mini-protocol running) before it is closed |
 | `TimeWaitTimeout` | float | 60.0 | Seconds a peer demoted to cold is not dialled again after its connection is closed, unless it dials us first |
 | `TxSubmissionInitDelay` | float | 60.0 | Seconds the node waits, after a peer has opened TxSubmission2, before it asks that peer for its first transaction ids. The same key and default as cardano-node; it holds for every peer in every consensus mode. `0` is no wait |
@@ -461,7 +462,7 @@ How the envelope maps onto the fields above:
 | `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `TxSubmissionInitDelay`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |
 | `Configuration.Testing.*` | `ExperimentalHardForksEnabled`, `Test<Era>HardForkAtEpoch`; `DijkstraGenesisFile`/`Hash` only when `ExperimentalHardForksEnabled` is `true` |
 | `Configuration.Storage` | dugite's own `Storage` overrides may sit here beside `LedgerDB`, which dugite does not read |
-| `Configuration.MinSeverity`, `LogDirective`, `MetricsHost`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange`, `AllowNonPublicLedgerPeers` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
+| `Configuration.MinSeverity`, `LogDirective`, `MetricsHost`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxInboundPerIp`, `MaxN2cConnections`, `BlockFetchMaxRange`, `AllowNonPublicLedgerPeers` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
 
 Except for the `PrometheusSimple` host above, `HermodTracing`, `LocalConnections`, `Mempool` and `Storage.LedgerDB` configure
 cardano-node subsystems dugite does not have, and are not read. `Network` and

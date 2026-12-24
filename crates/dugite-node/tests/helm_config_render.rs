@@ -44,6 +44,7 @@ fn helm(network: &str, sets: &[&str], show_only: Option<&str>) -> Option<Result<
     )
     .unwrap_or_else(|e| panic!("{e}"))
     {
+        eprintln!("SKIPPED, nothing was checked: DUGITE_SKIP_HELM_TESTS is set");
         return None;
     }
     let mut cmd = Command::new("helm");
@@ -367,6 +368,40 @@ fn chart_values_are_written_only_when_set() {
     assert_eq!(c["MinSeverity"], json!("Debug"));
     // The rest of the release's Network section is still there.
     assert_eq!(c["Network"]["ExperimentalProtocolsEnabled"], json!(false));
+}
+
+/// Behind a Service that hides the peers' addresses, a limit per address would hold for all
+/// peers together.
+#[test]
+fn a_service_that_hides_the_peers_addresses_has_no_limits_per_address() {
+    let limits = |sets: &[&str]| {
+        let config = render("preview", sets)?;
+        let get = |key: &str| config["Configuration"].get(key).cloned();
+        Some([get("MaxInboundPerIp"), get("PerIpRateLimitN2n")])
+    };
+    let Some(default) = limits(&[]) else {
+        return;
+    };
+    assert_eq!(default, [None, None], "ClusterIP: the node's defaults");
+    let none = [Some(json!(0)), Some(json!(0))];
+    let policy = |sets: &[&str]| {
+        let text = helm("preview", sets, Some("templates/service.yaml")).unwrap();
+        text.unwrap().contains("externalTrafficPolicy: Local")
+    };
+    for kind in ["LoadBalancer", "NodePort"] {
+        let kind = format!("service.type={kind}");
+        assert_eq!(limits(&[&kind]).unwrap(), none, "{kind}");
+        assert!(!policy(&[&kind]));
+        let local = [kind.as_str(), "service.externalTrafficPolicy=Local"];
+        assert_eq!(limits(&local).unwrap(), [None, None], "{kind}, Local");
+        assert!(policy(&local));
+        let set = [kind.as_str(), "network.maxInboundPerIp=64"];
+        assert_eq!(limits(&set).unwrap(), [Some(json!(64)), Some(json!(0))]);
+    }
+    // Kubernetes refuses the policy on a ClusterIP Service.
+    assert!(!policy(&["service.externalTrafficPolicy=Local"]));
+    let zero = ["network.maxInboundPerIp=0", "network.perIpRateLimitN2n=0"];
+    assert_eq!(limits(&zero).unwrap(), none);
 }
 
 /// The name, type and port names of every Service in the render.

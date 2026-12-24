@@ -159,6 +159,13 @@ files, which v2.8.0 took:
 the node. It does not find missing `Test...HardForkAtEpoch` lines: only the node compares
 them with the chain.
 
+**Before you upgrade a relay behind NAT, a proxy or a load balancer: set `MaxInboundPerIp`
+and `PerIpRateLimitN2n` to `0`.** One address may now hold no more than 32 inbound
+connections, beside the older limit of 5 new ones in a minute. If your peers do not come
+with their own addresses, all of them share that. The
+Helm chart sets both to `0` for a `LoadBalancer` or `NodePort` Service, unless
+`service.externalTrafficPolicy` is `Local`. The node logs the two limits when it starts.
+
 **Before you upgrade a node in Praos mode: check `trustable` in its topology.** A node
 with `bootstrapPeers` now follows cardano-node's rule: while its chain is too old it
 connects only to the bootstrap peers and to local roots with `trustable: true`. That is

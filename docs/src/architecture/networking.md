@@ -340,7 +340,9 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 
 ### Inbound Connections
 
-- Per-IP token bucket rate limiting for DoS protection
+- One address may open 5 connections a minute (`PerIpRateLimitN2n`) and hold 32 (`MaxInboundPerIp`), local
+  roots excepted. cardano-node has neither limit. This makes it harder to take all inbound places, not
+  impossible: at the defaults 16 addresses are enough
 - N2N server handles handshake, ChainSync, BlockFetch, KeepAlive, TxSubmission2, and PeerSharing
 - `DiffusionMode` controls whether inbound connections are accepted
 

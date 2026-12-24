@@ -411,6 +411,17 @@ What to change when you upgrade from a chart before this:
 | Prometheus outside of the cluster, or with `hostNetwork`, that scrapes a producer | An `ipBlock` with its address in `networkPolicy.metricsFrom` |
 | Anything else | Nothing |
 
+### Limits per address
+
+The node limits how many inbound connections one address holds (`MaxInboundPerIp`, 32) and
+opens in a minute (`PerIpRateLimitN2n`, 5). A `LoadBalancer` or `NodePort` Service with
+Kubernetes' default `externalTrafficPolicy: Cluster` hides the addresses of the peers, so
+that all of them would share these limits. The chart therefore sets both to `0`, no limit,
+for such a Service. With `service.externalTrafficPolicy=Local` the node sees the peers'
+addresses and the limits stay; then only the cluster node on which the pod runs answers.
+If peers come through a proxy or an ingress to a `ClusterIP` Service, set
+`network.maxInboundPerIp=0` and `network.perIpRateLimitN2n=0` yourself.
+
 ### Producer + Relay architecture
 
 A typical production deployment uses one or more relay nodes that shield the block producer:
@@ -514,6 +525,7 @@ grpcurl -plaintext localhost:50051 list
 | `network.port` | `3001` | N2N port |
 | `network.diffusionMode` | `null` | Node default `InitiatorAndResponder`, for relays and producers. `InitiatorOnly` is for a node that only follows the chain; relays cannot fetch blocks from it |
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
+| `network.maxInboundPerIp` / `network.perIpRateLimitN2n` | `null` | See [Limits per address](#limits-per-address) |
 | `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
 | `mithril.enabled` | `true` | Run Mithril import on first start |
 | `mithril.includeAncillary` | `true` | Download Haskell ledger state (~15 min bootstrap) |
@@ -547,6 +559,7 @@ grpcurl -plaintext localhost:50051 list
 | `peerGovernor.churnIntervalNormalSecs` | unset (3300) | Churn interval in steady state |
 | `peerGovernor.churnIntervalSyncSecs` | unset (900) | Churn interval while syncing |
 | `service.type` | `ClusterIP` | |
+| `service.externalTrafficPolicy` | `""` | For `LoadBalancer` and `NodePort`; empty = Kubernetes' default, `Cluster` |
 | `serviceAccount.create` | `true` | |
 | `resources.requests.cpu` | `1` | CPU request |
 | `resources.requests.memory` | `3Gi` | Memory request |

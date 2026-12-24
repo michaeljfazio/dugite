@@ -1,11 +1,11 @@
 //! ConnectionManager — core lifecycle manager for all peer connections.
 //!
 //! Manages:
-//! - Inbound TCP connection acceptance with rate limiting
+//! - The limit of new inbound connections of one address in a minute
 //! - Outbound TCP connection establishment
 //! - N2C Unix socket listener
 //! - Connection deduplication and simultaneous open detection
-//! - Connection limits (max inbound, max outbound, per-IP rate)
+//! - The limit of outbound connections
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -32,8 +32,6 @@ struct IpWindowEntry {
 /// Connection manager configuration.
 #[derive(Debug, Clone)]
 pub struct ConnectionManagerConfig {
-    /// Maximum inbound connections.
-    pub max_inbound: usize,
     /// Maximum outbound connections.
     pub max_outbound: usize,
     /// Maximum connection attempts per IP per minute.
@@ -47,7 +45,6 @@ pub struct ConnectionManagerConfig {
 impl Default for ConnectionManagerConfig {
     fn default() -> Self {
         Self {
-            max_inbound: 100,
             max_outbound: 20,
             per_ip_rate_limit: 5,
             network_magic: 2, // Preview testnet
@@ -77,13 +74,6 @@ pub struct ConnectionManager {
     /// recent connection timestamps; entries older than `PER_IP_WINDOW` are
     /// pruned on access so the Vec stays bounded to `per_ip_rate_limit` entries.
     ip_window: Arc<Mutex<HashMap<IpAddr, IpWindowEntry>>>,
-    /// Per-IP concurrent inbound connection count (A-002, #541).
-    ///
-    /// Keyed by source IP; value is the count of currently-active inbound
-    /// connections from that IP. Decremented via `remove_connection()`. This
-    /// gate complements `ip_window` — `ip_window` rate-limits new connection
-    /// establishment over time, this rate-limits *concurrent* active connections.
-    per_ip_count: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl ConnectionManager {
@@ -93,7 +83,6 @@ impl ConnectionManager {
             config,
             connections: Arc::new(Mutex::new(HashMap::new())),
             ip_window: Arc::new(Mutex::new(HashMap::new())),
-            per_ip_count: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -199,99 +188,6 @@ impl ConnectionManager {
         }
     }
 
-    /// Accept an inbound connection.
-    ///
-    /// Returns `Ok(())` if the connection is accepted, `Err` if limits reached.
-    ///
-    /// Enforces:
-    /// - Global inbound limit (`max_inbound`)
-    /// - Per-IP inbound limit (`per_ip_rate_limit`; 0 disables it)
-    ///
-    /// A-001 / A-002 (security audit 2026-05-19): this function was previously
-    /// never called from the actual N2N accept loop. It is now the single gate
-    /// that must be passed before spawning a connection handler task.
-    pub async fn accept_inbound(
-        &self,
-        addr: SocketAddr,
-    ) -> Result<(), crate::error::ConnectionError> {
-        let mut conns = self.connections.lock().await;
-
-        // Check for existing connection (simultaneous open)
-        if let Some(existing) = conns.get(&addr) {
-            if existing.state == ConnectionState::ReservedOutbound {
-                // Simultaneous open — we already have an outbound attempt.
-                // The Haskell algorithm uses address comparison to resolve.
-                return Err(crate::error::ConnectionError::SimultaneousOpenConflict);
-            }
-            // Already connected
-            return Err(crate::error::ConnectionError::ForbiddenConnection);
-        }
-
-        // Check global inbound limit.
-        let inbound_count = conns
-            .values()
-            .filter(|e| {
-                matches!(
-                    e.state,
-                    ConnectionState::InboundIdle(_)
-                        | ConnectionState::InboundState(_)
-                        | ConnectionState::UnnegotiatedConn(Provenance::Inbound)
-                        | ConnectionState::DuplexConn
-                )
-            })
-            .count();
-
-        if inbound_count >= self.config.max_inbound {
-            return Err(crate::error::ConnectionError::MaxConnectionsReached);
-        }
-
-        // Check per-IP limit; 0 disables it.
-        let src_ip = addr.ip();
-        let mut per_ip = self.per_ip_count.lock().await;
-        let ip_count = per_ip.get(&src_ip).copied().unwrap_or(0);
-        let limit = self.config.per_ip_rate_limit;
-        if limit != 0 && ip_count >= limit {
-            return Err(crate::error::ConnectionError::RateLimited(addr));
-        }
-        *per_ip.entry(src_ip).or_insert(0) += 1;
-        drop(per_ip);
-
-        conns.insert(
-            addr,
-            ConnectionEntry {
-                state: ConnectionState::UnnegotiatedConn(Provenance::Inbound),
-                handler: ConnectionHandler::new(),
-            },
-        );
-
-        Ok(())
-    }
-
-    /// Remove a connection (disconnected).
-    ///
-    /// Decrements the per-IP inbound counter if this was an inbound connection.
-    pub async fn remove_connection(&self, addr: &SocketAddr) {
-        let mut conns = self.connections.lock().await;
-        if let Some(entry) = conns.remove(addr) {
-            // Only decrement per-IP for inbound connections (they incremented on accept).
-            let was_inbound = matches!(
-                entry.state,
-                ConnectionState::InboundIdle(_)
-                    | ConnectionState::InboundState(_)
-                    | ConnectionState::UnnegotiatedConn(Provenance::Inbound)
-                    | ConnectionState::DuplexConn
-            );
-            if was_inbound {
-                let mut per_ip = self.per_ip_count.lock().await;
-                let count = per_ip.entry(addr.ip()).or_insert(0);
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    per_ip.remove(&addr.ip());
-                }
-            }
-        }
-    }
-
     /// Get current connection count.
     pub async fn connection_count(&self) -> usize {
         self.connections.lock().await.len()
@@ -349,156 +245,6 @@ mod tests {
         cm.reserve_outbound(test_addr(3002)).await.unwrap();
 
         let result = cm.reserve_outbound(test_addr(3003)).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn accept_inbound() {
-        let cm = ConnectionManager::new(ConnectionManagerConfig::default());
-
-        cm.accept_inbound(test_addr(3001)).await.unwrap();
-        assert_eq!(cm.connection_count().await, 1);
-    }
-
-    // ── A-001 / A-002: per-IP concurrent-count rate limit (#541 audit) ───────
-
-    #[tokio::test]
-    async fn per_ip_concurrent_limit_enforced() {
-        let config = ConnectionManagerConfig {
-            per_ip_rate_limit: 3,
-            max_inbound: 100,
-            ..Default::default()
-        };
-        let cm = ConnectionManager::new(config);
-
-        // Three connections from 1.2.3.4 should succeed.
-        cm.accept_inbound("1.2.3.4:10001".parse().unwrap())
-            .await
-            .unwrap();
-        cm.accept_inbound("1.2.3.4:10002".parse().unwrap())
-            .await
-            .unwrap();
-        cm.accept_inbound("1.2.3.4:10003".parse().unwrap())
-            .await
-            .unwrap();
-
-        // Fourth from same IP must be rate-limited.
-        let result = cm.accept_inbound("1.2.3.4:10004".parse().unwrap()).await;
-        assert!(
-            matches!(result, Err(crate::error::ConnectionError::RateLimited(_))),
-            "4th connection from same IP must be rate-limited; got: {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn per_ip_rate_limit_different_ips_independent() {
-        let config = ConnectionManagerConfig {
-            per_ip_rate_limit: 2,
-            max_inbound: 100,
-            ..Default::default()
-        };
-        let cm = ConnectionManager::new(config);
-
-        // Two different IPs each within per-IP limit of 2.
-        cm.accept_inbound("1.2.3.4:10001".parse().unwrap())
-            .await
-            .unwrap();
-        cm.accept_inbound("1.2.3.4:10002".parse().unwrap())
-            .await
-            .unwrap();
-        cm.accept_inbound("5.6.7.8:10001".parse().unwrap())
-            .await
-            .unwrap();
-        cm.accept_inbound("5.6.7.8:10002".parse().unwrap())
-            .await
-            .unwrap();
-
-        // Third from first IP: rate-limited.
-        assert!(cm
-            .accept_inbound("1.2.3.4:10003".parse().unwrap())
-            .await
-            .is_err());
-        // Third from second IP: also rate-limited.
-        assert!(cm
-            .accept_inbound("5.6.7.8:10003".parse().unwrap())
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn per_ip_slot_released_on_remove() {
-        let config = ConnectionManagerConfig {
-            per_ip_rate_limit: 1,
-            max_inbound: 100,
-            ..Default::default()
-        };
-        let cm = ConnectionManager::new(config);
-
-        let addr: std::net::SocketAddr = "1.2.3.4:10001".parse().unwrap();
-        cm.accept_inbound(addr).await.unwrap();
-
-        // At limit: second connection rejected.
-        assert!(cm
-            .accept_inbound("1.2.3.4:10002".parse().unwrap())
-            .await
-            .is_err());
-
-        // After removal: slot freed, new connection from same IP accepted.
-        cm.remove_connection(&addr).await;
-        cm.accept_inbound("1.2.3.4:10003".parse().unwrap())
-            .await
-            .unwrap();
-    }
-
-    /// Property test: N accept calls within limit succeed; N+1 is rejected.
-    #[tokio::test]
-    async fn per_ip_rate_limit_lattice() {
-        for limit in [1usize, 2, 5, 10] {
-            let config = ConnectionManagerConfig {
-                per_ip_rate_limit: limit,
-                max_inbound: 1000,
-                ..Default::default()
-            };
-            let cm = ConnectionManager::new(config);
-            // Fill to limit.
-            for port in 0..limit {
-                let addr: std::net::SocketAddr =
-                    format!("9.9.9.9:{}", 10000 + port).parse().unwrap();
-                assert!(
-                    cm.accept_inbound(addr).await.is_ok(),
-                    "connection {port} within limit {limit} should succeed"
-                );
-            }
-            // One over: rejected.
-            let over_addr: std::net::SocketAddr =
-                format!("9.9.9.9:{}", 10000 + limit).parse().unwrap();
-            assert!(
-                cm.accept_inbound(over_addr).await.is_err(),
-                "connection {limit} over per-IP limit {limit} should fail"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_connection() {
-        let cm = ConnectionManager::new(ConnectionManagerConfig::default());
-
-        cm.accept_inbound(test_addr(3001)).await.unwrap();
-        assert_eq!(cm.connection_count().await, 1);
-
-        cm.remove_connection(&test_addr(3001)).await;
-        assert_eq!(cm.connection_count().await, 0);
-    }
-
-    #[tokio::test]
-    async fn simultaneous_open_detected() {
-        let cm = ConnectionManager::new(ConnectionManagerConfig::default());
-
-        // Reserve outbound
-        cm.reserve_outbound(test_addr(3001)).await.unwrap();
-
-        // Try to accept inbound from same address
-        let result = cm.accept_inbound(test_addr(3001)).await;
         assert!(result.is_err());
     }
 
@@ -578,29 +324,5 @@ mod tests {
                 "all connections should be accepted when rate limit is disabled"
             );
         }
-    }
-
-    /// With a limit of 0 only the global limit binds, through both checks in the
-    /// order in which the accept loop makes them.
-    #[tokio::test]
-    async fn per_ip_limit_zero_leaves_only_the_global_limit() {
-        const MAX_INBOUND: u16 = 20;
-        let cm = ConnectionManager::new(ConnectionManagerConfig {
-            per_ip_rate_limit: 0,
-            max_inbound: usize::from(MAX_INBOUND),
-            ..Default::default()
-        });
-        for port in 0..MAX_INBOUND {
-            let addr = test_addr(10_000 + port);
-            assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
-            let accepted = cm.accept_inbound(addr).await;
-            assert!(accepted.is_ok(), "connection {port}: {accepted:?}");
-        }
-        let addr = test_addr(10_000 + MAX_INBOUND);
-        assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
-        assert!(matches!(
-            cm.accept_inbound(addr).await,
-            Err(crate::error::ConnectionError::MaxConnectionsReached)
-        ));
     }
 }
