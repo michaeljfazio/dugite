@@ -62,11 +62,11 @@ On mainnet that is a replay of the whole chain. With the ancillary, the first st
 
 ## Trust model
 
-The ancillary archive is signed and certified by Mithril's threshold multi-signature scheme using the **same** ≥ 2/3 stake-weighted aggregator key that signs the immutable chunks. Concretely:
+The two archives are signed by different parties. The immutable chunks are certified by Mithril's threshold multi-signature, which stands for stake pools. The ancillary archive is **not**: it is signed with a key that IOG owns. `mithril-client` says so itself when it downloads one: "Ancillary verification does not use the Mithril certification". Concretely:
 
 - Dugite drives the official `mithril-client` SDK against the aggregator's Cardano Database (V2) API: `list()` for the snapshot set, `get(hash)` for the detail (Merkle root, immutables, ancillary), then a download that unpacks the standard cardano-node `db/` layout — `immutable/` for chunk files (`0..=N`, plus the ancillary tip chunk `N+1`) and `ledger/` for the Haskell ledger-state snapshot.
-- The ancillary archive carries its own Ed25519 manifest signature. Dugite supplies the network's pinned ancillary verification key to the client builder via `set_ancillary_verification_key`, so the SDK verifies that signature during unpack. Verification is therefore performed inside `mithril-client`, not by hand in `mithril.rs`.
-- If the network has no pinned ancillary key, the import logs a warning that the ancillary signature cannot be verified and proceeds — it does not abort.
+- The ancillary archive carries a manifest with the hash of each of its files, and an Ed25519 signature of that manifest. Dugite supplies the network's pinned ancillary verification key to the client builder via `set_ancillary_verification_key`, so the SDK verifies the hashes and the signature during unpack. Verification is therefore performed inside `mithril-client`, not by hand in `mithril.rs`.
+- If the network has no pinned ancillary key, the import logs a warning that the ancillary signature cannot be verified, and the SDK refuses the download. Nothing unsigned is imported. Pass `--no-include-ancillary` there; with `--allow-stale-pparams` the import goes on without the ancillary archive by itself.
 
 The verification keys are pinned in `crates/dugite-node/src/mithril.rs`:
 
@@ -81,13 +81,13 @@ by `ancillary_verification_key_hex()`. `--mithril-genesis-vkey` overrides the
 genesis key for private networks; there is no equivalent override for the
 ancillary key.
 
-The aggregator's full STM certificate chain is also verified — `verify_chain()` walks every certificate's multi-signature back to the genesis certificate — unless `--skip-certificate-verification` is set. This is identical to the trust posture used for the main snapshot.
+The aggregator's full STM certificate chain is also verified — `verify_chain()` walks every certificate's multi-signature back to the genesis certificate — unless `--skip-certificate-verification` is set. It covers the immutable chunks `0..=N` only, not the ancillary archive: neither the ledger state nor the tip chunk `N+1`.
 
 **What we trust when we accept the ancillary**
 
-We trust that **a Haskell cardano-node implementation honestly computed the ledger state at the certified immutable tip and published it.** We do not re-validate the state against our own from-genesis replay before using it.
+We trust that **a Haskell cardano-node implementation honestly computed the ledger state at the certified immutable tip, and that IOG, as the holder of the ancillary key, published that state.** We do not re-validate the state against our own from-genesis replay before using it.
 
-This is a stronger trust assumption than the main snapshot alone: the main snapshot is a certified statement that "this chain is canonical and ≥ 2/3 of stake agrees"; the ancillary is a stronger statement that "the state derived by Haskell from this chain is also correct."
+This is a stronger trust assumption than the main snapshot alone: the main snapshot is a certified statement that "this chain is canonical and ≥ 2/3 of stake agrees"; that "the state derived by Haskell from this chain is also correct" is a statement of the holder of the ancillary key alone, with no stake behind it.
 
 **What we do not trust**
 
@@ -99,7 +99,7 @@ The flag `--include-ancillary` is **default-on**. Passing `--no-include-ancillar
 
 Rationale:
 
-- Most end-users prefer fast bootstrap and accept the certified-ancillary trust posture (which is the same posture used for the main snapshot's stake-weighted certification).
+- Most end-users prefer fast bootstrap and trust the holder of the ancillary key for the ledger state. Those who do not can pass `--no-include-ancillary`.
 - The pre-ancillary import path (chunk-only) historically caused issue #335 — stale genesis-default protocol parameters at the imported tip — because the node had no way to learn current PParams without replay. The ancillary path resolves this by providing live PParams directly.
 - Operators who need byte-exact verification of dugite's own ledger derivation against the Haskell reference should run two imports — one with `--include-ancillary` and one with `--no-include-ancillary` (waiting for the replay to complete) — then diff the two `ledger-snapshot.bin` files via `dugite-node verify-ledger-snapshot`.
 

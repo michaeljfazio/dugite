@@ -446,8 +446,9 @@ struct MithrilImportArgs {
     /// rely solely on chunk-by-chunk block replay. This is the
     /// pre-#670 behaviour and is intended for operators who want
     /// dugite to derive the ledger state entirely from its own
-    /// validator rather than trusting the Mithril-certified Haskell
-    /// snapshot. Trust model and operator-exposure decision are
+    /// validator rather than trusting the Haskell ledger state, which
+    /// is signed with a key of IOG and not certified by Mithril's
+    /// multi-signature. Trust model and operator-exposure decision are
     /// documented in `docs/src/running/mithril-ancillary.md`.
     ///
     /// Default: `true`. The flag is named so `--include-ancillary` and

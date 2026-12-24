@@ -2,8 +2,9 @@
 //!
 //! Downloads a Mithril-certified snapshot of the Cardano immutable DB via the
 //! `mithril-client` SDK's **Cardano Database (V2)** API, unpacks the cardano-node
-//! chunk files (and the Haskell ledger-state ancillary), verifies them against
-//! the certified Merkle root, and places them into Dugite's ImmutableDB.
+//! chunk files (and the Haskell ledger-state ancillary), verifies the chunk files
+//! against the certified Merkle root, and places them into Dugite's ImmutableDB.
+//! The SDK verifies the ancillary against a key that IOG owns, not the certificate.
 //!
 //! All networks use the V2 `/artifact/cardano-database` API. The legacy V1
 //! `/artifact/snapshots` endpoint has been retired by the Mithril aggregators
@@ -391,7 +392,8 @@ pub struct Import<'a> {
 /// Downloads the latest Mithril-certified **Cardano Database (V2)** snapshot via
 /// the `mithril-client` SDK, unpacks the cardano-node immutable chunk files
 /// (and, unless `--no-include-ancillary` is set, the Haskell ledger-state
-/// ancillary archive), verifies them against the certified Merkle root, and
+/// ancillary archive), verifies the chunk files against the certified Merkle root
+/// (the ancillary archive has a signature of its own, by a key that IOG owns), and
 /// places them into Dugite's ImmutableDB layout under `database_path`.
 ///
 /// All networks use the V2 `/artifact/cardano-database` API. The legacy V1
