@@ -406,7 +406,10 @@ fn what_is_not_supported_is_refused() {
         format!("{address}+5")
     };
     let (by_key, by_script) = (withdrawal(0xe0), withdrawal(0xf0));
-    let mint = format!("{}.41+1", "71".repeat(28));
+    let policy = "683ee13cb3a8af3b0199d9558494680ad5c2f56e67a13c1c9e0d583f";
+    let mint = format!("1 {policy}.41");
+    let script = format!(r#"{{"type": "sig", "keyHash": "{}"}}"#, "42".repeat(28));
+    std::fs::write(setup.dir.path().join("policy"), script).unwrap();
     let script_input = format!("{}#0", "a8".repeat(32));
     let byron_input = format!("{BYRON_INPUT}#0");
     let payment = setup.case("payment");
@@ -443,10 +446,13 @@ fn what_is_not_supported_is_refused() {
             &["--proposal-file", "guardrails"],
             "a proposal with a guardrails script",
         ),
-        (&["--mint", &mint], "--mint needs a script"),
+        (
+            &["--mint", &mint, "--mint-script-file", "policy"],
+            "is not supported yet when `build` calculates",
+        ),
         (&["--tx-in", &script_input], "needs a script"),
         (&["--tx-in", &byron_input], "is at a Byron address"),
-        (&plutus, "a Plutus script is not supported yet"),
+        (&plutus, "is not supported yet when `build` calculates"),
     ];
     for (more, reason) in refused {
         let error = with(more).unwrap_err();

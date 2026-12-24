@@ -124,10 +124,9 @@ for n in (23, 24):
     labels = store(f"labels{n}", {str(i): i for i in range(n)})
     metadata = ["--json-metadata-no-schema", "--metadata-json-file", labels]
 
-    def tx(name, more, theirs=None, spend=spend + pay):
-        """`theirs` for the options that cardano-cli takes in another form."""
-        command = ["transaction", "build-raw", *spend, "--fee", "200000"]
-        return case(name, n, ["conway", *command, *(theirs or more)], [*command, *more])
+    def tx(name, more, spend=spend + pay):
+        command = ["transaction", "build-raw", *spend, "--fee", "200000", *more]
+        return case(name, n, ["conway", *command], command)
 
     tx("metadata labels", metadata)
     # The list and the map inside a value have a length at any size.
@@ -160,10 +159,8 @@ for n in (23, 24):
         paying = spend + ["--tx-out", f"{address}+2000000+{value}"]
         tx(what, [], spend=paying)
         sub(what, [], paying)
-        # dugite-cli takes no minting script here, so only the bodies are the same.
-        theirs = ["--mint", value] + times("--mint-script-file", [f"n{i}.json" for i in range(scripts)])
-        tx(f"minted {what}", times("--mint", [f"{a}+{q}" for a, q in assets]), theirs)
-        CASES[-1]["body_only"] = True
+        files = times("--mint-script-file", [f"n{i}.json" for i in range(scripts)])
+        tx(f"minted {what}", ["--mint", value, *files])
 
     register = ["conway", "stake-address", "registration-certificate", "--key-reg-deposit-amt", "2000000"]
     certificates = [

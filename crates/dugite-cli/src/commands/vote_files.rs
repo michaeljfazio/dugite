@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::redeemer_order::ledger_ordered_voters;
 use dugite_primitives::transaction::{Anchor, GovActionId, Vote, Voter, VotingProcedure};
 use minicbor::{data::Type, Decoder};
 use std::collections::BTreeMap;
@@ -52,6 +53,28 @@ pub(crate) fn merge(files: &[Vec<u8>]) -> Result<Vec<u8>> {
         }
     }
     Ok(dugite_serialization::encode_voting_procedures(&merged))
+}
+
+/// For each of `files` the place of its first voter among the voters of all files, both in the
+/// ledger's order.
+pub(crate) fn first_voters(files: &[Vec<u8>]) -> Result<Vec<usize>> {
+    let of_files: Vec<_> = files
+        .iter()
+        .map(|file| decode(file))
+        .collect::<Result<_>>()?;
+    let all: BTreeMap<Voter, ()> = of_files
+        .iter()
+        .flat_map(|voters| voters.keys().map(|voter| (voter.clone(), ())))
+        .collect();
+    let all = ledger_ordered_voters(&all);
+    let place = |voters: &BTreeMap<Voter, Votes>| {
+        let first = ledger_ordered_voters(voters).first().copied();
+        all.iter().position(|voter| Some(*voter) == first)
+    };
+    of_files
+        .iter()
+        .map(|voters| place(voters).context("no votes"))
+        .collect()
 }
 
 /// `VotingProcedures`, with the checks of the ledger's decoder: no voter and no action twice,

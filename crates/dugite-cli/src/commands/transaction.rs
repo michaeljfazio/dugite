@@ -4,10 +4,12 @@ use super::envelope::{NodeNetwork, NodeSocket};
 use super::min_fee::{elements, entries, pairs, Measured, Parameters};
 use super::query::connect_and_acquire;
 use super::script_file::Script;
+use super::script_options::ScriptOptions;
+use super::script_witnesses::{Purpose, ScriptWitnesses};
 use super::stake_address_info::StakeAddress;
 use super::tx_file::{write_envelope, Envelope, TxFile, WITNESS_TYPE};
 use super::tx_outs::{Datum, TxOut, TxOuts};
-use super::{cost_models, key_file, script_data, tx_ins, vote_files};
+use super::{cost_models, key_file, script_data, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::credentials::Credential;
@@ -15,7 +17,7 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
 use dugite_primitives::value::{AssetName, Value};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::tx_metadata::{self, Json};
 
@@ -39,8 +41,9 @@ pub struct TransactionCmd {
 /// If `--fee` IS set the outputs are written as given, and `--change-address` is refused.
 #[derive(Args, Debug)]
 struct BuildArgs {
+    /// Inputs, mint, certificates, withdrawals, votes and proposals, with their scripts
     #[command(flatten)]
-    tx_ins: tx_ins::TxIns,
+    scripts: ScriptOptions,
     #[command(flatten)]
     tx_outs: TxOuts,
     /// Change address (required for auto-balance mode)
@@ -56,15 +59,6 @@ struct BuildArgs {
     /// Time-to-live (slot number)
     #[arg(long, visible_alias = "invalid-hereafter", value_parser = whole_number)]
     ttl: Option<u64>,
-    /// Certificate files to include
-    #[arg(long)]
-    certificate_file: Vec<PathBuf>,
-    /// Certificate files to include (alias for --certificate-file)
-    #[arg(long, short = 'c', hide = true)]
-    certificate: Vec<PathBuf>,
-    /// Withdrawal (format: stake_address+amount)
-    #[arg(long)]
-    withdrawal: Vec<String>,
     /// Use the "no schema" conversion from JSON to tx metadata (default).
     #[arg(long, conflicts_with = "json_metadata_detailed_schema")]
     json_metadata_no_schema: bool,
@@ -95,21 +89,10 @@ struct BuildArgs {
     /// Required signers (key hash hex)
     #[arg(long)]
     required_signer_hash: Vec<String>,
-    /// Mint/burn tokens (format: policy_id.asset_name+quantity or policy_id.asset_name-quantity)
-    #[arg(long)]
-    mint: Vec<String>,
     /// Reference inputs visible to Plutus scripts but not consumed (CIP-31).
     /// Format: tx_hash#index (repeatable).
     #[arg(long)]
     read_only_tx_in_reference: Vec<String>,
-    /// Vote file(s) to include in the transaction (Conway governance).
-    /// Text-envelope file with the type "Governance voting procedures".
-    #[arg(long)]
-    vote_file: Vec<PathBuf>,
-    /// Proposal file(s) to include in the transaction (Conway governance).
-    /// Text-envelope file with type containing "Proposal".
-    #[arg(long)]
-    proposal_file: Vec<PathBuf>,
     /// Filepath of the JSON-encoded protocol parameters file.
     ///
     /// Required when the transaction uses Plutus scripts (as in
@@ -283,7 +266,7 @@ enum TxSubcommand {
 }
 
 /// Parse a tx input string "tx_hash#index" into (hash, index)
-fn parse_tx_input(s: &str) -> Result<(Hash32, u32)> {
+pub(super) fn parse_tx_input(s: &str) -> Result<(Hash32, u32)> {
     let parts: Vec<&str> = s.split('#').collect();
     if parts.len() != 2 {
         bail!("Invalid tx input format: '{s}'. Expected tx_hash#index");
@@ -401,7 +384,7 @@ fn read_output(out: &TxOut) -> Result<ParsedTxOutput> {
 }
 
 /// Load a Conway proposal file (text envelope) and return the raw CBOR bytes.
-fn load_proposal_file(path: &PathBuf) -> Result<Vec<u8>> {
+fn load_proposal_file(path: &Path) -> Result<Vec<u8>> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("Failed to read proposal file '{}': {e}", path.display()))?;
     let env: serde_json::Value = serde_json::from_str(&content)
@@ -522,7 +505,7 @@ pub(super) fn ledger_set<T: Ord + Clone>(items: &[T]) -> Vec<T> {
 
 /// A Haskell `OSet` built with `fromFoldable`: insertion order, the first
 /// occurrence of a duplicate kept.
-fn ordered_set(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
+pub(super) fn ordered_set(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut seen = std::collections::HashSet::new();
     items
         .iter()
@@ -842,6 +825,19 @@ fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
     let mut policy_map: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i64>> = BTreeMap::new();
 
     for arg in mint_args {
+        if let Some(assets) = parse_cardano_mint(arg)? {
+            for (policy, name, quantity) in assets {
+                let sum = policy_map
+                    .entry(policy)
+                    .or_default()
+                    .entry(name)
+                    .or_insert(0);
+                *sum = sum
+                    .checked_add(quantity)
+                    .with_context(|| format!("the mint quantities of '{arg}' are too large"))?;
+            }
+            continue;
+        }
         // Split on '+' or find '-' for negative quantities
         let (policy_asset, qty_str, sign) = if let Some(idx) = arg.rfind('+') {
             (&arg[..idx], &arg[idx + 1..], 1i64)
@@ -905,6 +901,69 @@ fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
         entries.push((policy, assets.into_iter().collect()));
     }
     Ok(entries)
+}
+
+/// The value as cardano-cli reads it: `5 policy_id.asset_name + -3 policy_id.asset_name`, with a
+/// quantity first. None for dugite-cli's own form, which starts with the policy ID.
+///
+/// The grammar is that of cardano-api's `parseValueExpr`: terms with a `+` between them, each with
+/// at most one `-` in front, which can have spaces behind it, but not before the first term. An
+/// amount without an asset is lovelace, which has to add up to 0.
+#[allow(clippy::type_complexity)]
+fn parse_cardano_mint(arg: &str) -> Result<Option<Vec<(Vec<u8>, Vec<u8>, i64)>>> {
+    // `isSpace` of Haskell
+    let space = |c: char| c.is_whitespace() && !matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
+    // `-`, the digits and what is behind them
+    let quantity_first = |term: &str| {
+        let (sign, term) = match term.strip_prefix('-') {
+            Some(term) => ("-", term.trim_start_matches(space)),
+            None => ("", term),
+        };
+        let digits = term.len() - term.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        (digits > 0).then(|| {
+            (
+                format!("{sign}{}", &term[..digits]),
+                term[digits..].to_string(),
+            )
+        })
+    };
+    match quantity_first(arg) {
+        Some((_, rest)) if rest.is_empty() || rest.starts_with(space) => {}
+        // 56 digits before a `+` are a policy ID
+        Some((digits, rest)) if rest.starts_with('+') && digits.len() != 56 => {}
+        _ => return Ok(None),
+    }
+    let mut assets = Vec::new();
+    let mut lovelace = 0i128;
+    for (place, term) in arg.split('+').enumerate() {
+        let term = match place {
+            0 => term,
+            _ => term.trim_start_matches(space),
+        };
+        let (quantity, rest) = quantity_first(term)
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with(space))
+            .with_context(|| format!("Invalid amount '{term}' in the mint '{arg}'"))?;
+        let quantity: i64 = quantity
+            .parse()
+            .with_context(|| format!("Invalid mint quantity '{quantity}'"))?;
+        let asset = rest.trim_matches(space);
+        if asset.is_empty() || asset == "lovelace" {
+            lovelace += i128::from(quantity);
+            continue;
+        }
+        let (policy, name) = asset.split_once('.').unwrap_or((asset, ""));
+        let policy =
+            hex::decode(policy).with_context(|| format!("Invalid policy ID '{policy}'"))?;
+        let name = hex::decode(name).with_context(|| format!("Invalid asset name '{name}'"))?;
+        if policy.len() != 28 || name.len() > 32 {
+            bail!("Invalid mint '{term}': a policy ID has 28 bytes, an asset name at most 32");
+        }
+        assets.push((policy, name, quantity));
+    }
+    if lovelace != 0 {
+        bail!("--mint '{arg}': lovelace cannot be minted");
+    }
+    Ok(Some(assets))
 }
 
 /// Parse a cardano-cli JSON native script into our NativeScript type.
@@ -1026,14 +1085,15 @@ impl PlutusVersion {
     }
 }
 
-/// All the information needed to build the Plutus witness for one script input.
+/// All the information needed to build the witness of one use of a Plutus script.
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptWitness {
     /// Language version of the script.
     pub(crate) version: PlutusVersion,
     /// Raw flat-encoded script bytes (the `cborHex` payload from the text envelope
-    /// is itself CBOR-wrapped bytes; we store the inner bytes here).
-    pub(crate) script_bytes: Vec<u8>,
+    /// is itself CBOR-wrapped bytes; we store the inner bytes here). `None` if the script is in an
+    /// output: then only its language counts.
+    pub(crate) script_bytes: Option<Vec<u8>>,
     /// CBOR encoding of the datum `PlutusData` for this input. `None` if the output has it inline,
     /// or has none: the witness set then has none either.
     pub(crate) datum_cbor: Option<Vec<u8>>,
@@ -1041,9 +1101,10 @@ pub(crate) struct ScriptWitness {
     pub(crate) redeemer_data_cbor: Vec<u8>,
     /// Execution units budget.
     pub(crate) ex_units: ExUnits,
-    /// The spend redeemer's index: the position of this witness's input in
-    /// the body's input `Set` (ascending, duplicates dropped), not its
-    /// command-line position.
+    /// What the script stands behind.
+    pub(super) purpose: Purpose,
+    /// Its position in the body. For an input that is the input `Set`
+    /// (ascending, duplicates dropped), not the command line.
     pub(crate) redeemer_index: u32,
 }
 
@@ -1071,13 +1132,12 @@ fn decode_script_data(cbor: &[u8]) -> PlutusData {
 }
 
 /// The redeemers term (key 5), in the Conway map form `{ [tag, index] => [data, ex_units] }`,
-/// ascending by index. The data keeps the bytes that `script_data` gave it: re-encoding them
+/// ascending by tag and index. The data keeps the bytes that `script_data` gave it: re-encoding them
 /// would lose cardano-cli's lists without a length. Shared by [`build_plutus_witness_set_cbor`]
 /// and [`compute_script_data_hash_offline`], so that the hash is over the bytes that are sent.
 fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
-    const SPEND: u8 = 0;
     let mut sorted: Vec<&ScriptWitness> = witnesses.iter().collect();
-    sorted.sort_by_key(|w| w.redeemer_index);
+    sorted.sort_by_key(|w| (w.purpose, w.redeemer_index));
     // `encodeMap` of cardano-ledger-binary: a length up to 23 entries, none above
     let open_ended = sorted.len() > 23;
     let mut buf = Vec::new();
@@ -1090,7 +1150,7 @@ fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
     for w in sorted {
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2)
-            .and_then(|e| e.u8(SPEND))
+            .and_then(|e| e.u8(w.purpose as u8))
             .and_then(|e| e.u32(w.redeemer_index))
             .and_then(|e| e.array(2))
             .expect("infallible");
@@ -1220,17 +1280,27 @@ async fn fetch_protocol_params_json(
     Ok(parameters)
 }
 
-/// Build the Plutus witness set CBOR for inclusion in the signed transaction.
+/// Build the script part of the witness set for inclusion in the signed transaction.
 ///
 /// Returns the raw CBOR bytes of a witness-set *map* containing only the
-/// Plutus-related keys (3/6/7 for scripts, 4 for datums, 5 for redeemers).
+/// keys of scripts (1 for native ones, 3/6/7 for Plutus, 4 for datums, 5 for redeemers).
 /// The caller merges these with vkey witness key 0 when assembling the
 /// final signed transaction.
-pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<u8> {
-    if witnesses.is_empty() {
-        // Empty map — no Plutus witnesses.
-        return vec![0xa0];
-    }
+pub(crate) fn build_plutus_witness_set_cbor(
+    witnesses: &[ScriptWitness],
+    native: &[Vec<u8>],
+) -> Vec<u8> {
+    // `Map ScriptHash` too: ascending by hash, each script once.
+    let native_scripts: std::collections::BTreeMap<Hash28, &Vec<u8>> = native
+        .iter()
+        .map(|script| {
+            (
+                dugite_primitives::hash::blake2b_224_tagged(0, script),
+                script,
+            )
+        })
+        .collect();
+    let native_scripts: Vec<Vec<u8>> = native_scripts.into_values().cloned().collect();
 
     // Scripts of one language, as `encodePlutus` writes them
     // (`TxWits.hs` L553-558): `encodeWithSetTag . encCBOR . map plutusBinary
@@ -1241,11 +1311,10 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
         let by_hash: std::collections::BTreeMap<Hash28, &[u8]> = witnesses
             .iter()
             .filter(|w| w.version == version)
-            .map(|w| {
-                (
-                    dugite_primitives::hash::blake2b_224_tagged(tag, &w.script_bytes),
-                    w.script_bytes.as_slice(),
-                )
+            .filter_map(|w| w.script_bytes.as_deref())
+            .map(|script| {
+                let hash = dugite_primitives::hash::blake2b_224_tagged(tag, script);
+                (hash, script)
             })
             .collect();
         by_hash.values().map(|s| cbor_bytes(s)).collect()
@@ -1256,9 +1325,10 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
 
     let has_datums = witnesses.iter().any(|w| w.datum_cbor.is_some());
 
-    // Keys in the ledger's order (`TxWits.hs` L535-549): 3, 6, 7, then
-    // datums 4, which are left out if there are none, and redeemers 5.
-    let key_count = 1
+    // Keys in the ledger's order (`TxWits.hs` L535-549): 1, 3, 6, 7, then
+    // datums 4 and redeemers 5. What there is none of is left out.
+    let key_count = usize::from(!native_scripts.is_empty())
+        + usize::from(!witnesses.is_empty())
         + usize::from(has_datums)
         + usize::from(!v1_scripts.is_empty())
         + usize::from(!v2_scripts.is_empty())
@@ -1269,7 +1339,12 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.map(key_count as u64).expect("infallible");
     }
-    for (key, list) in [(3u32, &v1_scripts), (6, &v2_scripts), (7, &v3_scripts)] {
+    for (key, list) in [
+        (1u32, &native_scripts),
+        (3, &v1_scripts),
+        (6, &v2_scripts),
+        (7, &v3_scripts),
+    ] {
         if !list.is_empty() {
             minicbor::Encoder::new(&mut buf)
                 .u32(key)
@@ -1287,8 +1362,10 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
     // Key 5: redeemers — Conway **map** form `{ [tag, index] => [data, ex_units] }`
     // (era-correct; the legacy array form is hard-rejected from PV12, #885).
     // Shared byte-for-byte with the script_data_hash preimage (#884).
-    minicbor::Encoder::new(&mut buf).u32(5).expect("infallible");
-    buf.extend_from_slice(&conway_redeemers_term(witnesses));
+    if !witnesses.is_empty() {
+        minicbor::Encoder::new(&mut buf).u32(5).expect("infallible");
+        buf.extend_from_slice(&conway_redeemers_term(witnesses));
+    }
 
     buf
 }
@@ -1508,28 +1585,22 @@ async fn query_ledger(
 /// for the inputs and calculates the fee and the change (see [`balance`]).
 async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     let BuildArgs {
-        tx_ins,
+        scripts,
         tx_outs,
         change_address,
         fee: explicit_fee,
         ttl,
-        certificate_file,
-        withdrawal,
         json_metadata_no_schema: _,
         json_metadata_detailed_schema,
         metadata_json_file,
         metadata_cbor_file,
         tx_in_collateral,
         required_signer_hash,
-        mint,
         read_only_tx_in_reference,
-        vote_file,
-        proposal_file,
         protocol_params_file,
         out_file,
         socket,
         network,
-        certificate,
         calculate_plutus_script_cost,
     } = args;
 
@@ -1542,9 +1613,15 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         );
     }
 
-    let certificate_file = [certificate_file, certificate].concat();
-
-    if tx_ins.0.is_empty() {
+    let ScriptOptions {
+        tx_ins,
+        mints,
+        certificates: certificate_files,
+        withdrawals: withdrawal_args,
+        votes: vote_files,
+        proposals: proposal_files,
+    } = scripts;
+    if tx_ins.is_empty() {
         bail!("At least one --tx-in is required");
     }
     // In auto-balance mode (no explicit fee, socket-path given) the user may
@@ -1562,7 +1639,6 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     }
 
     let inputs: Vec<(Hash32, u32)> = tx_ins
-        .0
         .iter()
         .map(|tx_in| parse_tx_input(&tx_in.text))
         .collect::<Result<_>>()?;
@@ -1574,7 +1650,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .map(|s| parse_tx_input(s))
         .collect::<Result<_>>()?;
 
-    let reference_inputs: Vec<(Hash32, u32)> = read_only_tx_in_reference
+    let mut reference_inputs: Vec<(Hash32, u32)> = read_only_tx_in_reference
         .iter()
         .map(|s| parse_tx_input(s))
         .collect::<Result<_>>()?;
@@ -1584,57 +1660,72 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .map(|hash| key_file::parse_hash28(hash, None, "--required-signer-hash"))
         .collect::<Result<_>>()?;
 
-    let parsed_mint = parse_mint_args(&mint)?;
+    let mint_texts: Vec<String> = mints.iter().map(|mint| mint.text.clone()).collect();
+    let parsed_mint = parse_mint_args(&mint_texts)?;
 
-    // ── Plutus script witnesses ─────────────────────────────────────────────
-    let input_set = ledger_set(&inputs);
-    let mut script_witnesses: Vec<ScriptWitness> = Vec::new();
-    for (tx_in, spent) in tx_ins.0.iter().zip(&inputs) {
-        let Some(args) = &tx_in.script else {
-            continue;
-        };
-        let Script::Plutus(version, script_bytes) = Script::read_checked(&args.script_file)? else {
-            bail!(
-                "--tx-in-script-file takes a Plutus script, '{}' has a native one",
-                args.script_file.display()
-            );
-        };
-        // The redeemer points at the input's position in the body's `Set`.
-        let redeemer_index = input_set
-            .binary_search(spent)
-            .expect("input is in its own set") as u32;
-        if script_witnesses
-            .iter()
-            .any(|witness| witness.redeemer_index == redeemer_index)
-        {
-            bail!("input {} is given twice with a script", tx_in.text);
-        }
-        let datum_cbor = match &args.datum {
-            tx_ins::Datum::File(path) => Some(script_data::from_json_file(path)?),
-            tx_ins::Datum::Inline => None,
-            // CIP-69: a PlutusV3 script can do without a datum.
-            tx_ins::Datum::NotGiven if version == PlutusVersion::V3 => None,
-            tx_ins::Datum::NotGiven => bail!(
-                "the input {} needs --tx-in-datum-file, or --tx-in-inline-datum-present if the \
-                 datum is in the output: only a PlutusV3 script can do without",
-                tx_in.text
-            ),
-        };
-        script_witnesses.push(ScriptWitness {
-            version,
-            script_bytes,
-            datum_cbor,
-            redeemer_data_cbor: script_data::from_json_file(&args.redeemer_file)?,
-            ex_units: parse_execution_units(&args.execution_units)?,
-            redeemer_index,
-        });
-    }
+    let certificates: Vec<Vec<u8>> = certificate_files
+        .iter()
+        .map(|file| load_certificate_cbor(Path::new(&file.text)))
+        .collect::<Result<_>>()?;
+
+    // `Map AccountAddress Coin`: of an account that is given twice the last amount counts.
+    let given: Vec<(Vec<u8>, u64)> = withdrawal_args
+        .iter()
+        .map(|withdrawal| parse_withdrawal(&withdrawal.text))
+        .collect::<Result<_>>()?;
+    let accounts: Vec<Vec<u8>> = given.iter().map(|(account, _)| account.clone()).collect();
+    let mut withdrawals: Vec<(Vec<u8>, u64)> = given
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect();
+    withdrawals
+        .sort_by(|a, b| dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0));
+
+    let votes: Vec<Vec<u8>> = vote_files
+        .iter()
+        .map(|file| vote_files::read(Path::new(&file.text)))
+        .collect::<Result<_>>()?;
+
+    let proposals: Vec<Vec<u8>> = proposal_files
+        .iter()
+        .map(|file| load_proposal_file(Path::new(&file.text)))
+        .collect::<Result<_>>()?;
+
+    // ── Scripts ─────────────────────────────────────────────────────────────
+    let mut witnesses = ScriptWitnesses::default();
+    witnesses.add_inputs(&tx_ins, &inputs, &ledger_set(&inputs))?;
+    let policies: Vec<Vec<u8>> = parsed_mint
+        .iter()
+        .map(|(policy, _)| policy.clone())
+        .collect();
+    witnesses.add_mints(&mints, &policies)?;
+    witnesses.add_items(
+        Purpose::Certificate,
+        &certificate_files,
+        &certificates,
+        &ordered_set(&certificates),
+    )?;
+    let in_order: Vec<Vec<u8>> = withdrawals
+        .iter()
+        .map(|(account, _)| account.clone())
+        .collect();
+    witnesses.add_withdrawals(&withdrawal_args, &accounts, &in_order)?;
+    witnesses.add_votes(&vote_files, &vote_files::first_voters(&votes)?)?;
+    witnesses.add_items(
+        Purpose::Proposal,
+        &proposal_files,
+        &proposals,
+        &ordered_set(&proposals),
+    )?;
+    let with_scripts = !witnesses.is_empty();
+    reference_inputs.append(&mut witnesses.reference_inputs);
 
     // Compute the script_data_hash (tx body field 11) for all Plutus witnesses.
     // This is None when no script witnesses are present. The cost models come
     // from `--protocol-params-file`, else from the node; cardano-cli refuses
     // to build a Plutus transaction with neither.
-    let script_data_hash = if script_witnesses.is_empty() {
+    let script_data_hash = if witnesses.plutus.is_empty() {
         None
     } else {
         let (parameters, source) = if let Some(file) = &protocol_params_file {
@@ -1657,20 +1748,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
             );
         };
         compute_script_data_hash_offline(
-            &script_witnesses,
+            &witnesses.plutus,
             &cost_models::from_parameters(&parameters).context(source)?,
         )?
     };
-
-    let certificates: Vec<Vec<u8>> = certificate_file
-        .iter()
-        .map(|file| load_certificate_cbor(file))
-        .collect::<Result<_>>()?;
-
-    let withdrawals: Vec<(Vec<u8>, u64)> = withdrawal
-        .iter()
-        .map(|s| parse_withdrawal(s))
-        .collect::<Result<_>>()?;
 
     // Metadata files, read and merged as cardano-cli's `readTxMetadata`
     // does, then wrapped as Alonzo-era auxiliary data (`#6.259({0: md})`).
@@ -1684,17 +1765,6 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         .chain(metadata_cbor_file)
         .collect();
     let auxiliary_data = tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files)?;
-
-    // ── Load Conway governance files ────────────────────────────────────────
-    let votes: Vec<Vec<u8>> = vote_file
-        .iter()
-        .map(|path| vote_files::read(path))
-        .collect::<Result<_>>()?;
-
-    let proposals: Vec<Vec<u8>> = proposal_file
-        .iter()
-        .map(load_proposal_file)
-        .collect::<Result<_>>()?;
 
     // ── Determine the effective fee ─────────────────────────────────────────
 
@@ -1729,9 +1799,9 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         let change_address = change_address
             .as_deref()
             .context("--change-address is required when --fee is not given")?;
-        if !script_witnesses.is_empty() {
+        if with_scripts {
             bail!(
-                "a Plutus script is not supported yet when `build` calculates the fee and the \
+                "a script is not supported yet when `build` calculates the fee and the \
                  change: give the fee with --fee"
             );
         }
@@ -1771,8 +1841,8 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     let tx_body_cbor = body(&outputs, fee)?;
 
-    let witnesses = build_plutus_witness_set_cbor(&script_witnesses);
-    TxFile::new(tx_body_cbor, &witnesses, auxiliary_data)?.write(&out_file)?;
+    let witness_set = build_plutus_witness_set_cbor(&witnesses.plutus, &witnesses.native);
+    TxFile::new(tx_body_cbor, &witness_set, auxiliary_data)?.write(&out_file)?;
     println!("Transaction body written to: {}", out_file.display());
 
     Ok(())
@@ -2258,6 +2328,63 @@ mod tests {
         assert_eq!(result[0].1[0].1, 1000);
     }
 
+    /// cardano-cli's grammar: one minus before a quantity, with or without spaces behind it, and
+    /// no other place for a sign or for spaces before the first term.
+    #[test]
+    fn a_minus_can_stand_apart_from_the_quantity() {
+        let (p, q) = ("a1".repeat(28), "b2".repeat(28));
+        let mint = |text: &str| {
+            let text = text.replace('P', &p).replace('Q', &q);
+            let entries = parse_mint_args(std::slice::from_ref(&text)).ok()?;
+            let quantities = entries.iter().flat_map(|(_, assets)| assets);
+            Some(
+                quantities
+                    .map(|(_, quantity)| *quantity)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (text, quantities) in [
+            ("-5 P.61", vec![-5]),
+            ("- 5 P.61", vec![-5]),
+            ("-  5 P.61", vec![-5]),
+            ("-\t5 P.61", vec![-5]),
+            ("-\n5\nP.61", vec![-5]),
+            ("5 P.61+- 2 Q.62", vec![5, -2]),
+            ("5 P.61+ - 2 Q.62", vec![5, -2]),
+            ("5 P.61 +\t-\t2\tQ.62 ", vec![5, -2]),
+            ("5 P.61+0", vec![5]),
+            ("0+5 P.61", vec![5]),
+            ("5 P.61+3 lovelace+- 3", vec![5]),
+        ] {
+            assert_eq!(mint(text), Some(quantities), "{text:?}");
+        }
+        for text in [
+            "- -5 P.61",
+            "--5 P.61",
+            "-P.61",
+            "- P.61",
+            "5 P.61 - 2 Q.62",
+            "5 P.61 -2 Q.62",
+            "5 P.61 - 2",
+            "+5 P.61",
+            "+ 5 P.61",
+            "5 P.61++ 2 Q.62",
+            "5 P.61+",
+            " 5 P.61",
+            " - 5 P.61",
+            "- 5",
+            "-5P.61",
+        ] {
+            assert_eq!(mint(text), None, "{text:?}");
+        }
+        // dugite-cli's own form, also with a policy ID that is all digits
+        let digits = "12".repeat(28);
+        for text in ["P.61-5", &format!("{digits}.61-5"), &format!("{digits}-5")] {
+            assert_eq!(mint(text), Some(vec![-5]), "{text:?}");
+        }
+        assert_eq!(mint(&format!("{digits}+5")), Some(vec![5]));
+    }
+
     #[test]
     fn test_parse_mint_args_invalid_format() {
         let args = vec!["noplusorminussign".to_string()];
@@ -2439,7 +2566,7 @@ mod tests {
     fn spend_witness(version: PlutusVersion) -> ScriptWitness {
         ScriptWitness {
             version,
-            script_bytes: vec![0x01],
+            script_bytes: Some(vec![0x01]),
             datum_cbor: Some(dugite_serialization::encode_plutus_data(
                 &PlutusData::Integer(1i64.into()),
             )),
@@ -2447,6 +2574,7 @@ mod tests {
                 0i64.into(),
             )),
             ex_units: ExUnits { mem: 1, steps: 2 },
+            purpose: Purpose::Spend,
             redeemer_index: 0,
         }
     }
@@ -2517,13 +2645,14 @@ mod tests {
         let redeemer = PlutusData::Integer(num_bigint::BigInt::from(0i64));
         let w = ScriptWitness {
             version: PlutusVersion::V2,
-            script_bytes: vec![0x01, 0x02, 0x03],
+            script_bytes: Some(vec![0x01, 0x02, 0x03]),
             datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1_000_000,
                 steps: 500_000_000,
             },
+            purpose: Purpose::Spend,
             redeemer_index: 0,
         };
         let hash = compute_script_data_hash_offline(&[w], &test_cost_models()).unwrap();
@@ -2541,13 +2670,14 @@ mod tests {
         let redeemer = PlutusData::Constr(0, vec![]);
         let w = ScriptWitness {
             version: PlutusVersion::V1,
-            script_bytes: vec![0xde, 0xad],
+            script_bytes: Some(vec![0xde, 0xad]),
             datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 100,
                 steps: 200,
             },
+            purpose: Purpose::Spend,
             redeemer_index: 0,
         };
         let h1 = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
@@ -2569,13 +2699,14 @@ mod tests {
         let redeemer = PlutusData::Integer(num_bigint::BigInt::from(1i64));
         let mk = |v, i| ScriptWitness {
             version: v,
-            script_bytes: vec![0xaa, 0xbb],
+            script_bytes: Some(vec![0xaa, 0xbb]),
             datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1234,
                 steps: 5678,
             },
+            purpose: Purpose::Spend,
             redeemer_index: i,
         };
         let witnesses = vec![mk(PlutusVersion::V3, 0), mk(PlutusVersion::V2, 1)];
@@ -2591,7 +2722,7 @@ mod tests {
         // Rebuild the preimage the ledger would hash: extract key 4 and key 5
         // values straight out of the witness-set CBOR the CLI emits, then append
         // the language views, and confirm the hash matches.
-        let ws_cbor = build_plutus_witness_set_cbor(&witnesses);
+        let ws_cbor = build_plutus_witness_set_cbor(&witnesses, &[]);
         let entries = super::super::min_fee::entries(&ws_cbor).expect("witness set must parse");
         let mut redeemers_from_ws = None;
         let mut datums_from_ws = None;
@@ -2639,7 +2770,7 @@ mod tests {
 
     #[test]
     fn test_build_plutus_witness_set_empty() {
-        let cbor = build_plutus_witness_set_cbor(&[]);
+        let cbor = build_plutus_witness_set_cbor(&[], &[]);
         // Must be empty CBOR map: 0xa0
         assert_eq!(cbor, vec![0xa0]);
     }
@@ -2650,16 +2781,17 @@ mod tests {
         let redeemer = PlutusData::Integer(num_bigint::BigInt::from(0i64));
         let w = ScriptWitness {
             version: PlutusVersion::V2,
-            script_bytes: vec![0x01],
+            script_bytes: Some(vec![0x01]),
             datum_cbor: Some(dugite_serialization::encode_plutus_data(&datum)),
             redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1000,
                 steps: 2000,
             },
+            purpose: Purpose::Spend,
             redeemer_index: 0,
         };
-        let cbor = build_plutus_witness_set_cbor(&[w]);
+        let cbor = build_plutus_witness_set_cbor(&[w], &[]);
 
         // Must be a valid CBOR map with at least key 4 (datums), 5 (redeemers), 6 (v2 scripts)
         let mut dec = minicbor::Decoder::new(&cbor);
