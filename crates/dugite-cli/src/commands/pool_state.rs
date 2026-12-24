@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use anyhow::{anyhow, bail, Result};
 use minicbor::Decoder;
 
+use super::gov_state::account_json;
 use super::ledger_json::{
     account, fields, hash, list, map, nullable, number, object, or_null, set, string,
     unit_interval, Credential,
@@ -43,7 +44,9 @@ pub(super) fn pool_state(d: &mut Decoder<'_>) -> Result<Json> {
 /// The credential of each pool's reward account, by the parameters in force.
 pub(super) fn reward_accounts(d: &mut Decoder<'_>) -> Result<BTreeMap<String, Credential>> {
     let pools = read(d)?.current.into_iter();
-    Ok(pools.map(|(pool, params)| (pool, params.account)).collect())
+    Ok(pools
+        .map(|(pool, params)| (pool, params.account.1))
+        .collect())
 }
 
 struct PoolState {
@@ -63,12 +66,14 @@ fn read(d: &mut Decoder<'_>) -> Result<PoolState> {
     })
 }
 
-struct Params {
+pub(super) struct Params {
+    pool: String,
     vrf: String,
     pledge: u64,
     cost: u64,
     margin: Json,
-    account: Credential,
+    /// The reward account: whether it is mainnet's, and its credential.
+    account: (bool, Credential),
     owners: Vec<String>,
     relays: Vec<Json>,
     metadata: Json,
@@ -82,7 +87,7 @@ impl Params {
             ("spsPledge", number(self.pledge)),
             ("spsCost", number(self.cost)),
             ("spsMargin", self.margin),
-            ("spsAccountId", self.account.json()),
+            ("spsAccountId", self.account.1.json()),
             (
                 "spsOwners",
                 Json::Array(self.owners.into_iter().map(Json::String).collect()),
@@ -94,28 +99,40 @@ impl Params {
             ("spsBlsKey", Json::Null),
         ])
     }
+
+    /// `StakePoolParams`. There is no BLS key before Dijkstra.
+    pub(super) fn params_json(self) -> Json {
+        object([
+            ("poolId", string(self.pool)),
+            ("vrf", string(self.vrf)),
+            ("blsKey", Json::Null),
+            ("pledge", number(self.pledge)),
+            ("cost", number(self.cost)),
+            ("margin", self.margin),
+            ("accountAddress", account_json(&self.account)),
+            (
+                "owners",
+                Json::Array(self.owners.into_iter().map(Json::String).collect()),
+            ),
+            ("relays", Json::Array(self.relays)),
+            ("metadata", self.metadata),
+        ])
+    }
 }
 
-fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
+pub(super) fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
     fields(d, 9, "pool parameters")?;
-    hash::<28>(d)?; // the pool, again
+    let pool = hash::<28>(d)?;
     let vrf = hash::<32>(d)?;
     let (pledge, cost) = (d.u64()?, d.u64()?);
     let margin = unit_interval(d)?;
-    let (_, account) = account(d)?;
+    let account = account(d)?;
     let mut owners = set(d, hash::<28>)?;
     owners.sort();
     let relays = list(d, relay)?;
-    let metadata = nullable(d, |d| {
-        fields(d, 2, "pool metadata")?;
-        // The hash is any bytes in the ledger.
-        let url = string(d.str()?);
-        Ok(object([
-            ("url", url),
-            ("hash", string(hex::encode(d.bytes()?))),
-        ]))
-    })?;
+    let metadata = nullable(d, metadata)?;
     Ok(Params {
+        pool,
         vrf,
         pledge,
         cost,
@@ -127,7 +144,15 @@ fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
     })
 }
 
-fn relay(d: &mut Decoder<'_>) -> Result<Json> {
+pub(super) fn metadata(d: &mut Decoder<'_>) -> Result<Json> {
+    fields(d, 2, "pool metadata")?;
+    let url = string(d.str()?);
+    // The hash is any bytes in the ledger.
+    let hash = string(hex::encode(d.bytes()?));
+    Ok(object([("url", url), ("hash", hash)]))
+}
+
+pub(super) fn relay(d: &mut Decoder<'_>) -> Result<Json> {
     let port = |d: &mut Decoder<'_>| -> Result<Json> {
         Ok(or_null(nullable(d, |d| Ok(d.u16()?))?.map(number)))
     };

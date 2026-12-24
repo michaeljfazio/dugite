@@ -9,6 +9,7 @@ use minicbor::data::Type;
 use minicbor::Decoder;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 
 use super::friendly::json_string;
 use super::tx_metadata::{parse_json, Json};
@@ -28,11 +29,40 @@ pub(super) fn number(n: impl std::fmt::Display) -> Json {
 /// The value as cardano-cli prints it (aeson-pretty, `Cardano.CLI.Json.Encode`).
 pub(super) fn pretty(value: &Json) -> String {
     let mut out = String::new();
-    write(value, 0, &mut out);
+    write(value, 0, &mut out, &mut |_| Ok(())).expect("no output to fail");
     out
 }
 
-fn write(value: &Json, indent: usize, out: &mut String) {
+/// Takes the finished part out of the text that a writer has made so far.
+pub(super) type Drain<'a> = dyn FnMut(&mut String) -> io::Result<()> + 'a;
+
+/// Write the text that `text` makes while it is being made. The state of mainnet gives several GB.
+pub(super) fn stream(
+    to: &mut dyn Write,
+    text: impl FnOnce(&mut String, &mut Drain<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    const CHUNK: usize = 1 << 16;
+    let mut out = String::new();
+    text(&mut out, &mut |out: &mut String| {
+        if out.len() >= CHUNK {
+            // The YAML writer looks at the line that it is in.
+            let line = out.rfind('\n').unwrap_or(0);
+            to.write_all(&out.as_bytes()[..line])?;
+            out.drain(..line);
+        }
+        Ok(())
+    })?;
+    to.write_all(out.as_bytes())?;
+    to.flush()
+}
+
+/// Append `value` to `out`, see [`pretty`].
+pub(super) fn write(
+    value: &Json,
+    indent: usize,
+    out: &mut String,
+    drain: &mut Drain<'_>,
+) -> io::Result<()> {
     let line = |out: &mut String, first: bool, indent: usize| {
         out.push_str(if first { "\n" } else { ",\n" });
         out.push_str(&" ".repeat(indent));
@@ -53,7 +83,8 @@ fn write(value: &Json, indent: usize, out: &mut String) {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 line(out, i == 0, indent + 4);
-                write(item, indent + 4, out);
+                write(item, indent + 4, out, drain)?;
+                drain(out)?;
             }
             end(out, items.is_empty(), ']');
         }
@@ -63,11 +94,13 @@ fn write(value: &Json, indent: usize, out: &mut String) {
                 line(out, i == 0, indent + 4);
                 out.push_str(&json_string(name));
                 out.push_str(": ");
-                write(value, indent + 4, out);
+                write(value, indent + 4, out, drain)?;
+                drain(out)?;
             }
             end(out, fields.is_empty(), '}');
         }
     }
+    Ok(())
 }
 
 /// aeson-pretty (`NumberFormat` `Generic`) writes an integer beyond 10^19 with an exponent, and all

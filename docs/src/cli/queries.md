@@ -9,7 +9,7 @@ at the last block that the node cannot roll back; `--volatile-tip` names the def
 `protocol-parameters`, `tx-mempool` and `non-myopic-member-rewards` do not have these options.
 
 The queries that print JSON print YAML with `--output-yaml`, and `--out-file` writes the output to a
-file. Exceptions: `slot-number`, `treasury`, `era-history`, `ledger-state` and `non-myopic-member-rewards`
+file. Exceptions: `slot-number`, `treasury`, `era-history` and `non-myopic-member-rewards`
 have no YAML.
 
 A text from the chain can hold control characters. They are escaped in every format, so they cannot
@@ -646,9 +646,14 @@ delegators who together hold nothing; `cardano-cli` prints an empty schedule for
 
 ## Ledger State (Debug)
 
-Dump the raw ledger state (debug endpoint):
+Show the whole ledger state, as `cardano-cli` prints it: accounts, pools, DReps, governance, the
+stake snapshots and the pending rewards. On mainnet the output is very large.
 
 ```bash
+# JSON (default)
+dugite-cli query ledger-state --socket-path ./node.sock --testnet-magic 2
+
+# The state as the node encodes it
 dugite-cli query ledger-state \
   --socket-path ./node.sock \
   --testnet-magic 2 \
@@ -658,8 +663,20 @@ dugite-cli query ledger-state \
 
 | Flag | Description |
 |------|-------------|
-| `--output-text` | The CBOR of the node's `NewEpochState`, as `cardano-cli` writes it. Without it, the whole reply, in hex on stdout |
+| `--output-json` | JSON, as `cardano-cli` prints it (default) |
+| `--output-yaml` | The same as YAML |
+| `--output-text` | The CBOR of the node's `NewEpochState`, as `cardano-cli` writes it |
 | `--out-file` | Optional output file. Default is stdout |
+
+`utxo` is always empty, and `possibleRewardUpdate` is `null` while the node still calculates the
+rewards. The output is very large on mainnet, and the command holds the whole state in memory.
+
+A likelihood in `likelihoodsNM` is the nearest number to the exact value on every platform.
+`cardano-cli` takes it from the C library that it is built with, which can give the next number up or
+down: then the last digit differs, and two builds of `cardano-cli` can differ from each other too.
+
+A state that the command cannot read is an error that names the field; `cardano-cli` prints
+an annotated CBOR dump and succeeds.
 
 ## Protocol State (Debug)
 
