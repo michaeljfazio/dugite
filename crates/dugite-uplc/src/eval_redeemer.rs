@@ -1465,7 +1465,9 @@ mod tests {
     /// waits for it, and can wait for it to be free without taking it.
     #[test]
     fn a_reservation_never_waits_and_fails_while_another_thread_has_the_permit() {
-        use crate::big_decode::{holds, try_reserve, wait_until_free, BIG_DECODE_NODES};
+        use crate::big_decode::{
+            holds, try_reserve, wait_until_free, wait_until_free_for, BIG_DECODE_NODES,
+        };
         use std::sync::mpsc;
         use std::time::Duration;
         let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
@@ -1487,7 +1489,10 @@ mod tests {
         let (freed, seen_free) = mpsc::channel();
         let other = std::thread::spawn(move || {
             tried.send(try_reserve().is_some()).unwrap();
+            assert!(!wait_until_free_for(Duration::from_millis(10)), "taken");
             wait_until_free();
+            // Another test may take it again in between.
+            while !wait_until_free_for(Duration::MAX) {}
             freed.send(()).unwrap();
             let again = try_reserve();
             again.is_some()

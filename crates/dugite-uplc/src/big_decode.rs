@@ -173,6 +173,15 @@ pub fn wait_until_free() {
     }
 }
 
+/// [`wait_until_free`] for `limit` at most. Whether the permit was free by then.
+pub fn wait_until_free_for(limit: std::time::Duration) -> bool {
+    let permit = PERMIT.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_permit, waited) = GIVEN_BACK
+        .wait_timeout_while(permit, limit, |permit| permit.taken || permit.waiting > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    !waited.timed_out()
+}
+
 /// Whether this thread has the permit. A thread that has it must not wait for work it hands
 /// to a thread pool: the pool's workers may all be waiting for the permit.
 pub fn held_by_this_thread() -> bool {
