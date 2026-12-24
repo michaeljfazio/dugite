@@ -1972,25 +1972,32 @@ impl LedgerState {
             .genesis_delegates
             .clone();
 
-        // ── Parts that are left out ──────────────────────────────────────
+        // ── Instantaneous rewards ────────────────────────────────────────
         //
-        // The era change takes the instantaneous rewards of a last Babbage epoch into Conway
-        // (`TranslateEra ConwayEra DState`, cardano-ledger 8af7a3a915), whose rules neither
-        // pay nor clear them. So a sound file can hold some.
+        // The fork takes those of the last Babbage epoch into Conway (`TranslateEra ConwayEra
+        // DState`, cardano-ledger 8af7a3a915), whose rules neither pay nor clear them.
         let dstate = &hs.new_epoch_state.cert_state.dstate;
-        let from_reserves = dstate.i_rewards_reserves.len();
-        let from_treasury = dstate.i_rewards_treasury.len();
-        let deltas = (dstate.delta_reserves, dstate.delta_treasury);
-        if from_reserves + from_treasury > 0 || deltas != (0, 0) {
-            warn!(
-                from_reserves,
-                from_treasury,
-                delta_reserves = deltas.0,
-                delta_treasury = deltas.1,
-                "The imported state holds instantaneous rewards from before Conway. No rule pays \
-                 them any more, so they are left out"
-            );
+        let pending_mir = |rewards: &HashMap<(u8, Hash28), u64>| -> HashMap<Hash32, i128> {
+            rewards
+                .iter()
+                .map(|((tag, hash), coin)| {
+                    (haskell_credential_to_hash32(*tag, hash), i128::from(*coin))
+                })
+                .collect()
+        };
+        let pending_mir_reserves = pending_mir(&dstate.i_rewards_reserves);
+        let pending_mir_treasury = pending_mir(&dstate.i_rewards_treasury);
+        // A transfer takes from one delta what it adds to the other (`Shelley/Rules/Deleg.hs`
+        // L407-417). `mir_pot_deltas` is the way back.
+        let to_treasury = i128::from(dstate.delta_treasury);
+        if i128::from(dstate.delta_reserves) != -to_treasury {
+            return Err(format!(
+                "InstantaneousRewards: deltaReserves {} and deltaTreasury {} do not add up to zero",
+                dstate.delta_reserves, dstate.delta_treasury
+            ));
         }
+
+        // ── Parts that are left out ──────────────────────────────────────
         let entries = hs.new_epoch_state.skipped_utxo_entries;
         if entries > 0 {
             warn!(
@@ -2401,10 +2408,10 @@ impl LedgerState {
                 pointer_map: HashMap::new(), // Conway era: pointers excluded
                 stake_distribution: StakeDistributionState { stake_map },
                 script_stake_credentials,
-                pending_mir_reserves: HashMap::new(),
-                pending_mir_treasury: HashMap::new(),
-                pending_mir_delta_reserves: 0,
-                pending_mir_delta_treasury: 0,
+                pending_mir_reserves,
+                pending_mir_treasury,
+                pending_mir_delta_reserves: to_treasury.max(0),
+                pending_mir_delta_treasury: (-to_treasury).max(0),
             },
             gov: GovSubState {
                 governance: Arc::new(gov),

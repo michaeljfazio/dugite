@@ -41,7 +41,8 @@ meaningful relative to its era:
     translation; our fork dumps them in a shape of their own. With an oracle that
     does not, ask for the range it covers (`--from-epoch 208` on mainnet).
   * `conwayGov` is null before Conway.
-  * `instantaneousRewards` is Shelley-Babbage only (always empty in Conway+).
+  * `instantaneousRewards` moves in Shelley-Babbage only. Conway keeps what the
+    last Babbage epoch left pending, so there it is empty on most chains.
   * `epochNonce` is null for Byron and for the neutral nonce.
 
 A field expected in its era and MISSING on one side is a hard failure, not a

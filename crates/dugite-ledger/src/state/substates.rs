@@ -126,7 +126,8 @@ pub struct CertSubState {
     /// `InstantaneousRewards`).  Accumulated by MIR-cert apply during
     /// LEDGER STS and drained at the next epoch boundary by `applyMIR`;
     /// never credited directly to `reward_accounts` while a tx is
-    /// processing.  Pre-Conway only; Conway removes MIR certs entirely.
+    /// processing.  Conway has no MIR certs and no rule that pays or clears
+    /// this: what the last Babbage epoch left stays here (#2233).
     pub pending_mir_reserves: HashMap<Hash32, i128>,
     /// Pending MIR per-credential reward deltas sourced from the treasury
     /// pot (Haskell `dsIRewards . irwdSrcTreasury`).
@@ -142,6 +143,14 @@ pub struct CertSubState {
 }
 
 impl CertSubState {
+    /// `(deltaReserves, deltaTreasury)` as cardano-ledger holds them: what each pot gains, so
+    /// they add up to zero (`Shelley/Rules/Deleg.hs` L407-417, 8af7a3a915). The two fields
+    /// here are the amounts by direction instead.
+    pub fn mir_pot_deltas(&self) -> (i128, i128) {
+        let to_treasury = self.pending_mir_delta_reserves - self.pending_mir_delta_treasury;
+        (-to_treasury, to_treasury)
+    }
+
     /// Registered stake credentials that hold no `stake_key_deposits` entry.
     ///
     /// Haskell keeps the deposit INSIDE the account entry

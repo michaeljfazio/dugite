@@ -1105,6 +1105,24 @@ fn credential_key(hash: &dugite_primitives::hash::Hash32) -> String {
     format!("{kind}-{}", hex::encode(&bytes[..28]))
 }
 
+/// `InstantaneousRewards` as cardano-ledger's `ToJSON` renders it (`State/CertState.hs`
+/// L147-158, 8af7a3a915).
+fn instantaneous_rewards_json(certs: &dugite_ledger::state::CertSubState) -> serde_json::Value {
+    let rewards = |pending: &std::collections::HashMap<dugite_primitives::hash::Hash32, i128>| {
+        pending
+            .iter()
+            .map(|(credential, coin)| (credential_key(credential), *coin))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (delta_reserves, delta_treasury) = certs.mir_pot_deltas();
+    serde_json::json!({
+        "iRReserves": rewards(&certs.pending_mir_reserves),
+        "iRTreasury": rewards(&certs.pending_mir_treasury),
+        "deltaReserves": delta_reserves,
+        "deltaTreasury": delta_treasury,
+    })
+}
+
 /// The same credential in a VALUE position, where cardano-ledger emits an
 /// object rather than the prefixed text form: `{"keyHash": "<56 hex>"}` /
 /// `{"scriptHash": "<56 hex>"}` (`Credential.hs`, the `ToJSON` instance as
@@ -2371,8 +2389,8 @@ fn build_epoch_snapshot(
         }
     };
 
-    // `instantaneousRewards` — the PENDING MIR transfers, which the boundary
-    // applies and clears.
+    // `instantaneousRewards` — the PENDING MIR transfers, which a boundary
+    // before Conway applies and clears, and which Conway keeps for good.
     //
     // Left as a deliberate gap until now, on the argument that both sides dump
     // at the first block of the new epoch, so the interesting PHASE contains no
@@ -2387,22 +2405,7 @@ fn build_epoch_snapshot(
     // `InstantaneousRewards`. Verified against real oracle output rather than
     // assumed: a first cut emitted `reserves`/`treasury`, which pairs with
     // nothing and would have turned one gap into four while looking like a fix.
-    let instantaneous_rewards = serde_json::json!({
-        "iRReserves": ledger
-            .certs
-            .pending_mir_reserves
-            .iter()
-            .map(|(k, v)| (hex::encode(k.as_bytes()), *v))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-        "iRTreasury": ledger
-            .certs
-            .pending_mir_treasury
-            .iter()
-            .map(|(k, v)| (hex::encode(k.as_bytes()), *v))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-        "deltaReserves": ledger.certs.pending_mir_delta_reserves,
-        "deltaTreasury": ledger.certs.pending_mir_delta_treasury,
-    });
+    let instantaneous_rewards = instantaneous_rewards_json(&ledger.certs);
 
     // Byron's own shape, paired against the oracle's Byron dump.
     //
@@ -3095,11 +3098,37 @@ mod no_effect_option_tests {
 mod conway_gov_shape_tests {
     use super::{
         committee_json, constitution_json, credential_key, gov_action_id_json,
-        pulsing_snapshot_json, ratify_state_json, vstate_json,
+        instantaneous_rewards_json, pulsing_snapshot_json, ratify_state_json, vstate_json,
     };
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::EpochNo;
     use dugite_primitives::transaction::{Anchor, Constitution, GovActionId, Rational};
+
+    /// A transfer counts for one pot and against the other; the ledger holds the two
+    /// directions apart.
+    #[test]
+    fn instantaneous_rewards_are_dumped_as_cardano_ledger_shows_them() {
+        let mut key = [0x11; 32];
+        key[28..].fill(0);
+        let mut script = [0x22; 32];
+        script[28..].copy_from_slice(&[1, 0, 0, 0]);
+        let mut ls = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        ls.certs.pending_mir_reserves = [(Hash32::from_bytes(key), 5)].into();
+        ls.certs.pending_mir_treasury = [(Hash32::from_bytes(script), 7)].into();
+        ls.certs.pending_mir_delta_reserves = 30;
+        ls.certs.pending_mir_delta_treasury = 10;
+        assert_eq!(
+            instantaneous_rewards_json(&ls.certs),
+            serde_json::json!({
+                "iRReserves": { (format!("keyHash-{}", "11".repeat(28))): 5 },
+                "iRTreasury": { (format!("scriptHash-{}", "22".repeat(28))): 7 },
+                "deltaReserves": -20,
+                "deltaTreasury": 20,
+            })
+        );
+    }
 
     /// Byte 28 is the credential-kind discriminator, and BOTH arms matter.
     /// preprod only ever exercised `scriptHash`; mainnet's committee is

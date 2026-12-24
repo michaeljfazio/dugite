@@ -699,11 +699,13 @@ fn pool_params_snapshot(
 /// What `DebugEpochState`/`DebugNewEpochState` report that no other query
 /// does: `DState.dsAccounts`, `PState.psStakePools`/`psVRFKeyHashes`/
 /// `psFutureStakePoolParams`, `utxosInstantStake`, `utxosDeposited`,
-/// `utxosFees`, `utxosDonation` and `vsNumDormantEpochs`.
+/// `utxosFees`, `utxosDonation`, `vsNumDormantEpochs` and `dsIRewards`.
 pub(crate) fn build_ledger_state_detail(
     ls: &dugite_ledger::LedgerState,
 ) -> crate::node::n2c_query::LedgerStateDetail {
-    use crate::node::n2c_query::{LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail};
+    use crate::node::n2c_query::{
+        InstantaneousRewardsSnapshot, LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail,
+    };
     use dugite_primitives::transaction::DRep;
     use std::collections::HashMap;
 
@@ -763,6 +765,21 @@ pub(crate) fn build_ledger_state_detail(
         .map(|p| p.procedure.deposit.0)
         .sum();
 
+    let pending_mir = |rewards: &HashMap<dugite_primitives::hash::Hash32, i128>| {
+        let entry = |(cred, coin): (&dugite_primitives::hash::Hash32, &i128)| {
+            let (credential_type, credential_hash) = typed_hash32_to_credential(cred);
+            (credential_type, credential_hash, *coin)
+        };
+        rewards.iter().map(entry).collect()
+    };
+    let (delta_reserves, delta_treasury) = ls.certs.mir_pot_deltas();
+    let instantaneous_rewards = InstantaneousRewardsSnapshot {
+        reserves: pending_mir(&ls.certs.pending_mir_reserves),
+        treasury: pending_mir(&ls.certs.pending_mir_treasury),
+        delta_reserves,
+        delta_treasury,
+    };
+
     LedgerStateDetail {
         accounts,
         stake_pools,
@@ -799,6 +816,7 @@ pub(crate) fn build_ledger_state_detail(
         fees: ls.utxo.epoch_fees.0,
         donation: ls.utxo.pending_donations.0,
         num_dormant_epochs: ls.gov.governance.num_dormant_epochs,
+        instantaneous_rewards,
     }
 }
 
@@ -2713,6 +2731,23 @@ mod tests {
             reply(&LedgerState::new(ProtocolParameters::mainnet_defaults())),
             vec![]
         );
+    }
+
+    /// `dsIRewards` in the answer: the credentials with their kinds, and each delta as what
+    /// that pot gains.
+    #[test]
+    fn the_ledger_state_detail_has_the_pending_mir() {
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let key = Credential::VerificationKey(Hash28::from_bytes([1; 28]));
+        let script = Credential::Script(Hash28::from_bytes([2; 28]));
+        ls.certs.pending_mir_reserves = [(key.to_typed_hash32(), 5)].into();
+        ls.certs.pending_mir_treasury = [(script.to_typed_hash32(), 7)].into();
+        ls.certs.pending_mir_delta_reserves = 30;
+        ls.certs.pending_mir_delta_treasury = 10;
+        let pending = super::build_ledger_state_detail(&ls).instantaneous_rewards;
+        assert_eq!(pending.reserves, [(0, [1; 28], 5)]);
+        assert_eq!(pending.treasury, [(1, [2; 28], 7)]);
+        assert_eq!((pending.delta_reserves, pending.delta_treasury), (-20, 20));
     }
 
     fn committee_ledger_with_member(cold: &Credential) -> LedgerState {

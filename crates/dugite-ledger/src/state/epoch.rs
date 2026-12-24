@@ -3,6 +3,7 @@ use super::governance::{
     ratify_at_boundary, update_dormant_epochs, update_drep_activity,
 };
 use super::{LedgerState, StakeSnapshot};
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::value::Lovelace;
@@ -308,9 +309,10 @@ impl LedgerState {
         // visible to the mark snapshot built by SNAP below — otherwise this
         // boundary's MIR is excluded from go.pool_stake (the sigmaA denominator)
         // and every reward under-scales.  Mirrors the live shelley.rs fix
-        // 8c868271c9.  Pre-Conway only — Conway produces no MIR certs so the
-        // pending maps are empty and this is a no-op.  See issue #631.
-        super::certificates::apply_pending_mir(&mut self.certs, &mut self.epochs);
+        // 8c868271c9.  Conway has no MIR rule and leaves what is pending alone (#2233).
+        if self.era < Era::Conway {
+            super::certificates::apply_pending_mir(&mut self.certs, &mut self.epochs);
+        }
 
         // Step 2b: SNAP — rotate snapshots, capture fees, update bprev.
         //

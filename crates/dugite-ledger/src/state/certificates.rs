@@ -40,10 +40,10 @@ pub(crate) fn is_conway_only_certificate(cert: &Certificate) -> bool {
 /// accounts and pots per Haskell `Cardano.Ledger.Shelley.Rules.Mir.mirTransition`
 /// (`eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Mir.hs`).
 ///
-/// Called at every epoch boundary AFTER SNAP/POOLREAP and BEFORE NEWPP
-/// (matching the Haskell EPOCH STS sequence).  In Conway+ MIR certs
-/// are no longer reachable, so the pending maps stay empty and the
-/// function is a no-op.
+/// Called at the epoch boundaries of Shelley to Babbage, after the reward
+/// update and BEFORE EPOCH (SNAP, POOLREAP, UPEC), as Shelley's NEWEPOCH
+/// does.  Conway and later have no MIR rule and must not call it: they keep
+/// what the last Babbage epoch left pending (#2233).
 ///
 /// Per Haskell (issue #803 — cardano-ledger-oracle-verified, see
 /// `.claude/agent-memory/cardano-ledger-oracle/mir-pot-transfer-semantics.md`):
