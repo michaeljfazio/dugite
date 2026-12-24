@@ -562,4 +562,12 @@ zoo_expect_failure() {
     return 1
 }
 
+# ---- Who refused? ----
+# Whether a failed `dugite-cli transaction submit` that printed $1 got as far as the node. A
+# file that dugite-cli itself refuses never reaches the socket, and says nothing about the node.
+# The node answers with a refusal, or closes the connection on bytes it cannot decode.
+zoo_node_refused() {
+    grep -qE '^Error: (LocalTxSubmission: transaction rejected|mux: (bearer closed|channel closed|bearer: connection reset)$)' <<<"$1"
+}
+
 ZOO_COMMON_LOADED=1
