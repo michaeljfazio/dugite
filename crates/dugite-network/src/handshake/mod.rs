@@ -91,6 +91,14 @@ const MSG_QUERY_REPLY: u64 = 3;
 /// of its own, there or here; this one bounds the work it can cost us.
 const MAX_HANDSHAKE_MESSAGE: usize = 4 * 1440;
 
+/// How deep a handshake message may nest: as deep as its bytes allow, so without a bound of
+/// its own, as in Haskell. A peer proposes all its versions, and `decodeVersions` reads each
+/// with `decodeTerm` and leaves out those it does not know (ouroboros-network 2.1.1.0
+/// `Protocol/Handshake/Codec.hs` L230-234): what is in the data of such a version must not
+/// end the connection. [`term`] reads it on a stack that grows on the heap, unlike the
+/// decoders behind [`crate::codec::MAX_CBOR_DEPTH`].
+pub(crate) const MAX_HANDSHAKE_DEPTH: usize = MAX_HANDSHAKE_MESSAGE;
+
 /// The peer's handshake message, within the limits `Codec.hs` sets on it.
 async fn receive_message(channel: &mut MuxChannel) -> Result<Vec<u8>, HandshakeError> {
     tokio::time::timeout(
@@ -1593,9 +1601,8 @@ mod tests {
     #[tokio::test]
     async fn the_deepest_and_the_largest_terms_are_refused_in_full() {
         const BYTES: usize = MAX_HANDSHAKE_MESSAGE - 4;
-        // Inside the message's list and map.
-        const DEPTH: usize = crate::codec::MAX_CBOR_DEPTH - 2;
-        let deep = [&[0x82, 0x00, 0xa1, 0x0e][..], &[0xd7; DEPTH], &[0xf6]].concat();
+        const DEPTH: usize = BYTES - 1;
+        let deep = longest_proposal(|_| [&[0xd7; DEPTH][..], &[0xf6]].concat());
         let deep_text = format!(
             "{}TTagged 23 TNull{}",
             "TTagged 23 (".repeat(DEPTH - 1),
@@ -1628,18 +1635,12 @@ mod tests {
         }
     }
 
-    /// One level deeper there is no answer, nor to a term without an end. The mux channel
-    /// knows neither for a message, and the handshake runs into its time limit.
+    /// A term without an end gets no answer. The mux channel waits for the rest, and the
+    /// handshake runs into its time limit.
     #[tokio::test(start_paused = true)]
-    async fn a_term_that_is_too_deep_or_has_no_end_gets_no_answer() {
-        let too_deep = [
-            &[0x82, 0x00, 0xa1, 0x0e][..],
-            &[0xd7; crate::codec::MAX_CBOR_DEPTH - 1],
-            &[0xf6],
-        ]
-        .concat();
+    async fn a_term_without_an_end_gets_no_answer() {
         let endless = |head| longest_proposal(|n| vec![head; n]);
-        for msg in [too_deep, endless(0xd7), endless(0x81), endless(0x9f)] {
+        for msg in [endless(0xd7), endless(0x81), endless(0x9f)] {
             let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
             peer.send(msg.into()).await.unwrap();
             let ours = N2NVersionData::new(42, false, false);
@@ -1730,6 +1731,71 @@ mod tests {
         assert!(result.is_err() && secs == 0, "{result:?} after {secs} s");
         let (result, secs) = answer_to(&[&unfinished[..5760]]).await;
         assert!(result.is_err() && secs == 10, "{result:?} after {secs} s");
+    }
+
+    /// `MsgProposeVersions` with our version 14 and before it a version 1 with `data`.
+    fn proposal_with(data: &[u8]) -> Vec<u8> {
+        let ours = encode_propose_versions_n2n(&[14], &N2NVersionData::new(2, false, false));
+        assert_eq!(ours[..3], [0x82, 0x00, 0xa1]);
+        [&[0x82, 0x00, 0xa2, 0x01][..], data, &ours[3..]].concat()
+    }
+
+    /// `decodeVersions` leaves out a version it does not know, whatever its data is.
+    #[tokio::test(start_paused = true)]
+    async fn the_data_of_an_unknown_version_may_be_any_cbor() {
+        let deep = |byte: u8| [vec![byte; 5000], vec![0x00]].concat();
+        for data in [
+            vec![0x5f, 0x41, 0x00, 0x41, 0x01, 0xff],
+            vec![0x7f, 0x61, 0x61, 0xff],
+            vec![0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            vec![0xf9, 0x3c, 0x00],
+            deep(0x81),
+            deep(0xc1),
+        ] {
+            let proposal = proposal_with(&data);
+            for chunks in [vec![&proposal[..]], proposal.chunks(3).take(8).collect()] {
+                // The test channel holds eight chunks: the last one has the rest.
+                let sent: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+                let mut chunks = chunks;
+                if sent < proposal.len() {
+                    chunks.pop();
+                    chunks.push(&proposal[21..]);
+                }
+                let (result, secs) = answer_to(&chunks).await;
+                assert_eq!(result.unwrap().version, 14, "{:02x?}", &data[..3]);
+                assert_eq!(secs, 0);
+            }
+        }
+    }
+
+    /// 5760 levels, more than fit into a message with the rest of it, on a small stack: the walk
+    /// to the end of the message uses none for a level, and the decoders of the versions let
+    /// it grow on the heap.
+    #[test]
+    fn the_deepest_handshake_message_needs_no_large_stack() {
+        let check = || {
+            for byte in [0x81, 0x9f, 0xc1] {
+                let mut data = vec![byte; MAX_HANDSHAKE_DEPTH];
+                data.push(0x00);
+                if byte == 0x9f {
+                    data.extend(vec![0xff; MAX_HANDSHAKE_DEPTH]);
+                }
+                let mut walk = crate::codec::CborBoundary::with_max_depth(MAX_HANDSHAKE_DEPTH);
+                assert_eq!(walk.find_end(&data), Some(data.len()), "{byte:02x}");
+                let proposal = proposal_with(&data);
+                assert!(decode_propose_versions_n2n(&proposal).is_ok(), "{byte:02x}");
+                // The same as data of a version we know, which the refusal quotes.
+                let known = [&[0x82, 0x00, 0xa1, 0x0e][..], &data].concat();
+                let refused = decode_propose_versions_n2n(&known).unwrap();
+                assert!(refused[&14].is_err(), "{byte:02x}");
+                assert!(decode_propose_versions_n2c(&proposal).is_ok(), "{byte:02x}");
+                let mut reply = proposal;
+                reply[1] = MSG_QUERY_REPLY as u8;
+                assert!(decode_query_reply_n2n(&reply).is_ok(), "{byte:02x}");
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(128 * 1024);
+        thread.spawn(check).unwrap().join().unwrap();
     }
 
     /// The length a version map claims costs nothing (security audit 2026-05-19,

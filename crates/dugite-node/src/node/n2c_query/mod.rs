@@ -490,25 +490,39 @@ impl QueryHandler {
     /// is not a definite array, or whose tag is not a `Word8`, is a decoding failure and
     /// ends the mini-protocol; it is not answered as query 999. A failed inner query is a
     /// failure of the whole query, not a successful reply wrapping an error.
+    ///
+    /// A `GetCBOR` in a `GetCBOR` is taken off here, up to [`MAX_GET_CBOR_LEVELS`].
     fn handle_get_cbor(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
         debug!("Query: GetCBOR");
-        match decoder.array() {
-            Ok(Some(len)) if len >= 1 => {}
-            Ok(Some(_)) => return QueryResult::Error("GetCBOR: empty inner query array".into()),
-            Ok(None) => {
-                return QueryResult::Error(
-                    "GetCBOR: indefinite-length inner query (decodeListLen needs a definite one)"
-                        .into(),
-                )
+        let mut levels = 1;
+        let inner_tag = loop {
+            match decoder.array() {
+                Ok(Some(len)) if len >= 1 => {}
+                Ok(Some(_)) => {
+                    return QueryResult::Error("GetCBOR: empty inner query array".into())
+                }
+                Ok(None) => {
+                    return QueryResult::Error(
+                        "GetCBOR: indefinite-length inner query (decodeListLen needs a definite \
+                         one)"
+                            .into(),
+                    )
+                }
+                Err(e) => {
+                    return QueryResult::Error(format!("GetCBOR: inner query is not an array: {e}"))
+                }
             }
-            Err(e) => {
-                return QueryResult::Error(format!("GetCBOR: inner query is not an array: {e}"))
-            }
-        }
-        let inner_tag = match decoder.u8() {
-            Ok(tag) => tag,
-            Err(e) => {
-                return QueryResult::Error(format!("GetCBOR: inner query tag is not a word8: {e}"))
+            match decoder.u8() {
+                Ok(9) if levels == MAX_GET_CBOR_LEVELS => {
+                    return QueryResult::Error(too_many_get_cbor())
+                }
+                Ok(9) => levels += 1,
+                Ok(tag) => break tag,
+                Err(e) => {
+                    return QueryResult::Error(format!(
+                        "GetCBOR: inner query tag is not a word8: {e}"
+                    ))
+                }
             }
         };
         // The result goes into a byte string with its length in front, so it is made whole.
@@ -522,7 +536,7 @@ impl QueryHandler {
                 }
             }
             // Wrapped as CBOR-in-CBOR (tag 24) by the encoder.
-            inner => QueryResult::WrappedCbor(Box::new(inner)),
+            inner => (0..levels).fold(inner, |inner, _| QueryResult::WrappedCbor(Box::new(inner))),
         }
     }
 
@@ -735,6 +749,17 @@ fn encode_result_value(result: &QueryResult) -> Vec<u8> {
     buf
 }
 
+/// How many `GetCBOR` a query may have one in another.
+///
+/// Not as in cardano-node, on purpose: `decodeShelleyQuery` calls itself for the inner query
+/// (`Shelley/Ledger/Query.hs` L846), without a bound. Each level costs one more copy of the
+/// whole reply. cardano-cli and dugite-cli never put one `GetCBOR` into another.
+const MAX_GET_CBOR_LEVELS: usize = 4;
+
+fn too_many_get_cbor() -> String {
+    format!("GetCBOR: more than {MAX_GET_CBOR_LEVELS} of them one in another are not answered")
+}
+
 /// Decode the body of a `QueryIfCurrent` for era `era_idx` the way that era's
 /// query decoder does, consuming it, without answering it.
 ///
@@ -754,7 +779,22 @@ fn validate_era_query(era_idx: u32, decoder: &mut minicbor::Decoder<'_>) -> Resu
             Err(e) => Err(format!("Byron query is not a word8: {e}")),
         };
     }
-    let conway = era_idx >= 6;
+    let mut get_cbor = 0;
+    while validate_shelley_query(era_idx >= 6, decoder)? {
+        get_cbor += 1;
+        if get_cbor > MAX_GET_CBOR_LEVELS {
+            return Err(too_many_get_cbor());
+        }
+    }
+    Ok(())
+}
+
+/// Decode a query of a Shelley-based era, of `GetCBOR` the head only: `true` if the query in
+/// it, of the same era, is next.
+fn validate_shelley_query(
+    conway: bool,
+    decoder: &mut minicbor::Decoder<'_>,
+) -> Result<bool, String> {
     let len = match decoder.array() {
         Ok(Some(len)) if len >= 1 => len,
         other => {
@@ -783,11 +823,10 @@ fn validate_era_query(era_idx: u32, decoder: &mut minicbor::Decoder<'_>) -> Resu
         ));
     }
     match tag {
-        // GetCBOR wraps another query of the same era.
-        9 => validate_era_query(era_idx, decoder),
+        9 => Ok(true),
         // GetLedgerPeerSnapshot takes a peer kind, 0 or 1.
         34 => match decoder.u8() {
-            Ok(0 | 1) => Ok(()),
+            Ok(0 | 1) => Ok(false),
             other => Err(format!("invalid peer kind {other:?}")),
         },
         _ => {
@@ -796,7 +835,7 @@ fn validate_era_query(era_idx: u32, decoder: &mut minicbor::Decoder<'_>) -> Resu
                     .skip()
                     .map_err(|e| format!("query argument is not CBOR: {e}"))?;
             }
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -1816,6 +1855,28 @@ mod tests {
         }
     }
 
+    /// Each `GetCBOR` is one more tag 24 around the result, up to the fourth.
+    #[test]
+    fn get_cbor_in_get_cbor_is_answered_up_to_a_bound() {
+        let handler = QueryHandler::new(11);
+        // What follows the outermost tag 9.
+        let ask = |levels: usize| {
+            let query = [[0x82, 0x09].repeat(levels - 1), vec![0x81, 0x01]].concat();
+            handler.handle_shelley_query(9, &mut minicbor::Decoder::new(&query))
+        };
+        let mut wrapped = vec![0x00]; // epoch 0
+        for levels in 1..=4 {
+            wrapped = [&[0xd8, 0x18, 0x40 | wrapped.len() as u8][..], &wrapped].concat();
+            assert_eq!(encode_result_value(&ask(levels)), wrapped, "{levels}");
+        }
+        for levels in [5, 1_000] {
+            match ask(levels) {
+                QueryResult::Error(reason) => assert!(reason.contains("more than 4"), "{reason}"),
+                other => panic!("{levels}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_query_handler_debug_new_epoch_state() {
         let mut handler = QueryHandler::new(11);
@@ -2247,6 +2308,10 @@ mod validate_era_query_tests {
             check(6, &[0x82, 0x09, 0x81, 0x01]).is_ok(),
             "GetCBOR [GetEpochNo]"
         );
+        let nested = |levels| [[0x82, 0x09].repeat(levels), vec![0x81, 0x01]].concat();
+        assert!(check(6, &nested(4)).is_ok());
+        let refused = check(6, &nested(5)).unwrap_err();
+        assert!(refused.contains("more than 4"), "{refused}");
         assert!(
             check(5, &[0x81, 0x17]).is_err(),
             "governance query before Conway"
