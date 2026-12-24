@@ -507,8 +507,9 @@ fields of their own. A script that hashes or decodes `cborHex` itself has to tak
 parts now; `dugite-cli transaction txid` gives the transaction id of either. Files that an earlier
 version built can still be signed.
 
-**Three things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
-without a `description`, and a `--mint` in which all quantities of a policy are or add up to 0.
+**Four things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
+without a `description`, a `--mint` in which all quantities of a policy are or add up to 0, and a
+`--mint` without the scripts of its policies. It can be given once, with all assets in one value.
 
 **`dugite-cli transaction view`, `transaction submit` and `debug transaction view` check the file**, as
 the other `transaction` commands do: it has to be a Conway transaction with a `type`. `submit` sent

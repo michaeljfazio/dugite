@@ -128,7 +128,6 @@ fn a_mint_of_nothing_is_refused() {
         let error = mint(nothing).unwrap_err();
         assert!(error.contains("adds up to 0"), "{nothing:?}: {error}");
     }
-    mint(&["41+0", "42+1"]).unwrap();
 }
 
 /// A transaction that an earlier version built, and that waits for its signatures.

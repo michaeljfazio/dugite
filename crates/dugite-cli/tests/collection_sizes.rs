@@ -23,28 +23,13 @@ fn a_collection_of_any_size_is_written_as_cardano_cli_writes_it() {
     let wrong: Vec<String> = cases
         .iter()
         .filter_map(|case| {
-            let mut ours = cbor_hex_of(dir.path(), case);
-            let mut theirs = case["cborHex"].as_str().unwrap().to_string();
-            // cardano-cli puts a minting script into the witnesses.
-            if case["body_only"] == true {
-                ours = ours.map(|tx| body(&tx));
-                theirs = body(&theirs);
-            }
+            let ours = cbor_hex_of(dir.path(), case);
+            let theirs = case["cborHex"].as_str().unwrap().to_string();
             (ours.as_ref() != Ok(&theirs))
                 .then(|| format!("{}: {ours:?}\n  not {theirs}", case["name"]))
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// The body of a transaction, its first element.
-fn body(tx: &str) -> String {
-    let tx = hex::decode(tx).unwrap();
-    let mut decoder = minicbor::Decoder::new(&tx);
-    assert_eq!(decoder.array().unwrap(), Some(4));
-    let start = decoder.position();
-    decoder.skip().unwrap();
-    hex::encode(&tx[start..decoder.position()])
 }
 
 /// The `cborHex` that dugite-cli writes for a case, or why it refused.

@@ -45,7 +45,7 @@ fn the_same_command_line_gives_the_same_transaction() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(refused, 39);
 
-    // cardano-cli's `--mint` has another form, and a minting script in the witnesses.
+    // Of these only the bodies are recorded.
     let mints = recorded["mint"].as_array().unwrap();
     assert_eq!(mints.len(), 5);
     for case in mints {
