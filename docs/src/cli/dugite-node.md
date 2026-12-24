@@ -152,7 +152,7 @@ dugite-node mithril-import [OPTIONS]
 |------|---------|-------------|
 | `--network-magic` | `764824073` | Network magic value |
 | `--database-path` | `db` | Path to the database directory |
-| `--temp-dir` | | Temporary directory for download and extraction (uses system temp if omitted) |
+| `--temp-dir` | system temp | Folder for the download and the unpacked files. Use one on the disk of the database: see [Disk Space Requirements](../running/mithril.md#disk-space-requirements) |
 | `--mithril-genesis-vkey` | | Override the Mithril genesis verification key (JSON hex-encoded Ed25519 verification key string), for private networks |
 | `--skip-certificate-verification` | `false` | Skip Mithril STM certificate chain verification (UNSAFE — testing only) |
 | `--allow-stale-pparams` | `false` | Continue the import even if the ancillary archive can't be downloaded, falling back to genesis-default protocol parameters at the imported tip. Not recommended for production |
@@ -179,7 +179,8 @@ dugite-node mithril-import [OPTIONS]
 ```bash
 dugite-node mithril-import \
   --network-magic 2 \
-  --database-path ./db-preview
+  --database-path ./db-preview \
+  --temp-dir ./mithril-tmp
 
 # Then start the node to sync from the snapshot to tip
 dugite-node run \

@@ -21,8 +21,12 @@ The import process:
 ```bash
 dugite-node mithril-import \
   --network-magic <magic> \
-  --database-path <path>
+  --database-path <path> \
+  --temp-dir <folder on the same disk>
 ```
+
+Give `--temp-dir` a folder on the disk of the database: see
+[Disk Space Requirements](#disk-space-requirements).
 
 Or via the justfile wrapper, which builds the release binary if needed and picks
 the magic and database path for you (`./db-<network>`):
@@ -31,13 +35,16 @@ the magic and database path for you (`./db-<network>`):
 just mithril-import preview     # preview | preprod | mainnet
 ```
 
+The wrapper passes no `--temp-dir`. If the system's temp folder is on another disk, use the
+command above.
+
 ### Arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--network-magic` | `764824073` | Network magic (764824073=mainnet, 2=preview, 1=preprod) |
 | `--database-path` | `db` | Path to the database directory |
-| `--temp-dir` | system temp | Temporary directory for download and extraction |
+| `--temp-dir` | system temp | Folder for the download and the unpacked files. It should be on the disk of the database: see [Disk Space Requirements](#disk-space-requirements) |
 | `--include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip). When enabled, the node does not have to replay the chain. See [Mithril Ancillary — Trust Model](./mithril-ancillary.md) |
 | `--no-include-ancillary` | — | Skip the ancillary download. Equivalent to `--include-ancillary=false`, provided because the negated form reads better in scripts. Conflicts with `--include-ancillary` |
 | `--allow-stale-pparams` | `false` | Continue even if the ancillary download fails — falls back to genesis-default protocol parameters at the imported tip (issue #335). NOT recommended for production |
@@ -54,7 +61,8 @@ also apply to `mithril-import`. See [Logging](./logging.md).
 ```bash
 dugite-node mithril-import \
   --network-magic 764824073 \
-  --database-path ./db-mainnet
+  --database-path ./db-mainnet \
+  --temp-dir ./mithril-tmp
 ```
 
 **Preview testnet:**
@@ -62,7 +70,8 @@ dugite-node mithril-import \
 ```bash
 dugite-node mithril-import \
   --network-magic 2 \
-  --database-path ./db-preview
+  --database-path ./db-preview \
+  --temp-dir ./mithril-tmp
 ```
 
 **Preprod testnet:**
@@ -70,7 +79,8 @@ dugite-node mithril-import \
 ```bash
 dugite-node mithril-import \
   --network-magic 1 \
-  --database-path ./db-preprod
+  --database-path ./db-preprod \
+  --temp-dir ./mithril-tmp
 ```
 
 ## Mithril Aggregator Endpoints
@@ -170,4 +180,17 @@ Mithril snapshots are large. Approximate sizes (which grow over time):
 
 The temporary directory needs enough space for both the compressed archive and the extracted files. After import, temporary files are automatically cleaned up.
 
-> **Note:** Ensure you have sufficient disk space before starting the import. The `--temp-dir` flag can be used to direct temporary files to a different volume if needed.
+**Put `--temp-dir` on the same disk as `--database-path`.** The import then moves the files
+into the database. From another disk or volume it has to copy them, and then:
+
+- both need room for the whole unpacked snapshot, because the temporary files are deleted
+  only after the copy;
+- the import does not mark the database as clean, so the first start of the node checks every
+  stored block.
+
+Without `--temp-dir` the import uses the system's temp folder (`$TMPDIR`, or `/tmp`). On many
+servers that is small, in memory (tmpfs) or on another disk. If the database directory is a
+mount point, a folder beside it is on another disk too: use one inside the mounted volume.
+
+An old database in `--database-path` is deleted only after the download, so the disk needs
+room for both.
