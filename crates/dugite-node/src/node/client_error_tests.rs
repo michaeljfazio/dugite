@@ -548,6 +548,10 @@ fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
             bytes: 2,
             limit: 1,
         },
+        MuxError::MalformedMessage {
+            protocol_id: 7,
+            reason: "a reserved head".to_string(),
+        },
         MuxError::SduReadTimeout,
         MuxError::UnknownProtocol(99),
     ] {

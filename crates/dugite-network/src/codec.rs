@@ -118,7 +118,8 @@ pub fn decode_tip(dec: &mut Decoder<'_>) -> Result<(u64, [u8; 32], u64), minicbo
 /// Try to find a complete CBOR value at the start of a byte buffer.
 ///
 /// Returns `Some(consumed_bytes)` if a complete CBOR data item was found starting
-/// at position 0, or `None` if the buffer contains an incomplete item (needs more data).
+/// at position 0, or `None` if the buffer contains an incomplete item (needs more data) or one
+/// that is malformed ([`CborBoundary`] tells them apart).
 ///
 /// This is used by MuxChannel for message boundary detection — the multiplexer
 /// may deliver partial CBOR across SDU segments, so we need to detect when a
@@ -141,8 +142,8 @@ pub struct CborBoundary {
     started: bool,
     /// The end of the last complete item, or of the last header of a container.
     position: usize,
-    /// The item at `position` is no CBOR we take, whatever comes after it.
-    malformed: bool,
+    /// Why the item at `position` is no CBOR we take, whatever comes after it.
+    malformed: Option<String>,
 }
 
 /// A container, or a string that comes in chunks, whose end has not been reached.
@@ -172,14 +173,14 @@ impl CborBoundary {
             max_depth,
             started: false,
             position: 0,
-            malformed: false,
+            malformed: None,
         }
     }
 
     /// As [`try_decode_cbor_boundary`]. `data` is what it was in the calls before, and maybe
     /// more after it. For another value, start with a new walk.
     pub fn find_end(&mut self, data: &[u8]) -> Option<usize> {
-        if self.malformed {
+        if self.malformed.is_some() {
             return None;
         }
         let mut dec = Decoder::new(data);
@@ -187,10 +188,17 @@ impl CborBoundary {
         match self.walk(&mut dec) {
             Ok(()) => Some(self.position),
             Err(e) => {
-                self.malformed = !e.is_end_of_input();
+                if !e.is_end_of_input() {
+                    self.malformed = Some(format!("{e}, in the item at byte {}", self.position));
+                }
                 None
             }
         }
+    }
+
+    /// Why the value never ends, if [`Self::find_end`] has found that it does not.
+    pub(crate) fn malformed(&self) -> Option<&str> {
+        self.malformed.as_deref()
     }
 
     /// Walks to the end of the value. After an error the walk is where the item that has it
@@ -274,8 +282,8 @@ pub const MAX_CBOR_DEPTH: usize = 64;
 /// This doesn't allocate or interpret values: it just advances the decoder past a
 /// complete item, which is exactly what we need for boundary detection. The walk
 /// keeps an explicit stack of open containers, so the native stack use is constant,
-/// and rejects nesting beyond [`MAX_CBOR_DEPTH`] with an error (which the mux treats
-/// as "no complete message yet", and the limit of the message then ends the connection).
+/// and rejects nesting beyond [`MAX_CBOR_DEPTH`] with an error (which ends the connection
+/// if it is met in a message).
 pub fn skip_cbor_value(dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Error> {
     CborBoundary::default().walk(dec)
 }
@@ -464,7 +472,7 @@ mod tests {
                 let mut walk = CborBoundary::default();
                 for len in 0..message.len() {
                     assert_eq!(walk.find_end(&message[..len]), None, "{message:02x?} {len}");
-                    assert!(!walk.malformed, "{message:02x?} {len}");
+                    assert_eq!(walk.malformed, None, "{message:02x?} {len}");
                 }
                 assert_eq!(walk.find_end(&message), Some(message.len()));
             }
@@ -487,7 +495,7 @@ mod tests {
         ] {
             let mut walk = CborBoundary::default();
             assert_eq!(walk.find_end(message), None);
-            assert!(walk.malformed, "{message:02x?}");
+            assert!(walk.malformed.is_some(), "{message:02x?}");
         }
     }
 
@@ -602,7 +610,7 @@ mod tests {
                 data.resize(data.len() + 1_000, 0x00);
                 assert_eq!(walk.find_end(&data), None);
                 assert_eq!(
-                    (walk.position, walk.malformed),
+                    (walk.position, walk.malformed.is_some()),
                     (2, malformed),
                     "{stuck:02x?}"
                 );

@@ -148,6 +148,14 @@ pub enum MuxError {
         /// The longest message the state allows.
         limit: usize,
     },
+    /// The peer's message is no CBOR, whatever comes after it (Haskell's `DeserialiseFailure`).
+    /// Not one that is only not complete yet.
+    MalformedMessage {
+        /// The protocol the message belongs to.
+        protocol_id: u16,
+        /// What is wrong, and where.
+        reason: String,
+    },
     /// Received data for an unknown or unsubscribed protocol.
     UnknownProtocol(u16),
     /// The underlying bearer was closed (EOF or explicit close).
@@ -195,6 +203,12 @@ impl fmt::Display for MuxError {
                     f,
                     "message too long: protocol={protocol_id}, {bytes} bytes, limit {limit}"
                 )
+            }
+            Self::MalformedMessage {
+                protocol_id,
+                reason,
+            } => {
+                write!(f, "malformed message: protocol={protocol_id}, {reason}")
             }
             Self::UnknownProtocol(id) => write!(f, "unknown protocol ID: {id}"),
             Self::BearerClosed => write!(f, "bearer closed"),
