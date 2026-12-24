@@ -1564,7 +1564,11 @@ impl TxValidator for LedgerTxValidator {
     /// measure, the capacity for it) is not timed either.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
         let mut started = ValidationStart::default();
-        let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
+        // One pass and no wait: the caller holds the pool's state, for which the run loop
+        // waits when it applies a block (`Mempool::begin_sync`). A pass that finds the
+        // large-decode permit taken says so (`AdmissionBlock::Busy`), and the caller gives the
+        // state back before it waits.
+        let verdict = self.validate_in_era(era_id, tx_bytes, true, &mut started, None);
         #[cfg(test)]
         trace::note("validation_returned");
         let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
@@ -1648,6 +1652,10 @@ impl LedgerTxValidator {
                     "internal error: mempool capacity judged for a plain validation".to_string(),
                 )
             }
+            dugite_network::AdmissionBlock::Busy(_) => {
+                debug_assert!(false, "validate_inner waits and tries again");
+                TxValidationError::Other("internal error: the tx was not judged".to_string())
+            }
         }
     }
 
@@ -1667,6 +1675,9 @@ impl LedgerTxValidator {
                 dugite_network::AdmissionBlock::NoRoom => TxValidationError::ConwayMempoolFailure {
                     text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
                 },
+                dugite_network::AdmissionBlock::Busy(_) => {
+                    unreachable!("validate_inner waits and tries again")
+                }
             })
     }
 
@@ -1691,7 +1702,10 @@ impl LedgerTxValidator {
         )
     }
 
-    /// [`Self::validate`], recording in `started` where Haskell's timed span begins.
+    /// [`Self::validate`], recording in `started` where Haskell's timed span begins. It waits
+    /// for the large-decode permit when another thread has it, so it is not for a caller that
+    /// holds the pool's state: the admission judges through
+    /// [`TxValidator::judge_for_admission`], which never waits for it.
     #[allow(clippy::result_large_err)]
     fn validate_inner(
         &self,
@@ -1701,25 +1715,21 @@ impl LedgerTxValidator {
         started: &mut ValidationStart,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // A pass that finds the large-decode permit taken has given the ledger back and says
-        // so; the permit is waited for here, with nothing held, and the validation starts
+        // so; the permit is waited for here, with no guard held, and the validation starts
         // again: the era and the ledger are read anew, the tx is decoded anew. A loop, so
         // nothing adds up over the rounds. (See where the permit is reserved.)
         loop {
-            let mut permit_busy = false;
-            let judged = self.validate_in_era(
-                era_id,
-                tx_bytes,
-                for_mempool,
-                started,
-                None,
-                &mut permit_busy,
-            );
-            if !permit_busy {
-                return judged;
+            match self.validate_in_era(era_id, tx_bytes, for_mempool, started, None) {
+                Err(dugite_network::AdmissionBlock::Busy(wait)) => wait(),
+                judged => return judged,
             }
-            // `judged` is the placeholder of that pass, no verdict.
-            tokio::task::block_in_place(dugite_uplc::big_decode::wait_until_free);
         }
+    }
+
+    /// Block this thread until no other has the large-decode permit
+    /// ([`AdmissionBlock::Busy`](dugite_network::AdmissionBlock)).
+    fn wait_for_the_large_decode_permit() {
+        tokio::task::block_in_place(dugite_uplc::big_decode::wait_until_free);
     }
 
     /// The era of `ledger`, read under its guard: its own, or the era history's for a ledger
@@ -1737,9 +1747,9 @@ impl LedgerTxValidator {
     /// judged on when a first pass has found it out (see where the ledger is acquired); `None`
     /// reads the era history.
     ///
-    /// `permit_busy` is set when the pass ended without a judgement because another thread has
-    /// the large-decode permit; what is returned then is a placeholder that the caller
-    /// ([`Self::validate_inner`], the only one) must not read.
+    /// [`AdmissionBlock::Busy`](dugite_network::AdmissionBlock): the pass ended without a
+    /// judgement because another thread has the large-decode permit. It never waits for the
+    /// permit itself.
     #[allow(clippy::result_large_err)]
     fn validate_in_era(
         &self,
@@ -1748,7 +1758,6 @@ impl LedgerTxValidator {
         for_mempool: bool,
         started: &mut ValidationStart,
         era_of_the_ledger: Option<dugite_primitives::era::Era>,
-        permit_busy: &mut bool,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
@@ -1797,7 +1806,6 @@ impl LedgerTxValidator {
                     for_mempool,
                     started,
                     Some(era_of_this_ledger),
-                    permit_busy,
                 );
             }
         }
@@ -1867,7 +1875,6 @@ impl LedgerTxValidator {
                 for_mempool,
                 started,
                 Some(era_of_this_ledger),
-                permit_busy,
             );
         }
         // A script that decodes to very much is decoded by one thread at a time, process-wide
@@ -1876,9 +1883,10 @@ impl LedgerTxValidator {
         // would wait behind it. So the permit is reserved here, without waiting, for the whole
         // judgement, and its decodes then never wait. If another thread has it (a phase-2
         // worker of block application or of the deferred run, another validation), the guard is
-        // given back and this pass ends with `permit_busy`; the caller waits for the permit
-        // outside the guard and starts the validation again, with the era and the ledger read
-        // anew.
+        // given back and this pass ends with `AdmissionBlock::Busy`; the caller waits for the
+        // permit outside the guard, and outside the pool's state when it is an admission
+        // (`dugite_network::admit_when_room`), and starts the validation again, with the era
+        // and the ledger read anew.
         //
         // The order is the guard, then the permit, never the other way: a thread that held the
         // permit while it waited for the guard would wait for block application, which waits
@@ -1910,9 +1918,9 @@ impl LedgerTxValidator {
                 drop(ledger);
                 #[cfg(test)]
                 trace::note("large_decode_awaited");
-                *permit_busy = true;
-                // A placeholder, never read: the caller sees `permit_busy` first.
-                return Err(dugite_network::AdmissionBlock::NoRoom);
+                return Err(dugite_network::AdmissionBlock::Busy(
+                    Self::wait_for_the_large_decode_permit,
+                ));
             };
             Some(reserved)
         } else {
