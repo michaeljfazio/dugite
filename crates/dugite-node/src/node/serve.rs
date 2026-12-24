@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+use dugite_ledger::utxo_store::UtxoReadView;
 use dugite_ledger::LedgerState;
 use dugite_network::{
     BlockLookupError, BlockProvider, MempoolCharge, ServedBlock, TipInfo, TxValidationError,
@@ -228,8 +230,8 @@ impl BlockProvider for ChainDBBlockProvider {
 /// can be restored, so this reuses the machinery rather than adding a second
 /// UTxO history.
 ///
-/// This is upstream's shape, not an invention: `LedgerDB` retains the last `k`
-/// ledger states and an acquisition reads one of them.
+/// A client's queries go through it only by address, and from an in-memory set: what a client
+/// can hold on to, it reads through [`AcquiredUtxoProvider`].
 pub(crate) struct LedgerUtxoProvider {
     pub ledger: Arc<RwLock<LedgerState>>,
     /// Volatile window of per-block `UtxoDiff`s, used to undo forward.
@@ -245,15 +247,9 @@ pub(crate) struct LedgerUtxoProvider {
 impl LedgerUtxoProvider {
     /// Deltas applied strictly after `at`, NEWEST FIRST.
     ///
-    /// `None` means the pinned point is not reachable in the volatile window,
-    /// so no honest answer is available. Unreachable in practice — `acquire`
-    /// only ever pins the current tip, and the window is `k` blocks — but
-    /// answering from the live set anyway would be the silent tear this exists
-    /// to remove.
-    fn undo_diffs(
-        seq: &dugite_ledger::ledger_seq::LedgerSeq,
-        at: &UtxoViewPoint,
-    ) -> Option<Vec<dugite_ledger::UtxoDiff>> {
+    /// `None` means the point is not in the volatile window (any more), so the set at it
+    /// cannot be made from the live one.
+    fn undo_diffs(seq: &LedgerSeq, at: &UtxoViewPoint) -> Option<Vec<Arc<LedgerDelta>>> {
         use dugite_primitives::block::Point;
 
         let target = match at {
@@ -263,43 +259,14 @@ impl LedgerUtxoProvider {
                 dugite_primitives::hash::Hash32::from_bytes(*hash),
             ),
         };
-
-        // The anchor is the oldest reachable point; everything after it is a
-        // delta. `denotes_origin` because Origin has two spellings and
-        // comparing points with `==` across that seam is #1057's half 3.
-        if target.denotes_origin() && seq.anchor_point().denotes_origin() {
-            return Some(
-                seq.deltas()
-                    .iter()
-                    .rev()
-                    .map(|d| d.utxo_diff.clone())
-                    .collect(),
-            );
-        }
-        if seq.anchor_point() == &target {
-            return Some(
-                seq.deltas()
-                    .iter()
-                    .rev()
-                    .map(|d| d.utxo_diff.clone())
-                    .collect(),
-            );
-        }
-
-        let mut after = Vec::new();
-        let mut found = false;
-        for delta in seq.deltas().iter() {
-            if found {
-                after.push(delta.utxo_diff.clone());
-            } else if Point::Specific(delta.slot, delta.hash) == target {
-                found = true;
-            }
-        }
-        if !found {
-            return None;
-        }
-        after.reverse();
-        Some(after)
+        // The anchor is the oldest reachable point; everything after it is a delta.
+        let of = |delta: &LedgerDelta| Point::Specific(delta.slot, delta.hash);
+        let after = if same_block(seq.anchor_point(), &target) {
+            seq.len()
+        } else {
+            seq.deltas().iter().rev().position(|d| of(d) == target)?
+        };
+        Some(seq.deltas().iter().rev().take(after).cloned().collect())
     }
 
     /// Run `f` under both read locks (ledger, then `LedgerSeq`: the documented order) at
@@ -443,6 +410,18 @@ pub(super) const COHERENCE_WAIT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(30)
 };
 
+/// A block of the node's as the point of a UTxO query.
+pub(super) fn view_point(block: &dugite_primitives::block::Point) -> UtxoViewPoint {
+    use dugite_primitives::block::Point;
+    match block {
+        Point::Origin => UtxoViewPoint::Origin,
+        Point::Specific(slot, hash) => UtxoViewPoint::Specific {
+            slot: slot.0,
+            hash: *hash.as_bytes(),
+        },
+    }
+}
+
 /// Whether two points are the same block. `Origin` has two spellings
 /// (`Point::denotes_origin`), and both are the same point.
 pub(super) fn same_block(
@@ -509,14 +488,14 @@ pub(crate) fn net_effects<K: Eq + std::hash::Hash, V>(
 
 /// Flatten an undo plan into `net_effects` steps, in `undo_into`'s order.
 fn undo_steps(
-    undo: &[dugite_ledger::UtxoDiff],
+    undo: &[Arc<LedgerDelta>],
 ) -> impl Iterator<
     Item = (
         dugite_primitives::transaction::TransactionInput,
         UndoEffect<dugite_primitives::transaction::TransactionOutput>,
     ),
 > + '_ {
-    undo.iter().flat_map(|diff| {
+    undo.iter().map(|delta| &delta.utxo_diff).flat_map(|diff| {
         diff.deletes
             .iter()
             .map(|(i, o)| (i.clone(), UndoEffect::Restore(o.clone())))
@@ -623,22 +602,7 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
             /// The in-memory set's entries.
             Entries(Vec<(TransactionInput, TransactionOutput)>),
         }
-        let decoded: Vec<dugite_primitives::address::Address> = addrs
-            .iter()
-            .filter_map(|addr_bytes| {
-                match dugite_primitives::address::Address::from_bytes(addr_bytes) {
-                    Ok(a) => Some(a),
-                    Err(e) => {
-                        // The query handler logs one warning per query.
-                        tracing::debug!(
-                            "UTxO query: address decode failed: {e} (bytes len={})",
-                            addr_bytes.len()
-                        );
-                        None
-                    }
-                }
-            })
-            .collect();
+        let decoded = decode_addresses(addrs);
         tokio::task::block_in_place(|| {
             let (index, view, per_address) = self.with_coherent(|ledger, seq| {
                 let undo = Self::undo_diffs(seq, at)?;
@@ -718,22 +682,7 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
     ) -> Option<Vec<UtxoSnapshot>> {
         use dugite_ledger::UtxoLookup;
         use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
-        // The asked inputs, each once, in the order asked.
-        let mut seen = std::collections::HashSet::new();
-        let asked: Vec<TransactionInput> = inputs
-            .iter()
-            .filter(|(tx_hash_bytes, idx)| {
-                tx_hash_bytes.len() == 32 && seen.insert((tx_hash_bytes.clone(), *idx))
-            })
-            .map(|(tx_hash_bytes, idx)| {
-                let mut hash_arr = [0u8; 32];
-                hash_arr.copy_from_slice(tx_hash_bytes);
-                TransactionInput {
-                    transaction_id: dugite_primitives::hash::Hash32::from_bytes(hash_arr),
-                    index: *idx,
-                }
-            })
-            .collect();
+        let asked = distinct_inputs(inputs);
         enum Live {
             View(dugite_ledger::utxo_store::UtxoReadView),
             Found(std::collections::HashMap<TransactionInput, TransactionOutput>),
@@ -847,6 +796,180 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
             tracing::debug!(utxos_found = found, "UTxO query: whole set");
             Some(())
         })
+    }
+}
+
+/// The addresses that decode; one that does not selects nothing.
+fn decode_addresses(addrs: &[Vec<u8>]) -> Vec<dugite_primitives::address::Address> {
+    addrs
+        .iter()
+        .filter_map(|addr_bytes| {
+            match dugite_primitives::address::Address::from_bytes(addr_bytes) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    // The query handler logs one warning per query.
+                    tracing::debug!(
+                        "UTxO query: address decode failed: {e} (bytes len={})",
+                        addr_bytes.len()
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// The asked inputs, each once, in the order asked.
+fn distinct_inputs(
+    inputs: &[(Vec<u8>, u32)],
+) -> Vec<dugite_primitives::transaction::TransactionInput> {
+    use dugite_primitives::transaction::TransactionInput;
+    let mut seen = std::collections::HashSet::new();
+    inputs
+        .iter()
+        .filter(|(tx_hash_bytes, idx)| {
+            tx_hash_bytes.len() == 32 && seen.insert((tx_hash_bytes.clone(), *idx))
+        })
+        .map(|(tx_hash_bytes, idx)| {
+            let mut hash_arr = [0u8; 32];
+            hash_arr.copy_from_slice(tx_hash_bytes);
+            TransactionInput {
+                transaction_id: dugite_primitives::hash::Hash32::from_bytes(hash_arr),
+                index: *idx,
+            }
+        })
+        .collect()
+}
+
+/// The UTxO set of the block that a client has acquired, which it can read for as long as it
+/// holds this, whatever becomes of the block on the node's chain.
+///
+/// It is the store as it was when the block was acquired ([`UtxoReadView`]) and the blocks
+/// that had followed by then, to be undone. cardano-node duplicates the block's table handle
+/// for the client (`openStateRef`, ouroboros-consensus 5.5.0.0 `Storage/LedgerDB/V2.hs`
+/// L601-619). Neither copies the set. The store keeps the files of the view until this goes.
+pub(crate) struct AcquiredUtxos {
+    view: UtxoReadView,
+    /// Newest first.
+    undo: Vec<Arc<LedgerDelta>>,
+}
+
+impl AcquiredUtxos {
+    /// The set at `block`, from the ledger and the window that the caller has locked. The
+    /// outer `None`: `block` is not in the window. `Some(None)`: the set cannot be held, and
+    /// queries go to the live one, as [`LedgerUtxoProvider`] says: the in-memory backend has
+    /// no view, and from a store and a window that do not belong together no set can be made.
+    pub(super) fn at(
+        block: &dugite_primitives::block::Point,
+        ledger: &LedgerState,
+        seq: &LedgerSeq,
+    ) -> Option<Option<Arc<Self>>> {
+        let undo = LedgerUtxoProvider::undo_diffs(seq, &view_point(block))?;
+        if Incoherent::of(ledger, seq).is_some() {
+            return Some(None);
+        }
+        let view = ledger.utxo.utxo_set.read_view();
+        Some(view.map(|view| Arc::new(AcquiredUtxos { view, undo })))
+    }
+}
+
+/// [`AcquiredUtxos`] for one query.
+pub(crate) struct AcquiredUtxoProvider {
+    pub utxos: Arc<AcquiredUtxos>,
+    /// The node's own provider, which has an index by address.
+    pub live: Option<Arc<dyn UtxoQueryProvider>>,
+    /// As [`LedgerUtxoProvider::abandoned`].
+    pub abandoned: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AcquiredUtxoProvider {
+    /// Every entry, in `TxIn` order, until `emit` answers `false`.
+    fn walk(
+        &self,
+        emit: impl FnMut(
+            &dugite_primitives::transaction::TransactionInput,
+            &dugite_primitives::transaction::TransactionOutput,
+        ) -> bool,
+    ) {
+        let plan = net_effects(undo_steps(&self.utxos.undo));
+        let mut walk = PinnedWalk::new(plan.into_iter().collect(), emit);
+        self.utxos
+            .view
+            .scan_while(|input, output| walk.live(input, output));
+        walk.finish();
+    }
+}
+
+impl UtxoQueryProvider for AcquiredUtxoProvider {
+    fn utxos_at_address_bytes(
+        &self,
+        addr_bytes: &[u8],
+        at: &UtxoViewPoint,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        self.utxos_at_addresses_bytes(&[addr_bytes.to_vec()], at, usize::MAX)
+    }
+
+    /// The live set's index is asked as long as the block is in the node's window. The index
+    /// has no view, so when the block has left the window, by a fork switch or because `k`
+    /// blocks followed, the whole set is read and filtered. cardano-node always does that
+    /// (`GetUTxOByAddress`, `Shelley/Ledger/Query.hs`): slow, but the same answer.
+    fn utxos_at_addresses_bytes(
+        &self,
+        addrs: &[Vec<u8>],
+        at: &UtxoViewPoint,
+        limit: usize,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let live = self.live.as_ref();
+        if let Some(found) = live.and_then(|p| p.utxos_at_addresses_bytes(addrs, at, limit)) {
+            return Some(found);
+        }
+        let wanted: std::collections::HashSet<_> = decode_addresses(addrs).into_iter().collect();
+        let mut found = Vec::new();
+        self.walk(|input, output| {
+            if wanted.contains(&output.address) {
+                found.push(utxo_to_snapshot(input, output));
+            }
+            found.len() <= limit && !self.abandoned.load(Relaxed)
+        });
+        // An answer cut short is none.
+        (!self.abandoned.load(Relaxed)).then_some(found)
+    }
+
+    fn utxos_by_tx_inputs(
+        &self,
+        inputs: &[(Vec<u8>, u32)],
+        _at: &UtxoViewPoint,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        use dugite_ledger::UtxoLookup;
+        let plan = net_effects(undo_steps(&self.utxos.undo));
+        let found = distinct_inputs(inputs).into_iter().filter_map(|input| {
+            let output = match plan.get(&input) {
+                Some(UndoEffect::Restore(output)) => output.clone(),
+                Some(UndoEffect::Remove) => return None,
+                None => self.utxos.view.lookup(&input)?,
+            };
+            Some(utxo_to_snapshot(&input, &output))
+        });
+        Some(found.collect())
+    }
+
+    fn utxos_all(&self, at: &UtxoViewPoint) -> Option<Vec<UtxoSnapshot>> {
+        let mut all = Vec::new();
+        self.utxos_all_in_order(at, &mut |utxo| {
+            all.push(utxo);
+            true
+        })?;
+        Some(all)
+    }
+
+    fn utxos_all_in_order(
+        &self,
+        _at: &UtxoViewPoint,
+        emit: &mut dyn FnMut(UtxoSnapshot) -> bool,
+    ) -> Option<()> {
+        self.walk(|input, output| emit(utxo_to_snapshot(input, output)));
+        Some(())
     }
 }
 
@@ -2423,12 +2546,12 @@ mod tests {
             .expect("the anchor is Origin, so the whole window is reachable");
         assert_eq!(plan.len(), 2, "both post-anchor blocks must be undone");
         assert_eq!(
-            plan[0].inserts[0].0,
+            plan[0].utxo_diff.inserts[0].0,
             txin(2),
             "the NEWEST block must be undone first; oldest-first re-adds an \
              output a later block spent and never removes it again"
         );
-        assert_eq!(plan[1].inserts[0].0, txin(1));
+        assert_eq!(plan[1].utxo_diff.inserts[0].0, txin(1));
 
         // The SPECIFIC-point path is a SECOND ordering site: the Origin branch
         // reverses inline, the specific-point branch builds forward and
@@ -2446,7 +2569,7 @@ mod tests {
             1,
             "only blocks applied STRICTLY AFTER the pinned point are undone"
         );
-        assert_eq!(plan[0].inserts[0].0, txin(2));
+        assert_eq!(plan[0].utxo_diff.inserts[0].0, txin(2));
 
         // Three deltas, pinned at the oldest, exercises the reversal on the
         // specific-point path with enough elements for order to be observable
@@ -2458,7 +2581,7 @@ mod tests {
         let plan = LedgerUtxoProvider::undo_diffs(&seq, &at_older).expect("still in window");
         assert_eq!(
             plan.iter()
-                .map(|d| d.inserts[0].0.clone())
+                .map(|d| d.utxo_diff.inserts[0].0.clone())
                 .collect::<Vec<_>>(),
             vec![txin(3), txin(2)],
             "the specific-point path must also emit newest-first"
@@ -2605,7 +2728,8 @@ mod tests {
             // Both equal `undo_into` over the same live set and the same plan.
             let plan = {
                 let seq = provider.ledger_seq.read().await;
-                LedgerUtxoProvider::undo_diffs(&seq, &at).unwrap()
+                let undo = LedgerUtxoProvider::undo_diffs(&seq, &at).unwrap();
+                undo.iter().map(|d| d.utxo_diff.clone()).collect::<Vec<_>>()
             };
             let mut reference: std::collections::HashMap<_, _> =
                 [(w.clone(), out_at(&a_bytes, 400))].into_iter().collect();

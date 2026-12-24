@@ -174,6 +174,19 @@ impl QueryHandler {
         }
     }
 
+    /// This handler for a client's query, answering from what the client has acquired.
+    fn with_acquired(&self, acquired: &AcquiredState) -> QueryHandler {
+        let mut handler = self.with_pinned_state(Arc::clone(&acquired.state));
+        if let Some(utxos) = &acquired.utxos {
+            handler.utxo_provider = Some(Arc::new(super::serve::AcquiredUtxoProvider {
+                utxos: Arc::clone(utxos),
+                live: handler.utxo_provider.take(),
+                abandoned: Arc::clone(&self.abandoned),
+            }));
+        }
+        handler
+    }
+
     /// A handler of the caller's own that shares this one's provider and has its current
     /// state: a few `Arc` clones. For a caller that holds this handler behind a lock and must
     /// not keep the lock while a query runs.
@@ -186,6 +199,7 @@ impl QueryHandler {
     }
 
     /// Get a reference to the current node state snapshot
+    #[cfg(test)]
     pub fn state(&self) -> &NodeStateSnapshot {
         &self.state
     }
@@ -822,6 +836,29 @@ fn validate_shelley_query(
     }
 }
 
+/// What a client holds from `MsgAcquire` to `MsgRelease`: the ledger state of one block, which
+/// it may share with other clients, and the block's UTxO set.
+#[derive(Clone)]
+pub struct AcquiredState {
+    pub(crate) state: Arc<NodeStateSnapshot>,
+    /// `None`: the set is made from the live one for each query (`serve::AcquiredUtxos::at`).
+    pub(crate) utxos: Option<Arc<super::serve::AcquiredUtxos>>,
+}
+
+impl std::ops::Deref for AcquiredState {
+    type Target = NodeStateSnapshot;
+
+    fn deref(&self) -> &NodeStateSnapshot {
+        &self.state
+    }
+}
+
+impl From<Arc<NodeStateSnapshot>> for AcquiredState {
+    fn from(state: Arc<NodeStateSnapshot>) -> Self {
+        AcquiredState { state, utxos: None }
+    }
+}
+
 /// A client's point as the node writes it.
 pub(crate) fn chain_point(point: &dugite_network::codec::Point) -> dugite_primitives::block::Point {
     use dugite_network::codec::Point as CodecPoint;
@@ -868,10 +905,10 @@ pub(crate) fn not_in_window(
 impl dugite_network::QueryHandler for QueryHandler {
     /// Pinned ledger-state snapshot for a single MsgAcquire..MsgRelease session
     /// (issue #867): `acquire()` resolves the target to one of these ONCE, and
-    /// every MsgQuery dispatch method below receives the SAME `Arc` for the
+    /// every MsgQuery dispatch method below receives the SAME one for the
     /// lifetime of that acquisition — guaranteeing a consistent (non-torn)
     /// view even if `update_state()` swaps the live snapshot mid-session.
-    type Acquired = Arc<NodeStateSnapshot>;
+    type Acquired = AcquiredState;
 
     fn acquire(
         &self,
@@ -884,14 +921,16 @@ impl dugite_network::QueryHandler for QueryHandler {
         // The node's clients acquire from the ledger's (`LocalStates::acquire`).
         let tip = &self.state.tip.point;
         match target {
-            AcquireTarget::VolatileTip | AcquireTarget::ImmutableTip => Ok(Arc::clone(&self.state)),
+            AcquireTarget::VolatileTip | AcquireTarget::ImmutableTip => {
+                Ok(self.shared_state().into())
+            }
             AcquireTarget::SpecificPoint(point) => {
                 let is_the_tip = match point {
                     CodecPoint::Origin => tip.denotes_origin(),
                     CodecPoint::Specific(..) => !tip.denotes_origin() && chain_point(point) == *tip,
                 };
                 if is_the_tip {
-                    Ok(Arc::clone(&self.state))
+                    Ok(self.shared_state().into())
                 } else {
                     Err(not_in_window(point, tip))
                 }
@@ -904,7 +943,7 @@ impl dugite_network::QueryHandler for QueryHandler {
         acquired: &Self::Acquired,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let shadow = self.with_pinned_state(Arc::clone(acquired));
+        let shadow = self.with_acquired(acquired);
         let mut decoder = minicbor::Decoder::new(query_cbor);
         let result = shadow.dispatch_query_inner(&mut decoder);
         match result {
@@ -921,7 +960,7 @@ impl dugite_network::QueryHandler for QueryHandler {
         tag: u64,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let shadow = self.with_pinned_state(Arc::clone(acquired));
+        let shadow = self.with_acquired(acquired);
         let mut decoder = minicbor::Decoder::new(query_cbor);
         let result = shadow.handle_shelley_query(tag as u32, &mut decoder);
         match result {
@@ -935,7 +974,7 @@ impl dugite_network::QueryHandler for QueryHandler {
         acquired: &Self::Acquired,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let shadow = self.with_pinned_state(Arc::clone(acquired));
+        let shadow = self.with_acquired(acquired);
         let mut decoder = minicbor::Decoder::new(query_cbor);
         let result = shadow.handle_query_anytime_inner(&mut decoder);
         match result {
@@ -949,7 +988,7 @@ impl dugite_network::QueryHandler for QueryHandler {
         acquired: &Self::Acquired,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let shadow = self.with_pinned_state(Arc::clone(acquired));
+        let shadow = self.with_acquired(acquired);
         let mut decoder = minicbor::Decoder::new(query_cbor);
         let result = shadow.handle_hard_fork_query(&mut decoder);
         match result {
@@ -1038,7 +1077,11 @@ mod tests {
                     era: u32::from(era),
                     ..Default::default()
                 });
-                dugite_network::QueryHandler::handle_query(&QueryHandler::new(11), &state, &query)
+                dugite_network::QueryHandler::handle_query(
+                    &QueryHandler::new(11),
+                    &state.into(),
+                    &query,
+                )
             };
             let conway = 6;
             assert!(

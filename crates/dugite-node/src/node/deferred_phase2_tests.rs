@@ -113,7 +113,7 @@ async fn assert_followed(h: &Harness, at: &Point) {
     let slot = at.slot().map_or(0, |s| s.0);
     assert_eq!(shown, (slot, tip.block_number.0), "the metrics");
     let acquired = h.node.local_states.current().await.expect("a state");
-    assert_eq!(&acquired.state().tip.point, at, "the state for queries");
+    assert_eq!(&acquired.tip.point, at, "the state for queries");
 }
 
 /// Pool two txs: one that spends an output of `block`, and is invalid once that is undone,

@@ -724,7 +724,7 @@ async fn a_running_local_query_does_not_hold_the_query_handlers_lock() {
 
     let per_query = super::PerQueryHandler::fixed(shared.clone());
     let query = tokio::task::spawn_blocking(move || {
-        let acquired = Arc::new(NodeStateSnapshot::default());
+        let acquired = Arc::new(NodeStateSnapshot::default()).into();
         // GetUTxOWhole is block query 7 and has no argument.
         dugite_network::QueryHandler::handle_block_query(&per_query, &acquired, 7, &[])
     });

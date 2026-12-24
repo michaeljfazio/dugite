@@ -222,16 +222,26 @@ async fn a_failed_read_in_the_run_loop_is_returned_with_the_reason() {
 }
 
 /// A client's query meets the failure. Its panic ends the client's session only;
-/// the node stops all the same.
+/// the node stops all the same. The client holds the UTxO set that it has acquired, with
+/// the pages that it has read: these still answer, and rightly. The first read of another
+/// page fails.
 #[test]
 fn a_failed_read_for_a_client_stops_a_running_node() {
     with_hang_guard("a_failed_read_for_a_client", || async {
         let mut storage = lsm();
-        // A cached page would answer the second query, and rightly.
         storage.utxo.block_cache_size_mb = 0;
         let mut h = Harness::new_with(PV, 40, storage).await;
         let (tip, _) = h.bootstrap(Era::Conway, PV).await;
         add_output(&h, 1).await;
+        {
+            // More than a page of 64 KB between the two outputs that are asked for.
+            let mut ls = h.node.ledger_state.write().await;
+            for index in 0..2_000 {
+                let between = TransactionInput { index, ..input(2) };
+                ls.utxo.utxo_set.insert(between, out(&key(), 5_000_000));
+            }
+        }
+        add_output(&h, 3).await;
         h.node.save_ledger_snapshot().await;
         let path = h.dir.path().join("topology.json");
         std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).unwrap();
@@ -249,16 +259,18 @@ fn a_failed_read_for_a_client_stops_a_running_node() {
                     Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
             };
-            let wanted = [(input(1).transaction_id.as_bytes().to_vec(), 0)];
+            let wanted = |n| [(input(n).transaction_id.as_bytes().to_vec(), 0)];
             client.acquire().await.expect("acquire");
-            let answer = client.query_utxo_by_txin(&wanted).await.expect("answer");
+            let answer = client.query_utxo_by_txin(&wanted(1)).await.expect("answer");
             let id = input(1).transaction_id;
             assert!(
                 answer.windows(32).any(|w| w == id.as_bytes()),
                 "control: the output is in the answer"
             );
             empty_the_run_files(&active);
-            client.query_utxo_by_txin(&wanted).await
+            let again = client.query_utxo_by_txin(&wanted(1)).await;
+            assert_eq!(again.expect("from the page it has read"), answer);
+            client.query_utxo_by_txin(&wanted(3)).await
         });
         let stopped = tokio::time::timeout(Duration::from_secs(60), h.node.run()).await;
         let answer = tokio::time::timeout(Duration::from_secs(20), client).await;

@@ -13,11 +13,15 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
+use dugite_primitives::transaction::TransactionInput;
 
+use super::announce_order_tests::{fund, input};
+use super::body_binding_tests::forge_with;
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::local_state::{find, Found, NotFound};
-use super::n2c_query::NodeStateSnapshot;
+use super::n2c_query::AcquiredState;
 use super::serve::COHERENCE_WAIT;
+use super::startup_replay_tests::{output_to, signed_spend, spender};
 use super::PerQueryHandler;
 
 const PV: u64 = 10;
@@ -152,8 +156,8 @@ async fn ten_clients_share_one_build() {
         })
         .collect();
     for client in clients {
-        let handler = client.await.unwrap().expect("a state");
-        assert_eq!(handler.state().tip.point, point(tip));
+        let state = client.await.unwrap().expect("a state");
+        assert_eq!(state.tip.point, point(tip));
     }
     assert_eq!(builds.load(Ordering::SeqCst), 1);
 }
@@ -180,9 +184,9 @@ async fn a_build_does_not_hold_up_the_leadership_check() {
     assert!(in_time, "control: the build was held all the time");
     assert!(h.node.metrics.leader_checks_total.load(Ordering::Relaxed) > checks);
 
-    let handler = client.await.unwrap().expect("a state");
+    let state = client.await.unwrap().expect("a state");
     assert_eq!(
-        handler.state().tip.point,
+        state.tip.point,
         point(genesis),
         "the client asked before the block"
     );
@@ -222,8 +226,8 @@ async fn no_state_is_given_from_the_middle_of_a_switch() {
     let client = tokio::spawn(async move { states.current().await });
     tokio::time::sleep(COHERENCE_WAIT / 10).await;
     h.node.switching_fork.store(false, Ordering::SeqCst);
-    let handler = client.await.unwrap().expect("a state");
-    assert_eq!(handler.state().tip.point, point(genesis));
+    let state = client.await.unwrap().expect("a state");
+    assert_eq!(state.tip.point, point(genesis));
 }
 
 /// A node that halts may have a ledger that belongs to no chain. No client is given its
@@ -308,12 +312,8 @@ async fn a_new_epoch_frees_the_kept_state() {
 
     release.send(()).unwrap();
     let given = client.await.unwrap().expect("a state");
-    assert_eq!(
-        given.state().tip.point,
-        point(tip),
-        "the client has its state"
-    );
-    let given_state = Arc::downgrade(&given.shared_state());
+    assert_eq!(given.tip.point, point(tip), "the client has its state");
+    let given_state = Arc::downgrade(&given.state);
     drop(given);
     assert!(freed(&given_state).await, "the late build is kept");
 
@@ -402,10 +402,7 @@ fn at(block: (u64, Hash32)) -> AcquireTarget {
     AcquireTarget::SpecificPoint(CodecPoint::Specific(block.0, block.1 .0))
 }
 
-async fn acquire(
-    h: &Harness,
-    target: &AcquireTarget,
-) -> Result<Arc<NodeStateSnapshot>, AcquireFailure> {
+async fn acquire(h: &Harness, target: &AcquireTarget) -> Result<AcquiredState, AcquireFailure> {
     let connection = PerQueryHandler::new(h.node.local_states.clone());
     let acquired = connection.run_acquire(target).await;
     acquired.expect("not refused")
@@ -413,7 +410,7 @@ async fn acquire(
 
 /// The replies from `state` to every ledger query without an argument, by tag, and to the two
 /// hard-fork queries (the era history and the era).
-async fn replies(h: &Harness, state: &Arc<NodeStateSnapshot>) -> Vec<Result<Vec<u8>, String>> {
+async fn replies(h: &Harness, state: &AcquiredState) -> Vec<Result<Vec<u8>, String>> {
     let handler = h.node.query_handler.read().await.detached();
     let mut all: Vec<_> = (0..=38)
         .map(|tag| handler.handle_block_query(state, tag, &[]))
@@ -587,13 +584,15 @@ async fn clients_at_one_older_block_share_its_state() {
                 .expect("in the window"),
         );
     }
-    assert!(held.iter().all(|state| Arc::ptr_eq(state, &held[0])));
+    assert!(held
+        .iter()
+        .all(|state| Arc::ptr_eq(&state.state, &held[0].state)));
     assert_eq!(held[0].tip.point, point(first));
     assert_eq!(builds.load(Ordering::SeqCst), 1);
     assert_eq!(acquired_tip(&h).await, point(tip));
     assert_eq!(builds.load(Ordering::SeqCst), 1, "the tip's was kept");
 
-    let gone = Arc::downgrade(&held[0]);
+    let gone = Arc::downgrade(&held[0].state);
     drop(held);
     assert_eq!(gone.strong_count(), 0, "the node keeps an older state");
     assert!(acquire(&h, &at(first)).await.is_ok());
@@ -699,4 +698,150 @@ fn a_target_is_found_in_the_window_or_judged_by_its_slot() {
     seq.rollback(2);
     let start = point(block(6));
     assert_eq!(find(&seq, &ImmutableTip, &immutable), found(1, start));
+}
+
+/// The replies to the three UTxO queries: the whole set, the outputs at the harness spender's
+/// address, and three inputs of which the first is spent by the block of the test.
+async fn utxo_replies(
+    h: &Harness,
+    state: &AcquiredState,
+    created: &TransactionInput,
+) -> Vec<Vec<u8>> {
+    let mut addresses = Vec::new();
+    minicbor::Encoder::new(&mut addresses)
+        .array(1)
+        .unwrap()
+        .bytes(&output_to(&spender(), 0).address.to_bytes())
+        .unwrap();
+    let mut inputs = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut inputs);
+    enc.array(3).unwrap();
+    for asked in [&input(1), &input(2), created] {
+        enc.array(2).unwrap();
+        enc.bytes(asked.transaction_id.as_bytes()).unwrap();
+        enc.u32(asked.index).unwrap();
+    }
+    let handler = h.node.query_handler.read().await.detached();
+    [(7, &[][..]), (6, &addresses[..]), (15, &inputs[..])]
+        .into_iter()
+        .map(|(tag, arg)| {
+            let reply = handler.handle_block_query(state, tag, arg);
+            reply.unwrap_or_else(|e| panic!("query {tag}: {e}"))
+        })
+        .collect()
+}
+
+/// A client keeps the UTxO set it has acquired: when the acquired block is undone by an
+/// ordinary fork switch, and when the window is started anew behind an older one. The first
+/// UTxO query after that ended the client's connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acquired_utxo_set_outlives_a_fork_switch_and_a_new_window() {
+    let mut h = node_at_the_origin(PV).await;
+    fund(&h, &[1, 2]).await;
+    let first = h.bootstrap(Era::Conway, PV).await;
+    // X spends one of the two outputs.
+    let (from, to) = (first.0 + 1, first.0 + 200);
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, from, to, 2, first.1)
+        .await;
+    let spend = signed_spend(&spender(), input(1), 10_000_000);
+    let created = TransactionInput {
+        transaction_id: spend.hash,
+        index: 0,
+    };
+    let cbor = forge_with(&mut h, slot, 2, first.1, vec![spend]).await;
+    let x = (slot, *h.deliver(&cbor).await.hash());
+    assert_eq!(h.ledger_tip_point().await, point(x), "control: X applied");
+    at_tip(&h, true);
+
+    let at_first = acquire(&h, &at(first)).await.unwrap();
+    let at_x = acquire(&h, &AcquireTarget::VolatileTip).await.unwrap();
+    assert_eq!(at_x.tip.point, point(x));
+    let first_then = utxo_replies(&h, &at_first, &created).await;
+    let x_then = utxo_replies(&h, &at_x, &created).await;
+    for (first, x) in first_then.iter().zip(&x_then) {
+        assert_ne!(first, x, "control: X changed the set");
+    }
+
+    // P and Q on the first block: a longer chain, without the spend.
+    let (from, to) = (x.0 + 20, x.0 + 300);
+    let (p_slot, p_cbor) = h
+        .honest_leader_block(Era::Conway, PV, from, to, 2, first.1)
+        .await;
+    let p = *h.deliver(&p_cbor).await.hash();
+    assert_eq!(h.ledger_tip_point().await, point(x), "control: P loses");
+    let (from, to) = (p_slot + 1, p_slot + 200);
+    let (q_slot, q_cbor) = h.honest_leader_block(Era::Conway, PV, from, to, 3, p).await;
+    let q = (q_slot, *h.deliver(&q_cbor).await.hash());
+    assert_eq!(h.ledger_tip_point().await, point(q), "control: switched");
+    at_tip(&h, true);
+
+    assert_eq!(utxo_replies(&h, &at_x, &created).await, x_then, "undone");
+    assert_eq!(utxo_replies(&h, &at_first, &created).await, first_then);
+    let undone = acquire(&h, &at(x)).await.err();
+    assert_eq!(undone, Some(AcquireFailure::PointNotOnChain), "not again");
+
+    h.node.reanchor_ledger_seq("test").await;
+    assert_eq!(utxo_replies(&h, &at_first, &created).await, first_then);
+    assert_eq!(utxo_replies(&h, &at_x, &created).await, x_then);
+
+    // A view keeps the store's files, so none may be left when the clients have released.
+    let views = [&at_first, &at_x].map(|state| {
+        let held = state.utxos.as_ref().expect("control: the store has views");
+        Arc::downgrade(held)
+    });
+    drop((at_first, at_x));
+    assert!(views.iter().all(|view| view.upgrade().is_none()), "let go");
+}
+
+/// A client that leaves without `MsgRelease` or `MsgDone`, as one that is killed does, leaves
+/// nothing behind: the connection's end lets go of the UTxO set it had acquired. Through the
+/// node's own connection handler and a real socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_without_a_release_lets_go_of_its_utxo_set() {
+    let mut h = node_at_the_origin(PV).await;
+    fund(&h, &[1, 2]).await;
+    h.bootstrap(Era::Conway, PV).await;
+    at_tip(&h, true);
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("node.socket");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (magic, states) = (h.node.network_magic, h.node.local_states.clone());
+    let provider = Arc::new(super::serve::ChainDBBlockProvider {
+        chain_db: h.node.chain_db.clone(),
+    });
+    let validator = Arc::new(h.node.ledger_tx_validator());
+    let (mempool, metrics) = (h.node.mempool.clone(), h.node.metrics.clone());
+    let (_blocks, blocks) = tokio::sync::broadcast::channel(1);
+    let (_rollbacks, rollbacks) = tokio::sync::broadcast::channel(1);
+    let connection = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        super::Node::handle_n2c_connection(
+            stream, magic, states, provider, mempool, validator, blocks, rollbacks, metrics,
+        )
+        .await
+    });
+
+    let mut client = dugite_network::N2CClient::connect(&socket, magic)
+        .await
+        .unwrap();
+    client.acquire().await.unwrap();
+    client.query_utxo_whole().await.expect("answered");
+    let held = || {
+        let given = h.node.local_states.utxos_given.lock().unwrap();
+        assert_eq!(given.len(), 1, "control: the store has views");
+        given[0].strong_count()
+    };
+    assert_ne!(held(), 0, "control: the client holds it");
+
+    drop(client);
+    let end = tokio::time::timeout(Duration::from_secs(5), connection).await;
+    end.expect("the connection ends").unwrap().unwrap();
+    // The connection's tasks are aborted at its end, and go a moment later.
+    let left = Instant::now();
+    while held() != 0 {
+        assert!(left.elapsed() < Duration::from_secs(5), "still held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

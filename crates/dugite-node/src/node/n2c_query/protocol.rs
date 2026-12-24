@@ -1229,7 +1229,7 @@ mod tests {
         use crate::node::n2c_query::QueryHandler;
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
-        let state = Arc::new(make_nm_state());
+        let state = crate::node::n2c_query::AcquiredState::from(Arc::new(make_nm_state()));
         // BlockQuery [0, QueryIfCurrent [0, [era, [2, keys]]]]
         let query = [
             &[0x82, 0x00, 0x82, 0x00, 0x82, state.era as u8, 0x82, 0x02][..],

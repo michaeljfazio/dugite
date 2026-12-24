@@ -137,22 +137,16 @@ pub(crate) fn field_outside_era(era: ShelleyBasedEra, utxo: &UtxoSnapshot) -> Op
 /// point of #1068: every query in one `MsgAcquire..MsgRelease` session must
 /// answer from the same ledger point.
 pub(crate) fn acquired_point(state: &NodeStateSnapshot) -> UtxoViewPoint {
-    match &state.tip.point {
-        dugite_primitives::block::Point::Origin => UtxoViewPoint::Origin,
-        dugite_primitives::block::Point::Specific(slot, hash) => UtxoViewPoint::Specific {
-            slot: slot.0,
-            hash: *hash.as_bytes(),
-        },
-    }
+    crate::node::serve::view_point(&state.tip.point)
 }
 
-/// The acquired point is no longer reconstructible.
+/// The UTxO set at the acquired point cannot be made any more.
 ///
-/// Upstream cannot reach this state — its `LedgerDB` retains the acquired
-/// state for the acquisition's life — and neither can dugite in practice,
-/// since `acquire` only pins the current tip and the volatile window is `k`
-/// blocks. Answering from the live set instead would be precisely the silent
-/// torn read #1068 removes, so this refuses rather than guesses.
+/// cardano-node cannot get here, because a client holds the set it has acquired, and neither
+/// can a node with a UTxO store (`serve::AcquiredUtxos`). The in-memory set has no view to
+/// hold, and a set acquired while the store was being restored is not held either: those are
+/// made from the live one, for as long as the point is in the volatile window. Answering from
+/// the live set as it is would be the silent torn read of #1068, so this refuses.
 fn unpinnable(query: &str, at: &UtxoViewPoint) -> QueryResult {
     tracing::warn!(
         query,
