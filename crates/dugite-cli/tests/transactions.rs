@@ -159,3 +159,52 @@ fn a_transaction_with_rare_fields_is_that_of_cardano_cli() {
     let (same, refused) = compare(recorded, &refused_by_us, &[], &[]);
     assert_eq!((same, refused), (69, 63));
 }
+
+/// cardano-cli's `build` limits the loss by itself, ours with a fee does not: it says so and writes
+/// the transaction of `build-raw`, which says nothing, as in cardano-cli.
+#[test]
+fn build_warns_of_collateral_without_a_limit() {
+    const ADDRESS: &str = "addr_test1vp2fg770ddmqxxduasjsas39l5wwvwa04nj8ud95fde7f7guscp6v";
+    let dir = tempfile::tempdir().unwrap();
+    let run = |command: &str, more: &[&str]| {
+        let (input, collateral) = ("aa".repeat(32) + "#0", "00".repeat(32) + "#0");
+        let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+            .args(["transaction", command, "--tx-in", &input, "--fee", "5"])
+            .args(["--tx-out", &format!("{ADDRESS}+1000000")])
+            .args(
+                more.iter()
+                    .map(|arg| arg.replace("COLLATERAL", &collateral)),
+            )
+            .args(["--out-file", "tx"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{command} {more:?}: {stderr}");
+        (std::fs::read(dir.path().join("tx")).unwrap(), stderr)
+    };
+    let back = format!("{ADDRESS}+4700000");
+    let inputs = ["--tx-in-collateral", "COLLATERAL"];
+    let total = ["--tx-total-collateral", "300000"];
+    let back = ["--tx-out-return-collateral", &back];
+    for (more, warns) in [
+        (vec![], false),
+        (inputs.to_vec(), true),
+        ([inputs, total].concat(), false),
+        ([inputs, back].concat(), false),
+        ([inputs, total, back].concat(), false),
+    ] {
+        let (built, warning) = run("build", &more);
+        let (raw, silent) = run("build-raw", &more);
+        assert_eq!(built, raw, "{more:?}");
+        assert_eq!(silent, "", "{more:?}");
+        match warns {
+            false => assert_eq!(warning, "", "{more:?}"),
+            true => {
+                for option in [total[0], back[0]] {
+                    assert!(warning.contains(option), "{warning}");
+                }
+            }
+        }
+    }
+}
