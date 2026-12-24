@@ -114,6 +114,83 @@ async fn a_wrong_nonce_in_an_import_is_told_to_the_operator() {
     }
 }
 
+/// A producer with two relays and a wrong nonce: three addresses never come. After five
+/// minutes with nothing but refusals the operator is told, once. A block of a peer that is
+/// applied ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_producer_with_two_relays_is_told_of_its_wrong_state() {
+    let (mut h, tip, _) = node().await;
+    let honest = chain(&h, tip, 2, 1).await.remove(0).1;
+    h.node.ledger_state.write().await.consensus.epoch_nonce = Hash32::from_bytes([0xee; 32]);
+    let shadow = h.node.header_shadow.clone();
+    shadow.publish_recomputed(&*h.node.ledger_state.read().await);
+    let relays: [std::net::SocketAddr; 2] = [1u8, 2].map(|n| ([192, 0, 2, n], 3001).into());
+    let refuse_both = async || {
+        for relay in relays {
+            let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, relay);
+            peer.anchor(&at(tip));
+            assert!(blames(&mut peer, &honest).await, "{relay}");
+        }
+    };
+    let (log, _guard) = Log::start();
+    let errors_after = |secs: u64| {
+        let now = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+        shadow.tell_if_every_peer_is_refused(relays.iter(), now);
+        log.take()
+    };
+    refuse_both().await;
+    log.take();
+    assert_eq!(errors_after(240), "");
+    let error = errors_after(301);
+    for part in [
+        " ERROR ",
+        "peers=2 minutes=5",
+        "Either the peers or this node's own state are wrong",
+        "import the ledger state again",
+    ] {
+        assert!(error.contains(part), "no {part} in {error}");
+    }
+    assert_eq!(errors_after(900), "", "once");
+
+    // A right state would have applied the relays' block; this one applies a block that is
+    // right by it.
+    let block = chain(&h, tip, 2, 1).await.remove(0).0;
+    h.deliver(&block).await;
+    log.take();
+    assert_eq!(errors_after(900), "", "a block of a peer was applied");
+}
+
+/// A forger beside an honest peer raises no alarm: not while the honest headers come, and
+/// not while the chain stands still and the honest peer has nothing to send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forger_beside_an_honest_peer_raises_no_alarm() {
+    let (h, tip, slot) = node().await;
+    let honest = chain(&h, tip, 2, 1).await.remove(0).1;
+    let forged = second(&h, tip, slot, |hd| hd.vrf_vkey[0] ^= 1).await;
+    let (forger, good) = (([192, 0, 2, 1], 3001).into(), ([192, 0, 2, 2], 3001).into());
+    let (log, _guard) = Log::start();
+    for sends in [true, false] {
+        let shadow = Arc::new(HeaderShadow::new(Arc::new(NodeMetrics::new())));
+        shadow.publish(&*h.node.ledger_state.read().await);
+        let from = |addr| {
+            let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+            peer.anchor(&at(tip));
+            peer
+        };
+        assert!(blames(&mut from(forger), &forged).await);
+        if sends {
+            assert_eq!(send(&mut from(good), &honest).await, Finding::Passed);
+        }
+        log.take();
+        let later = tokio::time::Instant::now() + std::time::Duration::from_secs(1_000);
+        shadow.tell_if_every_peer_is_refused([forger, good].iter(), later);
+        assert_eq!(log.take(), "", "the honest peer sends: {sends}");
+        // Control: without the honest peer the same forger does raise it.
+        shadow.tell_if_every_peer_is_refused([forger].iter(), later);
+        assert!(log.take().contains(" ERROR "));
+    }
+}
+
 /// An honest peer changes to another honest chain and back while our own chain grows on
 /// the first and then leaves it. No header of either chain is refused.
 #[tokio::test(flavor = "multi_thread")]

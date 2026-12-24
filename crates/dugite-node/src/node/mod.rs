@@ -7406,6 +7406,9 @@ impl Node {
                         lifecycle
                             .notice_if_no_peer_shares_our_chain(std::time::Instant::now())
                             .await;
+                        lifecycle
+                            .notice_if_every_peer_is_refused(tokio::time::Instant::now())
+                            .await;
                     }
 
                     // ── Apply any pending RuntimeConfig update ───────────

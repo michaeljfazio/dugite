@@ -3010,6 +3010,15 @@ impl ConnectionLifecycleManager {
         );
     }
 
+    /// Tell the operator when for minutes every peer that sent us headers was refused.
+    pub(crate) async fn notice_if_every_peer_is_refused(&self, now: tokio::time::Instant) {
+        let chains = self.candidate_chains.read().await;
+        // Not a peer that is only being asked.
+        let followed = chains.iter().filter(|(_, c)| c.intersected);
+        self.header_shadow
+            .tell_if_every_peer_is_refused(followed.map(|(addr, _)| addr), now);
+    }
+
     /// Raise [`Self::death_notice`] when `conn`'s mux ends.
     ///
     /// A teardown we chose raises it as well, and changes nothing: those
