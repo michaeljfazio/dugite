@@ -99,13 +99,29 @@ const PER_COMPACTED_ENTRY: usize = 40;
 /// Opening a run needs no hashes, but holds the index and the filter twice while it
 /// decodes their files: about 20 bytes.
 const PER_OPENED_ENTRY: usize = 32;
+/// The least there can be for `MANY` entries: the hashes for a compaction, and the
+/// filter, at 10 bits for each entry, for an open run.
+const LEAST_COMPACTED: usize = MANY as usize * 16;
+const LEAST_OPENED: usize = MANY as usize * 10 / 8;
 const FEW: u32 = 10_000;
 const MANY: u32 = 60_000;
 
-/// `small` and `large` are the peaks with `FEW` and `MANY` entries.
-fn assert_no_entries_are_held(what: &str, per_entry: usize, small: usize, large: usize) {
+/// `small` and `large` are the peaks with `FEW` and `MANY` entries. `least` is what
+/// `large` cannot be below: only this thread is counted, so work that moved to
+/// another one, or a counter that counts nothing, would keep every upper bound.
+fn assert_no_entries_are_held(
+    what: &str,
+    least: usize,
+    per_entry: usize,
+    small: usize,
+    large: usize,
+) {
     let data = MANY as usize * VALUE;
     println!("{what}: {FEW} entries: {small} bytes, {MANY} entries: {large}");
+    assert!(
+        large >= least,
+        "{what}: only {large} bytes counted, and it must hold {least}"
+    );
     assert!(
         large < PAGES + MANY as usize * per_entry,
         "{what}: {large} bytes held for {data} bytes of values"
@@ -121,11 +137,20 @@ fn assert_no_entries_are_held(what: &str, per_entry: usize, small: usize, large:
 #[test]
 fn a_compaction_does_not_hold_its_entries() {
     let [small, large] = [FEW, MANY].map(|n| compacted(n).2);
-    assert_no_entries_are_held("compaction", PER_COMPACTED_ENTRY, small, large);
+    assert_no_entries_are_held(
+        "compaction",
+        LEAST_COMPACTED,
+        PER_COMPACTED_ENTRY,
+        small,
+        large,
+    );
 }
 
 /// Nor does opening a store, which reads all of every run: whichever way it is
 /// opened or restored.
+///
+/// Not noticed here: an open that keeps the filter on this thread and only reads the
+/// pages on another one. What that thread holds would not be counted.
 #[test]
 fn opening_a_store_does_not_hold_its_entries() {
     let peaks = [FEW, MANY].map(|n| {
@@ -152,6 +177,6 @@ fn opening_a_store_does_not_hold_its_entries() {
         ]
     });
     for ((what, small), (_, large)) in peaks[0].into_iter().zip(peaks[1]) {
-        assert_no_entries_are_held(what, PER_OPENED_ENTRY, small, large);
+        assert_no_entries_are_held(what, LEAST_OPENED, PER_OPENED_ENTRY, small, large);
     }
 }
