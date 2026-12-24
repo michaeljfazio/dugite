@@ -72,7 +72,7 @@ pub(super) fn node_config_with(
 
 /// A node with k = 3 whose chain is B1..=B10, with a ledger snapshot at B2 (k
 /// deep after the restart, so the startup replay starts there). The runtime
-/// retention is the production default (10 000 blocks), so before shutdown
+/// retention is 10 000 blocks (`DUGITE_VOLATILE_RETAIN`), so before shutdown
 /// every block is still volatile. `blocks[i]` is B(i+1). The Byron genesis
 /// has the same k.
 pub(super) async fn chain(
@@ -95,7 +95,7 @@ async fn chain_with(
     )
     .await;
     assert_eq!(h.node.consensus.security_param, K, "consensus runs on k");
-    // The production retention, set on the node: `DUGITE_VOLATILE_RETAIN` is
+    // A wide retention, set on the node: `DUGITE_VOLATILE_RETAIN` is
     // shared by every test of the process under `cargo test`, and other
     // tests set it to 2.
     h.node.volatile_retain_override = Some(10_000);
@@ -114,6 +114,23 @@ async fn chain_with(
         "the runtime flush keeps far more than k blocks volatile"
     );
     (h, blocks)
+}
+
+/// Unless told otherwise the running node keeps the last k blocks volatile and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_running_node_copies_every_block_that_is_more_than_k_deep() {
+    let config = |dir: &std::path::Path| node_config_with(dir, Some(K));
+    let mut h = Harness::new_with_config(PV, K, in_memory(), |g| g, config).await;
+    assert!(h.node.volatile_retain_override.is_none(), "control");
+    let mut blocks = vec![h.bootstrap(Era::Conway, PV).await];
+    for block_no in 2..=TIP_BLOCK {
+        let tip = *blocks.last().unwrap();
+        blocks.push(extend(&mut h, tip.0 + 1, block_no, tip.1).await);
+        h.node.run_background_maintenance().await;
+        let immutable = h.node.chain_db.read().await.get_immutable_tip_point();
+        let expected = blocks.len().checked_sub(K as usize + 1);
+        assert_eq!(immutable, expected.map(|i| point(blocks[i])), "{block_no}");
+    }
 }
 
 /// The graceful stop as `run` performs it: the shutdown flush (which persists

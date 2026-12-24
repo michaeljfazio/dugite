@@ -590,7 +590,7 @@ step "14. CASE 2 — dugite logs its fork-too-deep / max-rollback class"
 # 'ForkTooDeep|fork too deep|max rollback|rollback.*exceed' across crates/ —
 # both are legitimate evidence of the same contract and either may fire
 # first depending on whether ChainSync's FindIntersect still resolves inside
-# the (10 000-block) volatile window or not:
+# the (k-block) volatile window or not:
 #   (a) crates/dugite-node/src/node/sync.rs ~5377-5397 — FindIntersect only
 #       matches at Origin and our chain is > k blocks along: INFO
 #       "ChainSync intersection only at genesis (peer far behind our

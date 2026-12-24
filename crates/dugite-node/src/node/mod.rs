@@ -11669,23 +11669,12 @@ impl Node {
         if std::env::var_os("DUGITE_NO_MAINT").is_some() {
             return;
         }
-        // Volatile retention window: how many recent blocks to keep resident in
-        // VolatileDB before finalising to ImmutableDB.  This is deliberately far
-        // larger than the protocol security parameter `k` (2160) — keeping extra
-        // *already-finalised* blocks volatile is safe (it only costs memory) and
-        // it keeps the ImmutableDB tip trailing the active sync tip by a wide
-        // margin.  That margin is what prevents the immutable tip from advancing
-        // through the slot region where freshly-connected peers place their
-        // initial ChainSync intersection: during a from-genesis sync the tip
-        // races ahead while peers that connected early still hold a low
-        // intersection point, and if the immutable tip overtakes that point the
-        // peer is forced to re-intersect and re-stream already-known headers,
-        // which the BlockFetch pipeline drains to empty (the
-        // `prune_already_known_pending_headers` storm) and the sync stalls.  A
-        // window comfortably past the connection-storm settling point (~5 k
-        // blocks) avoids this entirely.  The O(window) per-block
-        // `get_all_fork_tips` scan at 10 k is ~0.6 ms — a >1000 blk/s ceiling,
-        // far above the sustained Byron apply rate.
+        // How many blocks of the selected chain stay in the VolatileDB: k, as in
+        // cardano-node, which copies every block that is more than k deep
+        // (`copyToImmutableDB`, ouroboros-consensus 5.5.0.0
+        // `ChainDB/Impl/Background.hs`). It was 10 000 while a peer was disconnected
+        // when the immutable tip had overtaken the point where it met us.
+        // `DUGITE_VOLATILE_RETAIN` keeps more; less than k is raised to k.
         #[cfg(test)]
         let retain_override = self.volatile_retain_override;
         #[cfg(not(test))]
@@ -11696,7 +11685,7 @@ impl Node {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
             })
-            .unwrap_or(10_000)
+            .unwrap_or(0)
             .max(self.consensus.security_param);
         // One pass copies at most 1000 blocks. A larger backlog (after the upgrade of a
         // database that could not copy, for example) takes several passes, and the main
