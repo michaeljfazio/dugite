@@ -1277,6 +1277,13 @@ impl NodePeerManager {
         self.acquired.insert(*addr);
     }
 
+    /// Whether our governor has this peer.
+    pub fn is_established(&self, addr: &SocketAddr) -> bool {
+        self.inner
+            .get_peer(addr)
+            .is_some_and(|p| matches!(p.state, PeerState::Warm | PeerState::Hot))
+    }
+
     /// Keep some of the peers that dialled us, also once their connection has ended.
     /// Returns how many.
     ///
@@ -1444,8 +1451,18 @@ impl NodePeerManager {
     /// The peer could not be promoted because of the connection that it has with us. That
     /// counts like a failed dial, and the connection stays the peer's.
     pub fn acquisition_failed(&mut self, addr: &SocketAddr) {
+        self.fail_but_stay_connected(addr, Self::peer_failed);
+    }
+
+    /// The connection that our governor had with this peer has failed, and the peer has
+    /// another one with us, which stays the peer's.
+    pub fn established_peer_lost(&mut self, addr: &SocketAddr) {
+        self.fail_but_stay_connected(addr, Self::established_peer_failed);
+    }
+
+    fn fail_but_stay_connected(&mut self, addr: &SocketAddr, fail: fn(&mut Self, &SocketAddr)) {
         let state = self.conn_states.get(addr).copied();
-        self.peer_failed(addr);
+        fail(self, addr);
         if let Some(state) = state {
             self.conn_states.insert(*addr, state);
         }

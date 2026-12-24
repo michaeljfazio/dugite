@@ -2952,7 +2952,11 @@ impl ConnectionLifecycleManager {
 
     /// Record a failure and close the peer's connections.
     async fn fail_peer(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
-        peer_manager.established_peer_failed(&addr);
+        // cardano-node's governor counts the failures of its established peers only
+        // (`Governor/Monitor.hs` L146-201).
+        if peer_manager.is_established(&addr) {
+            peer_manager.established_peer_failed(&addr);
+        }
         if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
             debug!(%addr, error = %e, "peer-failure teardown: no live connection");
@@ -3166,6 +3170,8 @@ impl ConnectionLifecycleManager {
     async fn connection_died(&mut self, cid: ConnectionId, peer_manager: &mut NodePeerManager) {
         let addr = cid.remote;
 
+        // Before anything of the peer changes.
+        let established = peer_manager.is_established(&addr);
         let mut was_hot = false;
         let mut was_ours = false;
         let mut pruned_inbound = false;
@@ -3195,11 +3201,18 @@ impl ConnectionLifecycleManager {
                 info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
                 return;
             }
-            if pruned_inbound {
-                // We closed it, and our governor did not have it: no failure. One that it
-                // had is lost to it like any other, as in cardano-node.
+            if !established {
+                // Our governor did not have it: no failure. One that it had is lost to it
+                // like any other, whoever opened or closed it, as in cardano-node.
                 peer_manager.peer_disconnected(&addr);
-                debug!(%cid, "closed an inbound connection to make room");
+                if pruned_inbound {
+                    debug!(%cid, "closed an inbound connection to make room");
+                } else if stranger {
+                    // Why it died is logged where it did; strangers come and go.
+                    debug!(%cid, "removed dead inbound connection (last to peer)");
+                } else {
+                    warn!(%cid, "removed dead inbound connection (last to peer)");
+                }
                 return;
             }
             // #908: an unexpected death IS a failed connection attempt —
@@ -3211,12 +3224,7 @@ impl ConnectionLifecycleManager {
             // so it happens even when the peer is forgotten outright.
             peer_manager.peer_disconnected(&addr);
             peer_manager.established_peer_failed(&addr);
-            // Why it died is logged where it did; strangers come and go.
-            if stranger {
-                debug!(%cid, "removed dead inbound connection (last to peer)");
-            } else {
-                warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
-            }
+            warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
         } else {
             if pruned_inbound {
                 debug!(%cid, "closed an inbound connection to make room (peer still has another)");
@@ -3225,43 +3233,34 @@ impl ConnectionLifecycleManager {
             } else {
                 warn!(%cid, was_hot, "removed dead connection (peer still has another)");
             }
-            // Its hot protocols have ended with it, asked to or not:
-            // `settle_clean_ends` makes the peer warm on the other one.
-            // cardano-node can hold two connections with a peer as well, but
-            // its governor follows one of them; losing it makes the peer cold
-            // with a failure (ouroboros-network 2.1.1.0 `Governor/Monitor.hs`
-            // L186-201, `connections`). It connects again after 10 s plus 0.1 to
-            // 4 s, however often that has happened: only the delay after a failed
-            // dial grows (`Governor/EstablishedPeers.hs` L525-530). Here the peer
-            // stays warm on the other one, and waits 10 s plus 0.1 to 10 s. The
-            // failure is counted all the same, unless the governor was demoting
-            // the peer, and at the sixth in a row the peer is forgotten.
-            if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
+            // cardano-node's governor follows one connection of a peer. When that ends, the
+            // peer is cold with a failure, whatever else is open: "Asynchronous transition
+            // to cold peer can only be a result of a failure" (ouroboros-network 2.1.1.0
+            // `Governor/Monitor.hs` L166-181). The other connection stays the peer's, and
+            // the next promotion takes it if it is duplex. Were no failure counted, a peer
+            // could drop us as often as it likes by keeping a second connection.
+            let another_is_ours = self
+                .connections
+                .iter()
+                .any(|(c, conn)| c.remote == addr && conn.is_in_our_use());
+            if was_ours && !another_is_ours {
+                let end = self.clean_ends.remove(&addr);
+                self.candidate_chains.write().await.remove(&addr);
+                if end.is_some_and(|end| end.by_governor) {
+                    info!(%cid, "lost the connection while the governor demoted the peer");
+                } else {
+                    peer_manager.established_peer_lost(&addr);
+                }
+                peer_manager.outbound_released(&addr);
+            } else if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
+                // `settle_clean_ends` makes the peer warm on the one that we have too.
                 end.died = true;
                 end.stop.cancel();
                 if !end.by_governor {
                     peer_manager.count_failure(&addr);
                 }
             }
-            // The peer stays warm on the other one: that is in our use now, if it can be.
-            if was_ours {
-                match self.acquire_connection(addr, peer_manager) {
-                    Ok(()) | Err(LifecycleError::AlreadyConnected(_)) => {}
-                    Err(e) => {
-                        debug!(%addr, "cold, its other connection is not for us: {e}");
-                        peer_manager.outbound_released(&addr);
-                    }
-                }
-            }
             self.connections_changed(addr, peer_manager);
-            if was_hot && peer_manager.failed_too_often(&addr) {
-                // We have no connection with a peer that we do not know.
-                info!(%addr, "forgetting a peer that failed too often");
-                if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
-                    debug!(%addr, error = %e, "closing the other connection of a failed peer");
-                }
-                peer_manager.forget_failed(&addr);
-            }
         }
     }
 
