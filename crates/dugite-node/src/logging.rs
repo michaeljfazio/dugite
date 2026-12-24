@@ -205,6 +205,9 @@ fn acts_on_the_reader(c: char) -> bool {
 /// characters of [`acts_on_the_reader`] escaped. tracing-subscriber 0.3.24 leaves them in a
 /// field given with `%`, and the line feed in the message as well, so that a peer could
 /// write escape sequences or a whole line of its own into the log.
+///
+/// A value with a `=` is quoted, as `&str` values always are, so that a peer's text cannot
+/// pass for a field of ours. The message is not: ours comes before the peer's text in it.
 struct EscapedFields;
 
 impl<'a> MakeVisitor<Writer<'a>> for EscapedFields {
@@ -219,6 +222,13 @@ struct EscapedVisitor<'a>(DefaultVisitor<'a>);
 
 impl Visit for EscapedVisitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() != "message" {
+            let text = format!("{value:?}");
+            if text.contains('=') {
+                self.0.record_debug(field, &Escaped(&text));
+                return;
+            }
+        }
         self.0.record_debug(field, &Escaped(value));
     }
 
@@ -226,7 +236,7 @@ impl Visit for EscapedVisitor<'_> {
         if field.name() == "message" {
             self.record_debug(field, &format_args!("{value}"));
         } else {
-            self.record_debug(field, &value);
+            self.0.record_debug(field, &Escaped(&value));
         }
     }
 }
@@ -638,6 +648,22 @@ mod tests {
         let last: serde_json::Value = serde_json::from_str(json.lines().last().unwrap()).unwrap();
         assert_eq!(last["fields"]["display"], HOSTILE);
         assert_eq!(last["fields"]["text"], HOSTILE);
+    }
+
+    /// Text of a peer that looks like fields of ours stays inside its own field.
+    #[test]
+    fn a_peers_text_cannot_add_a_field() {
+        let written = Written::default();
+        crate::test_log::keep_callsites_live();
+        let subscriber = Registry::default().with(text_layer(written.clone(), false));
+        tracing::subscriber::with_default(subscriber, || {
+            let forged = r#"x" tip_slot=9"#;
+            tracing::warn!(display = %forged, text = forged, slot = 5, "refused");
+        });
+        let line = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let quoted = r#""x\" tip_slot=9""#;
+        let fields = format!("refused display={quoted} text={quoted} slot=5");
+        assert!(line.contains(&fields), "{line}");
     }
 
     /// Our own colours stay.
