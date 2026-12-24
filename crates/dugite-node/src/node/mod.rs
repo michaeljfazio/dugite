@@ -3604,6 +3604,13 @@ impl Node {
             );
         }
 
+        if ledger.tip.point == Point::Origin {
+            info!(
+                "The stake in the ledger snapshot was not compared with that of its UTxO set: \
+                 the ledger starts from genesis, without a snapshot"
+            );
+        }
+
         // After attaching the UTxO store, rebuild stake distribution and snapshot
         // pool stakes so that block production has correct data immediately on restart.
         // Without this, a block producer restored from snapshot may see pool_stake=0
@@ -3611,6 +3618,10 @@ impl Node {
         if ledger.tip.point != Point::Origin && !ledger.utxo.utxo_set.is_empty() {
             info!("Rebuilding stake distribution from UTxO store for snapshot consistency");
             if !stake_rebuilt {
+                info!(
+                    "The stake in the ledger snapshot was not compared with that of its UTxO set: \
+                     the snapshot holds its UTxO set itself, and loading it added up the stake"
+                );
                 ledger.rebuild_stake_distribution();
             }
             dugite_storage::progress::mark();

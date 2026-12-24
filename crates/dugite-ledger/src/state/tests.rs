@@ -20083,7 +20083,7 @@ fn drep_absent_from_the_frozen_registry_is_not_expired() {
 
 /// Collects everything the subscriber writes.
 #[derive(Clone, Default)]
-struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct LogCapture(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogCapture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -23858,7 +23858,7 @@ fn positive_circulation_is_unchanged_by_signed_circulation() {
 // `95b369053fd32422695a81fb7d5289d6dd35eee2`.
 // ═══════════════════════════════════════════════════════════════════════════
 
-mod gov_import {
+pub(super) mod gov_import {
     use super::*;
     use dugite_serialization::haskell_snapshot::govstate::{HaskellCommittee, HaskellGovRoots};
     use dugite_serialization::haskell_snapshot::types::{
@@ -23877,7 +23877,7 @@ mod gov_import {
         p
     }
 
-    pub(super) fn base_hs() -> HaskellLedgerState {
+    pub(in crate::state) fn base_hs() -> HaskellLedgerState {
         let mut hs =
             dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(pv10(), pv10());
         hs.epoch = EpochNo(E);

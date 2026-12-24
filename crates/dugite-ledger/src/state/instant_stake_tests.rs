@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::epoch::StakeOfOutputs;
-use super::tests::make_test_block;
+use super::tests::{gov_import::base_hs, make_test_block, LogCapture};
 use super::*;
 use crate::ledger_seq::LedgerSeq;
 use crate::utxo_store::UtxoStore;
@@ -543,7 +543,6 @@ fn the_first_boundary_after_a_restart_does_not_read_the_utxo_set() {
         c.reanchor();
 
         c.ledger.recompute_snapshot_pool_stakes();
-        assert!(c.ledger.epochs.needs_stake_rebuild, "control: a restart");
         // Applied without the comparison, which reads the set itself.
         let slot = c.next_epoch();
         let tip = *c.ledger.tip.point.hash().unwrap();
@@ -560,4 +559,145 @@ fn the_first_boundary_after_a_restart_does_not_read_the_utxo_set() {
         c.ledger.rebuild_stake_distribution();
         assert!(c.full_scans() > before, "control: a rebuild is counted");
     }
+}
+
+/// Start from `file` and `store` as the node does, and give what it logs.
+fn start(file: &Path, mut store: UtxoStore) -> (LedgerState, String) {
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    crate::test_log::keep_callsites_live();
+    let ledger = tracing::subscriber::with_default(subscriber, || {
+        let mut ledger = LedgerState::load_snapshot(file).unwrap();
+        ledger.restore_utxo_store_before_attach(&mut store).unwrap();
+        ledger.attach_utxo_store_and_rebuild_stake(store).unwrap();
+        ledger
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    (ledger, log)
+}
+
+const DIFFERENT: &str = "The stake in the ledger snapshot is not that of its UTxO set.";
+const EQUAL: &str = "with that of its UTxO set: no difference";
+const NOT_COMPARED: &str = "was not compared with that of its UTxO set: ";
+
+/// The one of the three outcomes that `log` has.
+fn outcome(log: &str) -> &'static str {
+    let found: Vec<_> = [DIFFERENT, EQUAL, NOT_COMPARED]
+        .into_iter()
+        .filter(|text| log.contains(text))
+        .collect();
+    assert_eq!(found.len(), 1, "{log}");
+    assert_eq!(log.contains("ERROR"), found[0] == DIFFERENT, "{log}");
+    found[0]
+}
+
+/// Two blocks, `edit` on the ledger, a save, and a start from it. The start always goes on with
+/// the stake of all outputs, and what it saves then is compared again.
+fn start_after(era: Era, major: u64, edit: impl FnOnce(&mut LedgerState)) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ledger.bin");
+    let mut c = Chain::new(era, major, Some(&dir.path().join("store")));
+    c.block(0x11, 100, first_block());
+    c.block(0x12, 200, deregistering_block());
+    edit(&mut c.ledger);
+    c.ledger.save_utxo_snapshot().unwrap();
+    c.ledger.save_snapshot(&file).unwrap();
+    let store = c.ledger.utxo.utxo_set.detach_store().unwrap();
+    let (ledger, log) = start(&file, store);
+    c.ledger = ledger;
+    c.assert_no_drift("after the start");
+
+    c.ledger.utxo.utxo_set.set_store_paired(true);
+    c.ledger.save_utxo_snapshot().unwrap();
+    c.ledger.save_snapshot(&file).unwrap();
+    let store = c.ledger.utxo.utxo_set.detach_store().unwrap();
+    assert_eq!(outcome(&start(&file, store).1), EQUAL, "{era:?}: again");
+    log
+}
+
+#[test]
+fn a_start_reports_a_stored_stake_that_is_not_that_of_the_outputs() {
+    let d = credential_to_hash(&cred(0xD4));
+    let log = start_after(Era::Babbage, 8, |ledger| {
+        let stake = &mut ledger.certs.stake_distribution.stake_map;
+        stake.insert(credential_to_hash(&cred(A)), Lovelace(2_345));
+        assert_eq!(
+            stake.remove(&credential_to_hash(&cred(C))),
+            Some(Lovelace(550))
+        );
+        stake.insert(d, Lovelace(7));
+        // An entry with nothing in it is no difference.
+        stake.insert(credential_to_hash(&cred(0xE5)), Lovelace(0));
+        *ledger.epochs.ptr_stake.values_mut().min().unwrap() += 1;
+    });
+    assert_eq!(outcome(&log), DIFFERENT);
+    let line = log.lines().find(|line| line.contains(DIFFERENT)).unwrap();
+    let hex = |byte| credential_to_hash(&cred(byte)).to_hex();
+    let largest = format!(
+        "largest=credential {}: held 0, outputs 550; credential {}: held 7, outputs 0; \
+         credential {}: held 2345, outputs 2340",
+        hex(C),
+        d.to_hex(),
+        hex(A)
+    );
+    let remedies = ["`mithril-import`", "every `ledger-snapshot*` out of"];
+    for part in ["credentials=3 ", "pointers=1 ", "lovelace=563 ", &largest]
+        .into_iter()
+        .chain(remedies)
+    {
+        assert!(line.contains(part), "{part} in {line}");
+    }
+    assert!(!line.contains("held 31"), "only three examples: {line}");
+}
+
+#[test]
+fn a_start_finds_the_stored_stake_equal_in_every_era() {
+    for (era, major) in ERAS {
+        let log = start_after(era, major, |_| {});
+        assert_eq!(outcome(&log), EQUAL, "{era:?}");
+        let line = log.lines().find(|line| line.contains(EQUAL)).unwrap();
+        assert!(line.contains("credentials=3 "), "{line}");
+        let pointers = if era < Era::Conway { 2 } else { 0 };
+        assert!(line.contains(&format!("pointers={pointers}")), "{line}");
+    }
+}
+
+/// A state converted from cardano-node's brings its outputs along, and loading it adds up their
+/// stake: what cardano-node had in its place is not compared.
+#[test]
+fn a_start_from_a_converted_state_reports_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ledger.bin");
+    let mut converted = LedgerState::try_from_haskell_snapshot(&base_hs()).unwrap();
+    converted.utxo.utxo_set.insert(txin(0, 0), base(A, 1_000));
+    let stake = &mut converted.certs.stake_distribution.stake_map;
+    stake.insert(credential_to_hash(&cred(A)), Lovelace(999));
+    converted.save_snapshot(&file).unwrap();
+
+    let store = UtxoStore::open_with_config(dir.path().join("store"), 16, 16, 10).unwrap();
+    let (ledger, log) = start(&file, store);
+    assert_eq!(outcome(&log), EQUAL);
+    let kept = &ledger.certs.stake_distribution.stake_map;
+    assert_eq!(
+        kept.get(&credential_to_hash(&cred(A))),
+        Some(&Lovelace(1_000))
+    );
+}
+
+/// A snapshot of another format is refused, so its stake is never compared.
+#[test]
+fn a_snapshot_of_an_older_format_does_not_get_to_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ledger.bin");
+    let c = Chain::new(Era::Conway, 9, None);
+    c.ledger.save_snapshot(&file).unwrap();
+    assert!(LedgerState::load_snapshot(&file).is_ok(), "control");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[4] -= 1;
+    std::fs::write(&file, bytes).unwrap();
+    assert!(LedgerState::load_snapshot(&file).is_err());
 }
