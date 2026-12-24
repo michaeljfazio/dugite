@@ -53,8 +53,9 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_null, decode_rational, decode_reward_address, decode_text, decode_uint,
-    expect_bls_key_nothing, skip_cbor_value, MapReader,
+    decode_hash32, decode_null, decode_rational, decode_relay_ip, decode_relay_port,
+    decode_reward_address, decode_text, decode_uint, expect_bls_key_nothing, skip_cbor_value,
+    MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellRelay, HaskellRewardAccount, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
@@ -614,47 +615,16 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
             }
 
             // port: nullable uint
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (port, n) = decode_relay_port(&data[off..])?;
             off += n;
-            let port = if is_null {
-                None
-            } else {
-                let (p, n) = decode_uint(&data[off..])?;
-                off += n;
-                Some(p as u16)
-            };
 
             // ipv4: nullable bytes(4)
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (ipv4, n) = decode_relay_ip(&data[off..])?;
             off += n;
-            let ipv4 = if is_null {
-                None
-            } else {
-                let (b, n) = decode_bytes(&data[off..])?;
-                off += n;
-                if b.len() == 4 {
-                    Some([b[0], b[1], b[2], b[3]])
-                } else {
-                    None
-                }
-            };
 
             // ipv6: nullable bytes(16)
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (ipv6, n) = decode_relay_ip(&data[off..])?;
             off += n;
-            let ipv6 = if is_null {
-                None
-            } else {
-                let (b, n) = decode_bytes(&data[off..])?;
-                off += n;
-                if b.len() == 16 {
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(b);
-                    Some(arr)
-                } else {
-                    None
-                }
-            };
 
             Ok((HaskellRelay::SingleHostAddr(port, ipv4, ipv6), off))
         }
@@ -667,15 +637,8 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
             }
 
             // port: nullable uint
-            let (is_null, n) = decode_null(&data[off..])?;
+            let (port, n) = decode_relay_port(&data[off..])?;
             off += n;
-            let port = if is_null {
-                None
-            } else {
-                let (p, n) = decode_uint(&data[off..])?;
-                off += n;
-                Some(p as u16)
-            };
 
             // dns: text
             let (dns, n) = decode_text(&data[off..])?;

@@ -719,4 +719,17 @@ mod cap_tests {
     fn an_indefinite_cost_array_without_its_end_is_refused() {
         assert!(decode_cost_array(&[0x9f, 0, 0]).is_err());
     }
+
+    /// `[Int64]` (cardano-ledger 8af7a3a915, `Plutus/CostModels.hs` L172).
+    #[test]
+    fn a_cost_outside_64_signed_bits_is_refused() {
+        let model = |cost: &[u8]| [&[0xa1, 0x00, 0x81][..], cost].concat();
+        let max = [&[0x1b, 0x7f][..], &[0xff; 7]].concat();
+        let (read, _) = decode_cost_models(&model(&max)).unwrap();
+        assert_eq!(read.plutus_v1, Some(vec![i64::MAX]));
+
+        let above = [0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+        let e = decode_cost_models(&model(&above)).unwrap_err().to_string();
+        assert!(e.contains("9223372036854775808"), "{e}");
+    }
 }

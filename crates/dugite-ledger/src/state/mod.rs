@@ -1972,6 +1972,34 @@ impl LedgerState {
             .genesis_delegates
             .clone();
 
+        // ── Parts that are left out ──────────────────────────────────────
+        //
+        // The era change takes the instantaneous rewards of a last Babbage epoch into Conway
+        // (`TranslateEra ConwayEra DState`, cardano-ledger 8af7a3a915), whose rules neither
+        // pay nor clear them. So a sound file can hold some.
+        let dstate = &hs.new_epoch_state.cert_state.dstate;
+        let from_reserves = dstate.i_rewards_reserves.len();
+        let from_treasury = dstate.i_rewards_treasury.len();
+        let deltas = (dstate.delta_reserves, dstate.delta_treasury);
+        if from_reserves + from_treasury > 0 || deltas != (0, 0) {
+            warn!(
+                from_reserves,
+                from_treasury,
+                delta_reserves = deltas.0,
+                delta_treasury = deltas.1,
+                "The imported state holds instantaneous rewards from before Conway. No rule pays \
+                 them any more, so they are left out"
+            );
+        }
+        let entries = hs.new_epoch_state.skipped_utxo_entries;
+        if entries > 0 {
+            warn!(
+                entries,
+                "The imported state file holds UTxO entries itself, where cardano-node writes \
+                 none. They are left out, the UTxO comes from the tables file"
+            );
+        }
+
         // ── Opcert counters ──────────────────────────────────────────────
         let opcert_counters = hs.praos_state.opcert_counters.clone();
 

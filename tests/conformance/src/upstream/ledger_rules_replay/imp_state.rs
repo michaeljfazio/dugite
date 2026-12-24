@@ -157,6 +157,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
                 gov_state: ls.gov_state,
                 instant_stake: ls.instant_stake,
                 non_myopic: HaskellNonMyopic::default(),
+                skipped_utxo_entries: 0,
             };
             Ok(ImpState {
                 kind,

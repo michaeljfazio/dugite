@@ -434,7 +434,7 @@ fn decode_new_epoch_state_core(
     off += n;
 
     // [3][1] LedgerState = array(2) [CertState, UTxOState]
-    let (ls, n) = decode_ledger_state_core(&data[off..], inline_utxo)?;
+    let (ls, skipped_utxo_entries, n) = decode_ledger_state_core(&data[off..], inline_utxo)?;
     off += n;
     let HaskellBareLedgerState {
         cert_state,
@@ -486,6 +486,7 @@ fn decode_new_epoch_state_core(
         gov_state,
         instant_stake,
         non_myopic,
+        skipped_utxo_entries,
     };
 
     Ok((epoch, new_epoch_state, utxo, off))
@@ -494,11 +495,12 @@ fn decode_new_epoch_state_core(
 /// Decode `LedgerState = array(2) [CertState, UTxOState]`.
 ///
 /// `UTxOState = array(6) [utxo, deposited, fees, GovState, instantStake, donation]`.
-/// See [`decode_new_epoch_state_core`] for what `inline_utxo` selects.
+/// See [`decode_new_epoch_state_core`] for what `inline_utxo` selects. Returned with the state
+/// is the number of UTxO entries that were skipped.
 fn decode_ledger_state_core(
     data: &[u8],
     inline_utxo: bool,
-) -> Result<(HaskellBareLedgerState, usize), SerializationError> {
+) -> Result<(HaskellBareLedgerState, u64, usize), SerializationError> {
     let mut off = 0;
 
     let (ls_len, n) = decode_array_len(&data[off..])?;
@@ -522,13 +524,23 @@ fn decode_ledger_state_core(
         )));
     }
 
-    // [0] utxo_map — empty in an EmptyMK node snapshot, so production skips it.
+    // [0] utxo_map. cardano-node writes it empty and never uses what it reads there: its
+    // tables replace it before every block (`stowLedgerTables`, ouroboros-consensus
+    // 88ae3dbc2038, `Shelley/Ledger/Ledger.hs` L428-496).
+    let mut skipped_utxo_entries = 0;
     let utxo = if inline_utxo {
         let (entries, n) = decode_inline_utxo(&data[off..])?;
         off += n;
         entries
     } else {
-        off += skip_cbor_value(&data[off..])?;
+        let (mut reader, n) = MapReader::new(&data[off..])?;
+        off += n;
+        while reader.has_next(&data[off..])? {
+            off += skip_cbor_value(&data[off..])?;
+            off += skip_cbor_value(&data[off..])?;
+            skipped_utxo_entries += 1;
+        }
+        off += reader.finish(&data[off..])?;
         Vec::new()
     };
 
@@ -562,6 +574,7 @@ fn decode_ledger_state_core(
             instant_stake,
             donation,
         },
+        skipped_utxo_entries,
         off,
     ))
 }
@@ -605,7 +618,7 @@ fn decode_inline_utxo(data: &[u8]) -> Result<(Vec<HaskellUtxoEntry>, usize), Ser
 /// carrying its UTxO inline, as dumped by the cardano-ledger ImpSpec harness for
 /// the LEDGER rule. Requires the input to be consumed exactly.
 pub fn decode_bare_ledger_state(data: &[u8]) -> Result<HaskellBareLedgerState, SerializationError> {
-    let (ls, n) = decode_ledger_state_core(data, true)?;
+    let (ls, _, n) = decode_ledger_state_core(data, true)?;
     if n != data.len() {
         return Err(SerializationError::CborDecode(format!(
             "bare LedgerState: {} trailing byte(s)",
@@ -1003,6 +1016,7 @@ pub fn minimal_haskell_state_for_test(
         gov_state,
         instant_stake: HashMap::new(),
         non_myopic: HaskellNonMyopic::default(),
+        skipped_utxo_entries: 0,
     };
     let praos_state = HaskellPraosState {
         last_slot: None,

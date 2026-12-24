@@ -24981,6 +24981,55 @@ pub(super) mod gov_import {
         );
     }
 
+    /// What the import of `hs` logs from WARN on.
+    fn import_warnings(hs: &HaskellLedgerState) -> String {
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        crate::test_log::keep_callsites_live();
+        tracing::subscriber::with_default(subscriber, || {
+            LedgerState::try_from_haskell_snapshot(hs, NetworkId::Testnet).expect("imports")
+        });
+        let logs = capture.0.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
+    }
+
+    /// Each of the four parts is enough, and a state without any is imported in silence.
+    #[test]
+    fn an_import_reports_instantaneous_rewards_it_leaves_out() {
+        const MESSAGE: &str = "instantaneous rewards from before Conway";
+        assert!(!import_warnings(&base_hs()).contains(MESSAGE));
+        let credential = (0, Hash28::from_bytes([1; 28]));
+        for part in 0..4 {
+            let mut hs = base_hs();
+            let dstate = &mut hs.new_epoch_state.cert_state.dstate;
+            match part {
+                0 => dstate.i_rewards_reserves = [(credential, 5)].into(),
+                1 => dstate.i_rewards_treasury = [(credential, 5)].into(),
+                2 => dstate.delta_reserves = -5,
+                _ => dstate.delta_treasury = 5,
+            }
+            let logs = import_warnings(&hs);
+            assert!(logs.contains(MESSAGE), "part {part}: {logs}");
+        }
+    }
+
+    #[test]
+    fn an_import_reports_utxo_entries_it_leaves_out() {
+        const MESSAGE: &str = "The imported state file holds UTxO entries itself";
+        let mut hs = base_hs();
+        assert!(!import_warnings(&hs).contains(MESSAGE));
+        hs.new_epoch_state.skipped_utxo_entries = 3;
+        let logs = import_warnings(&hs);
+        assert!(
+            logs.contains(MESSAGE) && logs.contains("entries=3"),
+            "{logs}"
+        );
+    }
+
     /// The path a node takes: import, save the native snapshot, start from it,
     /// cross the boundary. The enactment is still applied after the round trip.
     #[test]

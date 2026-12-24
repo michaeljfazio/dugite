@@ -5,7 +5,7 @@ use super::govstate::{decode_committee, decode_govstate};
 use super::pparams::decode_pparams;
 use super::praos::decode_praos_state;
 use super::snapshots::decode_snapshots;
-use dugite_primitives::hash::Hash32;
+use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::{EpochNo, SlotNo};
 
 // ── decode_uint ────────────────────────────────────────────────────────────────
@@ -56,6 +56,22 @@ fn test_decode_int_negative() {
     assert_eq!(decode_int(&[0x20]).unwrap(), (-1, 1));
     // 0x37 = major 1, info 23 → -24
     assert_eq!(decode_int(&[0x37]).unwrap(), (-24, 1));
+}
+
+#[test]
+fn decode_int_refuses_what_does_not_fit_64_signed_bits() {
+    let int = |major: u8, v: u64| {
+        let wire = [&[(major << 5) | 27][..], &v.to_be_bytes()].concat();
+        decode_int(&wire).map(|(v, _)| v)
+    };
+    let max = i64::MAX as u64;
+    assert_eq!(int(0, max).unwrap(), i64::MAX);
+    assert_eq!(int(1, max).unwrap(), i64::MIN);
+    for v in [max + 1, u64::MAX] {
+        for major in [0, 1] {
+            assert!(int(major, v).is_err(), "major {major}, {v}");
+        }
+    }
 }
 
 // ── decode_array_len ───────────────────────────────────────────────────────────
@@ -1520,6 +1536,10 @@ fn haskell_relay_seq_1486(n: usize) -> Vec<u8> {
 /// Replace the relay Seq that follows the FIRST one-owner Set in a real
 /// fixture with `n` relays. Returns the new bytes and the owner it follows.
 fn splice_relay_seq_1486(fixture: &[u8], n: usize) -> (Vec<u8>, [u8; 28]) {
+    splice_relays(fixture, &haskell_relay_seq_1486(n))
+}
+
+fn splice_relays(fixture: &[u8], relays: &[u8]) -> (Vec<u8>, [u8; 28]) {
     let pat = [0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
     let at = fixture
         .windows(pat.len())
@@ -1529,7 +1549,7 @@ fn splice_relay_seq_1486(fixture: &[u8], n: usize) -> (Vec<u8>, [u8; 28]) {
     let relays_at = at + 34;
     let old_len = skip_cbor_value(&fixture[relays_at..]).expect("relay Seq is well-formed");
     let mut out = fixture[..relays_at].to_vec();
-    out.extend(haskell_relay_seq_1486(n));
+    out.extend_from_slice(relays);
     out.extend_from_slice(&fixture[relays_at + old_len..]);
     (out, owner)
 }
@@ -1565,6 +1585,95 @@ fn snapshots_pool_relay_seq_of_any_size_imports() {
             })
         });
         assert!(found, "{n} relays: no pool carries the spliced relay Seq");
+    }
+}
+
+/// Give `relay` as the only one to a pool of a real `CertState`, then to one of real
+/// `SnapShots`, and read the relays of all pools with the owner of that pool.
+fn read_relay_in_both(relay: &[u8]) -> [Result<Vec<String>, String>; 2] {
+    let seq = [&[0x81][..], relay].concat();
+    let is =
+        |owners: &[Hash28], owner: &[u8; 28]| owners.len() == 1 && owners[0].as_bytes() == owner;
+    let certs = include_bytes!("../../test_fixtures/preview_certstate_e1259.cbor");
+    let (data, owner) = splice_relays(certs, &seq);
+    let registered = decode_certstate(&data).map(|(certs, _)| {
+        let pools = certs.pstate.stake_pools.values();
+        let pools = pools.filter(|p| is(&p.owners, &owner));
+        pools.map(|p| format!("{:?}", p.relays)).collect()
+    });
+    let snapshots = include_bytes!("../../test_fixtures/preview_snapshots_e1259.cbor");
+    let (data, owner) = splice_relays(snapshots, &seq);
+    let in_snapshot = decode_snapshots(&data).map(|(snaps, _)| {
+        let all = [&snaps.mark, &snaps.set, &snaps.go];
+        let pools = all.into_iter().flat_map(|s| s.pool_params.values());
+        let pools = pools.filter(|p| is(&p.owners, &owner));
+        pools.map(|p| format!("{:?}", p.relays)).collect()
+    });
+    [
+        registered.map_err(|e| e.to_string()),
+        in_snapshot.map_err(|e| e.to_string()),
+    ]
+}
+
+fn both_refuse_the_relay(relay: &[u8], message: &str) {
+    let places = ["registered", "snapshot"];
+    for (read, place) in read_relay_in_both(relay).into_iter().zip(places) {
+        let e = read.expect_err(place);
+        assert!(e.contains(message), "{place}, {relay:x?}: {e}");
+    }
+}
+
+/// The largest port and both addresses arrive as they are, and so does a relay without any.
+#[test]
+fn a_relay_of_a_pool_keeps_its_port_and_addresses() {
+    let ends = [&[0x44, 1, 2, 3, 4, 0x50][..], &[9; 16]].concat();
+    let full = [&[0x84, 0x00, 0x19, 0xff, 0xff][..], &ends].concat();
+    let nines = [9; 16];
+    for (relay, expected) in [
+        (
+            full,
+            format!("[SingleHostAddr(Some(65535), Some([1, 2, 3, 4]), Some({nines:?}))]"),
+        ),
+        (
+            vec![0x84, 0x00, 0xf6, 0xf6, 0xf6],
+            "[SingleHostAddr(None, None, None)]".to_string(),
+        ),
+    ] {
+        for read in read_relay_in_both(&relay) {
+            let relays = read.expect("the relay is sound");
+            assert!(relays.contains(&expected), "{expected}: {relays:?}");
+        }
+    }
+}
+
+/// 65537 is 1 in its lowest 16 bits.
+#[test]
+fn the_port_of_an_address_relay_is_not_cut() {
+    let port = [0x84, 0x00, 0x1a, 0, 1, 0, 1, 0xf6, 0xf6];
+    both_refuse_the_relay(&port, "relay port: 65537");
+}
+
+#[test]
+fn the_port_of_a_name_relay_is_not_cut() {
+    let port = [0x83, 0x01, 0x1a, 0, 1, 0, 0, 0x61, b'a'];
+    both_refuse_the_relay(&port, "relay port: 65536");
+}
+
+#[test]
+fn a_relay_ipv4_address_of_another_length_is_refused() {
+    for len in [0, 3, 5, 16] {
+        let head = [0x84, 0x00, 0xf6, 0x40 | len];
+        let relay = [&head[..], &vec![1; len.into()], &[0xf6]].concat();
+        both_refuse_the_relay(&relay, &format!("expected 4 bytes, got {len}"));
+    }
+}
+
+#[test]
+fn a_relay_ipv6_address_of_another_length_is_refused() {
+    for len in [0, 4, 15, 17] {
+        let head = [0x84, 0x00, 0xf6, 0xf6, 0x40 | len];
+        let relay = [&head[..], &vec![1; len.into()]].concat();
+        both_refuse_the_relay(&relay, &format!("expected 16 bytes, got {len}"));
     }
 }
 
@@ -2087,6 +2196,19 @@ fn the_conway_golden_of_ouroboros_consensus_decodes() {
         state.era_starts,
         starts.map(|(era, epoch)| (era, EpochNo(epoch)))
     );
+}
+
+/// The golden has a UTxO entry in the state itself, which cardano-node reads and does not
+/// use. A file that a node wrote has none, like the capture.
+#[test]
+fn utxo_entries_in_the_state_file_itself_are_counted() {
+    for (file, entries) in [
+        (golden_state_file!("Conway"), 1),
+        (state_file_with(&[0]), 0),
+    ] {
+        let state = decode_state_file(&file).unwrap();
+        assert_eq!(state.new_epoch_state.skipped_utxo_entries, entries);
+    }
 }
 
 /// A bound has three or four parts, its time can be a bignum, and several eras can start in
