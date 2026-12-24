@@ -607,7 +607,7 @@ Cardano databases grow continuously. Approximate sizes:
 
 | Network | Database Size |
 |---------|--------------|
-| Mainnet | 90-140+ GB |
+| Mainnet | 240+ GB |
 | Preview | 8-15+ GB |
 | Preprod | 20-35+ GB |
 

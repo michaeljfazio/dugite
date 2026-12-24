@@ -159,7 +159,7 @@ All BlockQuery messages are wrapped in the Hard Fork Combinator (HFC) envelope. 
 | 11 | GetGenesisConfig | System start, epoch length, slot length, and security parameter |
 | 12 | DebugNewEpochState | Simplified new epoch state summary (epoch number, block count, snapshot state) |
 | 13 | DebugChainDepState | Chain-dependent state summary (last applied block, operational certificate counters) |
-| 14 | GetRewardProvenance | Reward calculation provenance: reward pot, treasury tax rate, total active stake, per-pool reward breakdown |
+| 14 | GetRewardProvenance | Not supported: answered with an error |
 | 15 | GetUTxOByTxIn | UTxO set filtered by transaction inputs |
 | 16 | GetStakePools | Set of all registered pool key hashes |
 | 17 | GetStakePoolParams | Registered pool parameters (owner, cost, margin, pledge, relays, metadata) |

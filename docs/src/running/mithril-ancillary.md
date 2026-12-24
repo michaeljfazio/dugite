@@ -16,6 +16,11 @@ On disk the handoff is a two-stage one:
    deletes `haskell-ledger/` once consumed. If the decode fails the node logs a
    warning and falls back to chain replay rather than aborting.
 
+One part of the state is not imported: a reward update that cardano-node had already begun
+for the epoch. dugite computes it again at the epoch boundary, with the same result. Until
+then `query ledger-state` (`DebugNewEpochState`) shows no reward update where cardano-node
+shows one.
+
 If ancillary is requested but no `ledger/` directory was unpacked, the import is
 a **hard error** — precisely so the node cannot silently come up on
 genesis-default protocol parameters (issue #335). `--allow-stale-pparams`
@@ -35,7 +40,7 @@ Without ancillary, after `mithril-import` returns the node still has to replay e
 - Stake distribution + mark/set/go snapshots
 - Pending reward updates and MIR deltas
 
-On mainnet that replay takes **multi-hour** today (typically 10+ hours on commodity hardware). Importing the ancillary directly drops cold-start to **~15 minutes** of decode + LSM bulk-load.
+On mainnet that is a replay of the whole chain. With the ancillary, the first start decodes the ledger state and loads the UTxO set instead. Neither has been timed on mainnet with this release.
 
 ## Trust model
 

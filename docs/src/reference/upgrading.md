@@ -86,7 +86,7 @@ releases.
 
 ### Release after v2.8.0
 
-**Full replay, no re-import.** Native reference scripts now keep their original
+**Full replay; a re-import is not needed, but on mainnet it should be the faster way.** Native reference scripts now keep their original
 bytes in the UTxO store and the ledger snapshot (issue #1275), and the threshold
 of a native `n of k` script is stored as a signed 64-bit integer (issue #1163,
 `SNAPSHOT_VERSION` 45, UTxO store schema 3; the release's snapshot is version 54, and a snapshot of any older version is quarantined and replayed). Older stores lack the bytes and
@@ -94,6 +94,50 @@ cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
 bytes from the Haskell snapshot.
+
+**On mainnet, plan for the replay before you restart.** It covers the whole chain,
+more than 14 million blocks in December 2026, and can take very long. How long is not
+measured. The only figure we have is of an older version and the lighter half of the
+chain: v2.0.2 replayed the first 7.3 million blocks, up to early Alonzo, in about 35
+minutes on a fast SSD, and in 80 to 90 minutes on the same machine under other load.
+The blocks after that are much larger, so do not double the figure.
+
+Until the replay is done the node is not at the tip: it makes no blocks and does not pass
+on new ones. **A block producer must not depend on it.** Upgrade one node at a time, and
+keep the producer connected to a relay that is at the tip. Do not start the replay on
+the only producer or on its only relay.
+
+The way that should be faster is a new import into an empty directory, while the old node
+still runs. It downloads the chain again and replays only the blocks after the snapshot.
+Its duration on mainnet is not measured either.
+
+```bash
+# --temp-dir on the disk of the database: the files are then moved, not copied.
+dugite-node mithril-import --network-magic 764824073 \
+  --database-path ./db-mainnet-new --temp-dir ./mithril-tmp
+
+# Then stop the old node, wait until it has ended, and start the new version with
+# --database-path ./db-mainnet-new
+kill $(pidof dugite-node)
+```
+
+For a block producer, let the new node reach the tip first, without its forging keys and
+on another port. Then stop both and start the new one with the keys. Never let two nodes
+forge with the same keys.
+
+Disk space, for mainnet in December 2026 (it grows):
+
+- *Both databases:* about 239 GB free (223 GiB; the size of the unpacked snapshot by
+  the Mithril aggregator), beside the old database. The first start adds the UTxO store and
+  the ledger snapshot to that. Their size on mainnet is not measured, so leave room.
+- *Not enough for both:* stop the node and remove the old database first. The same 239 GB
+  and the room for the store have to be free then, and the node is away until the import is
+  done and it has caught up. There is no way back to the old version without another import.
+  An import into the old directory does not save space: it removes the old blocks only
+  after the download.
+
+See [Re-import](#re-import-only-when-the-matrix-says-so) for what has been tested of the
+import, and [Mithril Snapshot Import](../running/mithril.md).
 
 **Work through these steps in this order.** Steps 2 to 8 are explained below, under words
 like those here.
