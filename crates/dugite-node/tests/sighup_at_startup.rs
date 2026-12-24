@@ -109,7 +109,9 @@ fn a_stop_before_the_configuration_is_read_ends_the_process_cleanly() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let (_dir, mut node, _writer) = waiting_for_its_configuration();
         send(&node, signal);
-        let status = within(LIMIT, "the process ends", || node.0.try_wait().unwrap());
+        let status = within(LIMIT, &format!("signal {signal} ends the process"), || {
+            node.0.try_wait().unwrap()
+        });
         assert_eq!(status.code(), Some(0), "signal {signal}: {status}");
     }
 }

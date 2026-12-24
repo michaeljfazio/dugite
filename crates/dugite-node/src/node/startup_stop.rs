@@ -9,31 +9,60 @@
 //! that is interrupted is finished by the next start, as after a kill. If nothing
 //! was written yet, the clean marker is still there and the next start is a short
 //! one.
+//!
+//! The signal handler itself ends the process. It must not depend on the async
+//! runtime: a start can keep every worker thread busy (there is one on a machine
+//! with one CPU), and tokio's handler only writes to a socket, ignores it if that
+//! fails, and leaves the rest to a worker.
 
-use tokio::signal::unix::{signal, SignalKind};
-use tokio::task::JoinHandle;
-use tracing::info;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) struct StartupStop(JoinHandle<()>);
+/// The signals end the process.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct StartupStop(());
 
 impl StartupStop {
     /// From the return of this function on, either signal ends the process with
-    /// exit code 0, also while the start blocks the calling thread.
-    pub(crate) fn install() -> std::io::Result<Self> {
-        let mut term = signal(SignalKind::terminate())?;
-        let mut int = signal(SignalKind::interrupt())?;
-        Ok(Self(tokio::spawn(async move {
-            tokio::select! {
-                _ = term.recv() => info!("SIGTERM received while starting: the node stops"),
-                _ = int.recv() => info!("SIGINT received while starting: the node stops"),
+    /// exit code 0, whatever its threads are doing.
+    pub(crate) fn install() -> io::Result<Self> {
+        STARTING.store(true, Ordering::SeqCst);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: `sigaction` is a plain C struct, for which zeroes are valid.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: both pointers are valid for the calls, and `on_signal` is
+            // async-signal-safe.
+            let result = unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut())
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
             }
-            std::process::exit(0);
-        })))
+        }
+        Ok(Self(()))
     }
 
-    /// The caller listens for both signals itself now.
+    /// The caller listens for both signals itself now. tokio's handler has taken
+    /// the place of ours and still calls it first; it does nothing from here on.
     pub(crate) fn release(self) {
-        self.0.abort();
+        STARTING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Only what is async-signal-safe: no log, no lock, no allocation, and `_exit`
+/// instead of `exit`, which would run exit handlers.
+extern "C" fn on_signal(_signal: libc::c_int) {
+    if STARTING.load(Ordering::SeqCst) {
+        const MESSAGE: &[u8] = b"SIGTERM or SIGINT received while starting: the node stops\n";
+        // SAFETY: both functions are async-signal-safe, and the buffer is static.
+        unsafe {
+            libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
+            libc::_exit(0);
+        }
     }
 }
 
@@ -52,6 +81,11 @@ mod tests {
     /// The database that the child opens; with `APPEND`, it also stores a block.
     const DATABASE: &str = "DUGITE_TEST_STARTUP_STOP_DATABASE";
     const APPEND: &str = "DUGITE_TEST_STARTUP_STOP_APPEND";
+    /// The child's only worker thread is busy.
+    const BUSY: &str = "DUGITE_TEST_STARTUP_STOP_BUSY";
+    /// The child has started: it listens for SIGTERM itself, and ends with `LISTENED`.
+    const RELEASED: &str = "DUGITE_TEST_STARTUP_STOP_RELEASED";
+    const LISTENED: i32 = 7;
 
     /// Not a test of its own: the process that the tests below stop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -59,13 +93,29 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        let _stop = StartupStop::install().unwrap();
+        let stop = StartupStop::install().unwrap();
         let mut db = std::env::var_os(DATABASE).map(|dir| open(dir.as_ref()));
         if std::env::var_os(APPEND).is_some() {
             append(db.as_mut().unwrap(), 2);
         }
+        if std::env::var_os(BUSY).is_some() {
+            let (running, is_running) = std::sync::mpsc::channel();
+            tokio::spawn(async move {
+                running.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            is_running.recv().unwrap();
+        }
         // Unbuffered, past the capture of the test harness.
         use std::io::Write;
+        if std::env::var_os(RELEASED).is_some() {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut term = signal(SignalKind::terminate()).unwrap();
+            stop.release();
+            writeln!(std::io::stderr(), "starting").unwrap();
+            term.recv().await;
+            std::process::exit(LISTENED);
+        }
         writeln!(std::io::stderr(), "starting").unwrap();
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(3);
@@ -104,7 +154,10 @@ mod tests {
         unsafe { libc::kill(child.id() as libc::pid_t, code) };
         let sent = Instant::now();
         let status = child.wait().unwrap();
-        assert!(sent.elapsed() < Duration::from_secs(30));
+        assert!(
+            sent.elapsed() < Duration::from_secs(30),
+            "signal {code} had no effect: {status}"
+        );
         status
     }
 
@@ -112,8 +165,23 @@ mod tests {
     fn a_signal_during_a_blocking_start_ends_the_process_cleanly() {
         for code in [libc::SIGTERM, libc::SIGINT] {
             let status = stop_a_start(code, &[]);
-            assert_eq!(status.code(), Some(0), "{status}");
+            assert_eq!(status.code(), Some(0), "signal {code}: {status}");
         }
+    }
+
+    /// The runtime cannot get to the signal: its only worker does not yield.
+    #[test]
+    fn a_signal_ends_a_start_that_keeps_every_worker_busy() {
+        for code in [libc::SIGTERM, libc::SIGINT] {
+            let status = stop_a_start(code, &[(BUSY, OsStr::new("1"))]);
+            assert_eq!(status.code(), Some(0), "signal {code}: {status}");
+        }
+    }
+
+    #[test]
+    fn a_signal_after_the_start_is_left_to_the_running_node() {
+        let status = stop_a_start(libc::SIGTERM, &[(RELEASED, OsStr::new("1"))]);
+        assert_eq!(status.code(), Some(LISTENED), "{status}");
     }
 
     /// However a start ends, by a signal it handles or by a kill: the clean marker
