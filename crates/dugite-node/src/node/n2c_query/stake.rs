@@ -190,13 +190,12 @@ pub(crate) fn handle_pool_state(
 /// Returns: array(2)[pool_map, total_active_stake]
 /// Each pool entry: array(3)[stake_rational, compact_lovelace, vrf_hash]
 ///
-/// total_active_stake is the sum of ALL delegated stake including orphaned
-/// delegations to retired pools — matching Haskell's PoolDistr total field.
-/// Using stake_pools.iter().map(|p| p.stake).sum() would undercount because
-/// stake_pools only contains active (non-retired) pools.
+/// total_active_stake is the live stake of every account with a delegation, as
+/// `poolsByTotalStakeFraction` takes it from `currentSnapshot` (cardano-ledger
+/// 8af7a3a915, `Shelley/API/Wallet.hs` L185-202). The sum over `stake_pools` would
+/// leave out what is delegated to a pool that is not registered.
 pub(crate) fn handle_stake_distribution2(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetStakeDistribution2");
-    // Use the pre-computed total that includes orphaned delegations to retired pools.
     let total_active_stake = state.total_active_stake.max(1); // NonZero
     QueryResult::StakeDistribution2 {
         pools: state.stake_pools.clone(),
@@ -624,11 +623,9 @@ mod tests {
     };
 
     fn make_state_with_pools() -> NodeStateSnapshot {
-        // total_active_stake must include ALL delegated stake (including orphaned
-        // delegations to retired pools).  In this fixture there are no retired pools,
-        // so it equals the sum of the two active pool stakes: 600M + 400M = 1B.
-        // The NodeStateSnapshot.total_active_stake field drives GetStakeDistribution2,
-        // GetPoolDistr2, and GetRewardInfoPools — it must be set explicitly here.
+        // Every delegation goes to one of the two pools, so the total is the sum of
+        // their stakes: 600M + 400M = 1B. `total_active_stake` is the live one, for
+        // GetStakeDistribution2; GetPoolDistr2 has `pool_distr_total_active_stake`.
         let total_active_stake = 1_000_000_000u64;
         NodeStateSnapshot {
             reserves: 10_000_000_000,
