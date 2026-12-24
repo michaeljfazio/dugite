@@ -476,6 +476,13 @@ async fn an_older_block_gives_the_replies_it_gave_at_the_tip() {
         seen.push((at(parent), replies(&h, &state).await));
     }
     assert_eq!(epochs.len(), 2, "control: {epochs:?}");
+    // Not only the tip differs: the NewEpochState names no block, but counts each pool's.
+    for (i, (target, then)) in seen.iter().enumerate() {
+        for (other, its) in &seen[..i] {
+            let differ = then[12] != its[12];
+            assert!(differ, "control: {target:?} and {other:?} have one state");
+        }
+    }
 
     // None of the states above is given out again.
     h.node.local_states.forget().await;
