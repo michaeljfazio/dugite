@@ -922,3 +922,288 @@ async fn a_restart_in_a_short_epoch_counts_the_blocks_of_that_epoch_only() {
     assert!(inside < K && K <= before + inside, "control: {before}");
     due_after_a_restart(&h, tip, 2 * EPOCH_LENGTH, Era::Babbage).await;
 }
+
+/// A ledger without the count of blocks after the voting deadline, an update that
+/// names the next version, and a store that has our tip only: the header of the
+/// next epoch waits, and the wait ends as our own failure once our chain has stood
+/// still for [`OWN_CHAIN_STALL`]. The peer sees its session end and is not blamed;
+/// its header is never judged, so it is neither refused nor let in.
+///
+/// cardano-node cannot be there: `shelleyAfterVoting` is a field of its ledger state
+/// (`Shelley/Ledger/Ledger.hs`, `ShelleyTransitionInfo`), so it always has the count.
+///
+/// The state is built on a runtime of its own, because the wait runs on a paused
+/// clock.
+#[test]
+fn a_count_that_the_store_cannot_give_ends_the_wait_without_blame() {
+    const K: u64 = 4;
+    let built = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
+            let mut tip = h.bootstrap(Era::Babbage, 8).await;
+            h.vote_hard_fork(9).await;
+            // Three blocks after the deadline at slot 52: fewer than k.
+            for (number, target) in (2..).zip([20, 40, 52, 64, 76]) {
+                tip = extend(&mut h, tip, number, target).await;
+            }
+            let mut loaded = restarted_ledger(&h).await;
+            loaded.blocks_after_voting = None;
+            let cbor = h.node.chain_db.read().await.get_block(&tip.1).unwrap();
+            let cbor = cbor.expect("our tip is stored");
+            let block = h.decode(&cbor).unwrap();
+            let link = (block.slot(), block.block_number(), *block.prev_hash());
+            (loaded, h.node.consensus.clone(), tip, link, cbor)
+        })
+    });
+    let (loaded, consensus, tip, (slot, number, prev), cbor) = built.join().unwrap();
+
+    let paused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    paused.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        db.add_block(tip.1, slot, number, prev, cbor).unwrap();
+        let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new()))
+            .with_chain_db(Arc::new(SharedChainDb::new(db)));
+        shadow.publish(&loaded);
+        let mut peer =
+            PeerShadow::new(Arc::new(shadow), &consensus, "127.0.0.1:1".parse().unwrap());
+        peer.anchor(&at(tip));
+        let cancel = CancellationToken::new();
+        let (log, _guard) = super::header_shadow_tests::Log::start();
+        let start = tokio::time::Instant::now();
+        // The first header of the next epoch.
+        let gate = wait(&mut peer, EPOCH_LENGTH, &cancel).await;
+        assert_eq!((gate, start.elapsed()), (Gate::Stalled, OWN_CHAIN_STALL));
+        // The operator is told why: a node that stands at an epoch boundary without
+        // a word is the worse fault.
+        let told = log.take();
+        let why = "the blocks after the voting deadline cannot be counted";
+        assert!(told.contains("WARN") && told.contains(why), "{told}");
+        assert!(told.contains("the peer is not at fault"), "{told}");
+        // A header of our own epoch is not held up by it.
+        assert_eq!(
+            wait(&mut peer, tip.0 + 1, &cancel).await,
+            Gate::Ready {
+                due: Some(Era::Babbage)
+            },
+            "control: only the next epoch waits"
+        );
+    });
+}
+
+/// The counts of blocks after a voting deadline are kept for 64 tips and then all
+/// dropped, the one in use with them. The next header counts again from the store
+/// and is due in the same era: a dropped count is never read as "no blocks", which
+/// would leave the node in the old era at a hard fork that the chain made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_count_of_votes_is_counted_again_from_the_store() {
+    const K: u64 = 4;
+    let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
+    let mut tip = h.bootstrap(Era::Babbage, 8).await;
+    h.vote_hard_fork(9).await;
+    // Four blocks from the deadline at slot 52 on: k of them, the fork is settled.
+    for (number, target) in (2..).zip([20, 40, 52, 60, 68, 76]) {
+        tip = extend(&mut h, tip, number, target).await;
+    }
+    let mut loaded = restarted_ledger(&h).await;
+    loaded.blocks_after_voting = None;
+    let shadow =
+        HeaderShadow::new(Arc::new(NodeMetrics::new())).with_chain_db(h.node.chain_db.clone());
+    shadow.publish(&loaded);
+    let shadow = Arc::new(shadow);
+    let session = || {
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut peer = PeerShadow::new(shadow.clone(), &h.node.consensus, addr);
+        peer.anchor(&at(tip));
+        peer
+    };
+    let conway = due(Era::Conway);
+    assert_eq!(gate(session(), EPOCH_LENGTH).await, conway, "counted");
+    // An empty store in the place of ours, and ours back.
+    let spare = tempfile::tempdir().unwrap();
+    let mut spare_db = ChainDB::open(spare.path()).unwrap();
+    macro_rules! swap_store {
+        () => {
+            std::mem::swap(&mut *h.node.chain_db.write().await, &mut spare_db)
+        };
+    }
+    swap_store!();
+    assert_eq!(
+        gate(session(), EPOCH_LENGTH).await,
+        conway,
+        "control: the count of our tip is kept, the store is not asked again"
+    );
+    swap_store!();
+
+    // More counts than are kept, each for a block of its own on our tip.
+    let cbor = h.node.chain_db.read().await.get_block(&tip.1).unwrap();
+    let cbor = cbor.expect("our tip is stored");
+    let number = h.decode(&cbor).unwrap().block_number().0 + 1;
+    let number = dugite_primitives::time::BlockNo(number);
+    for n in 1..=70_u8 {
+        let other = HeaderTip {
+            slot: SlotNo(tip.0 + 1),
+            hash: Hash32::from_bytes([n; 32]),
+            block_no: number,
+        };
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(other.hash, other.slot, number, tip.1, cbor.clone())
+            .unwrap();
+        drop(db);
+        assert!(shadow.count_votes(other).await, "control: {n} is counted");
+    }
+    // The count of our tip went with the others: with the empty store the same shadow
+    // cannot tell any more, where it could before the 70.
+    swap_store!();
+    assert_eq!(
+        gate(session(), EPOCH_LENGTH).await,
+        None,
+        "the count of our tip was dropped"
+    );
+    swap_store!();
+    assert_eq!(gate(session(), EPOCH_LENGTH).await, conway, "counted again");
+}
+
+/// A slot that is inside the forecast range of our chain, and for which our era
+/// history has no time. cardano-node cannot be there: its times and its forecast
+/// come from one ledger state (`checkTime`, ouroboros-consensus 5.5.0.0
+/// `MiniProtocol/ChainSync/Client.hs` L1725-1781), and it disconnects with
+/// `CandidateTooSparse` only when the FORECAST fails (L1840-1857, L1876). So a gap
+/// in our era history is ours: the header waits, and the session ends as our own
+/// failure when our chain has stood still for [`OWN_CHAIN_STALL`]. The peer here has
+/// nothing better than we have, so `TooSparse` would have blamed it.
+///
+/// The state is built on a runtime of its own, because the wait runs on a paused
+/// clock.
+#[test]
+fn a_slot_in_the_forecast_range_without_a_time_waits_and_blames_nobody() {
+    use dugite_consensus::era_history::{EraHistory, EraParams};
+
+    let built = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut h =
+                Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+            let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
+            let (tip, block) = won_block(&h, CONWAY, tip.0.max(59) + 1, 2, tip.1).await;
+            h.deliver(&block).await;
+            assert_eq!(h.ledger_tip_point().await, at(tip), "control: it applies");
+            let loaded = restarted_ledger(&h).await;
+            let start = &h.node.shelley_genesis.as_ref().unwrap().system_start;
+            let start = DateTime::parse_from_rfc3339(start).unwrap();
+            (
+                loaded,
+                h.node.consensus.clone(),
+                tip,
+                start.with_timezone(&Utc),
+            )
+        })
+    });
+    let (loaded, consensus, tip, utc_time) = built.join().unwrap();
+    assert!((60..EPOCH_LENGTH).contains(&tip.0), "control: {}", tip.0);
+    // The next epoch begins inside the forecast range of our tip.
+    let no_time = EPOCH_LENGTH;
+    let range_end = tip.0 + 1 + WINDOW;
+    assert!(no_time < range_end, "control");
+
+    let paused = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    paused.block_on(async {
+        // An era history whose times end with the epoch of our tip: a safe zone of one
+        // slot, where the chain's is 3k/f.
+        let era = |safe_zone| EraParams {
+            epoch_size: EPOCH_LENGTH,
+            slot_length_ms: 1_000,
+            safe_zone,
+            genesis_window: safe_zone,
+        };
+        let short = EraHistory::from_genesis(era(1), era(1), 0);
+        let system_start = dugite_primitives::time::SystemStart { utc_time };
+        let summary = short.summary_at_tip(Some(SlotNo(tip.0)));
+        assert!(
+            summary
+                .slot_to_wallclock(SlotNo(no_time - 1), &system_start)
+                .is_ok()
+                && summary
+                    .slot_to_wallclock(SlotNo(no_time), &system_start)
+                    .is_err(),
+            "control: the times end where the next epoch begins"
+        );
+        let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new())).with_slot_times(Some(
+            super::header_shadow::SlotTimes {
+                era_history: Arc::new(tokio::sync::RwLock::new(short)),
+                system_start,
+            },
+        ));
+        shadow.publish(&loaded);
+        let mut peer =
+            PeerShadow::new(Arc::new(shadow), &consensus, "127.0.0.1:1".parse().unwrap());
+        peer.anchor(&at(tip));
+        let cancel = CancellationToken::new();
+
+        assert_eq!(wait(&mut peer, tip.0 + 1, &cancel).await, READY, "control");
+        let start = tokio::time::Instant::now();
+        let gate = wait(&mut peer, no_time, &cancel).await;
+        assert_eq!((gate, start.elapsed()), (Gate::Stalled, OWN_CHAIN_STALL));
+        // Past the forecast range the same peer is too sparse, as in cardano-node.
+        assert_eq!(
+            wait(&mut peer, range_end, &cancel).await,
+            Gate::TooSparse,
+            "control"
+        );
+    });
+}
+
+/// A header check that was given no slot times, as that of a node without a Shelley
+/// genesis is, judges no header by the clock: one whose slot begins in an hour is ready
+/// at once. With the times of the same chain it is refused as too early. cardano-node
+/// cannot run without the system start; here the node says so when it starts ("No
+/// Shelley genesis is configured"), and every node that has the genesis has the times
+/// (`a_header_is_early_by_the_time_the_client_gets_to_it` checks that on a built node).
+#[tokio::test(flavor = "multi_thread")]
+async fn without_slot_times_no_header_is_too_early() {
+    let (h, tip, _) = node().await;
+    let slot = tip.0 + 20;
+    let hour = chrono::Duration::hours(1);
+    let arrived = onset(&h, slot) - hour;
+
+    let timed = session(&h, &at(tip));
+    assert_eq!(
+        arrives(timed, slot, arrived).await,
+        Some(Gate::TooEarly { by: hour }),
+        "control: by the node's own times"
+    );
+
+    let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new()));
+    assert!(shadow.slot_times().is_none(), "control");
+    shadow.publish(&*h.node.ledger_state.read().await);
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let mut untimed = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
+    untimed.anchor(&at(tip));
+    assert_eq!(arrives(untimed, slot, arrived).await, Some(READY));
+}
+
+/// How the wait ends for a header at `slot` that arrived at `arrived`, by a clock that
+/// stands at that time.
+async fn arrives(mut peer: PeerShadow, slot: u64, arrived: DateTime<Utc>) -> Option<Gate> {
+    let cancel = CancellationToken::new();
+    let mut waiting = Box::pin(wait_for_header(
+        &mut peer,
+        "127.0.0.1:1".parse().unwrap(),
+        SlotNo(slot),
+        arrived,
+        move || arrived,
+        None,
+        &cancel,
+        pending(),
+    ));
+    over(&mut waiting).await
+}
