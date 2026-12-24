@@ -57,11 +57,12 @@ async fn received(net: &mut Net, count: usize) -> Vec<dugite_primitives::hash::H
     out
 }
 
-/// The violation `why` ends the connection and counts a failure, and none of the
-/// range's blocks is handed on to storage. The node has to run on this thread, whose
-/// log names the cause.
+/// The violation `why` ends the connection and counts a failure. The `good` blocks
+/// before it are handed on, as `addFetchedBlock` adds them, and nothing after them. The
+/// node has to run on this thread, whose log names the cause.
 async fn refused(
     why: &str,
+    good: usize,
     answer: impl FnOnce(&[TestBlock]) -> Vec<BlockFetchMessage>,
 ) -> (Net, Vec<TestBlock>) {
     let (log, _guard) = Log::capture();
@@ -81,7 +82,11 @@ async fn refused(
     for part in ["blockfetch", why] {
         assert!(causes[0].contains(part), "{part}: {}", causes[0]);
     }
-    assert!(net.fetched.try_recv().is_err(), "a block was handed on");
+    // They are on their way before the connection ends.
+    let handed_on: Vec<_> = std::iter::from_fn(|| net.fetched.try_recv().ok())
+        .map(|fetched| *fetched.block.hash())
+        .collect();
+    assert_eq!(handed_on, hashes(&blocks[1..=good]));
     (net, blocks)
 }
 
@@ -110,7 +115,7 @@ async fn no_blocks_is_not_a_violation() {
 /// the one we asked for.
 #[tokio::test]
 async fn a_block_relabelled_with_another_era_is_refused() {
-    let (mut net, blocks) = refused("is of era Conway", |blocks| {
+    let (mut net, blocks) = refused("is of era Conway", 1, |blocks| {
         let mut relabelled = blocks.to_vec();
         assert_eq!(relabelled[1].cbor[..2], [0x82, 6], "stored as Babbage");
         relabelled[1].cbor[1] = 7;
@@ -122,7 +127,8 @@ async fn a_block_relabelled_with_another_era_is_refused() {
     })
     .await;
 
-    // Nothing of it stays behind: the honest blocks come from the next peer.
+    // Nothing of it stays behind: the honest blocks come from the next peer. So do those
+    // that were handed on, for the test did not store them.
     net.next_peer(OUR_LEN).await;
     for b in &blocks {
         net.announce(b).await;
@@ -142,7 +148,7 @@ async fn a_block_relabelled_with_another_era_is_refused() {
 /// Another block of the same slot, parent and leader.
 #[tokio::test]
 async fn a_block_we_did_not_ask_for_is_refused() {
-    refused("was asked for", |blocks| {
+    refused("was asked for", 1, |blocks| {
         let mut other = blocks.to_vec();
         let (asked, parent) = (&blocks[1], blocks[0].hash());
         other[1] = block(
@@ -157,9 +163,27 @@ async fn a_block_we_did_not_ask_for_is_refused() {
     .await;
 }
 
+/// The header we asked for, with a body that it does not name: `InvalidBody`. The hash
+/// is the right one, so the node would take it for the block.
+#[tokio::test]
+async fn a_block_with_another_body_is_refused() {
+    refused("does not match its header", 1, |blocks| {
+        let mut other = blocks.to_vec();
+        // The last segment, `[]`, in its indefinite form.
+        assert_eq!(other[1].cbor.pop(), Some(0x80));
+        other[1].cbor.extend([0x9f, 0xff]);
+        let decoded =
+            dugite_serialization::decode_block_with_byron_epoch_length(&other[1].cbor, 21_600)
+                .expect("it decodes");
+        assert_eq!(*decoded.hash(), blocks[1].hash());
+        batch(&other)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn blocks_in_another_order_are_refused() {
-    refused("was asked for", |blocks| {
+    refused("was asked for", 0, |blocks| {
         batch(&[blocks[1].clone(), blocks[0].clone(), blocks[2].clone()])
     })
     .await;
@@ -167,7 +191,7 @@ async fn blocks_in_another_order_are_refused() {
 
 #[tokio::test]
 async fn too_few_blocks_are_refused() {
-    refused("the batch ended 1 blocks before", |blocks| {
+    refused("the batch ended 1 blocks before", 2, |blocks| {
         batch(&blocks[..2])
     })
     .await;
@@ -175,12 +199,12 @@ async fn too_few_blocks_are_refused() {
 
 #[tokio::test]
 async fn a_batch_without_blocks_is_refused() {
-    refused("MsgBatchDone", |_| batch(&[])).await;
+    refused("MsgBatchDone", 0, |_| batch(&[])).await;
 }
 
 #[tokio::test]
 async fn too_many_blocks_are_refused() {
-    refused("after the last block of the range", |blocks| {
+    refused("after the last block of the range", 3, |blocks| {
         let mut more = blocks.to_vec();
         more.push(blocks[2].clone());
         batch(&more)
@@ -191,6 +215,7 @@ async fn too_many_blocks_are_refused() {
 /// Our check against real blocks of every era: it must take each block for the
 /// header that a cardano-node, or we, send for it.
 mod every_era {
+    use super::super::connection_lifecycle::tests::has_its_body;
     use super::super::connection_lifecycle::{
         decode_fetched_block, select_fetch_runs, ExpectedBlocks, PendingHeader,
     };
@@ -319,6 +344,8 @@ mod every_era {
                     .check(&block)
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
                 expected.finish().unwrap_or_else(|e| panic!("{case}: {e}"));
+                // The golden header is not that of the empty body we gave it.
+                assert_eq!(has_its_body(&block), era != Era::Dijkstra, "{case}");
 
                 // The same header, said to be of a neighbouring era.
                 for other in [index.wrapping_sub(1), index + 1] {

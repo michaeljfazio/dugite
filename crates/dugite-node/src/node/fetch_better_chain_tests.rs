@@ -100,7 +100,13 @@ pub(super) fn block(number: u64, slot: u64, prev: Hash32, by: Leader) -> TestBlo
         slot: SlotNo(slot),
         epoch_nonce: Hash32::ZERO,
         body_size: 4,
-        body_hash: Hash32::ZERO,
+        // Four empty segments, as `encode_block` writes them.
+        body_hash: dugite_consensus::praos::compute_block_body_hash(&[
+            &[0x80],
+            &[0x80],
+            &[0xa0],
+            &[0x80],
+        ]),
         operational_cert: OperationalCert {
             hot_vkey: vec![5; 32],
             sequence_number: by.opcert,

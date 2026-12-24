@@ -18,6 +18,7 @@
 // `FetchedBlock::tip_slot`/`tip_hash`/`tip_block_number`) that is out of
 // scope for #1003 (peer-manager methods in `networking.rs`) and deserves
 // its own audit rather than a drive-by fix here.
+mod arrived_blocks;
 mod bootstrap_peers;
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;

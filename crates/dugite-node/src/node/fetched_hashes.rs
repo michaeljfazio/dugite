@@ -111,23 +111,30 @@ impl FetchedHashes {
 
 /// The blocks on their way to storage, whichever peer they came from: what
 /// `memberChainSelQueue` says to the decision about every peer. Without it each
-/// worker whose turn comes would fetch them once more.
+/// worker whose turn comes would fetch them once more. Two peers can deliver the same
+/// block: it is on its way until we are done with both copies, as in Haskell's queue,
+/// which counts them (`MultiSet`).
 #[derive(Default)]
-pub(crate) struct OnTheWay(Mutex<HashMap<[u8; 32], Followed>>);
+pub(crate) struct OnTheWay(Mutex<HashMap<[u8; 32], Vec<Followed>>>);
 
 impl OnTheWay {
     pub(crate) fn insert(&self, hash: [u8; 32], way: Followed) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash, way);
+            .entry(hash)
+            .or_default()
+            .push(way);
     }
 
     /// The blocks that we are not done with. Read it before the store: a block that is
     /// missing here because it has arrived is in the store then.
     pub(crate) fn hashes(&self) -> HashSet<[u8; 32]> {
         let mut blocks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        blocks.retain(|_, way| way.0.get().is_none());
+        blocks.retain(|_, copies| {
+            copies.retain(|way| way.0.get().is_none());
+            !copies.is_empty()
+        });
         blocks.keys().copied().collect()
     }
 }
@@ -230,6 +237,22 @@ mod tests {
         assert_eq!(way.hashes(), HashSet::from([[3; 32]]));
         drop(waits);
         assert!(way.hashes().is_empty());
+    }
+
+    #[test]
+    fn a_block_is_on_its_way_until_we_are_done_with_every_copy() {
+        for last in [0, 1] {
+            let way = OnTheWay::default();
+            let mut copies = vec![OnItsWay::default(), OnItsWay::default()];
+            for copy in &copies {
+                way.insert(HASH, copy.follow());
+            }
+            let left = copies.remove(last);
+            drop(copies);
+            assert_eq!(way.hashes(), HashSet::from([HASH]), "copy {last} is left");
+            drop(left);
+            assert!(way.hashes().is_empty());
+        }
     }
 
     #[test]
