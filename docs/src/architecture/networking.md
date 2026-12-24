@@ -139,6 +139,8 @@ Supports all 39 Shelley BlockQuery tags (0-38) plus cross-era queries, providing
 
 A point before the window is refused as too old, any other point that is not in it as not on the chain, and the client can acquire again. The immutable tip can be acquired at any time, except after a rollback deeper than the window: until *k* blocks have followed, it is refused as too old, where cardano-node would answer.
 
+What a client has acquired it keeps until it releases it or disconnects, also when the node switches to another fork meanwhile: the ledger state and the UTxO set. A local client that never releases its state costs the node memory for the state and keeps old store files on disk, because they are not freed while they can still be read.
+
 A client may have to wait for `MsgAcquired`. The state is built when a client asks for it, and only between two blocks: at an epoch boundary the client waits until the boundary's block is applied, which takes several seconds on mainnet, and during a fork switch until the ledger is on the new chain. A client that has waited 30 seconds for the ledger to arrive at a block is refused: the node closes its connection, and it can connect and try again.
 
 All BlockQuery messages are wrapped in the Hard Fork Combinator (HFC) envelope. Results from era-specific `BlockQuery` tags are returned inside an `array(1)` success wrapper, while `QueryAnytime` and `QueryHardFork` results are returned unwrapped.

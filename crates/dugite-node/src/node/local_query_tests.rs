@@ -77,7 +77,7 @@ fn ask_for(
     let handler = Arc::clone(handler);
     let (answer_tx, answer_rx) = mpsc::channel();
     let task = tokio::spawn(async move {
-        let acquired = Arc::new(NodeStateSnapshot::default());
+        let acquired = Arc::new(NodeStateSnapshot::default()).into();
         let answer = handler.run_query(&acquired, query).await;
         let _ = answer_tx.send(answer);
     });

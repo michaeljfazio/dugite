@@ -23,6 +23,10 @@
 //! tip, which is the window's oldest state. Its ledger state is rebuilt from the `LedgerSeq`
 //! ([`LedgerSeq::rebuild_before`]) and walked in the same way. It is kept only as long as a
 //! client holds it; whoever acquires the same block meanwhile is given the same state.
+//!
+//! With the state a client is given the block's UTxO set ([`AcquiredUtxos`]), taken at the
+//! moment at which the block was found in the window. So it keeps both whatever the node does
+//! to its chain afterwards.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -43,9 +47,9 @@ use tokio::task::JoinError;
 use tracing::{debug, info, warn};
 
 use super::n2c_query::types::NodeStateSnapshot;
-use super::n2c_query::{chain_point, not_in_window, slot_of, QueryHandler};
+use super::n2c_query::{chain_point, not_in_window, slot_of, AcquiredState, QueryHandler};
 use super::query::QueryConstants;
-use super::serve::{same_block, COHERENCE_WAIT};
+use super::serve::{same_block, AcquiredUtxos, COHERENCE_WAIT};
 use crate::metrics::NodeMetrics;
 
 /// How old a state may be that a local client is given although the ledger has moved on.
@@ -187,6 +191,9 @@ pub(crate) struct LocalStates {
     /// Runs in each build, between the copy of the ledger and the walk.
     #[cfg(test)]
     pub(crate) before_walk: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The UTxO set of each acquisition, to see that it goes with the client.
+    #[cfg(test)]
+    pub(crate) utxos_given: std::sync::Mutex<Vec<Weak<AcquiredUtxos>>>,
 }
 
 impl LocalStates {
@@ -221,6 +228,8 @@ impl LocalStates {
             said_restarted: AtomicBool::new(false),
             #[cfg(test)]
             before_walk: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            utxos_given: Default::default(),
         }
     }
 
@@ -261,9 +270,9 @@ impl LocalStates {
     pub(crate) async fn acquire(
         self: &Arc<Self>,
         target: &AcquireTarget,
-    ) -> Result<Result<Arc<NodeStateSnapshot>, AcquireFailure>, String> {
+    ) -> Result<Result<AcquiredState, AcquireFailure>, String> {
         if *target == AcquireTarget::VolatileTip {
-            return Ok(Ok(self.current().await?.shared_state()));
+            return self.current().await.map(Ok);
         }
         let started = Instant::now();
         let last = Arc::clone(&self.last_build).lock_owned().await;
@@ -290,17 +299,31 @@ impl LocalStates {
                 return Ok(Err(not.failure));
             }
         };
-        if found.before_tip == 0 {
+        let utxos = AcquiredUtxos::at(&found.point, &ledger, &seq).flatten();
+        let state = if found.before_tip == 0 {
             drop(seq);
-            return Ok(Ok(self.of_the_tip(ledger, last).await?.shared_state()));
+            self.of_the_tip(ledger, last).await?
+        } else if let Some(state) = self.given(&found.point) {
+            state
+        } else {
+            self.build_older(ledger, seq, found.before_tip, last)
+                .await
+                .map_err(|e| failed_query(format!("the ledger state was not built: {e}")))?
+        };
+        Ok(Ok(self.for_a_client(state, utxos)))
+    }
+
+    fn for_a_client(
+        &self,
+        state: Arc<NodeStateSnapshot>,
+        utxos: Option<Arc<AcquiredUtxos>>,
+    ) -> AcquiredState {
+        #[cfg(test)]
+        if let Some(utxos) = &utxos {
+            let mut given = self.utxos_given.lock().unwrap();
+            given.push(Arc::downgrade(utxos));
         }
-        if let Some(state) = self.given(&found.point) {
-            return Ok(Ok(state));
-        }
-        self.build_older(ledger, seq, found.before_tip, last)
-            .await
-            .map(Ok)
-            .map_err(|e| failed_query(format!("the ledger state was not built: {e}")))
+        AcquiredState { state, utxos }
     }
 
     /// The state of the block `point`, if a client holds it.
@@ -323,7 +346,7 @@ impl LocalStates {
         });
     }
 
-    /// A query handler with the state of the node's tip (see [`max_age`] for catch-up).
+    /// The state of the node's tip (see [`max_age`] for catch-up).
     ///
     /// `Err` when the ledger was not at one block of the node's chain for
     /// [`COHERENCE_WAIT`], when the node is stopping, or when the build panicked.
@@ -331,24 +354,32 @@ impl LocalStates {
     /// All waiting is done here and not on a blocking thread, so a client that leaves, or the
     /// node's stop, ends it. Only a build that has begun runs to its end; its state is kept
     /// for the next client.
-    pub(crate) async fn current(self: &Arc<Self>) -> Result<QueryHandler, String> {
+    pub(crate) async fn current(self: &Arc<Self>) -> Result<AcquiredState, String> {
         // From before the wait for another client's build: when that one gave up after the
         // whole time, those behind it must not each wait as long again.
         let started = Instant::now();
         let last = Arc::clone(&self.last_build).lock_owned().await;
+        let ledger = self.ledger_at_one_block(started, false).await?;
+        // The ledger's lock keeps the window at the ledger's tip.
+        let seq = self.ledger_seq.read().await;
         if let Some(build) = *last {
             let max_age = max_age(self.at_tip.load(Ordering::Relaxed));
             // Before the look at the generation (see `forget`).
-            let cached = self.handler.read().await.detached();
-            if !self.halted()
-                && build.generation == self.generation.load(Ordering::SeqCst)
+            let cached = self.handler.read().await.shared_state();
+            if build.generation == self.generation.load(Ordering::SeqCst)
                 && build.at.elapsed() < max_age
             {
-                return Ok(cached);
+                // A block that has left the window has no UTxO set any more.
+                if let Some(utxos) = AcquiredUtxos::at(&cached.tip.point, &ledger, &seq) {
+                    let state = cached;
+                    return Ok(self.for_a_client(state, utxos));
+                }
             }
         }
-        let ledger = self.ledger_at_one_block(started, false).await?;
-        self.of_the_tip(ledger, last).await
+        let utxos = AcquiredUtxos::at(&ledger.tip.point, &ledger, &seq).flatten();
+        drop(seq);
+        let state = self.of_the_tip(ledger, last).await?;
+        Ok(self.for_a_client(state, utxos))
     }
 
     /// The last state if it is that of the ledger's tip, or a new one.
@@ -356,11 +387,11 @@ impl LocalStates {
         self: &Arc<Self>,
         ledger: OwnedRwLockReadGuard<LedgerState>,
         last: OwnedMutexGuard<Option<Build>>,
-    ) -> Result<QueryHandler, String> {
+    ) -> Result<Arc<NodeStateSnapshot>, String> {
         if let Some(build) = *last {
-            let cached = self.handler.read().await.detached();
+            let cached = self.handler.read().await.shared_state();
             if build.generation == self.generation.load(Ordering::SeqCst)
-                && same_block(&cached.state().tip.point, &ledger.tip.point)
+                && same_block(&cached.tip.point, &ledger.tip.point)
             {
                 return Ok(cached);
             }
@@ -464,7 +495,7 @@ impl LocalStates {
         self: &Arc<Self>,
         ledger: OwnedRwLockReadGuard<LedgerState>,
         mut last: OwnedMutexGuard<Option<Build>>,
-    ) -> Result<QueryHandler, JoinError> {
+    ) -> Result<Arc<NodeStateSnapshot>, JoinError> {
         let states = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let locked = Instant::now();
@@ -483,24 +514,23 @@ impl LocalStates {
             let state = states.constants.state_of(&copy, utxo_count, &eras);
             // While the copy lives, the ledger copies what it changes and shares with it.
             drop(copy);
-            let handler = {
+            let state = {
                 let mut handler = states.handler.blocking_write();
                 if generation == states.generation.load(Ordering::SeqCst) {
                     handler.update_state(state);
-                    handler.detached()
+                    handler.shared_state()
                 } else {
                     // Forgotten meanwhile: for the client that asked, not to be kept.
-                    handler.with_pinned_state(Arc::new(state))
+                    Arc::new(state)
                 }
             };
             *last = Some(Build {
                 at: Instant::now(),
                 generation,
             });
-            let state = handler.shared_state();
             states.remember(generation, &state);
             states.count_build(&state, copied_in, locked.elapsed());
-            handler
+            state
         })
         .await
     }

@@ -13638,7 +13638,7 @@ impl PerQueryHandler {
     /// snapshot being written is still waited for.
     async fn run(
         &self,
-        acquired: &Arc<n2c_query::types::NodeStateSnapshot>,
+        acquired: &n2c_query::AcquiredState,
         query_cbor: &[u8],
         pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     ) -> Result<Vec<u8>, String> {
@@ -13654,7 +13654,7 @@ impl PerQueryHandler {
         let handler = shared
             .abandoned_by(Arc::clone(&abandoned.0))
             .in_pieces(pieces);
-        let acquired = Arc::clone(acquired);
+        let acquired = acquired.clone();
         let query_cbor = query_cbor.to_vec();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -13667,7 +13667,7 @@ impl PerQueryHandler {
 
 impl dugite_network::QueryHandler for PerQueryHandler {
     /// Pinned ledger-state snapshot for a single acquisition.
-    type Acquired = Arc<n2c_query::types::NodeStateSnapshot>;
+    type Acquired = n2c_query::AcquiredState;
 
     fn acquire(
         &self,
