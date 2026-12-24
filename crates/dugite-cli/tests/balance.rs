@@ -11,7 +11,7 @@ use dugite_network::protocol::local_state_query::{
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const MAGIC: u64 = 1;
 /// `[3, [0, [0, [6, ..`: a query of the Conway era. The query follows, `[tag, ..]`.
@@ -31,6 +31,8 @@ struct Node {
     pools: Vec<Vec<u8>>,
     /// Credential and lovelace
     deposits: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Every query that arrived, answered or not
+    asked: Mutex<Vec<Vec<u8>>>,
 }
 
 fn number(n: u64) -> Vec<u8> {
@@ -81,6 +83,7 @@ impl Node {
                 .map(bytes)
                 .collect(),
             deposits: deposits.collect(),
+            asked: Mutex::default(),
         }
     }
 
@@ -145,7 +148,15 @@ impl Node {
                     let acquired = [&[0x81][..], &number(TAG_ACQUIRED)].concat();
                     queries.send(acquired).await.unwrap();
                 }
-                TAG_QUERY => queries.send(self.answer(&message)).await.unwrap(),
+                TAG_QUERY => {
+                    self.asked.lock().unwrap().push(message.to_vec());
+                    // Only a Conway node has the recorded answers. Another one hangs up, so that
+                    // a client that asks it anyway fails instead of waiting.
+                    if self.era != 6 && message[..] != CURRENT_ERA {
+                        break;
+                    }
+                    queries.send(self.answer(&message)).await.unwrap()
+                }
                 TAG_RELEASE => {}
                 TAG_DONE => break,
                 other => panic!("unexpected message {other}"),
@@ -159,7 +170,8 @@ struct Setup {
     dir: tempfile::TempDir,
     magic: String,
     recorded: Value,
-    _node: tokio::runtime::Runtime,
+    node: Arc<Node>,
+    _runtime: tokio::runtime::Runtime,
 }
 
 impl Setup {
@@ -186,16 +198,18 @@ impl Setup {
         change(&mut node);
         let magic = node.magic.to_string();
         let node = Arc::new(node);
+        let server = node.clone();
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(node.clone().serve(stream));
+                tokio::spawn(server.clone().serve(stream));
             }
         });
         Self {
             dir,
             magic,
             recorded,
-            _node: runtime,
+            node,
+            _runtime: runtime,
         }
     }
 
@@ -441,11 +455,27 @@ fn what_is_not_supported_is_refused() {
     }
 }
 
+/// `build` reads the outputs with the decoder of Conway, which is right only because it asks a
+/// node of another era for nothing but the era.
 #[test]
-fn a_node_of_another_era_is_refused() {
-    let setup = Setup::new(7);
-    let error = setup.build(&setup.case("payment")).unwrap_err();
-    assert!(error.contains("era 7"), "{error}");
+fn a_node_of_another_era_is_refused_and_asked_for_no_outputs() {
+    for era in [0, 1, 5, 7, 8] {
+        let setup = Setup::new(era);
+        let error = setup.build(&setup.case("payment")).unwrap_err();
+        let expected = format!("the node is in era {era}");
+        assert!(error.contains(&expected), "{era}: {error}");
+        let asked = setup.node.asked.lock().unwrap().clone();
+        assert_eq!(asked, [CURRENT_ERA.to_vec()], "{era}");
+    }
+    // The outputs are among the questions that the mock node records.
+    let setup = Setup::new(6);
+    setup.build(&setup.case("payment")).unwrap();
+    let asked = setup.node.asked.lock().unwrap().clone();
+    let outputs = [&CONWAY_QUERY[..], &[0x82, 0x0f]].concat();
+    assert!(
+        asked.iter().any(|query| query.starts_with(&outputs)),
+        "{asked:?}"
+    );
 }
 
 /// Nothing was paid to it, and nothing said so.
