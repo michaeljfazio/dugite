@@ -62,15 +62,6 @@ use crate::haskell_snapshot::types::{
 use dugite_primitives::hash::Hash28;
 use std::collections::HashMap;
 
-/// Maximum number of pool owners we accept on snapshot decode (#554 cap).
-/// Real pools have 1-3 owners; 1024 is far beyond any conceivable real value
-/// and far below any allocation-bomb threshold.
-const MAX_POOL_OWNERS: usize = 1024;
-
-/// Maximum number of pool relays we accept on snapshot decode (#554 cap).
-/// Real pools typically advertise 1-6 relays; 1024 is generous.
-const MAX_POOL_RELAYS: usize = 1024;
-
 /// Which of the three snapshot slots of `SnapShots` is being read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Slot {
@@ -473,15 +464,13 @@ fn decode_legacy_snapshot_pool(
 
     // [6] owners: CBOR set tag(258)? array([bytes(28)])
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
-    // #554: the count is capped to prevent an allocation bomb via a tampered
-    // snapshot. Real pools have at most a few owners; 1024 is generous.
-    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
+    let (owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
     // [7] relays: array([relay])
     // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
-    // (Haskell `encodeSeq`). #554: same cap rationale as owners.
-    let (relays, n) = super::cbor_utils::decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
+    // (Haskell `encodeSeq`).
+    let (relays, n) = super::cbor_utils::decode_seq(&data[off..], decode_relay)?;
     off += n;
 
     // [8] metadata: null | array(2)[url, bytes]
@@ -528,7 +517,7 @@ fn decode_new_snapshot_pool(
     off += n;
 
     // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)])
-    let (self_delegated_owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
+    let (self_delegated_owners, n) = decode_hash28_set(&data[off..])?;
     off += n;
 
     // [3] spssSelfDelegatedOwnersStake: uint — skip

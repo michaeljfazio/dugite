@@ -64,8 +64,7 @@ use dugite_primitives::{
 };
 
 use super::cbor_utils::{
-    decode_array_len, decode_array_len_or_indef, decode_int, decode_map_len, decode_rational,
-    decode_uint,
+    decode_array_len, decode_int, decode_map_len, decode_rational, decode_seq, decode_uint,
 };
 
 // ── Public entry point ──────────────────────────────────────────────────────
@@ -547,15 +546,6 @@ pub fn decode_cost_models(data: &[u8]) -> Result<(CostModels, usize), Serializat
     ))
 }
 
-/// Defensive ceiling on the number of entries in a single Plutus cost model
-/// array. The current Plutus V3 cost model has ~250 entries; future Plutus
-/// versions may add more, but never thousands. 4096 is generous headroom.
-///
-/// Without this cap, a corrupted Mithril snapshot or peer-controlled gov-state
-/// download could declare `array(u64::MAX)` and force `Vec::with_capacity` to
-/// attempt a huge allocation (systemic pattern #5 from audit #548 / #554).
-const MAX_COST_MODEL_ENTRIES: usize = 4096;
-
 /// Decode an array of signed cost-model integers, returning `(values, bytes_consumed)`.
 ///
 /// Each entry is decoded as a signed integer (`decode_int`) to correctly
@@ -565,63 +555,9 @@ const MAX_COST_MODEL_ENTRIES: usize = 4096;
 /// Supports both definite-length and indefinite-length CBOR arrays, since the
 /// Haskell node may use either encoding depending on the serialisation path.
 ///
-/// **Cap (#554):** the declared length is checked against
-/// `MAX_COST_MODEL_ENTRIES` BEFORE `Vec::with_capacity` to prevent
-/// allocation-bomb attacks on the snapshot loader. Indefinite arrays grow
-/// organically and are capped during iteration.
+/// The number of values has no limit of its own, see [`decode_seq`].
 fn decode_cost_array(data: &[u8]) -> Result<(Vec<i64>, usize), SerializationError> {
-    let mut off = 0;
-
-    let (maybe_len, n) = decode_array_len_or_indef(&data[off..])?;
-    off += n;
-
-    match maybe_len {
-        Some(arr_len) => {
-            // #554: cap BEFORE allocating.
-            if arr_len > MAX_COST_MODEL_ENTRIES {
-                return Err(SerializationError::CborDecode(format!(
-                    "cost array declared length {arr_len} exceeds max {MAX_COST_MODEL_ENTRIES}"
-                )));
-            }
-            // Also check physical realisability: each entry is at least 1
-            // byte, so arr_len > data.len() - off is impossible.
-            let remaining = data.len().saturating_sub(off);
-            if arr_len > remaining {
-                return Err(SerializationError::CborDecode(format!(
-                    "cost array declared length {arr_len} exceeds remaining input bytes ({remaining})"
-                )));
-            }
-            let mut costs = Vec::with_capacity(arr_len);
-            for _ in 0..arr_len {
-                let (v, n) = decode_int(&data[off..])?;
-                off += n;
-                costs.push(v);
-            }
-            Ok((costs, off))
-        }
-        None => {
-            // Indefinite-length array: read until break byte 0xff. Cap the
-            // total element count to mirror the definite path.
-            let mut costs = Vec::new();
-            while off < data.len() && data[off] != 0xff {
-                if costs.len() >= MAX_COST_MODEL_ENTRIES {
-                    return Err(SerializationError::CborDecode(format!(
-                        "cost array (indefinite) exceeded max {MAX_COST_MODEL_ENTRIES} entries"
-                    )));
-                }
-                let (v, n) = decode_int(&data[off..])?;
-                off += n;
-                costs.push(v);
-            }
-            if off >= data.len() {
-                return Err(SerializationError::CborDecode(
-                    "cost array: missing break byte in indefinite array".into(),
-                ));
-            }
-            off += 1; // consume 0xff break byte
-            Ok((costs, off))
-        }
-    }
+    decode_seq(data, decode_int)
 }
 
 // ── minFeeRefScriptCostPerByte decoder ─────────────────────────────────────
@@ -757,28 +693,18 @@ mod cap_tests {
         assert!(decode_min_fee_ref_script(&[0xd8, 0x1e, 0x82, 0x0f, 0x00]).is_err());
     }
 
+    /// A cost model with as many values as a transaction of 16 KB can hold is read (#2201).
     #[test]
-    fn cost_array_rejects_declared_just_over_max() {
-        // 4097 entries — one over MAX_COST_MODEL_ENTRIES
-        let mut bytes = Vec::new();
-        bytes.push(0x9a); // array, 4-byte length follows
-        bytes.extend_from_slice(&((MAX_COST_MODEL_ENTRIES + 1) as u32).to_be_bytes());
-        // append a single 0 byte so the remaining-bytes check doesn't fire
-        // first (we want to verify the protocol-cap check)
-        bytes.extend(std::iter::repeat_n(0x00, MAX_COST_MODEL_ENTRIES + 1));
-        let err = decode_cost_array(&bytes).unwrap_err();
-        assert!(format!("{err:?}").contains("exceeds max"));
-    }
-
-    #[test]
-    fn cost_array_accepts_at_max() {
-        // Exactly MAX_COST_MODEL_ENTRIES entries of 0x00 — must succeed.
-        let mut bytes = Vec::new();
-        bytes.push(0x9a);
-        bytes.extend_from_slice(&(MAX_COST_MODEL_ENTRIES as u32).to_be_bytes());
-        bytes.extend(std::iter::repeat_n(0x00, MAX_COST_MODEL_ENTRIES));
-        let (costs, _) = decode_cost_array(&bytes).unwrap();
-        assert_eq!(costs.len(), MAX_COST_MODEL_ENTRIES);
+    fn a_cost_array_of_any_length_is_read() {
+        for n in [4096usize, 4097, 16_384] {
+            let zeros = vec![0u8; n];
+            let definite = [&[0x99][..], &(n as u16).to_be_bytes(), &zeros].concat();
+            let indefinite = [&[0x9f][..], &zeros, &[0xff]].concat();
+            for bytes in [definite, indefinite] {
+                let (costs, read) = decode_cost_array(&bytes).unwrap();
+                assert_eq!((costs, read), (vec![0i64; n], bytes.len()));
+            }
+        }
     }
 
     #[test]
@@ -790,12 +716,7 @@ mod cap_tests {
     }
 
     #[test]
-    fn cost_array_indefinite_capped() {
-        // Indefinite array of MAX_COST_MODEL_ENTRIES + 1 zero entries.
-        let mut bytes = vec![0x9f]; // indefinite array marker
-        bytes.extend(std::iter::repeat_n(0x00, MAX_COST_MODEL_ENTRIES + 1));
-        bytes.push(0xff); // break
-        let err = decode_cost_array(&bytes).unwrap_err();
-        assert!(format!("{err:?}").contains("exceeded max"));
+    fn an_indefinite_cost_array_without_its_end_is_refused() {
+        assert!(decode_cost_array(&[0x9f, 0, 0]).is_err());
     }
 }
