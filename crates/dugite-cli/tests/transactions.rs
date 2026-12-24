@@ -148,7 +148,7 @@ const OTHER_INDEX: [(&str, &str); 3] = [
 fn a_transaction_with_scripts_is_that_of_cardano_cli() {
     let recorded = include_str!("fixtures/script_witnesses/cardano-cli-11.7.json");
     let (same, refused) = compare(recorded, &REFUSED_BY_US, &TAKEN_BY_US, &OTHER_INDEX);
-    assert_eq!((same, refused), (142, 57));
+    assert_eq!((same, refused), (144, 57));
 }
 
 #[test]

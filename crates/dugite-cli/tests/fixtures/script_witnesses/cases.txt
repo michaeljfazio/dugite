@@ -211,3 +211,5 @@
 --mint 5~H:n1.61|t+|n-|t2|tH:n1.62 --mint-script-file n1
 --mint |t5~H:n1.61 --mint-script-file n1
 --withdrawal R:n1+~5~ --withdrawal-script-file n1
+@@ --tx-in Ia#0 --tx-in-script-file n1 --tx-in-script-file s2 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in Ib#0 --tx-in-collateral I0#0
+--withdrawal R:n1+5 --withdrawal-script-file n1 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --withdrawal R:s2+6

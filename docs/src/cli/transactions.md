@@ -71,7 +71,8 @@ the other has built.
 An input, a mint, a certificate, a withdrawal, a vote file and a proposal can have a script. Its options
 have the same names as in cardano-cli and belong to the one before them: replace `X` by `tx-in`, `mint`,
 `certificate`, `withdrawal`, `vote` or `proposal`. If there is none before them, or it has these options
-already, they belong to the next one. Put each script directly after its owner to be clear.
+already, they belong to the next one. Put each script directly after its owner to be clear. `--mint` is
+given once and has a script for each of its policies: all of them belong to it, also those before it.
 
 | Argument | Description |
 |----------|-------------|
