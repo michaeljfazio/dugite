@@ -525,8 +525,8 @@ refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 `CertificateShelley` or `CertificateConway`, and some another description. dugite-cli and cardano-cli
 read the old files too; only a script that looks at the type has to change.
 
-**A wrong command line gives exit code 1 in dugite-cli**, as in cardano-cli. It was 2. All other errors
-gave 1 already.
+**A wrong command line gives exit code 1**, in dugite-cli as in cardano-cli and in dugite-node as in
+cardano-node. It was 2. Look for a 2 in scripts and in the settings of your supervisor.
 
 **The Byron key commands of dugite-cli read and write the files of cardano-cli.** `byron key` and
 `key convert-byron-key` read the binary file of `cardano-cli byron key keygen`, and with

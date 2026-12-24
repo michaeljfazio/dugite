@@ -542,7 +542,12 @@ async fn main() -> Result<()> {
         // process unwinds `main`, and that flushes the log (`log_handle`).
     }));
 
-    let cli = Cli::parse();
+    // A wrong command line ends with 1, as in cardano-node; clap would exit with 2. The help and the
+    // version come here too, and end with 0.
+    let cli = Cli::try_parse().unwrap_or_else(|answer| {
+        let _ = answer.print();
+        std::process::exit(i32::from(answer.use_stderr()))
+    });
 
     // Extract log args and initialize logging before any work
     let log_args = match &cli.command {
