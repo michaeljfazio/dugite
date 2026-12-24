@@ -38,7 +38,7 @@ just mithril-import preview     # preview | preprod | mainnet
 | `--network-magic` | `764824073` | Network magic (764824073=mainnet, 2=preview, 1=preprod) |
 | `--database-path` | `db` | Path to the database directory |
 | `--temp-dir` | system temp | Temporary directory for download and extraction |
-| `--include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip). When enabled, bootstrap drops from multi-hour to ~15 minutes. See [Mithril Ancillary — Trust Model](./mithril-ancillary.md) |
+| `--include-ancillary` | `true` | Download and import the Mithril ancillary archive (Haskell ledger state at the immutable tip). When enabled, the node does not have to replay the chain. See [Mithril Ancillary — Trust Model](./mithril-ancillary.md) |
 | `--no-include-ancillary` | — | Skip the ancillary download. Equivalent to `--include-ancillary=false`, provided because the negated form reads better in scripts. Conflicts with `--include-ancillary` |
 | `--allow-stale-pparams` | `false` | Continue even if the ancillary download fails — falls back to genesis-default protocol parameters at the imported tip (issue #335). NOT recommended for production |
 | `--mithril-genesis-vkey` | pinned | Override the Mithril genesis verification key, for private networks. Must be a JSON hex-encoded Ed25519 verification key string |
@@ -142,7 +142,7 @@ Mithril snapshots are large. Approximate sizes (which grow over time):
 
 | Network | Compressed Archive | Extracted | Final DB |
 |---------|-------------------|-----------|----------|
-| Mainnet | ~60-90 GB | ~120-180 GB | ~90-140 GB |
+| Mainnet | not measured | ~239 GB (December 2026, by the aggregator) | the same, plus the UTxO store and ledger snapshots |
 | Preview | ~5-10 GB | ~10-20 GB | ~8-15 GB |
 | Preprod | ~15-25 GB | ~30-50 GB | ~20-35 GB |
 

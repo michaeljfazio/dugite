@@ -70,12 +70,12 @@ network:
 persistence:
   enabled: true
   storageClass: ""           # blank = cluster default; "-" = no storageClassName
-  size: 100Gi                # preview ~16 GiB, preprod ~50 GiB, mainnet 150+ GiB
+  size: 100Gi                # preview ~16 GiB, preprod ~50 GiB, mainnet: see below
   accessMode: ReadWriteOnce
   existingClaim: ""          # use an existing PVC
 ```
 
-For mainnet, 200 GiB is a safe minimum once Conway-era state and the LSM UTxO backend are accounted for.
+For mainnet, the chain alone is 223 GiB (December 2026, by the Mithril aggregator), and it grows. The UTxO store and the ledger snapshots come on top; their size on mainnet is not measured. A volume of 200 GiB is too small.
 
 ### Resources
 
@@ -283,7 +283,7 @@ A relay node connects to the Cardano network, syncs blocks, and serves them to c
 ```bash
 helm install dugite-relay ./charts/dugite-node \
   --set network.name=mainnet \
-  --set persistence.size=200Gi
+  --set persistence.size=300Gi
 ```
 
 ### Relay with custom topology
@@ -291,7 +291,7 @@ helm install dugite-relay ./charts/dugite-node \
 ```bash
 helm install dugite-relay ./charts/dugite-node \
   --set network.name=mainnet \
-  --set persistence.size=200Gi \
+  --set persistence.size=300Gi \
   -f relay-values.yaml
 ```
 
@@ -352,7 +352,7 @@ helm install dugite-producer ./charts/dugite-node \
   --set role=producer \
   --set network.name=mainnet \
   --set producer.existingSecret=dugite-producer-keys \
-  --set persistence.size=200Gi \
+  --set persistence.size=300Gi \
   --set network.peerSharing=false
 ```
 

@@ -198,8 +198,8 @@ persistence:
   # -- Storage class (use "-" for default)
   storageClass: ""
   accessMode: ReadWriteOnce
-  # -- Preview snapshot: ~16 GiB; preprod: ~50 GiB; mainnet: 150+ GiB.
-  # Resize before deploying to mainnet — 200 GiB is a safe mainnet minimum
+  # -- Preview snapshot: ~16 GiB; preprod: ~50 GiB; mainnet: the chain alone is 223 GiB (December 2026).
+  # Resize before deploying to mainnet — 200 GiB is too small for mainnet
   # once Conway-era state and the LSM UTxO backend are accounted for.
   size: 100Gi
   # -- Existing PVC to use
