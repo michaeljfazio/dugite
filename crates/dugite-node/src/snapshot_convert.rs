@@ -105,14 +105,116 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
     Ok(n)
 }
 
+/// Refuse a target the result cannot be written into as a whole. Reads only.
+///
+/// `utxo-store/` holds one table, and opening it goes on with what is in it: the
+/// entries of an earlier ledger would stay beside the converted ones, under a
+/// label that names the converted tip, and a node would take spent outputs for
+/// unspent. A ledger snapshot already there would be overwritten, or, at a later
+/// slot than the converted one, be the one a node starts from. Both are refused
+/// for either target backend: an LSM ledger snapshot written over by a `mem` one
+/// leaves its store without a ledger.
+///
+/// `haskell-ledger/` is the ledger state of a Mithril import. The next start of a
+/// node reads it first and writes it over `ledger-snapshot.bin`, so the converted
+/// ledger would be gone.
+fn check_target(source_db: &Path, target_db: &Path) -> Result<()> {
+    let unreadable =
+        |e: std::io::Error| anyhow!("read the target database {}: {e}", target_db.display());
+
+    // Nothing under the source is ever written. A target that does not exist yet
+    // is where its nearest existing parent is.
+    let source = source_db
+        .canonicalize()
+        .map_err(|e| anyhow!("read the source database {}: {e}", source_db.display()))?;
+    let absolute = std::path::absolute(target_db).map_err(unreadable)?;
+    let mut target_exists = true;
+    for path in absolute.ancestors() {
+        match path.canonicalize() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Creating the target would create the directory before the `..` too,
+                // and the path could then lead into the source.
+                anyhow::ensure!(
+                    path.file_name().is_some(),
+                    "the target {} has `..` behind a directory that does not exist. \
+                     Nothing was changed. Give the path without it",
+                    target_db.display(),
+                );
+                target_exists = false;
+            }
+            Err(e) => return Err(unreadable(e)),
+            Ok(found) => {
+                anyhow::ensure!(
+                    !target_exists || found != source,
+                    "the source and the target are the same database, {}. Nothing was \
+                     changed. Give a new directory as --target-db",
+                    source.display(),
+                );
+                anyhow::ensure!(
+                    !found.starts_with(&source),
+                    "the target {} is inside the source database {}. Nothing was changed. \
+                     Give a new directory outside of it as --target-db",
+                    target_db.display(),
+                    source.display(),
+                );
+                break;
+            }
+        }
+    }
+    if !target_exists {
+        // Nothing there yet, so there is nothing to mix with either.
+        return Ok(());
+    }
+
+    let store_path = target_db.join("utxo-store");
+    let is_new = UtxoStore::is_new_store_dir(&store_path)
+        .map_err(|e| anyhow!("read the target UTxO store {}: {e}", store_path.display()))?;
+    anyhow::ensure!(
+        is_new,
+        "the target database already has a UTxO store, {}, and its entries would be \
+         mixed with the converted ones. Nothing was changed. Give a new directory as \
+         --target-db, or move the store and every `ledger-snapshot*` file out of this one",
+        store_path.display(),
+    );
+
+    for entry in std::fs::read_dir(target_db).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let name = entry.file_name();
+        anyhow::ensure!(
+            name != "haskell-ledger",
+            "the target database has the ledger state of a Mithril import, {}, which the \
+             next start of a node would use instead of the converted one. Nothing was \
+             changed. Give a new directory as --target-db, or move that directory out of \
+             this one",
+            entry.path().display(),
+        );
+        anyhow::ensure!(
+            !name.to_string_lossy().starts_with("ledger-snapshot"),
+            "the target database already has a ledger snapshot, {}. Nothing was changed. \
+             Give a new directory as --target-db, or move every `ledger-snapshot*` file \
+             out of this one",
+            entry.path().display(),
+        );
+    }
+    Ok(())
+}
+
 /// Convert `source_db`'s `ledger-snapshot.bin` to `target_backend`, writing the
 /// result (`ledger-snapshot.bin` + `.meta.json`, plus a `utxo-store/` for an
 /// LSM target) into `target_db`. Nothing under `source_db` is modified.
+///
+/// `target_db` must be a directory outside of `source_db`, without a UTxO store,
+/// a ledger snapshot and the ledger state of a Mithril import; otherwise the
+/// conversion is refused before anything is written. No node may run on it
+/// meanwhile: that is not checked.
 pub fn convert_snapshot(
     source_db: &Path,
     target_db: &Path,
     target_backend: SnapshotBackend,
 ) -> Result<ConvertStats> {
+    // First of all: loading the source takes minutes on a large ledger.
+    check_target(source_db, target_db)?;
+
     let source_bin = source_db.join("ledger-snapshot.bin");
     let mut state = LedgerState::load_snapshot(&source_bin)
         .map_err(|e| anyhow!("load source snapshot {}: {e}", source_bin.display()))?;
@@ -448,6 +550,175 @@ mod tests {
             before,
             dir_image(&lsm),
             "converting must not change the source database"
+        );
+    }
+
+    /// A database in `dir` whose ledger snapshot carries `n` UTxOs of transaction
+    /// `tx` inline.
+    fn mem_db(dir: &Path, tx: u8, n: u32) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        for i in 0..n {
+            state
+                .utxo
+                .utxo_set
+                .insert(mk_input(tx, i), mk_output(1_000_000 + i as u64));
+        }
+        state
+            .save_snapshot(&dir.join("ledger-snapshot.bin"))
+            .unwrap();
+    }
+
+    /// Converting `source` into `target` is refused with `why` for both backends,
+    /// and `target` is left as it was.
+    fn assert_refused(source: &Path, target: &Path, why: &str) {
+        for backend in [SnapshotBackend::DugiteLsm, SnapshotBackend::DugiteMem] {
+            let before = dir_image(target);
+            let err = convert_snapshot(source, target, backend)
+                .expect_err("the target must be refused")
+                .to_string();
+            assert!(err.contains(why), "{backend:?}: {err}");
+            assert!(err.contains("Nothing was changed"), "{backend:?}: {err}");
+            assert_eq!(
+                before,
+                dir_image(target),
+                "{backend:?}: a refused target must not be touched"
+            );
+        }
+    }
+
+    /// A UTxO store that is already in the target keeps its entries when it is
+    /// opened, so outputs of another ledger would count as unspent under the
+    /// converted tip. Here the store alone is left, without a ledger snapshot.
+    #[test]
+    fn a_target_with_a_utxo_store_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        mem_db(&old, 1, 30);
+        mem_db(&new, 2, 20);
+        let target = tmp.path().join("target");
+        convert_snapshot(&old, &target, SnapshotBackend::DugiteLsm).unwrap();
+        for entry in std::fs::read_dir(&target).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "utxo-store" {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        assert_refused(&new, &target, "already has a UTxO store");
+    }
+
+    /// A ledger snapshot in the target would be overwritten, or be the later one
+    /// that a node starts from: `ledger-snapshot.bin` and one named by its slot.
+    #[test]
+    fn a_target_with_a_ledger_snapshot_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, src) = (tmp.path().join("old"), tmp.path().join("src"));
+        mem_db(&old, 1, 30);
+        mem_db(&src, 2, 20);
+        for name in ["ledger-snapshot.bin", "ledger-snapshot-epoch7-slot99.bin"] {
+            let target = tmp.path().join(format!("target-{name}"));
+            std::fs::create_dir(&target).unwrap();
+            std::fs::copy(old.join("ledger-snapshot.bin"), target.join(name)).unwrap();
+            assert_refused(&src, &target, "already has a ledger snapshot");
+        }
+    }
+
+    /// The source is never its own target, also under another spelling.
+    #[test]
+    fn a_target_that_is_the_source_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        mem_db(&src, 2, 20);
+        std::fs::create_dir(tmp.path().join("other")).unwrap();
+        assert_refused(&src, &src, "are the same database");
+        let spelled = tmp.path().join("other").join("..").join("src");
+        assert_refused(&src, &spelled, "are the same database");
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            assert_refused(&src, &link, "are the same database");
+        }
+    }
+
+    /// Nothing under the source is written: neither into its store nor into a
+    /// directory that does not exist yet.
+    #[test]
+    fn a_target_inside_the_source_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = tmp.path().join("mem");
+        mem_db(&mem, 2, 20);
+        let src = tmp.path().join("src");
+        convert_snapshot(&mem, &src, SnapshotBackend::DugiteLsm).unwrap();
+        let before = dir_image(&src);
+        for inside in ["utxo-store", "new", "new/deeper"] {
+            for backend in [SnapshotBackend::DugiteLsm, SnapshotBackend::DugiteMem] {
+                let err = convert_snapshot(&src, &src.join(inside), backend)
+                    .expect_err("a target inside the source must be refused")
+                    .to_string();
+                assert!(err.contains("is inside the source database"), "{err}");
+                assert_eq!(before, dir_image(&src), "{inside}: the source was changed");
+            }
+        }
+
+        // A neighbour whose name only begins like the source's is not inside it.
+        let beside = tmp.path().join("src-converted");
+        convert_snapshot(&src, &beside, SnapshotBackend::DugiteMem).unwrap();
+    }
+
+    /// Creating `missing/../src` creates `missing`, and the path is then the source.
+    #[test]
+    fn a_target_with_dotdot_behind_a_missing_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        mem_db(&src, 2, 20);
+        let missing = tmp.path().join("missing");
+        let target = missing.join("..").join("src");
+        let before = dir_image(tmp.path());
+        for backend in [SnapshotBackend::DugiteLsm, SnapshotBackend::DugiteMem] {
+            let err = convert_snapshot(&src, &target, backend)
+                .expect_err("the target must be refused")
+                .to_string();
+            assert!(err.contains("`..` behind a directory"), "{err}");
+            assert!(err.contains("Nothing was changed"), "{err}");
+            assert!(!missing.exists(), "{backend:?}: `missing` was created");
+            assert_eq!(before, dir_image(tmp.path()), "{backend:?}");
+        }
+    }
+
+    /// The next start of a node imports `haskell-ledger/` and writes it over the
+    /// converted `ledger-snapshot.bin`.
+    #[test]
+    fn a_target_with_an_imported_ledger_state_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        mem_db(&src, 2, 20);
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(target.join("haskell-ledger").join("99")).unwrap();
+        assert_refused(&src, &target, "the ledger state of a Mithril import");
+    }
+
+    /// What does not mix with the result does not stop it: an empty directory, an
+    /// empty `utxo-store/`, and the chain a node is to go on with.
+    #[test]
+    fn a_target_with_only_a_chain_is_converted_into() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        mem_db(&src, 2, 20);
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(target.join("immutable")).unwrap();
+        std::fs::write(target.join("immutable").join("00000.chunk"), b"chain").unwrap();
+        std::fs::create_dir(target.join("utxo-store")).unwrap();
+
+        let stats = convert_snapshot(&src, &target, SnapshotBackend::DugiteLsm).unwrap();
+        assert_eq!(stats.utxo_count, 20);
+        let back = tmp.path().join("back");
+        let stats = convert_snapshot(&target, &back, SnapshotBackend::DugiteMem).unwrap();
+        assert_eq!(stats.utxo_count, 20, "only the converted entries are there");
+        assert_eq!(
+            std::fs::read(target.join("immutable").join("00000.chunk")).unwrap(),
+            b"chain"
         );
     }
 }

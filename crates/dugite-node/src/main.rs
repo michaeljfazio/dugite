@@ -88,7 +88,9 @@ struct SnapshotConvertArgs {
 
     /// Target database directory to write the converted snapshot into
     /// (`ledger-snapshot.bin` + `.meta.json`, plus `utxo-store/` for an LSM
-    /// target). Created if absent.
+    /// target). Created if absent. Refused if it is the source or inside it, or
+    /// already has a UTxO store, a ledger snapshot or the ledger state of a
+    /// Mithril import. No node may run on it meanwhile.
     #[arg(long)]
     target_db: PathBuf,
 
