@@ -40,6 +40,9 @@ const CONWAY: (Era, u64, u8) = (Era::Conway, 10, 7);
 
 type Served = Vec<(u64, [u8; 32], Vec<u8>)>;
 
+/// The tip of an empty chain.
+const ORIGIN: (u64, Hash32) = (0, Hash32::ZERO);
+
 /// `(slot, hash, wire header)` of a storage block.
 fn served(h: &Harness, cbor: &[u8]) -> (u64, [u8; 32], Vec<u8>) {
     let block = h.decode(cbor).expect("decodes");
@@ -105,6 +108,8 @@ async fn honest_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<Vec<u8>>)
 /// secret: the output is picked for its leader value, all else is filler.
 /// Returned with its first block.
 fn forged_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<u8>) {
+    // The tip is the first block of our chain, or there is none.
+    let ours = u64::from(tip != ORIGIN);
     let (mut prev, mut out, mut first) = (tip.1, Vec::new(), None);
     for slot in tip.0 + 1..=tip.0 + WINDOW {
         let output = (0u8..=255)
@@ -120,7 +125,7 @@ fn forged_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<u8>) {
                 output,
                 proof: vec![0; 80],
             },
-            block_number: wire_block_no(slot - tip.0 + 1),
+            block_number: wire_block_no(slot - tip.0 + ours),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
             body_size: 4,
@@ -165,7 +170,11 @@ async fn serve(
     headers: Served,
     pace: Arc<tokio::sync::Semaphore>,
 ) {
-    let point = dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes());
+    let point = if tip == ORIGIN {
+        dugite_network::codec::Point::Origin
+    } else {
+        dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes())
+    };
     let (tip_slot, tip_hash, _) = headers.last().cloned().expect("a chain");
     let tip_block_number = headers.len() as u64;
     let mut rolled_back = false;
@@ -305,7 +314,8 @@ async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
     let mut lc = ConnectionLifecycleManager::new_for_test();
     lc.chain_db = h.node.chain_db.clone();
     lc.security_param = h.node.ledger_state.read().await.stability_window_3kf / 6;
-    lc.ledger_tip_slot_tx.send_replace(Some(SlotNo(tip_slot)));
+    let tip_slot = h.ledger_tip_point().await.slot().map(|_| SlotNo(tip_slot));
+    lc.ledger_tip_slot_tx.send_replace(tip_slot);
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();
     lc.byron_epoch_length = h.node.byron_epoch_length;
@@ -668,6 +678,41 @@ fn with_tag(header: &(u64, [u8; 32], Vec<u8>), tag: u8) -> (u64, [u8; 32], Vec<u
     let mut other = header.clone();
     other.2[1] = tag;
     other
+}
+
+/// On an empty database the first header is checked in full too, by the genesis state: a
+/// forged one ends its session, the pool's own is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_header_on_an_empty_chain_is_checked_in_full() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    h.node.publish_view_now().await;
+    assert_eq!(h.ledger_tip_point().await, Point::Origin, "control");
+    let (forged, forged_block) = forged_chain(&h, ORIGIN);
+    let forged_block = h.decode(&forged_block).unwrap();
+    let refused = h.validate_strict(&forged_block).await;
+    assert!(
+        matches!(
+            refused,
+            Err(dugite_consensus::ConsensusError::InvalidOperationalCert)
+        ),
+        "control: refused for its signature alone, not {refused:?}"
+    );
+    let (_, honest) = won(&h, CONWAY, 1, (1, ORIGIN.1), WIRE_CONWAY).await;
+
+    let m = h.node.metrics.clone();
+    let judged = || {
+        [
+            &m.header_check_accepted_total,
+            &m.header_check_refused_total,
+        ]
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let first = forged.into_iter().next().unwrap();
+    assert_eq!(offer(&h, ORIGIN, 40_201, first).await, Err(()), "forged");
+    assert_eq!(judged(), [0, 1], "[accepted, refused]");
+    assert_eq!(offer(&h, ORIGIN, 40_202, honest).await, Ok(()), "honest");
+    assert_eq!(judged(), [1, 1], "[accepted, refused]");
 }
 
 const WIRE_BABBAGE: u8 = 5;
