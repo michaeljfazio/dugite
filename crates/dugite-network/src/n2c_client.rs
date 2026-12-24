@@ -685,8 +685,8 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(4).map_err(cbor_err)?;
         enc.u32(27).map_err(cbor_err)?; // GetCommitteeMembersState
-        encode_credentials(&mut enc, cold)?;
-        encode_credentials(&mut enc, hot)?;
+        encode_credentials(&mut enc, cold, true)?;
+        encode_credentials(&mut enc, hot, true)?;
         enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
         enc.array(statuses.len() as u64).map_err(cbor_err)?;
         for status in statuses {
@@ -711,7 +711,9 @@ impl N2CClient {
         is_script: bool,
         credential_hash: &[u8; 28],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(10, &[(is_script, *credential_hash)])?;
+        // Read with `fromEraCBOR @era`; tags 22 and 28 have the tag 258 in every era they exist in.
+        let tagged = self.sets_have_a_tag().await?;
+        let inner = encode_stake_credential_query(10, &[(is_script, *credential_hash)], tagged)?;
         self.block_query(&inner).await
     }
 
@@ -721,7 +723,7 @@ impl N2CClient {
         is_script: bool,
         credential_hash: &[u8; 28],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(22, &[(is_script, *credential_hash)])?;
+        let inner = encode_stake_credential_query(22, &[(is_script, *credential_hash)], true)?;
         self.block_query(&inner).await
     }
 
@@ -731,7 +733,7 @@ impl N2CClient {
         &mut self,
         credentials: &[(bool, [u8; 28])],
     ) -> Result<Vec<u8>, NetworkError> {
-        let inner = encode_stake_credential_query(28, credentials)?;
+        let inner = encode_stake_credential_query(28, credentials, true)?;
         self.block_query(&inner).await
     }
 
@@ -1363,26 +1365,30 @@ pub(crate) fn encode_get_stake_snapshots_query(
 fn encode_stake_credential_query(
     tag: u32,
     credentials: &[(bool, [u8; 28])],
+    tagged: bool,
 ) -> Result<Vec<u8>, NetworkError> {
     let mut inner = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut inner);
     enc.array(2).map_err(cbor_err)?;
     enc.u32(tag).map_err(cbor_err)?;
-    encode_credentials(&mut enc, credentials)?;
+    encode_credentials(&mut enc, credentials, tagged)?;
     Ok(inner)
 }
 
 /// A `Set` of credentials, each `[0, key hash]` or `[1, script hash]`. In the order of the
-/// ledger's `Credential`, scripts are first.
+/// ledger's `Credential`, scripts are first. `tagged`: with the tag 258.
 fn encode_credentials(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     credentials: &[(bool, [u8; 28])],
+    tagged: bool,
 ) -> Result<(), NetworkError> {
     let credentials: std::collections::BTreeSet<_> = credentials
         .iter()
         .map(|(is_script, hash)| (!is_script, hash))
         .collect();
-    enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+    if tagged {
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+    }
     enc.array(credentials.len() as u64).map_err(cbor_err)?;
     for (is_key, hash) in credentials {
         enc.array(2).map_err(cbor_err)?;
@@ -2673,6 +2679,15 @@ mod tests {
     fn test_utctime_to_iso8601() {
         let s = utctime_to_iso8601(2022, 298, 0);
         assert_eq!(s, "2022-10-25T00:00:00Z");
+    }
+
+    #[test]
+    fn a_set_of_credentials_has_the_tag_only_where_it_is_asked_for() {
+        let query = |tagged| encode_stake_credential_query(10, &[(false, [7; 28])], tagged);
+        let set = [&[0x81, 0x82, 0x00, 0x58, 0x1c][..], &[7; 28]].concat();
+        let tagged = [&[0x82, 0x0a, 0xd9, 0x01, 0x02][..], &set].concat();
+        assert_eq!(query(true).unwrap(), tagged);
+        assert_eq!(query(false).unwrap(), [&[0x82, 0x0a][..], &set].concat());
     }
 
     // ─── GetStakeSnapshots (tag 20) query encoding (issue #406) ──────────

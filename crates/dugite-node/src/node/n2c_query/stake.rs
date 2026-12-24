@@ -7,8 +7,8 @@ use num_rational::BigRational;
 use tracing::debug;
 
 use super::filter::{
-    filter_arg, filter_arg_binary, read_credential, read_pool_id, restrict_keys, OnEmptySet,
-    SetArgShape,
+    filter_arg, filter_arg_binary, filter_arg_era, read_credential, read_pool_id, restrict_keys,
+    OnEmptySet, SetArgShape,
 };
 use crate::ledger_peers::accumulate_big_ledger_stake;
 use crate::node::n2c_query::types::{
@@ -27,11 +27,11 @@ pub(crate) fn handle_filtered_delegations(
     // `queryStakePoolDelegsAndRewards nes creds` is `accountsMap
     // \`Map.restrictKeys\` creds` with no `null` guard, so an empty set selects
     // nothing. dugite answered with every account until #963.
-    let filter_creds = match filter_arg(
+    // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L847.
+    let filter_creds = match filter_arg_era(
         decoder,
         "GetFilteredDelegationsAndRewardAccounts",
-        SetArgShape::Required,
-        OnEmptySet::NoItems,
+        state.era,
         read_credential,
     ) {
         Ok(f) => f,
@@ -40,14 +40,6 @@ pub(crate) fn handle_filtered_delegations(
     match filter_creds {
         None => QueryResult::StakeAddressInfo(state.stake_addresses.clone()),
         Some(creds) => {
-            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L847.
-            if let Err(e) = super::filter::refuse_repeats(
-                state.era,
-                "GetFilteredDelegationsAndRewardAccounts",
-                &creds,
-            ) {
-                return *e;
-            }
             // `Map.restrictKeys` over `Credential`: the match is on the
             // discriminator AND the hash, so asking for a key credential does
             // not return the script account with the same 28 bytes.
@@ -2089,14 +2081,15 @@ mod tests {
 
     // ─── The sets read with `fromCBOR` ──────────────────────────────────
 
-    /// What the queries with a `fromCBOR` set argument get on the wire, `MsgQuery [3, ..]`.
-    fn conway_answer(message: &[u8]) -> QueryResult {
+    /// What a client gets for a message `MsgQuery [3, ..]`, over a socket from the node's own
+    /// query server: the reply, or why the server ended the connection.
+    fn conway_answer(message: &[u8]) -> Result<Vec<u8>, String> {
         let mut handler = crate::node::n2c_query::QueryHandler::new(11);
         handler.update_state(NodeStateSnapshot {
             era: 6,
             ..NodeStateSnapshot::default()
         });
-        handler.handle_query_cbor(message)
+        crate::node::local_query_tests::ask_the_server(handler, message)
     }
 
     /// Requests that cardano-cli 11.7.0.0 (git rev 206291115d, of cardano-node 11.2.4) and
@@ -2142,10 +2135,7 @@ mod tests {
         ];
         for request in cardano_cli.iter().chain(&dugite_cli) {
             let answer = conway_answer(&hex::decode(request).unwrap());
-            assert!(
-                !matches!(answer, QueryResult::Error(_)),
-                "{request}: {answer:?}"
-            );
+            assert!(answer.is_ok(), "{request}: {answer:?}");
         }
     }
 
@@ -2174,10 +2164,7 @@ mod tests {
                 let in_get_cbor =
                     [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, 6, 0x82, 9][..], &query].concat();
                 let [direct, in_get_cbor] =
-                    [direct, in_get_cbor].map(|message| match conway_answer(&message) {
-                        QueryResult::Error(reason) => Some(reason),
-                        _ => None,
-                    });
+                    [direct, in_get_cbor].map(|message| conway_answer(&message).err());
                 assert_eq!(direct.is_some(), in_get_cbor.is_some(), "tag {tag}");
                 direct
             };

@@ -1,7 +1,9 @@
 //! A local client's query runs on a thread of its own, not on the runtime's workers.
 
 use super::PerQueryHandler;
-use crate::node::n2c_query::types::{NodeStateSnapshot, UtxoQueryProvider, UtxoSnapshot};
+use crate::node::n2c_query::types::{
+    NodeStateSnapshot, StakeAddressSnapshot, UtxoQueryProvider, UtxoSnapshot,
+};
 use crate::node::n2c_query::QueryHandler;
 use dugite_network::protocol::local_state_query::server::FAILED_QUERY;
 use dugite_network::{QueryHandler as _, UtxoViewPoint};
@@ -577,10 +579,10 @@ const BABBAGE: u8 = 5;
 const CONWAY: u8 = 6;
 const DIJKSTRA: u8 = 7;
 
-/// The outputs of the node, and the most elements a test asks for.
+/// The outputs and the accounts of the node, and the most elements a test asks for.
 const MANY: u16 = 300;
 
-/// `size` bytes that begin with a mark and `i`: the hash of output `i`. No part of
+/// `size` bytes that begin with a mark and `i`: the hash of output or account `i`. No part of
 /// one, from its second byte on, is the beginning of another: a search for the hash of `j`
 /// finds only that one.
 fn hash(i: u16, size: usize) -> Vec<u8> {
@@ -594,7 +596,7 @@ fn address(i: u16) -> Vec<u8> {
     [&[0x61][..], &hash(i, 28)].concat()
 }
 
-/// The answer of a node in `era` with [`MANY`] outputs to `[tag, set]`.
+/// The answer of a node in `era` with [`MANY`] outputs and accounts to `[tag, set]`.
 fn ask_with_set(era: u8, tag: u8, set: &[u8]) -> Result<Vec<u8>, String> {
     let outputs = (0..MANY).map(|i| UtxoSnapshot {
         tx_hash: hash(i, 32),
@@ -606,23 +608,33 @@ fn ask_with_set(era: u8, tag: u8, set: &[u8]) -> Result<Vec<u8>, String> {
         inline_datum: None,
         script_ref: None,
     });
+    let accounts = (0..MANY).map(|i| StakeAddressSnapshot {
+        credential_hash: hash(i, 28),
+        credential_type: 0,
+        delegated_pool: Some(vec![0xbb; 28]),
+        reward_balance: 5,
+        active_stake: 0,
+    });
     let mut handler = QueryHandler::new(11);
     handler.set_utxo_provider(Arc::new(Outputs(outputs.collect())));
     handler.update_state(NodeStateSnapshot {
         era: u32::from(era),
+        stake_addresses: accounts.collect(),
         ..Default::default()
     });
     let query = [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, era, 0x82, tag][..], set].concat();
     ask_the_server(handler, &query)
 }
 
-/// GetUTxOByAddress and GetUTxOByTxIn, each with its element `i`.
+/// GetUTxOByAddress, GetUTxOByTxIn and GetFilteredDelegationsAndRewardAccounts, each with its
+/// element `i`.
 type Element = fn(u16) -> Vec<u8>;
-const ERA_SETS: [(u8, Element); 2] = [
+const ERA_SETS: [(u8, Element); 3] = [
     (6, |i| [&[0x58, 0x1d][..], &address(i)].concat()),
     (15, |i| {
         [&[0x82, 0x58, 0x20][..], &hash(i, 32), &[0]].concat()
     }),
+    (10, |i| [&[0x82, 0, 0x58, 0x1c][..], &hash(i, 28)].concat()),
 ];
 
 const SET_TAG: [u8; 3] = [0xd9, 0x01, 0x02];
@@ -730,6 +742,10 @@ fn an_element_that_does_not_decode_refuses_the_query() {
         // An unused bit of the header, and the header of a reward account.
         (6, bytes(&[&[0x62][..], &hash(0, 28)].concat())),
         (6, bytes(&[&[0xe1][..], &hash(0, 28)].concat())),
+        (
+            10,
+            set(&[&[0x82, 2, 0x58, 0x1c][..], &hash(0, 28)].concat()),
+        ),
         (15, set(&[&[0x83][..], &tx_id, &[0, 0]].concat())),
         (15, set(&[&[0x9f][..], &tx_id, &[0, 0, 0xff]].concat())),
         (

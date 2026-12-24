@@ -18010,6 +18010,8 @@ mod tests {
                     answer.unwrap_or_else(|e| panic!("era {era}, {n} elements: {e}"));
                 }
             }
+            let account = client.query_stake_address_info(false, &[1; 28]).await;
+            account.unwrap_or_else(|e| panic!("era {era}: {e}"));
             drop(client);
             server_ended(server).await;
         }
