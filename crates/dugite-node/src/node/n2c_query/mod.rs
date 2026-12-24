@@ -1792,6 +1792,52 @@ mod tests {
         }
     }
 
+    /// The whole message of a client, plain and in `GetCBOR`. An argument that is no pool ID ends
+    /// the protocol, as a query that does not decode does in cardano-node; it was answered with
+    /// `DefaultNo`, like an unknown pool.
+    #[test]
+    fn a_default_vote_for_what_is_no_pool_id_is_refused() {
+        let mut handler = QueryHandler::new(11);
+        handler.update_state(NodeStateSnapshot {
+            era: 6,
+            ..Default::default()
+        });
+        let bytes = |len: u8| [vec![0x58, len], vec![7; len.into()]].concat();
+        for (argument, is_pool_id) in [
+            (bytes(28), true),
+            (bytes(0), false),
+            (bytes(27), false),
+            (bytes(29), false),
+            (bytes(32), false),
+            // A number, a text of 28 characters, null, and a set of one pool ID.
+            (vec![0x07], false),
+            ([vec![0x78, 28], vec![b'a'; 28]].concat(), false),
+            (vec![0xf6], false),
+            ([vec![0xd9, 0x01, 0x02, 0x81], bytes(28)].concat(), false),
+        ] {
+            let query = [vec![0x82, 0x18, 35], argument].concat();
+            for query in [query.clone(), [vec![0x82, 9], query].concat()] {
+                // MsgQuery [3, [0, [0, [6, query]]]]
+                let message = [vec![0x82, 3, 0x82, 0, 0x82, 0, 0x82, 6], query].concat();
+                let result = handler.handle_query_cbor(&message);
+                let answered = match &result {
+                    QueryResult::StakePoolDefaultVote(0) => true,
+                    QueryResult::WrappedCbor(inner) => {
+                        matches!(**inner, QueryResult::StakePoolDefaultVote(0))
+                    }
+                    // A refusal would say that the query was understood.
+                    QueryResult::Error(reason) => {
+                        assert!(reason.contains("QueryStakePoolDefaultVote"), "{reason}");
+                        assert!(!reason.starts_with("refused: "), "{reason}");
+                        false
+                    }
+                    other => panic!("{}: {other:?}", hex::encode(&message)),
+                };
+                assert_eq!(answered, is_pool_id, "{}", hex::encode(&message));
+            }
+        }
+    }
+
     #[test]
     fn test_query_handler_filtered_vote_delegatees() {
         let mut handler = QueryHandler::new(11);
