@@ -772,7 +772,7 @@ use dugite_primitives::block::Block;
 use dugite_storage::SharedChainDb;
 
 use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay, OnTheWay};
-use super::networking::{ConnectionDirection, NodePeerManager};
+use super::networking::{ConnectionDirection, NextDial, NodePeerManager};
 use super::peer_connection::{
     catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
     PeerConnectionError, ProtocolTaskFn, ServerProtocolOutcome, ServerProtocolTaskFn,
@@ -2836,8 +2836,12 @@ impl ConnectionLifecycleManager {
                     // What the operator said may happen; tried again after the delay of a
                     // failed dial, as in cardano-node.
                     Err(e @ LifecycleError::NotDialledUsYet(_)) => {
-                        info!("waiting for a local root: {e}");
                         peer_manager.peer_failed(&addr);
+                        let NextDial {
+                            delay_secs,
+                            failures,
+                        } = peer_manager.next_dial(&addr);
+                        info!(delay_secs, failures, "waiting for a local root: {e}");
                     }
                     Err(e) => {
                         warn!(%addr, error = %e, "failed to promote cold -> warm");
@@ -3003,6 +3007,7 @@ impl ConnectionLifecycleManager {
             info!(%addr, "lost the connection while the governor demoted the peer");
         } else {
             peer_manager.established_peer_lost(&addr, last_run);
+            Self::log_wait_after_loss(addr, peer_manager);
         }
         peer_manager.outbound_released(&addr);
     }
@@ -3046,12 +3051,24 @@ impl ConnectionLifecycleManager {
         }
     }
 
+    /// The wait after a lost connection, which cardano-node has in
+    /// `DemoteAsynchronous` and, at Warning, `DemoteLocalAsynchronous`. At Info here:
+    /// what went wrong with the connection is logged where it did, at its own level.
+    fn log_wait_after_loss(addr: SocketAddr, peer_manager: &NodePeerManager) {
+        let NextDial {
+            delay_secs,
+            failures,
+        } = peer_manager.next_dial(&addr);
+        info!(%addr, delay_secs, failures, "lost the connection to a peer that we used");
+    }
+
     /// Record a failure and close the peer's connections.
     async fn fail_peer(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
         // cardano-node's governor counts the failures of its established peers only
         // (`Governor/Monitor.hs` L146-201).
         if peer_manager.is_established(&addr) {
             peer_manager.established_peer_failed(&addr, self.delay_of_the_last_run(addr));
+            Self::log_wait_after_loss(addr, peer_manager);
         }
         if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
@@ -3317,7 +3334,11 @@ impl ConnectionLifecycleManager {
             // so it happens even when the peer is forgotten outright.
             peer_manager.peer_disconnected(&addr);
             peer_manager.established_peer_failed(&addr, last_run);
-            warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
+            let NextDial {
+                delay_secs,
+                failures,
+            } = peer_manager.next_dial(&addr);
+            warn!(%cid, delay_secs, failures, "removed dead connection (last to peer) — recording peer failure for backoff");
         } else {
             if pruned_inbound {
                 debug!(%cid, "closed an inbound connection to make room (peer still has another)");

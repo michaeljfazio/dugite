@@ -9,12 +9,14 @@
 //! Our responders are not touched. These tests run the node's own tasks against
 //! a remote over a real duplex TCP connection.
 
+use super::client_error_tests::Log;
 use super::connection_lifecycle::tests::{
     announce_big_blocks, announce_block, has_candidate, header_at, lifecycle_on, remove_candidate,
     rollbacks_counted, set_active_slots_and_csj, take_fetched_blocks,
     use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, LifecycleError, PeerFailureKind};
+use super::local_root_duplex_tests::assert_gives_the_wait;
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 use dugite_network::codec::Point;
@@ -1913,6 +1915,7 @@ async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
         let hot = us.lc.connection_numbers(addr)[0];
         let other = us.pair_with(addr).await;
         assert!(remote.stream_from_our_tip(10).await > 1);
+        let (log, _guard) = Log::capture();
         if after_the_sweep {
             remote.conn.shutdown().await;
             let start = Instant::now();
@@ -1925,6 +1928,9 @@ async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
         us.lc
             .peer_reported(addr, PeerFailureKind::ProtocolFault(hot), &mut us.pm)
             .await;
+        let lines = log.lines_with("lost the connection to a peer that we used");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_gives_the_wait(&lines[0], &us.pm, addr, 1);
         us.sweep().await;
         if after_the_sweep {
             assert!(other.is_alive() && us.lc.connection_count() == 1);
