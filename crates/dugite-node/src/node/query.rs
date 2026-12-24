@@ -256,13 +256,17 @@ pub(crate) fn build_pool_distr(
 
 /// Every registered pool with its live stake and number of delegators, and the total
 /// stake its share is of: `currentSnapshot` and `getTotalStake` (cardano-ledger
-/// 8af7a3a915, `Shelley/API/Wallet.hs` L205-209, L261-268).
+/// 8af7a3a915, `Shelley/API/Wallet.hs` L205-209, L261-268). With them the live
+/// `ssTotalActiveStake`, which `poolsByTotalStakeFraction` (L185-202) reports.
 ///
 /// A delegator's stake is its UTxO stake plus its reward balance. One that holds
 /// nothing still counts as a delegator.
 fn build_live_stake_pools(
     ls: &dugite_ledger::LedgerState,
-) -> Vec<super::n2c_query::StakePoolSnapshot> {
+) -> (Vec<super::n2c_query::StakePoolSnapshot>, u64) {
+    // `sumAllActiveStake` (`State/Stake.hs` L157-159): the stake of every account with a
+    // delegation. It does not ask whether the pool is registered.
+    let mut total_active_stake = 0u64;
     // Pool -> (stake, delegators).
     let mut pools: std::collections::HashMap<dugite_primitives::hash::Hash28, (u64, u64)> =
         std::collections::HashMap::new();
@@ -283,6 +287,7 @@ fn build_live_stake_pools(
         let (stake, delegators) = pools.entry(*pool_id).or_default();
         *stake += utxo_stake + reward_balance;
         *delegators += 1;
+        total_active_stake += utxo_stake + reward_balance;
     }
 
     // `getTotalStake` is `circulation`: maxLovelaceSupply MINUS RESERVES ONLY.
@@ -295,7 +300,8 @@ fn build_live_stake_pools(
     // ACTIVE stake is NOT it, which is why every pool on a fully-delegated
     // chain used to report ~1.0 (#905).
     let total_circulation = ls.max_lovelace_supply.saturating_sub(ls.epochs.reserves.0);
-    ls.certs
+    let pools = ls
+        .certs
         .pool_params
         .iter()
         .map(|(pool_id, reg)| {
@@ -308,7 +314,8 @@ fn build_live_stake_pools(
                 delegator_count,
             }
         })
-        .collect()
+        .collect();
+    (pools, total_active_stake)
 }
 
 /// Build a `SnapshotStakeData` from a single `StakeSnapshot`.
@@ -1511,7 +1518,7 @@ impl QueryConstants {
 
         let known_fork_epoch = ls.known_hard_fork();
 
-        let stake_pools = build_live_stake_pools(ls);
+        let (stake_pools, total_active_stake) = build_live_stake_pools(ls);
 
         // `PoolDistr` as GetPoolDistr(2) must answer it (#964).
         //
@@ -2019,19 +2026,7 @@ impl QueryConstants {
             evolving_nonce: ls.consensus.evolving_nonce.as_ref().to_vec(),
             candidate_nonce: ls.consensus.candidate_nonce.as_ref().to_vec(),
             lab_nonce: ls.consensus.lab_nonce.as_ref().to_vec(),
-            total_active_stake: ls
-                .certs
-                .pool_params
-                .keys()
-                .filter_map(|pid| {
-                    ls.epochs
-                        .snapshots
-                        .set
-                        .as_ref()
-                        .and_then(|s| s.pool_stake.get(pid))
-                        .map(|s| s.0)
-                })
-                .sum(),
+            total_active_stake,
             total_rewards: ls.certs.reward_accounts.values().map(|r| r.0).sum(),
             active_delegations: ls.certs.delegations.len() as u64,
             protocol_version_major: ls.epochs.protocol_params.protocol_version_major,
@@ -5299,9 +5294,10 @@ mod tests {
         ls.max_lovelace_supply = 50_000_000;
         ls.epochs.reserves = Lovelace(30_000_000);
 
+        let (pools, total_active_stake) = build_live_stake_pools(&ls);
         let reply = encode_query_result(&QueryResult::StakeDistribution2 {
-            pools: build_live_stake_pools(&ls),
-            total_active_stake: 5_000_000,
+            pools,
+            total_active_stake,
         });
         let inner = strip_wrappers_for_test(&reply);
         let mut dec = minicbor::Decoder::new(&inner);
@@ -5326,6 +5322,83 @@ mod tests {
             ]
         );
         assert_eq!(dec.u64().unwrap(), 5_000_000, "pdTotalActiveStake");
+    }
+
+    /// The bytes of the reply to `GetStakeDistribution2` for a ledger with the pools P, Q
+    /// and R, whose accounts are `(account, pool, UTxO stake, rewards)`. The `set` snapshot
+    /// has other stake than the live accounts: 5,000,000 in P.
+    fn stake_distribution_reply(accounts: &[(u8, Hash28, u64, u64)]) -> String {
+        use crate::node::n2c_query::encoding::encode_query_result;
+        use crate::node::n2c_query::stake::handle_stake_distribution2;
+
+        let (snap, pool_p, _) = zero_stake_delegator_snapshot();
+        let pool_r = Hash28::from_bytes([0x94; 28]);
+        let mut pools = (*snap.pool_params).clone();
+        let mut r = pools[&pool_p].clone();
+        r.pool_id = pool_r;
+        pools.insert(pool_r, r);
+
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.certs.pool_params = Arc::new(pools);
+        ls.epochs.snapshots.set = Some(snap);
+        for (byte, pool, utxo, rewards) in accounts {
+            let account = Hash32::from_bytes([*byte; 32]);
+            ls.certs.delegations.insert(account, *pool);
+            ls.certs.reward_accounts.insert(account, Lovelace(*rewards));
+            let stake = &mut ls.certs.stake_distribution.stake_map;
+            stake.insert(account, Lovelace(*utxo));
+        }
+        // 24,000,000 lovelace in circulation.
+        ls.epochs.reserves = Lovelace(45_000_000_000_000_000 - 24_000_000);
+
+        let params = dugite_consensus::era_history::EraParams {
+            epoch_size: 432_000,
+            slot_length_ms: 1_000,
+            safe_zone: 129_600,
+            genesis_window: 129_600,
+        };
+        let eras = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let constants = QueryConstants::new(None, String::new(), 2, 1);
+        let state = constants.state_of(&ls, 0, &eras);
+        hex::encode(encode_query_result(&handle_stake_distribution2(&state)))
+    }
+
+    /// `pdTotalActiveStake` of `GetStakeDistribution2` is the live stake, not that of the
+    /// `set` snapshot: `poolsByTotalStakeFraction` takes it from `currentSnapshot`
+    /// (cardano-ledger 8af7a3a915, `Shelley/API/Wallet.hs` L185-202, L261-268). It counts
+    /// the 3,000,000 delegated to a pool that is not registered (`sumAllActiveStake`,
+    /// `State/Stake.hs`). Neither node reaches such a state, as DELEG refuses the delegation
+    /// and POOLREAP clears it; it is here to pin the formula.
+    /// The bytes are written from the Haskell encoders, not by dugite.
+    #[test]
+    fn stake_distribution_total_is_the_live_stake_not_the_set_snapshots() {
+        let pool = |byte| Hash28::from_bytes([byte; 28]);
+        let reply = stake_distribution_reply(&[
+            (0xA1, pool(0x91), 4_000_000, 2_000_000),
+            (0xA3, pool(0x92), 0, 0),
+            (0xA5, pool(0x95), 3_000_000, 0),
+        ]);
+        assert_eq!(
+            reply,
+            "82048182a2581c9191919191919191919191919191919191919191919191919191919183d81e\
+             8201041a005b8d80582091919191919191919191919191919191919191919191919191919191\
+             91919191581c9292929292929292929292929292929292929292929292929292929283d81e82\
+             000100582092929292929292929292929292929292929292929292929292929292929292921a\
+             00895440"
+        );
+    }
+
+    /// `sumAllActiveStake` is a `NonZero Coin`, 1 where nobody holds anything. The pool with
+    /// a delegator is still in the map.
+    #[test]
+    fn stake_distribution_total_is_one_when_no_delegator_holds_stake() {
+        let reply = stake_distribution_reply(&[(0xA3, Hash28::from_bytes([0x92; 28]), 0, 0)]);
+        assert_eq!(
+            reply,
+            "82048182a1581c9292929292929292929292929292929292929292929292929292929283d81e\
+             8200010058209292929292929292929292929292929292929292929292929292929292929292\
+             01"
+        );
     }
 
     // ─── GetInterpreter: the final era is bounded by its safe zone ──────────────

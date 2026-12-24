@@ -1784,7 +1784,7 @@ pub struct NodeStateSnapshot {
     pub candidate_nonce: Vec<u8>,
     /// Lab nonce (32 bytes, derived from latest VRF output) for DebugChainDepState
     pub lab_nonce: Vec<u8>,
-    /// Total active stake for DebugEpochState
+    /// `ssTotalActiveStake` of the live stake (`currentSnapshot`), for `GetStakeDistribution2`
     pub total_active_stake: u64,
     /// Per-stake-address reward accounts total for DebugEpochState
     pub total_rewards: u64,

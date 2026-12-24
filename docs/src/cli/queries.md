@@ -140,8 +140,8 @@ dugite-cli query stake-distribution \
 ```
 
 Output is JSON by default (matching cardano-cli), keyed by pool ID hex with
-each pool's stake expressed as an exact `num/den` fraction of total active
-stake; pass `--output-text` for the human-readable table below, or
+each pool's stake expressed as an exact `num/den` fraction of the stake in
+circulation (maximum supply minus reserves); pass `--output-text` for the human-readable table below, or
 `--out-file` to write to a file instead of stdout.
 
 JSON output (default):
