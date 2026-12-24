@@ -2828,7 +2828,7 @@ pub(crate) fn enact_gov_action_impl(
 /// `numerator >= 0`, which the u64 representation already guarantees) and
 /// is intentionally NOT bounds-checked. Keep this function's validation
 /// block byte-identical to `LedgerState::apply_protocol_param_update`.
-fn apply_protocol_param_update_impl(
+pub(crate) fn apply_protocol_param_update_impl(
     params: &mut ProtocolParameters,
     update: &dugite_primitives::transaction::ProtocolParamUpdate,
 ) -> Result<(), super::LedgerError> {
