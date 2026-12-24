@@ -609,9 +609,9 @@ fn ask_with_set(era: u8, tag: u8, set: &[u8]) -> Result<Vec<u8>, String> {
         script_ref: None,
     });
     let accounts = (0..MANY).map(|i| StakeAddressSnapshot {
-        credential_hash: hash(i, 28),
+        credential_hash: hash(i, 28).try_into().unwrap(),
         credential_type: 0,
-        delegated_pool: Some(vec![0xbb; 28]),
+        delegated_pool: Some([0xbb; 28]),
         reward_balance: 5,
         active_stake: 0,
     });

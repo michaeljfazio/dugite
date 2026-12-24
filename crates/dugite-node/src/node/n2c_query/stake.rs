@@ -475,7 +475,7 @@ pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult
             }
             let (Some(pools), Some(delegated)) = (
                 owners_of.get(account.credential_hash.as_slice()),
-                account.delegated_pool.as_deref(),
+                account.delegated_pool.as_ref(),
             ) else {
                 continue;
             };
@@ -816,9 +816,9 @@ mod tests {
         let mut state = make_state_with_pools();
         state.pool_params_entries[0].owners = vec![vec![0xa1; 28], vec![0xa2; 28], vec![0xa3; 28]];
         let account = |kind: u8, hash: u8, pool: u8, stake: u64| StakeAddressSnapshot {
-            credential_hash: vec![hash; 28],
+            credential_hash: [hash; 28],
             credential_type: kind,
-            delegated_pool: Some(vec![pool; 28]),
+            delegated_pool: Some([pool; 28]),
             reward_balance: 0,
             active_stake: stake,
         };
@@ -1038,14 +1038,14 @@ mod tests {
         let state = NodeStateSnapshot {
             stake_addresses: vec![
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
-                    delegated_pool: Some(vec![1u8; 28]),
+                    delegated_pool: Some([1u8; 28]),
                     reward_balance: 1_000_000,
                     active_stake: 0,
                 },
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xBB; 28],
+                    credential_hash: [0xBB; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
@@ -1087,14 +1087,14 @@ mod tests {
         let state = NodeStateSnapshot {
             stake_addresses: vec![
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
-                    delegated_pool: Some(vec![1u8; 28]),
+                    delegated_pool: Some([1u8; 28]),
                     reward_balance: 1_000_000,
                     active_stake: 0,
                 },
                 StakeAddressSnapshot {
-                    credential_hash: vec![0xBB; 28],
+                    credential_hash: [0xBB; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
@@ -1109,7 +1109,7 @@ mod tests {
         match result {
             QueryResult::StakeAddressInfo(addrs) => {
                 assert_eq!(addrs.len(), 1);
-                assert_eq!(addrs[0].credential_hash, vec![0xAA; 28]);
+                assert_eq!(addrs[0].credential_hash, [0xAA; 28]);
                 assert_eq!(addrs[0].reward_balance, 1_000_000);
             }
             _ => panic!("Expected StakeAddressInfo"),
@@ -1125,9 +1125,9 @@ mod tests {
         use crate::node::n2c_query::types::StakeAddressSnapshot;
         let state = NodeStateSnapshot {
             stake_addresses: vec![StakeAddressSnapshot {
-                credential_hash: vec![0x5c; 28],
+                credential_hash: [0x5c; 28],
                 credential_type: account_type,
-                delegated_pool: Some(vec![1u8; 28]),
+                delegated_pool: Some([1u8; 28]),
                 reward_balance: 9,
                 active_stake: 0,
             }],
@@ -1852,12 +1852,12 @@ mod tests {
         let state = NodeStateSnapshot {
             stake_deleg_deposits: vec![
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
                     deposit: 2_000_000,
                 },
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xBB; 28],
+                    credential_hash: [0xBB; 28],
                     credential_type: 1,
                     deposit: 2_000_000,
                 },
@@ -1886,12 +1886,12 @@ mod tests {
         let state = NodeStateSnapshot {
             stake_deleg_deposits: vec![
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
                     deposit: 2_000_000,
                 },
                 StakeDelegDepositEntry {
-                    credential_hash: vec![0xBB; 28],
+                    credential_hash: [0xBB; 28],
                     credential_type: 0,
                     deposit: 2_000_000,
                 },
@@ -1904,7 +1904,7 @@ mod tests {
         match result {
             QueryResult::StakeDelegDeposits(deps) => {
                 assert_eq!(deps.len(), 1);
-                assert_eq!(deps[0].credential_hash, vec![0xBB; 28]);
+                assert_eq!(deps[0].credential_hash, [0xBB; 28]);
             }
             _ => panic!("Expected StakeDelegDeposits"),
         }
@@ -1992,16 +1992,16 @@ mod tests {
         // Owner of pool 2 delegates to a specific DRep (type 0)
         state.vote_delegatees = vec![
             VoteDelegateeEntry {
-                credential_hash: vec![10u8; 28],
+                credential_hash: [10u8; 28],
                 credential_type: 0,
                 drep_type: 3, // AlwaysNoConfidence
                 drep_hash: None,
             },
             VoteDelegateeEntry {
-                credential_hash: vec![20u8; 28],
+                credential_hash: [20u8; 28],
                 credential_type: 0,
                 drep_type: 0, // KeyHash DRep
-                drep_hash: Some(vec![30u8; 28]),
+                drep_hash: Some([30u8; 28]),
             },
         ];
 

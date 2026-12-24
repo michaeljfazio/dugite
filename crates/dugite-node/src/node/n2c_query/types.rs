@@ -482,7 +482,7 @@ pub struct SnapshotStakeData {
     /// The delegated pool travels WITH the stake because upstream merged the two:
     /// an entry is `[swdStake, swdDelegation]`, not a stake map plus a separate
     /// delegation map. See `encode_snap_shot`.
-    pub stake_entries: Vec<(u8, Vec<u8>, u64, Vec<u8>)>,
+    pub stake_entries: Vec<(u8, [u8; 28], u64, [u8; 28])>,
     /// One `stakePoolsSnapShot` entry per pool in the snapshot.
     pub pool_entries: Vec<PoolSnapshotEntry>,
 }
@@ -592,7 +592,7 @@ pub struct PulsingRewardUpdateSnapshot {
     pub leaders: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
     pub pulse_size: u64,
     /// `fvAddrsRew`: `(credential_type, credential_hash)`.
-    pub addrs_rew: Vec<(u8, Vec<u8>)>,
+    pub addrs_rew: Vec<(u8, [u8; 28])>,
     /// `fvTotalStake` — a `Coin`.
     pub total_stake: i64,
     pub fv_prot_ver: (u64, u64),
@@ -1011,7 +1011,7 @@ pub struct NonMyopicRewardEntry {
 #[derive(Debug, Clone)]
 pub struct StakeDelegDepositEntry {
     /// Stake credential hash (28 bytes)
-    pub credential_hash: Vec<u8>,
+    pub credential_hash: [u8; 28],
     /// Credential type: 0=KeyHash, 1=ScriptHash
     pub credential_type: u8,
     /// Deposit amount in lovelace
@@ -1026,15 +1026,15 @@ pub struct StakeDelegDepositEntry {
 pub struct LedgerAccountEntry {
     /// Credential type: 0 = KeyHashObj, 1 = ScriptHashObj.
     pub credential_type: u8,
-    pub credential_hash: Vec<u8>,
+    pub credential_hash: [u8; 28],
     /// `casBalance` — the reward account balance.
     pub balance: u64,
     /// `casDeposit` — the deposit paid at registration.
     pub deposit: u64,
     /// `casStakePoolDelegation` — 28-byte pool key hash.
-    pub pool: Option<Vec<u8>>,
+    pub pool: Option<[u8; 28]>,
     /// `casDRepDelegation` — `(drep_type, hash)`: 0 key, 1 script, 2 abstain, 3 no confidence.
-    pub drep: Option<(u8, Option<Vec<u8>>)>,
+    pub drep: Option<(u8, Option<[u8; 28]>)>,
 }
 
 /// One registered pool, as `PState.psStakePools` carries it (`StakePoolState`).
@@ -1045,7 +1045,7 @@ pub struct LedgerStakePoolState {
     pub deposit: u64,
     /// `spsDelegators` — `(credential_type, credential_hash)` of every account
     /// delegating to this pool.
-    pub delegators: Vec<(u8, Vec<u8>)>,
+    pub delegators: Vec<(u8, [u8; 28])>,
 }
 
 /// The parts of `LedgerState` that `DebugEpochState`/`DebugNewEpochState`
@@ -1063,7 +1063,7 @@ pub struct LedgerStateDetail {
     /// `PState.psFutureStakePoolParams`.
     pub future_pool_params: Vec<PoolParamsSnapshot>,
     /// `utxosInstantStake` — `(credential_type, credential_hash, lovelace)`.
-    pub instant_stake: Vec<(u8, Vec<u8>, u64)>,
+    pub instant_stake: Vec<(u8, [u8; 28], u64)>,
     /// `utxosDeposited`.
     pub deposited: u64,
     /// `utxosFees`.
@@ -1089,13 +1089,13 @@ pub struct DRepStakeEntry {
 #[derive(Debug, Clone)]
 pub struct VoteDelegateeEntry {
     /// Stake credential hash (28 bytes)
-    pub credential_hash: Vec<u8>,
+    pub credential_hash: [u8; 28],
     /// Credential type: 0=KeyHash, 1=ScriptHash
     pub credential_type: u8,
     /// DRep type: 0=KeyHash, 1=ScriptHash, 2=AlwaysAbstain, 3=AlwaysNoConfidence
     pub drep_type: u8,
     /// DRep credential hash (28 bytes, None for AlwaysAbstain/AlwaysNoConfidence)
-    pub drep_hash: Option<Vec<u8>>,
+    pub drep_hash: Option<[u8; 28]>,
 }
 
 /// Wire-format DRep identifier shared by the request and response of
@@ -1123,7 +1123,7 @@ pub struct DRepKey {
 #[derive(Debug, Clone)]
 pub struct DRepDelegationGroup {
     pub drep: DRepKey,
-    pub credentials: Vec<(u8, Vec<u8>)>,
+    pub credentials: Vec<(u8, [u8; 28])>,
 }
 
 /// CompactGenesis snapshot for GetGenesisConfig (tag 11).
@@ -1257,7 +1257,7 @@ pub struct DRepSnapshot {
     /// `(credential_type, hash28)`, `0` = KeyHashObj, `1` = ScriptHashObj.
     /// The TYPE is carried, not just the hash: a script stake credential is
     /// `[1, hash]` on the wire and sorts BEFORE every key credential.
-    pub delegators: Vec<(u8, Vec<u8>)>,
+    pub delegators: Vec<(u8, [u8; 28])>,
 }
 
 /// The terms of `rsEnactState` that the plan's own enactments may have moved
@@ -1417,10 +1417,10 @@ pub struct GovActionId {
 /// Snapshot of a stake address for query results
 #[derive(Debug, Clone)]
 pub struct StakeAddressSnapshot {
-    pub credential_hash: Vec<u8>,
+    pub credential_hash: [u8; 28],
     /// Credential type: 0 = KeyHashObj, 1 = ScriptHashObj.
     pub credential_type: u8,
-    pub delegated_pool: Option<Vec<u8>>,
+    pub delegated_pool: Option<[u8; 28]>,
     pub reward_balance: u64,
     /// The account's stake in the CURRENT snapshot (`ssActiveStake`): UTxO stake plus reward
     /// balance when it is delegated to a registered pool, otherwise 0.

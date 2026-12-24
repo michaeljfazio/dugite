@@ -668,7 +668,7 @@ mod tests {
                     anchor_url: None,
                     anchor_hash: None,
                     expiry_epoch: 300,
-                    delegators: vec![(0, vec![0xDD; 28])],
+                    delegators: vec![(0, [0xDD; 28])],
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -817,7 +817,7 @@ mod tests {
         match result {
             QueryResult::DRepState(dreps) => {
                 assert_eq!(dreps.len(), 1);
-                assert_eq!(dreps[0].credential_hash, vec![0xAA; 28]);
+                assert_eq!(dreps[0].credential_hash, [0xAA; 28]);
             }
             _ => panic!("Expected DRepState"),
         }
@@ -1068,13 +1068,13 @@ mod tests {
         let state = NodeStateSnapshot {
             vote_delegatees: vec![
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
                     drep_type: 0,
-                    drep_hash: Some(vec![0xBB; 28]),
+                    drep_hash: Some([0xBB; 28]),
                 },
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xCC; 28],
+                    credential_hash: [0xCC; 28],
                     credential_type: 0,
                     drep_type: 2, // AlwaysAbstain
                     drep_hash: None,
@@ -1105,13 +1105,13 @@ mod tests {
         let state = NodeStateSnapshot {
             vote_delegatees: vec![
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xAA; 28],
+                    credential_hash: [0xAA; 28],
                     credential_type: 0,
                     drep_type: 0,
-                    drep_hash: Some(vec![0xBB; 28]),
+                    drep_hash: Some([0xBB; 28]),
                 },
                 VoteDelegateeEntry {
-                    credential_hash: vec![0xCC; 28],
+                    credential_hash: [0xCC; 28],
                     credential_type: 0,
                     drep_type: 2,
                     drep_hash: None,
@@ -1134,7 +1134,7 @@ mod tests {
         match result {
             QueryResult::FilteredVoteDelegatees(entries) => {
                 assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].credential_hash, vec![0xCC; 28]);
+                assert_eq!(entries[0].credential_hash, [0xCC; 28]);
                 assert_eq!(entries[0].drep_type, 2);
             }
             _ => panic!("Expected FilteredVoteDelegatees"),
@@ -1160,7 +1160,7 @@ mod tests {
         };
         NodeStateSnapshot {
             drep_entries: vec![
-                registered(0xBB, vec![(0, vec![0xAA; 28]), (1, vec![0xAB; 28])]),
+                registered(0xBB, vec![(0, [0xAA; 28]), (1, [0xAB; 28])]),
                 registered(0xEE, vec![]),
             ],
             drep_delegations: vec![
@@ -1169,21 +1169,21 @@ mod tests {
                         drep_type: 0,
                         drep_hash: Some(vec![0xBB; 28]),
                     },
-                    credentials: vec![(0, vec![0xAA; 28]), (1, vec![0xAB; 28])],
+                    credentials: vec![(0, [0xAA; 28]), (1, [0xAB; 28])],
                 },
                 DRepDelegationGroup {
                     drep: DRepKey {
                         drep_type: 2,
                         drep_hash: None,
                     },
-                    credentials: vec![(0, vec![0xCC; 28])],
+                    credentials: vec![(0, [0xCC; 28])],
                 },
                 DRepDelegationGroup {
                     drep: DRepKey {
                         drep_type: 3,
                         drep_hash: None,
                     },
-                    credentials: vec![(1, vec![0xDD; 28])],
+                    credentials: vec![(1, [0xDD; 28])],
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -1235,7 +1235,7 @@ mod tests {
                 assert_eq!(groups[0].drep.drep_hash, Some(vec![0xBB; 28]));
                 assert_eq!(
                     groups[0].credentials,
-                    vec![(0, vec![0xAA; 28]), (1, vec![0xAB; 28])]
+                    vec![(0, [0xAA; 28]), (1, [0xAB; 28])]
                 );
             }
             _ => panic!("Expected DRepDelegations"),
@@ -1262,7 +1262,7 @@ mod tests {
                 assert_eq!(groups.len(), 1);
                 assert_eq!(groups[0].drep.drep_type, 2);
                 assert!(groups[0].drep.drep_hash.is_none());
-                assert_eq!(groups[0].credentials, vec![(0, vec![0xCC; 28])]);
+                assert_eq!(groups[0].credentials, vec![(0, [0xCC; 28])]);
             }
             _ => panic!("Expected DRepDelegations"),
         }

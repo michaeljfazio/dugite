@@ -1877,8 +1877,11 @@ fn encode_gov_state(
 /// That is the opposite of the numeric wire tag, so a plain tuple sort
 /// (`(0, _) < (1, _)`) puts the two groups in the wrong order. `encodeSet`
 /// writes a `Set (Credential _)` in this order (`foldMap'` over the set).
-pub(crate) fn cmp_ledger_credential(a: &(u8, Vec<u8>), b: &(u8, Vec<u8>)) -> std::cmp::Ordering {
-    cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1)
+pub(crate) fn cmp_ledger_credential<H: AsRef<[u8]>>(
+    a: &(u8, H),
+    b: &(u8, H),
+) -> std::cmp::Ordering {
+    cmp_ledger_credential_parts(a.0, a.1.as_ref(), b.0, b.1.as_ref())
 }
 
 /// [`cmp_ledger_credential`] over borrowed `(tag, hash)` parts.
@@ -1918,8 +1921,8 @@ pub(crate) fn cmp_non_myopic_key(
 /// Encode a `Set (Credential _)` as `encodeSet` does: `tag(258)`, a definite
 /// array up to 23 elements and an indefinite one above, elements in
 /// [`cmp_ledger_credential`] order, each `[tag, hash28]`.
-fn encode_credential_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, creds: &[(u8, Vec<u8>)]) {
-    let mut sorted: Vec<&(u8, Vec<u8>)> = creds.iter().collect();
+fn encode_credential_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, creds: &[(u8, [u8; 28])]) {
+    let mut sorted: Vec<&(u8, [u8; 28])> = creds.iter().collect();
     sorted.sort_by(|a, b| cmp_ledger_credential(a, b));
     let indef = open_tagged_set(enc, sorted.len());
     for (cred_type, cred_hash) in sorted {
@@ -3035,7 +3038,8 @@ pub(crate) fn encode_snap_shot(
     // particular order, so they are sorted here: a live dugite follower and a real
     // cardano-node 11.2.2 on the same chain at the same epoch held the same 20
     // entries in different order, which made the `SnapShots` bytes differ.
-    let mut stake_entries: Vec<&(u8, Vec<u8>, u64, Vec<u8>)> = snap.stake_entries.iter().collect();
+    let mut stake_entries: Vec<&(u8, [u8; 28], u64, [u8; 28])> =
+        snap.stake_entries.iter().collect();
     stake_entries.sort_by(|a, b| (a.0 != 1, &a.1).cmp(&(b.0 != 1, &b.1)));
     // `ActiveStake` is a `VMap` newtype deriving `EncCBOR` (`State/Stake.hs` L146-149,
     // cardano-ledger 95b369053fd3), and `EncCBOR (VMap ..) = encodeVMap encCBOR encCBOR`
@@ -3362,7 +3366,10 @@ fn encode_stake_pool_states(
 
 /// `utxosInstantStake :: ConwayInstantStake` — a bare `Map (Credential Staking) (CompactForm Coin)`
 /// (`Conway/State/Stake.hs` L48-50, `newtype .. deriving EncCBOR`).
-fn encode_instant_stake(enc: &mut minicbor::Encoder<&mut Vec<u8>>, entries: &[(u8, Vec<u8>, u64)]) {
+fn encode_instant_stake(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    entries: &[(u8, [u8; 28], u64)],
+) {
     write_ledger_map(
         enc,
         entries,
@@ -5723,10 +5730,10 @@ mod tests {
         for _ in 0..d.map().unwrap().unwrap() {
             assert_eq!(d.array().unwrap(), Some(2));
             let ty = d.u8().unwrap();
-            let cred = d.bytes().unwrap().to_vec();
+            let cred = d.bytes().unwrap().try_into().unwrap();
             assert_eq!(d.array().unwrap(), Some(2));
             let lovelace = d.u64().unwrap();
-            let pool = d.bytes().unwrap().to_vec();
+            let pool = d.bytes().unwrap().try_into().unwrap();
             stake_entries.push((ty, cred, lovelace, pool));
         }
         let rational = |d: &mut Decoder<'_>| {
@@ -5834,9 +5841,9 @@ mod tests {
         // Script (tag 1) before key (tag 0), then by hash bytes.
         let snap = SnapshotStakeData {
             stake_entries: vec![
-                (0, vec![0x01; 28], 1, vec![0xAA; 28]),
-                (1, vec![0xFF; 28], 2, vec![0xAA; 28]),
-                (0, vec![0x00; 28], 3, vec![0xAA; 28]),
+                (0, [0x01; 28], 1, [0xAA; 28]),
+                (1, [0xFF; 28], 2, [0xAA; 28]),
+                (0, [0x00; 28], 3, [0xAA; 28]),
             ],
             pool_entries: vec![],
         };
@@ -5885,7 +5892,7 @@ mod tests {
         for (n, indefinite) in [(23usize, false), (24, true)] {
             let snap = SnapshotStakeData {
                 stake_entries: (0..n as u8)
-                    .map(|i| (0u8, vec![i; 28], 1, vec![0xAA; 28]))
+                    .map(|i| (0u8, [i; 28], 1, [0xAA; 28]))
                     .collect(),
                 pool_entries: (0..n as u8).map(synthetic_pool).collect(),
             };
@@ -6754,7 +6761,7 @@ mod tests {
             anchor_url: None,
             anchor_hash: None,
             expiry_epoch: 200,
-            delegators: vec![(0, vec![0x33; 28])],
+            delegators: vec![(0, [0x33; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7087,9 +7094,9 @@ mod tests {
     #[test]
     fn test_stake_address_info_credential_is_28_bytes() {
         let result = QueryResult::StakeAddressInfo(vec![StakeAddressSnapshot {
-            credential_hash: vec![0x88; 28],
+            credential_hash: [0x88; 28],
             credential_type: 0,
-            delegated_pool: Some(vec![0x99; 28]),
+            delegated_pool: Some([0x99; 28]),
             reward_balance: 1_000_000,
             active_stake: 0,
         }]);
@@ -7117,7 +7124,7 @@ mod tests {
     #[test]
     fn test_stake_deleg_deposits_credential_is_28_bytes() {
         let result = QueryResult::StakeDelegDeposits(vec![StakeDelegDepositEntry {
-            credential_hash: vec![0xAA; 28],
+            credential_hash: [0xAA; 28],
             credential_type: 0,
             deposit: 2_000_000,
         }]);
@@ -7170,10 +7177,10 @@ mod tests {
     #[test]
     fn test_filtered_vote_delegatees_credential_is_28_bytes() {
         let result = QueryResult::FilteredVoteDelegatees(vec![VoteDelegateeEntry {
-            credential_hash: vec![0xCC; 28],
+            credential_hash: [0xCC; 28],
             credential_type: 0,
             drep_type: 0, // KeyHash DRep
-            drep_hash: Some(vec![0xDD; 28]),
+            drep_hash: Some([0xDD; 28]),
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7196,10 +7203,10 @@ mod tests {
     #[test]
     fn test_filtered_vote_delegatees_drep_hash_is_28_bytes() {
         let result = QueryResult::FilteredVoteDelegatees(vec![VoteDelegateeEntry {
-            credential_hash: vec![0xEE; 28],
+            credential_hash: [0xEE; 28],
             credential_type: 0,
             drep_type: 0, // KeyHash DRep
-            drep_hash: Some(vec![0xFF; 28]),
+            drep_hash: Some([0xFF; 28]),
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7472,7 +7479,7 @@ mod tests {
     // ─── DRep delegations (tag 39, V23+) — Map<DRep, Set<Credential>> ───
 
     /// Helper: decode one Set<Credential> = tag(258) array(n) [array(2) [type, hash(28)], ...].
-    fn decode_credential_set(dec: &mut Decoder) -> Vec<(u8, Vec<u8>)> {
+    fn decode_credential_set(dec: &mut Decoder) -> Vec<(u8, [u8; 28])> {
         let tag = dec.tag().expect("set tag");
         assert_eq!(tag.as_u64(), 258, "credential-set must be tagged 258");
         let n = dec.array().unwrap().unwrap();
@@ -7481,9 +7488,9 @@ mod tests {
             let inner_len = dec.array().unwrap().unwrap();
             assert_eq!(inner_len, 2, "Credential is array(2) [type, hash]");
             let ct = dec.u8().unwrap();
-            let h = dec.bytes().unwrap().to_vec();
+            let h = dec.bytes().unwrap();
             assert_eq!(h.len(), 28, "Credential hash must be 28 bytes");
-            out.push((ct, h));
+            out.push((ct, h.try_into().unwrap()));
         }
         out
     }
@@ -7497,7 +7504,7 @@ mod tests {
                 drep_type: 0,
                 drep_hash: Some(vec![0xBB; 28]),
             },
-            credentials: vec![(0, vec![0xAA; 28])],
+            credentials: vec![(0, [0xAA; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7516,7 +7523,7 @@ mod tests {
 
         // Value: Set<Credential>
         let creds = decode_credential_set(&mut dec);
-        assert_eq!(creds, vec![(0u8, vec![0xAA; 28])]);
+        assert_eq!(creds, [(0, [0xAA; 28])]);
     }
 
     /// ScriptHash DRep with two delegators (mixed KeyHash / ScriptHash creds).
@@ -7527,7 +7534,7 @@ mod tests {
                 drep_type: 1,
                 drep_hash: Some(vec![0x55; 28]),
             },
-            credentials: vec![(0, vec![0x11; 28]), (1, vec![0x22; 28])],
+            credentials: vec![(0, [0x11; 28]), (1, [0x22; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7544,8 +7551,8 @@ mod tests {
         assert_eq!(creds.len(), 2);
         // `Credential`'s derived Ord: ScriptHashObj is declared first, so the
         // script credential precedes the key one on the wire.
-        assert_eq!(creds[0], (1u8, vec![0x22; 28]));
-        assert_eq!(creds[1], (0u8, vec![0x11; 28]));
+        assert_eq!(creds[0], (1, [0x22; 28]));
+        assert_eq!(creds[1], (0, [0x11; 28]));
     }
 
     /// AlwaysAbstain (type 2) DRep — `array(1) [2]` key with one delegator.
@@ -7556,7 +7563,7 @@ mod tests {
                 drep_type: 2,
                 drep_hash: None,
             },
-            credentials: vec![(0, vec![0xCC; 28])],
+            credentials: vec![(0, [0xCC; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7574,7 +7581,7 @@ mod tests {
 
         // Value: Set<Credential>
         let creds = decode_credential_set(&mut dec);
-        assert_eq!(creds, vec![(0u8, vec![0xCC; 28])]);
+        assert_eq!(creds, [(0, [0xCC; 28])]);
     }
 
     /// AlwaysNoConfidence (type 3) DRep with a ScriptHash delegator.
@@ -7585,7 +7592,7 @@ mod tests {
                 drep_type: 3,
                 drep_hash: None,
             },
-            credentials: vec![(1, vec![0xDD; 28])],
+            credentials: vec![(1, [0xDD; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7605,7 +7612,7 @@ mod tests {
         );
 
         let creds = decode_credential_set(&mut dec);
-        assert_eq!(creds, vec![(1u8, vec![0xDD; 28])]);
+        assert_eq!(creds, [(1, [0xDD; 28])]);
     }
 
     /// Multiple DRep groups covering each variant (KeyHash, ScriptHash,
@@ -7618,7 +7625,7 @@ mod tests {
                     drep_type: 0,
                     drep_hash: Some(vec![0x10; 28]),
                 },
-                credentials: vec![(0, vec![0x11; 28])],
+                credentials: vec![(0, [0x11; 28])],
             },
             DRepDelegationGroup {
                 drep: DRepKey {
@@ -7632,14 +7639,14 @@ mod tests {
                     drep_type: 2,
                     drep_hash: None,
                 },
-                credentials: vec![(0, vec![0x33; 28]), (1, vec![0x34; 28])],
+                credentials: vec![(0, [0x33; 28]), (1, [0x34; 28])],
             },
             DRepDelegationGroup {
                 drep: DRepKey {
                     drep_type: 3,
                     drep_hash: None,
                 },
-                credentials: vec![(0, vec![0x44; 28])],
+                credentials: vec![(0, [0x44; 28])],
             },
         ]);
         let encoded = encode_query_result(&result);
@@ -7695,14 +7702,14 @@ mod tests {
                     drep_type: 0,
                     drep_hash: Some(vec![0x77; 28]),
                 },
-                credentials: vec![(0, vec![0x01; 28]), (1, vec![0x02; 28])],
+                credentials: vec![(0, [0x01; 28]), (1, [0x02; 28])],
             },
             DRepDelegationGroup {
                 drep: DRepKey {
                     drep_type: 2,
                     drep_hash: None,
                 },
-                credentials: vec![(0, vec![0x03; 28])],
+                credentials: vec![(0, [0x03; 28])],
             },
         ];
         let result = QueryResult::DRepDelegations(original.clone());
@@ -8585,7 +8592,8 @@ mod set_encoding_threshold_tests {
     #[test]
     fn drep_delegations_value_set_is_byte_exact_at_the_threshold() {
         for n in SIZES {
-            let creds: Vec<(u8, Vec<u8>)> = (0..n).map(|i| (0u8, h28(i))).collect();
+            let creds: Vec<(u8, [u8; 28])> =
+                (0..n).map(|i| (0u8, h28(i).try_into().unwrap())).collect();
             let reply =
                 encode_query_result(&QueryResult::DRepDelegations(vec![DRepDelegationGroup {
                     drep: DRepKey {
@@ -8602,7 +8610,8 @@ mod set_encoding_threshold_tests {
     #[test]
     fn drep_state_delegs_set_is_byte_exact_at_the_threshold() {
         for n in SIZES {
-            let delegators: Vec<(u8, Vec<u8>)> = (0..n).map(|i| (0u8, h28(i))).collect();
+            let delegators: Vec<(u8, [u8; 28])> =
+                (0..n).map(|i| (0u8, h28(i).try_into().unwrap())).collect();
             let reply = encode_query_result(&QueryResult::DRepState(vec![DRepSnapshot {
                 credential_hash: vec![0x11; 28],
                 credential_type: 0,
@@ -9051,7 +9060,7 @@ mod map_encoding_threshold_tests {
         for n in SIZES {
             let entries: Vec<_> = descending(n)
                 .map(|i| StakeDelegDepositEntry {
-                    credential_hash: h28(i),
+                    credential_hash: h28(i).try_into().unwrap(),
                     credential_type: ctype(i),
                     deposit: 2_000_000,
                 })
@@ -9126,9 +9135,9 @@ mod map_encoding_threshold_tests {
         for n in SIZES {
             let addrs: Vec<_> = descending(n)
                 .map(|i| StakeAddressSnapshot {
-                    credential_hash: h28(i),
+                    credential_hash: h28(i).try_into().unwrap(),
                     credential_type: ctype(i),
-                    delegated_pool: Some(h28(i)),
+                    delegated_pool: Some(h28(i).try_into().unwrap()),
                     reward_balance: 5,
                     active_stake: 0,
                 })
@@ -9244,7 +9253,7 @@ mod map_encoding_threshold_tests {
         for n in SIZES {
             let entries: Vec<_> = descending(n)
                 .map(|i| VoteDelegateeEntry {
-                    credential_hash: h28(i),
+                    credential_hash: h28(i).try_into().unwrap(),
                     credential_type: ctype(i),
                     drep_type: 2,
                     drep_hash: None,
@@ -9272,7 +9281,7 @@ mod map_encoding_threshold_tests {
                             drep_type,
                             drep_hash,
                         },
-                        credentials: vec![(0, h28(i))],
+                        credentials: vec![(0, h28(i).try_into().unwrap())],
                     }
                 })
                 .collect();
@@ -9990,7 +9999,7 @@ mod credential_type_tests {
         v
     }
 
-    fn drep(delegators: Vec<(u8, Vec<u8>)>) -> QueryResult {
+    fn drep(delegators: Vec<(u8, [u8; 28])>) -> QueryResult {
         QueryResult::DRepState(vec![DRepSnapshot {
             credential_hash: vec![0x11; 28],
             credential_type: 0,
@@ -10004,7 +10013,7 @@ mod credential_type_tests {
 
     #[test]
     fn drep_state_script_delegator_is_script_hash_obj() {
-        let reply = encode_query_result(&drep(vec![(1, vec![0x22; 28])]));
+        let reply = encode_query_result(&drep(vec![(1, [0x22; 28])]));
         let mut delegs = vec![0xd9, 0x01, 0x02, 0x81]; // tag(258) array(1)
         delegs.extend(cred(1, 0x22)); // ScriptHashObj, NOT [0, hash]
         assert_eq!(
@@ -10018,10 +10027,10 @@ mod credential_type_tests {
     #[test]
     fn drep_state_mixed_delegators_follow_credential_ord() {
         let reply = encode_query_result(&drep(vec![
-            (0, vec![0x01; 28]),
-            (1, vec![0xff; 28]),
-            (0, vec![0x00; 28]),
-            (1, vec![0x10; 28]),
+            (0, [0x01; 28]),
+            (1, [0xff; 28]),
+            (0, [0x00; 28]),
+            (1, [0x10; 28]),
         ]));
         let mut delegs = vec![0xd9, 0x01, 0x02, 0x84]; // tag(258) array(4)
         delegs.extend(cred(1, 0x10));
@@ -10069,7 +10078,7 @@ mod credential_type_tests {
                 drep_type: 0,
                 drep_hash: Some(vec![0xbb; 28]),
             },
-            credentials: vec![(0, vec![0x01; 28]), (1, vec![0xf0; 28])],
+            credentials: vec![(0, [0x01; 28]), (1, [0xf0; 28])],
         }]));
         let mut want = vec![0xa1]; // map(1)
         want.extend(cred(0, 0xbb)); // DRepKeyHash
@@ -10088,9 +10097,9 @@ mod credential_type_tests {
     fn stake_address_info_script_account_is_script_hash_obj() {
         let reply =
             encode_query_result(&QueryResult::StakeAddressInfo(vec![StakeAddressSnapshot {
-                credential_hash: vec![0x88; 28],
+                credential_hash: [0x88; 28],
                 credential_type: 1,
-                delegated_pool: Some(vec![0x99; 28]),
+                delegated_pool: Some([0x99; 28]),
                 reward_balance: 7,
                 active_stake: 0,
             }]));
@@ -10152,7 +10161,7 @@ mod ledger_order_tests {
         let rows = ARRIVAL
             .iter()
             .map(|&(t, h)| StakeDelegDepositEntry {
-                credential_hash: vec![h; 28],
+                credential_hash: [h; 28],
                 credential_type: t,
                 deposit: 2_000_000,
             })
@@ -10166,9 +10175,9 @@ mod ledger_order_tests {
         let rows = ARRIVAL
             .iter()
             .map(|&(t, h)| StakeAddressSnapshot {
-                credential_hash: vec![h; 28],
+                credential_hash: [h; 28],
                 credential_type: t,
-                delegated_pool: Some(vec![0xaa; 28]),
+                delegated_pool: Some([0xaa; 28]),
                 reward_balance: 5,
                 active_stake: 0,
             })
@@ -10185,7 +10194,7 @@ mod ledger_order_tests {
         let rows = ARRIVAL
             .iter()
             .map(|&(t, h)| VoteDelegateeEntry {
-                credential_hash: vec![h; 28],
+                credential_hash: [h; 28],
                 credential_type: t,
                 drep_type: 2,
                 drep_hash: None,
@@ -10465,9 +10474,9 @@ mod ledger_state_golden_tests {
         }
     }
 
-    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, Vec<u8>) {
+    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, [u8; 28]) {
         assert_eq!(d.array().unwrap(), Some(2));
-        (d.u8().unwrap(), d.bytes().unwrap().to_vec())
+        (d.u8().unwrap(), d.bytes().unwrap().try_into().unwrap())
     }
 
     fn set_of<T>(
@@ -10492,7 +10501,7 @@ mod ledger_state_golden_tests {
                     d.null().unwrap();
                     None
                 } else {
-                    Some(d.bytes().unwrap().to_vec())
+                    Some(d.bytes().unwrap().try_into().unwrap())
                 };
                 assert_eq!(d.datatype().unwrap(), minicbor::data::Type::Null);
                 d.null().unwrap();
@@ -10551,7 +10560,7 @@ mod ledger_state_golden_tests {
             .collect()
     }
 
-    fn decode_instant_stake(bytes: &[u8]) -> Vec<(u8, Vec<u8>, u64)> {
+    fn decode_instant_stake(bytes: &[u8]) -> Vec<(u8, [u8; 28], u64)> {
         let mut d = minicbor::Decoder::new(bytes);
         let n = d.map().unwrap().unwrap();
         (0..n)
@@ -10688,9 +10697,9 @@ mod pulsing_golden_tests {
         v
     }
 
-    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, Vec<u8>) {
+    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, [u8; 28]) {
         assert_eq!(d.array().unwrap(), Some(2));
-        (d.u8().unwrap(), d.bytes().unwrap().to_vec())
+        (d.u8().unwrap(), d.bytes().unwrap().try_into().unwrap())
     }
 
     fn reward(d: &mut minicbor::Decoder<'_>) -> RewardWireEntry {
@@ -10763,7 +10772,7 @@ mod pulsing_golden_tests {
             margin_den,
             num_delegators,
             account_is_script: t == 1,
-            account_hash28,
+            account_hash28: account_hash28.to_vec(),
         }
     }
 
@@ -10839,7 +10848,7 @@ mod pulsing_golden_tests {
             .map(|_| {
                 let (t, h) = credential(&mut d);
                 assert_eq!(d.array().unwrap(), Some(2));
-                (t, h, d.u64().unwrap(), d.bytes().unwrap().to_vec())
+                (t, h.to_vec(), d.u64().unwrap(), d.bytes().unwrap().to_vec())
             })
             .collect();
         assert_eq!(d.array().unwrap(), Some(2), "RewardAns");
