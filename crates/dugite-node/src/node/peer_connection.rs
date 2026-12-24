@@ -764,10 +764,10 @@ impl PeerConnection {
         // messages arrive on our ResponderDir. The remote peer needs to pull blocks
         // from us via ChainSync/BlockFetch on this connection.
         //
-        // InitiatorOnly only controls whether the node opens a TCP listener — it does
-        // NOT prevent server protocols from running on outbound connections. This
-        // matches Haskell's behavior where a BP with InitiatorOnly still serves
-        // blocks to its relay over the outbound connection.
+        // With InitiatorOnly they run too, but no peer can count on them: cardano-node
+        // runs no responders in that mode (`Diffusion.hs` L777-796), and as a relay it
+        // does not use a connection that was negotiated as Unidirectional
+        // (`ConnectionManager/Core.hs` L1710-1712, L1735-1736, `ForbiddenConnection`).
         let cs_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir);
         let bf_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir);
         let tx_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir);

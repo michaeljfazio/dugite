@@ -3913,6 +3913,9 @@ impl Node {
         // here is what disables the forge. It holds until a SIGHUP, which
         // enables forging whatever this setting says (see `forging_control`).
         let has_forging_credentials = block_producer.is_some();
+        if has_forging_credentials {
+            forging_control::warn_if_initiator_only(args.config.diffusion_mode);
+        }
         let credential_paths = match (
             &args.shelley_vrf_key,
             &args.shelley_kes_key,

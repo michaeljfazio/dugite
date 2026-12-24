@@ -89,6 +89,14 @@ fn credential_files(dir: &Path, kes_seed: u8, opcert_kes_seed: u8, sigma: Sigma)
 
 /// `Node::new` on a temp database with these credentials.
 fn start(credentials: impl FnOnce(&Path) -> [PathBuf; 3]) -> anyhow::Result<bool> {
+    start_with(NodeConfig::default(), |dir| Some(credentials(dir)))
+}
+
+/// The same with a configuration, and with or without credentials.
+fn start_with(
+    config: NodeConfig,
+    credentials: impl FnOnce(&Path) -> Option<[PathBuf; 3]>,
+) -> anyhow::Result<bool> {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("shelley-genesis.json"),
@@ -99,13 +107,13 @@ fn start(credentials: impl FnOnce(&Path) -> [PathBuf; 3]) -> anyhow::Result<bool
     let config = NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         network_magic: Some(42),
-        ..NodeConfig::default()
+        ..config
     };
     try_build_node_with_credentials(
         dir.path(),
         dugite_storage::StorageConfig::default(),
         config,
-        Some(credentials),
+        credentials,
     )
     .map(|node| node.forging.is_enabled())
 }
@@ -145,4 +153,32 @@ async fn an_all_zero_signature_loads_as_it_does_in_cardano_node() {
     let forges = start(|d| credential_files(d, 0xAB, 0xAB, Sigma::AllZero))
         .unwrap_or_else(|e| panic!("cardano-node 11.2.3 loads this opcert: {e:#}"));
     assert!(forges);
+}
+
+/// Relays cannot fetch the blocks of a producer in `InitiatorOnly` mode. The node starts,
+/// as cardano-node does, and warns: also a standby, which a SIGHUP can start, but no node
+/// without keys and none in the default mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_producer_that_no_relay_can_fetch_from_is_warned_at_its_start() {
+    use crate::config::DiffusionMode::{self, InitiatorAndResponder, InitiatorOnly};
+    let _alone = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let warnings = |mode: DiffusionMode, standby: bool, keys: bool| {
+        let (log, _guard) = super::forge_clock_tests::capture_logs();
+        let config = NodeConfig {
+            diffusion_mode: mode,
+            start_as_non_producing_node: standby,
+            ..NodeConfig::default()
+        };
+        let forges = start_with(config, |dir| {
+            keys.then(|| credential_files(dir, 0xAB, 0xAB, Sigma::Signed))
+        });
+        assert_eq!(forges.expect("the node starts"), keys && !standby);
+        log.lines_with("relays cannot fetch the blocks it forges")
+    };
+    let warned = warnings(InitiatorOnly, false, true);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("WARN"), "{warned:?}");
+    assert_eq!(warnings(InitiatorOnly, true, true).len(), 1, "a standby");
+    assert_eq!(warnings(InitiatorOnly, false, false).len(), 0, "no keys");
+    assert_eq!(warnings(InitiatorAndResponder, false, true).len(), 0);
 }

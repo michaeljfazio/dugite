@@ -58,7 +58,7 @@ network:
   name: preview              # mainnet, preview, or preprod
   port: 3001                 # N2N port
   hostAddr: "0.0.0.0"
-  diffusionMode: null        # null = node default (InitiatorAndResponder); InitiatorOnly for BPs behind NAT
+  diffusionMode: null        # null = node default (InitiatorAndResponder), also for producers
   peerSharing: null          # null = auto (on for relay, off for BP); set true/false to override
 ```
 
@@ -353,11 +353,10 @@ helm install dugite-producer ./charts/dugite-node \
   --set network.name=mainnet \
   --set producer.existingSecret=dugite-producer-keys \
   --set persistence.size=200Gi \
-  --set network.diffusionMode=InitiatorOnly \
   --set network.peerSharing=false
 ```
 
-`InitiatorOnly` is the canonical block-producer diffusion mode — the BP only opens outbound connections to its relays.
+Leave `network.diffusionMode` at its default. Relays fetch blocks from the producer, and with `InitiatorOnly` they cannot. The NetworkPolicy below keeps other peers out. Each relay needs the producer in `topology.localRoots`; the notes that `helm install` prints show the entry.
 
 ### Producer security
 
@@ -447,7 +446,6 @@ helm install dugite-relay ./charts/dugite-node \
 
 ```yaml
 network:
-  diffusionMode: InitiatorOnly
   peerSharing: false
 
 topology:
@@ -514,7 +512,7 @@ grpcurl -plaintext localhost:50051 list
 | `network.name` | `preview` | Network: `mainnet`, `preview`, `preprod` |
 | `network.magic` | `null` | Auto-derived from `network.name`; override only for private networks |
 | `network.port` | `3001` | N2N port |
-| `network.diffusionMode` | `null` | Node default `InitiatorAndResponder`; `InitiatorOnly` for BPs behind NAT |
+| `network.diffusionMode` | `null` | Node default `InitiatorAndResponder`, for relays and producers. `InitiatorOnly` is for a node that only follows the chain; relays cannot fetch blocks from it |
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
 | `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
 | `mithril.enabled` | `true` | Run Mithril import on first start |

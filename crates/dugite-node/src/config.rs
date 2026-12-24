@@ -363,13 +363,14 @@ impl Default for AcceptedConnectionsLimit {
 ///   and accepts inbound connections.
 /// - `InitiatorOnly`: node only makes outbound connections, never listens for
 ///   inbound.  Advertises `initiator_only = true` in the N2N handshake so
-///   remote peers do not attempt reverse connections.  Typical for block
-///   producers behind a firewall.
+///   remote peers do not attempt reverse connections.  For a node that only
+///   follows the chain, never for a block producer: relays cannot fetch its
+///   blocks (see `node::forging_control::warn_if_initiator_only`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffusionMode {
-    /// Only initiate outbound connections (block producer behind NAT/firewall).
+    /// Only initiate outbound connections (a node that only follows the chain).
     InitiatorOnly,
-    /// Both initiate outbound and accept inbound connections (relay).
+    /// Both initiate outbound and accept inbound connections (relay, block producer).
     #[default]
     InitiatorAndResponder,
 }
@@ -451,8 +452,8 @@ pub struct NodeConfig {
 
     /// Diffusion mode — controls inbound connection acceptance.
     ///
-    /// `"InitiatorAndResponder"` (default): full relay mode, accepts inbound.
-    /// `"InitiatorOnly"`: block producer behind NAT, outbound only.
+    /// `"InitiatorAndResponder"` (default): relays and block producers, accepts inbound.
+    /// `"InitiatorOnly"`: outbound only, for a node that only follows the chain.
     /// Matches cardano-node's `DiffusionMode` config field.
     #[serde(default)]
     pub diffusion_mode: DiffusionMode,

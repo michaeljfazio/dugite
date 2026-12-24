@@ -36,7 +36,8 @@ network:
   # -- Host address to bind for N2N
   hostAddr: "0.0.0.0"
   # -- Diffusion mode: null (the node's default, InitiatorAndResponder) or
-  # "InitiatorOnly" (block producer behind NAT — outbound only).
+  # "InitiatorOnly" (outbound only, for a node that only follows the chain). Not for
+  # a block producer: relays cannot fetch its blocks.
   diffusionMode: null
   # -- Peer sharing — set to `true` (relay default), `false` (BP default),
   # or null (auto: enabled for relays, disabled when producer keys present).

@@ -187,6 +187,33 @@ async fn a_reload_starts_a_standby_producer() {
         .expect("the standby forges after the reload");
 }
 
+/// A SIGHUP that brings the keys to a node in `InitiatorOnly` mode gives the warning of the
+/// start, and enables forging all the same; one that finds no keys does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_warns_a_producer_that_no_relay_can_fetch_from() {
+    let _alone = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (mut h, _, paths) = node_with_files(true).await;
+    h.node.config.diffusion_mode = crate::config::DiffusionMode::InitiatorOnly;
+    let hidden = hide(&paths.vrf);
+    let (log, _guard) = super::forge_clock_tests::capture_logs();
+    let warnings = || {
+        log.lines_with("relays cannot fetch the blocks it forges")
+            .len()
+    };
+
+    let reloader = h.node.forging_reloader();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    assert_eq!(warnings(), 0);
+    std::fs::rename(&hidden, &paths.vrf).expect("put the file back");
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert_eq!(warnings(), 1);
+
+    h.node.config.diffusion_mode = crate::config::DiffusionMode::InitiatorAndResponder;
+    let reloader = h.node.forging_reloader();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert_eq!(warnings(), 1, "none in the default mode");
+}
+
 /// What a node shares of its peers by default, and the role its topology notices are
 /// written for, as the node reads them: both from `has_forging_credentials`.
 fn shares_peers_and_role(h: &Harness) -> (bool, bool) {

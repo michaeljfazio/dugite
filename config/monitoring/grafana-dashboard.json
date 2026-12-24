@@ -674,14 +674,14 @@
             {
               "options": {
                 "0": {
-                  "color": "blue",
+                  "color": "green",
                   "index": 0,
-                  "text": "Initiator"
+                  "text": "InitiatorAndResponder"
                 },
                 "1": {
-                  "color": "green",
+                  "color": "blue",
                   "index": 1,
-                  "text": "InitiatorAndResponder"
+                  "text": "InitiatorOnly"
                 }
               },
               "type": "value"
@@ -733,7 +733,7 @@
       ],
       "title": "Diffusion Mode",
       "type": "stat",
-      "description": "0 = Initiator-only (client), 1 = Initiator-and-Responder (relay/BP)."
+      "description": "0 = InitiatorAndResponder (relays and block producers), 1 = InitiatorOnly (only follows the chain)."
     },
     {
       "datasource": {
