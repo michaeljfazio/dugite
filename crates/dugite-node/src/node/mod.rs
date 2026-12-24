@@ -6444,7 +6444,9 @@ impl Node {
         let (inbound_accept_tx, mut inbound_accept_rx) = tokio::sync::mpsc::channel::<
             Result<(std::net::SocketAddr, PeerConnection, f64), (std::net::SocketAddr, String)>,
         >(32);
-        let inbound_connections = crate::accept_limit::InboundConnections::default();
+        let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
+        let inbound_connections =
+            crate::accept_limit::InboundConnections::new(n2n_limit.hard_limit as usize);
 
         if self.config.diffusion_mode == crate::config::DiffusionMode::InitiatorAndResponder {
             let n2n_listen_addr = self.listen_addr;
@@ -6505,7 +6507,6 @@ impl Node {
 
             // The global limit is on all connections that count as inbound (see
             // `crate::accept_limit`), and is applied before and after each accept.
-            let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
             let n2n_inbound = inbound_connections.clone();
             // How many of them one address may hold; 0 is no limit.
             let n2n_max_per_ip = self.config.max_inbound_per_ip;
@@ -6546,14 +6547,6 @@ impl Node {
                         } => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
-                                    // Others may have come to count while this waited for
-                                    // a connection: `includeInboundConnection`
-                                    // (`ConnectionManager/Core.hs` L796-803).
-                                    if n2n_inbound.count() >= n2n_limit.hard_limit as usize {
-                                        debug!(%peer_addr, "N2N inbound rejected: at the limit");
-                                        drop(stream);
-                                        continue;
-                                    }
                                     let ip = peer_addr.ip().to_canonical();
                                     // G1 (#547): per-IP sliding-window rate limit
                                     // (catches tight reconnect loops). 60-second window.
@@ -6594,7 +6587,13 @@ impl Node {
                                     }
 
                                     // Counts from here to the end of the connection.
-                                    let slot = n2n_inbound.slot(ip);
+                                    let Some(slot) = n2n_inbound.slot(peer_addr, is_local_root)
+                                    else {
+                                        debug!(%peer_addr, "N2N inbound rejected: at the limit");
+                                        drop(stream);
+                                        continue;
+                                    };
+                                    let pruned = slot.pruned();
 
                                     // A-007 (security audit 2026-05-19): downgrade to debug.
                                     // One INFO log per TCP SYN at 100 conn/s = ~50 KB/s of
@@ -6655,9 +6654,14 @@ impl Node {
                                         };
                                         // A panic (the hook has logged it) ends this
                                         // connection only, and still frees its place.
-                                        let _ = std::panic::AssertUnwindSafe(handshake)
-                                            .catch_unwind()
-                                            .await;
+                                        let handshake =
+                                            std::panic::AssertUnwindSafe(handshake).catch_unwind();
+                                        tokio::select! {
+                                            _ = handshake => {}
+                                            () = pruned.cancelled() => {
+                                                debug!(%peer_addr, "closed during the handshake to make room");
+                                            }
+                                        }
                                     });
                                 }
                                 Err(e) => accept_failures.note(&e),

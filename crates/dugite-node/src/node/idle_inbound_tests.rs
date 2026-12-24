@@ -82,6 +82,16 @@ pub(super) async fn connect(addr: SocketAddr, magic: u64, initiator_only: bool) 
     }
 }
 
+/// Whether the node leaves a new connection, on which nothing is sent, open for `time`.
+async fn stays_open(node: SocketAddr, time: Duration) -> bool {
+    match tokio::net::TcpStream::connect(node).await {
+        Ok(mut stream) => super::handshake_reply_tests::open_after(&mut stream, time).await,
+        // Closed before `connect` had returned.
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => false,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// How long the node leaves `conn` open from now, up to `limit`.
 async fn open_for(conn: &PeerConnection, limit: Duration) -> Option<Duration> {
     let start = Instant::now();
@@ -129,6 +139,40 @@ async fn silent_peer_frees_its_slot(addr: SocketAddr, magic: u64, initiator_only
     ping(&mut keepalive).await;
 }
 
+/// The one place is free again after a handshake that failed, and after one that the peer
+/// never began (it has 10 s). A place that is lost is never accepted into again.
+#[test]
+fn a_handshake_that_fails_or_never_comes_gives_the_place_back() {
+    let one = |config: &mut NodeConfig| {
+        config.accepted_connections_limit = Some(AcceptedConnectionsLimit {
+            hard_limit: 1,
+            soft_limit: 1,
+            delay: 0.0,
+        });
+        config.max_inbound_per_ip = 1;
+        config.per_ip_rate_limit_n2n = 0;
+    };
+    super::handshake_reply_tests::with_node("failed_handshakes", one, |node| async move {
+        connect(node.n2n, node.magic, true).await.shutdown().await;
+        for _ in 0..3 {
+            let other_network = node.magic + 1;
+            let refused =
+                PeerConnection::connect(node.n2n, other_network, true, false, None, None).await;
+            assert!(refused.is_err(), "another network");
+        }
+        connect(node.n2n, node.magic, true).await.shutdown().await;
+
+        let mut silent = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
+        let time = Duration::from_secs(2);
+        let open = super::handshake_reply_tests::open_after(&mut silent, time).await;
+        assert!(open, "it has the one place");
+        connect(node.n2n, node.magic, true).await;
+        let time = Duration::from_millis(100);
+        let open = super::handshake_reply_tests::open_after(&mut silent, time).await;
+        assert!(!open, "another got in beside it");
+    });
+}
+
 #[test]
 fn a_silent_initiator_only_peer_frees_its_slot() {
     with_node("silent_initiator_only", 1, Some(10.0), |addr, magic| {
@@ -151,7 +195,7 @@ async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
     let inbound = InboundConnections::default();
 
     let (remote, peer, mut conn) = connection(true).await;
-    conn.count_as_inbound(inbound.slot(peer.ip()));
+    conn.count_as_inbound(inbound.slot(peer, false).unwrap());
     drop(remote);
     let ended = conn.mux_ended();
     tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
@@ -167,7 +211,7 @@ async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
     assert_eq!(inbound.held_by(peer.ip()), 0, "refused");
 
     let (remote, peer, mut conn) = connection(true).await;
-    conn.count_as_inbound(inbound.slot(peer.ip()));
+    conn.count_as_inbound(inbound.slot(peer, false).unwrap());
     let ended = conn.mux_ended();
     let mut net = registered((), peer, conn).await;
     assert_eq!(inbound.count(), 1, "registered");
@@ -193,10 +237,7 @@ fn an_address_holds_no_more_connections_than_the_limit() {
     };
     super::handshake_reply_tests::with_node("per_address", two_each, |node| async move {
         // Whether the node leaves a new connection open, and does not close it unread.
-        let let_in = || async {
-            let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
-            super::handshake_reply_tests::open_after(&mut stream, Duration::from_secs(2)).await
-        };
+        let let_in = || async { stays_open(node.n2n, Duration::from_secs(2)).await };
         let first = connect(node.n2n, node.magic, true).await;
         let mut second = connect(node.n2n, node.magic, true).await;
         for _ in 0..3 {
@@ -264,7 +305,12 @@ fn a_local_root_is_exempt_from_the_limit_per_address() {
             // The first ones may come before the node has read its local roots.
             while held.len() < 3 {
                 assert!(start.elapsed() < CLOSE_LIMIT, "{} are held", held.len());
-                let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
+                let mut stream = match tokio::net::TcpStream::connect(node.n2n).await {
+                    Ok(stream) => stream,
+                    // One of those, closed before `connect` had returned.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => panic!("{e}"),
+                };
                 let time = Duration::from_secs(1);
                 if super::handshake_reply_tests::open_after(&mut stream, time).await {
                     held.push(stream);
@@ -647,7 +693,7 @@ async fn a_connection_the_peer_opened_does_not_count_while_only_we_use_it() {
     let mut pm = NodePeerManager::new(PeerManagerConfig::default());
     let inbound = InboundConnections::default();
     lc.set_inbound_connections(inbound.clone());
-    let slot = inbound.slot(peer.ip());
+    let slot = inbound.slot(peer, false).unwrap();
     assert_eq!(inbound.count(), 1, "UnnegotiatedState Inbound");
     conn.count_as_inbound(slot);
     lc.register_inbound_connection(peer, conn, 1.0, &mut pm)
@@ -663,13 +709,26 @@ async fn a_connection_the_peer_opened_does_not_count_while_only_we_use_it() {
     assert_eq!(inbound.count(), 0, "dropped");
 }
 
+/// Our own demotion to cold gives the place back at once, not when the peer closes.
+#[tokio::test]
+async fn a_demotion_to_cold_gives_the_place_back() {
+    let (_remote, peer, mut conn) = connection(false).await;
+    let inbound = InboundConnections::new(1);
+    conn.count_as_inbound(inbound.slot(peer, false).unwrap());
+    let mut net = registered((), peer, conn).await;
+    assert!(inbound.slot(peer, false).is_none(), "the place is taken");
+    net.lc.demote_to_cold(peer, &mut net.pm).await.unwrap();
+    assert_eq!((inbound.count(), inbound.held_by(peer.ip())), (0, 0));
+    assert!(inbound.slot(peer, false).is_some());
+}
+
 /// `OutboundIdleState`: given up by us when the peer had been idle for the idle timeout.
 /// Before that it is `InboundIdleState`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_given_up_while_the_peer_was_idle_counts_once_the_peer_uses_it() {
     let (mut remote, peer, mut conn) = connection(false).await;
     let inbound = InboundConnections::default();
-    conn.count_as_inbound(inbound.slot(peer.ip()));
+    conn.count_as_inbound(inbound.slot(peer, false).unwrap());
     conn.start_server_protocols(
         parked(),
         parked(),
@@ -700,12 +759,114 @@ async fn a_connection_given_up_while_the_peer_was_idle_counts_once_the_peer_uses
     assert_eq!(inbound.count(), 1, "InboundIdleState again");
 }
 
-/// The server has decided to accept when a connection of ours comes to count. The one
-/// it then accepts would be over the limit, and is closed
-/// (`includeInboundConnectionImpl`, L796-803).
-#[test]
-fn a_connection_accepted_over_the_limit_is_closed() {
-    super::empty_topology_tests::with_hang_guard("accepted_over_limit", || async {
+/// Our connection comes to count at the limit. The one that only the peer uses is closed,
+/// and that is no failure of that peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_comes_into_use_at_the_limit_takes_the_place_of_another() {
+    let inbound = InboundConnections::new(1);
+    let (_other, other, mut conn) = connection(false).await;
+    conn.count_as_inbound(inbound.slot(other, false).unwrap());
+    let ended = conn.mux_ended();
+    let mut net = registered((), other, conn).await;
+    net.lc.set_inbound_connections(inbound.clone());
+
+    let (ours, _, mut remote) = connection(false).await;
+    let addr = ours.addr;
+    net.lc
+        .register_warm_connection(addr, ours, 1.0, &mut net.pm)
+        .await
+        .unwrap();
+    assert!(!ended.is_cancelled(), "only we use the new one");
+
+    let mut keepalive = remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    tokio::time::timeout(Duration::from_secs(20), ended.cancelled())
+        .await
+        .expect("no room was made");
+    net.lc.cleanup_dead_connections(&mut net.pm).await;
+    assert!(!net.lc.has_connection(&other));
+    let failures = net.pm.inner.get_peer(&other).map_or(0, |p| p.failure_count);
+    assert_eq!(failures, 0, "we have closed it");
+    assert!(net.lc.has_connection(&addr) && remote.is_alive());
+    assert_eq!(net.lc.inbound_tally(), [1; 3]);
+}
+
+/// The operator reads which peer was closed: each time for a local root, once a minute for
+/// the others.
+#[tokio::test(start_paused = true)]
+async fn the_log_names_the_connection_that_was_closed_to_make_room() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let (log, _guard) = super::forge_clock_tests::capture_logs();
+    let inbound = InboundConnections::new(1);
+    let ours: SocketAddr = "192.0.2.1:3001".parse().unwrap();
+    for n in 1..=5u16 {
+        for local_root in [false, true] {
+            let port = if local_root { 2000 } else { 1000 } + n;
+            let peer = SocketAddr::new("192.0.2.2".parse().unwrap(), port);
+            let _place = inbound.slot(peer, local_root).unwrap();
+            // Upstream, so the other one is closed.
+            inbound
+                .free_slot(ours, false)
+                .set_counts(crate::accept_limit::Counts::Duplex);
+        }
+    }
+    let warned = log.lines_with("closed the connection of a local root");
+    assert_eq!(warned.len(), 5, "{warned:?}");
+    assert!(warned[4].contains("closed=192.0.2.2:2005"), "{warned:?}");
+    let told = log.lines_with("closed one to make room");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("closed=192.0.2.2:1001"), "{told:?}");
+}
+
+/// The connection that our governor gives up at the limit costs another its place, and
+/// does not take that place itself (`releaseOutboundConnectionImpl`, L1903-1935).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_given_up_at_the_limit_goes_on_counting_as_ours() {
+    // One of the two is closed, by chance: try until it is the other one.
+    for attempt in 0.. {
+        assert!(attempt < 100, "always the same one");
+        let inbound = InboundConnections::new(1);
+        let (mut remote, peer, mut conn) = connection(false).await;
+        conn.count_as_inbound(inbound.slot(peer, false).unwrap());
+        conn.start_server_protocols(
+            parked(),
+            parked(),
+            parked(),
+            keepalive_server_task(peer),
+            parked(),
+        )
+        .unwrap();
+        conn.take_into_use();
+        let other = inbound.slot(peer, false).unwrap();
+        assert_eq!(inbound.count(), 1);
+
+        conn.release_from_use(Duration::from_secs(600));
+        if conn.is_pruned() {
+            assert!(!other.pruned().is_cancelled());
+            assert_eq!(inbound.count(), 1);
+            continue;
+        }
+        assert!(other.pruned().is_cancelled());
+        assert_eq!(inbound.count(), 0, "still OutboundDupState");
+        assert!(conn.unused_for(Duration::ZERO), "it is closed when idle");
+
+        let mut keepalive = remote.keepalive_client_channel.take().unwrap();
+        ping(&mut keepalive).await;
+        counted(&inbound, 1, "DuplexState").await;
+        break;
+    }
+}
+
+/// Run a node with a limit of one inbound connection and a local root, and `peer` as that
+/// local root, which the node dials.
+fn with_a_dialled_peer_at_limit_one<F, Fut>(name: &'static str, peer: F)
+where
+    F: FnOnce(tokio::net::TcpListener, super::handshake_reply_tests::Target) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    super::empty_topology_tests::with_hang_guard(name, || async {
         let one = |config: &mut NodeConfig| {
             config.accepted_connections_limit = Some(AcceptedConnectionsLimit {
                 hard_limit: 1,
@@ -724,27 +885,65 @@ fn a_connection_accepted_over_the_limit_is_closed() {
         );
         std::fs::write(&h.node.topology_path, topology).unwrap();
         h.node.topology = crate::topology::Topology::load(&h.node.topology_path).unwrap();
-        let peer = async {
-            let (stream, from) = listener.accept().await.unwrap();
-            let conn = PeerConnection::accept(stream, from, node.magic, false, false);
-            let mut dialled = conn.await.unwrap();
-            let mut keepalive = dialled.keepalive_client_channel.take().unwrap();
-            ping(&mut keepalive).await;
-
-            let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
-            let time = Duration::from_secs(2);
-            let open = super::handshake_reply_tests::open_after(&mut stream, time).await;
-            assert!(!open, "accepted over the limit");
-
-            // It counts no more once it is gone.
-            dialled.shutdown().await;
-            connect(node.n2n, node.magic, true).await;
-        };
         tokio::select! {
             biased;
             r = h.node.run() => panic!("Node::run returned: {r:?}"),
-            () = peer => {}
+            () = peer(listener, node) => {}
         }
+    });
+}
+
+/// Take the node's connection, and use it.
+async fn dialled_and_used(listener: &tokio::net::TcpListener, magic: u64) -> PeerConnection {
+    let (stream, from) = listener.accept().await.unwrap();
+    let conn = PeerConnection::accept(stream, from, magic, false, false);
+    let mut dialled = conn.await.unwrap();
+    let mut keepalive = dialled.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    dialled.keepalive_client_channel = Some(keepalive);
+    dialled
+}
+
+/// The server has decided to accept when a connection of ours comes to count. The one
+/// it then accepts would be over the limit, and is closed
+/// (`includeInboundConnectionImpl`, L796-803).
+#[test]
+fn a_connection_accepted_over_the_limit_is_closed() {
+    with_a_dialled_peer_at_limit_one("accepted_over_limit", |listener, node| async move {
+        let mut dialled = dialled_and_used(&listener, node.magic).await;
+
+        let open = stays_open(node.n2n, Duration::from_secs(2)).await;
+        assert!(!open, "accepted over the limit");
+        assert!(dialled.is_alive(), "a new connection takes no place");
+
+        // It counts no more once it is gone.
+        dialled.shutdown().await;
+        connect(node.n2n, node.magic, true).await;
+    });
+}
+
+/// One that has not made its handshake yet (`UnnegotiatedState Inbound`) can be closed to
+/// make room too, long before the time limit of the handshake.
+#[test]
+fn a_connection_in_its_handshake_makes_room() {
+    with_a_dialled_peer_at_limit_one("handshake_makes_room", |listener, node| async move {
+        // The node may not listen yet.
+        let start = Instant::now();
+        let mut silent = loop {
+            match tokio::net::TcpStream::connect(node.n2n).await {
+                Ok(stream) => break stream,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let time = Duration::from_secs(1);
+        let open = super::handshake_reply_tests::open_after(&mut silent, time).await;
+        assert!(open, "it has the one place");
+        let dialled = dialled_and_used(&listener, node.magic).await;
+        let time = Duration::from_secs(4);
+        let open = super::handshake_reply_tests::open_after(&mut silent, time).await;
+        assert!(!open, "no room was made");
+        assert!(dialled.is_alive());
     });
 }
 

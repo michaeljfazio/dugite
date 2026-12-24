@@ -13,13 +13,23 @@
 //! after the peer had been idle (`OutboundIdleState`), nor one that is being closed
 //! (`TerminatingState`).
 //!
-//! Not as there yet: if a connection that starts to count exceeds the limit,
-//! connections are pruned there.
+//! A connection that starts to count may be one too many: the server decides on new ones
+//! only. Others are then closed to make room, or that one itself (`mkPruneAction`,
+//! `Core.hs` L720-777, and `prunePolicy`, `Diffusion/Policies.hs` L284-306): first those
+//! that only the peer uses, by chance, and last those that our governor has. So at the
+//! limit, a peer that we have dialled and that stops and starts to use us costs another
+//! peer its connection each time the place it left was taken meanwhile. As there, no
+//! connection is safe from this, local roots included. A new connection closes none.
+//!
+//! When our governor gives a connection up and others are closed for it, it stays what it
+//! was for the count, `OutboundDupState` (L1903-1935). There nobody closes it then, though
+//! nobody uses it; here it ends after the idle timeout like the others.
 //!
 //! dugite only: one address can hold no more than `MaxInboundPerIp` of the places.
 //! cardano-node has no such limit, and there one address can take them all.
 
 use std::collections::hash_map::{Entry, HashMap};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,30 +37,64 @@ use std::time::Duration;
 
 use dugite_network::accept::{limit_key, LogLimit};
 use parking_lot::Mutex;
+use rand::Rng;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::AcceptedConnectionsLimit;
 
 /// The connections that count as inbound.
-#[derive(Clone, Debug)]
-pub struct InboundConnections(Arc<Counts>);
+#[derive(Clone)]
+pub struct InboundConnections(Arc<Shared>);
 
-#[derive(Debug)]
-struct Counts {
+struct Shared {
+    /// `AcceptedConnectionsLimit.hardLimit`.
+    hard_limit: usize,
     all: watch::Sender<usize>,
-    /// By [`limit_key`]. No entry is 0, so there are no more than connections.
-    by_holder: Mutex<HashMap<IpAddr, usize>>,
+    places: Mutex<Places>,
 }
 
-/// The place of one connection. It is free while the connection does not count, and
-/// once this is dropped.
-#[derive(Debug)]
+#[derive(Default)]
+struct Places {
+    /// By the number of the [`InboundSlot`].
+    taken: BTreeMap<u64, Place>,
+    /// By [`limit_key`]. No entry is 0, so there are no more than connections.
+    by_holder: HashMap<IpAddr, usize>,
+    next: u64,
+    prunes: LogLimit,
+}
+
+struct Place {
+    peer: SocketAddr,
+    /// The topology names the peer.
+    local_root: bool,
+    holder: IpAddr,
+    /// `isUpstream`: our governor has the connection too (`DuplexState`).
+    upstream: bool,
+    /// Tells the connection to close.
+    pruned: CancellationToken,
+}
+
+/// Whether a connection counts, and as what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counts {
+    No,
+    /// Our governor does not have it.
+    Inbound,
+    /// Both sides use it.
+    Duplex,
+}
+
+/// The place of one connection. It is free while the connection does not count, once
+/// the connection was chosen to be closed, and once this is dropped.
 pub struct InboundSlot {
     inbound: InboundConnections,
-    holder: IpAddr,
-    counts: bool,
+    number: u64,
+    peer: SocketAddr,
+    local_root: bool,
+    pruned: CancellationToken,
 }
 
 /// What an operator does whose peers do not come with their own addresses.
@@ -107,42 +151,88 @@ fn max_delay(limit: &AcceptedConnectionsLimit) -> Duration {
     Duration::from_secs_f64(limit.delay.clamp(0.0, YEAR))
 }
 
+impl Places {
+    /// The place `number` is free.
+    fn free(&mut self, number: u64) -> Option<Place> {
+        let place = self.taken.remove(&number)?;
+        if let Entry::Occupied(mut held) = self.by_holder.entry(place.holder) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+        Some(place)
+    }
+
+    /// `prunePolicy`: the `n` places whose connections are closed.
+    fn to_prune(&self, n: usize, rng: &mut impl Rng) -> Vec<u64> {
+        let mut order: Vec<(bool, u64, u64)> = self
+            .taken
+            .iter()
+            .map(|(number, place)| (place.upstream, rng.random(), *number))
+            .collect();
+        order.sort_unstable();
+        order.truncate(n);
+        order.into_iter().map(|(_, _, number)| number).collect()
+    }
+}
+
 impl Default for InboundConnections {
+    /// Without a limit.
     fn default() -> Self {
-        Self(Arc::new(Counts {
-            all: watch::Sender::new(0),
-            by_holder: Mutex::default(),
-        }))
+        Self::new(usize::MAX)
     }
 }
 
 impl InboundConnections {
-    /// Count a connection from `ip` that has just been accepted.
-    pub fn slot(&self, ip: IpAddr) -> InboundSlot {
-        let mut slot = self.free_slot(ip);
-        slot.set_counts(true);
-        slot
+    /// No more than `hard_limit` count.
+    pub fn new(hard_limit: usize) -> Self {
+        Self(Arc::new(Shared {
+            hard_limit,
+            all: watch::Sender::new(0),
+            places: Mutex::default(),
+        }))
     }
 
-    /// For a connection to `ip` that we have opened.
-    pub fn free_slot(&self, ip: IpAddr) -> InboundSlot {
+    /// Count a connection from `peer` that has just been accepted. At the limit there is
+    /// no place: others may have come to count since the server decided to accept
+    /// (`includeInboundConnection`, `ConnectionManager/Core.hs` L796-803).
+    pub fn slot(&self, peer: SocketAddr, local_root: bool) -> Option<InboundSlot> {
+        let slot = self.free_slot(peer, local_root);
+        let mut places = self.0.places.lock();
+        if places.taken.len() >= self.0.hard_limit {
+            // `slot` is dropped after the lock is given up.
+            drop(places);
+            return None;
+        }
+        slot.take(&mut places, false);
+        drop(places);
+        Some(slot)
+    }
+
+    /// For a connection to `peer` that we have opened.
+    pub fn free_slot(&self, peer: SocketAddr, local_root: bool) -> InboundSlot {
+        let mut places = self.0.places.lock();
+        places.next += 1;
         InboundSlot {
             inbound: self.clone(),
-            holder: limit_key(ip),
-            counts: false,
+            number: places.next,
+            peer,
+            local_root,
+            pruned: CancellationToken::new(),
         }
     }
 
     /// How many connections `ip` holds.
     pub fn held_by(&self, ip: IpAddr) -> usize {
-        let by_holder = self.0.by_holder.lock();
-        by_holder.get(&limit_key(ip)).copied().unwrap_or(0)
+        let places = self.0.places.lock();
+        places.by_holder.get(&limit_key(ip)).copied().unwrap_or(0)
     }
 
     /// How many all addresses hold together. The same as [`Self::count`], unless places
     /// are lost.
     pub fn held_by_all(&self) -> usize {
-        self.0.by_holder.lock().values().sum()
+        self.0.places.lock().by_holder.values().sum()
     }
 
     /// How many count now.
@@ -188,31 +278,83 @@ impl InboundConnections {
 }
 
 impl InboundSlot {
-    /// Whether the connection counts from now on.
-    pub fn set_counts(&mut self, counts: bool) {
-        if self.counts == counts {
-            return;
+    /// Take the place, which was free.
+    fn take(&self, places: &mut Places, upstream: bool) {
+        let holder = limit_key(self.peer.ip());
+        let place = Place {
+            peer: self.peer,
+            local_root: self.local_root,
+            holder,
+            upstream,
+            pruned: self.pruned.clone(),
+        };
+        places.taken.insert(self.number, place);
+        *places.by_holder.entry(holder).or_default() += 1;
+        self.inbound.0.all.send_replace(places.taken.len());
+    }
+
+    /// Whether the connection counts from now on. If it did not before and there are too
+    /// many now, some are closed: whether that was so.
+    pub fn set_counts(&mut self, counts: Counts) -> bool {
+        let shared = &self.inbound.0;
+        let mut places = shared.places.lock();
+        // Under the lock: one that was chosen gets no place again.
+        if self.pruned.is_cancelled() {
+            return false;
         }
-        self.counts = counts;
-        let places = &self.inbound.0;
-        if counts {
-            *places.by_holder.lock().entry(self.holder).or_default() += 1;
-            places.all.send_modify(|n| *n += 1);
-            return;
+        if counts == Counts::No {
+            if places.free(self.number).is_some() {
+                shared.all.send_replace(places.taken.len());
+            }
+            return false;
         }
-        if let Entry::Occupied(mut held) = places.by_holder.lock().entry(self.holder) {
-            *held.get_mut() -= 1;
-            if *held.get() == 0 {
-                held.remove();
+        let upstream = counts == Counts::Duplex;
+        if let Some(place) = places.taken.get_mut(&self.number) {
+            place.upstream = upstream;
+            return false;
+        }
+        self.take(&mut places, upstream);
+        let too_many = places.taken.len().saturating_sub(shared.hard_limit);
+        if too_many == 0 {
+            return false;
+        }
+        // One, as the count was within the limit before.
+        for number in places.to_prune(too_many, &mut rand::rng()) {
+            let Some(place) = places.free(number) else {
+                continue;
+            };
+            place.pruned.cancel();
+            let closed = place.peer;
+            // A peer decides how often this is, but only a peer that we have dialled.
+            if place.local_root {
+                warn!(
+                    %closed,
+                    limit = shared.hard_limit,
+                    "At the limit of inbound connections: closed the connection of a local \
+                     root to make room for another"
+                );
+            } else if let Some(left_out) = places.prunes.due() {
+                info!(
+                    %closed,
+                    limit = shared.hard_limit,
+                    left_out,
+                    "At the limit of inbound connections: closed one to make room for another"
+                );
             }
         }
-        places.all.send_modify(|n| *n -= 1);
+        shared.all.send_replace(places.taken.len());
+        true
+    }
+
+    /// Cancelled when this connection was chosen to be closed.
+    pub fn pruned(&self) -> CancellationToken {
+        self.pruned.clone()
     }
 }
 
 impl Drop for InboundSlot {
     fn drop(&mut self) {
-        self.set_counts(false);
+        self.set_counts(Counts::No);
     }
 }
 
@@ -259,8 +401,8 @@ mod tests {
     fn places_are_counted_by_address() {
         let inbound = InboundConnections::default();
         let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
-        let mut slots = vec![inbound.slot(PEER), inbound.slot(PEER)];
-        let other = inbound.slot(ip("192.0.2.2"));
+        let mut slots = vec![slot(&inbound, PEER), slot(&inbound, PEER)];
+        let other = slot(&inbound, ip("192.0.2.2"));
         assert_eq!(inbound.held_by(PEER), 2);
         assert_eq!(
             inbound.held_by(ip("::ffff:192.0.2.1")),
@@ -275,7 +417,7 @@ mod tests {
         drop((slots, other));
         assert_eq!(inbound.held_by(PEER), 0);
         assert!(
-            inbound.0.by_holder.lock().is_empty(),
+            inbound.0.places.lock().by_holder.is_empty(),
             "nothing is left behind"
         );
         assert_eq!(inbound.count(), 0);
@@ -286,9 +428,111 @@ mod tests {
     fn an_ipv6_network_of_64_bits_is_one_holder() {
         let inbound = InboundConnections::default();
         let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
-        let _slots = ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"].map(|a| inbound.slot(ip(a)));
+        let _slots = ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"].map(|a| slot(&inbound, ip(a)));
         assert_eq!(inbound.held_by(ip("2001:db8:1:2:3:4:5:6")), 2);
         assert_eq!(inbound.held_by(ip("2001:db8:1:3::1")), 0);
+    }
+
+    fn slot(inbound: &InboundConnections, ip: IpAddr) -> InboundSlot {
+        inbound.slot((ip, 3001).into(), false).expect("a place")
+    }
+
+    fn free_slot(inbound: &InboundConnections, ip: IpAddr) -> InboundSlot {
+        inbound.free_slot((ip, 3001).into(), false)
+    }
+
+    fn chosen(slots: &[InboundSlot]) -> Vec<usize> {
+        let chosen = |n: &usize| slots[*n].pruned.is_cancelled();
+        (0..slots.len()).filter(chosen).collect()
+    }
+
+    /// `prunePolicy`: those that only the peer uses go first and by chance, those that
+    /// we use too only when there are no others.
+    #[test]
+    fn connections_that_we_use_too_are_closed_last() {
+        use rand::SeedableRng;
+        let inbound = InboundConnections::default();
+        let mut slots: Vec<_> = (0..8).map(|_| slot(&inbound, PEER)).collect();
+        for upstream in [1, 4, 6] {
+            slots[upstream].set_counts(Counts::Duplex);
+        }
+        let places = inbound.0.places.lock();
+        let mut first = std::collections::BTreeSet::new();
+        for seed in 0..100 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let order: Vec<_> = places
+                .to_prune(8, &mut rng)
+                .iter()
+                .map(|number| slots.iter().position(|s| s.number == *number).unwrap())
+                .collect();
+            assert!(
+                order[..5].iter().all(|n| ![1, 4, 6].contains(n)),
+                "{order:?}"
+            );
+            assert_eq!(order.len(), 8);
+            first.insert(order[0]);
+        }
+        assert_eq!(first.into_iter().collect::<Vec<_>>(), [0, 2, 3, 5, 7]);
+        drop(places);
+        drop(slots);
+        assert_eq!(inbound.count(), 0);
+    }
+
+    #[test]
+    fn one_that_starts_to_count_over_the_limit_makes_room() {
+        let inbound = InboundConnections::new(3);
+        let mut slots: Vec<_> = (0..3).map(|_| slot(&inbound, PEER)).collect();
+        slots.push(free_slot(&inbound, PEER));
+        assert_eq!(chosen(&slots), [0; 0]);
+
+        slots[3].set_counts(Counts::Duplex);
+        let closed = chosen(&slots);
+        assert!(closed.len() == 1 && closed[0] < 3, "{closed:?}");
+        assert_eq!((inbound.count(), inbound.held_by_all()), (3, 3));
+        // The one that was chosen has lost its place for good, and gives none back.
+        slots[closed[0]].set_counts(Counts::Duplex);
+        assert_eq!((inbound.count(), inbound.held_by_all()), (3, 3));
+        drop(slots.remove(closed[0]));
+        assert_eq!((inbound.count(), inbound.held_by_all()), (3, 3));
+        // One that counts already closes none, whatever it counts as.
+        slots[2].set_counts(Counts::Inbound);
+        slots[2].set_counts(Counts::Duplex);
+        assert_eq!(chosen(&slots), [0; 0]);
+    }
+
+    /// `pruneSelf`: with only connections that we use too, chance decides.
+    #[test]
+    fn the_one_that_starts_to_count_can_be_closed_itself() {
+        for attempt in 0.. {
+            assert!(attempt < 1000, "never closed");
+            let inbound = InboundConnections::new(1);
+            let mut slots = [free_slot(&inbound, PEER), free_slot(&inbound, PEER)];
+            slots[0].set_counts(Counts::Duplex);
+            slots[1].set_counts(Counts::Duplex);
+            assert_eq!(chosen(&slots).len(), 1);
+            assert_eq!(inbound.count(), 1);
+            if chosen(&slots) == [1] {
+                break;
+            }
+        }
+    }
+
+    /// The check and the place are one step: many at once get no more than there are.
+    #[test]
+    fn a_new_connection_closes_none_and_gets_no_place_at_the_limit() {
+        let inbound = InboundConnections::new(10);
+        let slots: Vec<_> = std::thread::scope(|scope| {
+            let accept = || inbound.slot((PEER, 3001).into(), false);
+            let threads: Vec<_> = (0..40).map(|_| scope.spawn(accept)).collect();
+            threads
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        assert_eq!((slots.len(), inbound.count()), (10, 10));
+        assert_eq!(chosen(&slots), [0; 0]);
+        drop(slots);
+        assert_eq!((inbound.count(), inbound.held_by_all()), (0, 0));
     }
 
     /// How long the next accept waits, with nothing else happening.
@@ -301,9 +545,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn open_connections_delay_the_next_accept() {
         let inbound = InboundConnections::default();
-        let mut slots: Vec<_> = (0..383).map(|_| inbound.slot(PEER)).collect();
+        let mut slots: Vec<_> = (0..383).map(|_| slot(&inbound, PEER)).collect();
         assert_eq!(waits(&inbound, &LIMIT).await, Duration::ZERO);
-        slots.extend((383..448).map(|_| inbound.slot(PEER)));
+        slots.extend((383..448).map(|_| slot(&inbound, PEER)));
         let waited = waits(&inbound, &LIMIT).await;
         assert!(
             waited >= Duration::from_millis(2500) && waited < Duration::from_millis(2510),
@@ -317,7 +561,7 @@ mod tests {
     async fn at_the_hard_limit_the_accept_waits_for_an_end_and_at_least_the_delay() {
         let inbound = InboundConnections::default();
         for (ends_after, expected) in [(60, 60), (1, 5)] {
-            let mut slots: Vec<_> = (0..512).map(|_| inbound.slot(PEER)).collect();
+            let mut slots: Vec<_> = (0..512).map(|_| slot(&inbound, PEER)).collect();
             let waiting = tokio::spawn({
                 let inbound = inbound.clone();
                 async move { waits(&inbound, &LIMIT).await }
