@@ -143,9 +143,7 @@ pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Com
     // Duplicate keys and dropped tombstones only make it fewer.
     let at_most = inputs.iter().map(|run| run.entry_count).sum();
 
-    // Determine if we should drop tombstones (only at the last level with no
-    // older data below)
-    let drop_tombstones = is_last_level && include_target;
+    let drop_tombstones = nothing_older_remains(&levels, level_idx, &consumed_ids);
 
     let streams = inputs
         .iter()
@@ -182,6 +180,29 @@ pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Com
     })
 }
 
+/// Whether no run outside the merge is older than one inside it, so that a
+/// tombstone of the merge hides nothing any more and can be dropped.
+///
+/// `levels` are the levels the merge finds, with a last run that moves down
+/// already in its new place, and `consumed` are the runs of `source` and of the
+/// levels below it that are merged. The levels above `source` and the memtable
+/// are newer. A snapshot is no part of this: it names runs of its own, a
+/// restore replaces all runs of the tree by them, and a read view keeps the
+/// runs it was taken with.
+///
+/// This is `mergeTypeForLevel` of lsm-tree 1.1.1.0 (`MergeSchedule.hs`), "If
+/// there are no further levels provided, this level is the last one", whose
+/// `MergeLastLevel` merges write no `Delete` (`shouldWriteEntry` in
+/// `Merge.hs`), be there a run at that level already or not.
+fn nothing_older_remains(levels: &[Level], source: usize, consumed: &[u64]) -> bool {
+    let merged = |id: &u64| consumed.contains(id);
+    let below = levels.iter().skip(source + 1).flat_map(|l| &l.run_ids);
+    // Oldest first: the runs of the source level before the newest merged one.
+    let beside = &levels[source].run_ids;
+    let newest = beside.iter().rposition(merged).unwrap_or(0);
+    below.chain(&beside[..newest]).all(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +211,135 @@ mod tests {
     use crate::value::Value;
     use proptest::prelude::*;
     use std::fs;
+
+    /// Levels of runs, oldest run first; a run is its keys, each live or deleted.
+    type Shape<'a> = &'a [&'a [&'a [(u8, bool)]]];
+
+    /// Compact `level_idx` of a tree of `shape` with a size ratio of 2. Returns
+    /// the entries of the merged run, and the levels as lists of run ids (they
+    /// count from 0 in the order of `shape`, the merged run is 99).
+    fn compact(shape: Shape<'_>, level_idx: usize) -> (Vec<(u8, bool)>, Vec<Vec<u64>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runs = HashMap::new();
+        let mut levels = Vec::new();
+        for (number, level) in shape.iter().enumerate() {
+            levels.push(Level::new(number));
+            for run in *level {
+                let entries: Vec<(Key, Option<Value>)> = run
+                    .iter()
+                    .map(|&(k, live)| (Key::from([k]), live.then(|| Value::from([k]))))
+                    .collect();
+                let id = runs.len() as u64;
+                let run = Run::write(dir.path(), id, &entries, 4096, 10).unwrap();
+                levels[number].add_run(id);
+                runs.insert(id, Arc::new(run));
+            }
+        }
+        let params = CompactParams {
+            active_dir: dir.path(),
+            levels: &levels,
+            runs: &runs,
+            new_id: 99,
+            page_size: 4096,
+            bloom_bits_per_key: 10,
+            size_ratio: 2,
+        };
+        let done = compact_level(&params, level_idx).unwrap();
+        let entries = done.new_run.map_or(Vec::new(), |run| {
+            let entries = run.scan_all().unwrap();
+            assert_eq!(run.entry_count, entries.len());
+            let flat = |(k, v): (Key, Option<Value>)| (k.as_bytes()[0], v.is_some());
+            entries.into_iter().map(flat).collect()
+        });
+        (
+            entries,
+            done.levels.into_iter().map(|l| l.run_ids).collect(),
+        )
+    }
+
+    const LIVE: bool = true;
+    const GONE: bool = false;
+
+    /// The first merge into an empty last level drops the tombstones: nothing
+    /// is below that they could hide.
+    #[test]
+    fn a_merge_into_an_empty_last_level_drops_tombstones() {
+        let (entries, levels) = compact(&[&[&[(1, LIVE), (2, LIVE)], &[(1, GONE)]]], 0);
+        assert_eq!(entries, [(2, LIVE)]);
+        assert_eq!(levels, [vec![], vec![99]]);
+
+        let (entries, levels) = compact(&[&[&[(1, LIVE)], &[(1, GONE)]], &[], &[]], 0);
+        assert_eq!(entries, [], "empty levels below hold nothing");
+        assert_eq!(levels, [vec![], vec![], vec![]], "no entry, no run");
+    }
+
+    /// A merge that takes the last run in drops them, as it always did.
+    #[test]
+    fn a_merge_with_the_last_run_drops_tombstones() {
+        let (entries, levels) = compact(
+            &[&[&[(1, GONE)], &[(3, LIVE)]], &[&[(1, LIVE), (2, LIVE)]]],
+            0,
+        );
+        assert_eq!(entries, [(2, LIVE), (3, LIVE)]);
+        assert_eq!(levels, [vec![], vec![99]]);
+    }
+
+    /// The target level is empty and a level below it is not.
+    #[test]
+    fn a_merge_above_a_deeper_run_keeps_tombstones() {
+        let shape: Shape<'_> = &[&[&[(1, GONE)], &[(2, LIVE)]], &[], &[&[(1, LIVE)]]];
+        let (entries, levels) = compact(shape, 0);
+        assert_eq!(entries, [(1, GONE), (2, LIVE)]);
+        assert_eq!(levels, [vec![], vec![99], vec![2]]);
+    }
+
+    /// The target level holds a run that is not merged, as it is not the last.
+    #[test]
+    fn a_merge_beside_an_older_run_of_the_target_keeps_tombstones() {
+        let shape: Shape<'_> = &[
+            &[&[(1, GONE)], &[(2, LIVE)]],
+            &[&[(1, LIVE)]],
+            &[&[(5, LIVE)]],
+        ];
+        let (entries, levels) = compact(shape, 0);
+        assert_eq!(entries, [(1, GONE), (2, LIVE)]);
+        assert_eq!(levels, [vec![], vec![2, 99], vec![3]]);
+    }
+
+    /// The last run is too large to be merged and moves one level down: the
+    /// target was the last level and is not any more.
+    #[test]
+    fn a_merge_above_a_last_run_that_moved_down_keeps_tombstones() {
+        let base: Vec<(u8, bool)> = (0..5).map(|k| (k, LIVE)).collect();
+        let (entries, levels) = compact(&[&[&[(1, GONE)], &[(9, LIVE)]], &[&base]], 0);
+        assert_eq!(entries, [(1, GONE), (9, LIVE)]);
+        assert_eq!(levels, [vec![], vec![99], vec![2]]);
+    }
+
+    /// Only an older run that stays outside the merge forbids dropping.
+    #[test]
+    fn a_run_left_out_of_the_merge_counts_when_it_is_older() {
+        let levels = |ids: &[&[u64]]| -> Vec<Level> {
+            let level = |(number, ids): (usize, &&[u64])| Level {
+                number,
+                run_ids: ids.to_vec(),
+            };
+            ids.iter().enumerate().map(level).collect()
+        };
+        let all = levels(&[&[7, 8], &[4, 5, 6], &[1]]);
+        assert!(nothing_older_remains(&all, 1, &[1, 4, 5, 6]));
+        assert!(nothing_older_remains(&all, 1, &[1, 4, 5]), "6 is newer");
+        assert!(!nothing_older_remains(&all, 1, &[1, 5, 6]), "4 is older");
+        assert!(
+            !nothing_older_remains(&all, 1, &[1, 4, 6]),
+            "5 is older than 6"
+        );
+        assert!(!nothing_older_remains(&all, 1, &[4, 5, 6]), "1 is below");
+        assert!(
+            !nothing_older_remains(&all, 0, &[7, 8, 1]),
+            "level 1 is below"
+        );
+    }
 
     #[test]
     fn test_find_compaction_level() {
@@ -277,7 +427,11 @@ mod tests {
         fn a_streamed_merge_writes_the_files_of_a_merge_in_memory(
             source in prop::collection::vec(arb_run(), 1..5),
             target in prop::option::of(arb_run()),
+            // A run below the target, which then is not the last level: it is
+            // not merged and the tombstones stay.
+            below in any::<bool>(),
         ) {
+            let target = target.filter(|_| !below);
             let dir = tempfile::tempdir().unwrap();
             let (page_size, bits) = (256, 10);
             let mut levels = vec![Level::new(0), Level::new(1)];
@@ -297,7 +451,14 @@ mod tests {
             let in_memory = (0..runs.len())
                 .map(|id| (id, runs[&(id as u64)].scan_all().unwrap()))
                 .collect();
-            let expected = merge_entries(in_memory, target.is_some());
+            let expected = merge_entries(in_memory, !below);
+            let inputs = runs.len();
+            if below {
+                let entry = (Key::from([0]), Some(Value::from([0])));
+                let run = Run::write(dir.path(), 50, &[entry], page_size, bits).unwrap();
+                levels.push(Level { number: 2, run_ids: vec![50] });
+                runs.insert(50, Arc::new(run));
+            }
 
             let params = CompactParams {
                 active_dir: dir.path(),
@@ -314,7 +475,7 @@ mod tests {
             let moved = target.as_ref().is_some_and(|t| !t.is_empty())
                 && source.iter().all(|run| run.is_empty());
             prop_assume!(!moved);
-            prop_assert_eq!(done.consumed.len(), runs.len());
+            prop_assert_eq!(done.consumed.len(), inputs);
             prop_assert_eq!(done.new_run.is_some(), !expected.is_empty());
             if let Some(run) = done.new_run {
                 let old = Run::write(dir.path(), 200, &expected, page_size, bits).unwrap();
