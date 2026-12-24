@@ -2180,6 +2180,43 @@ mod tests {
         }
     }
 
+    /// Nor is a data file with more pages than its index names a larger run. Every
+    /// page in it is good, and all that the index names is there: only the number
+    /// of pages tells.
+    #[test]
+    fn test_open_with_a_page_the_index_does_not_name_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let path = {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_multi_page(&mut tree);
+            // Links the run: what is appended below is in both.
+            tree.save_snapshot("s", "").unwrap();
+            data_file_of(&db, &tree)
+        };
+        let good = fs::read(&path).unwrap();
+        let page = quiet_config().page_size;
+        assert_eq!(good.len() % page, 0, "whole pages");
+        let pages = good.len() / page;
+        let last = &good[good.len() - page..];
+        fs::write(&path, [&good[..], last].concat()).unwrap();
+
+        let opened = [
+            LsmTree::open(&db, quiet_config()),
+            LsmTree::open_snapshot_read_only(&db, "s"),
+            LsmTree::open_snapshot(&db, "s"),
+        ];
+        for (how, opened) in opened.into_iter().enumerate() {
+            let Err(Error::RunUnavailable { source, .. }) = opened else {
+                panic!("way {how}: opened, or another error");
+            };
+            let says = format!("holds {} pages, the fence index names {pages}", pages + 1);
+            assert!(source.to_string().contains(&says), "way {how}: {source}");
+        }
+        fs::write(&path, good).unwrap();
+        assert_eq!(LsmTree::open(&db, quiet_config()).unwrap().runs.len(), 1);
+    }
+
     /// A bad checksum on any page of a run is found when the store is opened, and
     /// a snapshot with such a run is refused.
     #[test]
