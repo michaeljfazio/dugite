@@ -45,6 +45,12 @@ slow-timeout = { period = "120s", terminate-after = 35, grace-period = "10s" }
 filter = 'binary(=mainnet_forks_from_samples)'
 slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 
+# The count of native script bytes (ignored, needs DUGITE_IMMUTABLE_DIRS) decodes gigabytes of stored
+# blocks. 60 minutes.
+[[profile.default.overrides]]
+filter = 'binary(=native_script_original_bytes_count)'
+slow-timeout = { period = "120s", terminate-after = 30, grace-period = "10s" }
+
 [profile.ci]
 # CI runs all tests even if some fail
 fail-fast = false
