@@ -1,4 +1,4 @@
-//! SIGTERM and SIGINT while the node is starting.
+//! SIGTERM and SIGINT while the node is starting, and once it has stopped.
 //!
 //! Until `Node::run` installs its handlers, these signals had their default
 //! action. That ends an ordinary process, but the kernel ignores them for process
@@ -14,12 +14,23 @@
 //! runtime: a start can keep every worker thread busy (there is one on a machine
 //! with one CPU), and tokio's handler only writes to a socket, ignores it if that
 //! fails, and leaves the rest to a worker.
+//!
+//! Once `Node::run` has returned nothing listens for the signals either, and the
+//! async runtime may wait for a blocking task. They end the process then as well.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The signals end the process.
-static STARTING: AtomicBool = AtomicBool::new(false);
+/// What the signals do.
+static PHASE: AtomicU8 = AtomicU8::new(RUNNING);
+/// Nothing here: `Node::run` listens for them.
+const RUNNING: u8 = 0;
+/// They end the process.
+const STARTING: u8 = 1;
+/// As above, after a clean stop.
+const STOPPED: u8 = 2;
+/// As above, after an error: with exit code 1.
+const FAILED: u8 = 3;
 
 pub(crate) struct StartupStop(());
 
@@ -27,7 +38,7 @@ impl StartupStop {
     /// From the return of this function on, either signal ends the process with
     /// exit code 0, whatever its threads are doing.
     pub(crate) fn install() -> io::Result<Self> {
-        STARTING.store(true, Ordering::SeqCst);
+        PHASE.store(STARTING, Ordering::SeqCst);
         for signal in [libc::SIGTERM, libc::SIGINT] {
             // SAFETY: `sigaction` is a plain C struct, for which zeroes are valid.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -49,20 +60,34 @@ impl StartupStop {
     /// The caller listens for both signals itself now. tokio's handler has taken
     /// the place of ours and still calls it first; it does nothing from here on.
     pub(crate) fn release(self) {
-        STARTING.store(false, Ordering::SeqCst);
+        PHASE.store(RUNNING, Ordering::SeqCst);
     }
+}
+
+/// `Node::run` has returned: from here on either signal ends the process again.
+/// At once, also while an older snapshot is still being written: the next start then
+/// loads the one before. The last save of a clean stop is done by now.
+/// Without [`StartupStop::install`] this has no effect.
+pub(crate) fn stopped(cleanly: bool) {
+    let phase = if cleanly { STOPPED } else { FAILED };
+    PHASE.store(phase, Ordering::SeqCst);
 }
 
 /// Only what is async-signal-safe: no log, no lock, no allocation, and `_exit`
 /// instead of `exit`, which would run exit handlers.
 extern "C" fn on_signal(_signal: libc::c_int) {
-    if STARTING.load(Ordering::SeqCst) {
-        const MESSAGE: &[u8] = b"SIGTERM or SIGINT received while starting: the node stops\n";
-        // SAFETY: both functions are async-signal-safe, and the buffer is static.
-        unsafe {
-            libc::write(libc::STDERR_FILENO, MESSAGE.as_ptr().cast(), MESSAGE.len());
-            libc::_exit(0);
-        }
+    const START: &[u8] = b"SIGTERM or SIGINT received while starting: the node stops\n";
+    const END: &[u8] = b"SIGTERM or SIGINT received after the node had stopped: exiting\n";
+    let (message, code) = match PHASE.load(Ordering::SeqCst) {
+        STARTING => (START, 0),
+        STOPPED => (END, 0),
+        FAILED => (END, 1),
+        _ => return,
+    };
+    // SAFETY: both functions are async-signal-safe, and the buffer is static.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
+        libc::_exit(code);
     }
 }
 

@@ -63,7 +63,7 @@ pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
 pub(crate) mod start_era;
 pub(crate) mod start_point;
-mod stop_limits;
+pub(crate) mod stop_limits;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 pub(crate) mod topology_roots;
