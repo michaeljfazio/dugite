@@ -262,8 +262,9 @@ The output is cardano-cli's JSON, by pool ID in hex:
 Query expected (non-myopic) member rewards for hypothetical delegator
 stakes, matching `cardano-cli query non-myopic-member-rewards`. Returns the
 expected lovelace reward for each requested stake amount against every
-registered pool, assuming ideal performance — used as input to pool-ranking
-tools. Each stake is sent as `Left coin` of the request's
+registered pool, as cardano-ledger estimates it: from the last reward pot,
+the pool's block history, its rank among the pools and its pledge (a pool
+below its pledge pays 0) — used as input to pool-ranking tools. Each stake is sent as `Left coin` of the request's
 `Set (Either Coin (Credential Staking))` and the reply is keyed the same way:
 
 ```bash

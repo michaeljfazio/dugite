@@ -436,6 +436,15 @@ pub(crate) fn handle_stake_deleg_deposits(
 ///   where a pool with no likelihood history reads `mempty`.
 pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetRewardInfoPools");
+    let (params, pools) = current_pools(state);
+    QueryResult::RewardInfoPools(params, pools)
+}
+
+/// The registered pools in the current snapshot, as `GetRewardInfoPools` and
+/// `GetNonMyopicMemberRewards` read them (see [`handle_reward_info_pools`]).
+pub(super) fn current_pools(
+    state: &NodeStateSnapshot,
+) -> (RewardParamsSnapshot, Vec<PoolRewardInfo>) {
     let params = RewardParamsSnapshot {
         n_opt: u16::try_from(state.protocol_params.n_opt).unwrap_or(u16::MAX),
         a0: (
@@ -515,7 +524,7 @@ pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult
             performance: dugite_ledger::state::performance_estimate(history),
         });
     }
-    QueryResult::RewardInfoPools(params, pools)
+    (params, pools)
 }
 
 /// Handle QueryStakePoolDefaultVote (tag 35) — single pool default vote.
