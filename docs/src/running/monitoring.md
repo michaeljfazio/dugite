@@ -372,6 +372,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_peers_inbound` / `dugite_peers_outbound` / `dugite_peers_duplex` | Peers by connection direction |
 | `dugite_conn_inbound` / `dugite_conn_outbound` / `dugite_conn_duplex` / `dugite_conn_full_duplex` / `dugite_conn_unidirectional` / `dugite_conn_terminating` | Connection-manager state counts |
 | `dugite_n2n_connections_active` | Currently active N2N connections |
+| `dugite_n2n_inbound_places` / `dugite_n2n_inbound_places_by_address` | Connections that count against `AcceptedConnectionsLimit`, and the sum of what each address holds (`MaxInboundPerIp`). The two are equal |
+| `dugite_n2n_inbound_open` | The same, counted from the connections themselves. Lower than `dugite_n2n_inbound_places` by those still in the handshake. A difference that stays while no peer connects is a leak |
 | `dugite_n2c_connections_active` | Currently active N2C connections |
 | `dugite_diffusion_mode` | **0 = InitiatorAndResponder, 1 = InitiatorOnly** |
 | `dugite_peer_sharing_enabled` | Whether peer sharing is active (0 or 1) |

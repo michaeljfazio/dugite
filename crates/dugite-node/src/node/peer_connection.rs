@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::accept_limit::InboundSlot;
+use crate::accept_limit::{InboundConnections, InboundSlot};
 use dugite_network::handshake::n2n::N2NVersionData;
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
 use dugite_network::mux::channel::MuxChannel;
@@ -399,9 +399,6 @@ pub struct PeerConnection {
     /// See [`ConnectionNumber`].
     number: ConnectionNumber,
 
-    /// Counts this connection against the limit of inbound ones.
-    inbound_slot: Option<InboundSlot>,
-
     // ── Running protocol task handles ──
     //
     // Each entry carries a `&'static str` protocol name alongside the handle
@@ -421,34 +418,59 @@ pub struct PeerConnection {
     /// Always populated — server protocols run on all connections so remote peers can pull blocks.
     server_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
 
-    /// What the peer does with the connection.
-    remote_use: Arc<watch::Sender<RemoteUse>>,
+    /// Who uses the connection.
+    in_use: Arc<watch::Sender<InUse>>,
+}
 
+/// Who uses a connection. It is changed with [`InUse::change`] only.
+struct InUse {
     /// Our governor has taken this connection: we dialled it, or promoted the
     /// peer to hot on it (`acquireOutboundConnection` in Haskell). It is then
     /// the governor's to give up, whether or not the peer uses it.
-    in_our_use: bool,
-}
-
-/// What the peer does with a connection, as the inbound governor counts it
-/// (ouroboros-network 2.1.1.0 `InboundGovernor.hs` `inboundGovernorMuxTracer`):
-/// a responder runs from its start, on the first bytes the peer sends, to its
-/// clean end.
-struct RemoteUse {
+    ours: bool,
+    /// The governor gave it up when the peer had not used it for the idle timeout, and
+    /// the peer has not since (`OutboundIdleState`).
+    outbound_idle: bool,
+    /// How many responders run for the peer, as the inbound governor counts them
+    /// (ouroboros-network 2.1.1.0 `InboundGovernor.hs` `inboundGovernorMuxTracer`):
+    /// one runs from its start, on the first bytes the peer sends, to its clean end.
     running: usize,
     /// How many times the peer has started a responder.
     starts: u64,
     /// Since when `running` is 0 (`RemoteIdle`, the initial state).
     idle_since: tokio::time::Instant,
+    /// The place of the connection among those that count as inbound. `None` before it
+    /// has one and once it is being closed.
+    slot: Option<InboundSlot>,
 }
 
-impl RemoteUse {
-    fn new() -> Arc<watch::Sender<Self>> {
+impl InUse {
+    fn new(ours: bool) -> Arc<watch::Sender<Self>> {
         Arc::new(watch::Sender::new(Self {
+            ours,
+            outbound_idle: false,
             running: 0,
             starts: 0,
             idle_since: tokio::time::Instant::now(),
+            slot: None,
         }))
+    }
+
+    fn counts_as_inbound(&self) -> bool {
+        self.running > 0 || !(self.ours || self.outbound_idle)
+    }
+
+    /// Make a change, and count the connection as inbound or not as it then is. See
+    /// `crate::accept_limit`.
+    fn change(in_use: &watch::Sender<Self>, change: impl FnOnce(&mut Self)) {
+        in_use.send_modify(|now| {
+            change(now);
+            now.outbound_idle &= !now.ours && now.running == 0;
+            let counts = now.counts_as_inbound();
+            if let Some(slot) = &mut now.slot {
+                slot.set_counts(counts);
+            }
+        });
     }
 }
 
@@ -458,6 +480,8 @@ impl Drop for PeerConnection {
     /// queues, and nothing else would ever release it. Cancelling the connection token reaches
     /// every task's child token; aborting the mux closes the socket.
     fn drop(&mut self) {
+        // The responders hold it too, and end later.
+        self.release_inbound_slot();
         self.cancel.cancel();
         self.mux_handle.abort();
     }
@@ -832,12 +856,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: true,
+            in_use: InUse::new(true),
         })
     }
 
@@ -994,12 +1016,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: false,
+            in_use: InUse::new(false),
         })
     }
 
@@ -1336,8 +1356,9 @@ impl PeerConnection {
         ];
 
         // The peer's idle time counts from when it can be served.
-        self.remote_use
-            .send_modify(|remote| remote.idle_since = tokio::time::Instant::now());
+        InUse::change(&self.in_use, |now| {
+            now.idle_since = tokio::time::Instant::now()
+        });
         for (label, protocol_id, factory, channel) in specs {
             let channel = channel.ok_or(PeerConnectionError::ChannelUnavailable(label))?;
             let task_token = self.server_cancel.child_token();
@@ -1348,7 +1369,7 @@ impl PeerConnection {
                 channel,
                 task_token.clone(),
                 self.teardown(),
-                Arc::clone(&self.remote_use),
+                Arc::clone(&self.in_use),
             );
             self.server_tasks.push((label, handle, task_token));
         }
@@ -1380,10 +1401,10 @@ impl PeerConnection {
         initial_channel: MuxChannel,
         task_token: CancellationToken,
         connection: ConnectionTeardown,
-        remote_use: Arc<watch::Sender<RemoteUse>>,
+        in_use: Arc<watch::Sender<InUse>>,
     ) -> JoinHandle<()> {
         let addr = connection.addr;
-        let mut any_started = remote_use.subscribe();
+        let mut any_started = in_use.subscribe();
         let close_on_panic = CloseOnPanic(connection.clone());
         tokio::spawn(async move {
             let _close_on_panic = close_on_panic;
@@ -1424,14 +1445,14 @@ impl PeerConnection {
                         let _ = any_started.wait_for(|remote| remote.starts != seen).await;
                     }, if on_any => false,
                 };
-                remote_use.send_modify(|remote| {
+                InUse::change(&in_use, |remote| {
                     remote.running += 1;
                     remote.starts += u64::from(by_peer);
                 });
                 let (lent, mut returned) = channel.lend();
                 let run = async { (factory)(lent, task_token.clone()).await };
                 let outcome = connection.catch_panic(label, run).await;
-                remote_use.send_modify(|remote| {
+                InUse::change(&in_use, |remote| {
                     remote.running -= 1;
                     if remote.running == 0 {
                         remote.idle_since = tokio::time::Instant::now();
@@ -1588,47 +1609,66 @@ impl PeerConnection {
         let _ = (&mut self.mux_handle).await;
     }
 
-    /// Count this connection against the limit of inbound ones until it is closed.
+    /// The place of this connection, which the peer has opened, among the inbound ones.
     pub fn count_as_inbound(&mut self, slot: InboundSlot) {
-        self.inbound_slot = Some(slot);
+        InUse::change(&self.in_use, |now| now.slot = Some(slot));
+    }
+
+    /// If we have opened this connection, count it as inbound while the peer uses it or
+    /// we do not.
+    pub fn count_if_used_by_peer(&mut self, inbound: &InboundConnections) {
+        if self.direction == PeerConnectionDirection::Outbound {
+            self.count_as_inbound(inbound.free_slot(self.addr.ip()));
+        }
     }
 
     /// It is being closed, and counts no more.
     pub fn release_inbound_slot(&mut self) {
-        self.inbound_slot = None;
+        InUse::change(&self.in_use, |now| now.slot = None);
     }
 
     /// Our governor takes this connection.
     pub fn take_into_use(&mut self) {
-        self.in_our_use = true;
+        InUse::change(&self.in_use, |now| now.ours = true);
     }
 
-    /// Our governor gives this connection up, and the peer goes on using it.
-    pub fn release_from_use(&mut self) {
-        self.in_our_use = false;
+    /// Our governor gives this connection up. If the peer has not used it for
+    /// `idle_timeout`, it does not count as inbound until the peer does: `OutboundDupState`
+    /// is `Expired` then and becomes `OutboundIdleState`, not `InboundIdleState`
+    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1889-1903).
+    pub fn release_from_use(&mut self, idle_timeout: Duration) {
+        InUse::change(&self.in_use, |now| {
+            now.ours = false;
+            now.outbound_idle = now.idle_since.elapsed() >= idle_timeout;
+        });
     }
 
     /// Whether our governor has this connection.
     pub fn is_in_our_use(&self) -> bool {
-        self.in_our_use
+        self.in_use.borrow().ours
+    }
+
+    /// Whether this connection counts as inbound, by its use and not by its place.
+    pub fn counts_as_inbound(&self) -> bool {
+        self.in_use.borrow().counts_as_inbound()
     }
 
     /// Whether the peer runs a mini-protocol on this connection.
     pub fn is_used_by_peer(&self) -> bool {
-        self.remote_use.borrow().running > 0
+        self.in_use.borrow().running > 0
     }
 
     /// Whether neither side uses this connection, and the peer has not for
     /// `idle_timeout`.
     pub fn unused_for(&self, idle_timeout: Duration) -> bool {
-        let remote = self.remote_use.borrow();
-        !self.in_our_use && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
+        let remote = self.in_use.borrow();
+        !remote.ours && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
     }
 
     /// How many responders run, and how many the peer has started.
     #[cfg(test)]
     pub fn responders(&self) -> (usize, u64) {
-        let remote = self.remote_use.borrow();
+        let remote = self.in_use.borrow();
         (remote.running, remote.starts)
     }
 
@@ -1802,12 +1842,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: direction == PeerConnectionDirection::Outbound,
+            in_use: InUse::new(direction == PeerConnectionDirection::Outbound),
         }
     }
 
@@ -1875,12 +1913,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: true,
+            in_use: InUse::new(true),
         }
     }
 
@@ -1952,12 +1988,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: false,
+            in_use: InUse::new(false),
         }
     }
 
@@ -2052,12 +2086,10 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
-            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
-            remote_use: RemoteUse::new(),
-            in_our_use: direction == PeerConnectionDirection::Outbound,
+            in_use: InUse::new(direction == PeerConnectionDirection::Outbound),
         }
     }
 }
