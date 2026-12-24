@@ -172,6 +172,23 @@ used at once; now the relay takes its blocks after 15 minutes at the earliest, o
 peer sharing is off, as in cardano-node. See
 [Producers behind NAT](../running/topology.md#producers-behind-nat).
 
+**Before you upgrade the relays of a block producer: check that the producer does not use
+`InitiatorOnly`.** Behind dugite relays such a producer could work until now, late and by
+chance. From this release on its blocks reach nobody: like cardano-node, a relay no longer
+fetches blocks over a connection that was opened in this mode. Two setups are affected:
+
+- The producer's configuration has `DiffusionMode` `InitiatorOnly`.
+- The producer's topology has `"diffusionMode": "InitiatorOnly"` in the group of its relays,
+  and the relays cannot dial the producer, for example because it is behind NAT.
+
+Change them in this order:
+
+1. Let only your relays connect to the producer's N2N port, with a firewall. With
+   `DiffusionMode` `InitiatorOnly` the port was closed; the next step opens it.
+2. Set `InitiatorAndResponder` on the producer, in both places, and restart it. If it is
+   behind NAT, see [Producers behind NAT](../running/topology.md#producers-behind-nat).
+3. Upgrade the relays.
+
 **Before you upgrade a node in Praos mode: check `trustable` in its topology.** A node
 with `bootstrapPeers` now follows cardano-node's rule: while its chain is too old it
 connects only to the bootstrap peers and to local roots with `trustable: true`. That is
