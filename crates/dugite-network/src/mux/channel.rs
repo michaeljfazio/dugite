@@ -20,8 +20,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::CborBoundary;
 use crate::error::MuxError;
+use crate::handshake::MAX_HANDSHAKE_DEPTH;
 use crate::mux::ingress::queued_bytes;
 use crate::mux::segment::Direction;
+use crate::protocol::PROTOCOL_HANDSHAKE;
 
 /// Capacity of the egress send channel in messages, not bytes, per protocol: the
 /// protocols of a connection share one channel of eight times this (`Mux::new`), and
@@ -54,6 +56,15 @@ pub struct MuxChannel {
     bytes_in_flight: Arc<AtomicUsize>,
     /// Where this channel goes when it is dropped, see [`Self::lend`].
     owner: Option<oneshot::Sender<MuxChannel>>,
+}
+
+/// The walk for the next message of a protocol. That of the handshake goes deeper.
+fn new_walk(protocol_id: u16) -> CborBoundary {
+    if protocol_id == PROTOCOL_HANDSHAKE {
+        CborBoundary::with_max_depth(MAX_HANDSHAKE_DEPTH)
+    } else {
+        CborBoundary::default()
+    }
 }
 
 /// Returns a lent channel to its owner.
@@ -99,7 +110,7 @@ impl MuxChannel {
             egress_tx,
             ingress_rx,
             reassembly_buf: Vec::new(),
-            boundary: CborBoundary::default(),
+            boundary: new_walk(protocol_id),
             ingress_limit,
             bytes_in_flight,
             owner: None,
@@ -189,7 +200,7 @@ impl MuxChannel {
             return Err(bytes);
         }
         Ok(complete.map(|end| {
-            self.boundary = CborBoundary::default();
+            self.boundary = new_walk(self.protocol_id);
             self.reassembly_buf.drain(..end).collect()
         }))
     }

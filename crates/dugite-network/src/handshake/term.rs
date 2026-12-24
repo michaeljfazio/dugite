@@ -10,11 +10,9 @@
 //! - A handshake message has at most `MAX_HANDSHAKE_MESSAGE` = 5760 bytes, and one that is
 //!   longer is not decoded. A length that a head claims is not believed: nothing is
 //!   allocated for it, and a list or map ends with the input.
-//! - A message that nests deeper than `codec::MAX_CBOR_DEPTH` = 64 does not get here: the
-//!   mux channel does not take it for a message, and the handshake runs into its time limit
-//!   of 10 s without an answer. cardano-node has no such limit and would refuse it with the
-//!   text. This code does not depend on the limit: each level is a call on a stack that
-//!   grows on the heap ([`dugite_primitives::grow`]). No tree of the term is built.
+//! - A term nests as deep as the bytes of the message allow, here as in cardano-node. Each
+//!   level is a call on a stack that grows on the heap ([`dugite_primitives::grow`]). No
+//!   tree of the term is built.
 //! - The shown text has at most [`MAX_SHOWN_PER_BYTE`] characters, all ASCII, for each byte
 //!   of the term: 75 kB for the longest message.
 
@@ -403,8 +401,8 @@ mod tests {
         }
     }
 
-    /// Deeper than the mux lets through: as deep as 5760 bytes can be, on the 2 MiB stack of
-    /// a test thread. The tag `d7` is also what makes the longest text.
+    /// As deep as 5760 bytes can be, on the 2 MiB stack of a test thread. The tag `d7` is also
+    /// what makes the longest text.
     #[test]
     fn a_deep_term_does_not_overflow_the_stack() {
         const DEPTH: usize = 5759;
