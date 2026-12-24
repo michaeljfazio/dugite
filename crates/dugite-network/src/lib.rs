@@ -361,11 +361,13 @@ pub enum AdmissionBlock {
     Rejected(TxValidationError),
     /// Nothing was judged: the judgement needs something that another thread of the process has
     /// for a while. The submitter gives the pool's state back, calls this function, which
-    /// blocks the thread until it is worth another try, and judges the tx again.
+    /// blocks the thread until it is worth another try, and judges the tx again. It blocks for
+    /// the given time at most, and says whether it is worth another try by then; if not, it is
+    /// to be called again.
     ///
     /// The wait comes with the answer, and is not made inside the judgement, because a ledger
     /// sync waits for the state that the judging submitter holds.
-    Busy(fn()),
+    Busy(fn(std::time::Duration) -> bool),
 }
 
 impl From<TxValidationError> for AdmissionBlock {
@@ -445,6 +447,41 @@ impl Drop for Counted {
 /// A submitter parked for room this long is logged (and again every such interval): it holds
 /// the head of the queue, so every submission behind it waits too.
 pub const PARKED_LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a submitter has waited for what a judgement needs ([`AdmissionBlock::Busy`]), over
+/// all the judgements in a row that could not be made.
+#[derive(Default)]
+struct BusyWait {
+    waited: std::time::Duration,
+    /// What `waited` was when it was last logged.
+    logged: std::time::Duration,
+}
+
+impl BusyWait {
+    /// Wait until it is worth another try. The wait is logged after every [`PARKED_LONG`] of
+    /// it: the submitter holds the head of the queue all the while.
+    fn wait(&mut self, path: &'static str, wait: fn(std::time::Duration) -> bool) {
+        loop {
+            let limit = (self.logged + PARKED_LONG).saturating_sub(self.waited);
+            let from = std::time::Instant::now();
+            let free = wait(limit);
+            self.waited += if free { from.elapsed() } else { limit };
+            if self.waited >= self.logged + PARKED_LONG {
+                self.logged = self.waited;
+                tracing::info!(
+                    path,
+                    waited_secs = self.waited.as_secs(),
+                    "a submitter has been waiting for a long time, because another thread is \
+                     decoding or running a very large script; the submissions queued behind it \
+                     wait too"
+                );
+            }
+            if free {
+                return;
+            }
+        }
+    }
+}
 
 fn hex_id(id: &[u8; 32]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
@@ -625,6 +662,7 @@ where
     // submitter starts to pause between judgements.
     let mut stale = 0usize;
     let mut waited = false;
+    let mut busy = BusyWait::default();
     loop {
         // The state is held from before the pool and the ledger are read for the judgement
         // to the insert (or the verdict that the tx does not fit), and no longer.
@@ -692,11 +730,13 @@ where
                 // first, so a ledger sync that came during the judgement is next, and one that
                 // comes during the wait finds the state free.
                 drop(state);
-                wait();
+                busy.wait(path, wait);
                 continue;
             }
             Ok(charge) => admit(charge, stamp),
         };
+        // The tx was judged: a later wait is another one.
+        busy = BusyWait::default();
         // The wait is Haskell's `retry`: it gives the state up.
         drop(state);
         match outcome {

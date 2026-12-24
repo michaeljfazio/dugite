@@ -784,7 +784,7 @@ async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_d
                 match judged.verdict {
                     Err(dugite_network::AdmissionBlock::Busy(wait)) => {
                         assert!(judged.timing.is_none(), "nothing was judged or timed");
-                        wait();
+                        while !wait(Duration::MAX) {}
                     }
                     _ => break judged,
                 }
@@ -963,4 +963,129 @@ async fn a_tx_without_scripts_is_judged_while_another_thread_has_the_large_decod
     );
     release.send(()).unwrap();
     holder.join().unwrap();
+}
+
+thread_local! {
+    /// What [`Rounds::wait`] answers, and the limits it was given.
+    static WAITS: std::cell::RefCell<(std::collections::VecDeque<bool>, Vec<Duration>)> =
+        const { std::cell::RefCell::new((std::collections::VecDeque::new(), Vec::new())) };
+}
+
+/// Judges in turn as `judgements` says: whether the judgement could be made.
+struct Rounds {
+    judgements: std::sync::Mutex<std::collections::VecDeque<bool>>,
+}
+
+impl Rounds {
+    /// `false` is a wait that lasted its whole limit. No time passes in it.
+    fn wait(limit: Duration) -> bool {
+        WAITS.with_borrow_mut(|(answers, limits)| {
+            limits.push(limit);
+            answers.pop_front().expect("no more waits")
+        })
+    }
+}
+
+impl TxValidator for Rounds {
+    fn validate_tx(&self, _: u16, _: &[u8]) -> Result<(), dugite_network::TxValidationError> {
+        unreachable!("the admission loop judges through judge_for_admission")
+    }
+    fn judge_for_admission(&self, _: u16, _: &[u8]) -> dugite_network::TimedJudgement {
+        let judged = self.judgements.lock().unwrap().pop_front();
+        dugite_network::TimedJudgement {
+            verdict: if judged.expect("no more judgements") {
+                Ok(dugite_network::MempoolCharge::default())
+            } else {
+                Err(dugite_network::AdmissionBlock::Busy(Self::wait))
+            },
+            timing: None,
+            judged_era: None,
+        }
+    }
+    fn admission_turn(
+        &self,
+        _: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        Box::pin(async { dugite_network::AdmissionTurn::default() })
+    }
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        Box::pin(async { dugite_network::AdmissionState::default() })
+    }
+    fn room_version(&self) -> u64 {
+        0
+    }
+    fn room_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    fn room_changed(&self, _: u64) -> dugite_network::BoxFuture<'_, ()> {
+        unreachable!("no judgement here finds the pool full")
+    }
+}
+
+/// The lines logged for a submission, and the limits of its waits. The pool refuses the first
+/// `stale` judgements as out of date.
+async fn lines_of_a_wait(
+    judgements: &[bool],
+    waits: &[bool],
+    mut stale: usize,
+) -> (Vec<String>, Vec<Duration>) {
+    WAITS.set((waits.iter().copied().collect(), Vec::new()));
+    let validator = Rounds {
+        judgements: std::sync::Mutex::new(judgements.iter().copied().collect()),
+    };
+    let (logs, _guard) = super::forge_clock_tests::capture_logs();
+    let admitted =
+        dugite_network::admit_when_room("test", &validator, true, CONWAY, b"tx", |_, _| {
+            if stale > 0 {
+                stale -= 1;
+                return Err(dugite_network::AdmitError::StaleBasis);
+            }
+            Ok(())
+        })
+        .await;
+    assert!(matches!(admitted, Ok(Ok(()))), "admitted in the end");
+    assert!(validator.judgements.lock().unwrap().is_empty());
+    let (left, limits) = WAITS.take();
+    assert!(left.is_empty(), "every wait was made");
+    (
+        logs.lines_with("a submitter has been waiting for a long time"),
+        limits,
+    )
+}
+
+/// A submitter that waits for the large-decode permit keeps every submission behind it out. A
+/// wait is logged after every [`dugite_network::PARKED_LONG`] of it, with the time waited so
+/// far, and not for every judgement it spans.
+#[tokio::test]
+async fn a_long_wait_for_the_large_decode_permit_is_logged_at_intervals() {
+    let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let long = dugite_network::PARKED_LONG;
+    let assert_line = |line: &str, intervals: u64| {
+        assert!(line.contains("INFO"), "{line}");
+        let secs = format!("waited_secs={}", intervals * long.as_secs());
+        assert!(line.contains(&secs), "{secs}: {line}");
+    };
+
+    // Three intervals over two judgements: one wait, whose time goes on.
+    let (lines, limits) =
+        lines_of_a_wait(&[false, false, true], &[false, false, true, false, true], 0).await;
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, intervals) in lines.iter().zip(1..) {
+        assert_line(line, intervals);
+    }
+    assert_eq!(limits[..3], [long; 3]);
+    assert!(limits[3] <= long, "what is left of it: {limits:?}");
+
+    // The tx was judged in between: two waits, each with its own time.
+    let (lines, _) =
+        lines_of_a_wait(&[false, true, false, true], &[false, true, false, true], 1).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        assert_line(line, 1);
+    }
+
+    // Short waits say nothing.
+    let (lines, limits) = lines_of_a_wait(&[false, false, true], &[true, true], 0).await;
+    assert_eq!(lines, [""; 0]);
+    assert!(limits[1] <= long, "what is left of it: {limits:?}");
 }

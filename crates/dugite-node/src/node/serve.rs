@@ -1720,16 +1720,18 @@ impl LedgerTxValidator {
         // nothing adds up over the rounds. (See where the permit is reserved.)
         loop {
             match self.validate_in_era(era_id, tx_bytes, for_mempool, started, None) {
-                Err(dugite_network::AdmissionBlock::Busy(wait)) => wait(),
+                Err(dugite_network::AdmissionBlock::Busy(wait)) => {
+                    while !wait(std::time::Duration::MAX) {}
+                }
                 judged => return judged,
             }
         }
     }
 
-    /// Block this thread until no other has the large-decode permit
-    /// ([`AdmissionBlock::Busy`](dugite_network::AdmissionBlock)).
-    fn wait_for_the_large_decode_permit() {
-        tokio::task::block_in_place(dugite_uplc::big_decode::wait_until_free);
+    /// Block this thread until no other has the large-decode permit, for `limit` at most
+    /// ([`AdmissionBlock::Busy`](dugite_network::AdmissionBlock)). Whether it is free.
+    fn wait_for_the_large_decode_permit(limit: std::time::Duration) -> bool {
+        tokio::task::block_in_place(|| dugite_uplc::big_decode::wait_until_free_for(limit))
     }
 
     /// The era of `ledger`, read under its guard: its own, or the era history's for a ledger
