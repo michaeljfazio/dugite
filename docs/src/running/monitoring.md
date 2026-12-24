@@ -366,7 +366,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 
 | Metric | Description |
 |--------|-------------|
-| `dugite_peers_connected` | Number of connected peers |
+| `dugite_peers_connected` | Number of peers with a connection, whoever opened it. A peer that connected to us and that the node has not chosen itself is in no other peer count but the inbound ones |
 | `dugite_peers_cold` | Number of cold (known but unconnected) peers |
 | `dugite_peers_warm` | Number of warm (connected, not syncing) peers |
 | `dugite_peers_hot` | Number of hot (actively syncing) peers |

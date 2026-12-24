@@ -59,6 +59,7 @@ task. Every 2 seconds (`governor_ticker`) it:
 2. `GovernorAction::PromoteToWarm(addr)` is dispatched via a background `tokio::spawn` (through
    `lifecycle.spawn_connect(...)`) so a slow TCP connect never blocks the block-processing side of
    the same `select!` loop.
+   A peer that has a duplex connection with us already is not dialled: that connection is used.
 3. All other actions (`PromoteToHot`, `DemoteToWarm`, `DemoteToCold`, `ForgetPeer`,
    `PeerShareRequest`, `DiscoverMore`) are fast, O(1) operations applied inline under a write lock
    on the same tick.

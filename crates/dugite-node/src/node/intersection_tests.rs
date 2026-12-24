@@ -1030,6 +1030,7 @@ async fn connect(a: &mut Side, b: &mut Side) -> (SocketAddr, SocketAddr) {
         .await
         .unwrap();
     a.lc.promote_to_hot(to_b, &mut a.pm).await.unwrap();
+    b.lc.promote_to_warm(to_a, &mut b.pm).await.unwrap();
     b.lc.promote_to_hot(to_a, &mut b.pm).await.unwrap();
     (to_b, to_a)
 }

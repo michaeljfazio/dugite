@@ -66,6 +66,7 @@ async fn net(count: usize) -> Net {
         lc.register_inbound_connection(addr, ours, 1.0, &mut pm)
             .await
             .unwrap();
+        lc.promote_to_warm(addr, &mut pm).await.unwrap();
         let requests = conn.peersharing_server_channel.take().unwrap();
         remotes.push(Remote {
             addr,
@@ -380,6 +381,8 @@ async fn net_with(outbound: bool, ours: bool, theirs: bool, initiator_only: bool
         lc.register_inbound_connection(peer, accepted, 1.0, &mut pm)
             .await
             .unwrap();
+        let warm = lc.promote_to_warm(peer, &mut pm).await;
+        assert_eq!(warm.is_err(), initiator_only, "{warm:?}");
         (peer, dialled)
     };
     drop(pm);
@@ -425,6 +428,41 @@ async fn a_peer_that_runs_no_responders_is_not_asked() {
     assert!(net.not_asked(0).await);
 }
 
+/// Only our governor's established peers are asked (`Governor/KnownPeers.hs` L161, L225):
+/// not one that has only dialled us, however long ago, and not when we know it either.
+#[tokio::test]
+async fn a_peer_that_dialled_us_is_not_asked_until_our_governor_has_it() {
+    let mut net = net(0).await;
+    let (mut conn, addr, ours) = connection(false).await;
+    let requests = conn.peersharing_server_channel.take().unwrap();
+    net.remotes.push(Remote {
+        addr,
+        conn,
+        requests,
+    });
+    let shared = net.lc.peer_manager_for_servers();
+    let mut pm = shared.write().await;
+    net.lc
+        .register_inbound_connection(addr, ours, 1.0, &mut pm)
+        .await
+        .unwrap();
+    drop(pm);
+    let later = Instant::now() + Duration::from_secs(1000);
+    assert!(!net.is_due(0, later).await, "not known");
+
+    shared
+        .write()
+        .await
+        .inner
+        .add_peer(addr, PeerSource::Ledger);
+    assert!(!net.is_due(0, later).await, "cold");
+
+    let mut pm = shared.write().await;
+    net.lc.promote_to_warm(addr, &mut pm).await.unwrap();
+    drop(pm);
+    assert!(net.is_due(0, later).await, "warm");
+}
+
 /// The agreement is one connection's. A peer that comes back with peer sharing
 /// off is not asked any more.
 #[tokio::test]
@@ -437,7 +475,7 @@ async fn a_peer_that_stopped_sharing_is_not_asked() {
     let mut pm = shared.write().await;
     net.lc.demote_to_cold(addr, &mut pm).await.unwrap();
     pm.peer_disconnected(&addr);
-    pm.peer_connected(&addr, ConnectionDirection::Inbound);
+    pm.peer_connected(&addr, ConnectionDirection::Outbound);
     drop(pm);
     let later = Instant::now() + Duration::from_secs(300);
     assert!(!net.is_due(0, later).await);
