@@ -271,3 +271,10 @@ governor), a line of one kind is written at its level at most once a minute, for
 them together. `left_out` is the number left out since the last one; those are written at
 Debug. `dugite_stranger_events_total` counts them all. Lines about local roots and the
 peers this node dials are always written.
+
+`connection ended, not by this node` is such a line. `how` is `end of stream` (the peer
+closed the connection), `reset` or `failed write`, and `lived_secs` is how long the
+connection lived. There is none if this node closed the connection. After `shutting down
+peer connection` for the same address, the peer closed it while this node was about to.
+The counter leaves out a connection that ended between two messages of the multiplexer:
+peers come and go.

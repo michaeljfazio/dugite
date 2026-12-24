@@ -69,8 +69,10 @@ impl StrangerLimit {
         }))
     }
 
-    pub fn note(&self) -> Option<u64> {
-        CAUSED_BY_STRANGERS.fetch_add(1, Ordering::Relaxed);
+    pub fn note(&self, counted: bool) -> Option<u64> {
+        if counted {
+            CAUSED_BY_STRANGERS.fetch_add(1, Ordering::Relaxed);
+        }
         self.0.lock().due()
     }
 }
@@ -79,11 +81,16 @@ impl StrangerLimit {
 /// cause at one place in the code, one line a minute has the level given and the number
 /// left out; the others are Debug. What `stranger = false` causes is logged each time: a
 /// peer that we have chosen, or that the topology names.
+///
+/// `counted = false` after `stranger` keeps it out of [`accept::CAUSED_BY_STRANGERS`]: what
+/// peers do in the ordinary course is no sign of misbehaviour.
+///
+/// [`accept::CAUSED_BY_STRANGERS`]: crate::accept::CAUSED_BY_STRANGERS
 #[macro_export]
 macro_rules! log_for_peer {
-    ($level:ident, stranger = $stranger:expr, $($line:tt)+) => {{
+    ($level:ident, stranger = $stranger:expr, counted = $counted:expr, $($line:tt)+) => {{
         static LIMIT: $crate::accept::StrangerLimit = $crate::accept::StrangerLimit::new();
-        let left_out = if $stranger { LIMIT.note() } else { Some(0) };
+        let left_out = if $stranger { LIMIT.note($counted) } else { Some(0) };
         match left_out {
             Some(0) => ::tracing::event!(::tracing::Level::$level, $($line)+),
             Some(left_out) => {
@@ -92,6 +99,9 @@ macro_rules! log_for_peer {
             None => ::tracing::debug!($($line)+),
         }
     }};
+    ($level:ident, stranger = $stranger:expr, $($line:tt)+) => {
+        $crate::log_for_peer!($level, stranger = $stranger, counted = true, $($line)+)
+    };
 }
 
 /// The start of a text that a peer has sent, for the log.

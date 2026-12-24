@@ -44,12 +44,12 @@ use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_serv
 use dugite_network::log_for_peer;
 use dugite_network::mux::channel::MuxChannel;
 use dugite_network::mux::segment::Direction;
-use dugite_network::mux::{Mux, MuxHandle};
+use dugite_network::mux::{Mux, MuxEnd, MuxHandle};
 use dugite_network::protocol::{
     PROTOCOL_HANDSHAKE, PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC, PROTOCOL_N2N_KEEPALIVE,
     PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION, SMALL_BYTE_LIMIT,
 };
-use dugite_network::{MuxError, TcpBearer};
+use dugite_network::{BearerError, MuxError, TcpBearer};
 
 /// Ingress queue byte limit of the handshake.
 ///
@@ -839,6 +839,7 @@ impl PeerConnection {
         let in_use = InUse::new(true);
         let mux_handle = supervise_mux(
             mux_addr_for_log,
+            mux.end(),
             mux.run(),
             mux_cancel,
             mux_ended.clone(),
@@ -981,6 +982,7 @@ impl PeerConnection {
         let in_use = InUse::new(false);
         let mux_handle = supervise_mux(
             mux_addr_for_log,
+            mux.end(),
             mux.run(),
             mux_cancel,
             mux_ended.clone(),
@@ -2109,6 +2111,7 @@ impl PeerConnection {
         let in_use = InUse::new(false);
         let mux_task = supervise_mux(
             addr,
+            MuxEnd::default(),
             async move {
                 struct AbortOnDrop(JoinHandle<Result<(), MuxError>>);
                 impl Drop for AbortOnDrop {
@@ -2266,8 +2269,14 @@ impl PeerConnection {
 /// `mux_cancel` is the token the responder tasks are children of (`server_cancel`). `mux_ended`
 /// is cancelled with it, when the task is aborted as well as when the mux returns: the lifecycle
 /// manager waits on it to account for the connection's end at once.
+///
+/// One line says how a connection ended that this node did not end, and how long it lived.
+/// cardano-node traces that for each connection too (`PeerMonitoringError`, ouroboros-network
+/// 2.1.1.0 `PeerStateActions.hs` L846), with `BearerClosed` for the end of the stream
+/// (network-mux 1.2.0.0 `Bearer/Socket.hs` L457) and the `IOException` for a reset.
 fn supervise_mux<F>(
     addr: SocketAddr,
+    end: MuxEnd,
     mux_run: F,
     mux_cancel: CancellationToken,
     mux_ended: CancellationToken,
@@ -2276,21 +2285,54 @@ fn supervise_mux<F>(
 where
     F: Future<Output = Result<(), MuxError>> + Send + 'static,
 {
+    let opened = tokio::time::Instant::now();
+    // Cancelled before the end of the mux if this node closes the connection.
+    let closing = mux_cancel.clone();
     // An aborted task's locals are dropped, its remaining code does not run. Built outside the
     // task so that an abort before its first poll drops it too.
     let on_end = (mux_cancel.drop_guard(), mux_ended.drop_guard());
     tokio::spawn(async move {
         let _on_end = on_end;
         let result = mux_run.await;
-        match &result {
-            Ok(()) => debug!(%addr, "mux exited cleanly"),
-            Err(e) => {
-                let stranger = in_use.borrow().is_stranger();
-                log_for_peer!(WARN, stranger = stranger, %addr, error = %e, "mux exited with error");
+        let lived_secs = opened.elapsed().as_secs();
+        let stranger = in_use.borrow().is_stranger();
+        let ended_by_us = closing.is_cancelled() || end.close_was_asked_for();
+        match (&result, end.of_bearer()) {
+            // An error if the bearer ended within an SDU, or if there was more to write
+            // after a failed write.
+            (
+                Ok(())
+                | Err(MuxError::Bearer(BearerError::EndOfStream | BearerError::ConnectionReset)),
+                Some(how),
+            ) => {
+                if ended_by_us {
+                    debug!(%addr, %how, "mux ended after this node closed the connection");
+                } else {
+                    // Peers come and go; one that stops within an SDU is worth counting.
+                    let counted = result.is_err();
+                    log_for_peer!(INFO, stranger = stranger, counted = counted, %addr, %how, lived_secs, "connection ended, not by this node");
+                }
+            }
+            (Ok(()), None) => debug!(%addr, "mux exited cleanly"),
+            (Err(e), _) => {
+                log_for_peer!(WARN, stranger = stranger, %addr, error = %e, lived_secs, "mux exited with error");
             }
         }
         result
     })
+}
+
+/// [`supervise_mux`] for the tests of the log, which need the binary's log helper and so cannot
+/// be in this file: the library has it too. `dialled`: whether our governor has the connection.
+#[cfg(test)]
+pub fn supervise_mux_for_test(
+    addr: SocketAddr,
+    mux: Mux<TcpBearer>,
+    mux_cancel: CancellationToken,
+    dialled: bool,
+) -> JoinHandle<Result<(), MuxError>> {
+    let (mux_ended, in_use) = (CancellationToken::new(), InUse::new(dialled));
+    supervise_mux(addr, mux.end(), mux.run(), mux_cancel, mux_ended, in_use)
 }
 
 #[cfg(test)]

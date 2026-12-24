@@ -84,11 +84,13 @@ impl From<ConnectionError> for NetworkError {
 /// Bearer (transport) errors from TCP or Unix socket I/O.
 ///
 /// Automatically classifies `io::Error` variants into semantic categories
-/// (connection reset, timeout) via the `From<io::Error>` impl.
+/// (end of stream, connection reset, timeout) via the `From<io::Error>` impl.
 #[derive(Debug)]
 pub enum BearerError {
     /// Generic I/O error that doesn't map to a specific category.
     Io(io::Error),
+    /// The remote peer has closed its sending side: there is nothing more to read.
+    EndOfStream,
     /// Connection was reset by the remote peer (or pipe was broken).
     ConnectionReset,
     /// I/O operation timed out.
@@ -99,6 +101,7 @@ impl fmt::Display for BearerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::EndOfStream => write!(f, "end of stream"),
             Self::ConnectionReset => write!(f, "connection reset"),
             Self::Timeout => write!(f, "timeout"),
         }
@@ -110,9 +113,8 @@ impl std::error::Error for BearerError {}
 impl From<io::Error> for BearerError {
     fn from(e: io::Error) -> Self {
         match e.kind() {
-            io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof => Self::ConnectionReset,
+            io::ErrorKind::UnexpectedEof => Self::EndOfStream,
+            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => Self::ConnectionReset,
             io::ErrorKind::TimedOut => Self::Timeout,
             _ => Self::Io(e),
         }
@@ -651,10 +653,10 @@ mod tests {
     }
 
     #[test]
-    fn io_unexpected_eof_maps_to_bearer_connection_reset() {
+    fn io_unexpected_eof_maps_to_bearer_end_of_stream() {
         let io_err = io::Error::new(io::ErrorKind::UnexpectedEof, "early eof");
         let bearer_err: BearerError = io_err.into();
-        assert!(matches!(bearer_err, BearerError::ConnectionReset));
+        assert!(matches!(bearer_err, BearerError::EndOfStream));
     }
 
     #[test]
@@ -675,6 +677,7 @@ mod tests {
 
     #[test]
     fn bearer_error_display() {
+        assert_eq!(BearerError::EndOfStream.to_string(), "end of stream");
         assert_eq!(BearerError::ConnectionReset.to_string(), "connection reset");
         assert_eq!(BearerError::Timeout.to_string(), "timeout");
         let io_err = BearerError::Io(io::Error::other("test"));

@@ -126,7 +126,7 @@ impl IngressTask {
     ///
     /// The `read_fn` is called to read exact byte counts from the bearer.
     ///
-    /// Returns `Ok(())` when the bearer is cleanly closed (EOF).
+    /// Returns `Ok(())` when the bearer ends between two SDUs (end of stream or reset).
     /// Returns `Err(MuxError)` on read errors or queue overruns.
     pub async fn run<R>(mut self, mut read_fn: R) -> Result<(), MuxError>
     where
@@ -143,8 +143,8 @@ impl IngressTask {
             // mini-protocols and the idle timeout of the connection decide.
             let mut header_bytes = match read_fn(1).await {
                 Ok(bytes) => bytes,
-                Err(BearerError::ConnectionReset) => {
-                    tracing::debug!("mux ingress: bearer connection reset (clean EOF)");
+                Err(e @ (BearerError::EndOfStream | BearerError::ConnectionReset)) => {
+                    tracing::debug!("mux ingress: the bearer has ended: {e}");
                     return Ok(());
                 }
                 Err(e) => {
@@ -476,18 +476,21 @@ mod tests {
     /// Verify that ingress gracefully handles EOF on header read (connection closed cleanly).
     #[tokio::test]
     async fn clean_eof_on_header_returns_ok() {
-        let routes = HashMap::new();
-        let task = IngressTask::new(routes);
-
-        // read_fn immediately signals ConnectionReset (clean EOF)
-        let result = task
-            .run(|_n: usize| Box::pin(async move { Err(BearerError::ConnectionReset) }))
-            .await;
-
-        assert!(
-            result.is_ok(),
-            "ConnectionReset on header read should be treated as clean EOF: {result:?}"
-        );
+        for reset in [false, true] {
+            let task = IngressTask::new(HashMap::new());
+            let result = task
+                .run(move |_n: usize| {
+                    Box::pin(async move {
+                        Err(if reset {
+                            BearerError::ConnectionReset
+                        } else {
+                            BearerError::EndOfStream
+                        })
+                    })
+                })
+                .await;
+            assert!(result.is_ok(), "reset: {reset}: {result:?}");
+        }
     }
 
     /// Verify direction flip: remote InitiatorDir → local ResponderDir routing.
