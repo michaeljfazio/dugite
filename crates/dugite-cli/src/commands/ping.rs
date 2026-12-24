@@ -368,7 +368,7 @@ async fn ping_n2n(
             "port": port,
             "slotNo": tip_slot,
             "blockNo": tip_block_number,
-            "hash": hex::encode(tip_hash),
+            "hash": tip_hash_text(&tip_hash),
             "rtt": rtt,
         });
         if json {
@@ -376,7 +376,7 @@ async fn ping_n2n(
         } else if !quiet {
             println!(
                 "tip: slot={tip_slot} block={tip_block_number} hash={} rtt={rtt:.3}s",
-                hex::encode(tip_hash)
+                tip_hash_text(&tip_hash)
             );
         }
         return Ok(());
@@ -629,6 +629,16 @@ fn pong_stat_csv_row(endpoint: &str, cookie: u64, samples_so_far: &[f64]) -> Str
     )
 }
 
+/// Empty for a peer whose chain is empty, which the decoder gives a hash of zeros. cardano-cli
+/// 11.7.0.0 prints no digits there either, and slot and block 0.
+fn tip_hash_text(hash: &[u8; 32]) -> String {
+    if hash == &[0; 32] {
+        String::new()
+    } else {
+        hex::encode(hash)
+    }
+}
+
 /// Nearest-rank quantile over an already-sorted slice.
 fn quantile(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
@@ -757,6 +767,15 @@ mod tests {
         // 10 comma-separated fields: timestamp, host, cookie, sample,
         // median, p90, mean, min, max, std.
         assert_eq!(row.split(", ").count(), 10);
+    }
+
+    #[test]
+    fn an_empty_chain_has_no_tip_hash() {
+        let (slot, hash, block) =
+            dugite_network::codec::decode_tip(&mut minicbor::Decoder::new(&[0x82, 0x80, 0x00]))
+                .unwrap();
+        assert_eq!((slot, tip_hash_text(&hash).as_str(), block), (0, "", 0));
+        assert_eq!(tip_hash_text(&[0xab; 32]), "ab".repeat(32));
     }
 
     #[test]
