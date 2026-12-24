@@ -972,12 +972,14 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
     }
 
     // A pooled tx whose input no ledger of the harness holds: invalid on the rolled-back one.
+    // No other test drops a tx of this shape: the drops are counted by hash below, and under
+    // plain `cargo test` every test of the process adds to them.
     let p = params();
     let shape = Shape {
         fee: 1_000_000,
         ex_units: None,
         reference_inputs: 0,
-        datum_len: 30,
+        datum_len: 37,
     };
     let bytes = tx_bytes(0, shape, &p);
     let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
@@ -1017,7 +1019,11 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
             None,
         )
     );
-    let seen = super::era_tag_tests::DROPPED_TX_EVENTS.lock().unwrap();
+    // A copy: a failed assertion under the lock would poison it for every later test.
+    let seen = super::era_tag_tests::DROPPED_TX_EVENTS
+        .lock()
+        .unwrap()
+        .clone();
     let hex = hash.to_hex();
     let dropped: Vec<_> = seen.iter().filter(|(_, h)| *h == hex).collect();
     assert_eq!(dropped.len(), 1, "the pass judged and dropped it: {seen:?}");
