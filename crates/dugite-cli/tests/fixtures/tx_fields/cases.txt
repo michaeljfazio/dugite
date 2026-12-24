@@ -1,0 +1,161 @@
+--tx-out A:k+1000000 --tx-out-datum-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+--tx-out A:k+1000000 --tx-out-datum-hash-file j1
+--tx-out A:k+1000000 --tx-out-datum-hash-value 1
+--tx-out A:k+1000000 --tx-out-datum-hash-cbor-file c1
+--tx-out A:k+1000000 --tx-out-datum-hash-cbor-file cl
+--tx-out A:k+1000000 --tx-out-datum-embed-file j1
+--tx-out A:k+1000000 --tx-out-datum-embed-value 1
+--tx-out A:k+1000000 --tx-out-datum-embed-cbor-file cl
+--tx-out A:k+1000000 --tx-out-inline-datum-cbor-file cl
+--tx-out A:k+1000000 --tx-out-inline-datum-cbor-file ci
+--tx-out A:k+1000000 --tx-out-datum-embed-file j1 --tx-out-reference-script-file s1
+--tx-out A:k+1000000 --tx-out-datum-hash-file j1 --tx-out-reference-script-file s1
+--tx-out A:k+1000000 --tx-out-datum-hash-file j1 --tx-out-datum-embed-file j1
+--tx-out A:k+1000000 --tx-out-datum-embed-file j1 --tx-out A:k+1000000 --tx-out-datum-embed-file j2 --tx-out A:k+1000000 --tx-out-datum-embed-file j1
+--tx-out A:k+1000000 --tx-out-datum-hash 5a
+--tx-out A:k+1000000 --tx-out-datum-hash-file nofile
+--tx-out A:k+1000000 --tx-out-datum-embed-file j2 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--tx-out A:k+1000000 --tx-out-datum-embed-file j1 @@ --tx-in Ia#0 --tx-in-script-file s1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--tx-out-return-collateral A:k+5
+--tx-out-return-collateral A:k~5+3~H:s1.61
+--tx-total-collateral 7
+--tx-total-collateral -7
+--script-invalid
+--script-valid
+--script-valid --script-invalid
+--invalid-before 5
+--invalid-before 5 --invalid-hereafter 4
+--invalid-before -1
+--invalid-hereafter 18446744073709551616
+--invalid-before 18446744073709551616
+--required-signer skey
+--required-signer vkey
+--required-signer skey --required-signer-hash 11111111111111111111111111111111111111111111111111111111
+--current-treasury-value 5
+--treasury-donation 5
+--current-treasury-value 5 --treasury-donation 6
+--treasury-donation 0
+--current-treasury-value 0
+--auxiliary-script-file n1
+--auxiliary-script-file s2
+--auxiliary-script-file s0 --auxiliary-script-file n2 --auxiliary-script-file n1 --auxiliary-script-file s1
+--auxiliary-script-file n1 --auxiliary-script-file n1
+--auxiliary-script-file n1 --metadata-json-file m1
+--out-canonical-cbor
+--tx-out-return-collateral A:k+5 --tx-out-return-collateral A:k+6
+--current-treasury-value 5 --current-treasury-value 6
+--tx-out-return-collateral A:k+5 --tx-total-collateral 7 @@ --tx-in Ia#0
+--tx-out A:k+1000000 --out-canonical-cbor --invalid-hereafter 9 --invalid-before 2 --treasury-donation 3 --required-signer skey @@ --tx-in Ib#0 --tx-in-script-file s1 --tx-in-datum-file j1 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in Ia#0 --tx-in-collateral I0#0
+--withdrawal R:s2+5 --withdrawal-script-file s2 --withdrawal-redeemer-file j1 --withdrawal-execution-units (11,12) --mint 5~H:s2.61 --mint-script-file s2 --mint-redeemer-file j1 --mint-execution-units (11,12) --certificate-file reg-s2 --certificate-script-file s2 --certificate-redeemer-file j1 --certificate-execution-units (11,12) --vote-file vd-s2 --vote-script-file s2 --vote-redeemer-file j1 --vote-execution-units (11,12) --proposal-file pt-s2 --proposal-script-file s2 --proposal-redeemer-file j1 --proposal-execution-units (11,12) --tx-out A:k+1000000 --tx-out-datum-embed-file j2 @@ --tx-in Ia#0 --tx-in-script-file s2 --tx-in-redeemer-file j1 --tx-in-execution-units (11,12) --tx-in-collateral I0#0
+--tx-out A:k+1000000 --tx-out-datum-embed-file j2 ##
+--required-signer BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size
+--required-signer BlsVerificationKey_bls12-381-BLS-Signature-Mininimal-Signature-Size
+--required-signer ConstitutionalCommitteeColdExtendedSigningKey_ed25519_bip32
+--required-signer ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32
+--required-signer ConstitutionalCommitteeColdSigningKey_ed25519
+--required-signer ConstitutionalCommitteeColdVerificationKey_ed25519
+--required-signer ConstitutionalCommitteeHotExtendedSigningKey_ed25519_bip32
+--required-signer ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32
+--required-signer ConstitutionalCommitteeHotSigningKey_ed25519
+--required-signer ConstitutionalCommitteeHotVerificationKey_ed25519
+--required-signer DRepExtendedSigningKey_ed25519_bip32
+--required-signer DRepExtendedVerificationKey_ed25519_bip32
+--required-signer DRepSigningKey_ed25519
+--required-signer DRepVerificationKey_ed25519
+--required-signer GenesisDelegateExtendedSigningKey_ed25519_bip32
+--required-signer GenesisDelegateExtendedVerificationKey_ed25519_bip32
+--required-signer GenesisDelegateSigningKey_ed25519
+--required-signer GenesisDelegateVerificationKey_ed25519
+--required-signer GenesisExtendedSigningKey_ed25519_bip32
+--required-signer GenesisExtendedVerificationKey_ed25519_bip32
+--required-signer GenesisSigningKey_ed25519
+--required-signer GenesisUTxOSigningKey_ed25519
+--required-signer GenesisUTxOVerificationKey_ed25519
+--required-signer GenesisVerificationKey_ed25519
+--required-signer KesSigningKey_ed25519_kes_2^6
+--required-signer KesVerificationKey_ed25519_kes_2^6
+--required-signer PaymentExtendedSigningKeyShelley_ed25519_bip32
+--required-signer PaymentExtendedVerificationKeyShelley_ed25519_bip32
+--required-signer PaymentSigningKeyByronLegacy_ed25519_bip32
+--required-signer PaymentSigningKeyByron_ed25519_bip32
+--required-signer PaymentSigningKeyShelley_ed25519
+--required-signer PaymentVerificationKeyByronLegacy_ed25519_bip32
+--required-signer PaymentVerificationKeyByron_ed25519_bip32
+--required-signer PaymentVerificationKeyShelley_ed25519
+--required-signer StakeExtendedSigningKeyShelley_ed25519_bip32
+--required-signer StakeExtendedVerificationKeyShelley_ed25519_bip32
+--required-signer StakePoolExtendedSigningKey_ed25519_bip32
+--required-signer StakePoolExtendedVerificationKey_ed25519_bip32
+--required-signer StakePoolSigningKey_ed25519
+--required-signer StakePoolVerificationKey_ed25519
+--required-signer StakeSigningKeyShelley_ed25519
+--required-signer StakeVerificationKeyShelley_ed25519
+--required-signer VrfSigningKey_PraosVRF
+--required-signer VrfVerificationKey_PraosVRF
+--required-signer skey --required-signer PaymentExtendedSigningKeyShelley_ed25519_bip32 --required-signer skey --required-signer-hash 99999999999999999999999999999999999999999999999999999999
+--required-signer nofile
+--tx-in-script-file s1 --tx-in-redeemer-cbor-file ci --tx-in-datum-cbor-file ci --tx-in-execution-units (11,12) --out-canonical-cbor @@ --tx-in Ia#0
+--tx-in-script-file s1 --tx-in-redeemer-cbor-file ci --tx-in-datum-cbor-file ci --tx-in-execution-units (11,12) @@ --tx-in Ia#0
+--tx-in Ib#0 --tx-in Ib#1 --tx-in Ib#2 --tx-in Ib#3 --tx-in Ib#4 --tx-in Ib#5 --tx-in Ib#6 --tx-in Ib#7 --tx-in Ib#8 --tx-in Ib#9 --tx-in Ib#10 --tx-in Ib#11 --tx-in Ib#12 --tx-in Ib#13 --tx-in Ib#14 --tx-in Ib#15 --tx-in Ib#16 --tx-in Ib#17 --tx-in Ib#18 --tx-in Ib#19 --tx-in Ib#20 --tx-in Ib#21 --tx-in Ib#22 --tx-in Ib#23 --out-canonical-cbor
+--auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1
+--auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1 --auxiliary-script-file n1
+--auxiliary-script-file ne
+--auxiliary-script-file bad
+--auxiliary-script-file skey
+--auxiliary-script-file nofile
+--metadata-json-file m1 --out-canonical-cbor
+--auxiliary-script-file n1 --out-canonical-cbor
+--required-signer-hash 11111111111111111111111111111111111111111111111111111111 --required-signer-hash 11111111111111111111111111111111111111111111111111111111
+--current-treasury-value 18446744073709551616
+--current-treasury-value 18446744073709551615
+--current-treasury-value -1
+--treasury-donation -1
+--treasury-donation 18446744073709551616
+--treasury-donation 18446744073709551615
+--tx-total-collateral 0
+--tx-total-collateral 18446744073709551616
+--invalid-before 0
+--invalid-before 18446744073709551615
+--tx-out-return-collateral A:k+5 --tx-out-datum-hash-value 1
+--tx-out-return-collateral nope+5
+--tx-out-return-collateral A:s1+5
+--tx-out-return-collateral A:k+0
+--tx-out A:k+1000000 --tx-out-datum-hash-cbor-file ci
+--tx-out A:k+1000000 --tx-out-datum-embed-cbor-file ci --out-canonical-cbor
+--tx-out A:k+1000000 --tx-out-datum-hash-cbor-file cx
+--tx-out A:k+1000000 --tx-out-inline-datum-cbor-file cx
+--tx-out A:k+1000000 --tx-out-datum-embed-file j1 --out-canonical-cbor
+--tx-out A:k+1000000 --tx-out-datum-hash-value [1,{"a":2}]
+--tx-out A:k+1000000 --tx-out-datum-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a --tx-out-inline-datum-value 1
+--tx-out A:k+1000000 --tx-out-datum-hash 5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A
+--tx-out A:s1+1000000+3~H:s1.61 --tx-out-datum-hash-value -1
+--tx-out A:k+1000000 --tx-out A:k+1000000 --tx-out-datum-embed-value 0 --tx-out A:k+1000000 --tx-out-datum-embed-value 1 --tx-out A:k+1000000 --tx-out-datum-embed-value 2 --tx-out A:k+1000000 --tx-out-datum-embed-value 3 --tx-out A:k+1000000 --tx-out-datum-embed-value 4 --tx-out A:k+1000000 --tx-out-datum-embed-value 5 --tx-out A:k+1000000 --tx-out-datum-embed-value 6 --tx-out A:k+1000000 --tx-out-datum-embed-value 7 --tx-out A:k+1000000 --tx-out-datum-embed-value 8 --tx-out A:k+1000000 --tx-out-datum-embed-value 9 --tx-out A:k+1000000 --tx-out-datum-embed-value 10 --tx-out A:k+1000000 --tx-out-datum-embed-value 11 --tx-out A:k+1000000 --tx-out-datum-embed-value 12 --tx-out A:k+1000000 --tx-out-datum-embed-value 13 --tx-out A:k+1000000 --tx-out-datum-embed-value 14 --tx-out A:k+1000000 --tx-out-datum-embed-value 15 --tx-out A:k+1000000 --tx-out-datum-embed-value 16 --tx-out A:k+1000000 --tx-out-datum-embed-value 17 --tx-out A:k+1000000 --tx-out-datum-embed-value 18 --tx-out A:k+1000000 --tx-out-datum-embed-value 19 --tx-out A:k+1000000 --tx-out-datum-embed-value 20 --tx-out A:k+1000000 --tx-out-datum-embed-value 21 --tx-out A:k+1000000 --tx-out-datum-embed-value 22 --tx-out A:k+1000000 --tx-out-datum-embed-value 23
+--tx-out A:k+1000000 --script-invalid --out-canonical-cbor
+--tx-out A:k+1000000+H:n1.61~3
+--tx-out A:k+1000000+3~H:n1.61
+--tx-out A:k+1000000+3~H:n1.61+-~2~H:n1.61
+--tx-out A:k+1000000+3~H:n1.61+-3~H:n1.61
+--tx-out A:k+1000000+3~H:n1.61+2~H:n1.62+-3~H:n1.61
+--tx-out A:k+1000000+0~H:n1.61
+--tx-out A:k+1000000+2~H:n1.61+-3~H:n1.61
+--tx-out A:k+1000000+-3~H:n1.61
+--tx-out A:k+1000000+-3~H:n1.61+5~H:n1.61
+--tx-out A:k+1000000+-400000
+--tx-out A:k+1000000+-~400000~lovelace+3~H:n1.61
+--tx-out A:k+1000000+-1000000
+--tx-out A:k+1000000+-1000001
+--tx-out A:k+-400000+1000000
+--tx-out A:k+-~400000+1000000
+--tx-out A:k+1000000+-~-2
+--tx-out A:k+1000000+--2
+--tx-out A:k+1000000-400000
+--tx-out A:k+1000000~-~400000
+--tx-out A:k+3~H:n1.61
+--tx-out A:k+1000000|t+|t-|t400000
+--tx-out A:k+1000000+-H:n1.61~3
+--tx-out A:k+18446744073709551615+1+-1
+--tx-out A:k~-400000+1000000
+--tx-out A:k~-~400000+1000000
+--tx-out A:k-400000+1000000
+--tx-out-return-collateral A:k+5+-2
+--tx-out-return-collateral A:k+5+-6
