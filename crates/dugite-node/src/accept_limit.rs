@@ -5,12 +5,16 @@
 //! the soft limit on, the accept is delayed. At the hard limit there is none until a
 //! connection has ended; new peers wait in the listen queue.
 //!
-//! A connection counts from the accept to its end (`UnnegotiatedState Inbound`,
-//! `InboundIdleState` and `InboundState`, `ConnectionManager/Core.hs` L259-269). While
-//! it is being closed it counts no more (`TerminatingState`).
+//! Which connections count does not depend on who opened them (`isInboundConn`,
+//! `ConnectionManager/Core.hs` L257-269). One counts while the peer runs a
+//! mini-protocol on it (`InboundState`, `DuplexState`), and while our governor does not
+//! have it (`UnnegotiatedState Inbound`, `InboundIdleState`). One that only we use does
+//! not (`OutboundUniState`, `OutboundDupState`), nor one that our governor has given up
+//! after the peer had been idle (`OutboundIdleState`), nor one that is being closed
+//! (`TerminatingState`).
 //!
-//! Not as there yet: a connection that we opened and the peer uses too counts there as
-//! well (`DuplexState`), and if that exceeds the limit, connections are pruned.
+//! Not as there yet: if a connection that starts to count exceeds the limit,
+//! connections are pruned there.
 //!
 //! dugite only: one address can hold no more than `MaxInboundPerIp` of the places.
 //! cardano-node has no such limit, and there one address can take them all.
@@ -29,7 +33,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::AcceptedConnectionsLimit;
 
-/// The inbound connections that are open.
+/// The connections that count as inbound.
 #[derive(Clone, Debug)]
 pub struct InboundConnections(Arc<Counts>);
 
@@ -40,11 +44,13 @@ struct Counts {
     by_holder: Mutex<HashMap<IpAddr, usize>>,
 }
 
-/// One inbound connection, counted until this is dropped.
+/// The place of one connection. It is free while the connection does not count, and
+/// once this is dropped.
 #[derive(Debug)]
 pub struct InboundSlot {
     inbound: InboundConnections,
     holder: IpAddr,
+    counts: bool,
 }
 
 /// What an operator does whose peers do not come with their own addresses.
@@ -113,12 +119,17 @@ impl Default for InboundConnections {
 impl InboundConnections {
     /// Count a connection from `ip` that has just been accepted.
     pub fn slot(&self, ip: IpAddr) -> InboundSlot {
-        let holder = limit_key(ip);
-        *self.0.by_holder.lock().entry(holder).or_default() += 1;
-        self.0.all.send_modify(|n| *n += 1);
+        let mut slot = self.free_slot(ip);
+        slot.set_counts(true);
+        slot
+    }
+
+    /// For a connection to `ip` that we have opened.
+    pub fn free_slot(&self, ip: IpAddr) -> InboundSlot {
         InboundSlot {
             inbound: self.clone(),
-            holder,
+            holder: limit_key(ip),
+            counts: false,
         }
     }
 
@@ -128,8 +139,13 @@ impl InboundConnections {
         by_holder.get(&limit_key(ip)).copied().unwrap_or(0)
     }
 
+    /// How many all addresses hold together. The same as [`Self::count`], unless places
+    /// are lost.
+    pub fn held_by_all(&self) -> usize {
+        self.0.by_holder.lock().values().sum()
+    }
+
     /// How many count now.
-    #[cfg(test)]
     pub fn count(&self) -> usize {
         *self.0.all.borrow()
     }
@@ -171,16 +187,32 @@ impl InboundConnections {
     }
 }
 
-impl Drop for InboundSlot {
-    fn drop(&mut self) {
-        let counts = &self.inbound.0;
-        if let Entry::Occupied(mut held) = counts.by_holder.lock().entry(self.holder) {
+impl InboundSlot {
+    /// Whether the connection counts from now on.
+    pub fn set_counts(&mut self, counts: bool) {
+        if self.counts == counts {
+            return;
+        }
+        self.counts = counts;
+        let places = &self.inbound.0;
+        if counts {
+            *places.by_holder.lock().entry(self.holder).or_default() += 1;
+            places.all.send_modify(|n| *n += 1);
+            return;
+        }
+        if let Entry::Occupied(mut held) = places.by_holder.lock().entry(self.holder) {
             *held.get_mut() -= 1;
             if *held.get() == 0 {
                 held.remove();
             }
         }
-        counts.all.send_modify(|n| *n -= 1);
+        places.all.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        self.set_counts(false);
     }
 }
 
@@ -236,6 +268,7 @@ mod tests {
             "the same address"
         );
         assert_eq!(inbound.held_by(ip("192.0.2.2")), 1);
+        assert_eq!((inbound.held_by_all(), inbound.count()), (3, 3));
         assert_eq!(inbound.held_by(ip("::ffff:192.0.2.3")), 0);
         slots.pop();
         assert_eq!(inbound.held_by(PEER), 1);

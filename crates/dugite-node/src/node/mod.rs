@@ -6444,6 +6444,7 @@ impl Node {
         let (inbound_accept_tx, mut inbound_accept_rx) = tokio::sync::mpsc::channel::<
             Result<(std::net::SocketAddr, PeerConnection, f64), (std::net::SocketAddr, String)>,
         >(32);
+        let inbound_connections = crate::accept_limit::InboundConnections::default();
 
         if self.config.diffusion_mode == crate::config::DiffusionMode::InitiatorAndResponder {
             let n2n_listen_addr = self.listen_addr;
@@ -6502,10 +6503,10 @@ impl Node {
             // Read at each accept: a SIGHUP changes the local roots.
             let pm_for_accept = self.peer_manager.clone();
 
-            // The global limit is on all inbound connections, from the accept to
-            // their end, and is applied before each accept (see `crate::accept_limit`).
+            // The global limit is on all connections that count as inbound (see
+            // `crate::accept_limit`), and is applied before and after each accept.
             let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
-            let n2n_inbound = crate::accept_limit::InboundConnections::default();
+            let n2n_inbound = inbound_connections.clone();
             // How many of them one address may hold; 0 is no limit.
             let n2n_max_per_ip = self.config.max_inbound_per_ip;
             // How many it may open in a minute; 0 is no limit.
@@ -6545,6 +6546,14 @@ impl Node {
                         } => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
+                                    // Others may have come to count while this waited for
+                                    // a connection: `includeInboundConnection`
+                                    // (`ConnectionManager/Core.hs` L796-803).
+                                    if n2n_inbound.count() >= n2n_limit.hard_limit as usize {
+                                        debug!(%peer_addr, "N2N inbound rejected: at the limit");
+                                        drop(stream);
+                                        continue;
+                                    }
                                     let ip = peer_addr.ip().to_canonical();
                                     // G1 (#547): per-IP sliding-window rate limit
                                     // (catches tight reconnect loops). 60-second window.
@@ -6792,6 +6801,7 @@ impl Node {
             Duration::try_from_secs_f64(self.config.protocol_idle_timeout)
                 .unwrap_or(Duration::ZERO),
         );
+        lifecycle.set_inbound_connections(inbound_connections);
         // Outbound connections share the listen address only when this node is
         // also a responder; an InitiatorOnly node has none to share.
         if let Some(local) = outbound_pairing_addr(self.config.diffusion_mode, self.listen_addr) {
@@ -8154,6 +8164,17 @@ impl Node {
             .as_ref()
             .map_or(0, |lc| lc.connection_count());
         apply_peer_metrics(&self.metrics, pm, active);
+        if let Some(lc) = &self.connection_lifecycle {
+            let [places, by_address, open] = lc.inbound_tally();
+            let metrics = &self.metrics;
+            for (gauge, n) in [
+                (&metrics.n2n_inbound_places, places),
+                (&metrics.n2n_inbound_places_by_address, by_address),
+                (&metrics.n2n_inbound_open, open),
+            ] {
+                gauge.store(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     // ─── apply_fetched_block() ──────────────────────────────────────────────

@@ -24,6 +24,7 @@ use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleMana
 use super::handshake_reply_tests::{frame, n2n_data, proposal, propose_to, MAGIC};
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
+use crate::accept_limit::InboundConnections;
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
 
 pub(super) const PING: [u8; 3] = [0x82, 0x00, 0x07];
@@ -147,7 +148,7 @@ fn a_silent_duplex_peer_frees_its_slot() {
 /// after it, is free again. A slot that is lost is never accepted into again.
 #[tokio::test]
 async fn a_connection_that_is_refused_or_dies_frees_its_slot() {
-    let inbound = crate::accept_limit::InboundConnections::default();
+    let inbound = InboundConnections::default();
 
     let (remote, peer, mut conn) = connection(true).await;
     conn.count_as_inbound(inbound.slot(peer.ip()));
@@ -581,6 +582,170 @@ async fn an_idle_connection_that_we_use_stays() {
         !stays(true, true, false).await,
         "our clients cannot run on an initiator-only connection"
     );
+}
+
+/// Wait until `n` connections count as inbound.
+async fn counted(inbound: &InboundConnections, n: usize, what: &str) {
+    let start = Instant::now();
+    while inbound.count() != n {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{what}: {} count, not {n}",
+            inbound.count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// `connectionStateToCounters` (ouroboros-network 2.1.1.0
+/// `ConnectionManager/Core.hs` L173-214), for a connection that we have opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_we_opened_counts_while_the_peer_uses_it_or_we_do_not() {
+    let (ours, _, mut remote) = connection(false).await;
+    let addr = ours.addr;
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    let inbound = InboundConnections::default();
+    lc.set_inbound_connections(inbound.clone());
+    lc.register_warm_connection(addr, ours, 1.0, &mut pm)
+        .await
+        .unwrap();
+    assert_eq!(inbound.count(), 0, "OutboundDupState");
+
+    let mut keepalive = remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    counted(&inbound, 1, "DuplexState").await;
+    assert_eq!(inbound.held_by(addr.ip()), 1);
+    assert_eq!(lc.inbound_tally(), [1; 3]);
+    keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+    counted(&inbound, 0, "OutboundDupState again").await;
+
+    ping(&mut keepalive).await;
+    counted(&inbound, 1, "DuplexState again").await;
+    lc.release_outbound(addr, &mut pm).await.unwrap();
+    assert_eq!(inbound.count(), 1, "InboundState");
+    keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+    while lc.responders(&addr).0 != 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(inbound.count(), 1, "InboundIdleState");
+    lc.promote_to_hot(addr, &mut pm).await.unwrap();
+    assert_eq!(inbound.count(), 0, "OutboundDupState, taken back");
+
+    ping(&mut keepalive).await;
+    counted(&inbound, 1, "DuplexState at last").await;
+    lc.demote_to_cold(addr, &mut pm).await.unwrap();
+    assert_eq!(lc.inbound_tally(), [0; 3], "TerminatingState");
+    assert_eq!(inbound.held_by(addr.ip()), 0);
+}
+
+/// As above, for one that the peer has opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_the_peer_opened_does_not_count_while_only_we_use_it() {
+    let (mut remote, peer, mut conn) = connection(false).await;
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    let inbound = InboundConnections::default();
+    lc.set_inbound_connections(inbound.clone());
+    let slot = inbound.slot(peer.ip());
+    assert_eq!(inbound.count(), 1, "UnnegotiatedState Inbound");
+    conn.count_as_inbound(slot);
+    lc.register_inbound_connection(peer, conn, 1.0, &mut pm)
+        .await
+        .unwrap();
+    assert_eq!(lc.inbound_tally(), [1; 3], "InboundIdleState");
+    lc.promote_to_hot(peer, &mut pm).await.unwrap();
+    assert_eq!(lc.inbound_tally(), [0; 3], "OutboundDupState");
+    let mut keepalive = remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    counted(&inbound, 1, "DuplexState").await;
+    drop(lc);
+    assert_eq!(inbound.count(), 0, "dropped");
+}
+
+/// `OutboundIdleState`: given up by us when the peer had been idle for the idle timeout.
+/// Before that it is `InboundIdleState`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_given_up_while_the_peer_was_idle_counts_once_the_peer_uses_it() {
+    let (mut remote, peer, mut conn) = connection(false).await;
+    let inbound = InboundConnections::default();
+    conn.count_as_inbound(inbound.slot(peer.ip()));
+    conn.start_server_protocols(
+        parked(),
+        parked(),
+        parked(),
+        keepalive_server_task(peer),
+        parked(),
+    )
+    .unwrap();
+    conn.take_into_use();
+    assert_eq!(inbound.count(), 0, "OutboundDupState");
+    conn.release_from_use(Duration::from_secs(600));
+    assert_eq!(inbound.count(), 1, "InboundIdleState");
+
+    conn.take_into_use();
+    let idle = Duration::from_millis(50);
+    tokio::time::sleep(idle).await;
+    conn.release_from_use(idle);
+    assert_eq!(inbound.count(), 0, "OutboundIdleState");
+    assert_eq!(inbound.held_by(peer.ip()), 0);
+
+    let mut keepalive = remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    counted(&inbound, 1, "InboundState").await;
+    keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+    while conn.is_used_by_peer() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(inbound.count(), 1, "InboundIdleState again");
+}
+
+/// The server has decided to accept when a connection of ours comes to count. The one
+/// it then accepts would be over the limit, and is closed
+/// (`includeInboundConnectionImpl`, L796-803).
+#[test]
+fn a_connection_accepted_over_the_limit_is_closed() {
+    super::empty_topology_tests::with_hang_guard("accepted_over_limit", || async {
+        let one = |config: &mut NodeConfig| {
+            config.accepted_connections_limit = Some(AcceptedConnectionsLimit {
+                hard_limit: 1,
+                soft_limit: 1,
+                delay: 0.0,
+            });
+        };
+        let (mut h, node) = super::handshake_reply_tests::node_without_peers(one).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let topology = format!(
+            r#"{{ "localRoots": [ {{
+                "accessPoints": [ {{ "address": "127.0.0.1", "port": {port} }} ],
+                "advertise": false, "trustable": false, "valency": 1
+            }} ], "publicRoots": [] }}"#
+        );
+        std::fs::write(&h.node.topology_path, topology).unwrap();
+        h.node.topology = crate::topology::Topology::load(&h.node.topology_path).unwrap();
+        let peer = async {
+            let (stream, from) = listener.accept().await.unwrap();
+            let conn = PeerConnection::accept(stream, from, node.magic, false, false);
+            let mut dialled = conn.await.unwrap();
+            let mut keepalive = dialled.keepalive_client_channel.take().unwrap();
+            ping(&mut keepalive).await;
+
+            let mut stream = tokio::net::TcpStream::connect(node.n2n).await.unwrap();
+            let time = Duration::from_secs(2);
+            let open = super::handshake_reply_tests::open_after(&mut stream, time).await;
+            assert!(!open, "accepted over the limit");
+
+            // It counts no more once it is gone.
+            dialled.shutdown().await;
+            connect(node.n2n, node.magic, true).await;
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = peer => {}
+        }
+    });
 }
 
 /// A connection we dialled stays open for as long as the peer answers our

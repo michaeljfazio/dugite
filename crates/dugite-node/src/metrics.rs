@@ -651,6 +651,10 @@ pub struct NodeMetrics {
     pub n2n_connections_refused_total: AtomicU64,
     pub n2c_connections_total: AtomicU64,
     pub n2n_connections_active: AtomicU64,
+    /// `ConnectionLifecycleManager::inbound_tally`.
+    pub n2n_inbound_places: AtomicU64,
+    pub n2n_inbound_places_by_address: AtomicU64,
+    pub n2n_inbound_open: AtomicU64,
     pub n2c_connections_active: AtomicU64,
     // N2C LocalTxSubmission counters (from dugite-cli submit-tx)
     pub n2c_txs_submitted: AtomicU64,
@@ -1034,6 +1038,9 @@ impl NodeMetrics {
             n2n_connections_refused_total: AtomicU64::new(0),
             n2c_connections_total: AtomicU64::new(0),
             n2n_connections_active: AtomicU64::new(0),
+            n2n_inbound_places: AtomicU64::new(0),
+            n2n_inbound_places_by_address: AtomicU64::new(0),
+            n2n_inbound_open: AtomicU64::new(0),
             n2c_connections_active: AtomicU64::new(0),
             n2c_txs_submitted: AtomicU64::new(0),
             n2c_txs_accepted: AtomicU64::new(0),
@@ -2500,6 +2507,21 @@ impl NodeMetrics {
                 "dugite_n2n_connections_active",
                 "Currently active N2N connections",
                 &self.n2n_connections_active,
+            ),
+            (
+                "dugite_n2n_inbound_places",
+                "Connections counted against AcceptedConnectionsLimit",
+                &self.n2n_inbound_places,
+            ),
+            (
+                "dugite_n2n_inbound_places_by_address",
+                "The same, as the sum over the addresses of MaxInboundPerIp",
+                &self.n2n_inbound_places_by_address,
+            ),
+            (
+                "dugite_n2n_inbound_open",
+                "The same, counted from the registered connections",
+                &self.n2n_inbound_open,
             ),
             (
                 "dugite_n2c_connections_active",

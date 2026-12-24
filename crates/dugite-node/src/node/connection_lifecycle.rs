@@ -762,6 +762,7 @@ use super::peer_connection::{
 use super::plausible_candidate::{is_plausible, LastVerdict};
 use super::serve::ChainDBBlockProvider;
 use super::sync::ChainSyncClientResult;
+use crate::accept_limit::InboundConnections;
 use crate::metrics::NodeMetrics;
 
 // ─── Shared State Types ─────────────────────────────────────────────────────
@@ -1742,6 +1743,9 @@ pub struct ConnectionLifecycleManager {
     /// matching Haskell ouroboros-network's `configureOutboundSocket`.
     local_listen_addr: Option<SocketAddr>,
 
+    /// The connections that count as inbound. The server counts those it accepts.
+    inbound: InboundConnections,
+
     /// See [`Self::set_idle_timeout`].
     idle_timeout: Duration,
 
@@ -1926,6 +1930,7 @@ impl ConnectionLifecycleManager {
             rollback_announcement_tx,
             peer_manager_for_servers,
             local_listen_addr: None,
+            inbound: InboundConnections::default(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             closing: HashMap::new(),
             time_wait: DEFAULT_TIME_WAIT,
@@ -1962,6 +1967,11 @@ impl ConnectionLifecycleManager {
     /// duplex-paired source-port binding. Call once after construction.
     pub fn set_local_listen_addr(&mut self, addr: SocketAddr) {
         self.local_listen_addr = Some(addr);
+    }
+
+    /// Count the connections that we open with those that the server accepts.
+    pub fn set_inbound_connections(&mut self, inbound: InboundConnections) {
+        self.inbound = inbound;
     }
 
     /// How long a connection may go unused before
@@ -2600,6 +2610,7 @@ impl ConnectionLifecycleManager {
         }
 
         self.demote_to_warm(addr, peer_manager).await?;
+        let idle_timeout = self.idle_timeout;
         let mut left = self
             .connections
             .iter_mut()
@@ -2615,7 +2626,7 @@ impl ConnectionLifecycleManager {
             if conn.has_hot_protocols() {
                 stopping = true;
             } else {
-                conn.release_from_use();
+                conn.release_from_use(idle_timeout);
             }
         }
         if !stopping {
@@ -3209,6 +3220,18 @@ impl ConnectionLifecycleManager {
     /// A duplex peer with both an outbound and an inbound counts as 2.
     pub fn connection_count(&self) -> usize {
         self.connections.len()
+    }
+
+    /// The connections that count as inbound, found in three ways: by the places taken,
+    /// by the places of each address, and by the open connections themselves. The first
+    /// two are equal. The last one leaves out those that are not registered yet.
+    pub fn inbound_tally(&self) -> [usize; 3] {
+        let open = self.connections.values();
+        [
+            self.inbound.count(),
+            self.inbound.held_by_all(),
+            open.filter(|c| c.counts_as_inbound()).count(),
+        ]
     }
 
     /// Check if any connection (inbound or outbound) exists for the given remote.
@@ -5300,6 +5323,7 @@ impl ConnectionLifecycleManager {
         addr: SocketAddr,
         conn: &mut PeerConnection,
     ) -> Result<(), PeerConnectionError> {
+        conn.count_if_used_by_peer(&self.inbound);
         // Defensive check: all connections should have server channels now.
         // Previously InitiatorOnly connections skipped server channels, but
         // that prevented BPs from serving blocks to relays.
