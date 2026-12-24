@@ -6,7 +6,8 @@
 //! - One put together here, for what the small chain does not have: 400 UTxOs of preview with
 //!   native tokens, datums and reference scripts, and the `NewEpochState` that cardano-node
 //!   11.2.2 gave as its reply to `query ledger-state` (`README-cardano-node-11.2.2.md`). The two
-//!   belong to different chains. The UTxOs are the start of a tables file whose node still wrote
+//!   belong to different chains, so the stake in the state is replaced with that of the UTxOs:
+//!   the import compares them. The UTxOs are the start of a tables file whose node still wrote
 //!   the output index little-endian (`preview_tvar_head_64k.bin`); it is turned to big-endian, as
 //!   codec version 1 has it. The bytes around them are written as ouroboros-consensus 5.5.0.0
 //!   does it (88ae3dbc203891130b77247d9efd0f5606da1533), with a made-up tip, nonces and
@@ -145,7 +146,8 @@ fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>, starts: &EraStart
         e.array(1).unwrap().array(3).unwrap();
         e.u64(TIP_SLOT).unwrap().u64(TIP_BLOCK).unwrap();
         e.bytes(&TIP_HASH).unwrap();
-        e.writer_mut().extend_from_slice(new_epoch_state);
+        e.writer_mut()
+            .extend_from_slice(&with_the_stake_of_the_tables(new_epoch_state));
         e.u8(0).unwrap(); // shelleyAfterVoting
     });
     // `encodeHeaderState`, `HeaderValidation.hs` L728-740. The tip names its era.
@@ -170,6 +172,40 @@ fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>, starts: &EraStart
     out
 }
 
+/// `new_epoch_state` with the stake of the outputs in [`tables_file`] as `utxosInstantStake`.
+fn with_the_stake_of_the_tables(new_epoch_state: &[u8]) -> Vec<u8> {
+    use dugite_serialization::mempack::{TvarIterator, TxIxEndianness};
+    let mut stake = std::collections::BTreeMap::new();
+    let tables = tables_file().0;
+    for entry in TvarIterator::new_with_endianness(&tables, TxIxEndianness::Big).unwrap() {
+        let output = entry.unwrap().1;
+        // As in `assert_state_with_the_stake_of_the_tables`: scripts first.
+        if output.address[0] >> 4 < 4 {
+            let is_script = output.address[0] & 0x20 != 0;
+            let key = (!is_script, output.address[29..57].to_vec());
+            *stake.entry(key).or_insert(0) += output.coin;
+        }
+    }
+    let entries: Vec<Vec<u8>> = stake
+        .into_iter()
+        .map(|((is_key, hash), coin): ((bool, Vec<u8>), u64)| {
+            let mut entry = Vec::new();
+            let mut e = Encoder::new(&mut entry);
+            e.array(2).unwrap().u8(u8::from(!is_key)).unwrap();
+            e.bytes(&hash).unwrap().u64(coin).unwrap();
+            entry
+        })
+        .collect();
+    let old = at(new_epoch_state, &[3, 1, 1, 4]);
+    let start = old.as_ptr() as usize - new_epoch_state.as_ptr() as usize;
+    [
+        &new_epoch_state[..start],
+        &collection(5, &entries),
+        &new_epoch_state[start + old.len()..],
+    ]
+    .concat()
+}
+
 /// The `tables` file, and the number of its entries: `array(1)` with one indefinite map
 /// (`LedgerDB/V2/InMemory.hs` L426-434).
 fn tables_file() -> (Vec<u8>, usize) {
@@ -178,16 +214,43 @@ fn tables_file() -> (Vec<u8>, usize) {
 
 /// [`tables_file`] with every output `copies` times, of other transactions.
 pub(super) fn tables_file_with(copies: u8) -> (Vec<u8>, usize) {
+    tables_of(None, copies, |_| true)
+}
+
+/// The entries of `real`, a tables file of cardano-node, and `copies` times those outputs of
+/// [`tables_file`] whose address has no stake part: the stake is that of `real`.
+pub(super) fn tables_with_the_stake_of(real: &[u8], copies: u8) -> (Vec<u8>, usize) {
+    // `TxOutCompact*` and those with a datum or script begin with their tag, the length of the
+    // address and its header; 6 and 7 are the enterprise addresses. The other tags are for
+    // outputs with a stake credential.
+    tables_of(Some(real), copies, |output| {
+        matches!(output[0], 0 | 1 | 4 | 5) && matches!(output[2] >> 4, 6 | 7)
+    })
+}
+
+fn tables_of(real: Option<&[u8]>, copies: u8, take: fn(&[u8]) -> bool) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
     let mut e = Encoder::new(&mut out);
     e.array(1).unwrap().begin_map().unwrap();
     let mut entries = 0;
+    if let Some(real) = real {
+        let mut d = Decoder::new(real);
+        assert_eq!(d.array().unwrap(), Some(1));
+        for _ in 0..d.map().unwrap().expect("a map with its length") {
+            e.bytes(d.bytes().unwrap()).unwrap();
+            e.bytes(d.bytes().unwrap()).unwrap();
+            entries += 1;
+        }
+    }
     for copy in 0..copies {
         let mut d = Decoder::new(PREVIEW_TABLES_HEAD);
         assert_eq!(d.array().unwrap(), Some(1));
         assert_eq!(d.map().unwrap(), None);
         // The recording stops inside an entry.
         while let (Ok(key), Ok(output)) = (d.bytes(), d.bytes()) {
+            if !take(output) {
+                continue;
+            }
             let mut key = key.to_vec();
             key[31] ^= copy;
             key[32..].reverse();

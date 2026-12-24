@@ -48,6 +48,7 @@ pub use apply::{
 };
 
 // Re-export governance free functions and types for use by tests
+pub use epoch::StakeOfOutputs;
 pub use genesis_config::{GenesisConfig, ShelleyGenesisTerms};
 #[cfg(test)]
 pub(crate) use governance::{

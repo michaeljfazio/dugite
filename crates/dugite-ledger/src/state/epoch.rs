@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 ///
 /// It holds only non-zero stake, so an output of 0 lovelace makes no entry.
 /// Registration lives in the accounts map, not here.
-pub(super) struct StakeOfOutputs {
+pub struct StakeOfOutputs {
     pub(super) credentials: HashMap<Hash32, Lovelace>,
     pub(super) pointers: HashMap<dugite_primitives::credentials::Pointer, u64>,
     /// From Conway on, pointer addresses carry no stake.
@@ -24,7 +24,7 @@ pub(super) struct StakeOfOutputs {
 
 impl StakeOfOutputs {
     /// For the outputs of `ledger`, by the rules of the era it is in.
-    pub(super) fn new(ledger: &LedgerState) -> Self {
+    pub fn new(ledger: &LedgerState) -> Self {
         StakeOfOutputs {
             // The present number of credentials, to rehash as little as possible.
             credentials: HashMap::with_capacity(ledger.certs.stake_distribution.stake_map.len()),
@@ -33,7 +33,7 @@ impl StakeOfOutputs {
         }
     }
 
-    pub(super) fn add(&mut self, output: &dugite_primitives::transaction::TransactionOutput) {
+    pub fn add(&mut self, output: &dugite_primitives::transaction::TransactionOutput) {
         use super::StakeRouting;
         let coin = output.value.coin.0;
         if coin == 0 {
@@ -46,6 +46,23 @@ impl StakeOfOutputs {
             StakeRouting::Pointer(pointer) => *self.pointers.entry(pointer).or_insert(0) += coin,
             StakeRouting::None => {}
         }
+    }
+
+    /// The number of credentials with stake.
+    pub fn credential_count(&self) -> usize {
+        self.credentials.len()
+    }
+
+    /// How the stake `ledger` holds differs from this one, in words; `None` where it does not.
+    pub fn other_than_in(&self, ledger: &LedgerState) -> Option<String> {
+        let difference = self.difference_from(ledger)?;
+        Some(format!(
+            "{} credentials and {} pointers differ, by {} lovelace in all; the largest: {}",
+            difference.credentials,
+            difference.pointers,
+            difference.lovelace,
+            difference.examples()
+        ))
     }
 
     /// Where the stake `ledger` holds is not this one, if anywhere. No entry and an entry
