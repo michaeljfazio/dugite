@@ -2351,6 +2351,63 @@ mod tests {
         assert_eq!(hex::encode(bytes), expected);
     }
 
+    /// A spending input that is not in the UTxO hides no missing signature: the witness check
+    /// runs over the inputs that exist, and a missing one demands none
+    /// (`getShelleyWitsVKeyNeededNoGov`, cardano-ledger 8af7a3a915 `Shelley/UTxO.hs:217-227`,
+    /// `Nothing -> ans`). The refusal lists `BadInputsUTxO`, then `MissingVKeyWitnessesUTXOW`,
+    /// and nothing else.
+    ///
+    /// Expected bytes are derived from the encoder rules, not captured from a Haskell node.
+    #[test]
+    fn an_unsigned_input_is_reported_beside_a_missing_one() {
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        let txin = |b: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([b; 32]),
+            index: 0,
+        };
+        let output = |lovelace| TransactionOutput {
+            address: dugite_primitives::address::Address::Enterprise(
+                dugite_primitives::address::EnterpriseAddress {
+                    network: dugite_primitives::network::NetworkId::Testnet,
+                    payment: dugite_primitives::credentials::Credential::VerificationKey(
+                        Hash28::from_bytes([0x11; 28]),
+                    ),
+                },
+            ),
+            value: dugite_primitives::value::Value::lovelace(lovelace),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+        utxo.insert(txin(0x01), output(10_000_000));
+        // Balanced over the input that exists, and signed by nobody.
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody {
+            inputs: vec![txin(0x01), txin(0x66)],
+            outputs: vec![output(9_800_000)],
+            fee: dugite_primitives::value::Lovelace(200_000),
+            ..Default::default()
+        });
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+
+        let errors =
+            dugite_ledger::validation::validate_transaction(&tx, &utxo, &params, 100, 300, None)
+                .expect_err("one input is missing, the other is not signed for");
+        let rejection = rejection_from_validation_errors(errors, &tx, &utxo, 10);
+        let bytes = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+            &rejection, 6,
+        );
+        // [[6, [[1, [0, [1, {0x66..#0}]]], [1, [2, {0x11..}]]]]]
+        let expected = format!(
+            "81820682820182008201d9010281825820{}0082018202d9010281581c{}",
+            "66".repeat(32),
+            "11".repeat(28),
+        );
+        assert_eq!(hex::encode(bytes), expected, "{rejection:?}");
+    }
+
     /// The rejection carries the tx's whole validity interval, whichever bound was violated, and
     /// is one failure also when an empty interval violates both (cardano-ledger 8af7a3a915,
     /// `Allegra/Rules/Utxo.hs` L242-244).
