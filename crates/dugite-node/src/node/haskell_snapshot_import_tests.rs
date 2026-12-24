@@ -102,39 +102,44 @@ const NO_PERAS: [u8; 6] = [0x82, 0x83, 0x01, 0x80, 0x80, 0x80];
 type Cbor<'a> = Encoder<&'a mut Vec<u8>>;
 
 /// `encodeTelescope` (`HardFork/Combinator/Serialisation/Common.hs` L375-395) in Conway.
-/// Every era starts at the genesis of a devnet, so all bounds are zero. A bound has the Peras
-/// round as fourth element (`HardFork/History/Summary.hs` L573-581).
-fn telescope(e: &mut Cbor, current: impl FnOnce(&mut Cbor)) {
-    let bound = |e: &mut Cbor| {
-        e.array(4).unwrap();
-        for _ in 0..4 {
-            e.u8(0).unwrap();
-        }
+/// `starts` has the first epoch of every era, with 200 slots of 1 s per epoch. A bound is the
+/// time in picoseconds, the slot, the epoch and the Peras round
+/// (`HardFork/History/Summary.hs` L573-581).
+fn telescope(e: &mut Cbor, starts: &EraStarts, current: impl FnOnce(&mut Cbor)) {
+    let bound = |e: &mut Cbor, epoch: u64| {
+        let slot = epoch * 200;
+        e.array(4).unwrap().u64(slot * 1_000_000_000_000).unwrap();
+        e.u64(slot).unwrap().u64(epoch).unwrap().u8(0).unwrap();
     };
     e.array(CONWAY + 1).unwrap();
-    for _past_era in 0..CONWAY {
+    for past_era in starts.windows(2) {
         e.array(2).unwrap();
-        bound(e);
-        bound(e);
+        bound(e, past_era[0]);
+        bound(e, past_era[1]);
     }
     e.array(2).unwrap();
-    bound(e);
+    bound(e, starts[CONWAY as usize]);
     current(e);
 }
+
+/// The first epochs of the eras from Byron to Conway.
+type EraStarts = [u64; CONWAY as usize + 1];
+/// Every era of a devnet starts at its genesis.
+const AT_GENESIS: EraStarts = [0; CONWAY as usize + 1];
 
 /// The `state` file. `peras` is the encoded third element, which cardano-node 11.1 does not
 /// write (`encodeExtLedgerState`, `Ledger/Extended.hs` L411-438).
 fn state_file(peras: Option<&[u8]>) -> Vec<u8> {
-    state_file_of(NEW_EPOCH_STATE, peras)
+    state_file_of(NEW_EPOCH_STATE, peras, &AT_GENESIS)
 }
 
-fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>) -> Vec<u8> {
+fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>, starts: &EraStarts) -> Vec<u8> {
     let mut out = Vec::new();
     let mut e = Encoder::new(&mut out);
     e.array(2).unwrap().u8(1).unwrap(); // snapshotEncodingVersion1
     e.array(if peras.is_some() { 3 } else { 2 }).unwrap();
     // `encodeShelleyLedgerState`, `Shelley/Ledger/Ledger.hs` L829-845.
-    telescope(&mut e, |e| {
+    telescope(&mut e, starts, |e| {
         e.array(2).unwrap().u8(2).unwrap();
         e.array(3).unwrap();
         e.array(1).unwrap().array(3).unwrap();
@@ -149,7 +154,7 @@ fn state_file_of(new_epoch_state: &[u8], peras: Option<&[u8]>) -> Vec<u8> {
     e.array(3).unwrap().u64(TIP_SLOT).unwrap();
     e.bytes(&TIP_HASH).unwrap().u64(TIP_BLOCK).unwrap();
     // `PraosState`, `Protocol/Praos.hs` L298-321.
-    telescope(&mut e, |e| {
+    telescope(&mut e, starts, |e| {
         e.array(2).unwrap().u8(0).unwrap();
         e.array(8).unwrap();
         e.array(2).unwrap().u8(1).unwrap().u64(TIP_SLOT).unwrap();
@@ -211,6 +216,37 @@ fn import_with(
     dir: &Path,
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> anyhow::Result<LedgerState> {
+    let (genesis, params, config) = configuration(triggers);
+    let native = dir.join("ledger-snapshot.bin");
+    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
+    let mut ledger = LedgerState::load_snapshot(&native)?;
+    Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
+    Ok(ledger)
+}
+
+/// `ledger` after a restart of the node: saved, and loaded as the node does when it starts.
+fn restarted(
+    mut ledger: LedgerState,
+    triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> LedgerState {
+    // The node clears it after every block.
+    ledger.pending_era_transition = None;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger-snapshot.bin");
+    ledger.save_snapshot(&path).unwrap();
+    let mut ledger = LedgerState::load_snapshot(&path).unwrap();
+    let (genesis, _, config) = configuration(triggers);
+    Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
+    ledger
+}
+
+fn configuration(
+    triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> (
+    ShelleyGenesis,
+    ProtocolParameters,
+    dugite_ledger::state::GenesisConfig,
+) {
     let genesis: ShelleyGenesis = serde_json::from_slice(GENESIS).unwrap();
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
@@ -224,11 +260,7 @@ fn import_with(
         triggers,
     )
     .unwrap();
-    let native = dir.join("ledger-snapshot.bin");
-    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
-    let mut ledger = LedgerState::load_snapshot(&native)?;
-    Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
-    Ok(ledger)
+    (genesis, params, config)
 }
 
 /// The state names its epoch. A configuration that puts its tip in another one has the start
@@ -737,7 +769,11 @@ async fn a_state_with_any_number_of_votes_and_members_is_imported_whole() {
     for n in [23, 24, 300] {
         let state = new_epoch_state_with(n, |i| i);
         let dir = tempfile::tempdir().unwrap();
-        write_snapshot(dir.path(), &state_file_of(&state, Some(&NO_PERAS)), &tables);
+        write_snapshot(
+            dir.path(),
+            &state_file_of(&state, Some(&NO_PERAS), &AT_GENESIS),
+            &tables,
+        );
         let reply = ask(import(dir.path()).unwrap(), DEBUG_NEW_EPOCH_STATE).await;
         let ledger = import(dir.path()).unwrap();
         assert_state_with_the_stake_of_the_tables(ledger, &reply, &state);
@@ -751,7 +787,11 @@ fn a_state_with_a_repeated_voter_is_refused() {
     for n in [23, 24] {
         let state = new_epoch_state_with(n, |i| i.min(n - 2));
         let dir = tempfile::tempdir().unwrap();
-        write_snapshot(dir.path(), &state_file_of(&state, Some(&NO_PERAS)), &tables);
+        write_snapshot(
+            dir.path(),
+            &state_file_of(&state, Some(&NO_PERAS), &AT_GENESIS),
+            &tables,
+        );
         let error = format!("{:#}", import(dir.path()).err().unwrap());
         assert!(error.contains("different keys"), "{n}: {error}");
     }
@@ -857,6 +897,78 @@ fn the_imported_outputs_are_the_ones_on_the_chain() {
         blake2b_224(&[&[2], script.as_slice()].concat()).to_hex(),
         "001aeb79eb9f59f6a4f6cb4bb2b97899da3db1669bd4df30d1c82c91"
     );
+}
+
+/// An import knows the hard forks its chain took before: Babbage in epoch 1 and Conway in
+/// epoch 2, with Alonzo at the genesis by the configuration. It answers for every epoch as a
+/// node that applied the chain's blocks does, also after a restart.
+#[test]
+fn an_import_knows_the_hard_forks_before_it() {
+    use dugite_primitives::era::Era;
+    use dugite_primitives::time::EpochNo;
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_file_of(NEW_EPOCH_STATE, Some(&NO_PERAS), &[0, 0, 0, 0, 0, 1, 2]);
+    write_snapshot(dir.path(), &state, &tables_file().0);
+    let mut triggers = super::era_tag_tests::triggers_up_to(Era::Alonzo);
+    triggers.extend([(Era::Babbage, 1), (Era::Conway, 2)]);
+    let imported = import_with(dir.path(), triggers.clone()).unwrap();
+    let crossed = [(Era::Babbage, EpochNo(1)), (Era::Conway, EpochNo(2))];
+    assert_eq!(imported.era_starts, crossed);
+    let eras = [
+        (EpochNo(0), Era::Alonzo),
+        (EpochNo(1), Era::Babbage),
+        (EpochNo(2), Era::Conway),
+    ];
+    assert_eq!(imported.eras_of_own_epochs(), eras);
+    assert_eq!(restarted(imported, triggers).eras_of_own_epochs(), eras);
+}
+
+/// The first hard fork after an import, here into Dijkstra: the imported chain's epoch 5 is
+/// in Conway, and the chain's blocks from epoch 6 on are given the next era. After a restart
+/// in epoch 6 a peer's chain that leaves ours in epoch 5 with fewer than k blocks after the
+/// voting deadline is still held to Conway: the fork was not known at its intersection.
+#[test]
+fn the_first_hard_fork_after_an_import_is_judged_by_the_era_before_it() {
+    use dugite_ledger::state::header_state::{AfterVoting, HeaderViews};
+    use dugite_primitives::era::Era;
+    use dugite_primitives::time::EpochNo;
+    let triggers = || super::era_tag_tests::triggers_up_to(Era::Conway);
+    let mut ledger = import(real_snapshot(REAL[0]).path()).unwrap();
+    assert_eq!(ledger.epoch, EpochNo(5));
+    let mut d = Decoder::new(BLOCKS);
+    while d.position() < BLOCKS.len() {
+        let start = d.position();
+        d.skip().unwrap();
+        let mut block = dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap();
+        if block.slot().0 > 1210 {
+            break;
+        }
+        if block.slot().0 >= 1200 {
+            block.era = Era::Dijkstra;
+        }
+        ledger
+            .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+            .unwrap();
+    }
+    let ledger = restarted(ledger, triggers());
+    assert_eq!((ledger.epoch, ledger.era), (EpochNo(6), Era::Dijkstra));
+    assert_eq!(
+        ledger.eras_of_own_epochs(),
+        [(EpochNo(0), Era::Conway), (EpochNo(6), Era::Dijkstra)]
+    );
+
+    let mut views = HeaderViews::default();
+    views.update(&ledger, EpochNo(5));
+    let k = ledger.security_param;
+    for (blocks, due) in [(k - 1, Era::Conway), (k, Era::Dijkstra)] {
+        let votes = AfterVoting {
+            blocks,
+            uncounted: None,
+        };
+        let era = |epoch| views.era_from(EpochNo(5), votes, k, EpochNo(epoch));
+        assert_eq!(era(6), Ok(Some(due)), "{blocks} blocks");
+        assert_eq!(era(5), Ok(Some(Era::Conway)), "{blocks} blocks");
+    }
 }
 
 /// The bytes that are put around the recorded `NewEpochState` are the ones cardano-node 11.2.4

@@ -391,7 +391,8 @@ pub fn to_haskell_ledger_state(
         tip_hash,
         epoch: nes.epoch,
         era: IMP_ERA,
-        // A `NewEpochState` dump does not have it.
+        // A `NewEpochState` dump has neither.
+        era_starts: Vec::new(),
         blocks_after_voting: None,
         new_epoch_state: nes,
         praos_state: zero_praos(),

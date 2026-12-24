@@ -21,6 +21,9 @@
 //!
 //! And for version 51 -> 52 (`LedgerStateSnapshot.blocks_after_voting`, how many blocks the
 //! epoch has after its voting deadline).
+//!
+//! And for version 52 -> 53, whose layouts are the same: the era record of an imported ledger
+//! lacked the hard forks before the import.
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -239,6 +242,16 @@ fn a_version_50_snapshot_is_refused_and_quarantined() {
 fn a_version_51_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(51, v51_payload());
     assert!(load_as_current(&v51_payload()).is_err());
+}
+
+/// Version 52 has the current layout, so the version byte alone refuses it.
+#[test]
+fn a_version_52_snapshot_is_refused_and_quarantined() {
+    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let payload = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
+    refused_quarantined_and_replayed(52, payload.clone());
+    load_as_current(&payload).expect("nothing but the version byte refuses it");
 }
 
 /// Loads `payload` with the version byte forged to the current version.

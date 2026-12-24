@@ -950,7 +950,15 @@ async fn every_state_is_compared_or_counted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
-    let tip = h.bootstrap(Era::Conway, CONWAY.1).await;
+    // Late in its epoch, so that the forecast range from it, 3k/f = 90 slots, takes in the
+    // first blocks of the next.
+    let (from, to) = (EPOCH_LENGTH - 40, EPOCH_LENGTH - 20);
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, CONWAY.1, from, to, 1, Hash32::ZERO)
+        .await;
+    let tip = (slot, *h.deliver(&cbor).await.hash());
+    assert_eq!(h.ledger_tip_point().await, at(tip), "control: applied");
+    let range_end = tip.0 + 1 + 6 * K;
     // Stored, not applied: a sibling is left for the peer. The last one is in the
     // next epoch.
     let mut stored = None;
@@ -980,7 +988,10 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
         header_of(&sibling).slot.0 < EPOCH_LENGTH,
         "control: in the epoch before"
     );
-    // A node that starts: what it published before is gone.
+    // A node that starts from its snapshot at `tip`: what it published before is gone.
+    let loaded = super::header_wait_tests::restarted_ledger(&h).await;
+    assert_eq!(loaded.tip.point, at(tip), "control: before the boundary");
+    *h.node.ledger_state.write().await = loaded;
     let m = h.node.metrics.clone();
     h.node.header_shadow = std::sync::Arc::new(super::header_shadow::HeaderShadow::new(m.clone()));
     let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -994,6 +1005,52 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     let mut peer = session(&h, &at(tip));
     send(&mut peer, &sibling).await;
     assert_eq!(counted(&m), [("accepted", 1)]);
+
+    // Our tip is the first block of its epoch. Another first block on the same parent is
+    // judged too, up to the end of the forecast range from that parent.
+    let mut other = None;
+    for slot in block.slot().0 + 1..range_end {
+        let mut won = false;
+        let cbor = signed_block(&h, CONWAY, slot, 2, tip.1, |hd| won = wins(hd)).await;
+        if won {
+            other = Some((slot, conway_wire_header(&cbor)));
+            break;
+        }
+    }
+    let (slot, other) = other.expect("control: the pool wins a slot in the range");
+    let mut peer = session(&h, &at(tip));
+    let mut era_at = |slot| peer.standing(SlotNo(slot)).expect("placed").era;
+    assert_eq!(era_at(range_end - 1), Ok(Some(Era::Conway)));
+    assert_eq!(era_at(range_end), Err(Wait::ForecastRange));
+    let standing = peer.standing(SlotNo(slot)).expect("our chain places it");
+    assert_eq!(standing.era, Ok(Some(Era::Conway)));
+    assert_eq!(send(&mut peer, &other).await, Finding::Passed);
+    assert_eq!(counted(&m), [("accepted", 2)]);
+
+    // The same with a table that saw nothing of the way: only the ledger at its end, so
+    // without a view of the intersection's epoch.
+    let alone = |ledger: &dugite_ledger::LedgerState| {
+        let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new()));
+        shadow.publish(ledger);
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
+        peer.anchor(&at(tip));
+        peer
+    };
+    let mut peer = alone(&*h.node.ledger_state.read().await);
+    let standing = peer.standing(SlotNo(slot)).expect("our chain places it");
+    assert_eq!(standing.era, Ok(Some(Era::Conway)));
+    assert_eq!(send(&mut peer, &other).await, Finding::Passed);
+
+    // A snapshot of this very tip has no state of the block before it. No start leaves a
+    // ledger so while a peer may leave our chain there: it begins with a snapshot k blocks
+    // deep, or on the immutable chain, which no peer may leave.
+    let loaded = super::header_wait_tests::restarted_ledger(&h).await;
+    let mut peer = alone(&loaded);
+    assert!(matches!(
+        peer.standing(SlotNo(slot)),
+        Err(super::header_shadow::Unplaced::NoState)
+    ));
 }
 
 /// The header a rollback is judged by is the oldest one it takes away.

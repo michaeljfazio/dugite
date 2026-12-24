@@ -1177,6 +1177,29 @@ fn decode_state_file_preprod_haskell_snapshot_regression_504() {
     );
 }
 
+/// The first epoch of every era in a `state` file that cardano-node wrote on a public
+/// network, against the network's history: the epochs in which the protocol versions 2, 3, 4,
+/// 5, 7 and 9 came into force (Koios, `epoch_params`, read on 2026-12-24). On preview the
+/// chain starts in Alonzo.
+#[test]
+#[ignore = "needs a state file: DUGITE_HASKELL_STATE_FILE, and its network in DUGITE_HASKELL_STATE_NETWORK"]
+fn a_real_state_file_gives_the_first_epochs_of_its_network() {
+    let var = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let network = var("DUGITE_HASKELL_STATE_NETWORK");
+    let known = match network.as_str() {
+        "mainnet" => [208, 236, 251, 290, 365, 507],
+        "preprod" => [4, 5, 6, 7, 12, 163],
+        "preview" => [0, 0, 0, 0, 3, 646],
+        other => panic!("{other:?} is not mainnet, preprod or preview"),
+    };
+    let data = std::fs::read(var("DUGITE_HASKELL_STATE_FILE")).expect("the state file");
+    let state = decode_state_file(&data).expect("it decodes");
+    use dugite_primitives::era::Era::*;
+    let eras = [Shelley, Allegra, Mary, Alonzo, Babbage, Conway];
+    let known: Vec<_> = eras.into_iter().zip(known.map(EpochNo)).collect();
+    assert_eq!(state.era_starts, known);
+}
+
 // ── NonMyopic (#1067) ──────────────────────────────────────────────────────────
 
 /// The same cardano-node 11.0.1 capture the encoder fixture pins, decoded from
@@ -1923,12 +1946,20 @@ fn drep_pulsing_state_decodes_a_real_cardano_node_11_2_2_state() {
 /// A `state` file around the two captures in the tree, a whole `NewEpochState` and a
 /// whole `PraosState`, with `after_voting` as its `ShelleyTransition`.
 fn state_file_with(after_voting: &[u8]) -> Vec<u8> {
+    state_file_of(after_voting, [&[0x84, 0, 0, 0, 0]; 7])
+}
+
+/// The same, with the start bounds of the eras from Byron to Conway.
+fn state_file_of(after_voting: &[u8], starts: [&[u8]; 7]) -> Vec<u8> {
     let telescope = |current: &[u8]| {
-        let mut out = vec![0x87]; // Byron to Conway
-        for _ in 0..6 {
-            out.extend([0x82, 0x80, 0x80]); // [start_bound, end_bound]
+        let mut out = vec![0x87];
+        for start in &starts[..6] {
+            out.push(0x82); // [start_bound, end_bound]
+            out.extend(*start);
+            out.push(0x80); // not read
         }
-        out.extend([0x82, 0x80]); // [start_bound, current state]
+        out.push(0x82); // [start_bound, current state]
+        out.extend(starts[6]);
         out.extend(current);
         out
     };
@@ -2014,7 +2045,61 @@ fn the_conway_golden_of_ouroboros_consensus_decodes() {
         state.tip_hash.to_hex(),
         "03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314"
     );
-    assert_eq!(state.era, dugite_primitives::era::Era::Conway);
+    use dugite_primitives::era::Era::*;
+    assert_eq!(state.era, Conway);
+    let starts = [
+        (Shelley, 10),
+        (Allegra, 20),
+        (Mary, 30),
+        (Alonzo, 40),
+        (Babbage, 50),
+        (Conway, 60),
+    ];
+    assert_eq!(
+        state.era_starts,
+        starts.map(|(era, epoch)| (era, EpochNo(epoch)))
+    );
+}
+
+/// A bound has three or four parts, its time can be a bignum, and several eras can start in
+/// one epoch. An era that starts before its predecessor is refused, and so is a bound of
+/// another shape: a wrong era of an epoch would make us refuse honest headers.
+#[test]
+fn a_state_file_gives_the_first_epoch_of_every_era() {
+    let genesis: &[u8] = &[0x84, 0, 0, 0, 0];
+    let three: &[u8] = &[0x83, 0, 0x18, 100, 2];
+    let bignum: &[u8] = &[
+        0x84, 0xc2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x19, 1, 0, 0x18, 0x20, 9,
+    ];
+    let file = |alonzo, babbage, conway| {
+        state_file_of(
+            &[0],
+            [genesis, genesis, genesis, genesis, alonzo, babbage, conway],
+        )
+    };
+    let epochs = |data: &[u8]| {
+        let starts = decode_state_file(data).map(|state| state.era_starts);
+        starts.map(|s| s.iter().map(|(_, epoch)| epoch.0).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        epochs(&file(three, three, bignum)).unwrap(),
+        [0, 0, 0, 2, 2, 32]
+    );
+    assert_eq!(epochs(&file(genesis, genesis, genesis)).unwrap(), [0; 6]);
+
+    let error = epochs(&file(three, bignum, three)).unwrap_err().to_string();
+    assert!(error.contains("not in ascending order"), "{error}");
+    for bad in [
+        &[0x80][..],
+        &[0x82, 0, 0],
+        &[0x85, 0, 0, 0, 0, 0],
+        &[0x83, 0, 0, 0x20], // epoch -1
+        &[0x83, 0, 0, 0xf6],
+        &[0xf6],
+    ] {
+        assert!(epochs(&file(genesis, bad, bignum)).is_err(), "{bad:02x?}");
+        assert!(epochs(&file(genesis, genesis, bad)).is_err(), "{bad:02x?}");
+    }
 }
 
 /// Any other era, older or newer, is refused by its name.

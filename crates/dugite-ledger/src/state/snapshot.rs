@@ -819,7 +819,14 @@ impl LedgerState {
     //     it. Not backfillable: an older snapshot has the count nowhere, and a 0 in
     //     its place would refuse the first block of that fork. The ledger is rebuilt
     //     by replay.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 52;
+    //
+    // 53 (#2142): NO layout change; the meaning of a stored field changes. In a
+    //     ledger imported from a cardano-node snapshot `era_starts` holds the hard
+    //     forks before the import too. A version-52 snapshot of an imported ledger
+    //     has them nowhere, and once it has crossed a fork itself nothing tells its
+    //     record from a whole one, so it cannot be filled on load. The ledger is
+    //     rebuilt by replay. No release has written version 39 to 52.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 53;
 
     /// The current on-disk snapshot layout version.
     ///
