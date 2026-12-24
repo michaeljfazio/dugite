@@ -482,7 +482,7 @@ pub(super) fn write_tagged_set(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
 }
 
 /// `variableListLenEncoding` of pre-encoded elements (no tag).
-fn write_var_len_list(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
+pub(super) fn write_var_len_list(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
     const LENGTH_THRESHOLD: usize = 23;
     if elems.len() <= LENGTH_THRESHOLD {
         buf.extend(dugite_serialization::encode_array_header(elems.len()));
