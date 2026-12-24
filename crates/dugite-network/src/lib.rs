@@ -359,6 +359,13 @@ pub enum AdmissionBlock {
     NoRoom,
     /// The tx is refused, with the error the submitter is told.
     Rejected(TxValidationError),
+    /// Nothing was judged: the judgement needs something that another thread of the process has
+    /// for a while. The submitter gives the pool's state back, calls this function, which
+    /// blocks the thread until it is worth another try, and judges the tx again.
+    ///
+    /// The wait comes with the answer, and is not made inside the judgement, because a ledger
+    /// sync waits for the state that the judging submitter holds.
+    Busy(fn()),
 }
 
 impl From<TxValidationError> for AdmissionBlock {
@@ -540,6 +547,9 @@ fn timeout_outcome<V: TxValidator + ?Sized>(
 /// judging waits for it, and one that is running is waited for. The judgement is therefore
 /// always of the pool as it stands before a sync or after it, never in the middle of one.
 ///
+/// The same holds for a judgement that cannot be made now ([`AdmissionBlock::Busy`]): the state
+/// is given back before the wait, so a ledger sync never waits for more than one judgement.
+///
 /// Waiting holds nothing the ledger's writers or the revalidation pass need, only the
 /// submitter's place in the queue, and dropping the returned future (a closed connection)
 /// gives the place up.
@@ -673,6 +683,14 @@ where
         let outcome = match verdict {
             Err(AdmissionBlock::Rejected(e)) => return Err(e),
             Err(AdmissionBlock::NoRoom) => Err(AdmitError::NoRoom),
+            Err(AdmissionBlock::Busy(wait)) => {
+                // The state first, then the wait. The state goes to whoever asked for it
+                // first, so a ledger sync that came during the judgement is next, and one that
+                // comes during the wait finds the state free.
+                drop(state);
+                wait();
+                continue;
+            }
             Ok(charge) => admit(charge, stamp),
         };
         // The wait is Haskell's `retry`: it gives the state up.
@@ -772,6 +790,10 @@ pub trait TxValidator: Send + Sync + 'static {
     /// capacity BEFORE [`validate_tx`]. A tx that does not fit is [`AdmissionBlock::NoRoom`]
     /// (the submitter waits, see [`admit_when_room`]); any other refusal is
     /// [`AdmissionBlock::Rejected`]. There is no judgement that refuses a tx for want of room.
+    ///
+    /// A validator whose judgement can have to wait for another thread answers
+    /// [`judge_for_admission`](Self::judge_for_admission) with [`AdmissionBlock::Busy`]
+    /// instead of waiting: the pool's state is held around that call.
     ///
     /// On success returns what the tx is charged beyond its own bytes and redeemers, for the
     /// insert that follows. The default is [`validate_tx`] with no capacity check and no charge.

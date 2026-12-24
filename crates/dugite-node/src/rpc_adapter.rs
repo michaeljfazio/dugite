@@ -567,7 +567,8 @@ impl LedgerContext for NodeRpcAdapter {
                     drop(ledger);
                     match evaluated {
                         Some(report_outcome) => break report_outcome,
-                        // Not `block_in_place`: this also runs on a current-thread runtime.
+                        // Awaited on the blocking pool, so this task holds no thread of the
+                        // runtime while it waits.
                         None => {
                             let _ = tokio::task::spawn_blocking(
                                 dugite_uplc::big_decode::wait_until_free,
