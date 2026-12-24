@@ -7504,6 +7504,17 @@ impl Node {
                         &in_flight_connects,
                     )
                     .await;
+                    if !bootstrap_peers_only.required() {
+                        let targets = peer_selection_targets(
+                            sync_targets_applied,
+                            &self.config,
+                            &runtime_config_rx.borrow(),
+                        );
+                        peer_manager
+                            .write()
+                            .await
+                            .adopt_inbound_peers(std::time::Instant::now(), targets.max_cold);
+                    }
                     let fetch_mode = self.fetch_mode().await;
                     let big_ledger_peer_requests_enabled: bool;
                     let mut actions = {

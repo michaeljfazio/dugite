@@ -185,6 +185,8 @@ impl Us {
                 (listen, accepted)
             }
             Opened::ByThem => {
+                // Known already: one that is not is forgotten with its connection.
+                self.pm.inner.add_peer(peer, PeerSource::Ledger);
                 self.lc
                     .register_inbound_connection(peer, accepted, 1.0, &mut self.pm)
                     .await
