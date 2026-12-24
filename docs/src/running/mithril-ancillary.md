@@ -5,7 +5,7 @@ The Mithril aggregator publishes two artefacts per snapshot:
 1. **Main archive** — the certified ImmutableDB chunk files (`immutable/*.{chunk,primary,secondary}`).
 2. **Ancillary archive** — the serialised Haskell `ExtLedgerState` at the immutable tip (`ledger/<slot>/`), plus the partial tip chunk `N+1`.
 
-Dugite consumes both: the main archive populates `ImmutableDB`, and the ancillary archive lets the node skip the multi-hour chain-from-genesis replay normally needed to rebuild ledger state.
+Dugite consumes both: the main archive populates `ImmutableDB`, and the ancillary archive lets the node skip the chain-from-genesis replay normally needed to rebuild ledger state.
 
 On disk the handoff is a two-stage one:
 
@@ -122,7 +122,7 @@ Each `<path>` may be either a `ledger-snapshot.bin` file or a database directory
      --no-include-ancillary
    ```
 
-2. **Replay the no-ancillary database** by running `dugite-node run` against it until the ledger state catches up to the same anchor as the ancillary database. The replay is the slow path the ancillary is designed to avoid; allow multi-hour wall time.
+2. **Replay the no-ancillary database** by running `dugite-node run` against it until the ledger state catches up to the same anchor as the ancillary database. The replay is the slow path the ancillary is designed to avoid; how long it takes was not measured.
 
 3. **Compare:**
 
