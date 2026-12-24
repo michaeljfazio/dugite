@@ -520,11 +520,11 @@ pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult
 
 /// Handle QueryStakePoolDefaultVote (tag 35) — single pool default vote.
 ///
-/// Per CIP-1694, the default vote depends on the pool operator's DRep delegation:
-/// - AlwaysAbstain (drep_type=2) → DefaultAbstain = 1
-/// - AlwaysNoConfidence (drep_type=3) → DefaultNoConfidence = 2
-/// - Specific DRep (drep_type=0|1) → DefaultNo = 0
-/// - No delegation → DefaultNo = 0
+/// `defaultStakePoolVote` (cardano-ledger 8af7a3a915, `Conway/Governance.hs` L564-581) goes by the
+/// vote delegation of the pool's REWARD ACCOUNT, not of its owners or its operator:
+/// - `DRepAlwaysAbstain` → `DefaultAbstain` = 1
+/// - `DRepAlwaysNoConfidence` → `DefaultNoConfidence` = 2
+/// - another DRep, no delegation, an unregistered account or an unknown pool → `DefaultNo` = 0
 ///
 /// Argument: single KeyHash StakePool (28 bytes) — NOT a Set
 /// Returns: bare word8 (DefaultVote)
@@ -537,35 +537,25 @@ pub(crate) fn handle_pool_default_vote(
     // Parse single pool hash (28 bytes), NOT a Set
     let pool_hash = decoder.bytes().map(|b| b.to_vec()).unwrap_or_default();
 
-    // Build lookup: owner credential hash → DRep delegation type
-    let vote_deleg_map: std::collections::HashMap<&[u8], u8> = state
-        .vote_delegatees
-        .iter()
-        .map(|v| (v.credential_hash.as_slice(), v.drep_type))
-        .collect();
-
-    // Find the pool params for the requested pool
-    let default_vote = state
+    let drep_type = state
         .pool_params_entries
         .iter()
         .find(|pp| pp.pool_id == pool_hash)
-        .map(|pp| {
-            // Check if any pool owner has a vote delegation
-            pp.owners
+        .and_then(|pp| pp.reward_account.split_first())
+        .and_then(|(header, hash)| {
+            // Bit 4 of the header: a script. The same hash as a key is another account.
+            let credential_type = u8::from(header & 0x10 != 0);
+            state
+                .vote_delegatees
                 .iter()
-                .find_map(|owner| vote_deleg_map.get(owner.as_slice()))
-                .map(|drep_type| match drep_type {
-                    // Haskell DefaultVote encoding:
-                    // 0 = DefaultNo, 1 = DefaultAbstain, 2 = DefaultNoConfidence
-                    2 => 1, // AlwaysAbstain → DefaultAbstain
-                    3 => 2, // AlwaysNoConfidence → DefaultNoConfidence
-                    _ => 0, // Specific DRep or other → DefaultNo
-                })
-                .unwrap_or(0) // No delegation → DefaultNo
+                .find(|v| v.credential_type == credential_type && v.credential_hash == hash)
         })
-        .unwrap_or(0); // Pool not found → DefaultNo
-
-    QueryResult::StakePoolDefaultVote(default_vote)
+        .map(|v| v.drep_type);
+    QueryResult::StakePoolDefaultVote(match drep_type {
+        Some(2) => 1,
+        Some(3) => 2,
+        _ => 0,
+    })
 }
 
 /// Handle GetLedgerPeerSnapshot (tag 34), for the big ledger peers or for all.
@@ -940,29 +930,6 @@ mod tests {
         state.ledger_pools.clear();
         assert_eq!(reply(&state, true), "8202838100029fff");
         assert_eq!(reply(&state, false), "8203838100029fff");
-    }
-
-    #[test]
-    fn test_pool_default_vote_no_delegation_with_owners() {
-        let mut state = make_state_with_pools();
-        // Give pools owners but no vote delegatees
-        state.pool_params_entries[0].owners = vec![vec![10u8; 28]];
-        state.pool_params_entries[1].owners = vec![vec![20u8; 28]];
-        // Query pool 1: no delegation → DefaultNo (0)
-        let cbor = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.bytes(&[1u8; 28]).ok();
-            buf
-        };
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_pool_default_vote(&state, &mut dec);
-        match result {
-            QueryResult::StakePoolDefaultVote(vote) => {
-                assert_eq!(vote, 0, "No delegation → DefaultNo (0)");
-            }
-            _ => panic!("Expected StakePoolDefaultVote"),
-        }
     }
 
     /// Haskell `Nothing` — `encodeMaybe Nothing = encodeListLen 0`.
@@ -1982,102 +1949,67 @@ mod tests {
         }
     }
 
+    /// The vote delegation of the reward account decides. The owner and the operator (whose hash
+    /// is the pool's) delegate too, each to something else, so an answer taken from them is wrong.
     #[test]
     fn test_pool_default_vote_with_delegations() {
         use crate::node::n2c_query::types::VoteDelegateeEntry;
-        let mut state = make_state_with_pools();
-        state.pool_params_entries[0].owners = vec![vec![10u8; 28]];
-        state.pool_params_entries[1].owners = vec![vec![20u8; 28]];
-        // Owner of pool 1 delegates to AlwaysNoConfidence (type 3)
-        // Owner of pool 2 delegates to a specific DRep (type 0)
-        state.vote_delegatees = vec![
-            VoteDelegateeEntry {
-                credential_hash: [10u8; 28],
-                credential_type: 0,
-                drep_type: 3, // AlwaysNoConfidence
-                drep_hash: None,
-            },
-            VoteDelegateeEntry {
-                credential_hash: [20u8; 28],
-                credential_type: 0,
-                drep_type: 0, // KeyHash DRep
-                drep_hash: Some([30u8; 28]),
-            },
-        ];
-
-        // Query pool 1 (owner delegates to AlwaysNoConfidence → DefaultNoConfidence = 2)
-        let cbor1 = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.bytes(&[1u8; 28]).ok();
-            buf
+        const KEY: u8 = 0;
+        const SCRIPT: u8 = 1;
+        const NO: u8 = 0;
+        const ABSTAIN: u8 = 1;
+        const NO_CONFIDENCE: u8 = 2;
+        let delegation = |credential_type, hash, drep_type: u8| VoteDelegateeEntry {
+            credential_hash: [hash; 28],
+            credential_type,
+            drep_type,
+            drep_hash: (drep_type < 2).then_some([30u8; 28]),
         };
-        let mut dec = minicbor::Decoder::new(&cbor1);
-        let result = handle_pool_default_vote(&state, &mut dec);
-        match result {
-            QueryResult::StakePoolDefaultVote(vote) => {
-                assert_eq!(
-                    vote, 2,
-                    "AlwaysNoConfidence delegation → DefaultNoConfidence (2)"
-                );
+        let vote = |state: &NodeStateSnapshot, pool: u8| {
+            let argument =
+                minicbor::to_vec(minicbor::bytes::ByteVec::from(vec![pool; 28])).unwrap();
+            match handle_pool_default_vote(state, &mut minicbor::Decoder::new(&argument)) {
+                QueryResult::StakePoolDefaultVote(vote) => vote,
+                other => panic!("Expected StakePoolDefaultVote, got {other:?}"),
             }
-            _ => panic!("Expected StakePoolDefaultVote"),
-        }
-
-        // Query pool 2 (owner delegates to specific DRep → DefaultNo = 0)
-        let cbor2 = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.bytes(&[2u8; 28]).ok();
-            buf
         };
-        let mut dec = minicbor::Decoder::new(&cbor2);
-        let result = handle_pool_default_vote(&state, &mut dec);
-        match result {
-            QueryResult::StakePoolDefaultVote(vote) => {
-                assert_eq!(vote, 0, "Specific DRep delegation → DefaultNo (0)");
-            }
-            _ => panic!("Expected StakePoolDefaultVote"),
-        }
-    }
 
-    #[test]
-    fn test_pool_default_vote_no_delegation() {
-        let state = make_state_with_pools();
-        // Pool 1 has no owners with vote delegation → DefaultNo = 0
-        let cbor = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.bytes(&[1u8; 28]).ok();
-            buf
-        };
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_pool_default_vote(&state, &mut dec);
-        match result {
-            QueryResult::StakePoolDefaultVote(vote) => {
-                assert_eq!(vote, 0, "No delegation → DefaultNo (0)");
+        // Pool 1: owner 10, reward account 50.
+        for (header, account, other) in [
+            (0xe0, KEY, SCRIPT),
+            (0xe1, KEY, SCRIPT),
+            (0xf0, SCRIPT, KEY),
+            (0xf1, SCRIPT, KEY),
+        ] {
+            for (drep_type, wanted) in [
+                (Some(0), NO),
+                (Some(1), NO),
+                (Some(2), ABSTAIN),
+                (Some(3), NO_CONFIDENCE),
+                // Not registered, or registered without a vote delegation.
+                (None, NO),
+            ] {
+                // What the others delegate to gives another answer than the one wanted.
+                for decoy in [2, 3] {
+                    if decoy - 1 == wanted {
+                        continue;
+                    }
+                    let mut state = make_state_with_pools();
+                    let pool = &mut state.pool_params_entries[0];
+                    pool.owners = vec![vec![10; 28]];
+                    pool.reward_account = [vec![header], vec![50; 28]].concat();
+                    state.vote_delegatees = vec![
+                        delegation(KEY, 10, decoy),
+                        delegation(KEY, 1, decoy),
+                        delegation(other, 50, decoy),
+                    ];
+                    let own = drep_type.map(|drep_type| delegation(account, 50, drep_type));
+                    state.vote_delegatees.extend(own);
+                    let case = format!("header {header:#x}, DRep {drep_type:?}, decoy {decoy}");
+                    assert_eq!(vote(&state, 1), wanted, "{case}");
+                    assert_eq!(vote(&state, 0xff), NO, "unknown pool, {case}");
+                }
             }
-            _ => panic!("Expected StakePoolDefaultVote"),
-        }
-    }
-
-    #[test]
-    fn test_pool_default_vote_unknown_pool() {
-        let state = make_state_with_pools();
-        // Unknown pool → DefaultNo = 0
-        let cbor = {
-            let mut buf = Vec::new();
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.bytes(&[0xFFu8; 28]).ok();
-            buf
-        };
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_pool_default_vote(&state, &mut dec);
-        match result {
-            QueryResult::StakePoolDefaultVote(vote) => {
-                assert_eq!(vote, 0, "Unknown pool → DefaultNo (0)");
-            }
-            _ => panic!("Expected StakePoolDefaultVote"),
         }
     }
 
