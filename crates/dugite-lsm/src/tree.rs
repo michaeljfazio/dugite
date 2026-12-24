@@ -4236,6 +4236,7 @@ mod mainnet_scale_tests {
 #[cfg(test)]
 mod levelling_tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::BTreeMap;
 
     fn key(n: u64) -> Key {
@@ -4366,5 +4367,143 @@ mod levelling_tests {
         snap_deleted.retain(|n| !snap_model.contains_key(n));
         let snap = LsmTree::open_snapshot(dir.path(), "mid").unwrap();
         assert_matches(&snap, &snap_model, &snap_deleted, "snapshot");
+    }
+
+    /// The oldest run was written by a merge with nothing below it, so it holds
+    /// no tombstone. (A run of level 0 is a flush, which writes them all.)
+    fn assert_the_oldest_run_has_no_tombstone(tree: &LsmTree) {
+        let oldest = tree.levels.iter().skip(1).rev().find(|l| !l.is_empty());
+        if let Some(level) = oldest {
+            let entries = tree.runs[&level.run_ids[0]].scan_all().unwrap();
+            let gone = entries.iter().filter(|(_, v)| v.is_none()).count();
+            assert_eq!(gone, 0, "tombstones in the run of level {}", level.number);
+        }
+    }
+
+    /// Outputs that are created and spent before the first merge leave nothing
+    /// behind, and a snapshot from before they were spent still has them.
+    #[test]
+    fn dropping_tombstones_changes_no_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = LsmTree::open(dir.path(), config()).unwrap();
+        let before: BTreeMap<u64, u64> = (0..100).map(|n| (n, 0)).collect();
+        for n in before.keys() {
+            tree.insert(&key(*n), &value(*n, 0)).unwrap();
+        }
+        tree.save_snapshot("before", "").unwrap();
+
+        let after: BTreeMap<u64, u64> = (90..100).map(|n| (n, 0)).collect();
+        let spent: Vec<u64> = (0..90).collect();
+        for part in spent.chunks(30) {
+            for n in part {
+                tree.delete(&key(*n)).unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        assert_eq!(tree.timings().compaction.read().count, 1);
+        let entries: usize = tree.runs.values().map(|r| r.entry_count).sum();
+        assert_eq!(entries, after.len(), "only the live outputs are stored");
+        assert_matches(&tree, &after, &spent, "after the merge");
+        tree.save_snapshot("after", "").unwrap();
+
+        for (name, model, gone) in [("before", &before, &[][..]), ("after", &after, &spent[..])] {
+            tree.restore_from_snapshot(name).unwrap();
+            assert_matches(&tree, model, gone, name);
+            drop(tree);
+            tree = LsmTree::open(dir.path(), config()).unwrap();
+            assert_matches(&tree, model, gone, &format!("{name}, reopened"));
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// Write `len` keys from `from` on, which wrap around.
+        Insert {
+            from: u64,
+            len: u64,
+        },
+        Delete {
+            from: u64,
+            len: u64,
+        },
+        Flush,
+        Save(u8),
+        Restore(u8),
+        /// Stop cleanly and open again.
+        Reopen,
+        /// Stop and start from a snapshot.
+        OpenSnapshot(u8),
+    }
+
+    const KEYS: u64 = 64;
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            // Few keys mostly, all of them now and then: that makes a last run
+            // which is too large for the next merges.
+            4 => (0..KEYS, 1..6u64).prop_map(|(from, len)| Op::Insert { from, len }),
+            1 => Just(Op::Insert { from: 0, len: KEYS }),
+            6 => (0..KEYS, 1..10u64).prop_map(|(from, len)| Op::Delete { from, len }),
+            8 => Just(Op::Flush),
+            1 => (0..2u8).prop_map(Op::Save),
+            1 => (0..2u8).prop_map(Op::Restore),
+            1 => Just(Op::Reopen),
+            1 => (0..2u8).prop_map(Op::OpenSnapshot),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// A deleted key stays deleted, whatever is flushed, merged, saved,
+        /// restored and reopened: the tree always holds what a map holds.
+        #[test]
+        fn a_deleted_key_never_comes_back(
+            size_ratio in 2..5usize,
+            ops in prop::collection::vec(op(), 1..120),
+        ) {
+            let config = || LsmConfig { size_ratio, ..config() };
+            let dir = tempfile::tempdir().unwrap();
+            let mut tree = LsmTree::open(dir.path(), config()).unwrap();
+            let mut model = BTreeMap::new();
+            let mut saved: BTreeMap<u8, BTreeMap<u64, u64>> = BTreeMap::new();
+            for (generation, op) in (0u64..).zip(ops) {
+                match op {
+                    Op::Insert { from, len } => for n in from..from + len {
+                        let n = n % KEYS;
+                        tree.insert(&key(n), &value(n, generation)).unwrap();
+                        model.insert(n, generation);
+                    },
+                    Op::Delete { from, len } => for n in from..from + len {
+                        tree.delete(&key(n % KEYS)).unwrap();
+                        model.remove(&(n % KEYS));
+                    },
+                    Op::Flush => tree.flush().unwrap(),
+                    Op::Save(s) => {
+                        tree.save_snapshot(&s.to_string(), "").unwrap();
+                        saved.insert(s, model.clone());
+                    }
+                    Op::Restore(s) => if let Some(m) = saved.get(&s) {
+                        tree.restore_from_snapshot(&s.to_string()).unwrap();
+                        model = m.clone();
+                    },
+                    Op::Reopen => {
+                        tree.flush().unwrap();
+                        drop(tree);
+                        tree = LsmTree::open(dir.path(), config()).unwrap();
+                    }
+                    Op::OpenSnapshot(s) => if let Some(m) = saved.get(&s) {
+                        drop(tree);
+                        // It opens with the default configuration.
+                        drop(LsmTree::open_snapshot(dir.path(), &s.to_string()).unwrap());
+                        tree = LsmTree::open(dir.path(), config()).unwrap();
+                        model = m.clone();
+                    },
+                }
+                let gone: Vec<u64> = (0..KEYS).filter(|n| !model.contains_key(n)).collect();
+                assert_matches(&tree, &model, &gone, "after an operation");
+                assert_the_oldest_run_has_no_tombstone(&tree);
+            }
+        }
     }
 }
