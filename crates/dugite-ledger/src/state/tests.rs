@@ -94,7 +94,6 @@ pub(super) fn make_test_block(
 /// Each DRep gets `stake_per_drep` lovelace of delegated stake.
 /// DRep credentials use `Hash28::from_bytes([i as u8; 28])`.
 /// Stake keys use `Hash32::from_bytes([200 + i as u8; 32])`.
-/// Disables `needs_stake_rebuild` so epoch transitions don't wipe manual stake.
 fn setup_dreps_with_stake(state: &mut LedgerState, count: usize, stake_per_drep: u64) {
     for i in 0..count {
         let cred = Credential::VerificationKey(Hash28::from_bytes([i as u8; 28]));
@@ -122,13 +121,10 @@ fn setup_dreps_with_stake(state: &mut LedgerState, count: usize, stake_per_drep:
             .stake_map
             .insert(stake_key, Lovelace(stake_per_drep));
     }
-    // Prevent epoch transitions from clearing manually-set stake
-    state.epochs.needs_stake_rebuild = false;
 }
 
 /// Register SPOs with proper delegations and stake.
 /// Pool IDs use `Hash28::from_bytes([100 + i as u8; 28])`.
-/// Disables `needs_stake_rebuild` so epoch transitions don't wipe manual stake.
 fn setup_spos_with_stake(state: &mut LedgerState, count: usize, stake_per_spo: u64) {
     for i in 0..count {
         let pool_id = Hash28::from_bytes([100 + i as u8; 28]);
@@ -157,8 +153,6 @@ fn setup_spos_with_stake(state: &mut LedgerState, count: usize, stake_per_spo: u
             .stake_map
             .insert(stake_key, Lovelace(stake_per_spo));
     }
-    // Prevent epoch transitions from clearing manually-set stake
-    state.epochs.needs_stake_rebuild = false;
 }
 
 #[test]
@@ -2545,7 +2539,6 @@ fn test_treasury_withdrawal_ratification() {
     let mut state = LedgerState::new(params);
     state.epoch_length = 100;
     state.epochs.reserves = Lovelace(0); // Prevent RUPD expansion from inflating treasury
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.treasury = Lovelace(10_000_000_000);
     // Post-bootstrap: TreasuryWithdrawals requires actual DRep votes (and is allowed)
     state.epochs.protocol_params.protocol_version_major = 10;
@@ -8657,7 +8650,6 @@ fn test_snapshot_rotation_mark_set_go() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.epoch_length = 100;
     state.epoch = EpochNo(0);
-    state.epochs.needs_stake_rebuild = false;
 
     // Epoch 0 -> 1: creates mark snapshot, set/go are None
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
@@ -8713,7 +8705,6 @@ fn test_pool_retirement_at_scheduled_epoch() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.epoch_length = 100;
     state.epoch = EpochNo(4);
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.reserves = Lovelace(0); // Prevent RUPD expansion
 
     let pool_id = Hash28::from_bytes([0xAA; 28]);
@@ -8773,7 +8764,6 @@ fn test_pool_reregistration_cancels_retirement() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.epoch_length = 100;
     state.epoch = EpochNo(3);
-    state.epochs.needs_stake_rebuild = false;
 
     let pool_id = Hash28::from_bytes([0xCC; 28]);
     let pool_reg = PoolRegistration {
@@ -8812,7 +8802,6 @@ fn test_zero_total_stake_no_panic() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.epoch_length = 100;
     state.epoch = EpochNo(0);
-    state.epochs.needs_stake_rebuild = false;
     // No delegations, no stake - should not panic or divide by zero
     state.epochs.reserves = Lovelace(MAX_LOVELACE_SUPPLY);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
@@ -8828,7 +8817,6 @@ fn test_protocol_param_update_at_epoch_boundary() {
     state.epoch_length = 100;
     state.epoch = EpochNo(4);
     state.update_quorum = 1; // Set quorum to 1 so a single proposal suffices
-    state.epochs.needs_stake_rebuild = false;
 
     // Submit a protocol parameter update proposal targeting epoch 4
     let genesis_hash = Hash32::from_bytes([0x01; 32]);
@@ -8861,7 +8849,6 @@ fn test_epoch_transition_resets_accumulators() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.epoch_length = 100;
     state.epoch = EpochNo(0);
-    state.epochs.needs_stake_rebuild = false;
 
     state.utxo.epoch_fees = Lovelace(1_000_000);
     state.consensus.epoch_block_count = 42;
@@ -9007,9 +8994,6 @@ pub(super) fn governance_test_state() -> LedgerState {
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
     });
-
-    // Prevent epoch transitions from triggering a full UTxO scan.
-    state.epochs.needs_stake_rebuild = false;
 
     state
 }
@@ -10348,7 +10332,6 @@ fn make_conway_state_with_treasury(treasury: u64) -> LedgerState {
     state.epoch_length = 100;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.treasury = Lovelace(treasury);
     state
 }
@@ -10907,7 +10890,6 @@ fn test_epoch_nonce_for_slot_matches_transition_result() {
     state.epoch_length = 100;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
 
     // Set up non-trivial nonce inputs.
     state.consensus.candidate_nonce = Hash32::from_bytes([0x01; 32]);
@@ -10991,7 +10973,6 @@ fn mary_state_before_epoch_259(
     state.epoch_length = 100;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
     state.update_quorum = 5;
     state.consensus.candidate_nonce = candidate;
     state.consensus.last_epoch_block_nonce = prev_hash;
@@ -11100,8 +11081,7 @@ fn an_all_zero_extra_entropy_is_hashed_into_the_epoch_nonce() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ledger-snapshot.bin");
         state.save_snapshot(&file).unwrap();
-        let mut restarted = LedgerState::load_snapshot(&file).unwrap();
-        restarted.epochs.needs_stake_rebuild = false;
+        let restarted = LedgerState::load_snapshot(&file).unwrap();
 
         for (which, mut state) in [("running", state), ("restarted", restarted)] {
             let case = format!("{which}: {held:?} {votes:?}");
@@ -11127,7 +11107,6 @@ fn test_epoch_nonce_neutral_prev_hash_nonce() {
     let mut state = LedgerState::new(params.clone());
     state.epoch = EpochNo(5);
     state.epoch_length = 100;
-    state.epochs.needs_stake_rebuild = false;
 
     // Set candidate to a non-zero value, prevHashNonce to zero (NeutralNonce)
     let candidate = Hash32::from_bytes([0xAA; 32]);
@@ -11156,7 +11135,6 @@ fn test_epoch_nonce_neutral_candidate_nonce() {
     let mut state = LedgerState::new(params.clone());
     state.epoch = EpochNo(5);
     state.epoch_length = 100;
-    state.epochs.needs_stake_rebuild = false;
 
     let prev_hash = Hash32::from_bytes([0xCC; 32]);
     state.consensus.candidate_nonce = Hash32::ZERO; // NeutralNonce
@@ -11183,7 +11161,6 @@ fn test_epoch_nonce_both_non_zero() {
     let mut state = LedgerState::new(params.clone());
     state.epoch = EpochNo(5);
     state.epoch_length = 100;
-    state.epochs.needs_stake_rebuild = false;
 
     let candidate = Hash32::from_bytes([0x11; 32]);
     let prev_hash = Hash32::from_bytes([0x22; 32]);
@@ -11215,7 +11192,6 @@ fn test_epoch_nonce_both_zero() {
     let mut state = LedgerState::new(params.clone());
     state.epoch = EpochNo(5);
     state.epoch_length = 100;
-    state.epochs.needs_stake_rebuild = false;
 
     state.consensus.candidate_nonce = Hash32::ZERO;
     state.consensus.last_epoch_block_nonce = Hash32::ZERO;
@@ -11297,7 +11273,6 @@ fn test_epoch_transition_uses_old_prev_hash_nonce() {
     let mut state = LedgerState::new(params.clone());
     state.epoch = EpochNo(10);
     state.epoch_length = 100;
-    state.epochs.needs_stake_rebuild = false;
 
     let old_prev_hash = Hash32::from_bytes([0xAA; 32]);
     let candidate = Hash32::from_bytes([0xBB; 32]);
@@ -11668,7 +11643,6 @@ fn test_treasury_value_not_checked_pre_conway() {
 fn test_spo_voting_power_prefers_mark_over_set() {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
-    state.epochs.needs_stake_rebuild = false;
 
     let pool_id = Hash28::from_bytes([0x42u8; 28]);
 
@@ -11717,7 +11691,6 @@ fn test_spo_voting_power_prefers_mark_over_set() {
 fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
-    state.epochs.needs_stake_rebuild = false;
 
     let pool_id = Hash28::from_bytes([0x42u8; 28]);
 
@@ -12136,8 +12109,8 @@ mod proptests {
 // ─── Issue #113: Snapshot stake persistence tests ─────────────────────────────
 //
 // These tests reproduce the bug where pool_stake=0 appears in the set snapshot
-// after replay + 2 epoch transitions. The root cause: during fast replay with
-// needs_stake_rebuild=false, incremental stake tracking may not correctly populate
+// after replay + 2 epoch transitions. The root cause: during fast replay,
+// incremental stake tracking may not correctly populate
 // pool_stake in mark/set/go snapshots. The fix calls recompute_snapshot_pool_stakes()
 // at the end of replay (and before bulk snapshot saves) to correct any drift.
 
@@ -12326,16 +12299,13 @@ fn make_empty_block(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
 }
 
 /// Verify that pool_stake in the mark snapshot is non-zero for a pool that has
-/// delegators, even when replay runs with needs_stake_rebuild=false.
+/// delegators: a boundary takes it from the stake that the blocks keep.
 ///
 /// Regression test for GitHub issue #113.
 #[test]
 fn test_mark_snapshot_pool_stake_nonzero_after_replay_mode() {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
-    // Simulate the replay path: needs_stake_rebuild=false (epoch boundaries skip
-    // the full UTxO scan and use the incremental stake_distribution instead).
-    state.epochs.needs_stake_rebuild = false;
     // Use short epochs (1000 slots each, matching test block slots below).
     state.epoch_length = 1000;
     state.shelley_transition_epoch = 0;
@@ -12357,7 +12327,7 @@ fn test_mark_snapshot_pool_stake_nonzero_after_replay_mode() {
         .unwrap();
 
     // Epoch 1 transition (slot 1000): mark snapshot is built here.
-    // With needs_stake_rebuild=false, pool_stake is computed from the incremental map.
+    // pool_stake is computed from the incremental map.
     let b2 = make_empty_block(1001, 3, *b1.hash());
     state
         .apply_block(&b2, BlockValidationMode::ApplyOnly)
@@ -12413,8 +12383,7 @@ fn test_recompute_snapshot_pool_stakes_corrects_zero_pool_stake() {
         .apply_block(&b1, BlockValidationMode::ApplyOnly)
         .unwrap();
 
-    // Trigger epoch 1 transition. needs_stake_rebuild=true so it runs rebuild.
-    // This builds a correct mark snapshot.
+    // Trigger epoch 1 transition. This builds a correct mark snapshot.
     let b2 = make_empty_block(1001, 3, *b1.hash());
     state
         .apply_block(&b2, BlockValidationMode::ApplyOnly)
@@ -12468,8 +12437,6 @@ fn test_recompute_snapshot_pool_stakes_corrects_zero_pool_stake() {
 fn test_set_snapshot_pool_stake_nonzero_after_two_epoch_transitions() {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
-    // Replay mode: no full rebuild at epoch boundaries during replay
-    state.epochs.needs_stake_rebuild = false;
     state.epoch_length = 1000;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
@@ -12508,7 +12475,6 @@ fn test_set_snapshot_pool_stake_nonzero_after_two_epoch_transitions() {
 
     // Simulate what replay finalization does:
     // rebuild_stake_distribution() + recompute_snapshot_pool_stakes()
-    state.epochs.needs_stake_rebuild = true;
     state.rebuild_stake_distribution();
     state.recompute_snapshot_pool_stakes();
 
@@ -12524,8 +12490,8 @@ fn test_set_snapshot_pool_stake_nonzero_after_two_epoch_transitions() {
         .unwrap();
 
     // After 2 live epoch transitions, the "set" snapshot should be the mark
-    // built at the first live epoch boundary (epoch 4). Since needs_stake_rebuild=true
-    // after replay finalization, that mark was built with a freshly rebuilt stake_map.
+    // built at the first live epoch boundary (epoch 4), from the stake_map rebuilt
+    // after the replay.
     let set_pool_stake = state
         .epochs
         .snapshots
@@ -15593,7 +15559,6 @@ fn test_treasury_accumulates_at_correct_rate_no_double_counting() {
     // Initial conditions: ~8.28T reserves (realistic preview testnet epoch 1239 value)
     state.epochs.reserves = Lovelace(8_293_935_806_807_148);
     state.epochs.treasury = Lovelace(0);
-    state.epochs.needs_stake_rebuild = false;
 
     // Per-epoch fees: ~1.6B lovelace (realistic preview testnet value)
     // We set epoch_fees manually before each epoch transition to simulate
@@ -15712,7 +15677,6 @@ fn test_treasury_value_snap_plus_rupd_no_double_count() {
     state.epoch_length = 21600;
     state.epochs.reserves = Lovelace(8_293_935_806_807_148);
     state.epochs.treasury = Lovelace(1_000_000_000_000); // Start with non-zero treasury
-    state.epochs.needs_stake_rebuild = false;
 
     let per_epoch_fees = 1_628_974_620u64;
     let actual_blocks_per_epoch = 2578u64;
@@ -15798,7 +15762,6 @@ fn test_treasury_donation_accumulates_correctly() {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
     state.epochs.treasury = Lovelace(1_000_000_000);
-    state.epochs.needs_stake_rebuild = false;
 
     let donor_input = TransactionInput {
         transaction_id: Hash32::from_bytes([0xAAu8; 32]),
@@ -15911,7 +15874,6 @@ fn test_treasury_withdrawal_via_governance_reduces_treasury() {
     state.epoch_length = 100;
     state.epochs.reserves = Lovelace(0); // Prevent RUPD expansion from inflating treasury
     state.epochs.treasury = Lovelace(10_000_000_000); // 10B lovelace
-    state.epochs.needs_stake_rebuild = false;
 
     // Set CC threshold to 0 so CC auto-approves.
     // #800: a 0-threshold committee only auto-passes when `active_size >=
@@ -16077,7 +16039,6 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     state.epoch_length = 21600;
     state.epochs.reserves = Lovelace(8_000_000_000_000_000);
     state.epochs.treasury = Lovelace(0);
-    state.epochs.needs_stake_rebuild = false;
 
     // Epoch 0: accumulate 100M fees and some blocks.
     // Epoch 1+: 0 fees (to clearly isolate epoch-0 fees in the treasury).
@@ -16255,7 +16216,6 @@ fn test_rupd_fires_at_first_epoch_canonical_treasury() {
     // Preview: 45T max supply, 30T in Byron genesis UTxOs → initial reserves = 15T
     state.epochs.reserves = Lovelace(15_000_000_000_000_000);
     state.epochs.treasury = Lovelace(0);
-    state.epochs.needs_stake_rebuild = false;
 
     // Epoch 0: exactly 4320 blocks (= floor(0.05 * 86400)), eta = 1.0.
     // No fees (to isolate the pure expansion calculation).
@@ -16360,7 +16320,6 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
     let initial_reserves = 15_000_000_000_000_000u64;
     state.epochs.reserves = Lovelace(initial_reserves);
     state.epochs.treasury = Lovelace(0);
-    state.epochs.needs_stake_rebuild = false;
 
     let full_blocks = 4320u64;
     // Helper: epoch_blocks_by_pool must be populated because the RUPD uses
@@ -17022,7 +16981,6 @@ fn pool_reap_test_state() -> LedgerState {
     state.epoch_length = 1000;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.reserves = Lovelace(0);
     state
 }
@@ -17171,7 +17129,6 @@ fn test_haskell_import_zero_deposit_pool_refunds_zero_at_retirement() {
     state.epoch_length = 1000;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.reserves = Lovelace(0);
     let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
     state.certs.reward_accounts.insert(key, Lovelace(0));
@@ -17194,7 +17151,6 @@ fn test_haskell_import_pool_refunds_its_stored_deposit() {
     state.epoch_length = 1000;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
-    state.epochs.needs_stake_rebuild = false;
     state.epochs.reserves = Lovelace(0);
     let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
     state.certs.reward_accounts.insert(key, Lovelace(0));
@@ -22133,7 +22089,6 @@ fn instant_stake_apply_block() -> (LedgerState, Hash32, Hash32, Hash32) {
         .stake_distribution
         .stake_map
         .insert(spent_key, Lovelace(5_000_000));
-    state.epochs.needs_stake_rebuild = false;
 
     let tx = instant_stake_test_tx(
         0xB1,
@@ -22236,7 +22191,6 @@ fn instant_stake_partial_spend_keeps_the_remainder() {
         .stake_distribution
         .stake_map
         .insert(key, Lovelace(5_000_000));
-    state.epochs.needs_stake_rebuild = false;
 
     // 5 ADA in, 3 ADA back to the same credential, 1.8 ADA out, 0.2 fee.
     let tx = instant_stake_test_tx(
@@ -22511,7 +22465,6 @@ fn zero_stake_mark_state(pre_conway: bool) -> ZeroStakeMark {
         state.certs.reward_accounts.insert(key, Lovelace(0));
         state.certs.delegations.insert(key, pool);
     }
-    state.epochs.needs_stake_rebuild = false;
     ZeroStakeMark {
         state,
         pool_p,
@@ -23355,7 +23308,6 @@ fn ratify_after_drep0_block(reregister: bool) -> (LedgerState, GovActionId, Opti
             .stake_map
             .insert(dkey, Lovelace(1_000_000_000));
     }
-    state.epochs.needs_stake_rebuild = false;
     setup_spos_with_stake(&mut state, 10, 1_000_000_000);
 
     let tx_hash = Hash32::from_bytes([99u8; 32]);
@@ -23564,7 +23516,6 @@ fn pointer_stake_apply_block(era: Era, pv_major: u64) -> LedgerState {
         .epochs
         .ptr_stake
         .insert(pointer_stake_ptr(1), 5_000_000);
-    state.epochs.needs_stake_rebuild = false;
 
     let mut tx = instant_stake_test_tx(
         0xB1,
@@ -23709,7 +23660,6 @@ fn pointer_collateral_apply_block(era: Era, pv_major: u64, ret: Option<u64>) -> 
         .epochs
         .ptr_stake
         .insert(pointer_stake_ptr(1), 5_000_000);
-    state.epochs.needs_stake_rebuild = false;
 
     let mut tx = make_invalid_tx_with_collateral(
         Hash32::from_bytes([0xB1; 32]),
@@ -24357,7 +24307,6 @@ pub(super) mod gov_import {
         state.epoch_length = 1000;
         state.shelley_transition_epoch = 0;
         state.byron_epoch_length = 0;
-        state.epochs.needs_stake_rebuild = false;
         state.epochs.reserves = Lovelace(0);
         let imported = state.clone();
         let cross = make_empty_block((E + 1) * 1000 + 1, 1, Hash32::ZERO);
@@ -24425,7 +24374,6 @@ pub(super) mod gov_import {
         state.epoch_length = 1000;
         state.shelley_transition_epoch = 0;
         state.byron_epoch_length = 0;
-        state.epochs.needs_stake_rebuild = false;
         state.epochs.reserves = Lovelace(0);
         assert!(
             state.gov.governance.proposals.contains_key(&expired[0]),
@@ -25048,7 +24996,6 @@ pub(super) mod gov_import {
         loaded.epoch_length = 1000;
         loaded.shelley_transition_epoch = 0;
         loaded.byron_epoch_length = 0;
-        loaded.epochs.needs_stake_rebuild = false;
         loaded.epochs.reserves = Lovelace(0);
         let cross = make_empty_block((E + 1) * 1000 + 1, 1, Hash32::ZERO);
         loaded

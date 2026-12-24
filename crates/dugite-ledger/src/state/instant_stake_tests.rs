@@ -147,7 +147,6 @@ impl Chain {
                 metadata_hash: None,
             },
         );
-        ledger.epochs.needs_stake_rebuild = false;
         let seq = LedgerSeq::with_defaults(ledger.clone_without_utxos(), 100);
         Chain {
             ledger,
