@@ -7645,12 +7645,16 @@ impl Node {
                             // peer's per-group InitiatorOnly override is captured
                             // and forwarded to PeerConnection::connect() as the
                             // correct `initiator_only` flag in the handshake.
+                            // Only of the peers that may be dialled.
                             let diffusion_modes: Vec<(SocketAddr, bool)> = {
                                 let pm = peer_manager.read().await;
                                 actions
                                     .iter()
                                     .filter_map(|a| {
                                         if let dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) = a {
+                                            if !lifecycle.may_dial(addr, &pm) {
+                                                return None;
+                                            }
                                             let initiator_only = pm.effective_diffusion_mode(addr)
                                                 == DiffusionMode::InitiatorOnly;
                                             Some((*addr, initiator_only))
@@ -7662,11 +7666,14 @@ impl Node {
                             };
                             for action in &actions {
                                 if let dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) = action {
-                                    // Not dialled: a peer that has a connection with us,
-                                    // which is taken below, and one that is being dialled.
-                                    if lifecycle.has_connection(addr)
-                                        || in_flight_connects.contains(addr)
-                                    {
+                                    // The per-peer initiator_only flag computed above from
+                                    // the peer's topology group config.
+                                    let initiator_only = diffusion_modes
+                                        .iter()
+                                        .find(|(a, _)| a == addr)
+                                        .map(|(_, io)| *io)
+                                        .filter(|_| !in_flight_connects.contains(addr));
+                                    let Some(initiator_only) = initiator_only else {
                                         // #880: the connect is skipped, so no
                                         // connect_result will ever fire for this
                                         // peer — release the governor's in-flight
@@ -7678,14 +7685,7 @@ impl Node {
                                         // second clear is a no-op.)
                                         governor.promotion_cold_completed(addr);
                                         continue;
-                                    }
-                                    // Look up the per-peer initiator_only flag computed
-                                    // above from the peer's topology group config.
-                                    let initiator_only = diffusion_modes
-                                        .iter()
-                                        .find(|(a, _)| a == addr)
-                                        .map(|(_, io)| *io)
-                                        .unwrap_or(false);
+                                    };
                                     in_flight_connects.insert(*addr);
                                     lifecycle.spawn_connect(*addr, initiator_only, connect_result_tx.clone());
                                 }
@@ -7696,9 +7696,9 @@ impl Node {
                             let mut pm = peer_manager.write().await;
                             for action in actions {
                                 match action {
-                                    // Dialled above, unless it has a connection with us.
+                                    // Dialled above, or it uses the peer's own connection.
                                     dugite_network::peer::governor::GovernorAction::PromoteToWarm(addr) => {
-                                        if lifecycle.has_connection(&addr) {
+                                        if !lifecycle.may_dial(&addr, &pm) {
                                             lifecycle.handle_governor_action(action, &mut pm).await;
                                         }
                                     }

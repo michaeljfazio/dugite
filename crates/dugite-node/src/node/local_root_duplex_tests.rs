@@ -49,13 +49,17 @@ impl TestNode {
     }
 
     fn add_local_root(&mut self, addr: SocketAddr) {
+        self.add_root(addr, false);
+    }
+
+    fn add_root(&mut self, addr: SocketAddr, behind_firewall: bool) {
         self.pm.add_local_root_group(LocalRootGroupInfo {
             name: "neighbour".into(),
             addrs: vec![addr],
             hot_valency: 1,
             warm_valency: 1,
             diffusion_mode: None,
-            behind_firewall: false,
+            behind_firewall,
             trustable: true,
         });
     }
@@ -110,10 +114,10 @@ impl TestNode {
             match action {
                 GovernorAction::PromoteToWarm(a) => {
                     self.governor.promotion_cold_completed(&a);
-                    if self.lc.has_connection(&a) {
-                        self.lc.handle_governor_action(action, &mut self.pm).await;
-                    } else {
+                    if self.lc.may_dial(&a, &self.pm) {
                         to_dial = Some(a);
+                    } else {
+                        self.lc.handle_governor_action(action, &mut self.pm).await;
                     }
                 }
                 GovernorAction::PromoteToHot(a) => {
@@ -182,6 +186,45 @@ async fn churn_never_tears_down_the_link_a_local_root_opened() {
         Some(PeerState::Hot),
         "the inbound link serves as our hot local root"
     );
+}
+
+/// A local root behind a firewall is never dialled: its promotion fails until it has
+/// dialled us, and uses its connection then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_behind_a_firewall_is_used_when_it_dials_us_and_never_dialled() {
+    let mut us = TestNode::new();
+    let mut neighbour = TestNode::new();
+    us.add_root(neighbour.addr, true);
+    neighbour.add_local_root(us.addr);
+    let actions = us.decide(Instant::now());
+    let promote = GovernorAction::PromoteToWarm(neighbour.addr);
+    assert!(actions.contains(&promote), "{actions:?}");
+    assert_eq!(us.carry_out(actions).await, None, "not dialled");
+    // Nor by any other way to promote it.
+    assert!(us
+        .lc
+        .promote_to_warm(neighbour.addr, &mut us.pm)
+        .await
+        .is_err());
+    let dialled = tokio::time::timeout(Duration::from_millis(300), neighbour.listener.accept());
+    assert!(dialled.await.is_err(), "nobody dials it");
+    let peer = us.pm.inner.get_peer(&neighbour.addr).unwrap();
+    assert_eq!(peer.state, PeerState::Cold);
+    assert_eq!(peer.failure_count, 1, "tried again later");
+
+    // The delay has passed.
+    let peer = us.pm.inner.get_peer_mut(&neighbour.addr).unwrap();
+    peer.next_connect_after = None;
+    let neighbour_addr = neighbour.addr;
+    neighbour.dial(&mut us).await;
+    let start = Instant::now();
+    for secs in [0, 2, 4] {
+        let actions = us.decide(start + Duration::from_secs(secs));
+        assert_eq!(us.carry_out(actions).await, None);
+    }
+    let peer = us.pm.inner.get_peer(&neighbour_addr).unwrap();
+    assert_eq!(peer.state, PeerState::Hot);
+    assert_eq!(us.lc.connection_count(), 1, "its own connection");
 }
 
 /// After the link is closed, a redial still comes from the listen address:

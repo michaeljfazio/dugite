@@ -2187,8 +2187,8 @@ impl NodePeerManager {
         }
     }
 
-    /// Whether a peer is behind a firewall (should not initiate outbound connections).
-    #[allow(dead_code)] // will be used by P2P governor connection logic
+    /// Whether this is a local root that the operator has marked `behindFirewall`: it is
+    /// never dialled, only used over its own connection.
     pub fn is_behind_firewall(&self, addr: &SocketAddr) -> bool {
         self.local_root_groups
             .iter()

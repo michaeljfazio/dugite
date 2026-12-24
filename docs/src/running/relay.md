@@ -95,7 +95,7 @@ A relay topology combines public peer discovery with a local root pointing to yo
 Key topology settings for relays:
 
 - **`bootstrapPeers`** — Trusted initial peers for syncing from genesis or after restart.
-- **`localRoots` with `behindFirewall: true`** — Your block producer. The relay waits for inbound connections from the BP rather than connecting outbound, which works correctly when the BP is behind a firewall.
+- **`localRoots` with `behindFirewall: true`** — Your block producer. The relay never dials the BP and uses the connection that the BP opens. After a restart of the relay that can take [up to 160 s](./topology.md#local-roots-behind-a-firewall), and the BP's blocks reach the relay only then.
 - **`useLedgerAfterSlot`** — Enables ledger-based peer discovery once synced past this slot, providing decentralized peer resolution from on-chain stake pool registrations.
 - **`advertise: false`** — Set to `true` if you want your relay to be discoverable via peer sharing.
 

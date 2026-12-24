@@ -107,7 +107,7 @@ Peers the node should always maintain connections with. Typically used for:
 | `hotValency` | integer | `valency` | Target number of hot (actively syncing) peers. Takes precedence over `valency` when both are set |
 | `warmValency` | integer | `hotValency + 1` | Target number of warm (connected, not syncing) peers |
 | `trustable` | boolean | `false` | Whether these peers are trusted for sync. With bootstrap peers in use, a syncing node keeps only bootstrap peers and trustable local roots (cardano-node's sensitive state; see [Genesis support](../architecture/genesis-support.md) for when dugite applies it). Only `trustable` local roots count towards the Genesis Honest-Availability-Assumption; a local root without it does not. Also accepted as `trust_able` |
-| `behindFirewall` | boolean | `false` | If `true`, the node waits for inbound connections from these peers instead of connecting outbound |
+| `behindFirewall` | boolean | `false` | If `true`, the node never dials these peers and uses the connections they open; see [Local roots behind a firewall](#local-roots-behind-a-firewall) |
 | `diffusionMode` | string | `"InitiatorAndResponder"` | Per-group diffusion mode. `"InitiatorOnly"` for unidirectional connections |
 
 Over an `InitiatorOnly` connection these peers cannot fetch blocks from this node. A block
@@ -116,6 +116,21 @@ producer must not set it for its relays.
 Dugite's peer governor drives root-peer connectivity from these per-group
 valencies, not from the aggregate `TargetNumberOfRootPeers` config field — so
 `hotValency` / `warmValency` are the levers that actually change behaviour here.
+
+#### Local roots behind a firewall
+
+The node never dials a peer in a group with `behindFirewall: true`. It tries at intervals
+to use the connection which that peer has opened. If there is none, the next try comes
+after 5 s, then 10 s, and so on up to 160 s, as after a failed dial; cardano-node does the
+same.
+
+So after a restart of a relay, or a lost connection, a block producer behind a firewall may
+be connected for up to 160 s before the relay uses its connection. The producer gets the
+relay's blocks in that time, but its own blocks reach the relay only afterwards. Restart
+relays one at a time and not shortly before a scheduled block. If the relay can reach the
+producer, leave `behindFirewall` at `false`.
+
+The peer has to connect from the address and port that the group lists.
 
 ### Public Roots
 
