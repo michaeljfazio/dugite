@@ -24,6 +24,18 @@ use minicbor::data::Type;
 use minicbor::Decoder;
 use num_bigint::BigInt;
 
+/// Refuse bytes that are no `AccountAddress`; see [`Reader::read_reward_account`].
+pub(crate) fn check_reward_account(bytes: &[u8]) -> Result<(), SerializationError> {
+    if bytes.len() != 29 || bytes[0] & 0b1110_1110 != 0b1110_0000 {
+        return Err(SerializationError::InvalidData(format!(
+            "AccountAddress: invalid reward account (length {}, header {:#04x})",
+            bytes.len(),
+            bytes.first().copied().unwrap_or(0)
+        )));
+    }
+    Ok(())
+}
+
 /// CBOR tag for a finite rational number as defined in RFC 8949 §3.4.
 /// Encoding: `tag(30) [numerator, denominator]`.
 const TAG_RATIONAL: u64 = 30;
@@ -256,13 +268,7 @@ impl<'b> Reader<'b> {
     /// first 29 bytes.
     pub fn read_reward_account(&mut self) -> Result<Vec<u8>, SerializationError> {
         let bytes = self.read_bytes_vec()?;
-        if bytes.len() != 29 || bytes[0] & 0b1110_1110 != 0b1110_0000 {
-            return Err(SerializationError::InvalidData(format!(
-                "AccountAddress: invalid reward account (length {}, header {:#04x})",
-                bytes.len(),
-                bytes.first().copied().unwrap_or(0)
-            )));
-        }
+        check_reward_account(&bytes)?;
         Ok(bytes)
     }
 

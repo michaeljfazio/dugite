@@ -53,8 +53,8 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_null, decode_rational, decode_text, decode_uint, expect_bls_key_nothing,
-    skip_cbor_value, MapReader,
+    decode_hash32, decode_null, decode_rational, decode_reward_address, decode_text, decode_uint,
+    expect_bls_key_nothing, skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellRelay, HaskellRewardAccount, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
@@ -458,9 +458,10 @@ fn decode_legacy_snapshot_pool(
     off += n;
 
     // [5] reward_account: bytes(29) — raw reward address bytes (network tag + hash)
-    let (reward_bytes, n) = decode_bytes(&data[off..])?;
+    let (address, n) = decode_reward_address(&data[off..])
+        .map_err(|e| SerializationError::CborDecode(format!("SnapShotPool[5]: {e}")))?;
     off += n;
-    let reward_account = HaskellRewardAccount::Address(reward_bytes.to_vec());
+    let reward_account = HaskellRewardAccount::Address(address);
 
     // [6] owners: CBOR set tag(258)? array([bytes(28)])
     // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).

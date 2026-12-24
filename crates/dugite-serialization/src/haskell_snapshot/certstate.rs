@@ -16,8 +16,8 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_int, decode_null, decode_rational, decode_seq, decode_text, decode_uint,
-    expect_bls_key_nothing, skip_cbor_value, MapReader,
+    decode_hash32, decode_int, decode_null, decode_rational, decode_reward_address, decode_seq,
+    decode_text, decode_uint, expect_bls_key_nothing, skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
@@ -297,8 +297,9 @@ pub(super) fn decode_reward_account(
 ) -> Result<(HaskellRewardAccount, usize), SerializationError> {
     match data.first() {
         Some(byte) if byte >> 5 == 2 => {
-            let (address, n) = decode_bytes(data)?;
-            Ok((HaskellRewardAccount::Address(address.to_vec()), n))
+            let (address, n) = decode_reward_address(data)
+                .map_err(|e| SerializationError::CborDecode(format!("{field}: {e}")))?;
+            Ok((HaskellRewardAccount::Address(address), n))
         }
         Some(byte) if byte >> 5 == 4 => {
             let ((tag, hash), n) = decode_credential(data)?;
@@ -1176,6 +1177,44 @@ mod tests {
                 e.to_string().contains("PoolParams[5] reward_account"),
                 "{e}"
             );
+        }
+    }
+
+    fn reward_address(header: u8, len: usize) -> Vec<u8> {
+        let mut address = vec![0xBB; len];
+        if let Some(first) = address.first_mut() {
+            *first = header;
+        }
+        crate::cbor::encode_bytes(&address)
+    }
+
+    /// cardano-ledger 8af7a3a915, `Address.hs` L930-931: only the lowest bit, the network, and
+    /// bit 4, key or script, are free.
+    #[test]
+    fn a_reward_address_with_another_header_is_refused() {
+        for header in 0..=0xff {
+            let good = matches!(header, 0xe0 | 0xe1 | 0xf0 | 0xf1);
+            let read = decode_reward_account(&reward_address(header, 29), "test");
+            assert_eq!(read.is_ok(), good, "header {header:#04x}");
+        }
+    }
+
+    #[test]
+    fn a_reward_address_of_another_length_is_refused() {
+        for len in [0, 1, 28, 30, 57] {
+            let wire = reward_address(0xe1, len);
+            let e = decode_reward_account(&wire, "PoolParams[5]").unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains("PoolParams[5]"), "{len} bytes: {e}");
+            assert!(e.contains(&format!("length {len},")), "{len} bytes: {e}");
+        }
+    }
+
+    #[test]
+    fn a_reward_account_of_an_unknown_credential_tag_is_refused() {
+        for tag in [&[0x02][..], &[0x19, 0x01, 0x00], &[0x19, 0x01, 0x01]] {
+            let id = [&[0x82][..], tag, &[0x58, 0x1c], &[0xBB; 28]].concat();
+            assert!(decode_reward_account(&id, "test").is_err(), "tag {tag:x?}");
         }
     }
 

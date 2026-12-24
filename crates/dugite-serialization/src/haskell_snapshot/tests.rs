@@ -1650,40 +1650,60 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
     }
 }
 
-/// A pool entry of the older layout (`StakePoolParams`, cardano-node up to 10.6.2) has nine
-/// fields. One with a tenth is refused, not taken without it.
+/// Three snapshots with one pool of the older layout (`StakePoolParams`, cardano-node up to
+/// 10.6.2), which says it has `fields` fields, with `extra` after the nine.
+fn legacy_pool_snapshots(fields: u8, reward_account: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut snap: Vec<u8> = vec![0x83, 0xa0, 0xa0, 0xa1, 0x58, 0x1c]; // no stake, 1 pool
+    snap.extend([0x92u8; 28]);
+    snap.push(0x80 | fields);
+    snap.extend([0x58, 0x1c]); // [0] pool id
+    snap.extend([0x92u8; 28]);
+    snap.extend([0x58, 0x20]); // [1] vrf
+    snap.extend([0x83u8; 32]);
+    snap.extend([0x01, 0x02]); // [2] pledge, [3] cost
+    snap.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [4] margin 1/2
+    snap.extend(crate::cbor::encode_bytes(reward_account)); // [5]
+    snap.extend([0x80, 0x80, 0xf6]); // [6] owners, [7] relays, [8] metadata
+    snap.extend(extra);
+    let mut data: Vec<u8> = vec![0x84];
+    data.extend([&snap[..]; 3].concat());
+    data.push(0x00); // fee
+    data
+}
+
+/// An entry of the older layout has nine fields. One with a tenth is refused, not taken
+/// without it.
 #[test]
 fn a_legacy_snapshot_pool_with_an_unknown_field_is_refused() {
-    let data = |fields: u8, extra: &[u8]| {
-        let mut snap: Vec<u8> = vec![0x83, 0xa0, 0xa0, 0xa1, 0x58, 0x1c]; // no stake, 1 pool
-        snap.extend([0x92u8; 28]);
-        snap.push(0x80 | fields);
-        snap.extend([0x58, 0x1c]); // [0] pool id
-        snap.extend([0x92u8; 28]);
-        snap.extend([0x58, 0x20]); // [1] vrf
-        snap.extend([0x83u8; 32]);
-        snap.extend([0x01, 0x02]); // [2] pledge, [3] cost
-        snap.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [4] margin 1/2
-        snap.extend([0x58, 0x1d]); // [5] reward account
-        snap.extend([0xe0u8; 29]);
-        snap.extend([0x80, 0x80, 0xf6]); // [6] owners, [7] relays, [8] metadata
-        snap.extend(extra);
-        let mut data: Vec<u8> = vec![0x84];
-        data.extend([&snap[..]; 3].concat());
-        data.push(0x00); // fee
-        data
-    };
-    let nine = data(9, &[]);
+    let nine = legacy_pool_snapshots(9, &[0xe0; 29], &[]);
     let (snaps, consumed) = decode_snapshots(&nine).expect("nine fields import");
     assert_eq!((snaps.mark.pool_params.len(), consumed), (1, nine.len()));
 
-    let error = decode_snapshots(&data(10, &[0x07]))
+    let error = decode_snapshots(&legacy_pool_snapshots(10, &[0xe0; 29], &[0x07]))
         .unwrap_err()
         .to_string();
     assert!(
         error.contains("SnapShotPool: expected array(9), got array(10)"),
         "{error}"
     );
+}
+
+/// The older layout has a raw reward address, held to the same rule as everywhere else.
+#[test]
+fn a_legacy_snapshot_pool_with_a_wrong_reward_address_is_refused() {
+    for header in [0xe0, 0xe1, 0xf0, 0xf1] {
+        let data = legacy_pool_snapshots(9, &[header; 29], &[]);
+        let (snaps, _) = decode_snapshots(&data).expect("a reward address imports");
+        let pool = snaps.go.pool_params.values().next().unwrap();
+        let address = super::HaskellRewardAccount::Address(vec![header; 29]);
+        assert_eq!(pool.reward_account, address);
+    }
+    for wrong in [&[][..], &[0xe0; 28], &[0xe0; 30], &[0x61; 29], &[0xe2; 29]] {
+        let error = decode_snapshots(&legacy_pool_snapshots(9, wrong, &[]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SnapShotPool[5]"), "{wrong:x?}: {error}");
+    }
 }
 
 /// `StakePoolSnapShot` at cardano-node 11.2.x is `array(11)`: `spssBlsKey ::

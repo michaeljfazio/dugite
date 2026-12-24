@@ -319,6 +319,8 @@ pub fn decode_nonce(data: &[u8]) -> Result<(Hash32, usize), SerializationError> 
 /// - `[0, bytes(28)]` → KeyHash
 /// - `[1, bytes(28)]` → ScriptHash
 ///
+/// Any other tag is refused, as cardano-ledger 8af7a3a915 does (`Credential.hs` L327-343).
+///
 /// Returns `((tag, hash28), bytes_consumed)`.
 pub fn decode_credential(data: &[u8]) -> Result<((u8, Hash28), usize), SerializationError> {
     let (arr_len, mut off) = decode_array_len(data)?;
@@ -330,9 +332,25 @@ pub fn decode_credential(data: &[u8]) -> Result<((u8, Hash28), usize), Serializa
     }
     let (tag, n) = decode_uint(&data[off..])?;
     off += n;
+    let tag = match tag {
+        0 => 0,
+        1 => 1,
+        other => {
+            return Err(SerializationError::CborDecode(format!(
+                "credential: unknown tag {other}"
+            )))
+        }
+    };
     let (hash, n) = decode_hash28(&data[off..])?;
     off += n;
-    Ok(((tag as u8, hash), off))
+    Ok(((tag, hash), off))
+}
+
+/// Decode a raw reward address (`AccountAddress`): `bytes(29)` with the header of one.
+pub(super) fn decode_reward_address(data: &[u8]) -> Result<(Vec<u8>, usize), SerializationError> {
+    let (address, n) = decode_bytes(data)?;
+    crate::decode::reader::check_reward_account(address)?;
+    Ok((address.to_vec(), n))
 }
 
 /// Decode a Haskell `WithOrigin<T>` array header:
@@ -1287,6 +1305,28 @@ mod cap_tests {
         let ((tag, h), _) = decode_credential(&data).unwrap();
         assert_eq!(tag, 1);
         assert_eq!(h.as_bytes(), &[0xCD; 28]);
+    }
+
+    fn refuses_the_credential_tags(tags: &[u64]) {
+        for tag in tags {
+            let mut data = vec![0x82, 0x1b];
+            data.extend(tag.to_be_bytes());
+            data.extend([0x58, 0x1c]);
+            data.extend([0xCD; 28]);
+            let e = decode_credential(&data).unwrap_err().to_string();
+            assert!(e.contains(&format!("unknown tag {tag}")), "{tag}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_credential_of_an_unknown_tag_is_refused() {
+        refuses_the_credential_tags(&[2, 3, 23, 255, u64::MAX]);
+    }
+
+    /// These are 0 and 1 in their lowest 8 bits.
+    #[test]
+    fn a_credential_tag_is_not_cut_to_a_known_one() {
+        refuses_the_credential_tags(&[256, 257, 1 << 32, (1 << 32) + 1]);
     }
 
     // ── decode_with_origin_len ───────────────────────────────────────────────
