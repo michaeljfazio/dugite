@@ -1103,9 +1103,10 @@ fn attach_utxo_store_at_open(
         }
         Err(e) => {
             return Err(anyhow::anyhow!(
-                "UTxO store restore failed: {e}. The store's state is unknown; restart to \
-                 retry the restore, or delete the database and re-import via \
-                 `dugite-node mithril-import`."
+                "UTxO store restore failed: {e}. The store's state is unknown. A restart tries \
+                 the restore again, which helps if a read or a write failed, not if a file is \
+                 damaged. {}",
+                Node::way_to_an_older_snapshot(ledger.tip.point.slot().map(|s| s.0))
             ));
         }
     }
@@ -2340,6 +2341,9 @@ impl Node {
             dugite_ledger::state::LedgerError::UnreadableSnapshot(e) => {
                 SnapshotLoadFailure::Unreadable(e)
             }
+            dugite_ledger::state::LedgerError::DamagedSnapshot { what, .. } => {
+                SnapshotLoadFailure::Damaged(what)
+            }
             e => SnapshotLoadFailure::Unusable(e.to_string()),
         })?;
         dugite_storage::progress::mark();
@@ -3172,6 +3176,13 @@ impl Node {
                     latest.display(),
                     named.display()
                 ),
+                start_point::AdoptFailure::NoSidecar { named, error } => anyhow::anyhow!(
+                    "The start stops: the ledger snapshot {} has no `.meta.json` file, and it \
+                     cannot be written: {error}. The node does not use a snapshot without one, \
+                     and might replay from genesis. Check the disk and permissions and restart. \
+                     The UTxO store was not wiped, and no ledger snapshot was set aside.",
+                    named.display()
+                ),
             })?;
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
@@ -3236,6 +3247,7 @@ impl Node {
         // above, or by its load, which does so with one of another version.
         let mut set_aside = latest_set_aside || !store_schema_current || store_missing;
         let mut failed_load = None;
+        let mut damaged_loads: Vec<(PathBuf, String)> = Vec::new();
         let ordered: Vec<start_point::Candidate> = {
             let db = chain_db
                 .try_read()
@@ -3245,6 +3257,10 @@ impl Node {
                     Ok(state) => state,
                     Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => {
                         failed_load = Some(e);
+                        return None;
+                    }
+                    Err(dugite_ledger::state::LedgerError::DamagedSnapshot { what, .. }) => {
+                        damaged_loads.push((path.to_path_buf(), what));
                         return None;
                     }
                     Err(_) => {
@@ -3274,6 +3290,12 @@ impl Node {
                 &mut load,
                 &mut passed_over,
             );
+            for (path, what) in damaged_loads {
+                if let Some(p) = passed_over.iter_mut().find(|p| p.path == path) {
+                    p.reason = start_point::DAMAGED;
+                    p.damage = Some(start_point::Damage::Ledger(what));
+                }
+            }
             if cut_for_genesis {
                 start_point::name_the_genesis_cut(&mut passed_over);
             }
@@ -3285,6 +3307,7 @@ impl Node {
                         slot: c.slot,
                         reason,
                         unreadable: None,
+                        damage: None,
                     });
                 }
             }
@@ -3331,12 +3354,13 @@ impl Node {
         };
         let ledger_halt = watch::channel(None).0;
         let mut started: Option<LedgerState> = None;
-        let mut not_loaded = |c: &start_point::Candidate, reason: &'static str| {
+        let mut not_loaded_for = |c: &start_point::Candidate, reason: &'static str, damage| {
             passed_over.push(start_point::PassedOver {
                 path: c.path.clone(),
                 slot: c.slot,
                 reason,
                 unreadable: None,
+                damage,
             });
         };
         for candidate in &ordered {
@@ -3362,7 +3386,11 @@ impl Node {
                             || store_missing
                             || (lsm && candidate.must_carry_utxos),
                     ) else {
-                        not_loaded(candidate, "it should carry its own UTxOs and has none");
+                        not_loaded_for(
+                            candidate,
+                            "it should carry its own UTxOs and has none",
+                            None,
+                        );
                         continue;
                     };
                     fixup(&mut state);
@@ -3392,9 +3420,10 @@ impl Node {
                         "Ledger snapshot's tip is not the selected chain's block at its slot; \
                          trying an older one"
                     );
-                    not_loaded(
+                    not_loaded_for(
                         candidate,
                         "the tip in it is not the selected chain's block at its slot",
+                        None,
                     );
                 }
                 // The only start point may be this one, and then the store would be
@@ -3409,13 +3438,25 @@ impl Node {
                         snapshot = %candidate.path.display(),
                         "Failed to load ledger snapshot: {e}; trying an older one"
                     );
-                    not_loaded(candidate, "it could not be loaded, see the warning above");
+                    not_loaded_for(
+                        candidate,
+                        "it could not be loaded, see the warning above",
+                        None,
+                    );
                 }
+                // Deleted below, once the start is known to go on.
+                Err(SnapshotLoadFailure::Damaged(what)) => not_loaded_for(
+                    candidate,
+                    start_point::DAMAGED,
+                    Some(start_point::Damage::Ledger(what)),
+                ),
             }
         }
         if let Some(state) = &started {
             let start_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
             start_point::log_passed_over(&passed_over, start_slot);
+            start_point::settle_damaged(&args.database_path, &passed_over, Some(start_slot))
+                .map_err(|e| Self::unreadable_store_snapshot_error(&e, true))?;
         }
         let started_from = started
             .as_ref()
@@ -3448,7 +3489,20 @@ impl Node {
                     ),
                     None => {}
                 }
-                if any_snapshot_file || !chain_is_empty {
+                let deleted = start_point::settle_damaged(&args.database_path, &passed_over, None)
+                    .map_err(|e| Self::unreadable_store_snapshot_error(&e, true))?;
+                if deleted {
+                    // In place of the warning below: this one must not be missed.
+                    warn!(
+                        "THE WHOLE CHAIN IS NOW REPLAYED FROM GENESIS: the damaged ledger \
+                         snapshot named above was deleted, and there is no other that can be \
+                         used.{passed} The replay can take very long on mainnet. A Mithril import \
+                         avoids it: stop the node and run `dugite-node mithril-import`. The \
+                         stored blocks stay and nothing is downloaded again. The replay saves \
+                         ledger snapshots on the way, from which an interrupted one goes on. An \
+                         older release that wrote this database cannot open it afterwards."
+                    );
+                } else if any_snapshot_file || !chain_is_empty {
                     let reason = if !any_snapshot_file {
                         "there is no ledger snapshot that this version can use"
                     } else if lsm
@@ -3735,11 +3789,10 @@ impl Node {
                             utxo_path.display(),
                             unrepaired.map_or(String::new(), |why| format!(
                                 " The store's tree is damaged and no paired store snapshot \
-                                 can repair it ({why}). If the newest `ledger-snapshot*` \
-                                 file's pair is the one that failed, delete that file (and \
-                                 its `.meta.json`): the next start then picks an older \
-                                 snapshot with its own pair; with no older snapshot the next start \
-                                 replays from genesis and wipes this store."
+                                 can repair it ({why}). {}",
+                                Self::way_to_an_older_snapshot(
+                                    ledger.tip.point.slot().map(|s| s.0)
+                                )
                             ))
                         ));
                     }
@@ -13028,6 +13081,14 @@ impl Node {
         } else {
             ", and no ledger snapshot was set aside"
         };
+        if e.damaged {
+            return anyhow::anyhow!(
+                "The start stops: the UTxO store snapshot of a ledger snapshot is damaged: {e}. A \
+                 restart does not change that. The number after `slot-` in that path is the slot \
+                 of the ledger snapshot. {} The UTxO store was not wiped{kept}.",
+                Self::way_to_an_older_snapshot(None)
+            );
+        }
         let remedy = if e.out_of_file_handles {
             "Raise the limit on open files (`ulimit -n`) and restart."
         } else {
@@ -13037,6 +13098,20 @@ impl Node {
             "The start stops: {e}. Without it the node cannot tell which ledger snapshot to \
              start from. \
              {remedy} The UTxO store was not wiped{kept}."
+        )
+    }
+
+    /// How to make a start go on without the ledger snapshot at `slot`, or at the slot named
+    /// before this text. `ledger-snapshot.bin` must go too: a start gives a file that is only
+    /// there the name of its slot again.
+    fn way_to_an_older_snapshot(slot: Option<u64>) -> String {
+        let slot = slot.map_or("<slot>".to_string(), |s| s.to_string());
+        format!(
+            "To start from an older ledger snapshot, stop the node, move \
+             `ledger-snapshot-epoch*-slot{slot}.bin`, `ledger-snapshot.bin` and the `.meta.json` \
+             file of each out of the database folder, and restart. With no older one that can be \
+             used the node replays the stored blocks from genesis, which can take very long on \
+             mainnet; `dugite-node mithril-import` is the other way."
         )
     }
 
@@ -19736,6 +19811,8 @@ pub(crate) enum SnapshotLoadFailure {
     Unreadable(dugite_ledger::state::UnreadableStoreSnapshot),
     /// Its content is of no use to this node.
     Unusable(String),
+    /// Its content is not what a node wrote: how it shows.
+    Damaged(String),
 }
 
 /// Whether `e` comes from a read that failed for a reason other than the file:

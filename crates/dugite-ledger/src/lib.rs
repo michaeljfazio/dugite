@@ -26,7 +26,7 @@ pub use state::{
     forced_reward_update, infer_backend_from_snapshot, pulsing_wire_view, start_era,
     BackendCheckResult, BlockValidationMode, CertSubState, ConsensusSubState, EpochSubState,
     ForcedRewardUpdate, GenesisConfig, GovSubState, LedgerState, LedgerStateSnapshot,
-    PulsingWireView, ShelleyGenesisTerms, SnapshotBackend, SnapshotMeta, UtxoSubState,
+    PulsingWireView, ShelleyGenesisTerms, Sidecar, SnapshotBackend, SnapshotMeta, UtxoSubState,
     WirePoolRewardInfo,
 };
 pub use utxo::{CompositeUtxoView, UtxoLookup, UtxoSet};

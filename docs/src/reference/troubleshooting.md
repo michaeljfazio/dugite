@@ -118,9 +118,12 @@ last snapshot. A replay saves one every 30 minutes, so at worst it loses the wor
 the last 30 minutes and of a save under way. In the first 30 minutes there is none yet,
 and the replay begins again where it began.
 
-A power cut is another matter: the files of a snapshot are not forced to the disk, so the
-newest one can be damaged after it. If the start stops at it, see
-[Ledger snapshot rejected on startup](#ledger-snapshot-rejected-on-startup).
+After a power cut the same holds: a snapshot counts as saved only when its files have been
+forced to the disk. (Where the file system cannot do that for a folder, the node logs a
+warning, and the newest snapshots can be lost.) If one is damaged all the same, see
+[A damaged ledger snapshot is deleted on startup](#a-damaged-ledger-snapshot-is-deleted-on-startup)
+and
+[The start stops: a UTxO store snapshot is damaged](#the-start-stops-a-utxo-store-snapshot-is-damaged).
 
 `kill -9` skips every one of those steps. The recorded consequences are a
 rebuilt block index at minimum, and — historically — a lost active-chunk index
@@ -498,9 +501,45 @@ upgrade that bumps it — see [Upgrading](./upgrading.md). The file is renamed t
 `<name>.bin.v<NN>-unreadable`, never deleted, and the ledger is rebuilt by
 replaying ImmutableDB chunks. Blocks are not lost.
 
-Related messages that do **not** quarantine (delete the snapshot by hand if they
-recur): `Snapshot is missing the DUGT framing header`, `Snapshot checksum
-mismatch — file may be corrupted`.
+### A damaged ledger snapshot is deleted on startup
+
+**Log:**
+
+```
+This ledger snapshot is damaged, and is deleted: checksum mismatch: expected …, found …
+THE WHOLE CHAIN IS NOW REPLAYED FROM GENESIS: the damaged ledger snapshot named above was deleted, …
+```
+
+The newest ledger snapshot, or its `.meta.json` file, is not what the node wrote: cut
+short by a power cut, for example. The node deletes it, with the UTxO store snapshot saved
+with it, and starts from the next older one, or replays from genesis if there is none.
+cardano-node does the same. A file that cannot be read is never deleted for it: the start
+stops then. A ledger snapshot without its `.meta.json` is passed over and kept, and so is
+one in the format of another version.
+
+**What to do:** nothing, if an older snapshot is used. The second line appears when there
+is none: the replay can take very long on mainnet, and a
+[Mithril import](../running/mithril.md) avoids it. If the damage came without a power cut,
+check the disk and the memory.
+
+### The start stops: a UTxO store snapshot is damaged
+
+**Log:**
+
+```
+The start stops: the UTxO store snapshot of a ledger snapshot is damaged: …
+UTxO store restore failed: … is damaged: checksum mismatch: …
+```
+
+A file in `utxo-store/` is not what the node wrote. Every start checks all of them, and a
+restart does not change the result. The node does not go on by itself (nor does
+cardano-node), and deletes nothing.
+
+**What to do:** stop the node. Move the ledger snapshot of the slot in the message,
+`ledger-snapshot-epoch<epoch>-slot<slot>.bin`, and `ledger-snapshot.bin` out of the
+database folder, each with its `.meta.json` file, and restart. The node starts from the
+next older snapshot. With none it replays from genesis, which can take very long on
+mainnet; a new [Mithril import](../running/mithril.md) is the other way.
 
 ### Ledger replayed from genesis on startup
 
