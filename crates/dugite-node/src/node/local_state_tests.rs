@@ -408,8 +408,9 @@ async fn acquire(h: &Harness, target: &AcquireTarget) -> Result<AcquiredState, A
     acquired.expect("not refused")
 }
 
-/// The replies from `state` to every ledger query without an argument, by tag, and to the two
-/// hard-fork queries (the era history and the era).
+/// The replies from `state` to every ledger query without an argument, by tag, to the two
+/// hard-fork queries (39: the era history, 40: the era), and to `GetEraStart` for each era
+/// (41: Byron, to 48: Dijkstra).
 async fn replies(h: &Harness, state: &AcquiredState) -> Vec<Result<Vec<u8>, String>> {
     let handler = h.node.query_handler.read().await.detached();
     let mut all: Vec<_> = (0..=38)
@@ -422,6 +423,11 @@ async fn replies(h: &Harness, state: &AcquiredState) -> Vec<Result<Vec<u8>, Stri
     for tag in [0, 1] {
         let reply = handler.handle_query_hard_fork(state, &[0x81, tag]);
         assert!(reply.is_ok(), "control: hard-fork query {tag}");
+        all.push(reply);
+    }
+    for era in 0..=7 {
+        let reply = handler.handle_query_anytime(state, &[0x81, 0, era]);
+        assert!(reply.is_ok(), "control: the start of era {era}");
         all.push(reply);
     }
     all
@@ -486,6 +492,9 @@ async fn an_older_block_gives_the_replies_it_gave_at_the_tip() {
 }
 
 /// The same across a hard fork: the older block's era history does not know the new era.
+///
+/// The Babbage block knows of the fork, and so does its era history: with the tip's in its
+/// place only `GetEraStart` for Conway (query 47) has another reply, none.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_of_the_era_before_gives_the_replies_it_gave_at_the_tip() {
     let mut h = node_at_the_origin(8).await;
@@ -497,6 +506,11 @@ async fn a_block_of_the_era_before_gives_the_replies_it_gave_at_the_tip() {
     let state = acquire(&h, &at(first)).await.unwrap();
     let then = replies(&h, &state).await;
     drop(state);
+    // Conway starts at the fork: `Just (Bound 100 s, slot 100, epoch 1, Peras round 0)`. Nothing
+    // is known of the start of Dijkstra, two eras on: `Nothing`.
+    let fork = "81841b00005af3107a400018640100";
+    assert_eq!(then[47], Ok(hex::decode(fork).unwrap()), "Conway's start");
+    assert_eq!(then[48], Ok(vec![0x80]), "Dijkstra's start");
 
     let (from, to) = (EPOCH_LENGTH, 2 * EPOCH_LENGTH);
     let (_, cbor) = h
