@@ -1,18 +1,9 @@
-//! Connection manager — orchestrates peer connections and protocol lifecycle.
+//! The states of a connection, and the limit on how many one address may open in a minute.
 //!
-//! The connection manager is the top-level component that:
-//! - Accepts inbound TCP connections and Unix socket connections
-//! - Establishes outbound TCP connections to peers
-//! - Runs the handshake protocol on new connections
-//! - Spawns protocol tasks (ChainSync, BlockFetch, etc.) based on peer temperature
-//! - Handles connection deduplication and simultaneous open
-//! - Enforces rate limits and connection limits
+//! The connections themselves are managed in dugite-node (`node/connection_lifecycle.rs`).
 
-pub mod handler;
-pub mod manager;
 pub mod state;
 mod window;
 
-pub use handler::ConnectionHandler;
-pub use manager::ConnectionManager;
 pub use state::{ConnectionManagerCounters, ConnectionState, DataFlow, Provenance};
+pub use window::NewConnectionLimit;
