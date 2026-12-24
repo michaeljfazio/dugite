@@ -24,7 +24,8 @@ const PV: u64 = 10;
 
 /// The watch value the forecast gate reads, as a peer subscribing now sees it.
 fn gate_tip(h: &Harness) -> u64 {
-    *h.node.ledger_tip_slot_tx.subscribe().borrow()
+    let tip = *h.node.ledger_tip_slot_tx.subscribe().borrow();
+    tip.expect("the ledger has a block").0
 }
 
 /// A shutdown receiver that never fires.

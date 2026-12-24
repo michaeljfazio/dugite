@@ -7,19 +7,22 @@
 
 use std::sync::atomic::Ordering;
 
+use dugite_ledger::state::header_state::{HeaderClock, HeaderViews};
 use dugite_primitives::block::{Block, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::SlotNo;
+use dugite_primitives::time::{EpochNo, SlotNo};
+use futures::FutureExt;
 
 use super::era_tag_tests::{pool_credentials_with_counter, Harness};
+use super::header_check::{slot_view, Chain, Wait};
 use super::header_shadow_tests::Log;
 
 const PV: u64 = 10;
 
-/// A producer on an empty chain, with an epoch nonce by which its pool leads slot 0.
-async fn leader_of_slot_0() -> Harness {
-    let mut h = Harness::new(PV).await;
+/// A producer on an empty chain with security parameter `k`, with an epoch nonce by which its pool leads slot 0.
+async fn leader_of_slot_0(k: u64) -> Harness {
+    let mut h = Harness::new_with(PV, k, dugite_storage::StorageConfig::default()).await;
     h.enable_forging().await;
     let nonce = (0..=u8::MAX)
         .map(|byte| Hash32::from_bytes([byte; 32]))
@@ -48,7 +51,7 @@ async fn newest(h: &Harness) -> Block {
 /// slot is. The next one goes on top of it, although its slot is 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leader_on_an_empty_chain_forges_in_slot_0_and_goes_on() {
-    let mut h = leader_of_slot_0().await;
+    let mut h = leader_of_slot_0(40).await;
     let (log, _guard) = Log::start();
 
     h.node.try_forge_block_at(SlotNo(0)).await;
@@ -73,7 +76,7 @@ async fn a_leader_on_an_empty_chain_forges_in_slot_0_and_goes_on() {
 /// origin. Ours has the higher opcert number, so it is preferred.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_in_slot_0_is_competed_with() {
-    let mut h = leader_of_slot_0().await;
+    let mut h = leader_of_slot_0(40).await;
     let ours = pool_credentials_with_counter(1).0;
     h.node.forging.replace(Some(ours)).await;
     let theirs = h.forge_at(Era::Conway, PV, 0, 1, Hash32::ZERO).await;
@@ -129,4 +132,101 @@ async fn a_slot_not_after_the_immutable_tip_is_immutable() {
 
     let next = h.forge_first_block_in(slot + 1, slot + 100).await;
     assert!(next.is_some(), "no block after the immutable tip");
+}
+
+/// Whether the node has a ledger view of `slot`: for a header that follows its tip, and for a
+/// block of its own.
+async fn has_view_of(h: &Harness, slot: u64) -> (bool, bool) {
+    let ls = h.node.ledger_state.read().await;
+    let mut views = HeaderViews::default();
+    views.update(&ls, EpochNo(0));
+    let own = ls.header_history();
+    let chain = Chain {
+        intersection: own.current().mark(),
+        parent: own.current(),
+    };
+    let clock = HeaderClock::of(&ls);
+    let header = match slot_view(&clock, &views, ls.security_param, &chain, SlotNo(slot)) {
+        Ok(_) => true,
+        Err(Wait::ForecastRange) => false,
+        Err(other) => panic!("slot {slot}: {other:?}"),
+    };
+    let tip = ls.tip.point.slot().map(|s| s.0);
+    let window = ls.stability_window_3kf;
+    let own_block = !super::should_skip_forge_for_catch_up(tip, slot, window);
+    (header, own_block)
+}
+
+/// `maxFor = addSlots swindow (succWithOrigin at)` (ouroboros-consensus 5.5.0.0
+/// `Shelley/Ledger/SupportsProtocol.hs` L103-127): from the origin the window starts at
+/// slot 0, from a tip in slot 0 at slot 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forecast_from_the_origin_ends_a_slot_before_that_from_slot_0() {
+    const K: u64 = 15;
+    const WINDOW: u64 = 3 * K * 2;
+    let mut h = leader_of_slot_0(K).await;
+    assert_eq!(has_view_of(&h, WINDOW - 1).await, (true, true));
+    assert_eq!(has_view_of(&h, WINDOW).await, (false, false));
+
+    h.node.try_forge_block_at(SlotNo(0)).await;
+
+    let tip = h.ledger_tip_point().await.slot();
+    assert_eq!(tip, Some(SlotNo(0)), "control: a block in slot 0");
+    assert_eq!(has_view_of(&h, WINDOW).await, (true, true));
+    assert_eq!(has_view_of(&h, WINDOW + 1).await, (false, false));
+}
+
+/// Whether the slot clock that `run` starts knows the slot, read in the middle of `slot`.
+async fn clock_knows(h: &mut Harness, slot: u64) -> bool {
+    let start = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+        .expect("the harness genesis system start")
+        .with_timezone(&chrono::Utc);
+    let now = start + chrono::Duration::milliseconds(slot as i64 * 1000 + 500);
+    h.node.slot_clock_now_for_test = Some(Box::new(move || now));
+    let mut clock = h.node.slot_clock();
+    // A known slot is given at the first reading. An unknown one is waited for.
+    match tokio::task::unconstrained(clock.next_wake()).now_or_never() {
+        Some(given) => {
+            assert_eq!(given, Ok(Some(SlotNo(slot))));
+            true
+        }
+        None => false,
+    }
+}
+
+/// The last slot the clock knows, and that it does not know the next.
+async fn assert_clock_ends_after(h: &mut Harness, last: u64, why: &str) {
+    assert!(clock_knows(h, last).await, "{why}: slot {last} is known");
+    assert!(
+        !clock_knows(h, last + 1).await,
+        "{why}: slot {} is not known",
+        last + 1
+    );
+}
+
+/// The clock of `run` knows the slots up to `3k/f` after the ledger's tip, to the end of that
+/// epoch (`applySafeZone`). The tip is the real one: it moves with our own blocks and back
+/// with a rollback. `3k/f` is three epochs here, so that the slot after the origin, 0, and
+/// the slot after a block in slot 0 give different ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_nodes_clock_follows_its_ledger_tip() {
+    let mut h = leader_of_slot_0(50).await;
+    assert_clock_ends_after(&mut h, 299, "origin").await;
+
+    h.node.try_forge_block_at(SlotNo(0)).await;
+    let first = h.ledger_tip_point().await;
+    assert_eq!(first.slot(), Some(SlotNo(0)), "control: our own block");
+    assert_clock_ends_after(&mut h, 399, "a block in slot 0").await;
+
+    let next = h.forge_first_block_in(100, 200).await;
+    assert!(next.is_some(), "control: our own block in epoch 1");
+    assert_clock_ends_after(&mut h, 499, "a block in epoch 1").await;
+
+    assert!(h.node.handle_ledger_rollback(&first).await);
+    assert_eq!(h.ledger_tip_point().await, first, "control: rolled back");
+    assert_clock_ends_after(&mut h, 399, "back to slot 0").await;
+
+    assert!(h.node.handle_ledger_rollback(&Point::Origin).await);
+    assert_eq!(h.ledger_tip_point().await, Point::Origin, "control");
+    assert_clock_ends_after(&mut h, 299, "back to the origin").await;
 }

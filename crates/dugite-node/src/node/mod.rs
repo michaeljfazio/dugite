@@ -1534,8 +1534,9 @@ pub struct Node {
     /// Watch channel publishing the ledger tip slot after every successful
     /// apply (issue #654). Senders are the apply paths; receivers are the
     /// ChainSync clients.
-    /// Payload is `tip.point.slot()` flattened to `u64` (origin → 0).
-    pub(crate) ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+    /// Payload is `tip.point.slot()`: `None` at the origin, which is not a tip in slot 0.
+    pub(crate) ledger_tip_slot_tx:
+        tokio::sync::watch::Sender<Option<dugite_primitives::time::SlotNo>>,
     /// Tests only: this node's volatile retention window, in place of
     /// `DUGITE_VOLATILE_RETAIN`. The variable is process-wide, and `cargo test`
     /// runs a crate's tests as threads of one process, so a test that sets it
@@ -3670,8 +3671,8 @@ impl Node {
         // Issue #654 — watch channel for per-peer eager-validation
         // back-pressure: peers parked on forecast-horizon exhaustion wake
         // when this changes.
-        let initial_tip_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
-        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(initial_tip_slot);
+        let (ledger_tip_slot_tx, _initial_rx) =
+            tokio::sync::watch::channel(ledger.tip.point.slot());
 
         let ledger_state = Arc::new(RwLock::new(ledger));
 
@@ -3890,7 +3891,7 @@ impl Node {
                 let ls = ledger_state
                     .try_read()
                     .expect("ledger_state lock uncontested during init");
-                ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
+                ls.tip.point.slot()
             };
             forging_control::log_kes_validity(
                 &creds,
@@ -4397,11 +4398,10 @@ impl Node {
     /// watch does not compare values. A woken task only re-checks its header,
     /// so a repeat costs one comparison.
     pub(crate) fn publish_ledger_view(&self, ls: &LedgerState) {
-        let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
         self.header_shadow.publish(ls);
-        self.set_ledger_tip_watch(new_tip_slot);
+        self.set_ledger_tip_watch(ls.tip.point.slot());
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
         // only fire when the ledger can EXECUTE the resulting plan. Published from
@@ -4430,7 +4430,7 @@ impl Node {
     /// snapshot's tip. A start from a snapshot more than a stability window behind
     /// the ChainDB tip then parked every peer on "beyond forecast horizon", and
     /// nothing could be fetched to move it: a permanent halt.
-    pub(crate) fn set_ledger_tip_watch(&self, slot: u64) {
+    pub(crate) fn set_ledger_tip_watch(&self, slot: Option<dugite_primitives::time::SlotNo>) {
         self.ledger_tip_slot_tx.send_replace(slot);
     }
 
@@ -7065,28 +7065,7 @@ impl Node {
         let mut clock_fatal: Option<forge_clock::ClockStop> = None;
         // It is its own task (see `forge_clock::spawn_slot_clock`), so nothing
         // this loop does can delay it.
-        let mut slot_clock = forge_clock::spawn_slot_clock(forge_clock::ForgeClock::new(
-            self.era_history.clone(),
-            self.shelley_genesis.as_ref().and_then(|g| {
-                chrono::DateTime::parse_from_rfc3339(&g.system_start)
-                    .ok()
-                    .map(|t| dugite_primitives::time::SystemStart {
-                        utc_time: t.with_timezone(&chrono::Utc),
-                    })
-            }),
-            forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
-            self.slot_clock_now(),
-            // The ledger tip the era summary is built from: the watch the apply
-            // path publishes after every block (Origin as slot 0), so the clock
-            // never waits for the ledger lock a block apply holds.
-            {
-                let tip = self.ledger_tip_slot_tx.subscribe();
-                Box::new(move || match *tip.borrow() {
-                    0 => None,
-                    slot => Some(dugite_primitives::time::SlotNo(slot)),
-                })
-            },
-        ));
+        let mut slot_clock = forge_clock::spawn_slot_clock(self.slot_clock());
 
         // A SIGHUP that replaced the forging credentials.
         let mut forging_rx = self.forging.subscribe();
@@ -8008,6 +7987,27 @@ impl Node {
             slots_per_kes_period: self.consensus.slots_per_kes_period,
             max_kes_evolutions: self.consensus.max_kes_evolutions,
         }
+    }
+
+    /// The slot clock `run` starts, on this node's era history and ledger tip.
+    pub(crate) fn slot_clock(&mut self) -> forge_clock::ForgeClock {
+        // The ledger tip the era summary is built from: the watch the apply path
+        // publishes after every block, so the clock never waits for the ledger lock a
+        // block apply holds.
+        let tip = self.ledger_tip_slot_tx.subscribe();
+        forge_clock::ForgeClock::new(
+            self.era_history.clone(),
+            self.shelley_genesis.as_ref().and_then(|g| {
+                chrono::DateTime::parse_from_rfc3339(&g.system_start)
+                    .ok()
+                    .map(|t| dugite_primitives::time::SystemStart {
+                        utc_time: t.with_timezone(&chrono::Utc),
+                    })
+            }),
+            forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
+            self.slot_clock_now(),
+            Box::new(move || *tip.borrow()),
+        )
     }
 
     /// The wall clock the slot clock reads: `Utc::now`, or a test's own clock.
@@ -11095,7 +11095,6 @@ impl Node {
                     // move it).  When we *are* at tip, every block
                     // publishes, so latency-sensitive callers (forging,
                     // RPC) see the live view.
-                    let local_tip = block_slot.0;
                     let at_tip = own_tip_current;
                     // Always publish on era / epoch transitions even during
                     // catch-up so consumers that key off those (epoch
@@ -11164,7 +11163,7 @@ impl Node {
                             refresh_heavy_at_tip_gauges(&self.metrics, &ls);
                         }
                         self.header_shadow.publish(&ls);
-                        self.set_ledger_tip_watch(local_tip);
+                        self.set_ledger_tip_watch(Some(block_slot));
                     }
                     (delta, items)
                 }

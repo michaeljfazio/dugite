@@ -679,6 +679,18 @@ impl EraHistory {
     ///   its safe zone counts from ITS start (`TransitionKnown`, L211-235), and
     ///   later eras are not part of the summary.
     ///
+    /// "Known" here means that this history has the successor. Haskell asks the ledger of
+    /// the tip instead (`singleEraTransition`), and the answers differ around a fork:
+    /// - Byron: this history has Shelley from the start, so its boundary is always known.
+    ///   Haskell knows it when the update that ends Byron is stable.
+    /// - A fork between later eras: this history has the new era from its first block on.
+    ///   Haskell knows the fork before that: when the vote for it is certain, or always if
+    ///   the configuration names its epoch.
+    ///
+    /// The slot clock differs only in when a node with an old tip says that it is too far
+    /// behind to know the slot. No block is made more or less: the forge asks for a ledger
+    /// view of the slot too, and has none there.
+    ///
     /// The open era is bounded exactly as `EraSummaryExport`'s consumers in the
     /// N2C `GetInterpreter` answer do (`with_final_era_horizon`).
     pub fn summary_at_tip(&self, ledger_tip: Option<SlotNo>) -> Summary {

@@ -159,7 +159,7 @@ fn a_producer_with_an_empty_topology_forges() {
         // returns, so wait for both.
         let observe = async {
             loop {
-                let now = *rx.borrow();
+                let now = rx.borrow().map_or(0, |slot| slot.0);
                 if now <= tip {
                     if checks() >= FORGE_SLOTS {
                         return None;
