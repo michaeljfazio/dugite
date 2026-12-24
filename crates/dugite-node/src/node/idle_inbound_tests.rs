@@ -896,6 +896,56 @@ where
     });
 }
 
+/// The governor makes a peer hot at once when it has taken the connection that the peer
+/// has with us, not when it looks again 2 s later.
+#[test]
+fn a_peer_whose_connection_we_take_is_hot_at_once() {
+    super::empty_topology_tests::with_hang_guard("taken_is_hot", || async {
+        let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
+        let (mut h, node) = super::handshake_reply_tests::node_without_peers(|_| {}).await;
+        let root = super::handshake_reply_tests::free_addr();
+        // Not dialled, so that its own connection is the only one.
+        let topology = format!(
+            r#"{{ "localRoots": [ {{
+                "accessPoints": [ {{ "address": "127.0.0.1", "port": {} }} ],
+                "advertise": false, "trustable": true, "valency": 1, "behindFirewall": true
+            }} ], "publicRoots": [] }}"#,
+            root.port()
+        );
+        std::fs::write(&h.node.topology_path, topology).unwrap();
+        h.node.topology = crate::topology::Topology::load(&h.node.topology_path).unwrap();
+        // The node runs on this thread too.
+        let (log, _guard) = super::forge_clock_tests::capture_logs();
+        let peer = async {
+            let start = Instant::now();
+            let mut conn = loop {
+                let conn =
+                    PeerConnection::connect(node.n2n, node.magic, false, false, None, Some(root));
+                match conn.await {
+                    Ok(conn) => break conn,
+                    Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            while log.lines_with("cold -> warm complete: using").is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(60), "not taken");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let warm = Instant::now();
+            // `MsgFindIntersect`
+            let find = recv(conn.chainsync_server_channel.as_mut().unwrap()).await;
+            assert_eq!(find[..2], [0x82, 0x04]);
+            let waited = warm.elapsed();
+            assert!(waited < Duration::from_millis(1500), "hot after {waited:?}");
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = peer => {}
+        }
+    });
+}
+
 /// Take the node's connection, and use it.
 async fn dialled_and_used(listener: &tokio::net::TcpListener, magic: u64) -> PeerConnection {
     let (stream, from) = listener.accept().await.unwrap();

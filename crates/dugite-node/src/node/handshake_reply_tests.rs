@@ -451,7 +451,7 @@ pub(super) struct Target {
 
 /// A free loopback address for a node to listen on. It is below the ephemeral
 /// ports, so no other test in this process is given it before the node binds.
-fn free_addr() -> SocketAddr {
+pub(super) fn free_addr() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let base = (std::process::id() % 9000) as u16;
     loop {

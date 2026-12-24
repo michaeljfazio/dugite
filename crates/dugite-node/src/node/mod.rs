@@ -7704,6 +7704,13 @@ impl Node {
                                             && !lifecycle.may_dial(&addr, &pm)
                                         {
                                             lifecycle.handle_governor_action(action, &mut pm).await;
+                                            // cardano-node's governor decides again as
+                                            // soon as a promotion has ended (ouroboros-network
+                                            // 2.1.1.0 `Governor/Monitor.hs`, `jobs`). One that
+                                            // we dialled is made hot at once.
+                                            if pm.is_established(&addr) {
+                                                governor_ticker.reset_immediately();
+                                            }
                                         }
                                     }
                                     dugite_network::peer::governor::GovernorAction::PromoteToHot(addr) => {
