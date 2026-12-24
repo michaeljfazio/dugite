@@ -1710,19 +1710,12 @@ pub(crate) fn decode_reject_reason(decoder: &mut minicbor::Decoder<'_>) -> Optio
     }
     let _ = decoder.array().ok()?;
     let _era_idx = decoder.u8().ok()?;
-    let n_errors = decoder.array().ok()??;
-    if n_errors == 0 {
+    let reasons = read_list_entries(decoder, |decoder| {
+        let reason = decode_conway_pred_failure(decoder);
+        Some(reason.unwrap_or_else(|| "(undecodable error)".to_string()))
+    })?;
+    if reasons.is_empty() {
         return Some("no errors in ApplyTxError".to_string());
-    }
-
-    let mut reasons = Vec::new();
-    for _ in 0..n_errors {
-        if let Some(reason) = decode_conway_pred_failure(decoder) {
-            reasons.push(reason);
-        } else {
-            reasons.push("(undecodable error)".to_string());
-            break;
-        }
     }
     Some(reasons.join("; "))
 }
@@ -1748,6 +1741,40 @@ fn read_map_entries<'b, T>(
             }
             out.push(entry(decoder)?);
         },
+    }
+    Some(out)
+}
+
+/// Read every entry of a CBOR list or set, definite or indefinite: `encodeList` and
+/// `encodeSet` go indefinite above 23 entries, and a set has the tag 258
+/// (cardano-ledger-binary `Encoding/Encoder.hs` L464-508, rev 8af7a3a915).
+///
+/// `entry` gives the text of one entry. One that it cannot read is shown as `?`, and the next
+/// is read after its end. `None` if this is no list, or a list without its end.
+fn read_list_entries<'b>(
+    decoder: &mut minicbor::Decoder<'b>,
+    mut entry: impl FnMut(&mut minicbor::Decoder<'b>) -> Option<String>,
+) -> Option<Vec<String>> {
+    let start = decoder.position();
+    if !matches!(decoder.tag(), Ok(tag) if tag.as_u64() == 258) {
+        decoder.set_position(start);
+    }
+    let len = decoder.array().ok()?;
+    let mut out = Vec::new();
+    loop {
+        match len {
+            Some(len) if out.len() as u64 == len => break,
+            None if decoder.datatype().ok()? == minicbor::data::Type::Break => {
+                decoder.skip().ok()?;
+                break;
+            }
+            _ => {}
+        }
+        let start = decoder.position();
+        let text = entry(decoder);
+        decoder.set_position(start);
+        decoder.skip().ok()?;
+        out.push(text.unwrap_or_else(|| "?".to_string()));
     }
     Some(out)
 }
@@ -1818,63 +1845,22 @@ fn decode_conway_gov_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<Stri
     match gov_tag {
         // Tag 0: GovActionsDoNotExist — [GovActionId, ...]
         0 => {
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut ids: Vec<String> = Vec::new();
-            for _ in 0..n {
-                if let Some(id) = decode_gov_action_id(decoder) {
-                    ids.push(id);
-                } else {
-                    let _ = decoder.skip();
-                }
-            }
+            let ids = read_list_entries(decoder, decode_gov_action_id)?;
             Some(format!("GovActionsDoNotExist({})", ids.join(",")))
         }
         // Tag 5: DisallowedVoters — [(Voter, GovActionId), ...]
         5 => {
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut parts: Vec<String> = Vec::new();
-            for _ in 0..n {
-                let _ = decoder.array().ok()?; // pair array
-                let voter = decode_voter_str(decoder).unwrap_or_else(|| {
-                    let _ = decoder.skip();
-                    "?voter".to_string()
-                });
-                let action = decode_gov_action_id(decoder).unwrap_or_else(|| {
-                    let _ = decoder.skip();
-                    "?action".to_string()
-                });
-                parts.push(format!("{voter}@{action}"));
-            }
+            let parts = read_list_entries(decoder, decode_vote_str)?;
             Some(format!("DisallowedVoters({})", parts.join(",")))
         }
         // Tag 9: VotingOnExpiredGovAction — [(Voter, GovActionId), ...]
         9 => {
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut parts: Vec<String> = Vec::new();
-            for _ in 0..n {
-                let _ = decoder.array().ok()?;
-                let voter = decode_voter_str(decoder).unwrap_or_else(|| {
-                    let _ = decoder.skip();
-                    "?voter".to_string()
-                });
-                let action = decode_gov_action_id(decoder).unwrap_or_else(|| {
-                    let _ = decoder.skip();
-                    "?action".to_string()
-                });
-                parts.push(format!("{voter}@{action}"));
-            }
+            let parts = read_list_entries(decoder, decode_vote_str)?;
             Some(format!("VotingOnExpiredGovAction({})", parts.join(",")))
         }
         // Tag 14: VotersDoNotExist — [Voter, ...]
         14 => {
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut voters: Vec<String> = Vec::new();
-            for _ in 0..n {
-                voters.push(decode_voter_str(decoder).unwrap_or_else(|| {
-                    let _ = decoder.skip();
-                    "?voter".to_string()
-                }));
-            }
+            let voters = read_list_entries(decoder, decode_voter_str)?;
             Some(format!("VotersDoNotExist({})", voters.join(",")))
         }
         // Tag 16: ProposalReturnAccountDoesNotExist — bytes
@@ -1887,14 +1873,11 @@ fn decode_conway_gov_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<Stri
         }
         // Tag 18: UnelectedCommitteeVoters — [Credential, ...]
         18 => {
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut creds: Vec<String> = Vec::new();
-            for _ in 0..n {
-                let _ = decoder.array().ok()?;
-                let disc = decoder.u8().ok().unwrap_or(99);
-                let hash = decoder.bytes().ok().unwrap_or(&[]);
-                creds.push(format!("{}:{}", disc, hex::encode(hash)));
-            }
+            let creds = read_list_entries(decoder, |decoder| {
+                decoder.array().ok()?;
+                let disc = decoder.u8().ok()?;
+                Some(format!("{disc}:{}", hex::encode(decoder.bytes().ok()?)))
+            })?;
             Some(format!("UnelectedCommitteeVoters({})", creds.join(",")))
         }
         other => {
@@ -1910,6 +1893,13 @@ fn decode_gov_action_id(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
     let hash = decoder.bytes().ok()?;
     let idx = decoder.u32().ok()?;
     Some(format!("{}#{}", hex::encode(hash), idx))
+}
+
+/// Decode a `(Voter, GovActionId)` into `voter@action`.
+fn decode_vote_str(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
+    decoder.array().ok()?;
+    let voter = decode_voter_str(decoder)?;
+    Some(format!("{voter}@{}", decode_gov_action_id(decoder)?))
 }
 
 /// Decode a `Voter` from the CBOR stream: `array(2)[disc, hash28_bytes]`.
@@ -1942,11 +1932,8 @@ fn decode_conway_utxow_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<St
         }
         // Tag 2: MissingVKeyWitnessesUTXOW — tag(258) set of missing keyhashes
         2 => {
-            let n = decode_tagged_set_count(decoder).unwrap_or(0);
-            // Skip keyhash bytes
-            for _ in 0..n {
-                let _ = decoder.skip();
-            }
+            let keys = read_list_entries(decoder, |_| Some(String::new()))?;
+            let n = keys.len();
             Some(format!(
                 "MissingVKeyWitnessesUTXOW: {n} missing key witness(es)"
             ))
@@ -1985,15 +1972,7 @@ fn decode_conway_utxo_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Optio
     match tag {
         // Tag 1: BadInputsUTxO — tag(258) set of TxIn
         1 => {
-            let n = decode_tagged_set_count(decoder).unwrap_or(0);
-            let mut inputs = Vec::new();
-            for _ in 0..n {
-                if let Some(txin) = decode_txin(decoder) {
-                    inputs.push(txin);
-                } else {
-                    let _ = decoder.skip();
-                }
-            }
+            let inputs = read_list_entries(decoder, decode_txin)?;
             Some(format!("BadInputsUTxO: [{}]", inputs.join(", ")))
         }
         // Tag 2: OutsideValidityIntervalUTxO — [ValidityInterval, current_slot]
@@ -2129,29 +2108,15 @@ fn decode_conway_utxos_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Opti
                      but every script PASSED (PassedUnexpectedly)"
                 )),
                 1 => {
-                    let n = decoder.array().ok().flatten().unwrap_or(0);
-                    let mut msgs: Vec<String> = Vec::new();
-                    for _ in 0..n {
-                        // FailureDescription = [1, text, bytes]
-                        if decoder.array().ok().is_none() {
-                            break;
+                    let msgs = read_list_entries(decoder, |decoder| {
+                        // FailureDescription = [1, text, bytes]. The bytes are the base64
+                        // `PlutusWithContext` blob: input for `plutus debug`, not shown.
+                        decoder.array().ok()?;
+                        if decoder.u8().ok()? != 1 {
+                            return None;
                         }
-                        match decoder.u8() {
-                            Ok(1) => {}
-                            _ => {
-                                let _ = decoder.skip();
-                                continue;
-                            }
-                        }
-                        let text = decoder.str().ok().map(str::to_string);
-                        // The base64 `PlutusWithContext` blob: consumed, not
-                        // rendered — it is diagnostic input for `plutus debug`,
-                        // not a human-readable reason.
-                        let _ = decoder.skip();
-                        if let Some(t) = text {
-                            msgs.push(t);
-                        }
-                    }
+                        Some(decoder.str().ok()?.to_string())
+                    })?;
                     if msgs.is_empty() {
                         Some(format!(
                             "ValidationTagMismatch: transaction declared is_valid = \
@@ -2172,20 +2137,8 @@ fn decode_conway_utxos_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Opti
         }
         1 => {
             // CollectErrors NonEmpty(CollectError)
-            let n = decoder.array().ok().flatten().unwrap_or(0);
-            let mut parts: Vec<String> = Vec::new();
-            for _ in 0..n {
-                if let Some(s) = decode_collect_error(decoder) {
-                    parts.push(s);
-                } else {
-                    let _ = decoder.skip();
-                }
-            }
-            if parts.is_empty() {
-                Some("CollectErrors: <unparsed>".to_string())
-            } else {
-                Some(format!("CollectErrors: [{}]", parts.join(", ")))
-            }
+            let parts = read_list_entries(decoder, decode_collect_error)?;
+            Some(format!("CollectErrors: [{}]", parts.join(", ")))
         }
         other => Some(format!("ConwayUtxosPredFailure(tag={other})")),
     }
@@ -2222,15 +2175,7 @@ fn decode_conway_context_error(decoder: &mut minicbor::Decoder<'_>) -> Option<St
     let _ = decoder.array().ok()?;
     let tag = decoder.u8().ok()?;
     if tag == 15 {
-        let n = decoder.array().ok().flatten().unwrap_or(0);
-        let mut inputs: Vec<String> = Vec::new();
-        for _ in 0..n {
-            if let Some(s) = decode_txin(decoder) {
-                inputs.push(s);
-            } else {
-                let _ = decoder.skip();
-            }
-        }
+        let inputs = read_list_entries(decoder, decode_txin)?;
         Some(format!(
             "ReferenceInputsNotDisjointFromInputs: [{}]",
             inputs.join(", ")
@@ -2239,21 +2184,6 @@ fn decode_conway_context_error(decoder: &mut minicbor::Decoder<'_>) -> Option<St
         let _ = decoder.skip();
         Some(format!("ConwayContextError(tag={tag})"))
     }
-}
-
-/// Decode a CBOR tag(258) set header and return the array length.
-/// Consumes the tag and array header, leaving the decoder positioned at the first element.
-fn decode_tagged_set_count(decoder: &mut minicbor::Decoder<'_>) -> Option<u64> {
-    // Try to consume tag 258; if not present, just read the array directly
-    let pos = decoder.position();
-    if let Ok(tag) = decoder.tag() {
-        if tag.as_u64() != 258 {
-            decoder.set_position(pos);
-        }
-    } else {
-        decoder.set_position(pos);
-    }
-    decoder.array().ok()?
 }
 
 /// Decode a single TxIn `[tx_hash_bytes, tx_index]` into a human-readable `"hex#index"` string.
@@ -2445,6 +2375,166 @@ mod tests {
             let text = decode_reject_reason(&mut dec).expect("decodes");
             assert_eq!(text.matches("=>1").count(), n, "{n} withdrawals: {text}");
         }
+    }
+
+    /// `ApplyTxError` with the Conway failures `failures`, as `decode_reject_reason` reads it.
+    fn rejection(failures: Vec<u8>) -> Vec<u8> {
+        [&[0x81, 0x82, 0x06][..], &failures].concat()
+    }
+
+    /// A list of `entries`: definite up to 23, indefinite above.
+    fn list(entries: &[Vec<u8>]) -> Vec<u8> {
+        let all = entries.concat();
+        if entries.len() <= 23 {
+            [&[0x80 | entries.len() as u8][..], &all].concat()
+        } else {
+            [&[0x9f][..], &all, &[0xff]].concat()
+        }
+    }
+
+    /// The 28 or 32 bytes of a hash, with their head.
+    fn hash<const N: usize>(i: usize) -> Vec<u8> {
+        [&[0x58, N as u8][..], &[i as u8; N]].concat()
+    }
+
+    fn shown(bytes: &[u8]) -> Option<String> {
+        decode_reject_reason(&mut minicbor::Decoder::new(bytes))
+    }
+
+    /// Every refusal with a list or a set names all of its entries, however many there are.
+    #[test]
+    fn a_rejection_names_every_entry_of_a_list_of_any_length() {
+        const SET: &[u8] = &[0xd9, 0x01, 0x02];
+        let tx_in = |i| [vec![0x82], hash::<32>(i), vec![5]].concat();
+        let voter = |i| [vec![0x82, 2], hash::<28>(i)].concat();
+        let vote = |i| [vec![0x82], voter(i), tx_in(i)].concat();
+        let description = |i: usize| {
+            let text = format!("script {i:03}");
+            [vec![0x83, 1, 0x6a], text.into_bytes(), vec![0x41, 0]].concat()
+        };
+        // CollectError `NoRedeemer`, with any payload.
+        let collect_error = |i: usize| vec![0x82, 0, i as u8 % 24];
+
+        type Entry<'a> = &'a dyn Fn(usize) -> Vec<u8>;
+        // What comes before the list, one entry, and the text that each entry has once.
+        let cases: [(&str, Vec<u8>, Entry, &str); 11] = [
+            ("GovActionsDoNotExist", vec![0x82, 3, 0x82, 0], &tx_in, "#5"),
+            (
+                "DisallowedVoters",
+                vec![0x82, 3, 0x82, 5],
+                &vote,
+                "DRep-key:",
+            ),
+            (
+                "VotingOnExpiredGovAction",
+                vec![0x82, 3, 0x82, 9],
+                &vote,
+                "DRep-key:",
+            ),
+            (
+                "VotersDoNotExist",
+                vec![0x82, 3, 0x82, 14],
+                &voter,
+                "DRep-key:",
+            ),
+            (
+                "UnelectedCommitteeVoters",
+                vec![0x82, 3, 0x82, 18],
+                &voter,
+                "2:",
+            ),
+            (
+                "BadInputsUTxO",
+                [&[0x82, 1, 0x82, 0, 0x82, 1][..], SET].concat(),
+                &tx_in,
+                "#5",
+            ),
+            (
+                // Without the tag, as before protocol version 9.
+                "BadInputsUTxO",
+                vec![0x82, 1, 0x82, 0, 0x82, 1],
+                &tx_in,
+                "#5",
+            ),
+            (
+                "ReferenceInputsNotDisjointFromInputs",
+                vec![0x82, 1, 0x82, 0, 0x82, 0, 0x82, 1, 0x81, 0x82, 3, 0x82, 15],
+                &tx_in,
+                "#5",
+            ),
+            (
+                "ValidationTagMismatch",
+                vec![0x82, 1, 0x82, 0, 0x82, 0, 0x83, 0, 0xf5, 0x82, 1],
+                &description,
+                "script ",
+            ),
+            (
+                "CollectErrors",
+                vec![0x82, 1, 0x82, 0, 0x82, 0, 0x82, 1],
+                &collect_error,
+                "NoRedeemer",
+            ),
+            // The failures themselves.
+            (
+                "missing key",
+                vec![],
+                &|_| vec![0x82, 1, 0x82, 2, 0x80],
+                "missing key",
+            ),
+        ];
+        for n in [1, 23, 24, 100] {
+            for (name, before, entry, each) in &cases {
+                let entries: Vec<_> = (0..n).map(entry).collect();
+                let failures = if before.is_empty() {
+                    list(&entries)
+                } else {
+                    [&[0x81][..], before, &list(&entries)].concat()
+                };
+                let text = shown(&rejection(failures)).expect("decodes");
+                assert!(text.contains(name), "{name}: {text}");
+                assert_eq!(text.matches(each).count(), n, "{name}: {text}");
+            }
+
+            let keys: Vec<_> = (0..n).map(hash::<28>).collect();
+            let missing = [&[0x81, 0x82, 1, 0x82, 2][..], SET, &list(&keys)].concat();
+            assert_eq!(
+                shown(&rejection(missing)).unwrap(),
+                format!("MissingVKeyWitnessesUTXOW: {n} missing key witness(es)")
+            );
+        }
+    }
+
+    /// An entry of an unknown shape does not hide the ones after it, neither in the list of
+    /// failures nor in one failure's own list.
+    #[test]
+    fn what_follows_an_unreadable_entry_is_still_shown() {
+        let tx_in = |i| [vec![0x82], hash::<32>(i), vec![5]].concat();
+        let inputs = list(&[tx_in(1), vec![0x82, 0x9f, 0xff, 0x00], tx_in(2)]);
+        let failures = list(&[
+            vec![0x82, 1, 0x60],                         // no UTXOW failure
+            vec![0x82, 1, 0x82, 0, 0x83, 7, 0, 0x81, 0], // UTXO tag 7, not read
+            [&[0x82, 1, 0x82, 0, 0x82, 1][..], &inputs].concat(),
+        ]);
+        let (one, two) = (hex::encode([1; 32]), hex::encode([2; 32]));
+        assert_eq!(
+            shown(&rejection(failures)).unwrap(),
+            format!(
+                "(undecodable error); ConwayUtxoPredFailure(tag=7); \
+                 BadInputsUTxO: [{one}#5, ?, {two}#5]"
+            )
+        );
+        assert_eq!(
+            shown(&rejection(vec![0x80])).unwrap(),
+            "no errors in ApplyTxError"
+        );
+    }
+
+    /// A list that claims more than the message has is not read to its end.
+    #[test]
+    fn a_rejection_cut_short_ends() {
+        let huge = [&[0x9bu8][..], &[0xff; 8]].concat();
+        assert_eq!(shown(&rejection(huge)), None);
+        assert_eq!(shown(&rejection(vec![0x9f, 0x82, 7, 0x61, b'x'])), None);
     }
 
     /// #1484: the era in a `QueryIfCurrent` is a parameter, not a constant. cardano-cli
