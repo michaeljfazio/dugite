@@ -106,17 +106,21 @@ at most.
 
 **During the ledger replay of a start**, a stop saves a ledger snapshot of what is
 replayed so far and exits; the next start goes on from there. Only in the last part of
-the replay, the newest blocks up to the security parameter (2160 on mainnet), it saves
+the replay, among the newest blocks, which are still in the VolatileDB, it saves
 none, because a start cannot begin among them: the next one goes on from the snapshot
 before. The 90 s do not end it
 while a step of the replay finishes or the snapshot is being written. Measured on
 preprod with 1.1 million UTxOs, by a version that also rebuilt its indexes on a stop:
 8 s. For mainnet it is not measured yet.
 
-If the node is killed all the same, or the power goes, the next start goes on from the
+If the node is killed all the same, the next start goes on from the
 last snapshot. A replay saves one every 30 minutes, so at worst it loses the work of
 the last 30 minutes and of a save under way. In the first 30 minutes there is none yet,
 and the replay begins again where it began.
+
+A power cut is another matter: the files of a snapshot are not forced to the disk, so the
+newest one can be damaged after it. If the start stops at it, see
+[Ledger snapshot rejected on startup](#ledger-snapshot-rejected-on-startup).
 
 `kill -9` skips every one of those steps. The recorded consequences are a
 rebuilt block index at minimum, and — historically — a lost active-chunk index
@@ -512,8 +516,11 @@ holds cannot be placed on the chain then, so the store is wiped and computed aga
 Those ledger snapshots are renamed to `<name>.bin.v<NN>-unreadable`, not deleted.
 Blocks are not lost, and nothing is downloaded again.
 
-**What to do:** nothing, but it can take long. A replay that is interrupted goes on
-from the snapshots it saves. `dugite-node mithril-import` is faster.
+**What to do:** nothing, but it can take very long. If you stop the replay with SIGTERM,
+it saves a ledger snapshot and the next start goes on from there. If it is killed, the
+next start goes on from the last snapshot; the replay saves one every 30 minutes. See
+[Stopping the Node](#stopping-the-node) for both. `dugite-node mithril-import` avoids the
+replay.
 
 **Removing the store by hand:** in this version it is safe to remove the whole
 `utxo-store/` alone. A ledger snapshot that needs it is set aside; one that

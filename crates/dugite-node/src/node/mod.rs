@@ -3010,7 +3010,7 @@ impl Node {
                          later Mithril snapshot (`dugite-node mithril-import`). Or delete the \
                          folder {} and restart: the node then starts from its own newest ledger \
                          snapshot or, without one, replays the stored blocks from genesis, which \
-                         can take days on mainnet.",
+                         can take very long on mainnet.",
                         snapshot_dir.display(),
                         db.get_tip().point,
                         haskell_ledger_dir.display()
@@ -3466,8 +3466,8 @@ impl Node {
                          {reason}.{passed} The stored blocks stay and nothing is \
                          downloaded again. This takes a while; \
                          it saves ledger snapshots on the way, from which an interrupted replay \
-                         goes on. Where Mithril snapshots exist, `dugite-node mithril-import` is \
-                         faster. An older release that wrote this database cannot open it \
+                         goes on. Where Mithril snapshots exist, `dugite-node mithril-import` \
+                         avoids it. An older release that wrote this database cannot open it \
                          afterwards."
                     );
                 }
@@ -12840,8 +12840,8 @@ impl Node {
                      so a restart does not change that. No UTxO store of the node was wiped. \
                      Import another Mithril snapshot (`dugite-node mithril-import`). Or delete \
                      {at} and restart: the node then starts from its own newest ledger snapshot \
-                     or, without one, replays the stored blocks from genesis, which can take days \
-                     on mainnet. Please report this message",
+                     or, without one, replays the stored blocks from genesis, which can take very \
+                     long on mainnet. Please report this message",
                     at = snapshot_dir.display()
                 ))
                 .into())
