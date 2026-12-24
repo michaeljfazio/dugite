@@ -76,6 +76,13 @@ has been fetched, and the next fastest is asked. So each faster peer without the
 a slower one that has it by no more than one poll. A peer that has not been measured for 15 seconds
 may go first, to be measured.
 
+While the node syncs in Genesis mode, the measured bandwidth does not count. As in Haskell
+(`peersOrder`), the peer that is being asked for blocks stays first as long as it has something to
+fetch, and a new peer, or one that connects anew, is last. If chain selection runs out of work later
+than `blockFetchGracePeriod` (10 seconds by default) after the first request, the peer is replaced:
+it is no longer the ChainSync Jumping dynamo, it gives up the slot, and it goes to the end of the
+order (Haskell `checkLastChainSelStarvation`).
+
 A peer is asked for blocks only while its chain is one that chain selection would prefer over
 ours: longer, or as long and winning the tiebreak of the era, and not forking off before our
 immutable tip (Haskell `plausibleCandidateChain`). This is judged again on every decision. The
