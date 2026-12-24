@@ -16,7 +16,7 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::transaction::*;
-use dugite_primitives::value::{Lovelace, Value};
+use dugite_primitives::value::{AssetName, Lovelace, Value};
 
 use super::forge_snapshot::forge_snapshot;
 use super::forge_snapshot::tests::{block_on, slot_config, with_tip_in_epoch_4};
@@ -660,5 +660,73 @@ fn acquire_cost_on_a_mainnet_sized_ledger() {
             );
             (ls.epochs.rupd_snapshot, ls.epochs.rupd_fold) = after_mark;
         }
+    }
+}
+
+/// The passes over the UTxO store that a start makes: the address index and the stake
+/// distribution one after the other, and both in one pass.
+#[test]
+#[ignore = "a measurement on 4M outputs, meaningful in release only"]
+fn start_passes_cost_on_a_mainnet_sized_utxo_set() {
+    use dugite_ledger::UtxoStore;
+    for outputs in [1_400_000u32, 4_000_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || UtxoStore::open(dir.path().join("store")).unwrap();
+        {
+            let mut store = open();
+            store.set_indexing_enabled(false);
+            for i in 0..outputs {
+                let mut value = Value::lovelace(FUND + u64::from(i));
+                if i % 3 == 0 {
+                    let asset = AssetName::new(i.to_be_bytes().to_vec()).unwrap();
+                    let assets = BTreeMap::from([(asset, 1)]);
+                    value.multi_asset.insert(hash28(i % 10_000, 0x01), assets);
+                }
+                let address = Address::Base(BaseAddress {
+                    network: NetworkId::Testnet,
+                    payment: Credential::VerificationKey(hash28(i / 2, 0x02)),
+                    stake: Credential::VerificationKey(hash28(i % ACCOUNTS, 0xAC)),
+                });
+                store.insert(txin(i, 0x20), output(address, value));
+            }
+            store.save_snapshot("cost").unwrap();
+        }
+        let start = |one_pass: bool| {
+            let mut ledger = LedgerState::new(params());
+            // Opening reads the snapshot's files, not its entries.
+            let mut store = open();
+            store.restore_from_snapshot("cost").unwrap();
+            let begin = Instant::now();
+            let index = if one_pass {
+                ledger.attach_utxo_store_and_rebuild_stake(store).unwrap();
+                Duration::ZERO
+            } else {
+                ledger.attach_utxo_store(store).unwrap();
+                let index = begin.elapsed();
+                ledger.rebuild_stake_distribution();
+                index
+            };
+            let took = begin.elapsed();
+            assert_eq!(ledger.utxo.utxo_set.len(), outputs as usize);
+            let stake = &ledger.certs.stake_distribution.stake_map;
+            assert_eq!(stake.len(), ACCOUNTS.min(outputs) as usize);
+            (index, took)
+        };
+        // One round to warm the file cache, then in turns.
+        start(true);
+        let [mut index, mut two, mut one]: [Vec<Duration>; 3] = [(); 3].map(|()| Vec::new());
+        for _ in 0..3 {
+            let (first, both) = start(false);
+            index.push(first);
+            two.push(both);
+            one.push(start(true).1);
+        }
+        println!(
+            "COST start, {outputs} outputs: two passes {:.0} ms (the index {:.0} ms), one pass \
+             {:.0} ms",
+            median(two),
+            median(index),
+            median(one)
+        );
     }
 }

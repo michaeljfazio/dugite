@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use tempfile::TempDir;
@@ -174,6 +175,8 @@ pub struct UtxoStore {
     address_index: HashMap<Address, HashSet<TransactionInput>>,
     /// When false, address index operations are skipped (for fast replay).
     indexing_enabled: bool,
+    /// See [`Self::full_scans`].
+    full_scans: AtomicU64,
     /// The first failure, of the store or of one of its views.
     failures: Arc<Failures>,
     /// Owned temporary directory for test-only stores created via `new_temp()`.
@@ -337,6 +340,7 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
+            full_scans: AtomicU64::new(0),
             failures: Default::default(),
             #[cfg(test)]
             _temp_dir: None,
@@ -526,6 +530,7 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
+            full_scans: AtomicU64::new(0),
             failures: Default::default(),
             _temp_dir: Some(dir),
         })
@@ -992,6 +997,7 @@ impl UtxoStore {
     where
         F: FnMut(TransactionInput, TransactionOutput),
     {
+        self.full_scans.fetch_add(1, Ordering::Relaxed);
         // Split on the first byte of the 36-byte key so that chunks are
         // non-overlapping.  Each chunk is [[prefix, 0..0], [prefix, FF..FF]]
         // (inclusive both ends — matches LsmTree::range semantics).
@@ -1023,8 +1029,14 @@ impl UtxoStore {
         }
     }
 
-    /// Rebuild the address index by scanning all UTxO entries.
-    /// Must be called after opening from a snapshot.
+    /// How often every entry was read ([`Self::scan_all`]) since the store was
+    /// opened. On a mainnet-size set one such pass takes seconds to minutes.
+    pub fn full_scans(&self) -> u64 {
+        self.full_scans.load(Ordering::Relaxed)
+    }
+
+    /// Rebuild the address index and the entry count by scanning all UTxO
+    /// entries. Must be called after opening from a snapshot.
     ///
     /// Uses [`scan_all`] to stream entries one at a time, avoiding the
     /// multi-GB intermediate `Vec` that `iter()` + rebuild produced prior
@@ -1032,6 +1044,15 @@ impl UtxoStore {
     ///
     /// [`scan_all`]: Self::scan_all
     pub fn rebuild_address_index(&mut self) {
+        self.rebuild_address_index_with(|_, _| ());
+    }
+
+    /// [`Self::rebuild_address_index`], showing `visit` every entry on the way:
+    /// for a caller that needs all of them too, and would read the set again.
+    pub fn rebuild_address_index_with<F>(&mut self, mut visit: F)
+    where
+        F: FnMut(&TransactionInput, &TransactionOutput),
+    {
         self.address_index.clear();
         let mut count = 0usize;
         // Rebuild into a local map so we don't need `&mut self` inside the
@@ -1039,6 +1060,7 @@ impl UtxoStore {
         let mut address_index: HashMap<Address, HashSet<TransactionInput>> = HashMap::new();
         self.scan_all(|input, output| {
             count += 1;
+            visit(&input, &output);
             address_index
                 .entry(output.address)
                 .or_default()
@@ -1397,6 +1419,89 @@ mod tests {
             .unwrap());
         started.attach_utxo_store(store).unwrap();
         assert!(entries(&started) == at_the_snapshot);
+    }
+
+    /// The address index, the count and the stake from one pass are those of a
+    /// pass each, on a store that a start attaches and on one a replay leaves.
+    #[test]
+    fn one_pass_gives_the_index_the_count_and_the_stake_of_two() {
+        use crate::state::LedgerState;
+        use dugite_primitives::address::{BaseAddress, PointerAddress};
+        use dugite_primitives::credentials::{Credential, Pointer};
+        use dugite_primitives::network::NetworkId;
+        let ledger = |pointers_excluded| {
+            let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            let mut ledger = LedgerState::new(params);
+            ledger.epochs.ptr_stake_excluded = pointers_excluded;
+            ledger
+        };
+        let key = |b: u8| {
+            Credential::VerificationKey(dugite_primitives::hash::Hash28::from_bytes([b; 28]))
+        };
+        let filled = || {
+            let mut store = UtxoStore::new_temp().unwrap();
+            for i in 0..=255u8 {
+                let mut output = make_output(u64::from(i % 5) * 1_000);
+                match i % 3 {
+                    0 => {
+                        output.address = Address::Base(BaseAddress {
+                            network: NetworkId::Mainnet,
+                            payment: key(i % 4),
+                            stake: key(i % 7),
+                        })
+                    }
+                    1 => {
+                        output.address = Address::Pointer(PointerAddress {
+                            network: NetworkId::Mainnet,
+                            payment: key(i % 4),
+                            pointer: Pointer {
+                                slot: u64::from(i % 11),
+                                tx_index: 0,
+                                cert_index: 0,
+                            },
+                        })
+                    }
+                    _ => {}
+                }
+                store.insert(make_input(i, 0), output);
+            }
+            // What the pass has to set, not find.
+            store.address_index.clear();
+            store.count = 0;
+            store
+        };
+        for pointers_excluded in [false, true] {
+            let mut two = ledger(pointers_excluded);
+            two.attach_utxo_store(filled()).unwrap();
+            assert!(two.certs.stake_distribution.stake_map.is_empty());
+            two.rebuild_stake_distribution();
+            assert!(!two.certs.stake_distribution.stake_map.is_empty());
+            assert_eq!(two.epochs.ptr_stake.is_empty(), pointers_excluded);
+
+            let mut attached = ledger(pointers_excluded);
+            attached
+                .attach_utxo_store_and_rebuild_stake(filled())
+                .unwrap();
+            let mut replayed = ledger(pointers_excluded);
+            replayed.utxo.utxo_set.attach_store(filled());
+            replayed.rebuild_address_index_and_stake();
+            for one in [&attached, &replayed] {
+                let store = |l: &LedgerState| {
+                    let s = l.utxo.utxo_set.store().unwrap();
+                    (s.address_index.clone(), s.count, s.full_scans())
+                };
+                let ((index, count, scans), (index_2, count_2, scans_2)) =
+                    (store(one), store(&two));
+                assert_eq!((count, count_2), (256, 256));
+                assert_eq!((scans, scans_2), (1, 2));
+                assert!(index == index_2);
+                assert_eq!(
+                    one.certs.stake_distribution.stake_map,
+                    two.certs.stake_distribution.stake_map
+                );
+                assert_eq!(one.epochs.ptr_stake, two.epochs.ptr_stake);
+            }
+        }
     }
 
     #[test]

@@ -203,18 +203,12 @@ pub(super) async fn crash_n_ahead(
     crash_n_ahead_as(storage, n, variant, OutputDatum::None, Some(n)).await
 }
 
-/// As [`crash_n_ahead`], with `datum` in the output of the last block, for a
-/// store that wrote its buffer to a run after block `flushed_after`. The blocks
-/// after that one are lost to it.
-pub(super) async fn crash_n_ahead_as(
+/// A node whose ImmutableDB has a block, its tip and the tip's block number.
+async fn node_with_an_immutable_block(
     storage: dugite_storage::StorageConfig,
-    n: usize,
-    variant: Variant,
-    datum: OutputDatum,
-    flushed_after: Option<usize>,
-) -> Crash {
+) -> (Harness, (u64, Hash32), u64) {
     crate::node::era_tag_tests::retain_volatile_blocks(2);
-    let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+    let mut h = Harness::new_with(PV, 2, storage).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
     while h
@@ -230,6 +224,20 @@ pub(super) async fn crash_n_ahead_as(
         tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
         h.node.run_background_maintenance().await;
     }
+    (h, tip, block_no)
+}
+
+/// As [`crash_n_ahead`], with `datum` in the output of the last block, for a
+/// store that wrote its buffer to a run after block `flushed_after`. The blocks
+/// after that one are lost to it.
+pub(super) async fn crash_n_ahead_as(
+    storage: dugite_storage::StorageConfig,
+    n: usize,
+    variant: Variant,
+    datum: OutputDatum,
+    flushed_after: Option<usize>,
+) -> Crash {
+    let (mut h, mut tip, mut block_no) = node_with_an_immutable_block(storage.clone()).await;
     let sk = key();
     let mut input = TransactionInput {
         transaction_id: Hash32::from_bytes([0x45; 32]),
@@ -3001,4 +3009,53 @@ async fn an_unlabelled_store_taken_after_the_start_up_check_changes_nothing() {
         !lsm_form_snapshots(&db).is_empty(),
         "snapshots not set aside"
     );
+}
+
+/// A start reads the whole UTxO set once, for the address index and the stake together.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_reads_the_utxo_set_once() {
+    let (mut h, mut tip, block_no) = node_with_an_immutable_block(lsm()).await;
+    let stake = Credential::VerificationKey(dugite_primitives::hash::Hash28::from_bytes([7; 28]));
+    let mut output = out(&key(), 5_000_000);
+    output.address = Address::Base(dugite_primitives::address::BaseAddress {
+        network: NetworkId::Testnet,
+        payment: stake.clone(),
+        stake: stake.clone(),
+    });
+    let address = output.address.clone();
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x46; 32]),
+        index: 0,
+    };
+    {
+        // Past the stake that the blocks keep, so that only a pass over the set finds it.
+        let mut ls = h.node.ledger_state.write().await;
+        ls.utxo.utxo_set.insert(input, output);
+    }
+    h.node.save_ledger_snapshot().await;
+    let saved = h.ledger_tip_point().await;
+    // k = 2 blocks more: a start takes only a snapshot that deep.
+    for number in block_no + 1..=block_no + 2 {
+        tip = extend(&mut h, tip.0 + 1, number, tip.1).await;
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+    }
+    let image = tempfile::tempdir().expect("tempdir");
+    copy_image(h.dir.path(), image.path());
+    drop(h);
+
+    let node = build_node(image.path(), lsm());
+    let mut ls = node.ledger_state.write().await;
+    assert_eq!(ls.tip.point, saved, "control: from the snapshot");
+    let key = stake.to_typed_hash32();
+    let kept = &ls.certs.stake_distribution.stake_map;
+    assert_eq!(kept.get(&key), Some(&Lovelace(5_000_000)));
+    let kept = kept.clone();
+    assert_eq!(ls.utxo.utxo_set.utxos_at_address(&address).len(), 1);
+    assert_eq!(ls.utxo.utxo_set.store().unwrap().full_scans(), 1);
+    ls.rebuild_stake_distribution();
+    assert!(ls.certs.stake_distribution.stake_map == kept);
 }

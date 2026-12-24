@@ -2065,16 +2065,14 @@ impl Node {
                 // Re-enable address indexing and rebuild the index
                 let mut ls = ledger_state.blocking_write();
                 ls.utxo.utxo_set.set_indexing_enabled(true);
-                info!("Post-replay: rebuilding address index");
-                ls.utxo.utxo_set.rebuild_address_index();
-                metrics.record_progress();
                 // Rebuild stake distribution from the full UTxO set to correct any
                 // residual state from the pre-replay snapshot. After this single
                 // rebuild, incremental tracking is accurate and needs_stake_rebuild
                 // self-disables at the next epoch boundary.
-                info!("Post-replay: rebuilding stake distribution");
+                info!("Post-replay: rebuilding address index and stake distribution");
                 ls.epochs.needs_stake_rebuild = true;
-                ls.rebuild_stake_distribution();
+                ls.rebuild_address_index_and_stake();
+                metrics.record_progress();
                 // Recompute pool_stake for all mark/set/go snapshots using the
                 // freshly rebuilt stake_distribution and current reward_accounts.
                 info!("Post-replay: recomputing snapshot pool stakes");
@@ -2698,16 +2696,17 @@ impl Node {
         {
             let mut ls = self.ledger_state.write().await;
             ls.utxo.utxo_set.set_indexing_enabled(true);
-            ls.utxo.utxo_set.rebuild_address_index();
             // Rebuild stake distribution from the full UTxO set to correct any
             // residual state from the pre-replay snapshot. After this single
             // rebuild, incremental tracking is accurate and needs_stake_rebuild
             // self-disables at the next epoch boundary. With the volatile
             // window kept, it was done at the window's anchor instead: doing
             // it again here would change the tip state without a delta.
-            if !keep_volatile_window {
+            if keep_volatile_window {
+                ls.utxo.utxo_set.rebuild_address_index();
+            } else {
                 ls.epochs.needs_stake_rebuild = true;
-                ls.rebuild_stake_distribution();
+                ls.rebuild_address_index_and_stake();
                 // Recompute pool_stake for all mark/set/go snapshots.
                 ls.recompute_snapshot_pool_stakes();
                 self.header_shadow.publish_recomputed(&ls);
