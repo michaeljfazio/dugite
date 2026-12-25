@@ -435,7 +435,8 @@ pub struct EpochSubState {
     /// [`Self::rupd_pulser_started`] is false, so the two move together.
     pub rupd_monetary: Option<super::reward_pulser::MonetaryStep>,
 
-    /// The full `nesRu :: StrictMaybe PulsingRewUpdate` (#1071) — WIRE-ONLY.
+    /// The full `nesRu :: StrictMaybe PulsingRewUpdate` (#1071). Queries report it, and the
+    /// boundary reads its likelihoods; what is paid does not depend on it.
     /// `None` = `SNothing`; `Some(Pulsing(snap))` / `Some(Complete(snap))`
     /// mirror [`Self::rupd_pulser_started`]/[`Self::rupd_monetary`] but also
     /// carry `rewLikelihoods`/`rewLeaders`, which neither of those track, and
@@ -446,7 +447,8 @@ pub struct EpochSubState {
     /// A DELIBERATE second copy of "does a pulser exist", not the N-copies
     /// trap this repo is scarred by (#932/#938/#985): [`Self::rupd_pulser_started`]
     /// gates CONSENSUS and is read by every existing #1072 test; this field
-    /// feeds only the N2C encoder and is written/consumed at exactly the same
+    /// feeds the N2C encoder and the pools' likelihoods at the boundary
+    /// ([`Self::frozen_non_myopic`]), and is written/consumed at exactly the same
     /// two call sites as the pair above (`apply.rs`'s freeze, and the
     /// boundary's clear) — see the doc on `rupd_pulser_started` for why they
     /// were not collapsed into one `Option`.
@@ -501,6 +503,29 @@ pub struct EpochSubState {
 }
 
 impl EpochSubState {
+    /// The `nonMyopic` record of this epoch's reward update from its frozen likelihoods, or
+    /// `None` if none are frozen.
+    ///
+    /// The boundary and the queries take this one instead of computing the likelihoods again:
+    /// they are 32-bit floats from the C library's `pow` and `log`, which differ in the last
+    /// bit between platforms. cardano-node stores them with the ledger state, so after an
+    /// import, or a restart with a snapshot from another machine, it goes on with those.
+    ///
+    /// The record of this epoch, `Self::non_myopic`, only changes at the boundary, which also
+    /// removes the update. So a finished update that still holds that same record was written by
+    /// an earlier build, whose `complete` left it as it was.
+    pub fn frozen_non_myopic(&self) -> Option<super::non_myopic::NonMyopic> {
+        let update = self.rupd_snapshot.as_ref()?;
+        let snap = update.snapshot();
+        if snap.likelihoods.is_empty() {
+            return None;
+        }
+        if update.is_json_visible() && snap.non_myopic != self.non_myopic {
+            return Some(snap.non_myopic.clone());
+        }
+        Some(snap.updated_non_myopic())
+    }
+
     /// This state without the maps over all accounts that no local query reads as they are:
     /// a copy of either takes long, and this one is made under the ledger's lock.
     ///

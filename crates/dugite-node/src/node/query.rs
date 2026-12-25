@@ -872,7 +872,7 @@ fn build_completed_reward_update(
         .iter()
         .map(|(k, v)| (*k, *v))
         .collect();
-    let rupd = dugite_ledger::compute_reward_update(
+    let mut rupd = dugite_ledger::compute_reward_update(
         &inputs.epochs.prev_protocol_params,
         &inputs.epochs.prev_d,
         inputs.epochs.prev_protocol_version_major,
@@ -892,6 +892,9 @@ fn build_completed_reward_update(
         // cloning here leaves it untouched for that consumer.
         inputs.epochs.rupd_fold.fold.clone(),
     );
+    if let Some(non_myopic) = inputs.epochs.frozen_non_myopic() {
+        rupd.non_myopic = non_myopic;
+    }
 
     let mut rs: Vec<(Vec<u8>, Vec<crate::node::n2c_query::types::RewardWireEntry>)> = rupd
         .raw_rewards

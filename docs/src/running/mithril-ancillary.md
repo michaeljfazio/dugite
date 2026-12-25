@@ -34,10 +34,13 @@ On disk the handoff is a two-stage one:
    `haskell-ledger.renaming` for a moment before the import, and
    `haskell-ledger.imported` after it, until it is deleted.
 
-One part of the state is not imported: a reward update that cardano-node had already begun
-for the epoch. dugite computes it itself at the epoch boundary. Until
-then `query ledger-state` (`DebugNewEpochState`) shows no reward update where cardano-node
-shows one.
+The import also takes over the reward update that cardano-node had begun or finished for the
+epoch, so `query ledger-state` (`DebugNewEpochState`) shows the same one as cardano-node. dugite
+computes its amounts again from the rest of the state and compares them. If they do not follow
+from it, the state is not imported: the rewards at the next epoch boundary could then differ from
+cardano-node's. This can happen with a valid state, if the first block of its epoch came more than
+4k/f slots into the epoch (172,800 on mainnet and preprod). Import another Mithril snapshot then;
+one from the next epoch does not have this reward update.
 
 If ancillary is requested but no `ledger/` directory was unpacked, the import is
 a **hard error** — precisely so the node cannot silently come up on

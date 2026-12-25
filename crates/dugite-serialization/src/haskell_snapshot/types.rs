@@ -83,9 +83,52 @@ pub struct HaskellNewEpochState {
     /// nothing and reports converging-but-wrong values for ~20 epochs, with no
     /// way to tell that it is wrong.
     pub non_myopic: HaskellNonMyopic,
+    /// `nesRu`: `None` until the first block after the epoch's stabilisation window.
+    pub reward_update: Option<HaskellRewardUpdate>,
     /// How many UTxO entries a `state` file held in its own UTxO field, where cardano-node
     /// writes none. They are not decoded.
     pub skipped_utxo_entries: u64,
+}
+
+/// A reward as cardano-node writes it: whether it is a member's (else the leader's), the pool
+/// and the amount.
+pub type HaskellReward = (bool, Hash28, i64);
+
+/// `PulsingRewUpdate`: what an import needs of it, and what it can compare.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HaskellRewardUpdate {
+    /// The rewards are being computed, some stake credentials with every block.
+    Pulsing {
+        /// `rewFees`
+        fees: i64,
+        /// `rewDeltaR1`
+        delta_r1: i64,
+        /// `rewDeltaT1`
+        delta_t1: i64,
+        /// `rewLikelihoods`: 32-bit floats, whose last bit depends on the machine.
+        likelihoods: HashMap<Hash28, Vec<f32>>,
+        /// `fvTotalStake`
+        total_stake: i64,
+        /// `fvAddrsRew`: the accounts registered when the computation started.
+        accounts: Vec<(u8, Hash28)>,
+        /// Credentials per block.
+        pulse_size: u64,
+        /// How many credentials are still to do (the size of `balance`).
+        remaining: usize,
+    },
+    /// The rewards are there, and the next epoch boundary pays them.
+    Complete {
+        /// `deltaF` as written, which is the fee pot.
+        fees: i64,
+        /// `deltaT`
+        delta_treasury: i64,
+        /// `deltaR` as written: what leaves the reserves.
+        delta_reserves: i64,
+        /// `rs`: every reward, also those of accounts which are not registered.
+        rewards: Vec<((u8, Hash28), Vec<HaskellReward>)>,
+        /// `nonMyopic`, which the boundary puts into the epoch state as it is.
+        non_myopic: HaskellNonMyopic,
+    },
 }
 
 /// `NonMyopic` as it appears in a Haskell ledger snapshot.

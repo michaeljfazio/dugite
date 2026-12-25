@@ -6,6 +6,11 @@
 //!   `import_haskell_ledger_snapshot` makes, with the ImpSpec genesis values
 //!   (see `imp_state`'s module doc). The UTxO is inserted the way the node
 //!   inserts a tables blob.
+//! * The one call of the import left out is the one that takes over the reward
+//!   update `nesRu`. With it, the updated non-myopic record of `st_out` would be
+//!   a copy of the one in `st`; without it, dugite computes the likelihoods, and
+//!   they are compared. [`import_state`] makes the call on a copy, which must
+//!   succeed.
 //! * Both rules go through `LedgerState::apply_block` in
 //!   `BlockValidationMode::ValidateAll`, the path every block (network,
 //!   forged, replayed) takes. `process_epoch_transition` is documented as
@@ -42,20 +47,22 @@ const TIP_HASH: [u8; 32] = [0xA0; 32];
 const IMP_NETWORK_MAGIC: u64 = 123_456;
 
 /// Build dugite's ledger state from a decoded ImpSpec state.
-pub fn import_state(imp: ImpState) -> (LedgerState, Option<u64>) {
+///
+/// An error is the import's refusal of the state's reward update: it does not
+/// follow from the rest of the state as dugite computes it.
+pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String> {
     let ImpState {
         kind,
         nes,
         utxo,
         env_slot,
-        reward_update_present,
         ..
     } = imp;
     // The tip position only matters for `finalise_genesis_derived_windows`
     // (reward-pulser flag) and the block connection below.
     let tip_slot = match kind {
         RuleKind::Ledger => env_slot.unwrap_or(0).saturating_sub(1),
-        RuleKind::NewEpoch => reconstruct_tip_slot(nes.epoch.0, reward_update_present),
+        RuleKind::NewEpoch => reconstruct_tip_slot(nes.epoch.0, nes.reward_update.is_some()),
     };
     let hs = to_haskell_ledger_state(nes, tip_slot, Hash32::from_bytes(TIP_HASH));
     let mut state = LedgerState::from_haskell_snapshot(&hs);
@@ -76,10 +83,17 @@ pub fn import_state(imp: ImpState) -> (LedgerState, Option<u64>) {
     state.node_network = Some(NetworkId::Testnet);
     state.max_lovelace_supply = IMP_MAX_LOVELACE_SUPPLY;
 
+    if kind == RuleKind::NewEpoch {
+        state
+            .clone()
+            .import_reward_update(hs.new_epoch_state.reward_update.as_ref())
+            .map_err(|e| format!("import refused: {e}"))?;
+    }
+
     for (i, o) in utxo {
         state.utxo.utxo_set.insert(i, o);
     }
-    (state, env_slot)
+    Ok((state, env_slot))
 }
 
 fn block(slot: u64, txs: Vec<dugite_primitives::transaction::Transaction>) -> Block {

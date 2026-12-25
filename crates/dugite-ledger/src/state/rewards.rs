@@ -434,14 +434,14 @@ pub(crate) fn pulse_rupd_member_fold(
 
 /// The member-fold terms `startStep` fixes at the mark: the per-pool table the
 /// fold reads (rewarded pools only), `rewLikelihoods` and `rewLeaders`.
-type StartStepMemberTerms = (
+pub(super) type StartStepMemberTerms = (
     HashMap<Hash28, PoolRewardInfo>,
     HashMap<Hash28, Likelihood>,
     HashMap<Hash32, Vec<RewardEntry>>,
 );
 
 /// [`StartStepMemberTerms`], from the inputs frozen at the mark.
-fn start_step_member_terms(
+pub(super) fn start_step_member_terms(
     epochs: &super::substates::EpochSubState,
     go: &StakeSnapshot,
     monetary: &super::reward_pulser::MonetaryStep,

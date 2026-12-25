@@ -92,9 +92,6 @@ pub struct ImpState {
     pub carried: Carried,
     /// `LedgerEnv.ledgerSlotNo` (LEDGER only).
     pub env_slot: Option<u64>,
-    /// `nesRu` is `SJust` (NEWEPOCH only). The production decoder skips the
-    /// field; see [`reconstruct_tip_slot`].
-    pub reward_update_present: bool,
 }
 
 /// Decode `st` (or `st_out`) of `vec` for its rule.
@@ -107,14 +104,12 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
         RuleKind::NewEpoch => {
             let (nes, entries) = decode_bare_new_epoch_state(bytes)
                 .map_err(|e| format!("NewEpochState decode: {e}"))?;
-            let reward_update_present = nes_reward_update_present(bytes)?;
             Ok(ImpState {
                 kind,
                 nes,
                 utxo: convert_utxo(&entries, IMP_ERA)?,
                 carried: Carried { nes_level: true },
                 env_slot: None,
-                reward_update_present,
             })
         }
         RuleKind::Ledger => {
@@ -157,6 +152,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
                 gov_state: ls.gov_state,
                 instant_stake: ls.instant_stake,
                 non_myopic: HaskellNonMyopic::default(),
+                reward_update: None,
                 skipped_utxo_entries: 0,
             };
             Ok(ImpState {
@@ -165,7 +161,6 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
                 utxo: convert_utxo(&ls.utxo, IMP_ERA)?,
                 carried: Carried { nes_level: false },
                 env_slot: Some(env.slot),
-                reward_update_present: false,
             })
         }
     }
@@ -223,22 +218,6 @@ fn decode_ledger_env(env_cbor: &[u8]) -> Result<LedgerEnv, String> {
         reserves,
         pp,
     })
-}
-
-/// `nesRu :: StrictMaybe PulsingRewUpdate` is `NewEpochState[4]`; `SJust` is
-/// `array(1)`. The production decoder skips the field (dugite recomputes the
-/// reward update), so the harness reads only its presence.
-fn nes_reward_update_present(bytes: &[u8]) -> Result<bool, String> {
-    let mut d = minicbor::Decoder::new(bytes);
-    d.array().map_err(|e| format!("NES: {e}"))?;
-    for i in 0..4 {
-        d.skip().map_err(|e| format!("NES[{i}]: {e}"))?;
-    }
-    let n = d
-        .array()
-        .map_err(|e| format!("NES[4]: {e}"))?
-        .ok_or("NES[4]: indefinite")?;
-    Ok(n == 1)
 }
 
 /// The slot dugite's imported ledger tip should sit at.
