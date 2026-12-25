@@ -91,6 +91,17 @@ gone() { # gone <pid>: ends within 5 s
     done
 }
 
+# started <pid>: until the job is the sleep it was started as. A signal that comes
+# before, while the job is still a copy of this shell, can get lost.
+started() {
+    local i=0
+    while case "$(ps -o comm= -p "$1")" in sleep | */sleep) false ;; esac; do
+        [ "$i" -lt 600 ] || return 1
+        sleep 0.1
+        i=$((i + 1))
+    done
+}
+
 PIDS="$D/pids"
 mkdir -p "$PIDS"
 MAIN_PID=$$
@@ -110,20 +121,49 @@ sleep 30 >/dev/null 2>&1 &
 call=$!
 disown "$call" # as a call left by a job that was ended: recorded, not a job here
 : > "$PIDS/$call"
+check "the job to end runs" started "$job"
+check "the call to end runs" started "$call"
 load_cleanup
 check "cleanup ends the own jobs" gone "$job"
 check "cleanup ends the recorded calls" gone "$call"
 
-sleep 30 &
-parent=$!
-(
-    MAIN_PID=$parent
-    sample_one() { :; }
-    sample_loop
-) &
-loop=$!
-kill "$parent"
-check "the sample loop ends with its parent" gone "$loop"
+# sampler_ends [deaf]: 0 if the sample loop ends with its parent, 1 if it goes on,
+# 2 if that was not measured. It counts the loop's rounds, not seconds: a round that
+# had begun may end, no further one may begin. "deaf" is a loop that never sees the end.
+sampler_ends() {
+    local parent loop n rc=2 i=0
+    : > "$D/rounds"
+    sleep 600 &
+    parent=$!
+    (
+        MAIN_PID=$parent
+        if [ "${1:-}" = deaf ]; then parent_alive() { :; }; fi
+        sample_one() { :; }
+        sleep() { echo >> "$D/rounds"; command sleep "$@"; }
+        sample_loop
+    ) &
+    loop=$!
+    while [ ! -s "$D/rounds" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+    # KILL does not get lost, however early it comes; the wait reaps the parent
+    kill -KILL "$parent"
+    wait "$parent" 2>/dev/null || true
+    n=$(wc -l < "$D/rounds")
+    while [ "$n" -gt 0 ] && [ "$i" -lt 1200 ]; do
+        kill -0 "$loop" 2>/dev/null || rc=0
+        # counted after that, so also the rounds of a loop that has ended by now
+        [ "$(wc -l < "$D/rounds")" -le $((n + 1)) ] || rc=1
+        [ "$rc" = 2 ] || break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -KILL "$loop" 2>/dev/null || true
+    wait "$loop" 2>/dev/null || true
+    return "$rc"
+}
+check "the sample loop ends with its parent" sampler_ends
+rc=0
+sampler_ends deaf || rc=$?
+check "a loop that outlives its parent is found" test "$rc" = 1
 
 # The whole script against a fake cardano-cli: funding, splits, submits, verdict.
 cat > "$D/cli" <<'EOF'
