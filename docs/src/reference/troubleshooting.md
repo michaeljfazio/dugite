@@ -549,10 +549,16 @@ mainnet; a new [Mithril import](../running/mithril.md) is the other way.
 The start stops: the stake in the ledger snapshot at … is not that of its UTxO set: …
 ```
 
-The node keeps the stake block by block, and every start compares it with the outputs in
-the UTxO store. A difference is a fault of the node, not of the disk. With the wrong
-stake the node could refuse valid blocks or forge invalid ones, so it does not run. Nothing
-is deleted, and every restart ends in the same way.
+The node keeps the stake block by block. A start from a ledger snapshot whose outputs are
+in the UTxO store compares the two. A difference is a fault of the node, not of the disk.
+With the wrong stake the node could refuse valid blocks or forge invalid ones, so it does
+not run. Nothing is deleted, and every restart from this snapshot ends in the same way.
+
+These starts compare nothing:
+
+- a start from genesis, or with an empty UTxO store
+- a start from a ledger snapshot that holds the outputs itself, as one written with
+  `--utxo-backend in-memory` does: the node adds up the stake from them
 
 **What to do:** keep the message and please report it. Then do one of these:
 
