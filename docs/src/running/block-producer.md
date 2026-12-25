@@ -411,7 +411,7 @@ The epoch nonce is critical for VRF leader election. It is serialized in the led
 
 On startup, after loading a ledger snapshot, the node rebuilds the stake distribution from the UTxO store to ensure consistency:
 
-1. `rebuild_stake_distribution()` recomputes per-pool stake totals from the current UTxO set and delegation map.
+1. It adds up the stake of every credential from the UTxO store, and compares it with the stake in the ledger snapshot. If they differ, [the start stops](../reference/troubleshooting.md#the-start-stops-the-stake-is-not-that-of-the-utxo-set).
 2. `recompute_snapshot_pool_stakes()` updates the mark/set/go snapshots so that the "set" snapshot (used for leader election) reflects the rebuilt distribution.
 
 This runs automatically when the UTxO store is non-empty. After completion, the node logs the pool's stake in the "set" snapshot:

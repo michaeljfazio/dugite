@@ -541,6 +541,32 @@ database folder, each with its `.meta.json` file, and restart. The node starts f
 next older snapshot. With none it replays from genesis, which can take very long on
 mainnet; a new [Mithril import](../running/mithril.md) is the other way.
 
+### The start stops: the stake is not that of the UTxO set
+
+**Log:**
+
+```
+The start stops: the stake in the ledger snapshot at … is not that of its UTxO set: …
+```
+
+The node keeps the stake block by block, and every start compares it with the outputs in
+the UTxO store. A difference is a fault of the node, not of the disk. With the wrong
+stake the node could refuse valid blocks or forge invalid ones, so it does not run. Nothing
+is deleted, and every restart ends in the same way.
+
+**What to do:** keep the message and please report it. Then do one of these:
+
+- Import the ledger state again with [`dugite-node mithril-import`](../running/mithril.md),
+  with the ancillary archive. It replaces all of the state.
+- Move `utxo-store/` and every `ledger-snapshot*` file out of the database folder, and
+  restart. The node makes the state again from the stored blocks. That can take very long
+  on mainnet, and can repeat the fault if this version causes it.
+
+An older ledger snapshot is not a safe way out: the fault can be older than it.
+
+If the message is about `the ledger state of the Mithril import`, see
+[If the first start stops](../running/mithril.md#if-the-first-start-stops).
+
 ### Ledger replayed from genesis on startup
 
 **Log:**

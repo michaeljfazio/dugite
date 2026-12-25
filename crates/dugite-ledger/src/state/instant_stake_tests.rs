@@ -620,9 +620,6 @@ fn the_first_boundary_after_a_restart_does_not_read_the_utxo_set() {
         let mut ledger = LedgerState::load_snapshot(&dir.path().join("ledger.bin")).unwrap();
         // Of the configuration, not in the file.
         ledger.security_param = c.ledger.security_param;
-        // So that only the pass over the store can give the right stake.
-        ledger.certs.stake_distribution.stake_map.clear();
-        ledger.epochs.ptr_stake.clear();
         assert!(ledger.restore_utxo_store_before_attach(&mut store).unwrap());
         let before = store.full_scans();
         ledger.attach_utxo_store_and_rebuild_stake(store).unwrap();
@@ -652,7 +649,7 @@ fn the_first_boundary_after_a_restart_does_not_read_the_utxo_set() {
 }
 
 /// Start from `file` and `store` as the node does, and give what it logs.
-fn start(file: &Path, mut store: UtxoStore) -> (LedgerState, String) {
+fn start(file: &Path, mut store: UtxoStore) -> (Result<LedgerState, LedgerError>, String) {
     let capture = LogCapture::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(capture.clone())
@@ -660,59 +657,68 @@ fn start(file: &Path, mut store: UtxoStore) -> (LedgerState, String) {
         .with_max_level(tracing::Level::INFO)
         .finish();
     crate::test_log::keep_callsites_live();
-    let ledger = tracing::subscriber::with_default(subscriber, || {
+    let ledger = tracing::subscriber::with_default(subscriber, || -> Result<_, LedgerError> {
         let mut ledger = LedgerState::load_snapshot(file).unwrap();
         ledger.restore_utxo_store_before_attach(&mut store).unwrap();
-        ledger.attach_utxo_store_and_rebuild_stake(store).unwrap();
-        ledger
+        ledger.attach_utxo_store_and_rebuild_stake(store)?;
+        Ok(ledger)
     });
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     (ledger, log)
 }
 
-const DIFFERENT: &str = "The stake in the ledger snapshot is not that of its UTxO set.";
 const EQUAL: &str = "with that of its UTxO set: no difference";
 const NOT_COMPARED: &str = "was not compared with that of its UTxO set: ";
 
-/// The one of the three outcomes that `log` has.
+/// The one of the two outcomes of a start that goes on that `log` has.
 fn outcome(log: &str) -> &'static str {
-    let found: Vec<_> = [DIFFERENT, EQUAL, NOT_COMPARED]
+    let found: Vec<_> = [EQUAL, NOT_COMPARED]
         .into_iter()
         .filter(|text| log.contains(text))
         .collect();
     assert_eq!(found.len(), 1, "{log}");
-    assert_eq!(log.contains("ERROR"), found[0] == DIFFERENT, "{log}");
     found[0]
 }
 
-/// Two blocks, `edit` on the ledger, a save, and a start from it. The start always goes on with
-/// the stake of all outputs, and what it saves then is compared again.
-fn start_after(era: Era, major: u64, edit: impl FnOnce(&mut LedgerState)) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("ledger.bin");
-    let mut c = Chain::new(era, major, Some(&dir.path().join("store")));
+/// Two blocks, `edit` on the ledger, a save, and a start from it. The files are in `dir`.
+fn start_after(
+    dir: &Path,
+    era: Era,
+    major: u64,
+    edit: impl FnOnce(&mut LedgerState),
+) -> (Chain, Result<LedgerState, LedgerError>, String) {
+    let file = dir.join("ledger.bin");
+    let mut c = Chain::new(era, major, Some(&dir.join("store")));
     c.block(0x11, 100, first_block());
     c.block(0x12, 200, deregistering_block());
     edit(&mut c.ledger);
     c.ledger.save_utxo_snapshot().unwrap();
     c.ledger.save_snapshot(&file).unwrap();
+    // As a crash leaves it: the store is ahead of the ledger snapshot.
+    c.ledger.utxo.utxo_set.insert(txin(9, 9), base(B, 5));
     let store = c.ledger.utxo.utxo_set.detach_store().unwrap();
     let (ledger, log) = start(&file, store);
-    c.ledger = ledger;
-    c.assert_no_drift("after the start");
+    (c, ledger, log)
+}
 
-    c.ledger.utxo.utxo_set.set_store_paired(true);
-    c.ledger.save_utxo_snapshot().unwrap();
-    c.ledger.save_snapshot(&file).unwrap();
-    let store = c.ledger.utxo.utxo_set.detach_store().unwrap();
-    assert_eq!(outcome(&start(&file, store).1), EQUAL, "{era:?}: again");
-    log
+/// The start of [`start_after`] ends, and this is how the two differ.
+fn difference_after(era: Era, major: u64, edit: impl FnOnce(&mut LedgerState)) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, ledger, log) = start_after(dir.path(), era, major, edit);
+    for text in [EQUAL, NOT_COMPARED] {
+        assert!(!log.contains(text), "{era:?}: {log}");
+    }
+    match ledger {
+        Err(LedgerError::OtherStakeThanOutputs(difference)) => difference,
+        Err(e) => panic!("{era:?}: another error: {e}"),
+        Ok(_) => panic!("{era:?}: the start goes on"),
+    }
 }
 
 #[test]
-fn a_start_reports_a_stored_stake_that_is_not_that_of_the_outputs() {
+fn a_start_ends_at_a_stored_stake_that_is_not_that_of_the_outputs() {
     let d = credential_to_hash(&cred(0xD4));
-    let log = start_after(Era::Babbage, 8, |ledger| {
+    let difference = difference_after(Era::Babbage, 8, |ledger| {
         let stake = &mut ledger.certs.stake_distribution.stake_map;
         stake.insert(credential_to_hash(&cred(A)), Lovelace(2_345));
         assert_eq!(
@@ -724,35 +730,86 @@ fn a_start_reports_a_stored_stake_that_is_not_that_of_the_outputs() {
         stake.insert(credential_to_hash(&cred(0xE5)), Lovelace(0));
         *ledger.epochs.ptr_stake.values_mut().min().unwrap() += 1;
     });
-    assert_eq!(outcome(&log), DIFFERENT);
-    let line = log.lines().find(|line| line.contains(DIFFERENT)).unwrap();
     let hex = |byte| credential_to_hash(&cred(byte)).to_hex();
-    let largest = format!(
-        "largest=credential {}: held 0, outputs 550; credential {}: held 7, outputs 0; \
+    // Only three examples.
+    let expected = format!(
+        "3 credentials and 1 pointers differ, by 563 lovelace in all; the largest: \
+         credential {}: held 0, outputs 550; credential {}: held 7, outputs 0; \
          credential {}: held 2345, outputs 2340",
         hex(C),
         d.to_hex(),
         hex(A)
     );
-    let remedies = ["`mithril-import`", "every `ledger-snapshot*` out of"];
-    for part in ["credentials=3 ", "pointers=1 ", "lovelace=563 ", &largest]
-        .into_iter()
-        .chain(remedies)
-    {
-        assert!(line.contains(part), "{part} in {line}");
-    }
-    assert!(!line.contains("held 31"), "only three examples: {line}");
+    assert_eq!(difference, expected);
 }
 
+/// One lovelace in one entry is enough.
+#[test]
+fn a_start_ends_at_one_credential_or_one_pointer() {
+    for (era, major) in ERAS {
+        let difference = difference_after(era, major, |ledger| {
+            let stake = &mut ledger.certs.stake_distribution.stake_map;
+            stake.get_mut(&credential_to_hash(&cred(A))).unwrap().0 += 1;
+        });
+        let start = "1 credentials and 0 pointers differ, by 1 lovelace in all; ";
+        assert!(difference.starts_with(start), "{era:?}: {difference}");
+
+        let difference = difference_after(era, major, |ledger| {
+            // From Conway on there must be none at all.
+            let pointer = Pointer {
+                slot: 77,
+                tx_index: 0,
+                cert_index: 0,
+            };
+            assert_eq!(ledger.epochs.ptr_stake.is_empty(), era >= Era::Conway);
+            *ledger.epochs.ptr_stake.entry(pointer).or_insert(0) += 1;
+        });
+        let start = "0 credentials and 1 pointers differ, by 1 lovelace in all; ";
+        assert!(difference.starts_with(start), "{era:?}: {difference}");
+    }
+}
+
+/// Without outputs there is nothing to compare with, and the start goes on with what it has.
+#[test]
+fn a_start_without_outputs_compares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ledger.bin");
+    let mut saved = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let a = credential_to_hash(&cred(A));
+    let stake = &mut saved.certs.stake_distribution.stake_map;
+    stake.insert(a, Lovelace(1_000));
+    saved.save_snapshot(&file).unwrap();
+
+    let store = UtxoStore::open_with_config(dir.path().join("store"), 16, 16, 10).unwrap();
+    let (ledger, log) = start(&file, store);
+    assert_eq!(outcome(&log), NOT_COMPARED);
+    let ledger = ledger.unwrap();
+    let kept = &ledger.certs.stake_distribution.stake_map;
+    assert_eq!(kept.get(&a), Some(&Lovelace(1_000)));
+}
+
+/// What such a start saves is compared again by the next one.
 #[test]
 fn a_start_finds_the_stored_stake_equal_in_every_era() {
     for (era, major) in ERAS {
-        let log = start_after(era, major, |_| {});
+        let dir = tempfile::tempdir().unwrap();
+        let (mut c, ledger, log) = start_after(dir.path(), era, major, |_| {});
+        c.ledger = ledger.unwrap();
+        c.assert_no_drift("after the start");
         assert_eq!(outcome(&log), EQUAL, "{era:?}");
         let line = log.lines().find(|line| line.contains(EQUAL)).unwrap();
         assert!(line.contains("credentials=3 "), "{line}");
         let pointers = if era < Era::Conway { 2 } else { 0 };
         assert!(line.contains(&format!("pointers={pointers}")), "{line}");
+
+        let file = dir.path().join("ledger.bin");
+        c.ledger.utxo.utxo_set.set_store_paired(true);
+        c.ledger.save_utxo_snapshot().unwrap();
+        c.ledger.save_snapshot(&file).unwrap();
+        let store = c.ledger.utxo.utxo_set.detach_store().unwrap();
+        let (ledger, log) = start(&file, store);
+        assert!(ledger.is_ok(), "{era:?}: again");
+        assert_eq!(outcome(&log), EQUAL, "{era:?}: again");
     }
 }
 
@@ -772,6 +829,7 @@ fn a_start_from_a_converted_state_reports_nothing() {
     let store = UtxoStore::open_with_config(dir.path().join("store"), 16, 16, 10).unwrap();
     let (ledger, log) = start(&file, store);
     assert_eq!(outcome(&log), EQUAL);
+    let ledger = ledger.unwrap();
     let kept = &ledger.certs.stake_distribution.stake_map;
     assert_eq!(
         kept.get(&credential_to_hash(&cred(A))),

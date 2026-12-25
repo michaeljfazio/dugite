@@ -1479,6 +1479,9 @@ mod tests {
             assert_eq!(two.epochs.ptr_stake.is_empty(), pointers_excluded);
 
             let mut attached = ledger(pointers_excluded);
+            // As in a ledger snapshot. Another stake than that of the outputs is an error.
+            attached.certs.stake_distribution = two.certs.stake_distribution.clone();
+            attached.epochs.ptr_stake = two.epochs.ptr_stake.clone();
             attached
                 .attach_utxo_store_and_rebuild_stake(filled())
                 .unwrap();

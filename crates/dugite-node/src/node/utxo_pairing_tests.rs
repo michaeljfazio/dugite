@@ -3119,26 +3119,42 @@ async fn an_unlabelled_store_taken_after_the_start_up_check_changes_nothing() {
     );
 }
 
-/// A start reads the whole UTxO set once, for the address index and the stake together.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_reads_the_utxo_set_once() {
-    let (mut h, mut tip, block_no) = node_with_an_immutable_block(lsm()).await;
-    let stake = Credential::VerificationKey(dugite_primitives::hash::Hash28::from_bytes([7; 28]));
+/// The output, with stake for [`staker`], that [`saved_with_an_output`] adds.
+fn staked_output() -> TransactionOutput {
     let mut output = out(&key(), 5_000_000);
     output.address = Address::Base(dugite_primitives::address::BaseAddress {
         network: NetworkId::Testnet,
-        payment: stake.clone(),
-        stake: stake.clone(),
+        payment: staker(),
+        stake: staker(),
     });
-    let address = output.address.clone();
-    let input = TransactionInput {
-        transaction_id: Hash32::from_bytes([0x46; 32]),
-        index: 0,
-    };
+    output
+}
+
+fn staker() -> Credential {
+    Credential::VerificationKey(dugite_primitives::hash::Hash28::from_bytes([7; 28]))
+}
+
+/// The database of a node that was killed k blocks after it saved a ledger snapshot, with
+/// that snapshot's tip and that of an older one. A start can use both. The newer one has
+/// [`staked_output`] and its stake, and what `edit` did to the ledger before the save.
+async fn saved_with_an_output(
+    edit: impl FnOnce(&mut dugite_ledger::LedgerState),
+) -> (tempfile::TempDir, Point, Point) {
+    let (mut h, mut tip, mut block_no) = node_with_an_immutable_block(lsm()).await;
+    h.node.save_ledger_snapshot().await;
+    let older = h.ledger_tip_point().await;
+    block_no += 1;
+    tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
     {
-        // Past the stake that the blocks keep, so that only a pass over the set finds it.
         let mut ls = h.node.ledger_state.write().await;
-        ls.utxo.utxo_set.insert(input, output);
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([0x46; 32]),
+            index: 0,
+        };
+        ls.utxo.utxo_set.insert(input, staked_output());
+        let stake = &mut ls.certs.stake_distribution.stake_map;
+        stake.insert(staker().to_typed_hash32(), Lovelace(5_000_000));
+        edit(&mut ls);
     }
     h.node.save_ledger_snapshot().await;
     let saved = h.ledger_tip_point().await;
@@ -3153,17 +3169,103 @@ async fn a_start_reads_the_utxo_set_once() {
     }
     let image = tempfile::tempdir().expect("tempdir");
     copy_image(h.dir.path(), image.path());
-    drop(h);
+    (image, older, saved)
+}
 
+/// A start reads the whole UTxO set once, for the address index and the stake together.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_reads_the_utxo_set_once() {
+    let (image, _, saved) = saved_with_an_output(|_| {}).await;
     let node = build_node(image.path(), lsm());
     let mut ls = node.ledger_state.write().await;
     assert_eq!(ls.tip.point, saved, "control: from the snapshot");
-    let key = stake.to_typed_hash32();
     let kept = &ls.certs.stake_distribution.stake_map;
-    assert_eq!(kept.get(&key), Some(&Lovelace(5_000_000)));
+    let stake = kept.get(&staker().to_typed_hash32());
+    assert_eq!(stake, Some(&Lovelace(5_000_000)));
     let kept = kept.clone();
+    let address = staked_output().address;
     assert_eq!(ls.utxo.utxo_set.utxos_at_address(&address).len(), 1);
     assert_eq!(ls.utxo.utxo_set.store().unwrap().full_scans(), 1);
     ls.rebuild_stake_distribution();
     assert!(ls.certs.stake_distribution.stake_map == kept);
+}
+
+/// The ledger snapshots and the store's snapshots in `db`, with what is in them. (A start
+/// makes the live files of the store again from its snapshot.)
+fn saved_files(db: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    store_and_snapshots(db)
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| {
+            let saved = path.components().any(|c| c.as_os_str() == "snapshots");
+            saved || path.parent() == Some(db)
+        })
+        .map(|path| (path.clone(), std::fs::read(&path).expect("read")))
+        .collect()
+}
+
+/// The stake in the ledger snapshot is not that of its outputs. Every start ends, with the
+/// facts and the ways out, and does not take the older snapshot, which it could use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_with_another_stake_than_its_outputs_stops_every_start() {
+    type Edit = fn(&mut dugite_ledger::LedgerState);
+    let credential: Edit = |ls| {
+        let stake = &mut ls.certs.stake_distribution.stake_map;
+        stake.insert(staker().to_typed_hash32(), Lovelace(4_999_998));
+    };
+    let pointer: Edit = |ls| {
+        let pointer = dugite_primitives::credentials::Pointer {
+            slot: 77,
+            tx_index: 1,
+            cert_index: 2,
+        };
+        ls.epochs.ptr_stake.insert(pointer, 3);
+    };
+    let of_credential = format!(
+        "1 credentials and 0 pointers differ, by 2 lovelace in all; the largest: credential {}: \
+         held 4999998, outputs 5000000. ",
+        staker().to_typed_hash32().to_hex()
+    );
+    let of_pointer = "0 credentials and 1 pointers differ, by 3 lovelace in all; the largest: \
+                      pointer 77/1/2: held 3, outputs 0. ";
+    for (edit, difference) in [(credential, &*of_credential), (pointer, of_pointer)] {
+        let (image, older, saved) = saved_with_an_output(edit).await;
+        let db = image.path().join("db");
+        let before = saved_files(&db);
+        for part in ["ledger-snapshot", "snapshots"] {
+            let found = before
+                .iter()
+                .any(|(p, _)| p.to_string_lossy().contains(part));
+            assert!(found, "control: {part}");
+        }
+        for _ in 0..3 {
+            let error = super::era_tag_tests::try_build_node(image.path(), lsm());
+            let error = error.err().expect("the start ends").to_string();
+            for part in [
+                &*format!("The start stops: the stake in the ledger snapshot at {saved} "),
+                difference,
+                "A restart does not change that. ",
+                "`dugite-node mithril-import`",
+                "move `utxo-store` and every `ledger-snapshot*` out of",
+            ] {
+                assert!(error.contains(part), "{part} in {error}");
+            }
+            assert!(saved_files(&db) == before, "the saved files are the same");
+        }
+
+        // Control: the older one can be used, so passing over the newer one would show.
+        let slot = saved.slot().expect("a block").0;
+        for (path, _) in &before {
+            let name = path.file_name().unwrap().to_string_lossy();
+            let newest = name.starts_with("ledger-snapshot.");
+            let of_the_slot = name.contains(&format!("-slot{slot}."));
+            if path.parent() == Some(&db) && (newest || of_the_slot) {
+                std::fs::remove_file(path).expect("remove");
+            }
+        }
+        let node = build_node(image.path(), lsm());
+        let tip = node.ledger_state.read().await.tip.point.clone();
+        assert_eq!(tip, older);
+        super::era_tag_tests::close_node(node).await;
+    }
 }
