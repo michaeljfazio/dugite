@@ -21,7 +21,7 @@ same() { [ "$1" = "$2" ]; note $? "read '$1', want '$2'"; }
 BOTH="15 InitiatorAndResponderDiffusionMode"
 UP=ESTABLISHED
 check 0 "0 0" yes 1 15 "$BOTH" $UP 5
-# netstat is a sample, dugite's log is not.
+# hold_syns.py samples, dugite's log is not.
 check 0 "0 0" no 1 15 "$BOTH" $UP 5
 check 3 "" yes 1 15 "$BOTH" $UP 5
 check 3 "1 0" yes 1 15 "$BOTH" $UP 5
