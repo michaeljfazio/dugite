@@ -72,40 +72,55 @@ class Held:
         sock.close()
         return False
 
-    def foreign(self) -> int:
-        """Empty the queue; how many of its connections are not ours."""
+    def foreign(self, wait: float = 0) -> int:
+        """Empty the queue; how many of its connections are not ours.
+
+        A connection is complete for its client a moment before it is in the queue. A round
+        does not wait for that: the queue is no longer full by then, and a node that still
+        dials would be counted.
+        """
         ours = {sock.getsockname() for sock in self.fillers}
         self.listener.setblocking(False)
         count = 0
-        while True:
+        while select.select([self.listener], [], [], wait)[0]:
             try:
                 sock, peer = self.listener.accept()
-            except BlockingIOError:
-                return count
-            except ConnectionAbortedError:
+            except (BlockingIOError, ConnectionAbortedError):
                 continue
             count += peer not in ours
             sock.close()
+        return count
 
 
-def pair_states(netstat: str, ports: tuple[int, int]) -> dict[tuple[int, int], str]:
-    """The sockets between the two ports in the output of `netstat -an -p tcp`."""
-    states = {}
-    for line in netstat.splitlines():
-        fields = line.split()
-        if len(fields) != 6 or not fields[0].startswith("tcp"):
+def pair_states(lsof: str, ports: tuple[int, int]) -> dict[tuple[int, int], str]:
+    """The sockets between the two ports in the output of `lsof -FnT`.
+
+    ValueError if a listener on one of the ports is missing: this script holds both, so
+    the output then does not show what is there.
+    """
+    states, listening, name = {}, set(), ""
+    for line in lsof.splitlines():
+        if line[:1] in ("p", "f", "n"):
+            name = line[1:] if line[0] == "n" else ""
+        if not line.startswith("TST="):
             continue
-        ends = [field.rpartition(".") for field in fields[3:5]]
+        ends = [end.rpartition(":") for end in name.split("->")]
         if any(host != HOST or not port.isdigit() for host, _, port in ends):
             continue
-        local, remote = (int(port) for _, _, port in ends)
-        if (local, remote) in (ports, ports[::-1]):
-            states[(local, remote)] = fields[5]
+        numbers = tuple(int(port) for _, _, port in ends)
+        if len(numbers) == 1:
+            listening.add(numbers[0])
+        elif numbers in (ports, ports[::-1]):
+            states[numbers] = line[4:]
+    if not listening >= set(ports):
+        raise ValueError(f"lsof does not show the listeners on {ports}")
     return states
 
 
-def netstat() -> str:
-    return subprocess.run(["netstat", "-an", "-p", "tcp"], capture_output=True, text=True).stdout
+def sockets(ports: tuple[int, int]) -> str:
+    """Not netstat: on macOS 27.3 that prints nothing, with exit 0, below Homebrew's bash."""
+    which = f"-iTCP@{HOST}:{ports[0]},{ports[1]}"
+    return subprocess.run(["lsof", "-nP", "-FnT", which], capture_output=True, text=True).stdout
 
 
 def say(text: str) -> None:
@@ -130,7 +145,12 @@ def hold(ports: tuple[int, int]) -> int:
                 if port.probe(0.05):
                     leaks += 1
                     say(f"LEAK {port.port}")
-        states = pair_states(netstat(), ports)
+        try:
+            states = pair_states(sockets(ports), ports)
+        except ValueError:
+            if ends:  # the signal that ends this script also reached lsof
+                break
+            raise
         for pair in sorted(set(states) | set(seen)):
             if states.get(pair) != seen.get(pair):
                 say(f"PAIR {pair[0]} {pair[1]} {states.get(pair, 'gone')}")
@@ -156,15 +176,21 @@ def free_ports() -> tuple[int, int]:
 def self_test() -> int:
     """Two sockets that behave as the nodes do, held and then not held."""
     text = (
-        "tcp4       0      0  127.0.0.1.3111   127.0.0.1.3112   SYN_SENT\n"
-        "tcp4       0      0  127.0.0.1.3112   127.0.0.1.3111   ESTABLISHED\n"
-        "tcp4       0      0  127.0.0.1.3111   127.0.0.1.31120  ESTABLISHED\n"
-        "tcp4       0      0  *.3111           *.*              LISTEN\n"
+        "p1\nf3\nn127.0.0.1:3111\nTST=LISTEN\nTQR=0\nTQS=0\nf4\nn127.0.0.1:3112\nTST=LISTEN\n"
+        "f5\nn127.0.0.1:3111->127.0.0.1:3112\nTST=SYN_SENT\n"
+        "p2\nf3\nn127.0.0.1:3112->127.0.0.1:3111\nTST=ESTABLISHED\n"
+        "f4\nn127.0.0.1:3111->127.0.0.1:31120\nTST=ESTABLISHED\nf5\nn*:3111\nTST=LISTEN\n"
     )
     assert pair_states(text, (3111, 3112)) == {
         (3111, 3112): "SYN_SENT",
         (3112, 3111): "ESTABLISHED",
     }
+    for blind in ("", text.replace("n127.0.0.1:3112\n", "n*:3112\n")):
+        try:
+            pair_states(blind, (3111, 3112))
+        except ValueError:
+            continue
+        raise AssertionError("an output without the held listeners was read as no connection")
 
     ports = free_ports()
 
@@ -184,7 +210,7 @@ def self_test() -> int:
     first = node_socket(ports[0])
     dial(first, ports[1])
     assert not connected(first, 2), "a held port answered"
-    assert pair_states(netstat(), ports) == {ports: "SYN_SENT"}
+    assert pair_states(sockets(ports), ports) == {ports: "SYN_SENT"}
     second = node_socket(ports[1])
     dial(second, ports[0])
     assert connected(first, 2) and connected(second, 2), "the two dials did not cross"
@@ -203,7 +229,7 @@ def self_test() -> int:
     stranger = socket.socket()
     dial(stranger, port.port)
     assert connected(stranger, 2)
-    assert port.foreign() == 1
+    assert port.foreign(0.5) == 1
     print("ALL PASS")
     return 0
 
