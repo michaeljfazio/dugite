@@ -407,6 +407,13 @@ def round_verdict(
     # The sampler may start after the early phase of its first epoch, and the round
     # may end before the late phase of its last one. Every other phase is due.
     first = int(samples[0][0])
+    newest = max(int(s[0]) for s in samples)
+    if last_epoch < newest:
+        # The caller could not read the tip, and with a smaller number fewer epochs
+        # would be due.
+        detail = f"the caller says {last_epoch}, but epoch {newest} was sampled"
+        out.append(("NOTMEASURED", "last-epoch", detail))
+        last_epoch = newest
     due = [(e, p) for e in range(first, last_epoch + 1) for p in ("early", "late")]
     taken = {(int(s[0]), s[1]) for s in samples}
     for epoch, phase in due:
