@@ -780,12 +780,10 @@ change of epoch, restarts. Try a mainnet upgrade on one relay first.
 
 **For every node**
 
-- **After a Mithril import, `query ledger-state` can show no reward update until the next epoch
-  change**, where cardano-node shows one (issue #1071). This happens if the imported state is from
-  after slot 172,800 of the 432,000 slots of an epoch on mainnet and preprod (4k/f in general).
-  The rewards are not affected: the node calculates them itself at the epoch change.
-  After that change, single values of the pool ranking record can still differ from cardano-node's
-  in the last bit on some platforms (seen on macOS); only queries that rank pools use them.
+- **Single values of the pool ranking record can differ from cardano-node's in the last bit** on
+  some platforms (seen on macOS), because they are calculated with the machine's own float library
+  (issue #1071). Only local queries use them: `GetNonMyopicMemberRewards` and `GetRewardInfoPools`
+  calculate with them, and `query ledger-state` shows them. No block and no reward depends on them.
 - **A local client that connects while the node applies a block has to wait** (issue #2174). At an
   epoch change on mainnet that is several seconds. After 30 seconds it is refused and can connect
   again.

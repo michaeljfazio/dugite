@@ -18,10 +18,13 @@
 use super::pulser_wire_tests::{ask, ask_with, at, DEBUG_NEW_EPOCH_STATE};
 use super::Node;
 use crate::genesis::ShelleyGenesis;
+use dugite_ledger::state::non_myopic::{Likelihood, NonMyopic};
 use dugite_ledger::LedgerState;
-use dugite_primitives::hash::{blake2b_224, Hash32};
+use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{OutputDatum, ScriptRef, TransactionInput};
+use dugite_primitives::value::Lovelace;
+use dugite_serialization::haskell_snapshot::{HaskellLedgerState, HaskellRewardUpdate};
 use dugite_serialization::mempack::snapshot_crc_of_concat;
 use minicbor::{Decoder, Encoder};
 use std::path::Path;
@@ -91,8 +94,9 @@ fn after_voting(slot: u64) -> Option<u32> {
 }
 
 const CONWAY: u64 = 6;
-/// In epoch 4: the devnet has 200 slots per epoch.
-const TIP_SLOT: u64 = 980;
+/// In epoch 4: the devnet has 200 slots per epoch. The recorded state has no reward update yet,
+/// so its last block is not after slot 880 (4k/f is 80).
+const TIP_SLOT: u64 = 870;
 const TIP_BLOCK: u64 = 485;
 const TIP_HASH: [u8; 32] = [0xAA; 32];
 
@@ -361,7 +365,7 @@ fn an_import_in_another_epoch_than_the_configuration_gives_is_refused() {
     let text = error.to_string();
     assert!(
         text.contains(
-            "is in epoch 4 at slot 980, and by the node configuration that slot is in \
+            "is in epoch 4 at slot 870, and by the node configuration that slot is in \
                        epoch 0"
         ),
         "{text}"
@@ -590,8 +594,7 @@ async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
 
         let nes = new_epoch_state(state);
         let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-        assert_eq!(holds_reward_update(nes), slot != 1030, "slot {slot}");
-        assert_same_but_a_skipped_update(&format!("slot {slot}"), &reply, nes, nes);
+        assert_same(&format!("slot {slot}"), &reply, nes);
         let reply = ask(import(dir.path()).unwrap(), DEBUG_CHAIN_DEP_STATE).await;
         let praos = praos_state(state);
         assert_same(&format!("protocol state, slot {slot}"), &reply, praos);
@@ -658,31 +661,6 @@ fn praos_state(state: &[u8]) -> &[u8] {
     at(state, &[1, 1, 1, CONWAY as usize, 1])
 }
 
-/// Whether `nesRu` is `SJust`.
-fn holds_reward_update(nes: &[u8]) -> bool {
-    at(nes, &[4]) != [0x80]
-}
-
-/// Compare dugite's reply with cardano-node's `want`, in the epoch of the imported snapshot.
-///
-/// A reward update that the snapshot (`imported`) already holds is not imported, and dugite
-/// shows none until the next boundary, which computes it again. So `nesRu` may be empty then,
-/// and only then; nothing else may differ.
-fn assert_same_but_a_skipped_update(what: &str, got: &[u8], want: &[u8], imported: &[u8]) {
-    let epoch = |nes| Decoder::new(at(nes, &[0])).u64().unwrap();
-    assert_eq!(epoch(want), epoch(imported), "{what}: past the boundary");
-    if !holds_reward_update(imported) {
-        return assert_same(what, got, want);
-    }
-    let differences = differences(got, want);
-    assert_eq!(differences.len(), 1, "{what}:\n{}", differences.join("\n"));
-    assert!(
-        differences[0].starts_with("/4: "),
-        "{what}: {differences:?}"
-    );
-    assert!(!holds_reward_update(got), "{what}: {differences:?}");
-}
-
 /// Treasury, reserves and the reward accounts' balances (sorted) in a `NewEpochState`.
 fn pots(nes: &[u8]) -> (u64, u64, Vec<u64>) {
     let coin = |path: &[usize]| Decoder::new(at(nes, path)).u64().unwrap();
@@ -703,36 +681,33 @@ fn pots(nes: &[u8]) -> (u64, u64, Vec<u64>) {
 /// takes the chain's blocks to the states cardano-node 11.2.4 itself had there, over two epoch
 /// boundaries: the same rewards, treasury, reserves and stake snapshots, and every other byte.
 ///
-/// The import skips the snapshot's own reward update (`nesRu`), so the boundary at slot 1200
-/// has to come to the same one from the imported go snapshot, block counts, fees, reserves and
-/// parameters. The chain has no transactions, so its fee pot is 0 throughout.
+/// Every one of these states is also that of a ledger which computes the whole reward update at
+/// the boundary, as if the snapshot had none: taking the snapshot's over changes what a query
+/// reports before the boundary, and nothing that is paid. The one exception are the values of
+/// the pools' likelihoods ([`take_likelihoods_from`]). The chain has no transactions, so its fee
+/// pot is 0 throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_imported_ledger_goes_on_as_cardano_node_does() {
-    let mut blocks = Vec::new();
-    let mut d = Decoder::new(BLOCKS);
-    while d.position() < BLOCKS.len() {
-        let start = d.position();
-        d.skip().unwrap();
-        blocks.push(dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap());
-    }
-    assert_eq!(blocks.len(), 202);
-
+    let blocks = chain();
     let within = REAL.map(|(slot, _, state, ..)| (slot, state));
     for snapshot in REAL {
         let (from, _, state, ..) = snapshot;
-        let imported = new_epoch_state(state);
         let dir = real_snapshot(snapshot);
-        let mut before = pots(imported);
+        let mut before = pots(new_epoch_state(state));
         for (to, later) in within.into_iter().chain(LATER) {
             if to <= from {
                 continue;
             }
             let mut ledger = import(dir.path()).unwrap();
+            let mut without = import(dir.path()).unwrap();
+            forget_reward_update(&mut without);
             for block in &blocks {
                 if (from + 1..=to).contains(&block.slot().0) {
-                    ledger
-                        .apply_block(block, dugite_ledger::BlockValidationMode::ApplyOnly)
-                        .unwrap();
+                    for ledger in [&mut ledger, &mut without] {
+                        ledger
+                            .apply_block(block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                            .unwrap();
+                    }
                 }
             }
             let what = format!("from slot {from} to slot {to}");
@@ -757,13 +732,513 @@ async fn an_imported_ledger_goes_on_as_cardano_node_does() {
             }
             before = (treasury, reserves, rewards);
 
+            // What the last boundary paid, left over and added to the pots.
+            take_likelihoods_from(&ledger, &mut without);
+            assert_eq!(
+                ledger.epochs.last_applied_rupd, without.epochs.last_applied_rupd,
+                "{what}"
+            );
             let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-            if to < 1200 {
-                assert_same_but_a_skipped_update(&what, &reply, want, imported);
-            } else {
-                assert_same(&what, &reply, want);
+            assert_same(&what, &reply, want);
+            if to > 1200 {
+                assert_eq!(ask(without, DEBUG_NEW_EPOCH_STATE).await, reply, "{what}");
             }
         }
+    }
+}
+
+/// The blocks of the devnet.
+fn chain() -> Vec<dugite_primitives::block::Block> {
+    let mut blocks = Vec::new();
+    let mut d = Decoder::new(BLOCKS);
+    while d.position() < BLOCKS.len() {
+        let start = d.position();
+        d.skip().unwrap();
+        blocks.push(dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap());
+    }
+    assert_eq!(blocks.len(), 202);
+    blocks
+}
+
+/// Give `other` the values of `ledger`'s likelihoods, for the same pools. They are 32-bit
+/// floats whose last bit depends on the machine: `ledger` has those of the machine that made the
+/// snapshot, and a ledger that computed them itself has those of this one. The pools and the
+/// reward pots must be equal without this.
+fn take_likelihoods_from(ledger: &LedgerState, other: &mut LedgerState) {
+    let copy = |from: &NonMyopic, to: &mut NonMyopic| {
+        assert_eq!(from.reward_pot, to.reward_pot);
+        assert_eq!(from.likelihoods.len(), to.likelihoods.len());
+        for (pool, weights) in &mut to.likelihoods {
+            *weights = from.likelihoods[pool].clone();
+        }
+    };
+    let (from, to) = (&ledger.epochs, &mut other.epochs);
+    copy(&from.non_myopic, &mut to.non_myopic);
+    if let (Some(from), Some(to)) = (&from.last_applied_rupd, &mut to.last_applied_rupd) {
+        copy(&from.non_myopic, &mut to.non_myopic);
+    }
+    // An update of the next epoch still has the record it started from.
+    if ledger.epoch.0 > 5 {
+        if let (Some(from), Some(to)) = (&from.rupd_snapshot, &mut to.rupd_snapshot) {
+            copy(
+                &from.snapshot().non_myopic,
+                &mut to.snapshot_mut().non_myopic,
+            );
+        }
+    }
+}
+
+/// Leave the reward update to the boundary, which then computes all of it.
+fn forget_reward_update(ledger: &mut LedgerState) {
+    ledger.epochs.rupd_monetary = None;
+    ledger.epochs.rupd_snapshot = None;
+    ledger.epochs.rupd_fold = Default::default();
+    ledger.epochs.rupd_pulses = 0;
+}
+
+/// A pulser that has done every credential is not yet `Complete`: the next block makes it so
+/// (`pulseStep`). cardano-node's state at slot 1290 is such a one. The chain has no
+/// transactions, so the tables of slot 1167 are those of slot 1290 too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reward_update_with_nothing_left_to_do_is_imported() {
+    let (slot, state) = LATER[1];
+    assert_eq!(slot, 1290);
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), state, REAL[2].3);
+    let ledger = import(dir.path()).unwrap();
+    assert_eq!(ledger.tip.point.slot().unwrap().0, slot);
+    let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+    assert_same("slot 1290", &reply, new_epoch_state(state));
+}
+
+/// A rollback to the imported block brings the reward update back to where it stood there. No
+/// rollback goes further back: the imported state is the oldest one there is. The rollback is
+/// one of k blocks, the longest that a node does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_to_the_import_restores_its_reward_update() {
+    let dir = real_snapshot(REAL[1]);
+    let mut ledger = import(dir.path()).unwrap();
+    let imported = ledger.tip.point.clone();
+    let k = ledger.security_param;
+    let mut seq =
+        dugite_ledger::ledger_seq::LedgerSeq::with_defaults(ledger.clone_without_utxos(), k);
+    let mut d = Decoder::new(BLOCKS);
+    while (seq.len() as u64) < k {
+        let start = d.position();
+        d.skip().unwrap();
+        let block = dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap();
+        if block.slot().0 <= 1084 {
+            continue;
+        }
+        let delta = ledger
+            .apply_block_with_delta(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(delta);
+    }
+    let nes = new_epoch_state(REAL[1].2);
+    let nes_ru = |reply: &[u8]| at(reply, &[4]).to_vec();
+    let reply = ask(ledger.clone_without_utxos(), DEBUG_NEW_EPOCH_STATE).await;
+    assert_ne!(nes_ru(&reply), nes_ru(nes), "control: it went on");
+
+    let older = dugite_primitives::block::Point::Specific(
+        dugite_primitives::time::SlotNo(1030),
+        Hash32::from_bytes([1; 32]),
+    );
+    assert_eq!(ledger.rollback_via_seq(&mut seq, &older), None);
+    assert_eq!(ledger.rollback_via_seq(&mut seq, &imported), Some(10));
+    assert_eq!(ledger.tip.point, imported);
+    let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+    assert_same("back at slot 1084", &reply, nes);
+}
+
+/// The ledger of `snapshot`, decoded, and changed by `change` before its reward update is taken
+/// over.
+fn take_over(
+    snapshot: Snapshot,
+    change: impl FnOnce(&mut HaskellLedgerState),
+) -> (LedgerState, Result<(), String>) {
+    let mut hs = dugite_serialization::haskell_snapshot::decode_state_file(snapshot.2).unwrap();
+    change(&mut hs);
+    let triggers = super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway);
+    let (_, params, config) = configuration(triggers);
+    let mut ledger =
+        Node::ledger_state_from_decoded_haskell_snapshot(&hs, &params, &config).unwrap();
+    let done = ledger.import_reward_update(hs.new_epoch_state.reward_update.as_ref());
+    (ledger, done)
+}
+
+/// The last block's slot decides whether there is a reward update: none up to slot 1080, which
+/// is the first slot of epoch 5 plus 4k/f, and always one after it.
+#[test]
+fn the_slot_of_the_last_block_decides_whether_there_is_a_reward_update() {
+    let tip = |slot| {
+        move |hs: &mut HaskellLedgerState| hs.tip_slot = dugite_primitives::time::SlotNo(slot)
+    };
+    // REAL[0] has none, REAL[1] has one.
+    for (slot, due) in [(1000, false), (1080, false), (1081, true), (1199, true)] {
+        let (_, none) = take_over(REAL[0], tip(slot));
+        assert_eq!(none.is_err(), due, "slot {slot}: {none:?}");
+        let (_, one) = take_over(REAL[1], tip(slot));
+        assert_eq!(one.is_err(), !due, "slot {slot}: {one:?}");
+    }
+}
+
+#[test]
+fn a_missing_reward_update_is_refused_with_field_and_slots() {
+    let (_, done) = take_over(REAL[1], |hs| hs.new_epoch_state.reward_update = None);
+    assert_eq!(
+        done.unwrap_err(),
+        "NewEpochState.nesRu (reward update): expected one, as the last block is at slot 1084, \
+         after slot 1080; found none"
+    );
+}
+
+#[test]
+fn a_reward_update_before_its_time_is_refused_with_field_and_slots() {
+    let (_, done) = take_over(REAL[0], |hs| {
+        hs.new_epoch_state.reward_update = Some(HaskellRewardUpdate::Complete {
+            fees: 0,
+            delta_treasury: 0,
+            delta_reserves: 0,
+            rewards: Vec::new(),
+            non_myopic: Default::default(),
+        })
+    });
+    assert_eq!(
+        done.unwrap_err(),
+        "NewEpochState.nesRu (reward update): expected none, as the last block is at slot 1030, \
+         not after slot 1080; found one"
+    );
+}
+
+/// An update that was computed from another state is refused. The error says `why` and what to
+/// do.
+fn assert_refused(snapshot: Snapshot, why: &str, change: impl FnOnce(&mut HaskellRewardUpdate)) {
+    let (_, done) = take_over(snapshot, |hs| {
+        change(hs.new_epoch_state.reward_update.as_mut().unwrap())
+    });
+    let error = done.unwrap_err();
+    let start = format!("NewEpochState.nesRu (reward update): {why}");
+    assert!(error.starts_with(&start), "{error}");
+    assert!(error.contains("Import another Mithril snapshot"), "{error}");
+}
+
+/// The node's import ends with that error, and there is no ledger snapshot to start from. The
+/// fee pot in the update is 1 instead of 0, and the checksum is right.
+#[test]
+fn a_snapshot_with_a_reward_update_of_another_state_is_not_imported() {
+    let (_, _, state, tables, _) = REAL[2];
+    let fees = at(new_epoch_state(state), &[4, 0, 1, 3]);
+    assert_eq!(fees, [0]);
+    let offset = fees.as_ptr() as usize - state.as_ptr() as usize;
+    let mut changed = state.to_vec();
+    changed[offset] = 1;
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &changed, tables);
+    let error = import(dir.path()).expect_err("refused");
+    assert_eq!(
+        format!("{error:#}"),
+        "The reward update in the ledger state cannot be taken over: NewEpochState.nesRu (reward \
+         update): fees: expected 0, found 1. It does not follow from the rest of the state. The \
+         state can be valid, if the first block of its epoch came after slot 1080, but dugite \
+         cannot continue it. Import another Mithril snapshot. One from the next epoch does not \
+         have this reward update"
+    );
+    assert!(!dir.path().join("ledger-snapshot.bin").exists());
+}
+
+#[test]
+fn a_reward_update_from_another_fee_pot_is_refused() {
+    for snapshot in [REAL[1], REAL[2]] {
+        assert_refused(
+            snapshot,
+            "fees: expected 0, found 1",
+            |update| match update {
+                HaskellRewardUpdate::Pulsing { fees, .. }
+                | HaskellRewardUpdate::Complete { fees, .. } => *fees += 1,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_running_update_with_another_expansion_is_refused() {
+    assert_refused(REAL[1], "rewDeltaR1: expected ", |update| match update {
+        HaskellRewardUpdate::Pulsing { delta_r1, .. } => *delta_r1 += 1,
+        HaskellRewardUpdate::Complete { .. } => unreachable!(),
+    });
+}
+
+#[test]
+fn a_running_update_with_another_treasury_share_is_refused() {
+    assert_refused(REAL[1], "rewDeltaT1: expected ", |update| match update {
+        HaskellRewardUpdate::Pulsing { delta_t1, .. } => *delta_t1 += 1,
+        HaskellRewardUpdate::Complete { .. } => unreachable!(),
+    });
+}
+
+#[test]
+fn a_running_update_from_another_total_stake_is_refused() {
+    assert_refused(REAL[1], "fvTotalStake: expected ", |update| match update {
+        HaskellRewardUpdate::Pulsing { total_stake, .. } => *total_stake += 1,
+        HaskellRewardUpdate::Complete { .. } => unreachable!(),
+    });
+}
+
+#[test]
+fn a_running_update_with_another_pulse_size_is_refused() {
+    assert_refused(
+        REAL[1],
+        "pulse size: expected 1, found 2",
+        |update| match update {
+            HaskellRewardUpdate::Pulsing { pulse_size, .. } => *pulse_size += 1,
+            HaskellRewardUpdate::Complete { .. } => unreachable!(),
+        },
+    );
+}
+
+/// The go snapshot has four credentials with stake.
+#[test]
+fn a_running_update_over_more_credentials_is_refused() {
+    assert_refused(
+        REAL[1],
+        "balance: expected 4 credentials less a multiple of 1, found 5",
+        |update| match update {
+            HaskellRewardUpdate::Pulsing { remaining, .. } => *remaining = 5,
+            HaskellRewardUpdate::Complete { .. } => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn a_running_update_with_the_likelihoods_of_other_pools_is_refused() {
+    assert_refused(REAL[1], "rewLikelihoods: expected the 2 pools of the go snapshot, found 2 pools, 1 of them not in it", |update| match update {
+        HaskellRewardUpdate::Pulsing { likelihoods, .. } => rename_a_pool(likelihoods),
+        HaskellRewardUpdate::Complete { .. } => unreachable!(),
+    });
+}
+
+#[test]
+fn a_finished_update_with_another_treasury_share_is_refused() {
+    assert_refused(
+        REAL[2],
+        "deltaT: expected 2047663827153, found 2047663827154",
+        |update| match update {
+            HaskellRewardUpdate::Complete { delta_treasury, .. } => *delta_treasury += 1,
+            HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn a_finished_update_with_another_reserves_share_is_refused() {
+    assert_refused(
+        REAL[2],
+        "deltaR: expected 6770824707091, found 6770824707092",
+        |update| match update {
+            HaskellRewardUpdate::Complete { delta_reserves, .. } => *delta_reserves += 1,
+            HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn a_finished_update_with_another_reward_pot_is_refused() {
+    assert_refused(
+        REAL[2],
+        "rewardPotNM: expected 8190655308614, found 8190655308615",
+        |update| match update {
+            HaskellRewardUpdate::Complete { non_myopic, .. } => non_myopic.reward_pot += 1,
+            HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn a_finished_update_with_another_reward_is_refused() {
+    assert_refused(REAL[2], "rs of credential 0:", |update| match update {
+        HaskellRewardUpdate::Complete { rewards, .. } => rewards[0].1[0].2 += 1,
+        HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+    });
+}
+
+#[test]
+fn a_finished_update_without_a_credential_is_refused() {
+    assert_refused(
+        REAL[2],
+        "rs: expected 6 credentials, found 5",
+        |update| match update {
+            HaskellRewardUpdate::Complete { rewards, .. } => assert!(rewards.pop().is_some()),
+            HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+        },
+    );
+}
+
+#[test]
+fn a_finished_update_with_the_likelihoods_of_other_pools_is_refused() {
+    assert_refused(REAL[2], "likelihoodsNM: expected the 2 pools of the go snapshot, found 2 pools, 1 of them not in it", |update| match update {
+        HaskellRewardUpdate::Complete { non_myopic, .. } => {
+            rename_a_pool(&mut non_myopic.likelihoods)
+        }
+        HaskellRewardUpdate::Pulsing { .. } => unreachable!(),
+    });
+}
+
+type Likelihoods = std::collections::HashMap<Hash28, Vec<f32>>;
+
+fn rename_a_pool(likelihoods: &mut Likelihoods) {
+    let pool = *likelihoods.keys().next().unwrap();
+    let weights = likelihoods.remove(&pool).unwrap();
+    likelihoods.insert(Hash28::from_bytes([0xEE; 28]), weights);
+}
+
+/// The likelihoods are 32-bit floats from the C library, and the machine that made a snapshot
+/// can have another last bit than this one. cardano-node goes on with those of the snapshot,
+/// so dugite does too: in the reply, after a restart, and in the next epoch. The change here is
+/// larger than a bit, so that no rounding hides it. Nothing else changes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_likelihoods_of_the_snapshot_reach_the_next_epoch() {
+    for (snapshot, finished) in [(REAL[1], false), (REAL[2], true)] {
+        let what = format!("slot {}", snapshot.0);
+        let mut changed_weights = Vec::new();
+        let mut changed_update = None;
+        let (changed, done) = take_over(snapshot, |hs| {
+            let update = hs.new_epoch_state.reward_update.as_mut().unwrap();
+            let likelihoods = match update {
+                HaskellRewardUpdate::Pulsing { likelihoods, .. } => likelihoods,
+                HaskellRewardUpdate::Complete { non_myopic, .. } => &mut non_myopic.likelihoods,
+            };
+            let weights = likelihoods.values_mut().next().unwrap();
+            weights[50] += 0.5;
+            changed_weights = weights.clone();
+            changed_update = Some(update.clone());
+        });
+        assert_eq!(done, Ok(()));
+        let (unchanged, done) = take_over(snapshot, |_| ());
+        assert_eq!(done, Ok(()));
+
+        // The record of the next epoch, by `updateNonMyopic` where it is still to come.
+        let expected = match changed_update.unwrap() {
+            HaskellRewardUpdate::Complete { non_myopic, .. } => {
+                assert!(finished, "{what}");
+                NonMyopic::from_haskell_snapshot(&non_myopic)
+            }
+            HaskellRewardUpdate::Pulsing { likelihoods, .. } => {
+                assert!(!finished, "{what}");
+                let new = likelihoods.into_iter().map(|(p, l)| (p, Likelihood(l)));
+                let pot = changed.epochs.rupd_monetary.unwrap().r;
+                let old = &changed.epochs.non_myopic;
+                old.update(Lovelace(pot), new.collect())
+            }
+        };
+
+        // A list of more than 23 elements has no length in front.
+        let mut bytes = vec![0x9f];
+        for weight in &changed_weights {
+            bytes.push(0xfa);
+            bytes.extend(weight.to_be_bytes());
+        }
+        bytes.push(0xff);
+        let mut of_epoch_6 = Vec::new();
+        for (ledger, is_changed) in [(changed, true), (unchanged, false)] {
+            let reply = ask(ledger.clone_without_utxos(), DEBUG_NEW_EPOCH_STATE).await;
+            let nes_ru = at(&reply, &[4]);
+            let shown = nes_ru.windows(bytes.len()).any(|w| w == bytes);
+            assert_eq!(shown, is_changed, "{what}");
+
+            let triggers =
+                super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway);
+            let mut ledger = restarted(ledger, triggers);
+            for block in chain() {
+                if (snapshot.0 + 1..=1210).contains(&block.slot().0) {
+                    ledger
+                        .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                        .unwrap();
+                }
+            }
+            assert_eq!(ledger.epoch.0, 6, "{what}");
+            assert_eq!(ledger.epochs.non_myopic == expected, is_changed, "{what}");
+            of_epoch_6.push(ledger);
+        }
+        let [changed, unchanged] = &mut of_epoch_6[..] else {
+            unreachable!()
+        };
+        take_likelihoods_from(changed, unchanged);
+        assert_eq!(
+            changed.epochs.last_applied_rupd, unchanged.epochs.last_applied_rupd,
+            "{what}"
+        );
+        assert_eq!(pots_of(changed), pots_of(unchanged), "{what}");
+    }
+}
+
+fn pots_of(ledger: &LedgerState) -> (u64, u64, Vec<(Hash32, u64)>) {
+    let accounts = ledger.certs.reward_accounts.iter();
+    let mut accounts: Vec<_> = accounts.map(|(k, v)| (*k, v.0)).collect();
+    accounts.sort_unstable();
+    (ledger.epochs.treasury.0, ledger.epochs.reserves.0, accounts)
+}
+
+/// The reply has the accounts registered when the computation started, not those of the
+/// snapshot. They do not change the rewards: up to protocol version 6 they would, and an import
+/// is always above it, as the decoder takes only states of the Conway era.
+#[test]
+fn an_imported_reward_update_keeps_the_accounts_of_its_start() {
+    let mut started_with = 0;
+    let (ledger, done) = take_over(REAL[1], |hs| {
+        let update = hs.new_epoch_state.reward_update.as_mut().unwrap();
+        let HaskellRewardUpdate::Pulsing { accounts, .. } = update else {
+            panic!("the update at slot 1084 is not Pulsing")
+        };
+        accounts.pop();
+        started_with = accounts.len();
+    });
+    assert_eq!(done, Ok(()));
+    assert_eq!((started_with, ledger.certs.reward_accounts.len()), (3, 4));
+    let pulser = ledger.epochs.rupd_snapshot.as_ref().unwrap();
+    let accounts = pulser.snapshot().free_vars.addrs_rew.as_ref().unwrap();
+    assert_eq!(accounts.len(), started_with);
+}
+
+/// A pulse takes the same number of credentials every time, so an update between two pulses is
+/// not one of this state. With `k` 0 one pulse takes all four, and three cannot be done.
+#[test]
+fn a_reward_update_between_two_pulses_is_refused() {
+    let mut imported = None;
+    let (mut ledger, done) = take_over(REAL[1], |hs| {
+        imported = hs.new_epoch_state.reward_update.clone()
+    });
+    assert_eq!(done, Ok(()));
+    let mut update = imported.unwrap();
+    let HaskellRewardUpdate::Pulsing {
+        pulse_size,
+        remaining,
+        ..
+    } = &mut update
+    else {
+        panic!("the update at slot 1084 is not Pulsing")
+    };
+    assert_eq!((*pulse_size, *remaining), (1, 1));
+    *pulse_size = 4;
+    ledger.security_param = 0;
+    for (left, taken_over) in [(1, false), (4, true), (0, true)] {
+        let HaskellRewardUpdate::Pulsing { remaining, .. } = &mut update else {
+            unreachable!()
+        };
+        *remaining = left;
+        forget_reward_update(&mut ledger);
+        let done = ledger.import_reward_update(Some(&update));
+        assert_eq!(done.is_ok(), taken_over, "{left} left: {done:?}");
+        if let Err(error) = done {
+            let why = "balance: expected 4 credentials less a multiple of 4, found 1";
+            assert!(error.contains(why), "{error}");
+            continue;
+        }
+        assert_eq!(
+            ledger.epochs.rupd_pulses,
+            u64::from(left == 0),
+            "{left} left"
+        );
     }
 }
 
@@ -1210,5 +1685,43 @@ async fn every_ledger_a_node_starts_from_has_the_count_after_the_voting_deadline
         imported.save_snapshot(&path).unwrap();
         let own = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
         known(&format!("our snapshot, {what}"), &own);
+    }
+}
+
+/// A rollback over more than k blocks is refused and changes nothing. The [`LedgerSeq`] no
+/// longer has the block then. If it were longer than the UTxO diffs, those would be too few.
+///
+/// [`LedgerSeq`]: dugite_ledger::ledger_seq::LedgerSeq
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_over_more_than_k_blocks_changes_nothing() {
+    for longer in [0, 1] {
+        let dir = real_snapshot(REAL[1]);
+        let mut ledger = import(dir.path()).unwrap();
+        let imported = ledger.tip.point.clone();
+        let k = ledger.security_param;
+        let mut seq = dugite_ledger::ledger_seq::LedgerSeq::with_defaults(
+            ledger.clone_without_utxos(),
+            k + longer,
+        );
+        let after = chain().into_iter().filter(|b| b.slot().0 > 1084);
+        for block in after.take(k as usize + 1) {
+            let delta = ledger
+                .apply_block_with_delta(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                .unwrap();
+            seq.push(delta);
+        }
+        let found = (longer == 1).then_some(k as usize + 1);
+        assert_eq!(seq.find_rollback_n(&imported), found, "control");
+        let state = |ledger: &LedgerState, seq: &dugite_ledger::ledger_seq::LedgerSeq| {
+            let tip = ledger.tip.point.clone();
+            (tip, ledger.utxo.diff_seq.len(), seq.len())
+        };
+        let before = state(&ledger, &seq);
+        let reply = ask(ledger.clone_without_utxos(), DEBUG_NEW_EPOCH_STATE).await;
+
+        assert_eq!(ledger.rollback_via_seq(&mut seq, &imported), None);
+        assert_eq!(state(&ledger, &seq), before);
+        let now = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+        assert_same("after the refused rollback", &now, &reply);
     }
 }

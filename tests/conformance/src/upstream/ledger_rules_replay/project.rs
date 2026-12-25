@@ -153,10 +153,10 @@ pub const NOT_COMPARED: &[(&str, &str, &str)] = &[
     (
         "nesRu (PulsingRewUpdate)",
         "newepoch",
-        "the production decoder skips the field and dugite carries no field to decode it into: \
-         dugite recomputes the reward update from the snapshots, so there is no Haskell value \
-         and no dugite value to put side by side. Its EFFECT (treasury, reserves, reward \
-         balances) IS compared",
+        "the replay lets dugite compute the reward update from the snapshots instead of taking \
+         it over, which would copy Haskell's likelihoods. Its EFFECT (treasury, reserves, reward \
+         balances, non-myopic record) IS compared, and a state whose update the import refuses \
+         is a harness error",
     ),
     (
         "nesPd (PoolDistr)",
@@ -764,8 +764,8 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
     if scope == Scope::Pre && imp.carried.nes_level {
         // What NEWEPOCH reads that the import must supply: the DRep pulser
         // (mapped; `present` on both sides) and the reward update `nesRu`
-        // (not mapped, see `from_haskell_snapshot`), which differs whenever
-        // Haskell holds one: the transition then runs without it.
+        // (not taken over, see `apply`), which differs whenever Haskell holds
+        // one: dugite then computes it.
         set_input(
             &mut p,
             "drep_pulsing_state",
@@ -779,7 +779,7 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
         set_input(
             &mut p,
             "nes_ru",
-            if imp.reward_update_present {
+            if nes.reward_update.is_some() {
                 "SJust"
             } else {
                 "SNothing"

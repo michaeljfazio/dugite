@@ -12809,6 +12809,10 @@ impl Node {
             }
             .into());
         }
+        state
+            .import_reward_update(hs.new_epoch_state.reward_update.as_ref())
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("The reward update in the ledger state cannot be taken over")?;
         can_start_from(&state.tip.point)?;
         let era = hs.era;
         drop(hs);

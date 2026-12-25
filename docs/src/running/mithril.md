@@ -177,15 +177,17 @@ failed during the import.
 |---|---|
 | the state is that of a block, and `the stored blocks end at` another | Import a later Mithril snapshot. Without one, delete `haskell-ledger/`: the node then starts from its own snapshot or replays from genesis |
 | `the stake is not that of the UTxO set` | Import another Mithril snapshot, and report the message. A restart changes nothing |
+| `The reward update in the ledger state cannot be taken over` | Import another Mithril snapshot. The state can be valid, but dugite cannot continue it and pay the same rewards as cardano-node. A snapshot from the next epoch does not have this reward update |
 | the folder cannot be renamed | Make it an ordinary folder that the node may rename, and restart |
 | the state `is imported and saved`, but its folder is still there | Delete `haskell-ledger/` and restart. The node starts from the imported state |
 | the state `cannot be used`, and the node has no ledger snapshot of its own | If the message names a wrong checksum or a missing file, import again, without `--skip-if-present`. If this version cannot read the files (another format), a new import gives the same result: wait for a version that can. Or delete `haskell-ledger/`: the node then replays from genesis, which can take very long on mainnet |
 | a file or the store cannot be read or written | Repair the disk or the permissions and restart. The import begins again |
 
 Two cases do not stop a node that can start from a ledger snapshot of its own. If that one is
-newer, it logs `The ledger state of a Mithril import is not used`. If the files are damaged or
-cannot be decoded, it logs `Failed to import Haskell ledger snapshot`. It does so at every
-start until you delete `haskell-ledger/`.
+newer, it logs `The ledger state of a Mithril import is not used`. If the files are damaged,
+cannot be decoded, or have a reward update that cannot be taken over, it logs
+`Failed to import Haskell ledger snapshot`. One of these two lines comes at every start until you
+delete `haskell-ledger/`: the first, as soon as the node has saved a newer ledger snapshot of its own.
 
 If there is a `haskell-ledger/` without a folder named after a slot in it, the node logs that it
 `holds no Mithril import` and starts without it.

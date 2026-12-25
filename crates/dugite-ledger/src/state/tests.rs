@@ -21298,6 +21298,159 @@ fn ledger_with_a_pulser_to_run() -> LedgerState {
     state
 }
 
+/// The chain of [`ledger_with_a_pulser_to_run`]: two blocks past the mark, enough to finish the
+/// update, and one in the next epoch.
+fn blocks_over_a_boundary(era: Era) -> Vec<Block> {
+    let mut prev = Hash32::ZERO;
+    let slots = [50u64, 60, 70, 75, 78, 90, 110];
+    let blocks = slots.iter().enumerate().map(|(i, slot)| {
+        let mut block = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        block.era = era;
+        prev = *block.hash();
+        block
+    });
+    blocks.collect()
+}
+
+/// The boundary takes the likelihoods that the ledger state holds and does not compute them
+/// again: a snapshot from another machine can have another last bit in them. In Babbage this is
+/// the rule of every era from Shelley on, and a restart is the only way to such a state there.
+/// The change is larger than a bit, so that no rounding hides it, and changes nothing else.
+#[test]
+fn the_boundary_keeps_the_likelihoods_of_the_ledger_state() {
+    for (era, major) in [(Era::Babbage, 8), (Era::Conway, 9)] {
+        // Within the computation, and after it.
+        for applied in [2, 6] {
+            let what = format!("{era:?}, {applied} blocks");
+            let mut state = ledger_with_a_pulser_to_run();
+            state.era = era;
+            state.epochs.protocol_params.protocol_version_major = major;
+            state.epochs.prev_protocol_version_major = major;
+            let blocks = blocks_over_a_boundary(era);
+            for block in &blocks[..applied] {
+                state
+                    .apply_block(block, BlockValidationMode::ApplyOnly)
+                    .unwrap();
+            }
+            let mut changed = state.clone_without_utxos();
+            let update = changed.epochs.rupd_snapshot.as_mut().expect("an update");
+            assert_eq!(update.is_json_visible(), applied == 6, "{what}");
+            let finished = update.is_json_visible();
+            let snap = update.snapshot_mut();
+            let record = if finished {
+                &mut snap.non_myopic.likelihoods
+            } else {
+                &mut snap.likelihoods
+            };
+            record.values_mut().next().expect("a pool").0[50] += 0.5;
+            let want = if finished {
+                snap.non_myopic.clone()
+            } else {
+                snap.updated_non_myopic()
+            };
+
+            let mut after = Vec::new();
+            for mut ledger in [changed, state] {
+                for block in &blocks[applied..] {
+                    ledger
+                        .apply_block(block, BlockValidationMode::ApplyOnly)
+                        .unwrap();
+                }
+                assert_eq!(ledger.epoch, EpochNo(1), "{what}");
+                after.push(ledger);
+            }
+            assert_eq!(after[0].epochs.non_myopic, want, "{what}");
+            assert_ne!(after[1].epochs.non_myopic, want, "{what}: control");
+            let paid = |l: &LedgerState| {
+                let accounts = l.certs.reward_accounts.iter();
+                let mut accounts: Vec<_> = accounts.map(|(k, v)| (*k, v.0)).collect();
+                accounts.sort_unstable();
+                (l.epochs.treasury, l.epochs.reserves, accounts)
+            };
+            assert_eq!(paid(&after[0]), paid(&after[1]), "{what}");
+        }
+    }
+}
+
+/// A finished update of dugite's own holds the record of the coming epoch at every point where
+/// one can be read: after a rollback over the boundary, after a restart, and in the epoch after
+/// one whose record has changed. At each boundary that record becomes the epoch state's.
+#[test]
+fn a_finished_update_never_holds_the_record_of_its_own_epoch() {
+    use crate::state::reward_pulser::PulsingRewUpdate;
+    let mut state = ledger_with_a_pulser_to_run();
+    // The go snapshots of the next two epochs have the pool too.
+    state.epochs.snapshots.set = state.epochs.snapshots.go.clone();
+    state.epochs.snapshots.mark = state.epochs.snapshots.go.clone();
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 1000);
+    let slots = [
+        50u64, 60, 70, 75, 78, 90, 110, 150, 160, 170, 175, 178, 190, 210, 250, 260, 270, 275, 278,
+        290, 310,
+    ];
+    let mut blocks = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let block = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *block.hash();
+        blocks.push(block);
+    }
+    let check = |state: &LedgerState| -> bool {
+        let Some(PulsingRewUpdate::Complete(snap)) = &state.epochs.rupd_snapshot else {
+            return false;
+        };
+        let mut recomputed = snap.clone();
+        recomputed.non_myopic = state.epochs.non_myopic.clone();
+        assert_eq!(snap.non_myopic, recomputed.updated_non_myopic());
+        assert_eq!(
+            state.epochs.frozen_non_myopic(),
+            (!snap.likelihoods.is_empty()).then(|| snap.non_myopic.clone())
+        );
+        !snap.likelihoods.is_empty()
+    };
+    let (mut finished, mut records) = (Vec::new(), vec![state.epochs.non_myopic.clone()]);
+    for block in &blocks {
+        let delta = state
+            .apply_block_with_delta(block, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(delta);
+        if check(&state) {
+            finished.push(block.slot().0);
+        }
+        if *records.last().unwrap() != state.epochs.non_myopic {
+            records.push(state.epochs.non_myopic.clone());
+        }
+    }
+    // The first block past the mark starts the pulser, three more do the three credentials, and
+    // the next one finishes the update.
+    assert_eq!(finished, [78, 90, 178, 190, 278, 290], "control");
+    assert_eq!(
+        records.len(),
+        4,
+        "control: each boundary changed the record"
+    );
+
+    // Back block by block, each time also through a file.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.bin");
+    let mut again = Vec::new();
+    for block in blocks.iter().rev().skip(1) {
+        let point = Point::Specific(block.slot(), *block.hash());
+        state.rollback_via_seq(&mut seq, &point).unwrap();
+        if check(&state) {
+            again.push(block.slot().0);
+        }
+        state.save_snapshot(&path).unwrap();
+        let loaded = LedgerState::load_snapshot(&path).unwrap();
+        check(&loaded);
+        assert_eq!(
+            loaded.epochs.frozen_non_myopic(),
+            state.epochs.frozen_non_myopic()
+        );
+    }
+    again.reverse();
+    assert_eq!(again, finished, "the same updates on the way back");
+}
+
 /// What `nesRu` reports: the arm, and for `Pulsing` the pulser's position
 /// (`balance`, `accumRewardAns`, `recentRewardAns`) and its frozen per-pool
 /// terms, all in their key order.

@@ -16,9 +16,9 @@
 //!     harness error.
 //!   * NEWEPOCH exercises ratification, enactment and proposal expiry through the
 //!     DRep pulser the import maps (`cgsDRepPulsingState`), the future parameters and
-//!     the committee's `SNothing` state. The reward update `nesRu` is still not
-//!     mapped, which no recorded entry shows any more; a vector whose `nesRu`
-//!     matters would differ as `pre=inputs:nes_ru`.
+//!     the committee's `SNothing` state. The import must accept the reward update
+//!     `nesRu`, but the replay computes its own (see `apply.rs`), so a vector that
+//!     differs lists `pre=inputs:nes_ru` as well.
 //!   * Each vector is gated by its own generated test; the umbrella
 //!     `ledger_rules_apply_and_compare` checks the contract as a whole, and the
 //!     ignored `ledger_rules_replay_report` (`just ledger-rules-replay-report`)

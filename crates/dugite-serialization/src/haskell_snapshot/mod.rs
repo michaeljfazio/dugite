@@ -3,6 +3,7 @@ pub mod certstate;
 pub mod govstate;
 pub mod pparams;
 pub mod praos;
+mod reward_update;
 pub mod snapshots;
 pub mod types;
 
@@ -454,8 +455,9 @@ fn decode_new_epoch_state_core(
     let (non_myopic, n) = decode_nonmyopic(&data[off..])?;
     off += n;
 
-    // [4] rewardUpdate: StrictMaybe — [] for none, [content] for some
-    off += skip_cbor_value(&data[off..])?;
+    // [4] nesRu: StrictMaybe PulsingRewUpdate
+    let (reward_update, n) = reward_update::decode_reward_update(&data[off..])?;
+    off += n;
 
     // [5] PoolDistr = array(2) [map, total_stake]
     let (pool_distr, pool_distr_total_stake, n) = decode_pool_distr(&data[off..])?;
@@ -486,6 +488,7 @@ fn decode_new_epoch_state_core(
         gov_state,
         instant_stake,
         non_myopic,
+        reward_update,
         skipped_utxo_entries,
     };
 
@@ -837,6 +840,23 @@ fn decode_likelihood(data: &[u8]) -> Result<(Vec<f32>, usize), SerializationErro
     Ok((weights, off))
 }
 
+/// Decode a map from pool id to `Likelihood`.
+fn decode_likelihoods(
+    data: &[u8],
+) -> Result<(HashMap<Hash28, Vec<f32>>, usize), SerializationError> {
+    let (mut reader, mut off) = MapReader::new(data)?;
+    let mut likelihoods = HashMap::new();
+    while reader.has_next(&data[off..])? {
+        let (pool_id, n) = decode_hash28(&data[off..])?;
+        off += n;
+        let (weights, n) = decode_likelihood(&data[off..])?;
+        off += n;
+        likelihoods.insert(pool_id, weights);
+    }
+    off += reader.finish(&data[off..])?;
+    Ok((likelihoods, off))
+}
+
 /// Decode `NonMyopic = array(2) [likelihoodsNM, rewardPotNM]`.
 ///
 /// ```haskell
@@ -855,17 +875,8 @@ fn decode_nonmyopic(data: &[u8]) -> Result<(HaskellNonMyopic, usize), Serializat
         )));
     }
 
-    let (mut reader, n) = MapReader::new(&data[off..])?;
+    let (likelihoods, n) = decode_likelihoods(&data[off..])?;
     off += n;
-    let mut likelihoods = HashMap::new();
-    while reader.has_next(&data[off..])? {
-        let (pool_id, n) = decode_hash28(&data[off..])?;
-        off += n;
-        let (weights, n) = decode_likelihood(&data[off..])?;
-        off += n;
-        likelihoods.insert(pool_id, weights);
-    }
-    off += reader.finish(&data[off..])?;
 
     let (reward_pot, n) = decode_uint(&data[off..])?;
     off += n;
@@ -1016,6 +1027,7 @@ pub fn minimal_haskell_state_for_test(
         gov_state,
         instant_stake: HashMap::new(),
         non_myopic: HaskellNonMyopic::default(),
+        reward_update: None,
         skipped_utxo_entries: 0,
     };
     let praos_state = HaskellPraosState {

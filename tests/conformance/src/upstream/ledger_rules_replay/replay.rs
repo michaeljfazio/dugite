@@ -231,7 +231,10 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
     };
     let haskell_pre = from_haskell(&st_for_projection, Scope::Pre);
 
-    let (imported, env_slot) = import_state(st_for_import);
+    let (imported, env_slot) = match import_state(st_for_import) {
+        Ok(imported) => imported,
+        Err(e) => return harness_error(kind, e),
+    };
     let dugite_pre = from_dugite(&imported, kind, Scope::Pre);
     let pre = compare_projections(&dugite_pre, &haskell_pre);
 

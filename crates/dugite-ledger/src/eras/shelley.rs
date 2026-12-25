@@ -558,7 +558,7 @@ impl EraRules for ShelleyRules {
                     .0
                     .saturating_sub(std::mem::take(&mut epochs.pending_avvm_return)),
             );
-            let rupd = crate::compute_reward_update(
+            let mut rupd = crate::compute_reward_update(
                 rupd_pp,
                 &epochs.prev_d,
                 epochs.prev_protocol_version_major,
@@ -582,6 +582,9 @@ impl EraRules for ShelleyRules {
                 // against a rotated GO snapshot.
                 epochs.rupd_fold.fold.take(),
             );
+            if let Some(non_myopic) = epochs.frozen_non_myopic() {
+                rupd.non_myopic = non_myopic;
+            }
 
             // Issue #438/#471: per-boundary reward-debug dump.  No-op
             // unless the crate is built with `--features

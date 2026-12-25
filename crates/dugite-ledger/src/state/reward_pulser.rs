@@ -463,9 +463,18 @@ impl PulsingRewUpdate {
 
     /// `completeStep` — force the pulser to completion. Idempotent on
     /// `Complete`, matching `completeRupd (Complete x) = pure (x, mempty)`.
+    ///
+    /// The finished update holds `updateNonMyopic nm oldr newLikelihoods`, as `completeRupd`
+    /// gives it (`PulsingReward.hs` L277, cardano-ledger 8af7a3a915). Without likelihoods the
+    /// record stays as it is, and the boundary computes them.
     pub fn complete(self) -> Self {
         match self {
-            PulsingRewUpdate::Pulsing(s) => PulsingRewUpdate::Complete(s),
+            PulsingRewUpdate::Pulsing(mut s) => {
+                if !s.likelihoods.is_empty() {
+                    s.non_myopic = s.updated_non_myopic();
+                }
+                PulsingRewUpdate::Complete(s)
+            }
             done @ PulsingRewUpdate::Complete(_) => done,
         }
     }
@@ -942,7 +951,8 @@ mod tests {
 
     /// `completeStep` is idempotent on `Complete`
     /// (`completeRupd (Complete x) = pure (x, mempty)`), and preserves the
-    /// frozen snapshot rather than recomputing it.
+    /// frozen snapshot rather than recomputing it. This one has no likelihoods; the test below
+    /// has what they change.
     #[test]
     fn complete_is_idempotent_and_preserves_the_frozen_snapshot() {
         let p = PulsingRewUpdate::Pulsing(Box::new(sample_snapshot()));
@@ -955,6 +965,23 @@ mod tests {
         );
         let twice = once.clone().complete();
         assert_eq!(twice, once, "completeStep must be idempotent");
+    }
+
+    /// The finished update holds the record after this epoch's likelihoods, once: a second
+    /// `complete` does not add them again.
+    #[test]
+    fn completing_puts_the_updated_non_myopic_record_into_the_update() {
+        let pool = Hash28::from_bytes([1; 28]);
+        let likelihood = super::super::non_myopic::Likelihood::new(3, 0.1, 400);
+        let mut snapshot = sample_snapshot();
+        snapshot.likelihoods.insert(pool, likelihood.clone());
+        let before = snapshot.non_myopic.clone();
+        let want = before.update(snapshot.r, HashMap::from([(pool, likelihood)]));
+        assert_ne!(before, want, "control");
+
+        let done = PulsingRewUpdate::Pulsing(Box::new(snapshot)).complete();
+        assert_eq!(done.snapshot().non_myopic, want);
+        assert_eq!(done.complete().snapshot().non_myopic, want);
     }
 
     /// `Pulsing` renders as JSON `null`, identically to `SNothing`
@@ -1071,6 +1098,8 @@ pub struct RewardSnapShot {
     pub fees: Lovelace,
     /// `rewProtocolVersion` — `(major, minor)`, matching the wire's `array(2)`.
     pub protocol_version: (u64, u64),
+    /// `rewNonMyopic`, the record before this epoch's update; in a finished update the one
+    /// after it, the `nonMyopic` of Haskell's `RewardUpdate`.
     pub non_myopic: super::non_myopic::NonMyopic,
     pub delta_r1: Lovelace,
     pub r: Lovelace,
@@ -1083,6 +1112,11 @@ pub struct RewardSnapShot {
 }
 
 impl RewardSnapShot {
+    /// `updateNonMyopic nm oldr newLikelihoods` with the frozen terms.
+    pub fn updated_non_myopic(&self) -> super::non_myopic::NonMyopic {
+        self.non_myopic.update(self.r, self.likelihoods.clone())
+    }
+
     /// Reconstruct the [`MonetaryStep`] the freeze captured, for callers that
     /// only need the four monetary scalars (`compute_reward_update`'s
     /// `frozen_monetary` parameter).

@@ -8,6 +8,7 @@ pub mod epoch_state_debug;
 pub(crate) mod genesis_config;
 pub(crate) mod governance;
 mod haskell_gov_import;
+mod haskell_reward_import;
 pub mod header_state;
 #[cfg(test)]
 mod header_state_tests;
