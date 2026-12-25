@@ -1035,7 +1035,10 @@ pub(crate) fn stored_body_bound_to_header(
 ///
 /// Attaching reads every entry for the address index. Where the store is at the
 /// ledger's tip by then, the stake distribution is rebuilt in the same pass, and
-/// the answer is `true`: the caller need not read the whole set again for it.
+/// the answer is `true`: the caller need not read the whole set again for it. Where
+/// that is not the stake in the ledger snapshot, the start ends. It takes no older
+/// snapshot: this one is not damaged, the ledger that wrote it was wrong, and since
+/// when is not known.
 fn attach_utxo_store_at_open(
     ledger: &mut LedgerState,
     mut store: dugite_ledger::UtxoStore,
@@ -1054,7 +1057,12 @@ fn attach_utxo_store_at_open(
             } else {
                 ledger.attach_utxo_store(store)
             }
-            .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
+            .map_err(|e| match e {
+                dugite_ledger::state::LedgerError::OtherStakeThanOutputs(difference) => {
+                    other_stake_error(&ledger.tip, &difference)
+                }
+                e => anyhow::anyhow!("Attaching the UTxO store failed: {e}"),
+            })?;
             if at_origin {
                 return Ok(false);
             }
@@ -1112,6 +1120,24 @@ fn attach_utxo_store_at_open(
         }
     }
     Ok(stake_rebuilt)
+}
+
+/// The error that ends a start whose ledger snapshot holds another stake than its
+/// UTxO set.
+fn other_stake_error(tip: &dugite_primitives::block::Tip, difference: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "The start stops: the stake in the ledger snapshot at {tip} is not that of its UTxO set: \
+         {difference}. This is a fault of this node. The stake snapshots of the last epoch \
+         boundaries may have been taken from the wrong stake. Leader slots in this epoch and the \
+         next would then be wrong, so that the node refuses valid blocks or forges invalid ones, \
+         and so would the rewards of the next three epoch boundaries and those already paid. A \
+         restart does not change that. The ledger snapshot and its UTxO store snapshot were left \
+         as they are. Import the ledger state again (`dugite-node mithril-import`, with the \
+         ancillary archive), which replaces all of it. Or move `utxo-store` and every \
+         `ledger-snapshot*` out of the database directory and restart: the node then makes the \
+         state again from the stored blocks, which can take very long on mainnet and can repeat \
+         the fault if this version causes it. Please report this message"
+    )
 }
 
 /// A block the ChainDB should have.

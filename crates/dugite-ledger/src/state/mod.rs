@@ -4784,6 +4784,9 @@ pub enum LedgerError {
         path: std::path::PathBuf,
         what: String,
     },
+    /// The stake that a ledger snapshot holds is not the one its outputs have.
+    #[error("the stake in the ledger snapshot is not that of its UTxO set: {0}")]
+    OtherStakeThanOutputs(String),
     #[error("Invalid protocol parameter: {0}")]
     InvalidProtocolParam(String),
     /// The `is_valid` tag of a block transaction contradicts the Plutus

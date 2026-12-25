@@ -42,7 +42,7 @@
 use super::{LedgerError, LedgerState, MAX_SNAPSHOT_SIZE};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 // ─── Backend tag ─────────────────────────────────────────────────────────────
 
@@ -1607,8 +1607,9 @@ impl LedgerState {
     /// outputs in it.
     ///
     /// The stake this state holds was kept block by block and saved, so it must be
-    /// the same. A difference is an error in that keeping, and is logged; the state
-    /// goes on with the stake of the outputs.
+    /// the same. A difference is an error in that keeping, and the snapshots of the
+    /// last epoch boundaries may have been taken from the wrong stake: the answer is
+    /// [`LedgerError::OtherStakeThanOutputs`], and this state must not be used.
     pub fn attach_utxo_store_and_rebuild_stake(
         &mut self,
         store: crate::utxo_store::UtxoStore,
@@ -1616,34 +1617,15 @@ impl LedgerState {
         let mut stake = super::epoch::StakeOfOutputs::new(self);
         self.attach_and_visit(store, |output| stake.add(output))?;
         if !self.utxo.utxo_set.is_empty() {
-            if let Some(difference) = stake.difference_from(self) {
-                error!(
-                    tip = %self.tip,
-                    credentials = difference.credentials,
-                    pointers = difference.pointers,
-                    lovelace = %difference.lovelace,
-                    largest = %difference.examples(),
-                    "The stake in the ledger snapshot is not that of its UTxO set. This is a fault \
-                     of this node. It goes on with the stake of the UTxO set, but the stake \
-                     snapshots of the last epoch boundaries may have been taken from the wrong \
-                     one. Leader slots in this epoch and the next may then be wrong, so that the \
-                     node refuses valid blocks or forges invalid ones, and so may the rewards of \
-                     the next three epoch boundaries and those already paid. A restart does not \
-                     repair that. Stop the node and import the ledger state again \
-                     (`mithril-import`, with the ancillary archive), which replaces all of it. \
-                     Or move `utxo-store` and every `ledger-snapshot*` out of the database \
-                     directory: the next start then makes the state again from the stored blocks, \
-                     which can take long and can repeat the fault if this version causes it. \
-                     Please report this message"
-                );
-            } else {
-                info!(
-                    credentials = stake.credentials.len(),
-                    pointers = stake.pointers.len(),
-                    "Compared the stake in the ledger snapshot with that of its UTxO set: no \
-                     difference"
-                );
+            if let Some(difference) = stake.other_than_in(self) {
+                return Err(LedgerError::OtherStakeThanOutputs(difference));
             }
+            info!(
+                credentials = stake.credentials.len(),
+                pointers = stake.pointers.len(),
+                "Compared the stake in the ledger snapshot with that of its UTxO set: no \
+                 difference"
+            );
             self.set_stake_of_outputs(stake);
         } else {
             info!(
