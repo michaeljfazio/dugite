@@ -312,6 +312,21 @@ def test_a_skipped_phase_is_not_measured(tmp_path: Path) -> None:
     assert missing == {"e2-late", "e3-early"}
 
 
+@pytest.mark.parametrize("first, last", [(0, 0), (1, 0), (1, 2)])
+def test_a_last_epoch_below_a_sampled_one_is_refused(
+    tmp_path: Path, first: int, last: int
+) -> None:
+    # `cur_epoch` of the round prints 0 if the reply has no epoch. Without the check
+    # nothing is due after epoch 0 and the round passes; the gap must show as well.
+    tips = [tip(first, 300), tip(first, 50), tip(first + 2, 300)]
+    code, v, _ = sampler(tmp_path, tips, last, "pools")
+    assert code == 3, v
+    said = f"the caller says {last}, but epoch {first + 2} was sampled"
+    assert v["last-epoch"] == ("NOTMEASURED", said)
+    assert v[f"epoch-{first + 1}"][0] == "NOTMEASURED"
+    assert f"e{first + 2}-late" not in v
+
+
 def test_a_restart_of_dugite_only_costs_tries(tmp_path: Path) -> None:
     down = tip(1, 300, dugite={"down": True})
     code, v, _ = sampler(tmp_path, [down, down, tip(1, 290)], 1, "pools")
