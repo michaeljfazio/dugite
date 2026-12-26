@@ -127,7 +127,10 @@ pub fn hot_demotion_order(
 }
 
 /// The peers in `state` that are neither in `exclude` nor from the topology file:
-/// the churn takes none of those out.
+/// the churn takes none of those out. A local root that a reload took out of the file is
+/// a peer like any other: cardano-node spares the members of the current local root
+/// groups only (ouroboros-network 2.1.1.0 `Governor/EstablishedPeers.hs`
+/// `aboveTargetOther`, `LocalRootPeers.keysSet`).
 fn churnable(
     peer_manager: &PeerManager,
     state: PeerState,
@@ -138,7 +141,7 @@ fn churnable(
         !exclude.contains(addr)
             && peer_manager
                 .get_peer(addr)
-                .is_some_and(|info| info.source != PeerSource::Topology)
+                .is_some_and(|info| info.source != PeerSource::Topology || info.former_local_root)
     });
     peers
 }

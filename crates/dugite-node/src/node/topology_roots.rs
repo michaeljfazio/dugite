@@ -197,7 +197,9 @@ impl TopologyRoots {
                 pm.local_root_resolved(host, *port, addrs);
             }
         }
-        if pm.set_local_root_groups(state.groups()) {
+        // The current local roots are in here too, which changes nothing.
+        other_roots.extend(bootstrap_peers);
+        if pm.set_local_root_groups(state.groups(), &other_roots) {
             info!(groups = pm.local_root_groups().len(), "Local roots changed");
         }
     }
@@ -407,6 +409,96 @@ mod tests {
             .reconfigure(&pm, topology(entry(&["1.1.1.2"], false), &[], reload))
             .await;
         assert_eq!(shared(&pm).await, ["1.1.1.5"], "reloaded");
+    }
+
+    /// The peers that the churn closes, one at each turn, until it finds no more.
+    async fn closed_by_the_churn(pm: &RwLock<NodePeerManager>) -> Vec<String> {
+        use dugite_network::peer::governor::{
+            Governor, GovernorAction, GovernorConfig, LocalRootGroupTarget, PeerTargets,
+        };
+        use std::time::Duration;
+        let mut governor = Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: 0,
+                target_hot: 0,
+                max_cold: 0,
+                target_warm_big_ledger: 0,
+                target_hot_big_ledger: 0,
+            },
+            warm_churn_interval: Duration::ZERO,
+            ..Default::default()
+        });
+        let mut closed = Vec::new();
+        let mut pm = pm.write().await;
+        for _ in 0..10 {
+            let groups: Vec<_> = pm
+                .local_root_groups()
+                .iter()
+                .map(|group| LocalRootGroupTarget {
+                    members: group.addrs.iter().copied().collect(),
+                    warm_valency: group.addrs.len(),
+                    hot_valency: 0,
+                })
+                .collect();
+            for action in governor.compute_actions(&pm.inner, &groups) {
+                if let GovernorAction::DemoteToCold(addr) = action {
+                    pm.inner.demote_to_cold(&addr);
+                    closed.push(addr.ip().to_string());
+                }
+            }
+        }
+        closed.sort();
+        closed
+    }
+
+    /// `aboveTargetOther`: a local root that a reload took out of the topology is a peer
+    /// like any other, and is closed when there are more peers than wanted. The current
+    /// local roots are not, nor, here, a public root or a bootstrap peer, also when it was
+    /// taken out before.
+    #[tokio::test]
+    async fn the_churn_closes_a_local_root_that_a_reload_took_out() {
+        let with = |local: &[&str], public: &[&str]| -> Topology {
+            let mut json = serde_json::to_value(topology(local)).unwrap();
+            let point = |ip: &str| serde_json::json!({ "address": ip, "port": 3001 });
+            json["bootstrapPeers"] = serde_json::json!([point("10.0.0.4")]);
+            let public: Vec<_> = public.iter().map(|ip| point(ip)).collect();
+            json["publicRoots"] =
+                serde_json::json!([{ "accessPoints": public, "advertise": false }]);
+            serde_json::from_value(json).unwrap()
+        };
+        let all = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"];
+        let pm = RwLock::new(NodePeerManager::new(PeerManagerConfig::default()));
+        let roots = TopologyRoots::new(with(&all, &["10.0.0.5"]));
+        roots.publish(&pm).await;
+        let establish = || async {
+            let mut pm = pm.write().await;
+            for ip in all {
+                let addr = format!("{ip}:3001").parse().unwrap();
+                pm.inner.promote_to_warm(&addr);
+            }
+        };
+        establish().await;
+        let none: [&str; 0] = [];
+        assert_eq!(closed_by_the_churn(&pm).await, none, "all are local roots");
+
+        roots
+            .reconfigure(&pm, with(&["10.0.0.1"], &["10.0.0.5"]))
+            .await;
+        let taken_out = ["10.0.0.2", "10.0.0.3"];
+        assert_eq!(closed_by_the_churn(&pm).await, taken_out);
+        // Also after the lookup that the node makes every five minutes.
+        establish().await;
+        roots.publish(&pm).await;
+        assert_eq!(closed_by_the_churn(&pm).await, taken_out, "published again");
+
+        establish().await;
+        roots
+            .reconfigure(
+                &pm,
+                with(&["10.0.0.1", "10.0.0.2"], &["10.0.0.3", "10.0.0.5"]),
+            )
+            .await;
+        assert_eq!(closed_by_the_churn(&pm).await, none, "back in the topology");
     }
 
     /// `localRootPeersProvider`: an address applies at once, a name resolved

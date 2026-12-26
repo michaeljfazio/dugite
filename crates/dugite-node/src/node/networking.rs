@@ -635,6 +635,7 @@ impl NodePeerManager {
         self.big_ledger_peers.remove(&addr);
         self.inner.add_peer(addr, PeerSource::Topology);
         if let Some(p) = self.inner.get_peer_mut(&addr) {
+            p.former_local_root = false;
             if matches!(p.source, PeerSource::Ledger | PeerSource::PeerSharing) {
                 p.source = PeerSource::Topology;
             }
@@ -708,8 +709,14 @@ impl NodePeerManager {
     ///
     /// ouroboros-network 2.1.1.0 `Governor/Monitor.hs` `localRoots`: a removed
     /// root stays a known peer and keeps its connection; if it is hot it is
-    /// demoted to warm ([`Self::take_removed_hot_roots`]).
-    pub fn set_local_root_groups(&mut self, groups: Vec<LocalRootGroupInfo>) -> bool {
+    /// demoted to warm ([`Self::take_removed_hot_roots`]). From then on the churn may
+    /// close it, unless it is one of `other_roots`, the bootstrap peers and public roots
+    /// of the topology in force.
+    pub fn set_local_root_groups(
+        &mut self,
+        groups: Vec<LocalRootGroupInfo>,
+        other_roots: &std::collections::HashSet<SocketAddr>,
+    ) -> bool {
         if groups == self.local_root_groups {
             return false;
         }
@@ -725,12 +732,11 @@ impl NodePeerManager {
                 if roots.contains(&addr) {
                     continue;
                 }
-                if self
-                    .inner
-                    .get_peer(&addr)
-                    .is_some_and(|p| p.state == PeerState::Hot)
-                {
-                    self.removed_hot_roots.push(addr);
+                if let Some(p) = self.inner.get_peer_mut(&addr) {
+                    p.former_local_root = !other_roots.contains(&addr);
+                    if p.state == PeerState::Hot {
+                        self.removed_hot_roots.push(addr);
+                    }
                 }
             }
         }
