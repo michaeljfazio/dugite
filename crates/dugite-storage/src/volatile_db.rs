@@ -1345,6 +1345,14 @@ impl VolatileDB {
         Some((blk.slot, *next_hash, &blk.cbor))
     }
 
+    /// The oldest block of the selected chain. By the chain's order, not by slot:
+    /// a Byron EBB comes before the main block that shares its slot.
+    pub fn first_selected_block(&self) -> Option<(u64, Hash32, &[u8])> {
+        let hash = self.selected_chain.front()?;
+        let block = self.blocks.get(hash)?;
+        Some((block.slot, *hash, &block.cbor))
+    }
+
     /// Get the first block at or after a given slot (inclusive `>=`).
     ///
     /// Unlike [`get_next_block_after_slot`] which uses strict `>`, this method

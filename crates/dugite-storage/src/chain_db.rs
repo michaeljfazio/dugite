@@ -1560,13 +1560,21 @@ impl ChainDB {
     ///    cardano-node's follower also switches to the in-memory chain only
     ///    when `pt == pointAtImmutableDBTip` (ouroboros-consensus 5.5.0.0
     ///    `ChainDB/Impl/Follower.hs` L374-405, `rollForwardImmutableDB`);
-    /// 3. unknown cursor (fork block / stale hash) → the pre-existing
+    /// 3. cursor at the origin (`Point::denotes_origin`: slot 0, all-zero hash) →
+    ///    the first block of the chain, whatever its slot. The origin is before
+    ///    slot 0, not in it: cardano-node streams from it with
+    ///    `StreamFromExclusive GenesisPoint`, which starts at the first block;
+    /// 4. unknown cursor (fork block / stale hash) → the pre-existing
     ///    slot-based merge.
     pub fn get_next_block_after_point(
         &self,
         slot: SlotNo,
         hash: &BlockHeaderHash,
     ) -> Result<Option<(SlotNo, BlockHeaderHash, Vec<u8>)>, ChainDBError> {
+        if Point::Specific(slot, *hash).denotes_origin() {
+            return self.first_block();
+        }
+
         if self.volatile.get_block(hash).is_some() {
             if self.volatile.is_on_selected_chain(hash) {
                 return Ok(self
@@ -1602,6 +1610,18 @@ impl ChainDB {
         }
 
         self.get_next_block_after_slot(slot)
+    }
+
+    /// The first block of the chain: of the ImmutableDB, or of the selected chain
+    /// if nothing is immutable yet.
+    fn first_block(&self) -> Result<Option<(SlotNo, BlockHeaderHash, Vec<u8>)>, ChainDBError> {
+        if let Some((s, h, cbor)) = self.immutable.get_block_at_or_after_slot(0)? {
+            return Ok(Some((SlotNo(s), h, cbor)));
+        }
+        Ok(self
+            .volatile
+            .first_selected_block()
+            .map(|(s, h, cbor)| (SlotNo(s), h, cbor.to_vec())))
     }
 
     /// Get the first block at or after a given slot (inclusive `>=`).
@@ -2597,6 +2617,76 @@ mod tests {
 
         let result = db.get_next_block_after_slot(SlotNo(3)).unwrap();
         assert!(result.is_none());
+    }
+
+    /// The successor of the origin is the first block of the chain, also when it is in
+    /// slot 0: a main block, or a Byron EBB and then the main block in the EBB's slot.
+    /// The same from the VolatileDB, across the seam and from the ImmutableDB.
+    #[test]
+    fn the_origin_is_followed_by_the_first_block_whatever_its_slot() {
+        let ebb = |hash| (hash, 0, 0, vec![0x82, 0x00, 0x83]);
+        let main = |hash, slot, no| (hash, slot, no, format!("block{hash}").into_bytes());
+        for (what, blocks) in [
+            ("in slot 0", vec![main(1, 0, 0), main(2, 1, 1)]),
+            (
+                "an EBB and a main block in slot 0",
+                vec![ebb(1), main(2, 0, 1), main(3, 1, 2)],
+            ),
+            ("in a later slot", vec![main(1, 7, 0), main(2, 9, 1)]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = ImmutableConfig::default();
+            let mut db = ChainDB::open_with_config(dir.path(), &config, 10).unwrap();
+            for (hash, slot, no, cbor) in &blocks {
+                let (hash, prev) = (make_hash(*hash), make_hash(hash - 1));
+                db.add_block(hash, SlotNo(*slot), BlockNo(*no), prev, cbor.clone())
+                    .unwrap();
+            }
+            let expected: Vec<_> = blocks
+                .iter()
+                .map(|b| (SlotNo(b.1), make_hash(b.0)))
+                .collect();
+
+            for immutable in 0..=blocks.len() {
+                if immutable > 0 {
+                    let copied = db.flush_to_immutable_batch_retain(0, 1).unwrap();
+                    assert_eq!(copied, 1, "{what}");
+                }
+                let mut cursor = (SlotNo(0), Hash32::ZERO);
+                let mut walked = Vec::new();
+                while let Some((slot, hash, _)) =
+                    db.get_next_block_after_point(cursor.0, &cursor.1).unwrap()
+                {
+                    cursor = (slot, hash);
+                    walked.push(cursor);
+                }
+                assert_eq!(walked, expected, "{what}, {immutable} immutable");
+            }
+        }
+    }
+
+    /// The order is the chain's, not that in which the blocks came: a main block stored
+    /// before the EBB in its slot is still the second.
+    #[test]
+    fn the_first_block_is_the_ebb_though_the_main_block_was_stored_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ImmutableConfig::default();
+        let (ebb, main) = (make_hash(1), make_hash(2));
+        {
+            let mut db = ChainDB::open_with_config(dir.path(), &config, 10).unwrap();
+            db.add_block(main, SlotNo(0), BlockNo(1), ebb, b"main".to_vec())
+                .unwrap();
+            db.add_block(ebb, SlotNo(0), BlockNo(0), Hash32::ZERO, b"ebb".to_vec())
+                .unwrap();
+            db.persist().unwrap();
+        }
+        let db = ChainDB::open_with_config(dir.path(), &config, 10).unwrap();
+        assert_eq!(db.get_tip_info().map(|t| t.1), Some(main), "control");
+
+        let first = db.get_next_block_after_point(SlotNo(0), &Hash32::ZERO);
+        assert_eq!(first.unwrap().map(|b| b.1), Some(ebb));
+        let second = db.get_next_block_after_point(SlotNo(0), &ebb);
+        assert_eq!(second.unwrap().map(|b| b.1), Some(main));
     }
 
     #[test]

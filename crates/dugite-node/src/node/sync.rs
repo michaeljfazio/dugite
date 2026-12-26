@@ -265,6 +265,13 @@ fn wire_point(point: &Point) -> (u64, [u8; 32]) {
     }
 }
 
+/// Whether the chain that ends at `chain_tip` has a later slot than `ledger_tip`. The
+/// origin comes before slot 0, so a chain that is only a block in slot 0 goes on after it.
+fn chain_goes_on_after(ledger_tip: &Point, chain_tip: &Point) -> bool {
+    let slot = |point: &Point| point.slot().filter(|_| !point.denotes_origin());
+    slot(chain_tip) > slot(ledger_tip)
+}
+
 impl Node {
     /// The wall-clock slot as Haskell's `getCurrentSlot` sees it: `None` when the
     /// wall clock is past the horizon of the ledger tip's summary
@@ -869,8 +876,9 @@ impl Node {
         let mut current_slot = ledger_slot;
         // Point cursor: a Byron EBB shares its slot with the first main block of
         // the epoch, so the walk must step by (slot, hash) — a slot-only step
-        // would skip the main block right after applying the EBB.  An
-        // Origin/unknown hash falls back to the slot-based lookup inside ChainDB.
+        // would skip the main block right after applying the EBB.  Origin (slot 0,
+        // `ZERO`) leads to the first block, an unknown hash falls back to the
+        // slot-based lookup inside ChainDB.
         let mut current_hash = ledger_hash;
         let mut replayed = 0u64;
         // A validated apply that fails is undone from the LedgerSeq, whose tip
@@ -1703,19 +1711,18 @@ impl Node {
             None
         };
         if let Some(ref dir) = chunk_dir {
-            let ledger_slot = {
-                let ls = self.ledger_state.read().await;
-                ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
-            };
+            let ledger_tip = self.ledger_state.read().await.tip.point.clone();
+            let ledger_slot = ledger_tip.slot().map(|s| s.0).unwrap_or(0);
             // Only replay if the ledger hasn't caught up to the ChainDB's
             // selected tip (the chunk files hold its immutable part).
-            let (chaindb_tip_slot, immutable_tip_slot) = {
+            let (chaindb_tip, immutable_tip) = {
                 let db = self.chain_db.read().await;
-                let slot_of =
-                    |tip: dugite_primitives::block::Tip| tip.point.slot().map(|s| s.0).unwrap_or(0);
-                (slot_of(db.get_tip()), slot_of(db.get_immutable_tip()))
+                (db.get_tip().point, db.get_immutable_tip().point)
             };
-            if ledger_slot < chaindb_tip_slot {
+            if chain_goes_on_after(&ledger_tip, &chaindb_tip) {
+                let slot_of = |point: &Point| point.slot().map(|s| s.0).unwrap_or(0);
+                let chaindb_tip_slot = slot_of(&chaindb_tip);
+                let immutable_tip_slot = slot_of(&immutable_tip);
                 info!(
                     ledger_slot,
                     chaindb_tip_slot, immutable_tip_slot, "Replaying ledger from chunk files",
@@ -1738,11 +1745,12 @@ impl Node {
         }
 
         let db_tip = self.chain_db.read().await.get_tip();
-        // Lock-free tip-slot read via the published view (#651 P2).
-        let ledger_slot = self.view().tip_slot();
+        // Lock-free tip read via the published view (#651 P2).
+        let ledger_tip = self.view().tip.point.clone();
+        let ledger_slot = ledger_tip.slot().map(|s| s.0).unwrap_or(0);
         let db_tip_slot = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
 
-        if db_tip_slot <= ledger_slot {
+        if !chain_goes_on_after(&ledger_tip, &db_tip.point) {
             // No start leaves the ledger ahead (`start_point`: a snapshot whose tip is not
             // on the selected chain is passed over). Peers could not fill the gap: a header
             // is judged by the state at its parent, and there is none below the ledger tip.
@@ -2190,15 +2198,16 @@ impl Node {
         // are only indexed in the VolatileDB (which is empty after restart),
         // but slot-based lookup (get_next_block_after_slot) queries both
         // ImmutableDB and VolatileDB and so works correctly at all times.
-        let (start_slot, end_slot) = {
+        let (start_slot, end_slot, goes_on) = {
             let mut ls = self.ledger_state.write().await;
             ls.utxo.utxo_set.set_indexing_enabled(false);
             let start = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
             let end = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
-            (start, end)
+            let goes_on = chain_goes_on_after(&ls.tip.point, &db_tip.point);
+            (start, end, goes_on)
         };
 
-        if start_slot >= end_slot {
+        if !goes_on {
             info!(
                 start_slot,
                 end_slot, "LSM replay: nothing to replay (ledger tip >= ChainDB tip)"
@@ -2247,7 +2256,7 @@ impl Node {
             .get_immutable_tip_point()
             .is_none();
         let mut pushed_deltas = false;
-        if delta_replay && start_slot < end_slot {
+        if delta_replay && goes_on {
             info!(
                 start_slot,
                 end_slot,
@@ -2277,8 +2286,8 @@ impl Node {
         let mut keep_volatile_window = false;
         let mut current_slot = start_slot;
         // Point cursor: steps through same-slot Byron EBB/main pairs that a
-        // slot-only walk skips.  Origin/unknown hashes fall back to the
-        // slot-based lookup inside ChainDB.
+        // slot-only walk skips.  Origin (slot 0, `ZERO`) leads to the first
+        // block, which can be in slot 0 itself.
         let mut current_hash = {
             let ls = self.ledger_state.read().await;
             ls.tip
