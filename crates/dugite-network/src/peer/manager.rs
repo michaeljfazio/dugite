@@ -157,6 +157,9 @@ pub struct PeerInfo {
     pub peer_sharing: bool,
     /// Source of peer discovery.
     pub source: PeerSource,
+    /// The peer was a local root and is no root of the topology in force. `source` stays
+    /// as it was; the churn no longer spares the peer for it.
+    pub former_local_root: bool,
     /// Earliest time this peer may be connected again (exponential backoff).
     ///
     /// `None` means eligible immediately. Set by `record_failure()` using
@@ -211,6 +214,7 @@ impl PeerInfo {
             reached: false,
             peer_sharing: false,
             source,
+            former_local_root: false,
             next_connect_after: None,
             next_activate_after: None,
             next_peer_share: None,
