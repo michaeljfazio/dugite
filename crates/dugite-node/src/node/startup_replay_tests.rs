@@ -590,3 +590,111 @@ async fn a_torn_tail_chunk_is_repaired_on_open_and_replay_does_not_halt() {
         "the ledger is at or past the last intact block of the chunk"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A ledger at the origin goes on with the chain's first block, whatever its slot
+// ---------------------------------------------------------------------------
+
+/// Store honest blocks, the first in slot 0, that the ledger, which stays at the origin,
+/// has not applied: `(slot, hash)` of each.
+async fn stored_from_slot_0(blocks: u64) -> (Harness, Vec<Point>) {
+    let mut h = super::forge_origin_tests::leader_of_slot_0(40).await;
+    let mut points = Vec::new();
+    let (mut from, mut prev) = (0, Hash32::ZERO);
+    for position in 1..=blocks {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 200, position, prev)
+            .await;
+        store(&h, &cbor).await;
+        prev = *h.decode(&cbor).expect("decodes").hash();
+        points.push(Point::Specific(SlotNo(slot), prev));
+        from = slot + 1;
+    }
+    assert_eq!(points[0].slot(), Some(SlotNo(0)), "control");
+    assert_eq!(h.chain_db_tip_point().await, *points.last().unwrap());
+    assert_eq!(h.ledger_tip_point().await, Point::Origin, "control");
+    (h, points)
+}
+
+async fn store(h: &Harness, cbor: &[u8]) {
+    let b = h.decode(cbor).expect("decodes");
+    let mut db = h.node.chain_db.write().await;
+    db.add_block(
+        *b.hash(),
+        b.slot(),
+        b.block_number(),
+        *b.prev_hash(),
+        cbor.to_vec(),
+    )
+    .expect("store");
+}
+
+/// The ledger and the chain are at the last of `points`, and none is held to be invalid.
+async fn assert_all_applied(h: &Harness, points: &[Point], what: &str) {
+    for point in points {
+        let hash = point.hash().expect("a block");
+        assert!(!h.is_marked_invalid(hash).await, "{what}: {point:?}");
+    }
+    let tip = points.last().unwrap();
+    assert_eq!(h.ledger_tip_point().await, *tip, "{what}: ledger");
+    assert_eq!(h.chain_db_tip_point().await, *tip, "{what}: chain");
+    assert_eq!(h.node.ledger_halted(), None, "{what}");
+}
+
+/// A restart with an empty ImmutableDB and no snapshot replays the whole chain. The first
+/// block can be in slot 0, and can be all there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_from_the_origin_begins_with_the_block_in_slot_0() {
+    for blocks in [3, 1] {
+        let (mut h, points) = stored_from_slot_0(blocks).await;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+        assert_all_applied(&h, &points, &format!("{blocks} stored")).await;
+    }
+}
+
+/// The other two ways up from the origin: over the ImmutableDB after a replay that did not
+/// get there, and to the target of a chain switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ledger_is_brought_up_from_the_origin_over_the_block_in_slot_0() {
+    for blocks in [3, 1] {
+        let (h, points) = stored_from_slot_0(blocks).await;
+        {
+            let mut db = h.node.chain_db.write().await;
+            db.flush_to_immutable_batch_retain(0, u64::MAX).unwrap();
+            let immutable = db.get_immutable_tip().point;
+            assert_eq!(immutable, *points.last().unwrap(), "control");
+        }
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        h.node.settle_chain_db_with_ledger(&shutdown_rx).await;
+        assert_all_applied(&h, &points, &format!("{blocks} immutable")).await;
+        // Applied without validation, the later ones reach the tip without the first.
+        let counted = h.node.ledger_state.read().await.consensus.epoch_block_count;
+        assert_eq!(counted, blocks, "{blocks} immutable: applied");
+
+        let (h, points) = stored_from_slot_0(blocks).await;
+        let target = points.last().unwrap();
+        assert!(h.node.handle_ledger_rollback(target).await);
+        assert_all_applied(&h, &points, &format!("bridge over {blocks}")).await;
+    }
+}
+
+/// Preprod's own first blocks: the boundary block of epoch 0, in slot 0, and what follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_from_the_origin_begins_with_the_byron_boundary_block() {
+    let mut h = super::block_no_tests::preprod_harness().await;
+    let mut points = Vec::new();
+    for cbor in &super::block_no_tests::preprod_byron_era()[..5] {
+        let block = h.decode(cbor).expect("decodes");
+        store(&h, cbor).await;
+        points.push(Point::Specific(block.slot(), *block.hash()));
+    }
+    assert_eq!(points[0].slot(), Some(SlotNo(0)), "control");
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert_all_applied(&h, &points, "preprod").await;
+}

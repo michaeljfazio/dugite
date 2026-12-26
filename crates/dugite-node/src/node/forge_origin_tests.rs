@@ -21,7 +21,7 @@ use super::header_shadow_tests::Log;
 const PV: u64 = 10;
 
 /// A producer on an empty chain with security parameter `k`, with an epoch nonce by which its pool leads slot 0.
-async fn leader_of_slot_0(k: u64) -> Harness {
+pub(super) async fn leader_of_slot_0(k: u64) -> Harness {
     let mut h = Harness::new_with(PV, k, dugite_storage::StorageConfig::default()).await;
     h.enable_forging().await;
     let nonce = (0..=u8::MAX)
