@@ -86,11 +86,12 @@ pub struct RedeemerEvalOutcome {
 /// before the first script runs (`collectPlutusScriptsWithContext`,
 /// `Alonzo/Plutus/Evaluate.hs:142-184`). The evaluation pass then finds each
 /// `TxInfo` and its `Data` already made.
-#[derive(Default)]
 pub(crate) struct TxInfoCache {
     v1: Option<Built<crate::script_context::TxInfoV1>>,
     v2: Option<Built<crate::script_context::TxInfoV2>>,
     v3: Option<Built<crate::script_context::TxInfoV3>>,
+    /// How many bytes of trace output the scripts still to run may write out.
+    log_left: usize,
 }
 
 /// A `TxInfo` and its `Data`, to which every script context refers.
@@ -101,7 +102,12 @@ struct Built<T> {
 
 impl TxInfoCache {
     pub(crate) fn new() -> Self {
-        Self::default()
+        TxInfoCache {
+            v1: None,
+            v2: None,
+            v3: None,
+            log_left: MAX_LOG_BYTES,
+        }
     }
 
     fn get_or_build_v1(
@@ -468,7 +474,7 @@ pub(crate) fn eval_resolved_redeemer(
         } else {
             PhaseTwoError::ScriptEvaluationFailedWithLogs {
                 error,
-                logs: log_lines(&trace_log),
+                logs: log_lines(&trace_log, &mut tx_info_cache.log_left),
             }
         }
     })?;
@@ -517,24 +523,26 @@ pub(crate) fn eval_resolved_redeemer(
     Ok(RedeemerEvalOutcome {
         consumed,
         returned_unit: matches!(&result_term, Term::Const(Constant::Unit)),
-        logs: log_lines(&trace_log),
+        logs: log_lines(&trace_log, &mut tx_info_cache.log_left),
     })
 }
 
-/// How much of a script's trace output is written out, in bytes.
-const MAX_LOG_BYTES: usize = 1024 * 1024;
+/// How much trace output is written out for all scripts of a transaction, in
+/// bytes. It is kept until the transaction is judged.
+const MAX_LOG_BYTES: usize = 128 * 1024;
 
 /// The messages a script traced, written out. `trace` costs a constant and the
 /// machine only refers to the message, so a script can trace one long text
-/// many times: beyond [`MAX_LOG_BYTES`] a last line says how many messages are
+/// many times: beyond the `left` bytes a last line says how many messages are
 /// left out. No verdict depends on them.
-fn log_lines(log: &[Text]) -> Vec<String> {
-    let mut left = MAX_LOG_BYTES;
+fn log_lines(log: &[Text], left: &mut usize) -> Vec<String> {
     let fits = log
         .iter()
         .take_while(|text| {
-            let fits = text.len() <= left;
-            left = left.saturating_sub(text.len());
+            // A message counts for its line too, so that empty ones do.
+            let needs = text.len() + std::mem::size_of::<String>();
+            let fits = needs <= *left;
+            *left -= if fits { needs } else { 0 };
             fits
         })
         .count();
@@ -752,7 +760,7 @@ impl PreparedScript {
             Ok(value) => Ok(ProgramEvalOutcome {
                 value,
                 consumed,
-                logs: log_lines(&logs),
+                logs: log_lines(&logs, &mut { MAX_LOG_BYTES }),
             }),
             Err(error) => Err(ProgramEvalError::Eval { error, consumed }),
         }
@@ -1454,13 +1462,55 @@ mod tests {
     /// What a script traced is written out up to a limit, and then counted.
     #[test]
     fn the_log_is_written_out_up_to_a_limit() {
-        let text = Text::from("a".repeat(MAX_LOG_BYTES / 4));
-        let of = |n: usize| log_lines(&vec![text.clone(); n]);
-        assert_eq!(of(0), Vec::<String>::new());
-        assert_eq!(of(4), vec![text.to_string(); 4]);
-        let long = of(100_000);
-        assert_eq!(long.len(), 5);
-        assert_eq!(long[4], "(99996 more trace messages)");
+        let text = Text::from("a".repeat(976)); // 1,000 bytes with its line
+        let of = |n: usize, left: &mut usize| log_lines(&vec![text.clone(); n], left);
+        let mut left = 10_500;
+        assert_eq!(of(0, &mut left), Vec::<String>::new());
+        assert_eq!(of(4, &mut left), vec![text.to_string(); 4]);
+        assert_eq!(left, 6_500);
+        // The next script of the transaction has what is left.
+        let long = of(100_000, &mut left);
+        assert_eq!(long.len(), 7);
+        assert_eq!(long[6], "(99994 more trace messages)");
+        assert_eq!(of(3, &mut left), ["(3 more trace messages)"]);
+        let empty = vec![Text::from(""); 100_000];
+        assert_eq!(log_lines(&empty, &mut 2_400).len(), 101);
+    }
+
+    /// The scripts of a transaction share one limit.
+    #[test]
+    fn the_log_limit_is_for_the_transaction() {
+        let message = "a".repeat(6_000);
+        let (mut tx, mut resolved) = minimal_v3_setup(trace_then_unit_v3_script(&message));
+        for index in 1..60 {
+            let mut input = resolved[0].clone();
+            input.0.index = index;
+            tx.body.inputs.push(input.0.clone());
+            resolved.push(input);
+            let mut redeemer = tx.witness_set.redeemers[0].clone();
+            redeemer.index = index;
+            tx.witness_set.redeemers.push(redeemer);
+        }
+        let mut cache = TxInfoCache::new();
+        let redeemers = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10).unwrap();
+        let logs: Vec<Vec<String>> = redeemers
+            .iter()
+            .map(|r| {
+                let budget = ExBudget {
+                    cpu: 1_000_000_000,
+                    mem: 1_000_000,
+                };
+                let slots = slot_cfg();
+                let run =
+                    eval_resolved_redeemer(&tx, &resolved, r, &slots, budget, None, 10, &mut cache);
+                run.unwrap().logs
+            })
+            .collect();
+        assert_eq!(logs.len(), 60);
+        assert_eq!(logs[0], [message]);
+        assert_eq!(logs[59], ["(1 more trace messages)"]);
+        let written: usize = logs.iter().flatten().map(String::len).sum();
+        assert!(written <= MAX_LOG_BYTES + 60 * 40, "{written}");
     }
 
     fn ver(major: u64, minor: u64, patch: u64) -> (BigUint, BigUint, BigUint) {

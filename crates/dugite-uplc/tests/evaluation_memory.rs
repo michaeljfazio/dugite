@@ -479,6 +479,45 @@ fn what_costs_a_constant_copies_nothing() {
     }
 }
 
+/// Below protocol version 11 dividing a number by a larger one costs PlutusV1
+/// a constant, whatever their sizes: the remainder is the dividend itself and
+/// not a copy.
+#[test]
+fn dividing_by_a_larger_number_copies_nothing() {
+    use BuiltinId::*;
+    let integer = |n: i32, bits: u32| -> Term {
+        Term::Const(Constant::Integer(
+            (num_bigint::BigInt::from(n) << bits).into(),
+        ))
+    };
+    let steps = 300_000;
+    for id in [RemainderInteger, ModInteger, QuotientInteger, DivideInteger] {
+        for sign in [1, -1] {
+            // `mod` with two signs is a new number, in Haskell too.
+            if id == ModInteger && sign < 0 {
+                continue;
+            }
+            for keep in [true, false] {
+                let round = app(Term::App(var(3), var(3)), Term::Var(2));
+                let round = if keep {
+                    Term::App(Rc::new(round), var(1))
+                } else {
+                    round
+                };
+                let op = call(id, 0, vec![Term::Var(1), integer(1, 50_100)]);
+                let step = lam(lam(app(lam(round), op)));
+                let start = app(lam(Term::App(var(1), var(1))), step);
+                let (ok, bytes) = run(PlutusV1, 10, steps, app(start, integer(sign, 50_000)));
+                assert!(!ok, "{id:?}: the budget must end it");
+                assert!(
+                    bytes < steps as usize * 150 + (8 << 20),
+                    "{id:?} {sign}, kept: {keep}: {bytes} bytes for {steps} steps"
+                );
+            }
+        }
+    }
+}
+
 /// `Data` that holds the `Data` before twice, 60 times over, is as large as
 /// the steps that built it, also where a builtin that costs a constant takes
 /// it as an argument; what costs its size ends the script instead of walking

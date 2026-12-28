@@ -708,6 +708,11 @@ fn encode_term_depth(w: &mut BitWriter, t: &Term, depth: usize) -> FlatResult<()
             "term depth limit exceeded ({FLAT_MAX_DEPTH})"
         )));
     }
+    // As decoding: any depth up to the limit fits on any stack.
+    stacker::maybe_grow(128 * 1024, 1024 * 1024, || encode_term_inner(w, t, depth))
+}
+
+fn encode_term_inner(w: &mut BitWriter, t: &Term, depth: usize) -> FlatResult<()> {
     match t {
         Term::Var(i) => {
             w.write_bits8(0, TERM_TAG_WIDTH)?;
@@ -2014,6 +2019,19 @@ mod tests {
 
         let app = Term::App(Rc::new(t.clone()), Rc::new(Term::Var(2)));
         assert_eq!(rt_term(app.clone()), app);
+    }
+
+    /// A term as deep as the limit is written on a worker's stack.
+    #[test]
+    fn a_deep_term_is_encoded_on_a_small_stack() {
+        let job = || {
+            let deep = |n| (0..n).fold(Term::Error, |t, _| Term::Delay(Rc::new(t)));
+            let mut w = BitWriter::new();
+            assert!(encode_term(&mut w, &deep(FLAT_MAX_DEPTH)).is_ok());
+            assert!(encode_term(&mut BitWriter::new(), &deep(FLAT_MAX_DEPTH + 1)).is_err());
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        thread.spawn(job).unwrap().join().unwrap();
     }
 
     #[test]

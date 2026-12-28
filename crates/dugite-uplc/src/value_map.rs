@@ -70,6 +70,43 @@ impl ValueMap {
             .unwrap_or(0)
     }
 
+    /// Whether each amount in `other` is at most the one here; neither has
+    /// negative amounts. As in Haskell (`valueContains`, `isSubmapOfBy`) the
+    /// sizes are compared before any entry. `visit` is called for each token
+    /// that is looked up.
+    pub(crate) fn contains(&self, other: &ValueMap, mut visit: impl FnMut()) -> bool {
+        self.total >= other.total
+            && self.len() >= other.len()
+            && other.iter().all(|(policy, tokens)| {
+                self.get(policy).is_some_and(|ours| {
+                    ours.len() >= tokens.len()
+                        && tokens.iter().all(|(token, amount)| {
+                            visit();
+                            ours.get(token).is_some_and(|ours| ours >= amount)
+                        })
+                })
+            })
+    }
+
+    /// The sum of two values; None if an amount leaves the range of `i128`.
+    /// Either order gives the same, so the smaller value is walked: `visit` is
+    /// called for each of its tokens.
+    pub(crate) fn union(self, other: ValueMap, mut visit: impl FnMut()) -> Option<ValueMap> {
+        let (mut sum, smaller) = if self.total < other.total {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        for (policy, tokens) in smaller.iter() {
+            for (token, amount) in tokens {
+                visit();
+                let amount = sum.amount(policy, token).checked_add(*amount)?;
+                sum.set(policy, token, amount);
+            }
+        }
+        Some(sum)
+    }
+
     /// Set the amount of a token; zero removes it.
     pub fn set(&mut self, policy: &ByteString, token: &ByteString, amount: i128) {
         let mut tokens = self.get(policy).cloned().unwrap_or_default();
@@ -139,6 +176,73 @@ impl From<BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>> for ValueMap {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A value that cannot hold the other by its sizes alone looks no token
+    /// up.
+    #[test]
+    fn containment_compares_sizes_first() {
+        let value = |policies: std::ops::Range<u16>, tokens: u16, amount: i128| {
+            let mut value = ValueMap::new();
+            for p in policies {
+                for t in 0..tokens {
+                    let key = |n: u16| ByteString::from(n.to_be_bytes().to_vec());
+                    value.set(&key(p), &key(t), amount);
+                }
+            }
+            value
+        };
+        let check = |a: &ValueMap, b: &ValueMap| {
+            let mut visits = 0;
+            let answer = a.contains(b, || visits += 1);
+            (answer, visits)
+        };
+        let base = value(0..20, 10, 2);
+        assert_eq!(check(&base, &base), (true, 200));
+        assert_eq!(check(&base, &value(0..20, 10, 1)), (true, 200));
+        assert_eq!(check(&base, &value(0..20, 10, 3)), (false, 1));
+        assert_eq!(check(&base, &ValueMap::new()), (true, 0));
+        assert_eq!(check(&ValueMap::new(), &base), (false, 0));
+        // One token more in all; one policy more; one policy with more tokens.
+        let mut more = base.clone();
+        more.set(&vec![9].into(), &vec![].into(), 1);
+        assert_eq!(check(&base, &more), (false, 0));
+        assert_eq!(check(&value(0..1, 200, 1), &value(0..2, 1, 1)), (false, 0));
+        let mut spread = value(0..1, 5, 9);
+        spread.set(&vec![9].into(), &vec![].into(), 1);
+        assert_eq!(check(&spread, &value(0..1, 6, 1)), (false, 0));
+        let mut one_more = value(0..2, 5, 1);
+        one_more.set(&vec![0, 1].into(), &vec![].into(), 1);
+        assert_eq!(check(&value(0..2, 5, 1), &one_more), (false, 0));
+        // A policy or token that is not there.
+        assert!(!check(&base, &value(20..21, 1, 1)).0);
+    }
+
+    #[test]
+    fn a_sum_walks_the_smaller_value() {
+        let of = |entries: &[(u8, u8, i128)]| {
+            let mut value = ValueMap::new();
+            for (p, t, amount) in entries {
+                value.set(&vec![*p].into(), &vec![*t].into(), *amount);
+            }
+            value
+        };
+        let large = of(&[(1, 1, 5), (1, 2, 6), (2, 1, 7), (3, 1, -8)]);
+        let small = of(&[(1, 1, 1), (2, 1, -7)]);
+        let expected = of(&[(1, 1, 6), (1, 2, 6), (3, 1, -8)]);
+        let extreme = of(&[(1, 2, i128::MAX)]);
+        for (a, b, sum, walked) in [
+            (&large, &small, Some(&expected), 2),
+            (&small, &large, Some(&expected), 2),
+            (&large, &ValueMap::new(), Some(&large), 0),
+            (&ValueMap::new(), &large, Some(&large), 0),
+            (&large, &extreme, None, 1),
+            (&extreme, &large, None, 1),
+        ] {
+            let mut visits = 0;
+            let result = a.clone().union(b.clone(), || visits += 1);
+            assert_eq!((result.as_ref(), visits), (sum, walked));
+        }
+    }
 
     #[test]
     fn a_value_made_of_a_map_has_no_zeros() {

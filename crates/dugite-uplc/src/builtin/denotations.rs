@@ -18,6 +18,7 @@ use crate::term::{BuiltinId, ConstBox, ConstList, Constant, TypeTag};
 use crate::value_map::{Tokens, ValueMap};
 use crate::UplcError;
 use num_bigint::BigInt;
+use num_traits::{One, Signed, Zero};
 use std::rc::Rc;
 
 /// Saturated-application denotation. The CEK dispatcher calls this
@@ -46,31 +47,65 @@ pub fn denote(
     use BuiltinId::*;
     match id {
         // ── Integer arithmetic (V1) ─────────────────────────────────
-        AddInteger => int_binop(args, id, |a, b| Ok(a + b)),
-        SubtractInteger => int_binop(args, id, |a, b| Ok(a - b)),
-        MultiplyInteger => int_binop(args, id, |a, b| Ok(a * b)),
+        // An operand that is the result is shared, as GHC's `Integer` does:
+        // what these cost can be a constant, or less than a copy.
+        AddInteger => int_binop(args, id, |a, b| {
+            Ok(if b.is_zero() {
+                a.clone()
+            } else if a.is_zero() {
+                b.clone()
+            } else {
+                (&**a + &**b).into()
+            })
+        }),
+        SubtractInteger => int_binop(args, id, |a, b| {
+            Ok(if b.is_zero() {
+                a.clone()
+            } else {
+                (&**a - &**b).into()
+            })
+        }),
+        MultiplyInteger => int_binop(args, id, |a, b| {
+            Ok(if b.is_one() {
+                a.clone()
+            } else if a.is_one() {
+                b.clone()
+            } else {
+                (&**a * &**b).into()
+            })
+        }),
         DivideInteger => int_binop(args, id, |a, b| {
-            if b.sign() == num_bigint::Sign::NoSign {
+            if b.is_zero() {
                 return Err(builtin_failure(id, "divide by zero"));
             }
             Ok(divide_haskell_div(a, b))
         }),
         QuotientInteger => int_binop(args, id, |a, b| {
-            if b.sign() == num_bigint::Sign::NoSign {
+            if b.is_zero() {
                 return Err(builtin_failure(id, "quotient by zero"));
             }
             // Haskell `quot` truncates toward zero.
-            Ok(a / b)
+            Ok(if b.is_one() {
+                a.clone()
+            } else if a.magnitude() < b.magnitude() {
+                0.into()
+            } else {
+                (&**a / &**b).into()
+            })
         }),
         RemainderInteger => int_binop(args, id, |a, b| {
-            if b.sign() == num_bigint::Sign::NoSign {
+            if b.is_zero() {
                 return Err(builtin_failure(id, "remainder by zero"));
             }
             // Haskell `rem` matches `quot`: same sign as dividend.
-            Ok(a % b)
+            Ok(if a.magnitude() < b.magnitude() {
+                a.clone()
+            } else {
+                (&**a % &**b).into()
+            })
         }),
         ModInteger => int_binop(args, id, |a, b| {
-            if b.sign() == num_bigint::Sign::NoSign {
+            if b.is_zero() {
                 return Err(builtin_failure(id, "modulo by zero"));
             }
             Ok(mod_haskell_mod(a, b))
@@ -160,8 +195,13 @@ pub fn denote(
         // ── ByteString operations (V1) ──────────────────────────────
         AppendByteString => {
             let (a, b) = take_two_byte_strings(args, id)?;
-            let out = [&*a, &*b].concat();
-            Ok(Value::Const(Constant::ByteString(out.into())))
+            Ok(Value::Const(Constant::ByteString(if b.is_empty() {
+                a
+            } else if a.is_empty() {
+                b
+            } else {
+                [&*a, &*b].concat().into()
+            })))
         }
         ConsByteString => {
             // `consByteString : Integer -> ByteString -> ByteString`.
@@ -267,7 +307,13 @@ pub fn denote(
         // ── String operations (V1) ──────────────────────────────────
         AppendString => {
             let (a, b) = take_two_strings(args, id)?;
-            Ok(Value::Const(Constant::String([&*a, &*b].concat().into())))
+            Ok(Value::Const(Constant::String(if b.is_empty() {
+                a
+            } else if a.is_empty() {
+                b
+            } else {
+                [&*a, &*b].concat().into()
+            })))
         }
         EqualsString => {
             let (a, b) = take_two_strings(args, id)?;
@@ -882,6 +928,9 @@ pub fn denote(
             // narrowing first would fail a shift Haskell accepts.
             // Irrelevant on the 64-bit targets dugite ships today, but
             // this keeps the code correct independent of `usize` width.
+            if shift.is_zero() {
+                return Ok(Value::Const(Constant::ByteString(bs)));
+            }
             if *shift.magnitude() >= len_bits.into() {
                 return Ok(Value::Const(Constant::ByteString(
                     vec![0u8; bs.len()].into(),
@@ -941,6 +990,9 @@ pub fn denote(
             let len_bi = BigInt::from(len_bits);
             let r = ((&*rot % &len_bi) + &len_bi) % &len_bi;
             let r_u = bigint_to_usize_or_failure(&r, id, "rotate amount")?;
+            if r_u == 0 {
+                return Ok(Value::Const(Constant::ByteString(bs)));
+            }
             let mut out = vec![0u8; bs.len()];
             for target_idx in 0..len_bits {
                 let src = (target_idx + len_bits - r_u) % len_bits;
@@ -1468,25 +1520,8 @@ pub fn denote(
                     "valueContains: second value contains negative amounts",
                 ));
             }
-            // sub must be a sub-map-by-≤ of sup.
-            let mut ok = true;
-            'outer: for (policy, inner_sub) in sub.iter() {
-                let inner_sup = match sup.get(policy) {
-                    Some(m) => m,
-                    None => {
-                        ok = false;
-                        break 'outer;
-                    }
-                };
-                for (token, sub_amt) in inner_sub {
-                    let sup_amt = inner_sup.get(token).copied().unwrap_or(0);
-                    if sup_amt < *sub_amt {
-                        ok = false;
-                        break 'outer;
-                    }
-                }
-            }
-            Ok(Value::Const(Constant::Bool(ok)))
+            let contains = sup.contains(&sub, || ());
+            Ok(Value::Const(Constant::Bool(contains)))
         }
 
         UnionValue => {
@@ -1494,21 +1529,15 @@ pub fn denote(
             // Merges two values by summing amounts; zero entries are removed.
             // Overflow/underflow beyond i128 range → BuiltinFailure.
             let mut it = args.into_iter();
-            let mut a = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
+            let a = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let b = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            for (policy, inner_b) in b.iter() {
-                for (token, amt_b) in inner_b {
-                    let sum = a.amount(policy, token).checked_add(*amt_b);
-                    let sum = sum.ok_or_else(|| {
-                        builtin_failure(
-                            id,
-                            "unionValue: quantity is out of the signed 128-bit integer bounds",
-                        )
-                    })?;
-                    a.set(policy, token, sum);
-                }
-            }
-            Ok(Value::Const(Constant::Value(a)))
+            let sum = a.union(b, || ()).ok_or_else(|| {
+                builtin_failure(
+                    id,
+                    "unionValue: quantity is out of the signed 128-bit integer bounds",
+                )
+            })?;
+            Ok(Value::Const(Constant::Value(sum)))
         }
 
         // ── PV1.1.0 BLS multi-scalar multiplication ──────────────────
@@ -1795,11 +1824,10 @@ fn i64_to_usize_clamped(n: i64) -> usize {
 
 fn int_binop<F>(args: Vec<Value>, id: BuiltinId, op: F) -> Result<Value, UplcError>
 where
-    F: FnOnce(&BigInt, &BigInt) -> Result<BigInt, UplcError>,
+    F: FnOnce(&Integer, &Integer) -> Result<Integer, UplcError>,
 {
     let (a, b) = take_two_integers(args, id)?;
-    let result = op(&a, &b)?;
-    Ok(Value::Const(Constant::Integer(result.into())))
+    Ok(Value::Const(Constant::Integer(op(&a, &b)?)))
 }
 
 fn int_cmp<F>(args: Vec<Value>, id: BuiltinId, op: F) -> Result<Value, UplcError>
@@ -1842,28 +1870,43 @@ fn builtin_failure(id: BuiltinId, reason: &str) -> UplcError {
 }
 
 /// Haskell `div`: rounds toward negative infinity (floor division).
-fn divide_haskell_div(a: &BigInt, b: &BigInt) -> BigInt {
-    let (q, r) = (a / b, a % b);
+/// `b` is not zero.
+fn divide_haskell_div(a: &Integer, b: &Integer) -> Integer {
+    if b.is_one() {
+        return a.clone();
+    }
     // If signs differ and the remainder is non-zero, adjust toward
     // -infinity by subtracting 1.
-    if r.sign() != num_bigint::Sign::NoSign
-        && ((a.sign() == num_bigint::Sign::Minus) != (b.sign() == num_bigint::Sign::Minus))
-    {
-        q - 1
+    let differ = a.is_negative() != b.is_negative();
+    if a.magnitude() < b.magnitude() {
+        let adjust = differ && !a.is_zero();
+        return (if adjust { -1 } else { 0 }).into();
+    }
+    let (q, r): (BigInt, BigInt) = (&**a / &**b, &**a % &**b);
+    if differ && !r.is_zero() {
+        let floor: BigInt = q - 1;
+        floor.into()
     } else {
-        q
+        q.into()
     }
 }
 
-/// Haskell `mod`: result has the sign of the divisor.
-fn mod_haskell_mod(a: &BigInt, b: &BigInt) -> BigInt {
-    let r = a % b;
-    if r.sign() != num_bigint::Sign::NoSign
-        && ((a.sign() == num_bigint::Sign::Minus) != (b.sign() == num_bigint::Sign::Minus))
-    {
-        r + b
+/// Haskell `mod`: the result has the sign of the divisor `b`, which is not
+/// zero. The two share a sign or the remainder needs the divisor added.
+fn mod_haskell_mod(a: &Integer, b: &Integer) -> Integer {
+    let differ = a.is_negative() != b.is_negative();
+    if a.magnitude() < b.magnitude() {
+        return if differ && !a.is_zero() {
+            (&**a + &**b).into()
+        } else {
+            a.clone()
+        };
+    }
+    let r = &**a % &**b;
+    if differ && !r.is_zero() {
+        (r + &**b).into()
     } else {
-        r
+        r.into()
     }
 }
 
@@ -1876,6 +1919,85 @@ mod tests {
     }
     fn b(v: bool) -> Value {
         Value::Const(Constant::Bool(v))
+    }
+
+    /// The integer division builtins against the definitions of Haskell's
+    /// `quot`, `rem`, `div` and `mod`, with operands of every sign and order.
+    #[test]
+    fn division_agrees_with_its_definition() {
+        use BuiltinId::*;
+        let wide: BigInt = BigInt::from(1) << 200u32;
+        let mut operands: Vec<BigInt> = (-4..=4).map(BigInt::from).collect();
+        for n in [&wide - 1, wide.clone(), &wide + 1, &wide * &wide + 7] {
+            operands.extend([-n.clone(), n]);
+        }
+        let run = |id, x: &BigInt, y: &BigInt| {
+            let arg = |n: &BigInt| Value::Const(Constant::Integer(n.clone().into()));
+            match denote(id, vec![arg(x), arg(y)], None, SemanticsVariant::C) {
+                Ok(Value::Const(Constant::Integer(n))) => (*n).clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        for x in &operands {
+            for y in operands.iter().filter(|y| !y.is_zero()) {
+                let (q, r) = (run(QuotientInteger, x, y), run(RemainderInteger, x, y));
+                assert_eq!(&q * y + &r, *x, "{x} {y}");
+                assert!(r.abs() < y.abs() && (r.is_zero() || r.is_negative() == x.is_negative()));
+                let (d, m) = (run(DivideInteger, x, y), run(ModInteger, x, y));
+                assert_eq!(&d * y + &m, *x, "{x} {y}");
+                assert!(m.abs() < y.abs() && (m.is_zero() || m.is_negative() == y.is_negative()));
+            }
+            for y in &operands {
+                assert_eq!(run(AddInteger, x, y), x + y);
+                assert_eq!(run(SubtractInteger, x, y), x - y);
+                assert_eq!(run(MultiplyInteger, x, y), x * y);
+            }
+        }
+    }
+
+    /// Where one operand is the result, the result is that operand.
+    #[test]
+    fn an_operand_that_is_the_result_is_shared() {
+        use BuiltinId::*;
+        let wide: Integer = (BigInt::from(1) << 200u32).into();
+        let wider: Integer = (BigInt::from(1) << 300u32).into();
+        let integer = |n: &Integer| Value::Const(Constant::Integer(n.clone()));
+        for (id, x, y) in [
+            (AddInteger, integer(&wide), int(0)),
+            (AddInteger, int(0), integer(&wide)),
+            (SubtractInteger, integer(&wide), int(0)),
+            (MultiplyInteger, integer(&wide), int(1)),
+            (MultiplyInteger, int(1), integer(&wide)),
+            (QuotientInteger, integer(&wide), int(1)),
+            (DivideInteger, integer(&wide), int(1)),
+            (RemainderInteger, integer(&wide), integer(&wider)),
+            (ModInteger, integer(&wide), integer(&wider)),
+        ] {
+            match denote(id, vec![x, y], None, SemanticsVariant::C) {
+                Ok(Value::Const(Constant::Integer(n))) => {
+                    assert!(Rc::ptr_eq(n.as_rc(), wide.as_rc()), "{id:?}")
+                }
+                other => panic!("{id:?}: {other:?}"),
+            }
+        }
+        let bytes = ByteString::from(vec![7; 100]);
+        let arg = |b: &ByteString| Value::Const(Constant::ByteString(b.clone()));
+        let none = ByteString::from(vec![]);
+        for (id, x, y) in [
+            (AppendByteString, arg(&bytes), arg(&none)),
+            (AppendByteString, arg(&none), arg(&bytes)),
+            (ShiftByteString, arg(&bytes), int(0)),
+            (RotateByteString, arg(&bytes), int(0)),
+            (RotateByteString, arg(&bytes), int(-800)),
+        ] {
+            match denote(id, vec![x, y], None, SemanticsVariant::E) {
+                Ok(Value::Const(Constant::ByteString(b))) => {
+                    assert_eq!(b, bytes, "{id:?}");
+                    assert!(Rc::ptr_eq(b.as_rc(), bytes.as_rc()), "{id:?}")
+                }
+                other => panic!("{id:?}: {other:?}"),
+            }
+        }
     }
 
     fn run(id: BuiltinId, args: Vec<Value>) -> Result<Value, UplcError> {
