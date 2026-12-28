@@ -471,6 +471,12 @@ pub(crate) fn native_scripts_provided(
     if babbage_onwards {
         add_refs(&mut provided, &tx.body.inputs, &tx.body.reference_inputs);
     }
+    for script_ref in super::dijkstra::created_reference_scripts(tx) {
+        if let ScriptRef::NativeScript { script, .. } = script_ref {
+            let hash = super::scripts::compute_script_ref_hash(script_ref);
+            provided.entry(hash).or_insert_with(|| script.clone());
+        }
+    }
     for (hash, ns) in super::scripts::witness_native_hashes(tx) {
         provided.entry(hash).or_insert_with(|| ns.clone());
     }

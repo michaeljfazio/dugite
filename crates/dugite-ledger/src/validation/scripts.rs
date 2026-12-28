@@ -463,6 +463,7 @@ pub(crate) fn collect_available_script_hashes(
             }
         }
     }
+    hashes.extend(super::dijkstra::created_reference_scripts(tx).map(compute_script_ref_hash));
     // A Dijkstra top-level tx also counts scripts its sub-transactions provide,
     // because the missing-scripts check is aggregated across levels
     // (`witnessScripts` and `allRefScriptInputs`,
@@ -975,18 +976,22 @@ pub(super) fn check_script_data_hash(
                 let h = dugite_primitives::hash::blake2b_224_tagged(3, s);
                 scripts_provided.insert(h, 3);
             }
+            let mut provide = |script_ref: &ScriptRef| {
+                let (tag, bytes) = match script_ref {
+                    ScriptRef::PlutusV1(s) => (1u8, s.as_slice()),
+                    ScriptRef::PlutusV2(s) => (2, s.as_slice()),
+                    ScriptRef::PlutusV3(s) => (3, s.as_slice()),
+                    _ => return,
+                };
+                let h = dugite_primitives::hash::blake2b_224_tagged(tag, bytes);
+                scripts_provided.insert(h, tag);
+            };
             for input in body.inputs.iter().chain(body.reference_inputs.iter()) {
                 if let Some(utxo) = utxo_set.lookup(input) {
-                    let (tag, bytes) = match &utxo.script_ref {
-                        Some(ScriptRef::PlutusV1(s)) => (1u8, s.as_slice()),
-                        Some(ScriptRef::PlutusV2(s)) => (2, s.as_slice()),
-                        Some(ScriptRef::PlutusV3(s)) => (3, s.as_slice()),
-                        _ => continue,
-                    };
-                    let h = dugite_primitives::hash::blake2b_224_tagged(tag, bytes);
-                    scripts_provided.insert(h, tag);
+                    utxo.script_ref.iter().for_each(&mut provide);
                 }
             }
+            super::dijkstra::created_reference_scripts(tx).for_each(&mut provide);
 
             // 3. Intersect: only USED scripts determine the language set
             for (hash, version) in &scripts_provided {
@@ -1260,6 +1265,8 @@ pub(super) fn check_extraneous_script_witnesses(
         }
         scripts_needed.extend(super::phase1::sub_txs_script_hashes_needed(tx, utxo_set));
         ref_script_hashes.extend(super::phase1::sub_txs_reference_script_hashes(tx, utxo_set));
+        ref_script_hashes
+            .extend(super::dijkstra::created_reference_scripts(tx).map(compute_script_ref_hash));
     }
 
     // 4. extra = witness_hashes \ (scripts_needed \ ref_script_hashes)
