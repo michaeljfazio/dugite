@@ -343,10 +343,7 @@ pub struct BlockProducerConfig {
 impl Default for BlockProducerConfig {
     fn default() -> Self {
         BlockProducerConfig {
-            // Default: cardano-node Conway mainnet (ExperimentalHardForksEnabled=false).
-            // The actual forging path uses NodeConfig.node_protocol_version() which
-            // respects the ExperimentalHardForksEnabled config flag (Dijkstra=12 on
-            // preview testnet from 2026-05-07).
+            // The forging path uses NodeConfig::node_protocol_version().
             protocol_version: ProtocolVersion {
                 major: 11,
                 minor: 0,

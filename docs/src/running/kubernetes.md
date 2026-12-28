@@ -189,7 +189,7 @@ When `rpc.enabled` is true the deployment adds an `rpc` container port and the n
 consensusMode: ""            # "" = the config's ConsensusMode, GenesisMode on every network; "praos" or "genesis" overrides
 ```
 
-The default Helm install runs **Genesis mode** (cardano-node 11.2.4's config for the network). `consensusMode` is passed via `--consensus-mode` when set and wins over the config; set `"praos"` to go back. Genesis mode is incomplete on main, so check the release notes before pointing a production node at it. The chart's topology is the release's too, with its peer snapshot mounted beside it, so a Genesis node has the big ledger peers it needs from the first start.
+The default Helm install runs **Genesis mode** (cardano-node 12.0.1's config for the network). `consensusMode` is passed via `--consensus-mode` when set and wins over the config; set `"praos"` to go back. Genesis mode is incomplete on main, so check the release notes before pointing a production node at it. The chart's topology is the release's too, with its peer snapshot mounted beside it, so a Genesis node has the big ledger peers it needs from the first start.
 
 ### Logging
 
@@ -241,7 +241,7 @@ network:
 peerGovernor: {}                    # node defaults: churn 3300 s normal / 900 s sync
 ```
 
-The network ConfigMap is cardano-node 11.2.4's own config for the network (shipped in the
+The network ConfigMap is cardano-node 12.0.1's own config for the network (shipped in the
 chart as `files/<network>-config.json`, Genesis mode included); only the values above, when
 set, change it.
 
@@ -576,7 +576,7 @@ grpcurl -plaintext localhost:50051 list
 | `storageProfile` | `high-memory` | `ultra-memory` / `high-memory` / `low-memory` / `minimal` |
 | `consensusMode` | `""` | Empty = the config's `ConsensusMode` (`GenesisMode` on every network); `"praos"` or `"genesis"` overrides |
 | `livenessThresholdSecs` | `600` | `/live` returns 503 after this idle window |
-| `experimentalHardForksEnabled` | `false` | Must stay `false`: `true` fails the render (the node refuses `ExperimentalHardForksEnabled` without a Dijkstra genesis, which the image does not ship) |
+| `experimentalHardForksEnabled` | `false` | cardano-node's `ExperimentalHardForksEnabled`; it decides nothing since cardano-node 12.0 |
 | `persistence.enabled` | `true` | Enable persistent storage |
 | `persistence.size` | `100Gi` | Volume size |
 | `persistence.storageClass` | `""` | Blank = cluster default |

@@ -83,24 +83,9 @@ pub fn check_byron_span(
 
 // ─── Per-network HFC era transition table ────────────────────────────────────
 
-/// Placeholder transition epoch for the preview Dijkstra HFI (PV 12).
-///
-/// As of 2026-05-12 the preview Dijkstra HardForkInitiation governance action
-/// has not been ratified; latest preview block is PV 11 / Conway at epoch 1295
-/// (Koios `epoch_block_protocols`). We forward-declare the Dijkstra entry at a
-/// clearly-sentinel future epoch so that ledger snapshots already in the
-/// Dijkstra era (e.g. a future Mithril snapshot, or a dugite-forged
-/// Dijkstra-era snapshot) replay a Conway→Dijkstra transition during HFC
-/// era-history reconstruction. `record_era_transition` is also called for
-/// real on a per-block basis (`mod.rs` block-apply path) and self-corrects
-/// the in-memory state machine on the first observed Dijkstra-era block.
-///
-/// Chosen value: `9_999_999`. Far beyond any realistic preview epoch
-/// (preview epoch_length ≈ 86400 slots ≈ 1 day, so 9.99M epochs ≈ 27,000
-/// years), but small enough that `epochs_in_era * epoch_size` cannot overflow
-/// `u64` inside `EraHistory::compute_end_bound`. Patch this constant to the
-/// observed activation epoch once the HFI ratifies on preview.
-pub const PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER: u64 = 9_999_999;
+/// The epoch in which preview entered the Dijkstra era (protocol version 12): its first
+/// block is in the epoch that begins at slot 131,760,000, on 28 December 2026.
+pub const PREVIEW_DIJKSTRA_EPOCH: u64 = 1525;
 
 /// Per-network table of post-Shelley era transitions, in HFC order.
 ///
@@ -123,7 +108,7 @@ pub const PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER: u64 = 9_999_999;
 ///   into the Shelley entry; Haskell reports each as its own `EraSummary`.
 /// - Preprod (1): Shelley 4, Allegra 5, Mary 6, Alonzo 7, Babbage 12, Conway 163.
 /// - Preview (2): no Byron; Allegra/Mary/Alonzo at epoch 0, Babbage 3, Conway
-///   646, Dijkstra at `PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER` (HFI pending). #465.
+///   646, Dijkstra 1525. #465.
 /// - Any other network: instant transitions through Conway at the Shelley start. For a
 ///   network that is not known that is epoch 0 here, and `record_clamped` moves it to the
 ///   start the history has.
@@ -154,7 +139,7 @@ pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::
             (Era::Alonzo, 0),
             (Era::Babbage, 3),
             (Era::Conway, 646),
-            (Era::Dijkstra, PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER),
+            (Era::Dijkstra, PREVIEW_DIJKSTRA_EPOCH),
         ],
         _ => {
             // Generic testnet: instant transitions through Conway, at the epoch
@@ -892,6 +877,9 @@ mod tests {
             conway.1, 646,
             "preview Conway starts at epoch 646 (Chang HF on preview)"
         );
+        // Preview's epochs are 86,400 slots and it has no Byron era.
+        let dijkstra = table.iter().find(|(e, _)| *e == Era::Dijkstra).unwrap();
+        assert_eq!(dijkstra.1 * 86_400, 131_760_000);
     }
 
     /// HFC ordering: each transition's target era must be strictly greater

@@ -582,29 +582,19 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     assert_eq!(tip_certificate(&h).await, 1);
 }
 
-/// A flat config that names a Dijkstra genesis with
-/// `ExperimentalHardForksEnabled` off, as cardano-node 11.2.4's
-/// `testnet-template-config.json` does: the file is not read (`POM.hs` L361), so
-/// one that does not parse, or is not there, stops neither a demotion nor a
-/// promotion. With the flag on it is read, and a reload changes nothing.
+/// The Dijkstra genesis is read again like the others: one that does not parse, or is not
+/// there, fails the reload, and nothing changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unused_dijkstra_genesis_does_not_stop_a_reload() {
+async fn a_dijkstra_genesis_that_does_not_load_stops_a_reload() {
     let (mut h, _, paths) = node_with_files(false).await;
     std::fs::write(h.dir.path().join("dijkstra-genesis.json"), "{ not json").unwrap();
     for file in ["dijkstra-genesis.json", "absent.json"] {
         h.node.config.dijkstra_genesis_file = Some(file.to_string());
-        h.node.config.dijkstra_genesis_hash = Some("00".repeat(32));
-        h.node.config.experimental_hard_forks_enabled = false;
-        let reloader = h.node.forging_reloader();
         let hidden = hide(&paths.opcert);
-        assert_eq!(reloader.reload().await, ForgingUpdate::Disabled, "{file}");
-        std::fs::rename(hidden, &paths.opcert).unwrap();
-        assert_eq!(reloader.reload().await, ForgingUpdate::Enabled, "{file}");
-
-        h.node.config.experimental_hard_forks_enabled = true;
         let reloader = h.node.forging_reloader();
         assert_eq!(reloader.reload().await, ForgingUpdate::Unchanged, "{file}");
         assert!(h.node.forging.is_enabled());
+        std::fs::rename(hidden, &paths.opcert).unwrap();
     }
 }
 

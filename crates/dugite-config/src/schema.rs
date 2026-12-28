@@ -1030,11 +1030,9 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         section: "Genesis",
         param_type: ParamType::Path,
         default: "dijkstra-genesis.json",
-        description: "Path to the Dijkstra-era genesis JSON file. Carries the four \
-                      reference-script protocol parameters introduced at the \
-                      Conway-to-Dijkstra HFC (maxRefScriptSizePerBlock, \
-                      maxRefScriptSizePerTx, refScriptCostStride, \
-                      refScriptCostMultiplier).",
+        description: "Path to the Dijkstra-era genesis JSON file: the values its protocol \
+                      parameters have when the chain enters the era, and the Plutus V4 \
+                      cost model. Required.",
         tuning_hint: "Must match the network. Do not change unless switching networks.",
         reloadability: Reloadability::Restart,
     },
@@ -1219,12 +1217,9 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         section: "Advanced",
         param_type: ParamType::Bool,
         default: "false",
-        description: "Allow the node to follow experimental hard fork transitions. \
-                      Enable only when instructed by the Cardano Foundation for \
-                      testnet protocol upgrades.",
-        tuning_hint: "Leave disabled unless you have been explicitly asked to enable it \
-                      for a specific testnet upgrade. Enabling prematurely can cause \
-                      chain divergence on mainnet.",
+        description: "cardano-node's setting of this name. Since cardano-node 12.0 it \
+                      decides nothing.",
+        tuning_hint: "Leave it as it is.",
         reloadability: Reloadability::Restart,
     },
     ParamDef {

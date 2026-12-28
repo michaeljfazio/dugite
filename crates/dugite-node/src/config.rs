@@ -394,11 +394,11 @@ pub struct NodeConfig {
     #[serde(default)]
     pub conway_genesis_file: Option<String>,
 
-    /// Dijkstra genesis file path (post-Conway HFC; carries pparams 34-37).
+    /// Dijkstra genesis file path: the parameters the ledger takes on when the chain
+    /// enters the Dijkstra era (`dugite_primitives::genesis::DijkstraGenesis`).
     ///
-    /// Mirrors cardano-node's `DijkstraGenesisFile` config field. Parsed
-    /// via `dugite_primitives::genesis::DijkstraGenesis`; not yet wired
-    /// into runtime ledger rules (issue #462 Phase 6 — parse only).
+    /// Required, as in cardano-node 12.0.1 (`POM.hs` L692-693), whatever
+    /// `ExperimentalHardForksEnabled` says.
     #[serde(default)]
     pub dijkstra_genesis_file: Option<String>,
 
@@ -557,10 +557,9 @@ pub struct NodeConfig {
 
     /// Enable experimental hard fork transitions (default: false).
     ///
-    /// When true, the node signals `ProtVer 11 0` in forged block headers,
-    /// advertising readiness for the next major protocol version (Dijkstra era).
-    /// When false (default), the node signals `ProtVer 10 8` — the maximum
-    /// Conway-era protocol version supported by this software release.
+    /// Read, and decides nothing: since cardano-node 12.0.1 the node's highest
+    /// protocol version and its Dijkstra genesis do not depend on it (`POM.hs` L393,
+    /// `Protocol/Cardano.hs` L186).
     ///
     /// Matches cardano-node's `ExperimentalHardForksEnabled` config field.
     /// Must remain false on mainnet unless instructed otherwise.
@@ -901,6 +900,13 @@ pub fn node_role() -> NodeRole {
     NODE_ROLE.get().copied().unwrap_or(NodeRole::Relay)
 }
 
+/// The highest major protocol version this node supports: what it writes in the headers
+/// it forges, answers to `GetMaxMajorProtocolVersion`, and refuses every block above.
+///
+/// THE switch for Dijkstra. cardano-node 12.0.1 has 12 here. dugite keeps 11 until it
+/// can follow a Dijkstra chain; setting this to 12 is all it takes to open it.
+pub const HIGHEST_PROTOCOL_VERSION: u64 = 11;
+
 impl NodeConfig {
     /// The configuration read the way `run_node` reads it: the node's role is recorded from
     /// its protocol-file arguments first (so this read and every later one, the SIGHUP reload
@@ -1235,29 +1241,20 @@ impl NodeConfig {
     /// This is a **software capability signal**, not the on-chain protocol version.
     /// It tells the network the maximum protocol version this node supports.
     ///
-    /// Matches cardano-node's `cardanoProtocolVersion` in `Cardano.Node.Protocol.Cardano.hs`:
-    /// - `ExperimentalHardForksEnabled = false` → `ProtVer 11 0`  (signals Conway readiness)
-    /// - `ExperimentalHardForksEnabled = true`  → `ProtVer 12 0`  (Dijkstra, preview testnet)
+    /// cardano-node 12.0.1 `Protocol/Cardano.hs` L186, the same whatever the
+    /// configuration says:
     ///
-    /// Values from current master branch (2026-05-07):
-    ///   if npcExperimentalHardForksEnabled then ProtVer (natVersion @12) 0
-    ///                                      else ProtVer (natVersion @11) 0
+    /// ```haskell
+    /// cardanoProtocolVersion = ProtVer (natVersion @12) softwareTag
+    /// ```
     ///
-    /// `maxMajorProtVer` is derived from this: nodes that claim ProtVer 11 will accept
-    /// blocks with on-chain ProtVer <= 11; those claiming ProtVer 12 accept <= 12.
-    /// cardano-node 11.2.4 ships `ExperimentalHardForksEnabled: false` on every network, preview
-    /// included; `true` also needs a Dijkstra genesis (`config_envelope::read_testing`).
+    /// The major version is [`HIGHEST_PROTOCOL_VERSION`]. The minor one is the software
+    /// tag of CIP-0203, whose low byte names the implementation. dugite has no
+    /// registered identifier, so it writes 0 and claims to be nobody.
     pub fn node_protocol_version(&self) -> ProtocolVersion {
-        if self.experimental_hard_forks_enabled {
-            ProtocolVersion {
-                major: 12,
-                minor: 0,
-            }
-        } else {
-            ProtocolVersion {
-                major: 11,
-                minor: 0,
-            }
+        ProtocolVersion {
+            major: HIGHEST_PROTOCOL_VERSION,
+            minor: 0,
         }
     }
 
@@ -1272,7 +1269,7 @@ impl NodeConfig {
     }
 
     /// Read the configuration file at `path`, in either dialect cardano-node
-    /// 11.2.x reads: the `cardano-config` envelope or the legacy flat form.
+    /// 12.0.x reads: the `cardano-config` envelope or the legacy flat form.
     ///
     /// A path that does not exist is an error. It used to yield
     /// `NodeConfig::default()` — a mainnet node with no genesis — which is what
@@ -1282,7 +1279,7 @@ impl NodeConfig {
     ///
     /// The dialect is decided as cardano-node decides it, see
     /// [`crate::config_envelope::is_envelope`]. Either way, a document that
-    /// does not name the four era genesis files is refused: see
+    /// does not name every era genesis file is refused: see
     /// [`NodeConfig::from_document`].
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -1312,15 +1309,13 @@ impl NodeConfig {
     ///
     /// - A `cardano-config` envelope is read by
     ///   [`crate::config_envelope::read_envelope`], which refuses what
-    ///   `cardano-config` 2.2.3.0 refuses (an unsupported `Version`, a section
-    ///   that is not an object, a `Protocol` section without the four genesis
+    ///   `cardano-config` refuses (an unsupported `Version`, a section
+    ///   that is not an object, a `Protocol` section without the genesis
     ///   files and their hashes, …). Its warnings are logged.
     /// - The legacy flat form is deserialised as before, and then must name
-    ///   the Byron, Shelley, Alonzo and Conway genesis files. cardano-node's
-    ///   legacy parser requires them too (cardano-node 11.2.3 `POM.hs`
-    ///   L350-360, L583-592 `ByronGenesisFile`, L613-622 `ShelleyGenesisFile`,
-    ///   L632 `AlonzoGenesisFile`, L640 `ConwayGenesisFile`, each a failure when
-    ///   absent). Without them dugite used to start on built-in mainnet
+    ///   the Byron, Shelley, Alonzo, Conway and Dijkstra genesis files. cardano-node's
+    ///   legacy parser requires them too (cardano-node 12.0.1 `POM.hs`: each a
+    ///   failure when absent). Without them dugite used to start on built-in mainnet
     ///   parameters, with no error.
     pub fn from_document(doc: serde_json::Value) -> Result<Self> {
         Self::from_document_for_role(doc, node_role())
@@ -1382,7 +1377,7 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Refuse a configuration that names no genesis for one of the four eras
+    /// Refuse a configuration that names no genesis for one of the eras
     /// cardano-node requires. See [`NodeConfig::from_document`].
     ///
     /// The legacy `GenesisFile` alias cardano-node's legacy parser accepts for
@@ -1395,6 +1390,7 @@ impl NodeConfig {
             ("ShelleyGenesisFile", &self.shelley_genesis_file),
             ("AlonzoGenesisFile", &self.alonzo_genesis_file),
             ("ConwayGenesisFile", &self.conway_genesis_file),
+            ("DijkstraGenesisFile", &self.dijkstra_genesis_file),
         ]
         .into_iter()
         .filter(|(_, file)| file.is_none())
@@ -1403,8 +1399,8 @@ impl NodeConfig {
         if !missing.is_empty() {
             anyhow::bail!(
                 "the configuration does not give {}. A node configuration must name the \
-                 Byron, Shelley, Alonzo and Conway genesis files; without them the node has \
-                 no genesis and no network identity. (A cardano-config enveloped \
+                 Byron, Shelley, Alonzo, Conway and Dijkstra genesis files; without them the \
+                 node has no genesis and no network identity. (A cardano-config enveloped \
                  configuration keeps them under Configuration.Protocol.)",
                 missing.join(", ")
             );
@@ -1416,24 +1412,6 @@ impl NodeConfig {
     #[cfg(test)]
     pub fn network_magic(&self) -> u64 {
         self.network_magic.unwrap_or_else(|| self.network.magic())
-    }
-
-    /// The Dijkstra genesis file and hash cardano-node reads: neither, unless
-    /// `ExperimentalHardForksEnabled` is on (cardano-node 11.2.4
-    /// `Configuration/POM.hs` L361):
-    ///
-    /// ```text
-    /// (if npcExperimentalHardForksEnabled hfp then Just <$> parseDijkstraProtocol v else pure Nothing)
-    /// ```
-    ///
-    /// cardano-node's own `testnet-template-config.json` names a file with the
-    /// flag off. Everything that reads these two keys goes through here.
-    pub fn dijkstra_genesis(&self) -> (&Option<String>, &Option<String>) {
-        if self.experimental_hard_forks_enabled {
-            (&self.dijkstra_genesis_file, &self.dijkstra_genesis_hash)
-        } else {
-            (&None, &None)
-        }
     }
 
     /// Resolve effective peer sharing setting.
@@ -1518,7 +1496,6 @@ impl NodeConfig {
 
     /// The part of [`NodeConfig::validate`] that reads the genesis files.
     pub fn validate_genesis_files(&self, config_dir: &Path) -> Result<()> {
-        let (dijkstra_file, dijkstra_hash) = self.dijkstra_genesis();
         let genesis_files: &[(&str, &Option<String>, &Option<String>)] = &[
             ("Byron", &self.byron_genesis_file, &self.byron_genesis_hash),
             (
@@ -1536,7 +1513,11 @@ impl NodeConfig {
                 &self.conway_genesis_file,
                 &self.conway_genesis_hash,
             ),
-            ("Dijkstra", dijkstra_file, dijkstra_hash),
+            (
+                "Dijkstra",
+                &self.dijkstra_genesis_file,
+                &self.dijkstra_genesis_hash,
+            ),
         ];
 
         for (era, file_opt, hash_opt) in genesis_files {
@@ -2109,37 +2090,34 @@ mod tests {
         );
     }
 
-    /// With `ExperimentalHardForksEnabled` off cardano-node parses neither
-    /// Dijkstra key (`POM.hs` L361): a missing file, a wrong hash and a string
-    /// that is no hash are all passed over.
+    /// The Dijkstra genesis is checked like every other, whatever
+    /// `ExperimentalHardForksEnabled` says (cardano-node 12.0.1 `POM.hs` L393).
     #[test]
-    fn the_dijkstra_genesis_keys_are_not_checked_with_experimental_hard_forks_off() {
+    fn the_dijkstra_genesis_is_checked_whatever_the_experimental_flag_says() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("dijkstra.json"), "{ not json").unwrap();
         let wrong = "00".repeat(32);
-        for (file, hash) in [
-            ("absent.json", None),
-            ("dijkstra.json", Some(wrong.as_str())),
-            ("dijkstra.json", Some("deadbeef")),
-        ] {
-            let mut config = NodeConfig {
-                dijkstra_genesis_file: Some(file.to_string()),
-                dijkstra_genesis_hash: hash.map(str::to_string),
-                ..NodeConfig::default()
-            };
-            config
-                .validate(dir.path())
-                .unwrap_or_else(|e| panic!("{file} {hash:?}: {e:#}"));
-            config.experimental_hard_forks_enabled = true;
-            let err = config.validate(dir.path()).expect_err(file).to_string();
-            assert!(err.contains("Dijkstra genesis"), "{file} {hash:?}: {err}");
+        for experimental in [false, true] {
+            for (file, hash) in [
+                ("absent.json", None),
+                ("dijkstra.json", Some(wrong.as_str())),
+                ("dijkstra.json", Some("deadbeef")),
+            ] {
+                let config = NodeConfig {
+                    dijkstra_genesis_file: Some(file.to_string()),
+                    dijkstra_genesis_hash: hash.map(str::to_string),
+                    experimental_hard_forks_enabled: experimental,
+                    ..NodeConfig::default()
+                };
+                let err = config.validate(dir.path()).expect_err(file).to_string();
+                assert!(err.contains("Dijkstra genesis"), "{file} {hash:?}: {err}");
+            }
         }
     }
 
     #[test]
     fn test_validate_invalid_dijkstra_genesis_hash() {
         let config = NodeConfig {
-            experimental_hard_forks_enabled: true,
             dijkstra_genesis_hash: Some("deadbeef".to_string()),
             ..NodeConfig::default()
         };
@@ -2153,7 +2131,6 @@ mod tests {
     #[test]
     fn test_validate_missing_dijkstra_genesis_file() {
         let config = NodeConfig {
-            experimental_hard_forks_enabled: true,
             dijkstra_genesis_file: Some("nonexistent-dijkstra-genesis.json".to_string()),
             ..NodeConfig::default()
         };
@@ -2926,8 +2903,8 @@ mod tests {
         );
     }
 
-    /// Each of the four era genesis files is required in the flat form, as
-    /// cardano-node's legacy parser requires it (`POM.hs` L583-640).
+    /// Each era genesis file is required in the flat form, as cardano-node's legacy
+    /// parser requires it.
     #[test]
     fn load_refuses_a_flat_config_without_any_one_genesis_file() {
         let shipped: serde_json::Value = serde_json::from_str(
@@ -2938,11 +2915,17 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        // The fixture is a file from before the Dijkstra genesis: refused as it is.
+        let err = load_error("config.json", &shipped.to_string());
+        assert!(err.contains("does not give DijkstraGenesisFile."), "{err}");
+        let mut shipped = shipped;
+        shipped["DijkstraGenesisFile"] = "dijkstra-genesis.json".into();
         for key in [
             "ByronGenesisFile",
             "ShelleyGenesisFile",
             "AlonzoGenesisFile",
             "ConwayGenesisFile",
+            "DijkstraGenesisFile",
         ] {
             let mut doc = shipped.clone();
             doc.as_object_mut().unwrap().remove(key);
@@ -2960,17 +2943,20 @@ mod tests {
     #[test]
     fn load_refuses_an_envelope_of_an_unsupported_version() {
         let mut doc = envelope_fixture("mainnet", "mainnet-config.json");
-        doc["Version"] = serde_json::json!(3);
+        doc["Version"] = serde_json::json!(6);
         let err = load_error("config.json", &doc.to_string());
         assert!(
-            err.contains("unsupported configuration version: 3"),
+            err.contains("unsupported configuration version: 6"),
             "{err}"
         );
     }
 
     #[test]
     fn load_refuses_an_envelope_without_any_one_genesis_file_or_hash() {
-        let published = envelope_fixture("preprod", "config.json");
+        let published: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root().join("config/preprod/config.json")).unwrap(),
+        )
+        .unwrap();
         for key in [
             "ByronGenesisFile",
             "ByronGenesisHash",
@@ -2980,6 +2966,8 @@ mod tests {
             "AlonzoGenesisHash",
             "ConwayGenesisFile",
             "ConwayGenesisHash",
+            "DijkstraGenesisFile",
+            "DijkstraGenesisHash",
         ] {
             let mut doc = published.clone();
             doc["Configuration"]["Protocol"]
@@ -3034,8 +3022,27 @@ mod tests {
 
     #[test]
     fn load_reads_the_published_envelopes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cardano-config-v2");
-        let mainnet = NodeConfig::load(&dir.join("mainnet/mainnet-config.json")).unwrap();
+        // Those of cardano-node 11.2, format 2, which name no Dijkstra genesis: refused
+        // as they are, and read once they name one where formats 2 to 4 have it.
+        let load = |network: &str, file: &str| {
+            let mut doc = envelope_fixture(network, file);
+            let err = load_error("config.json", &doc.to_string());
+            assert!(
+                err.contains("does not give DijkstraGenesisFile, DijkstraGenesisHash."),
+                "{network}: {err}"
+            );
+            let testing = &mut doc["Configuration"]["Testing"];
+            testing["DijkstraGenesisFile"] = "dijkstra-genesis.json".into();
+            testing["DijkstraGenesisHash"] = "00".repeat(32).into();
+            let config = NodeConfig::from_document(doc).unwrap();
+            assert_eq!(
+                config.dijkstra_genesis_file.as_deref(),
+                Some("dijkstra-genesis.json"),
+                "{network}"
+            );
+            config
+        };
+        let mainnet = load("mainnet", "mainnet-config.json");
         assert_eq!(
             mainnet.byron_genesis_file.as_deref(),
             Some("mainnet-byron-genesis.json")
@@ -3053,7 +3060,7 @@ mod tests {
             mainnet.requires_network_magic.as_deref(),
             Some("RequiresNoMagic")
         );
-        let preview = NodeConfig::load(&dir.join("preview/config.json")).unwrap();
+        let preview = load("preview", "config.json");
         assert_eq!(preview.test_shelley_hard_fork_at_epoch, Some(0));
         assert_eq!(preview.test_mary_hard_fork_at_epoch, Some(0));
         assert!(!preview.experimental_hard_forks_enabled);
@@ -3071,6 +3078,7 @@ ByronGenesisFile = "b.json"
 ShelleyGenesisFile = "s.json"
 AlonzoGenesisFile = "a.json"
 ConwayGenesisFile = "c.json"
+DijkstraGenesisFile = "d.json"
 TargetNumberOfActivePeers = 7
 "#;
         let dir = tempfile::tempdir().unwrap();
@@ -3091,6 +3099,8 @@ AlonzoGenesisFile = "a.json"
 AlonzoGenesisHash = "cc"
 ConwayGenesisFile = "c.json"
 ConwayGenesisHash = "dd"
+DijkstraGenesisFile = "d.json"
+DijkstraGenesisHash = "ee"
 "#;
         std::fs::write(&path, enveloped).unwrap();
         let c = NodeConfig::load(&path).unwrap();
@@ -3212,7 +3222,8 @@ ConwayGenesisHash = "dd"
     // ── Peer-target defaults per role (cardano-node 11.2.4 `POM.hs` L867-872) ─────────
 
     const GENESIS_FILES: &str = r#""ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
-        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json""#;
+        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json",
+        "DijkstraGenesisFile": "d.json""#;
 
     fn flat_doc(extra: &str) -> serde_json::Value {
         serde_json::from_str(&format!("{{{GENESIS_FILES}{extra}}}")).unwrap()
@@ -3290,7 +3301,8 @@ ConwayGenesisHash = "dd"
                     "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
                     "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
                     "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
-                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00",
+                    "DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "00"
                 }
             }
         });
@@ -3322,7 +3334,8 @@ ConwayGenesisHash = "dd"
                     "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
                     "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
                     "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
-                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00",
+                    "DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "00"
                 }
             }
         });
@@ -3339,7 +3352,8 @@ ConwayGenesisHash = "dd"
                     "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
                     "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
                     "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
-                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00",
+                    "DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "00"
                 }
             }
         })

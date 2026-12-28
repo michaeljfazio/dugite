@@ -34,7 +34,8 @@ fn run(dir: &Path, vrf_key: &Path) -> String {
     std::fs::write(
         dir.join("config.json"),
         r#"{"ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
-            "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json"}"#,
+            "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json",
+            "DijkstraGenesisFile": "d.json"}"#,
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_dugite-node"))

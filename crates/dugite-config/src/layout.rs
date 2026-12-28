@@ -1,11 +1,11 @@
 //! Where a parameter lives in the file.
 //!
 //! The editor knows each parameter by the name dugite's flat configuration
-//! gives it (the schema's `key`). The configs cardano-node 11.2 publishes, and
+//! gives it (the schema's `key`). The configs cardano-node publishes, and
 //! the ones shipped in `config/<network>/`, are a `cardano-config` envelope:
 //!
 //! ```json
-//! { "Version": 2, "MinNodeVersion": "11.2.0",
+//! { "Version": 5, "MinNodeVersion": "12.0.0",
 //!   "Configuration": { "Protocol": {…}, "Network": {…}, "MetricsPort": 12800 } }
 //! ```
 //!
@@ -38,6 +38,8 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "AlonzoGenesisHash",
             "ConwayGenesisFile",
             "ConwayGenesisHash",
+            "DijkstraGenesisFile",
+            "DijkstraGenesisHash",
             "CheckpointsFile",
             "CheckpointsFileHash",
             "RequiresNetworkMagic",
@@ -79,16 +81,13 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "MempoolTimeoutCapacity",
         ],
     ),
-    (
-        "Testing",
-        &[
-            "ExperimentalHardForksEnabled",
-            "DijkstraGenesisFile",
-            "DijkstraGenesisHash",
-        ],
-    ),
+    ("Testing", &["ExperimentalHardForksEnabled"]),
     ("LocalConnections", &[]),
 ];
+
+/// Protocol parameters that formats 2 to 4 have under `Testing`. The node reads them
+/// there too, unless `Protocol` states one of them (`move_dijkstra_genesis`).
+const ONCE_IN_TESTING: &[&str] = &["DijkstraGenesisFile", "DijkstraGenesisHash"];
 
 /// Parameters an envelope has no place for: the node takes the network from the
 /// genesis files, and `Protocol` and `Network` are sections.
@@ -215,7 +214,8 @@ impl Layout {
                 (Some((name, owned)), Some(Value::Object(_))) => {
                     for member in doc.keys(&place) {
                         let flat = self.parameter(&member);
-                        let name = if owned.contains(&flat) {
+                        let older = *name == "Testing" && ONCE_IN_TESTING.contains(&flat);
+                        let name = if older || owned.contains(&flat) {
                             flat.to_string()
                         } else {
                             format!("{name}.{member}")
@@ -255,6 +255,19 @@ impl Layout {
         let Some(section) = owner(key) else {
             return Ok(path(&["Configuration", key]));
         };
+        // Beside its partner, or the node would drop the one under `Testing`.
+        if ONCE_IN_TESTING.contains(&key) {
+            for mut place in section_places(doc, "Testing")? {
+                let members = doc.keys(&place);
+                if members
+                    .iter()
+                    .any(|m| ONCE_IN_TESTING.contains(&m.as_str()))
+                {
+                    place.push(key.to_string());
+                    return Ok(place);
+                }
+            }
+        }
         let mut places = section_places(doc, section)?.into_iter();
         let mut place = places
             .next()

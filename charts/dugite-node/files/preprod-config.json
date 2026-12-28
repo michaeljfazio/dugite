@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json",
+  "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v5/schemas/config.schema.json",
   "Configuration": {
     "Consensus": {
       "ConsensusMode": "GenesisMode"
@@ -58,6 +58,21 @@
         "Forge.StateInfo": {
           "severity": "Info"
         },
+        "Leios": {
+          "severity": "Info"
+        },
+        "LeiosDB": {
+          "severity": "Info"
+        },
+        "LeiosDB.Stats": {
+          "severity": "Notice"
+        },
+        "LeiosFetch": {
+          "severity": "Info"
+        },
+        "LeiosFetch.Server": {
+          "severity": "Notice"
+        },
         "Mempool": {
           "severity": "Info"
         },
@@ -101,6 +116,8 @@
       "ByronGenesisHash": "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937",
       "ConwayGenesisFile": "conway-genesis.json",
       "ConwayGenesisHash": "0eb6adaec3fcb1fe286c1b4ae0da2a117eafc3add51e17577d36dd39eddfc3db",
+      "DijkstraGenesisFile": "dijkstra-genesis.json",
+      "DijkstraGenesisHash": "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
       "RequiresNetworkMagic": "RequiresMagic",
       "ShelleyGenesisFile": "shelley-genesis.json",
       "ShelleyGenesisHash": "162d29c4e1cf6b8a84f2d692e67a3ac6bc7851bc3e6e4afe64d15778bed8bd86"
@@ -119,6 +136,6 @@
       }
     }
   },
-  "MinNodeVersion": "11.2.0",
-  "Version": 2
+  "MinNodeVersion": "12.0.0",
+  "Version": 5
 }

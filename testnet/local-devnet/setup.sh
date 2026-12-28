@@ -530,15 +530,20 @@ BYRON_HASH="$(cardano-cli byron genesis print-genesis-hash --genesis-json "$LD_G
 SHELLEY_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/shelley-genesis.json")"
 ALONZO_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/alonzo-genesis.json")"
 CONWAY_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/conway-genesis.json")"
+# The file every public network has. cardano-node 12.0 and dugite require one; an earlier
+# cardano-node does not open it while ExperimentalHardForksEnabled is false.
+cp "$SCRIPT_DIR/../../config/preview/dijkstra-genesis.json" "$LD_GENESIS/dijkstra-genesis.json"
+DIJKSTRA_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/dijkstra-genesis.json")"
 
 cat > "$LD_CONFIG/genesis-hashes.env" <<EOF
 BYRON_HASH=$BYRON_HASH
 SHELLEY_HASH=$SHELLEY_HASH
 ALONZO_HASH=$ALONZO_HASH
 CONWAY_HASH=$CONWAY_HASH
+DIJKSTRA_HASH=$DIJKSTRA_HASH
 EOF
 
-log_info "Genesis hashes: byron=$BYRON_HASH shelley=$SHELLEY_HASH alonzo=$ALONZO_HASH conway=$CONWAY_HASH"
+log_info "Genesis hashes: byron=$BYRON_HASH shelley=$SHELLEY_HASH alonzo=$ALONZO_HASH conway=$CONWAY_HASH dijkstra=$DIJKSTRA_HASH"
 
 # Render every template — substitute @@TOKEN@@ placeholders
 render_template() {
@@ -550,6 +555,7 @@ render_template() {
         -e "s|@@SHELLEY_HASH@@|$SHELLEY_HASH|g" \
         -e "s|@@ALONZO_HASH@@|$ALONZO_HASH|g" \
         -e "s|@@CONWAY_HASH@@|$CONWAY_HASH|g" \
+        -e "s|@@DIJKSTRA_HASH@@|$DIJKSTRA_HASH|g" \
         "$src" > "$dst"
 }
 

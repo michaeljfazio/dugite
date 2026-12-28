@@ -371,10 +371,8 @@ struct RunArgs {
 
     /// Path to the Dijkstra-era genesis JSON file.
     ///
-    /// Overrides the JSON config field `DijkstraGenesisFile`. The file is
-    /// parsed at startup but not yet applied to runtime protocol parameters
-    /// (issue #462 Phase 6 — parse only; Phase 4 wires pparams 34-37).
-    /// Mirrors cardano-node's `--dijkstra-genesis` flag.
+    /// Overrides `DijkstraGenesisFile` of the configuration, which must name one
+    /// all the same. The hash the configuration pins still has to match.
     #[arg(long)]
     dijkstra_genesis: Option<PathBuf>,
 
@@ -843,7 +841,7 @@ fn dump_snapshot_ledger(
         node_config.hard_fork_triggers(),
     )?;
     genesis_config.dijkstra_genesis =
-        node::load_configured_dijkstra_genesis(&node_config, &config_dir)?
+        node::load_configured_dijkstra_genesis(node_config, config_dir)?
             .map(|(genesis, _)| std::sync::Arc::new(genesis));
     info!(
         network_magic,
@@ -2817,9 +2815,7 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
 
-    // CLI override for the Dijkstra genesis path.  Mirrors cardano-node's
-    // `--dijkstra-genesis` flag; takes precedence over the JSON
-    // `DijkstraGenesisFile` config field when provided. Issue #462 Phase 6.
+    // Takes precedence over the configuration's `DijkstraGenesisFile`.
     if let Some(ref cli_path) = args.dijkstra_genesis {
         node_config.dijkstra_genesis_file = Some(cli_path.to_string_lossy().into_owned());
     }
@@ -3595,6 +3591,12 @@ mod dump_snapshot_ledger_tests {
             let name = format!("{era}-genesis.json");
             std::fs::copy(fixtures.join(&name), dir.join(&name)).unwrap();
         }
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../config/preview/dijkstra-genesis.json"),
+            dir.join("dijkstra-genesis.json"),
+        )
+        .unwrap();
         let shelley = std::fs::read_to_string(fixtures.join("shelley-genesis.json")).unwrap();
         let mut shelley: serde_json::Value = serde_json::from_str(&shelley).unwrap();
         shelley["protocolParams"]["extraEntropy"] =
@@ -3610,6 +3612,7 @@ mod dump_snapshot_ledger_tests {
                 "ShelleyGenesisFile": "shelley-genesis.json",
                 "AlonzoGenesisFile": "alonzo-genesis.json",
                 "ConwayGenesisFile": "conway-genesis.json",
+                "DijkstraGenesisFile": "dijkstra-genesis.json",
                 "TestShelleyHardForkAtEpoch": 0,
                 "TestAllegraHardForkAtEpoch": 0,
                 "TestMaryHardForkAtEpoch": 0,
@@ -3652,6 +3655,10 @@ mod dump_snapshot_ledger_tests {
         let config = ledger
             .genesis_config()
             .expect("genesis configuration applied");
+        assert_eq!(
+            config.dijkstra_genesis.as_deref(),
+            Some(&dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests())
+        );
         assert_eq!(config.hard_fork_triggers, node_config.hard_fork_triggers());
         assert_eq!(config.hard_fork_triggers.len(), 6);
     }

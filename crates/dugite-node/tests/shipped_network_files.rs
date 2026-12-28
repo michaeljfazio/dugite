@@ -25,8 +25,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The release the manifest must name, and the git rev it was built from.
-const PINNED_VERSION: &str = "11.2.4";
-const PINNED_REV: &str = "206291115de9cc2c6661827e60748468062f421b";
+const PINNED_VERSION: &str = "12.0.1";
+const PINNED_REV: &str = "3d11801b2dbec354dfcd66943981f553a6b0093b";
 
 const NETWORKS: [&str; 3] = ["mainnet", "preview", "preprod"];
 
@@ -132,6 +132,7 @@ fn the_manifest_covers_topology_peer_snapshot_config_and_genesis_of_every_networ
             "shelley-genesis.json",
             "alonzo-genesis.json",
             "conway-genesis.json",
+            "dijkstra-genesis.json",
         ] {
             let p = format!("{net}/{file}");
             assert!(listed.contains(p.as_str()), "{p} is not in the manifest");
@@ -393,9 +394,11 @@ fn a_stated_difference_is_the_only_difference() {
         r.release_sha,
         "{p} with the port put back is not the release's config"
     );
-    // Every other row is the release file itself.
+    // Every other row is the release file itself, but for the kept topologies.
     for r in &rows {
-        if !matches!(
+        if KEPT_FILES.iter().any(|(_, path)| *path == r.shipped_path) {
+            assert_eq!(r.difference, KEPT, "{}", r.shipped_path);
+        } else if !matches!(
             r.shipped_path.as_str(),
             "mainnet/config.json" | "preprod/config.json" | "preprod/cn-preprod-oracle-config.json"
         ) {
@@ -409,21 +412,57 @@ fn a_stated_difference_is_the_only_difference() {
     }
 }
 
-/// The topology and peer snapshot carry no stated difference: they are the
-/// release's, byte for byte.
+/// How the manifest states a file that did not move to 12.0.1 with the configuration.
+const KEPT: &str = "cardano-node 11.2.4's file, unedited";
+
+/// The topologies and peer snapshots, with the sha256 of the ones cardano-node 11.2.4
+/// (git rev 206291115de9cc2c6661827e60748468062f421b) shipped.
+const KEPT_FILES: [(&str, &str); 8] = [
+    (
+        "caedc254369b77186ece4b233e490003778ba0646e80091c2008ca72d390ab84",
+        "mainnet/topology.json",
+    ),
+    (
+        "c7b89a1fb607fb91f8d05464557da6fc0a90ef6531cee158eb774b58b1346a80",
+        "mainnet/peer-snapshot.json",
+    ),
+    (
+        "32595b3aefdda4d478f5f8c8f535e04730269dbbf444aa54010b3f90f8524409",
+        "preview/topology.json",
+    ),
+    (
+        "32595b3aefdda4d478f5f8c8f535e04730269dbbf444aa54010b3f90f8524409",
+        "preview/cn-topology.json",
+    ),
+    (
+        "00d8c558cae75f5ea553b45b62043c4f5a541145d9a15154f04750abcd9ea2b6",
+        "preview/peer-snapshot.json",
+    ),
+    (
+        "a54f93c26b73e3279e115d89832e0fa86b5924275d03193160545087f7beaf82",
+        "preprod/topology.json",
+    ),
+    (
+        "a54f93c26b73e3279e115d89832e0fa86b5924275d03193160545087f7beaf82",
+        "preprod/cn-topology.json",
+    ),
+    (
+        "fb74a73614335cd64bb9dbbd7444d3609caed48a283d70ab2b213604a33f2563",
+        "preprod/peer-snapshot.json",
+    ),
+];
+
+/// The topologies and peer snapshots are cardano-node 11.2.4's, byte for byte.
 #[test]
 fn topology_and_peer_snapshot_are_the_release_files_byte_for_byte() {
     let (_, rows) = manifest();
-    for net in NETWORKS {
-        for file in ["topology.json", "peer-snapshot.json"] {
-            let p = format!("{net}/{file}");
-            let r = rows
-                .iter()
-                .find(|r| r.shipped_path == p)
-                .unwrap_or_else(|| panic!("{p} is not in the manifest"));
-            assert!(r.difference.is_empty(), "{p} differs: {}", r.difference);
-            assert_eq!(r.shipped_sha, r.release_sha, "{p}");
-        }
+    for (sha, path) in KEPT_FILES {
+        let r = rows
+            .iter()
+            .find(|r| r.shipped_path == path)
+            .unwrap_or_else(|| panic!("{path} is not in the manifest"));
+        assert_eq!(r.difference, KEPT, "{path}");
+        assert_eq!(r.shipped_sha, sha, "{path}");
     }
 }
 
@@ -441,6 +480,7 @@ fn the_shipped_configs_state_the_hashes_of_the_shipped_genesis_files() {
             ("shelley", &config.shelley_genesis_hash),
             ("alonzo", &config.alonzo_genesis_hash),
             ("conway", &config.conway_genesis_hash),
+            ("dijkstra", &config.dijkstra_genesis_hash),
         ] {
             assert!(
                 hash.is_some(),

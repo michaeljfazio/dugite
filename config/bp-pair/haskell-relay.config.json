@@ -6,6 +6,8 @@
   "ConsensusMode": "PraosMode",
   "ConwayGenesisFile": "../preview/conway-genesis.json",
   "ConwayGenesisHash": "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
+  "DijkstraGenesisFile": "../preview/dijkstra-genesis.json",
+  "DijkstraGenesisHash": "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
   "ExperimentalHardForksEnabled": false,
   "ExperimentalProtocolsEnabled": false,
   "LastKnownBlockVersion-Alt": 0,

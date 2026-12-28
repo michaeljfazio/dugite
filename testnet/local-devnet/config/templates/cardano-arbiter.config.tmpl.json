@@ -12,6 +12,8 @@
   "AlonzoGenesisHash": "@@ALONZO_HASH@@",
   "ConwayGenesisFile": "@@GENESIS_DIR@@/conway-genesis.json",
   "ConwayGenesisHash": "@@CONWAY_HASH@@",
+  "DijkstraGenesisFile": "@@GENESIS_DIR@@/dijkstra-genesis.json",
+  "DijkstraGenesisHash": "@@DIJKSTRA_HASH@@",
   "LastKnownBlockVersion-Major": 10,
   "LastKnownBlockVersion-Minor": 0,
   "LastKnownBlockVersion-Alt": 0,

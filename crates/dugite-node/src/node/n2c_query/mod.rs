@@ -53,9 +53,7 @@ pub struct QueryHandler {
     utxo_provider: Option<Arc<dyn UtxoQueryProvider>>,
     /// Highest major protocol version this node software supports. Returned by
     /// the N2C `GetMaxMajorProtocolVersion` query (tag 38).
-    /// Plumbed from `NodeConfig::max_major_protocol_version()` so the response
-    /// reflects the running configuration (PV11 by default, PV12 when
-    /// `experimental_hard_forks_enabled` is set) rather than a stale constant.
+    /// Plumbed from `NodeConfig::max_major_protocol_version()`.
     max_major_prot_ver: u32,
     /// A permit for each query that may run at the same time, shared by every handler
     /// made from this one. See [`Self::set_max_running_queries`].
@@ -714,9 +712,7 @@ impl QueryHandler {
             38 => {
                 // Tag 38: GetMaxMajorProtocolVersion
                 // Returns the highest major protocol version this node software
-                // supports. Sourced from NodeConfig::max_major_protocol_version()
-                // at QueryHandler construction time so the response tracks
-                // experimental_hard_forks_enabled (PV11 default, PV12 experimental).
+                // supports, from NodeConfig::max_major_protocol_version().
                 debug!(
                     max_major_prot_ver = self.max_major_prot_ver,
                     "Query: GetMaxMajorProtocolVersion"
@@ -1138,62 +1134,42 @@ mod tests {
 
     /// Regression for issue #463: tag 38 (`GetMaxMajorProtocolVersion`) must
     /// return the value plumbed in at construction, NOT a stale module-level
-    /// constant. With `experimental_hard_forks_enabled = false` the node
-    /// configuration resolves to PV11.
+    /// constant.
     #[test]
     fn test_get_max_major_protocol_version_pv11() {
         let handler = QueryHandler::new(11);
         match query(&handler, 38) {
-            QueryResult::MaxMajorProtocolVersion(v) => assert_eq!(
-                v, 11,
-                "tag 38 must return 11 when configured for the default \
-                 (non-experimental) hard forks path",
-            ),
+            QueryResult::MaxMajorProtocolVersion(v) => assert_eq!(v, 11),
             other => panic!("Expected MaxMajorProtocolVersion, got {other:?}"),
         }
     }
 
-    /// Regression for issue #463: with `experimental_hard_forks_enabled = true`
-    /// the node advertises support for PV12 (Dijkstra) and tag 38 must
-    /// reflect that.
     #[test]
-    fn test_get_max_major_protocol_version_pv12_experimental() {
+    fn test_get_max_major_protocol_version_pv12() {
         let handler = QueryHandler::new(12);
         match query(&handler, 38) {
-            QueryResult::MaxMajorProtocolVersion(v) => assert_eq!(
-                v, 12,
-                "tag 38 must return 12 when experimental_hard_forks_enabled \
-                 is set (Dijkstra-ready)",
-            ),
+            QueryResult::MaxMajorProtocolVersion(v) => assert_eq!(v, 12),
             other => panic!("Expected MaxMajorProtocolVersion, got {other:?}"),
         }
     }
 
-    /// Regression for issue #463: end-to-end plumbing — when constructed from
-    /// `NodeConfig::max_major_protocol_version()`, the handler must echo the
-    /// resolved version. Exercises both branches of
-    /// `experimental_hard_forks_enabled`.
+    /// End-to-end plumbing (issue #463): constructed from
+    /// `NodeConfig::max_major_protocol_version()`, the handler answers the highest
+    /// version this node supports, and the experimental flag does not change it.
     #[test]
     fn test_get_max_major_protocol_version_from_node_config() {
-        let mut cfg = crate::config::NodeConfig {
-            experimental_hard_forks_enabled: false,
-            ..Default::default()
-        };
-        let h_default = QueryHandler::new(cfg.max_major_protocol_version() as u32);
-        match query(&h_default, 38) {
-            QueryResult::MaxMajorProtocolVersion(v) => {
-                assert_eq!(v, 11, "config(experimental=false) → tag 38 must return 11",)
+        for experimental_hard_forks_enabled in [false, true] {
+            let cfg = crate::config::NodeConfig {
+                experimental_hard_forks_enabled,
+                ..Default::default()
+            };
+            let handler = QueryHandler::new(cfg.max_major_protocol_version() as u32);
+            match query(&handler, 38) {
+                QueryResult::MaxMajorProtocolVersion(v) => {
+                    assert_eq!(u64::from(v), crate::config::HIGHEST_PROTOCOL_VERSION)
+                }
+                other => panic!("Expected MaxMajorProtocolVersion, got {other:?}"),
             }
-            other => panic!("Expected MaxMajorProtocolVersion, got {other:?}"),
-        }
-
-        cfg.experimental_hard_forks_enabled = true;
-        let h_exp = QueryHandler::new(cfg.max_major_protocol_version() as u32);
-        match query(&h_exp, 38) {
-            QueryResult::MaxMajorProtocolVersion(v) => {
-                assert_eq!(v, 12, "config(experimental=true) → tag 38 must return 12",)
-            }
-            other => panic!("Expected MaxMajorProtocolVersion, got {other:?}"),
         }
     }
 

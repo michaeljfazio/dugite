@@ -58,7 +58,7 @@ just mithril-import preprod
 
 ## 3. Run the Node
 
-Dugite ships with configuration files for `mainnet`, `preview`, and `preprod`, under `config/<network>/` — `config.json`, `topology.json`, and four genesis files (`byron-genesis.json`, `shelley-genesis.json`, `alonzo-genesis.json`, `conway-genesis.json`). The release tarball and container image both bundle this tree. Network magic is `764824073` for mainnet, `2` for preview, and `1` for preprod.
+Dugite ships with configuration files for `mainnet`, `preview`, and `preprod`, under `config/<network>/` — `config.json`, `topology.json`, and five genesis files (`byron-genesis.json`, `shelley-genesis.json`, `alonzo-genesis.json`, `conway-genesis.json`, `dijkstra-genesis.json`). The release tarball and container image both bundle this tree. Network magic is `764824073` for mainnet, `2` for preview, and `1` for preprod.
 
 ```bash
 dugite-node run \

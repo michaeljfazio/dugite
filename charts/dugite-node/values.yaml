@@ -178,8 +178,8 @@ consensusMode: ""
 # Mirrors the `--liveness-threshold-secs` CLI flag.
 livenessThresholdSecs: 600
 
-# -- Signal ProtVer 11 0 in forged block headers (advertise readiness for
-# the next protocol version). Must remain false on mainnet.
+# -- cardano-node's `ExperimentalHardForksEnabled`. Read, and decides nothing since
+# cardano-node 12.0.
 experimentalHardForksEnabled: false
 
 # -- Block producer configuration (only used when role=producer)

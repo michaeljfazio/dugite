@@ -44,6 +44,7 @@ FILES = [
     ("shelley-genesis.json", "shelley-genesis.json"),
     ("alonzo-genesis.json", "alonzo-genesis.json"),
     ("conway-genesis.json", "conway-genesis.json"),
+    ("dijkstra-genesis.json", "dijkstra-genesis.json"),
 ]
 # Shipped when the release has one (mainnet and preview).
 OPTIONAL_FILES = [("checkpoints.json", "checkpoints.json")]
@@ -57,6 +58,10 @@ CN_FILES = {
         ("cn-preprod-oracle-config.json", "config.json"),
     ],
 }
+
+# The topology and its peer snapshot belong together and do not depend on the format of
+# the configuration.
+KEPT_11_2_4 = "cardano-node 11.2.4's file, unedited"
 
 # Shipped files that differ from the release, with the reason. Keyed by
 # (network, shipped file name).
@@ -72,6 +77,15 @@ DELTAS = {
     ("preprod", "cn-preprod-oracle-config.json"): (
         "PrometheusSimple port 12798 -> 12799 so the oracle runs beside another cardano-node"
     ),
+    **{
+        (net, name): KEPT_11_2_4
+        for net, names in {
+            "mainnet": ["topology.json", "peer-snapshot.json"],
+            "preview": ["topology.json", "peer-snapshot.json", "cn-topology.json"],
+            "preprod": ["topology.json", "peer-snapshot.json", "cn-topology.json"],
+        }.items()
+        for name in names
+    },
 }
 
 

@@ -2,7 +2,8 @@
 
 The published configs cardano-node 11.2 reads through `cardano-config`: the
 `{ "$schema", "Version": 2, "MinNodeVersion": "11.2.0", "Configuration": { … } }`
-envelope. Nothing here was edited. The tests in
+envelope. Nothing here was edited. They name no Dijkstra genesis, which cardano-node 12.0
+and dugite require, so the tests check that they are refused as they are and then add one. The tests in
 `crates/dugite-node/src/node/config_envelope_startup_tests.rs` copy each config
 into a temporary directory next to dugite's own genesis files for the same
 network (`config/<network>/*-genesis.json`, renamed to the names the config

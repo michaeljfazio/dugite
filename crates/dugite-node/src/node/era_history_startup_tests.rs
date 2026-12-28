@@ -1139,7 +1139,7 @@ fn start_up_and_reconcile_fill_an_unknown_era_alike() {
     }
 }
 
-/// A persisted start beats the table, including preview's Dijkstra placeholder.
+/// A persisted start beats the table, preview's Dijkstra start included.
 #[test]
 fn a_persisted_era_start_beats_the_table() {
     use dugite_primitives::time::EpochNo;
@@ -1161,6 +1161,6 @@ fn a_persisted_era_start_beats_the_table() {
             .map(|e| e.start.epoch)
     };
     assert_eq!(start(Era::Conway), Some(650), "table says 646");
-    assert_eq!(start(Era::Dijkstra), Some(700), "table says 9_999_999");
+    assert_eq!(start(Era::Dijkstra), Some(700), "table says 1525");
     assert_eq!(start(Era::Babbage), Some(3), "not persisted: the table");
 }

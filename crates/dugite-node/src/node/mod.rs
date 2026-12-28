@@ -14275,15 +14275,14 @@ pub(crate) fn own_tip_is_current(
         .is_some_and(|wall| !should_skip_forge_for_catch_up(Some(tip_slot), wall, stability_window))
 }
 
-/// The Dijkstra genesis the configuration puts in use
-/// ([`crate::config::NodeConfig::dijkstra_genesis`]), decoded and checked against
-/// its configured hash. Startup and the SIGHUP reload both read it here.
+/// The Dijkstra genesis the configuration names, decoded and checked against its
+/// configured hash. Startup and the SIGHUP reload both read it here.
 ///
-/// A failure is fatal at startup, as in cardano-node: cardano-config 2.2.3.0
-/// `File.hs` L422-428 (`readExperimentalGenesisOrThrow` throws on any read or
-/// decode error) and, for the flat form, cardano-node 11.2.3
-/// `Protocol/Cardano.hs` L137-143 (`firstExceptT
-/// CardanoProtocolInstantiationDijkstraGenesisReadError`).
+/// A failure is fatal at startup, as in cardano-node 12.0.1: `cardano-config`
+/// `File.hs` L353-354 (`readEraGenesisOrThrow`), and `Protocol/Cardano.hs`
+/// (`CardanoProtocolInstantiationDijkstraGenesisReadError`) for the flat form. `None`
+/// is a configuration that names no file, which [`crate::config::NodeConfig::load`]
+/// refuses.
 pub(crate) fn load_configured_dijkstra_genesis(
     config: &crate::config::NodeConfig,
     dir: &std::path::Path,
@@ -14293,9 +14292,10 @@ pub(crate) fn load_configured_dijkstra_genesis(
         dugite_primitives::hash::Hash32,
     )>,
 > {
-    let (Some(file), expected) = config.dijkstra_genesis() else {
+    let Some(file) = &config.dijkstra_genesis_file else {
         return Ok(None);
     };
+    let expected = &config.dijkstra_genesis_hash;
     let path = dir.join(file);
     let (genesis, actual) = load_dijkstra_genesis_with_hash(&path).map_err(|e| {
         error!("Failed to load Dijkstra genesis: {e:#}");
@@ -14756,7 +14756,7 @@ impl Node {
         let ls = base.state();
         let (max_block_body_size, _, _) = ls.block_capacity_after_tick(next_slot.0);
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
-        // Software capability version from config, NOT the on-chain ledger version, as
+        // The highest version this software supports, NOT the on-chain ledger version, as
         // cardano-node's `cardanoProtocolVersion`.
         let protocol_version = self.config.node_protocol_version();
         // Every node would refuse the block, this one too: mainnet's Conway blocks may name

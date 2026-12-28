@@ -7,8 +7,9 @@
 //! which loads the genesis files and builds the initial ledger. What is asserted
 //! is read off the `Node` that results.
 //!
-//! The enveloped configs are the published ones, unedited
-//! (`tests/fixtures/cardano-config-v2/README.md`). Before #1120 dugite read such a
+//! The enveloped configs are the published ones
+//! (`tests/fixtures/cardano-config-v2/README.md`), given the Dijkstra genesis every
+//! configuration has to name since cardano-node 12.0. Before #1120 dugite read such a
 //! file "successfully" with every field at its default: no genesis files, so the
 //! node started as a mainnet node on built-in parameters, whatever network the
 //! file described.
@@ -41,14 +42,38 @@ fn fixture_dir(network: &str) -> PathBuf {
         .join(network)
 }
 
-/// Stage `config_file` (copied unedited) in a fresh directory together with
+/// `config_file`, naming the shipped Dijkstra genesis where its format has it if it names
+/// none: a file from before cardano-node 12.0 is refused without one.
+fn with_dijkstra_genesis(config_file: &Path) -> String {
+    let text = std::fs::read_to_string(config_file).expect("read config");
+    if text.contains("DijkstraGenesisFile") {
+        return text;
+    }
+    assert!(
+        NodeConfig::load(config_file).is_err(),
+        "{} names no Dijkstra genesis and loads",
+        config_file.display()
+    );
+    let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let target = if doc.get("Configuration").is_some() {
+        &mut doc["Configuration"]["Testing"]
+    } else {
+        &mut doc
+    };
+    target["DijkstraGenesisFile"] = "dijkstra-genesis.json".into();
+    target["DijkstraGenesisHash"] =
+        "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3".into();
+    doc.to_string()
+}
+
+/// Stage `config_file` in a fresh directory together with
 /// dugite's own `config/<network>/` genesis files, under the names the loaded
 /// configuration gives them, and the checkpoints file beside the config.
 /// Returns the directory, the config path and the loaded configuration.
 fn stage(network: &str, config_file: &Path) -> (tempfile::TempDir, PathBuf, NodeConfig) {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join(config_file.file_name().unwrap());
-    std::fs::copy(config_file, &config_path).expect("copy config");
+    std::fs::write(&config_path, with_dijkstra_genesis(config_file)).expect("copy config");
     let config = NodeConfig::load(&config_path).expect("the published config loads");
 
     let genesis_dir = repo_root().join("config").join(network);
@@ -57,6 +82,7 @@ fn stage(network: &str, config_file: &Path) -> (tempfile::TempDir, PathBuf, Node
         ("shelley", &config.shelley_genesis_file),
         ("alonzo", &config.alonzo_genesis_file),
         ("conway", &config.conway_genesis_file),
+        ("dijkstra", &config.dijkstra_genesis_file),
     ] {
         if let Some(name) = name {
             let target = dir.path().join(name);
@@ -183,7 +209,7 @@ async fn the_flat_configs_start_the_same_networks() {
 }
 
 /// The configs dugite ships (`config/<network>/config.json`, cardano-node
-/// 11.2.4's enveloped ones) start a node on the network they are named for.
+/// 12.0.1's enveloped ones) start a node on the network they are named for.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_configs_start_the_same_networks() {
     for network in ["mainnet", "preprod", "preview"] {
@@ -207,14 +233,19 @@ fn envelope_and_flat_configs_pin_the_same_geneses() {
         ("preprod", fixture_dir("preprod").join("config.json")),
         ("preview", fixture_dir("preview").join("config.json")),
     ] {
-        let e = NodeConfig::load(&envelope).expect("envelope loads");
-        let f = NodeConfig::load(&flat_fixture(network)).expect("flat config loads");
+        let load = |file: &Path| {
+            let doc = serde_json::from_str(&with_dijkstra_genesis(file)).unwrap();
+            NodeConfig::from_document(doc).expect("loads")
+        };
+        let e = load(&envelope);
+        let f = load(&flat_fixture(network));
         let hashes = |c: &NodeConfig| {
             [
                 c.byron_genesis_hash.clone(),
                 c.shelley_genesis_hash.clone(),
                 c.alonzo_genesis_hash.clone(),
                 c.conway_genesis_hash.clone(),
+                c.dijkstra_genesis_hash.clone(),
             ]
         };
         assert_eq!(hashes(&e), hashes(&f), "{network}");
@@ -269,73 +300,79 @@ async fn startup_refuses_a_conway_genesis_it_cannot_load() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_refuses_a_dijkstra_genesis_it_cannot_load() {
-    // cardano-config 2.2.3.0 `File.hs` L422-428 `readExperimentalGenesisOrThrow`;
-    // flat form: cardano-node 11.2.3 `Protocol/Cardano.hs` L137-143.
     let e = startup_error_with("dijkstra.json", |c| {
-        c.experimental_hard_forks_enabled = true;
         c.dijkstra_genesis_file = Some("dijkstra.json".into());
     });
     assert!(e.contains("failed to load the Dijkstra genesis"), "{e}");
 }
 
 // ── The Dijkstra genesis, on the shipped preview config ───────────────────────
-//
-// The flat preview config (`tests/fixtures/flat-config/preview.config.json`)
-// sets `ExperimentalHardForksEnabled: true` and names no Dijkstra genesis. It
-// must keep starting (covered by `the_flat_configs_start_the_same_networks`);
-// the tests below add a `DijkstraGenesisFile` to it.
 
-const DIJKSTRA_GENESIS: &str = r#"{
-    "maxRefScriptSizePerBlock": 1048576,
-    "maxRefScriptSizePerTx": 204800,
-    "refScriptCostStride": 25600,
-    "refScriptCostMultiplier": 1.2
-}"#;
-
-/// Start a node on the preview flat config with a `DijkstraGenesisFile`
-/// holding `dijkstra`, and `ExperimentalHardForksEnabled` set to `experimental`.
-fn start_preview_with_dijkstra(dijkstra: &str, experimental: bool) -> anyhow::Result<Node> {
-    let (dir, config_path, mut config) = stage("preview", &flat_fixture("preview"));
-    assert!(
-        config.experimental_hard_forks_enabled,
-        "the flat preview config sets ExperimentalHardForksEnabled"
-    );
-    std::fs::write(dir.path().join("dijkstra-genesis.json"), dijkstra).expect("write");
-    config.dijkstra_genesis_file = Some("dijkstra-genesis.json".into());
-    config.experimental_hard_forks_enabled = experimental;
+/// Start a node on the shipped preview config with `dijkstra` as its Dijkstra genesis
+/// (the shipped one if `None`), unpinned.
+fn start_preview_with_dijkstra(dijkstra: Option<&str>) -> anyhow::Result<Node> {
+    let shipped = repo_root().join("config/preview/config.json");
+    let (dir, config_path, mut config) = stage("preview", &shipped);
+    if let Some(text) = dijkstra {
+        std::fs::write(dir.path().join("dijkstra-genesis.json"), text).expect("write");
+        config.dijkstra_genesis_hash = None;
+    }
+    assert!(!config.experimental_hard_forks_enabled);
     config
         .validate(config_path.parent().unwrap())
         .expect("the config validates");
-    let node =
-        try_build_node_with_config(dir.path(), dugite_storage::StorageConfig::default(), config);
-    drop(dir);
-    node
+    try_build_node_with_config(dir.path(), dugite_storage::StorageConfig::default(), config)
 }
 
+/// The genesis reaches the ledger, which needs it to enter the era.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_preview_config_starts_with_a_dijkstra_genesis_that_loads() {
-    let node = start_preview_with_dijkstra(DIJKSTRA_GENESIS, true)
-        .unwrap_or_else(|e| panic!("preview with a valid Dijkstra genesis: {e:#}"));
-    assert_eq!(node.network_magic, 2);
+async fn a_node_gives_its_ledger_the_dijkstra_genesis() {
+    let node = start_preview_with_dijkstra(None).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        node.ledger_state.read().await.dijkstra_genesis.as_deref(),
+        Some(&dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_preview_config_refuses_a_dijkstra_genesis_that_does_not_decode() {
-    let Err(e) = start_preview_with_dijkstra(r#"{ "maxRefScriptSizePerBlock": "#, true) else {
-        panic!("Node::new started on a Dijkstra genesis it cannot decode");
-    };
-    let e = format!("{e:#}");
-    assert!(e.contains("failed to load the Dijkstra genesis"), "{e}");
+    for text in [
+        r#"{ "maxRefScriptSizePerBlock": "#,
+        r#"{ "maxRefScriptSizePerBlock": 1 }"#,
+    ] {
+        let Err(e) = start_preview_with_dijkstra(Some(text)) else {
+            panic!("Node::new started on a Dijkstra genesis it cannot decode");
+        };
+        let e = format!("{e:#}");
+        assert!(e.contains("failed to load the Dijkstra genesis"), "{e}");
+    }
 }
 
-/// With `ExperimentalHardForksEnabled` off cardano-node does not open a named
-/// Dijkstra genesis (cardano-config `File.hs` L349-359; cardano-node `POM.hs`
-/// L361), so a broken one does not stop it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dijkstra_genesis_is_not_read_with_experimental_hard_forks_off() {
-    let node = start_preview_with_dijkstra("{ not json", false)
-        .unwrap_or_else(|e| panic!("the Dijkstra genesis was read with the flag off: {e:#}"));
-    assert_eq!(node.network_magic, 2);
+/// cardano-node 12.0.1 `Protocol/Dijkstra.hs`: the file must have the configured hash
+/// (Blake2b-256 of its bytes), so a file with one more line end is another genesis.
+#[test]
+fn a_dijkstra_genesis_with_another_hash_than_the_configured_one_is_refused() {
+    let preview = repo_root().join("config/preview");
+    let (dir, _, mut config) = stage("preview", &preview.join("config.json"));
+    let load = |config: &NodeConfig| super::load_configured_dijkstra_genesis(config, dir.path());
+    let (_, hash) = load(&config).expect("control").expect("a genesis");
+    assert_eq!(
+        Some(hash.to_hex()),
+        config.dijkstra_genesis_hash,
+        "the shipped file"
+    );
+
+    let file = dir
+        .path()
+        .join(config.dijkstra_genesis_file.as_ref().unwrap());
+    let mut text = std::fs::read(&file).unwrap();
+    text.push(b'\n');
+    std::fs::write(&file, text).unwrap();
+    let e = format!("{:#}", load(&config).expect_err("another file"));
+    assert!(e.contains("Dijkstra genesis hash mismatch"), "{e}");
+
+    config.dijkstra_genesis_hash = None;
+    load(&config).expect("a flat file may give no hash");
 }
 
 // ── StartAsNonProducingNode ───────────────────────────────────────────────────
@@ -411,7 +448,7 @@ fn credential_files(dir: &Path) -> [PathBuf; 3] {
 fn forges(network: &str, config_file: &Path, section: Option<&str>, non_producing: bool) -> bool {
     let staging = tempfile::tempdir().expect("tempdir");
     let mut doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(config_file).unwrap()).unwrap();
+        serde_json::from_str(&with_dijkstra_genesis(config_file)).unwrap();
     let target = match section {
         None => &mut doc,
         Some(s) => &mut doc["Configuration"][s],
