@@ -1091,6 +1091,17 @@ pub enum BuiltinId {
     UnValueData = 99,
     /// `scaleValue : Integer -> Value -> Value` (PV1.1.0). Wire ID 100.
     ScaleValue = 100,
+    // ── Protocol version 12 (plutus batch 7) ────────────────────────────
+    /// `multiIndexArray : array T -> list Integer -> list T`. Wire ID 101.
+    MultiIndexArray = 101,
+    /// `policies : Value -> list ByteString`. Wire ID 102.
+    Policies = 102,
+    /// `assetCount : Value -> Integer`. Wire ID 103.
+    AssetCount = 103,
+    /// `keepPolicies : list ByteString -> Value -> Value`. Wire ID 104.
+    KeepPolicies = 104,
+    /// `dropPolicies : list ByteString -> Value -> Value`. Wire ID 105.
+    DropPolicies = 105,
 }
 
 impl BuiltinId {
@@ -1204,8 +1215,13 @@ impl BuiltinId {
             98 => Ok(BuiltinId::ValueData),
             99 => Ok(BuiltinId::UnValueData),
             100 => Ok(BuiltinId::ScaleValue),
+            101 => Ok(BuiltinId::MultiIndexArray),
+            102 => Ok(BuiltinId::Policies),
+            103 => Ok(BuiltinId::AssetCount),
+            104 => Ok(BuiltinId::KeepPolicies),
+            105 => Ok(BuiltinId::DropPolicies),
             _ => Err(crate::UplcError::FlatDecode(format!(
-                "unknown builtin id {raw} (max recognised: 100)"
+                "unknown builtin id {raw} (max recognised: 105)"
             ))),
         }
     }
@@ -1231,7 +1247,7 @@ impl BuiltinId {
     /// must reject) or available-but-differently-costed (semantics variant
     /// applies once evaluation proceeds).
     ///
-    /// The six wire-ID batches below are contiguous ranges by construction
+    /// The seven wire-ID batches below are contiguous ranges by construction
     /// (`BuiltinId`'s discriminants are assigned in Haskell `DefaultFun`
     /// declaration order, which is itself batch-ordered), so matching on
     /// `as_u8()` ranges reproduces the authoritative table exactly. Batch
@@ -1250,65 +1266,40 @@ impl BuiltinId {
     /// | 5 (bitwise ops, `ripemd_160`)            | 75–86  | PV11 | PV11 | PV10 |
     /// | 6 (`expModInteger`, `dropList`, array/value ops) | 87–100 | PV11 | PV11 | PV11 |
     ///
+    /// | 7 (`multiIndexArray`, the policy ops on `Value`) | 101–105 | PV12 | PV12 | PV12 |
+    ///
     /// Notably PlutusV1 is **not** frozen at the Alonzo base set forever:
-    /// from PV11 (`vanRossemPV`) a V1 script may reference every later
-    /// batch (2 through 6) at once — Haskell's `builtinsIntroducedIn
-    /// PlutusV1` has exactly two map entries (`alonzoPV`, `vanRossemPV`).
+    /// from PV11 (`vanRossemPV`) a V1 script may reference every batch up to
+    /// 6, and from PV12 (`dijkstraPV`) batch 7 as well.
     ///
-    /// ## PlutusV4 (Dijkstra)
-    ///
-    /// `IntersectMBO/plutus`'s `PlutusLedgerLanguage` sum type has no `V4`
-    /// constructor at all (still-open `plutus#7342`) — there is no
-    /// V4-specific `DefaultFun` availability table to diverge from V3's,
-    /// and cardano-ledger's `PlutusV4` wraps V3's evaluation context
-    /// verbatim. Every V4 arm below therefore mirrors its V3 sibling
-    /// exactly. See `ScriptLanguage`'s doc comment
-    /// (`dugite-uplc/src/redeemer_resolve.rs`) for the full citation.
+    /// PlutusV4 has a single entry, all seven batches at `dijkstraPV`
+    /// (plutus 1.73.0.0, `Versions.hs` `builtinsIntroducedIn`).
     pub fn is_available_in(self, language: ScriptLanguage, major_pv: u32) -> bool {
-        let earliest_pv: u32 = match self.as_u8() {
+        use ScriptLanguage::{PlutusV1, PlutusV2, PlutusV3, PlutusV4};
+        let (v1, v2, v3) = match self.as_u8() {
             // batch1: Alonzo-era arithmetic/bytestring/string/data/list/pair.
-            0..=50 => match language {
-                ScriptLanguage::PlutusV1 => 5,
-                ScriptLanguage::PlutusV2 => 7,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 9,
-            },
+            0..=50 => (5, 7, 9),
             // batch2: SerialiseData.
-            51 => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 7,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 9,
-            },
+            51 => (11, 7, 9),
             // batch3: VerifyEcdsaSecp256k1Signature, VerifySchnorrSecp256k1Signature.
-            52..=53 => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 8,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 9,
-            },
+            52..=53 => (11, 8, 9),
             // batch4a: BLS12-381 G1/G2/pairing ops, Keccak_256, Blake2b_224.
-            54..=72 => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 11,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 9,
-            },
+            54..=72 => (11, 11, 9),
             // batch4b: IntegerToByteString, ByteStringToInteger.
-            73..=74 => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 10,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 9,
-            },
+            73..=74 => (11, 10, 9),
             // batch5: bitwise ops, Ripemd_160.
-            75..=86 => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 11,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 10,
-            },
-            // batch6 (87..=100, and any future addition defaults here too):
-            // ExpModInteger, DropList, array ops, value ops.
-            _ => match language {
-                ScriptLanguage::PlutusV1 => 11,
-                ScriptLanguage::PlutusV2 => 11,
-                ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => 11,
-            },
+            75..=86 => (11, 11, 10),
+            // batch6: ExpModInteger, DropList, array ops, value ops.
+            87..=100 => (11, 11, 11),
+            // batch7: MultiIndexArray, Policies, AssetCount, KeepPolicies,
+            // DropPolicies.
+            _ => (12, 12, 12),
+        };
+        let earliest_pv: u32 = match language {
+            PlutusV1 => v1,
+            PlutusV2 => v2,
+            PlutusV3 => v3,
+            PlutusV4 => 12,
         };
         major_pv >= earliest_pv
     }
@@ -1418,6 +1409,11 @@ impl BuiltinId {
             BuiltinId::ValueData => "valueData",
             BuiltinId::ValueContains => "valueContains",
             BuiltinId::UnionValue => "unionValue",
+            BuiltinId::MultiIndexArray => "multiIndexArray",
+            BuiltinId::Policies => "policies",
+            BuiltinId::AssetCount => "assetCount",
+            BuiltinId::KeepPolicies => "keepPolicies",
+            BuiltinId::DropPolicies => "dropPolicies",
             BuiltinId::Bls12_381_G1_MultiScalarMul => "bls12_381_G1_multiScalarMul",
             BuiltinId::Bls12_381_G2_MultiScalarMul => "bls12_381_G2_multiScalarMul",
         }
@@ -1437,15 +1433,15 @@ mod tests {
     #[test]
     fn from_u8_round_trip_full_table() {
         // Every defined discriminant must round-trip through
-        // `from_u8` → `as_u8`. Anything past 87 must error rather
+        // `from_u8` → `as_u8`. Anything past 105 must error rather
         // than wrap or panic.
-        for raw in 0u8..=100 {
+        for raw in 0u8..=105 {
             let id = BuiltinId::from_u8(raw).unwrap_or_else(|e| {
                 panic!("from_u8({raw}) failed: {e}");
             });
             assert_eq!(id.as_u8(), raw, "as_u8 round-trip for raw={raw}");
         }
-        for raw in [101u8, 127] {
+        for raw in [106u8, 127] {
             let err = BuiltinId::from_u8(raw).unwrap_err();
             assert!(
                 matches!(err, UplcError::FlatDecode(_)),
@@ -1459,7 +1455,7 @@ mod tests {
         // Every variant gets a stable Haskell-style name and no two
         // names collide.
         let mut seen = std::collections::HashSet::new();
-        for raw in 0u8..=100 {
+        for raw in 0u8..=105 {
             let id = BuiltinId::from_u8(raw).expect("from_u8");
             let name = id.name();
             assert!(!name.is_empty(), "empty name for raw={raw}");
@@ -1599,23 +1595,28 @@ mod tests {
         }
     }
 
-    /// Issue #1000 (PlutusV4/Dijkstra): `is_available_in(PlutusV4, pv)` must
-    /// equal `is_available_in(PlutusV3, pv)` for EVERY builtin at EVERY pv —
-    /// oracle-verified that `IntersectMBO/plutus`'s own `PlutusLedgerLanguage`
-    /// has no `V4` constructor at all (`plutus#7342`, still open), so V4
-    /// cannot have a distinct availability table. This is a property test
-    /// over the full wire-ID range + a spread of PVs, not just spot checks —
-    /// exactly the kind of "same table, new tag" claim a single spot check
-    /// could miss a batch boundary on.
+    /// PlutusV4 exists from version 12, with every builtin, and has none
+    /// before; from there on it has the same set as every other language.
     #[test]
-    fn is_available_in_v4_mirrors_v3_exactly_for_every_builtin_and_pv() {
-        for raw in 0u8..=100 {
+    fn is_available_in_v4_has_every_builtin_from_pv12_and_none_before() {
+        for raw in 0u8..=105 {
             let id = BuiltinId::from_u8(raw).expect("from_u8");
             for pv in 0u32..=13 {
                 assert_eq!(
-                    id.is_available_in(ScriptLanguage::PlutusV3, pv),
                     id.is_available_in(ScriptLanguage::PlutusV4, pv),
-                    "builtin {:?} (raw={raw}) diverges between V3 and V4 at pv={pv}",
+                    pv >= 12,
+                    "builtin {:?} (raw={raw}) at pv={pv}",
+                    id.name()
+                );
+            }
+            for language in [
+                ScriptLanguage::PlutusV1,
+                ScriptLanguage::PlutusV2,
+                ScriptLanguage::PlutusV3,
+            ] {
+                assert!(
+                    id.is_available_in(language, 12),
+                    "{} {language:?}",
                     id.name()
                 );
             }

@@ -68,13 +68,26 @@ pub const V2_PARAM_COUNT: usize = 175;
 
 /// Number of parameters in a PlutusV2 cost model after the Plomin (PV10)
 /// `integerToByteString`/`byteStringToInteger` addition (10 more params):
-/// 185 total. Per `tagWithParamNames`'s `zip`-pad/truncate rule
-/// (oracle-confirmed 2026-07-06), this is the length [`apply_v2`] now pads
-/// short arrays up to / truncates long arrays down to (#826/#830) — a V2
+/// 185 total. A V2
 /// array shorter than this has its i2b/b2i tail padded with
 /// `maxBound::Int64`, making those builtins unaffordable rather than
 /// silently cheap.
 pub const V2_PARAM_COUNT_PLOMIN: usize = 185;
+
+/// Number of parameters in a PlutusV1 and a PlutusV2 cost model from protocol
+/// version 12 (`PlutusLedgerApi.V1.ParamName` and `V2.ParamName` of plutus
+/// 1.73.0.0): the 332 of version 11 and the 19 of [`dijkstra_tail`]. The
+/// appliers pad or cut to it at every protocol version, as plutus does.
+pub const V1_PARAM_COUNT_DIJKSTRA: usize = V1_PARAM_COUNT_VANROSSEM + DIJKSTRA_TAIL;
+/// See [`V1_PARAM_COUNT_DIJKSTRA`].
+pub const V2_PARAM_COUNT_DIJKSTRA: usize = V2_PARAM_COUNT_VANROSSEM + DIJKSTRA_TAIL;
+/// Number of parameters in a PlutusV3 cost model from protocol version 12
+/// (`PlutusLedgerApi.V3.ParamName` of plutus 1.73.0.0). PlutusV4's list
+/// (`V4.ParamName`) is the same one.
+pub const V3_PARAM_COUNT_DIJKSTRA: usize = V3_PARAM_COUNT_VANROSSEM + DIJKSTRA_TAIL;
+
+/// How many parameters the builtins of protocol version 12 have.
+const DIJKSTRA_TAIL: usize = 19;
 
 /// Number of parameters in a PlutusV1 cost model after the van Rossem
 /// (PV11) hard fork (`PlutusLedgerApi.V1.ParamName`): 332 total. Per
@@ -83,8 +96,8 @@ pub const V2_PARAM_COUNT_PLOMIN: usize = 185;
 /// :: PVn.ParamName]`, oracle-confirmed 2026-07-07 against `ParamName.hs`
 /// 1.62.0.0 and 1.65.0.0 byte-identically), PlutusV1 is NOT frozen at 166
 /// params at PV11 — it grows the same tail V2/V3 gained at Plomin (PV10)
-/// plus the shared van-Rossem batch6 tail (#860.2). [`apply_v1`] always
-/// pads/truncates to this length per [`pad_or_truncate`] (#826/#830).
+/// plus the shared van-Rossem batch6 tail (#860.2). [`apply_v1`]
+/// reads on to [`V1_PARAM_COUNT_DIJKSTRA`].
 pub const V1_PARAM_COUNT_VANROSSEM: usize = 332;
 
 /// Number of parameters in a PlutusV2 cost model after the van Rossem
@@ -92,7 +105,7 @@ pub const V1_PARAM_COUNT_VANROSSEM: usize = 332;
 /// [`V2_PARAM_COUNT_PLOMIN`] (185) by the same tail as V1/V3 — `cekConstr`,
 /// `cekCase`, the BLS12-381 block, `keccak_256`, `blake2b_224`, the bitwise
 /// batch, then the van-Rossem batch6 (#860.2, oracle-confirmed against
-/// `ParamName.hs`). [`apply_v2`] always pads/truncates to this length.
+/// `ParamName.hs`). [`apply_v2`] reads on to [`V2_PARAM_COUNT_DIJKSTRA`].
 pub const V2_PARAM_COUNT_VANROSSEM: usize = 332;
 
 /// A cost model resolved from on-chain parameters, ready to drive a CEK run.
@@ -369,15 +382,16 @@ fn verify_ed25519(cur: &mut Cursor<'_>, variant_b: bool) -> CostPair {
 }
 
 /// Apply a flat PlutusV1 cost-model array (166 entries pre-PV11; 332 from
-/// van Rossem (PV11) onward, canonical `ParamName` order) to a fresh
+/// van Rossem (PV11), 351 from Dijkstra (PV12) onward, canonical `ParamName` order) to a fresh
 /// [`AppliedCosts`]. A wrong-length input is padded with `maxBound::Int64`
 /// (too short) or truncated (too long) per [`pad_or_truncate`] — never
 /// rejected (#826). The base walk (0..=165) is identical at every protocol
-/// version; PV11 appends the [`V1_PARAM_COUNT_VANROSSEM`] tail (#860.2).
+/// version; PV11 appends the [`V1_PARAM_COUNT_VANROSSEM`] tail (#860.2) and
+/// PV12 the [`dijkstra_tail`].
 pub fn apply_v1(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApplyError> {
     let variant_b = is_variant_b(major_pv);
     let variant_d = is_variant_d(major_pv);
-    let padded = pad_or_truncate(p, V1_PARAM_COUNT_VANROSSEM);
+    let padded = pad_or_truncate(p, V1_PARAM_COUNT_DIJKSTRA);
     let p: &[i64] = padded.as_ref();
     use BuiltinId::*;
     let mut b = BuiltinCosts::DEFAULT.clone();
@@ -481,10 +495,11 @@ pub fn apply_v1(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApply
     b.set_cost_pair(ByteStringToInteger, b2i);
     bitwise_batch(&mut b, cur)?;
     van_rossem_tail(&mut b, cur)?;
+    dijkstra_tail(&mut b, cur)?;
 
     debug_assert_eq!(
-        cur.i, V1_PARAM_COUNT_VANROSSEM,
-        "V1 cost-model walk must consume exactly {V1_PARAM_COUNT_VANROSSEM} params"
+        cur.i, V1_PARAM_COUNT_DIJKSTRA,
+        "V1 cost-model walk must consume exactly {V1_PARAM_COUNT_DIJKSTRA} params"
     );
 
     Ok(AppliedCosts {
@@ -507,19 +522,19 @@ pub fn apply_v1(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApply
 ///   * `verifySchnorrSecp256k1Signature` (linear_in_y / constant) — after
 ///     `verifyEd25519Signature`.
 ///
-/// The on-chain array is padded/truncated to [`V2_PARAM_COUNT_PLOMIN`]
-/// (185) per [`pad_or_truncate`] before the walk (#826/#830): a
+/// The on-chain array is padded/truncated to [`V2_PARAM_COUNT_DIJKSTRA`]
+/// per [`pad_or_truncate`] before the walk (#826/#830): a
 /// pre-Plomin (175-length) array gets its `integerToByteString`/
 /// `byteStringToInteger` tail padded with `maxBound::Int64` (those
 /// builtins become unaffordable rather than silently cheap-DEFAULT), and
-/// a longer array is truncated to 185. This is never observable for a
+/// a longer array is truncated. This is never observable for a
 /// genuine pre-Plomin V2 script: the flat-term builtin-availability gate
 /// already rejects `integerToByteString`/`byteStringToInteger` bytecode
 /// before PV10, so the padded/truncated tail is never actually costed.
 pub fn apply_v2(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApplyError> {
     let variant_b = is_variant_b(major_pv);
     let variant_d = is_variant_d(major_pv);
-    let padded = pad_or_truncate(p, V2_PARAM_COUNT_VANROSSEM);
+    let padded = pad_or_truncate(p, V2_PARAM_COUNT_DIJKSTRA);
     let p: &[i64] = padded.as_ref();
     use BuiltinId::*;
     let mut b = BuiltinCosts::DEFAULT.clone();
@@ -636,10 +651,11 @@ pub fn apply_v2(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApply
     keccak_blake2b224_batch(&mut b, cur)?;
     bitwise_batch(&mut b, cur)?;
     van_rossem_tail(&mut b, cur)?;
+    dijkstra_tail(&mut b, cur)?;
 
     debug_assert_eq!(
-        cur.i, V2_PARAM_COUNT_VANROSSEM,
-        "V2 cost-model walk must consume exactly {V2_PARAM_COUNT_VANROSSEM} params"
+        cur.i, V2_PARAM_COUNT_DIJKSTRA,
+        "V2 cost-model walk must consume exactly {V2_PARAM_COUNT_DIJKSTRA} params"
     );
 
     Ok(AppliedCosts {
@@ -663,9 +679,9 @@ pub const V3_PARAM_COUNT_BITWISE: usize = 297;
 /// PlutusV3 cost-model parameter count after the van Rossem (PV11 /
 /// PV1.1.0) batch6 tail (`expModInteger` .. `scaleValue`, 53 more params —
 /// see [`van_rossem_tail`]). Per `tagWithParamNames`'s `zip`-pad/truncate
-/// rule, [`apply_v3`] now always pads/truncates to this length rather than
-/// conditionally skipping the tail when the on-chain array is shorter
-/// (#826/#830).
+/// rule, [`apply_v3`] always reads this tail (and the one after it, up to
+/// [`V3_PARAM_COUNT_DIJKSTRA`]) rather than conditionally skipping it when the
+/// on-chain array is shorter (#826/#830).
 pub const V3_PARAM_COUNT_VANROSSEM: usize = 350;
 
 /// V3 integer-division CPU, quadratic-in-x-and-y sub-model. Flat sub-order
@@ -884,8 +900,8 @@ fn bitwise_batch(b: &mut BuiltinCosts, cur: &mut Cursor<'_>) -> Result<(), CostM
 /// the `divideInteger`/`modInteger` CPU shape described above (#820); every
 /// other builtin's shape is PV-independent within V3.
 ///
-/// The on-chain array is padded/truncated to [`V3_PARAM_COUNT_VANROSSEM`]
-/// (350) per [`pad_or_truncate`] before the walk (#826/#830): the Plomin
+/// The on-chain array is padded/truncated to [`V3_PARAM_COUNT_DIJKSTRA`]
+/// per [`pad_or_truncate`] before the walk (#826/#830): the Plomin
 /// bitwise batch (251..=296) and the van Rossem batch6 tail (297..=349,
 /// see [`van_rossem_tail`]) are now ALWAYS applied — a pre-Plomin
 /// (251-length) array gets both tails padded with `maxBound::Int64`
@@ -895,7 +911,7 @@ fn bitwise_batch(b: &mut BuiltinCosts, cur: &mut Cursor<'_>) -> Result<(), CostM
 /// rejects those builtins' bytecode before their protocol version, so the
 /// padded tail is never actually costed.
 pub fn apply_v3(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApplyError> {
-    let padded = pad_or_truncate(p, V3_PARAM_COUNT_VANROSSEM);
+    let padded = pad_or_truncate(p, V3_PARAM_COUNT_DIJKSTRA);
     let p: &[i64] = padded.as_ref();
     // `divideInteger`/`modInteger` CPU shape gate (#820). Shares the same
     // `vanRossemPV` (11) threshold as PlutusV1/V2's variant B→D switch
@@ -1018,7 +1034,7 @@ pub fn apply_v3(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApply
 
     // [251..=296] Plomin (PV10) bitwise batch. Always walked now (#826/#830)
     // — `pad_or_truncate` already guarantees `p` is exactly
-    // `V3_PARAM_COUNT_VANROSSEM` long, so a pre-Plomin array's slice here is
+    // `V3_PARAM_COUNT_DIJKSTRA` long, so a pre-Plomin array's slice here is
     // `maxBound` padding rather than being skipped outright.
     bitwise_batch(&mut b, cur)?;
 
@@ -1030,10 +1046,11 @@ pub fn apply_v3(p: &[i64], major_pv: u32) -> Result<AppliedCosts, CostModelApply
     // [297..=349] van Rossem (PV11 / PV1.1.0) batch6 tail — always walked
     // now for the same reason as the bitwise batch above (#830).
     van_rossem_tail(&mut b, cur)?;
+    dijkstra_tail(&mut b, cur)?;
 
     debug_assert_eq!(
-        cur.i, V3_PARAM_COUNT_VANROSSEM,
-        "V3 cost-model walk must consume exactly {V3_PARAM_COUNT_VANROSSEM} params"
+        cur.i, V3_PARAM_COUNT_DIJKSTRA,
+        "V3 cost-model walk must consume exactly {V3_PARAM_COUNT_DIJKSTRA} params"
     );
 
     Ok(AppliedCosts {
@@ -1184,6 +1201,26 @@ fn van_rossem_tail(b: &mut BuiltinCosts, cur: &mut Cursor<'_>) -> Result<(), Cos
     refill_builtin(b, ScaleValue, cur)?;
 
     Ok(())
+}
+
+/// The parameters of the builtins of protocol version 12, last in the list of
+/// every language (`ParamName` of plutus 1.73.0.0, `V1`/`V2` 332..=350, `V3`
+/// and `V4` 350..=368). `assetCount` stands before `policies` here, although
+/// its tag comes after.
+fn dijkstra_tail(b: &mut BuiltinCosts, cur: &mut Cursor<'_>) -> Result<(), CostModelApplyError> {
+    use BuiltinId::*;
+    // multiIndexArray: quadratic_in_y(c0, c1, c2) / linear_in_y.
+    let cpu = CostingFun::QuadraticInY(Quadratic1 {
+        c0: cur.next(),
+        c1: cur.next(),
+        c2: cur.next(),
+    });
+    let mem = CostingFun::LinearInY(cur.linear());
+    b.set_cost_pair(MultiIndexArray, CostPair { cpu, mem });
+    refill_builtin(b, AssetCount, cur)?;
+    refill_builtin(b, Policies, cur)?;
+    refill_builtin(b, KeepPolicies, cur)?;
+    refill_builtin(b, DropPolicies, cur)
 }
 
 #[cfg(test)]
@@ -1518,7 +1555,7 @@ mod tests {
         // A far-too-short array pads, it does not error (#826).
         assert!(apply_v2(&[0i64; 10], 9).is_ok());
         // Exactly 175 succeeds; a longer (Plomin-era or beyond) array is
-        // padded/truncated to V2_PARAM_COUNT_PLOMIN (185).
+        // padded/truncated to V2_PARAM_COUNT_DIJKSTRA (351).
         assert!(apply_v2(&[0i64; 175], 9).is_ok());
         assert!(apply_v2(&[0i64; 332], 9).is_ok());
     }
@@ -1569,7 +1606,7 @@ mod tests {
         assert!(apply_v3(&[0i64; 10], 9).is_ok());
         // Exactly 251 (PV9) succeeds; 297 (PV10 bitwise) succeeds; a longer
         // (PV11, 350) array succeeds; all are padded/truncated to
-        // V3_PARAM_COUNT_VANROSSEM (350).
+        // V3_PARAM_COUNT_DIJKSTRA (369).
         assert!(apply_v3(&[0i64; 251], 9).is_ok());
         assert!(apply_v3(&[0i64; 297], 10).is_ok());
         assert!(apply_v3(&[0i64; 350], 11).is_ok());
@@ -1612,6 +1649,9 @@ mod tests {
         // divideInteger mem: subtracted_sizes(intercept=p57,min=p58,slope=p59).
         //   at (2,1): 57 + 59*max(58, 2-1).
         assert_eq!(d_above.mem, 57 + 59 * 58);
+        //   Above the minimum the difference counts, and tells it from the slope.
+        let d_far = a.builtins.cost_for(BuiltinId::DivideInteger, 100, 1, 0);
+        assert_eq!(d_far.mem, 57 + 59 * 99);
 
         // modInteger cpu quad at 114–121; mem linear_in_y(p122,p123) — NO minimum.
         let m_mod = a.builtins.cost_for(BuiltinId::ModInteger, 3, 2, 0);
@@ -1626,6 +1666,8 @@ mod tests {
         //   at (2,1): 138 + 140*max(139, 2-1).
         let quot = a.builtins.cost_for(BuiltinId::QuotientInteger, 2, 1, 0);
         assert_eq!(quot.mem, 138 + 140 * 139);
+        let quot_far = a.builtins.cost_for(BuiltinId::QuotientInteger, 201, 1, 0);
+        assert_eq!(quot_far.mem, 138 + 140 * 200);
         // remainderInteger mem: linear_in_y(p149,p150) — NO minimum.
         let rem = a.builtins.cost_for(BuiltinId::RemainderInteger, 3, 2, 0);
         assert_eq!(rem.mem, 149 + 150 * 2);

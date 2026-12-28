@@ -351,35 +351,28 @@ type PlcVersionsIntroduced = (u32, &'static [(u8, u8, u8)]);
 /// The Plutus Core program versions each ledger language gains at each
 /// protocol major version — Haskell `plcVersionsIntroducedIn`.
 ///
-/// `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node 11.2.x, the version dugite
-/// matches; the table below is unchanged from `1.70.0.0` for every protocol
-/// version up to 11),
-/// `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs` L362-382:
+/// `IntersectMBO/plutus` @ `1.73.0.0` (cardano-node 12.0.1),
+/// `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs`:
 ///
 /// ```haskell
-/// PlutusV1 -> [ (alonzoPV, [plcVersion100]), (vanRossemPV, [plcVersion110]) ]
-/// PlutusV2 -> [ (vasilPV,  [plcVersion100]), (vanRossemPV, [plcVersion110]) ]
-/// PlutusV3 -> [ (changPV,  [plcVersion100, plcVersion110]) ]
-/// PlutusV4 -> [ (dijkstraPV, [plcVersion100, plcVersion110]) ]
+/// PlutusV1 -> [ (alonzoPV, [plcVersion100]), (vanRossemPV, [plcVersion110]), (dijkstraPV, [plcVersion120]) ]
+/// PlutusV2 -> [ (vasilPV,  [plcVersion100]), (vanRossemPV, [plcVersion110]), (dijkstraPV, [plcVersion120]) ]
+/// PlutusV3 -> [ (changPV,  [plcVersion100, plcVersion110]), (dijkstraPV, [plcVersion120]) ]
+/// PlutusV4 -> [ (dijkstraPV, [plcVersion100, plcVersion110, plcVersion120]) ]
 /// ```
 ///
 /// with alonzo = 5, vasil = 7, chang = 9, vanRossem = 11, dijkstra = 12
-/// (`ProtocolVersions.hs`).
-///
-/// Not yet followed: plutus `1.71.0.0` (pre-release cardano-node 11.2.x) adds
-/// `(dijkstraPV, [plcVersion120])` to every language. The machine side of
-/// 1.2.0 that cardano-node runs, `case` on Data under `defaultCaserBuiltinFor`
-/// (`Eval.hs` L144-148), is implemented as
-/// [`crate::builtin::semantics::CaserBuiltin`]; the version stays unavailable
-/// here until dugite implements the Dijkstra protocol version (12) it belongs to.
+/// (`ProtocolVersions.hs`). What 1.2.0 adds is `case` on `Data`
+/// ([`crate::builtin::semantics::CaserBuiltin`]).
 const fn plc_versions_introduced_in(language: ScriptLanguage) -> &'static [PlcVersionsIntroduced] {
     const V100: (u8, u8, u8) = (1, 0, 0);
     const V110: (u8, u8, u8) = (1, 1, 0);
+    const V120: (u8, u8, u8) = (1, 2, 0);
     match language {
-        ScriptLanguage::PlutusV1 => &[(5, &[V100]), (11, &[V110])],
-        ScriptLanguage::PlutusV2 => &[(7, &[V100]), (11, &[V110])],
-        ScriptLanguage::PlutusV3 => &[(9, &[V100, V110])],
-        ScriptLanguage::PlutusV4 => &[(12, &[V100, V110])],
+        ScriptLanguage::PlutusV1 => &[(5, &[V100]), (11, &[V110]), (12, &[V120])],
+        ScriptLanguage::PlutusV2 => &[(7, &[V100]), (11, &[V110]), (12, &[V120])],
+        ScriptLanguage::PlutusV3 => &[(9, &[V100, V110]), (12, &[V120])],
+        ScriptLanguage::PlutusV4 => &[(12, &[V100, V110, V120])],
     }
 }
 
@@ -657,7 +650,7 @@ fn decode_term_inner(r: &mut BitReader<'_>, depth: usize) -> FlatResult<Term> {
         6 => Ok(Term::Error),
         7 => {
             let raw = r.read_bits8(BUILTIN_TAG_WIDTH)?;
-            // `from_u8` covers the full builtin table (0..=100) and rejects
+            // `from_u8` covers the full builtin table (0..=105) and rejects
             // anything above it with a typed error rather than wrapping or
             // panicking — pinned by `term::tests::from_u8_round_trip_full_table`.
             let id = BuiltinId::from_u8(raw)?;
@@ -2195,7 +2188,7 @@ mod tests {
 
     #[test]
     fn builtin_roundtrip_full_table() {
-        for raw in 0u8..=87 {
+        for raw in 0u8..=105 {
             let id = BuiltinId::from_u8(raw).expect("from_u8");
             let t = Term::Builtin(id);
             let mut w = BitWriter::new();
@@ -2547,9 +2540,8 @@ mod tests {
         }
     }
 
-    /// A 1.2.0 program whose body is the one 1.2.0 feature the machine now
-    /// implements (`case` on Data, conformance vector data-01) is still
-    /// refused on chain at every Conway protocol version, for every
+    /// A 1.2.0 program whose body is the one 1.2.0 feature (`case` on Data,
+    /// conformance vector data-01) is refused on chain at every Conway protocol version, for every
     /// language, by the program-version gate, before the CEK machine runs.
     /// Its 1.1.0 twin passes the gate where 1.1.0 is available, so the
     /// refusal is the version's, not the term's.
@@ -2585,7 +2577,7 @@ mod tests {
         }
     }
 
-    /// The whole (language, PV) table from PV5 to PV13 (plutus 1.70.0.0), written out
+    /// The whole (language, PV) table from PV5 to PV13 (plutus 1.73.0.0), written out
     /// independently of `plc_versions_introduced_in`, so a wrong entry there
     /// fails here. Candidate versions include near misses (1.0.1, 0.x, 2.0.0).
     #[test]
@@ -2605,8 +2597,9 @@ mod tests {
             if pv >= v110 {
                 out.push((1, 1, 0));
             }
-            // 1.2.0 is never available: plutus 1.70.0.0 (node 11.1.3) has no
-            // `plcVersion120` entry for any language.
+            if pv >= 12 {
+                out.push((1, 2, 0));
+            }
             out
         };
         let candidates = [

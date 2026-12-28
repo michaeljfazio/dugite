@@ -647,6 +647,39 @@ fn builtin_unavailable_at_pv_is_malformed_and_available_at_pv_is_accepted() {
     );
 }
 
+/// The builtins of protocol version 12 (plutus 1.73.0.0, `Versions.hs`
+/// `batch7`) are malformed at 11 and well-formed at 12 in every language, on an
+/// output and in auxiliary data, where nothing runs. Program version 1.2.0 is
+/// not looked at here at either version.
+#[test]
+fn the_builtins_of_version_12_are_well_formed_from_version_12() {
+    let mut cases = Vec::new();
+    for tag in 101..=105 {
+        let id = BuiltinId::from_u8(tag).expect("builtin");
+        let script = cbor_of((1, 0, 0), validator(mentions_builtin(id)));
+        for (lang, pv) in [(1, 11), (2, 11), (3, 11), (1, 12), (2, 12), (3, 12)] {
+            cases.push(Case {
+                name: Box::leak(format!("V{lang} {} at PV{pv}", id.name()).into_boxed_str()),
+                lang,
+                pv,
+                script: script.clone(),
+                well_formed: pv >= 12,
+            });
+        }
+    }
+    let version_1_2_0 = cbor_of((1, 2, 0), validator(constr_with_fields(0)));
+    for (lang, pv) in [(1, 11), (2, 11), (3, 11), (1, 12), (2, 12), (3, 12)] {
+        cases.push(Case {
+            name: Box::leak(format!("V{lang} program 1.2.0 at PV{pv}").into_boxed_str()),
+            lang,
+            pv,
+            script: version_1_2_0.clone(),
+            well_formed: true,
+        });
+    }
+    run_cases(cases, 700);
+}
+
 /// `mbHeader`: from PV11 a constant whose type tree exceeds 32 is refused;
 /// before PV11 it is unbounded. `mbConstr`: from PV11 a `constr` with more than
 /// 1024 fields is refused.

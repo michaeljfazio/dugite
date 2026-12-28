@@ -393,7 +393,7 @@ pub(crate) fn eval_resolved_redeemer(
     // never applied. `?` converts `UplcError::FreeVariable` into
     // `PhaseTwoError::ScriptEvaluationFailed`, which
     // `is_script_evaluation_failure()` already classifies correctly.
-    crate::scope_check::check_scope(&applied_term)?;
+    crate::scope_check::check_scope(&applied_term, major_pv)?;
 
     // Debug aid (like DUGITE_DUMP_CTX above): dump the fully-applied
     // program as flat so it can be replayed through the reference CEK
@@ -781,7 +781,7 @@ fn prepare_decoded_program(
         major_pv,
     )
     .map_err(ProgramEvalError::Decode)?;
-    crate::scope_check::check_scope(&program.term).map_err(ProgramEvalError::Scope)?;
+    crate::scope_check::check_scope(&program.term, major_pv).map_err(ProgramEvalError::Scope)?;
     Ok(PreparedScript {
         program,
         language,
@@ -1286,7 +1286,7 @@ fn decode_script_bytes_uncached(
 ///
 /// The ledger-language-introduced-in gate (`ledgerLanguageIntroducedIn ll <=
 /// pv`) is NOT applied here; it is the caller's: V1 from PV5, V2 from PV7, V3 from PV9 and V4 from
-/// PV12. The V4 builtin table mirrors V3's, as Haskell decodes V4 with `PV3.deserialiseScript`.
+/// PV12.
 ///
 /// The decoded program is memoised in [`SCRIPT_DECODE_CACHE`], so the phase-2
 /// evaluation of the same script does not decode it again, unless its constants

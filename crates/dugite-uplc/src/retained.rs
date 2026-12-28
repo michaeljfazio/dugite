@@ -247,6 +247,8 @@ pub fn retained_bytes(root: &Term) -> DecodeWeight {
                     w.constant_bytes += ord_map_bytes::<ByteString, Tokens>(m.len());
                     // The counts of tokens a policy has: at most one each.
                     w.constant_bytes += ord_map_bytes::<usize, usize>(m.len());
+                    // The policies with a negative amount.
+                    w.constant_bytes += ord_map_bytes::<ByteString, usize>(m.len());
                     for (policy, tokens) in m.iter() {
                         w.constant_bytes += byte_string_bytes(policy, &mut first)
                             + ord_map_bytes::<ByteString, i128>(tokens.len());

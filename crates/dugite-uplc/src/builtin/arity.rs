@@ -111,6 +111,12 @@ pub const fn arity_of(id: BuiltinId) -> (u8, u8) {
         ValueContains => (0, 2), // Value -> Value -> Bool
         UnionValue => (0, 2), // Value -> Value -> Value
 
+        // Protocol version 12.
+        MultiIndexArray => (1, 2), // array T -> list Integer -> list T
+        Policies => (0, 1),        // Value -> list ByteString
+        AssetCount => (0, 1),      // Value -> Integer
+        KeepPolicies | DropPolicies => (0, 2), // list ByteString -> Value -> Value
+
         // PV1.1.0 BLS multi-scalar multiplication.
         Bls12_381_G1_MultiScalarMul => (0, 2), // list Integer -> list G1 -> G1
         Bls12_381_G2_MultiScalarMul => (0, 2), // list Integer -> list G2 -> G2
@@ -123,7 +129,7 @@ mod tests {
 
     #[test]
     fn arity_total_for_every_builtin() {
-        for raw in 0u8..=100 {
+        for raw in 0u8..=105 {
             let id = BuiltinId::from_u8(raw).unwrap();
             let (forces, args) = arity_of(id);
             assert!(
