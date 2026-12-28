@@ -81,7 +81,7 @@ static ALLOC: Counting = Counting;
 
 const MIB: usize = 1024 * 1024;
 
-/// What one cache class may hold on one thread
+/// What the cache may hold on one thread, whichever class the scripts are in
 /// (`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES` in `dugite-uplc`).
 const CLASS_BUDGET: usize = 64 * MIB;
 

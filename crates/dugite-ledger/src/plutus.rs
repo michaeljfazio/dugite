@@ -426,7 +426,8 @@ pub struct Phase2Outcome {
 ///
 /// The script-decode cache inside `dugite_uplc` is `thread_local` — each rayon
 /// worker thread keeps its own cache, which is still correct (byte-exact identical
-/// results, slightly less cache reuse across txs). This is the same semantics as
+/// results, slightly less cache reuse across txs). What all of them hold together
+/// is bounded there. This is the same semantics as
 /// the existing sequential path.
 ///
 /// The returned `Vec<Phase2Outcome>` is sorted by `tx_idx` so that error

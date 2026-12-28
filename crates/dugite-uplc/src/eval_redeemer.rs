@@ -43,6 +43,7 @@ use dugite_primitives::transaction::{
     Transaction, TransactionInput as PrimTxIn, TransactionOutput as PrimTxOut,
 };
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The outcome of evaluating a single redeemer's script.
 ///
@@ -822,76 +823,257 @@ fn resolve_applied_costs(
 // is no weak-hash collision risk. `Rc<Term>`-based `Program` is not `Send`,
 // hence a `thread_local` cache (each apply/rayon thread keeps its own).
 thread_local! {
-    /// Index 0: decoded with no constant-type bound (protocol versions below
-    /// 11); index 1: decoded with `mbHeader = 32` (PV >= 11), which refuses
-    /// some scripts the first accepts, so the two never share an entry.
-    static SCRIPT_DECODE_CACHE: std::cell::RefCell<[DecodeCache; 2]> =
-        std::cell::RefCell::new([DecodeCache::default(), DecodeCache::default()]);
+    static SCRIPT_DECODE_CACHE: std::cell::RefCell<ThreadCache> =
+        std::cell::RefCell::new(ThreadCache::new(&SCRIPT_DECODE_CACHES));
 }
 
-/// One class of [`SCRIPT_DECODE_CACHE`]: the decoded programs, and the heap
-/// bytes they hold (everything [`crate::retained::program_retained_bytes`]
-/// finds in them, the script bytes that key them, and their map slots).
+/// What all [`ThreadCache`]s of the process hold. A lookup does not touch it.
+static SCRIPT_DECODE_CACHES: AllCaches = AllCaches {
+    held: AtomicUsize::new(0),
+    threads: AtomicUsize::new(0),
+};
+
+/// Only read-modify-write operations change the counts and they guard no other
+/// memory, so `Relaxed` is enough: those of one count have one total order.
+struct AllCaches {
+    /// The sum of [`ThreadCache::room`] over all threads.
+    held: AtomicUsize,
+    /// The number of caches. It decides who gives up room past the budget; the
+    /// bound does not depend on it.
+    threads: AtomicUsize,
+}
+
+/// A decoded program, the bytes it is weighed at (see [`ThreadCache::insert`]),
+/// and the value of [`ThreadCache::inserts`] when it was last looked up.
+type CacheEntry = (Program, usize, std::cell::Cell<u64>);
+
+/// One class of a [`ThreadCache`]: the decoded programs, and the heap bytes
+/// they hold (everything [`crate::retained::program_retained_bytes`] finds in
+/// them, the script bytes that key them, and their map slots).
 #[derive(Default)]
 struct DecodeCache {
-    /// Each program with the bytes it is weighed at (see [`DecodeCache::insert`]).
-    programs: std::collections::HashMap<Vec<u8>, (Program, usize)>,
+    programs: std::collections::HashMap<Vec<u8>, CacheEntry>,
     /// The sum of the weights in `programs`.
     decoded_bytes: usize,
 }
 
-impl DecodeCache {
-    /// Keep `program`, weighed at `weight` bytes. If that would take the class
-    /// past [`SCRIPT_DECODE_CACHE_CAP`] entries or
-    /// [`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES`], first drop entries until it
-    /// is an eighth below both bounds.
+/// The decoded programs one thread keeps.
+///
+/// # The bound over all threads
+///
+/// With `N` threads that keep decoded scripts, [`AllCaches::held`] is never above
+///
+/// ```text
+/// SCRIPT_DECODE_CACHES_BUDGET + N * SCRIPT_DECODE_CACHE_SHARE
+/// ```
+///
+/// 256 MiB + `N` * 6 MiB: 334 MiB for 13 threads, 442 for 31, 454 for 33, 682
+/// for 71. No race exceeds it. A thread raises the count either by a
+/// compare-and-swap that leaves it within the budget, or so that the thread's
+/// own part is then no more than its share. So since the count was last within
+/// the budget, a thread whose part is larger than it was then has at most its
+/// share, and there are `N` of them.
+///
+/// The count is of the bytes asked of the allocator. Not in it:
+/// - what the allocator rounds up: measured at up to 11%, so 371, 491, 504 and
+///   757 MiB for the thread counts above;
+/// - the unused slots of the maps, at most 8,192 slots in each class of a thread
+///   (under 2 MiB), and that only after it has held over 3,584 scripts;
+/// - the programs in use outside the cache: one just decoded that is not counted
+///   yet or is not kept, and one that was dropped while an evaluation uses it.
+struct ThreadCache {
+    /// Index 0: decoded with no constant-type bound (protocol versions below
+    /// 11); index 1: decoded with `mbHeader = 32` (PV >= 11), which refuses
+    /// some scripts the first accepts, so the two never share an entry.
+    classes: [DecodeCache; 2],
+    /// This cache's part of the count. It is what the entries weigh, and past
+    /// the budget also what is left of dropped entries that were heavier than
+    /// needed: the next scripts take that up before anything else is dropped.
+    room: usize,
+    /// The number of inserts so far, the clock for what was looked up last. As
+    /// lookups do not advance it, a script looked up again and again is written
+    /// to once per insert, not once per lookup.
+    inserts: u64,
+    /// The counts this cache is part of: [`SCRIPT_DECODE_CACHES`], but for tests
+    /// that need their own.
+    all: &'static AllCaches,
+}
+
+impl ThreadCache {
+    fn new(all: &'static AllCaches) -> Self {
+        all.threads.fetch_add(1, Relaxed);
+        Self {
+            classes: Default::default(),
+            room: 0,
+            inserts: 0,
+            all,
+        }
+    }
+
+    fn get(&self, class: usize, bytes: &[u8]) -> Option<Program> {
+        let (program, _, last_used) = self.classes[class].programs.get(bytes)?;
+        if last_used.get() != self.inserts {
+            last_used.set(self.inserts);
+        }
+        Some(program.clone())
+    }
+
+    /// The weight of all entries, of both classes.
+    fn held(&self) -> usize {
+        self.classes.iter().map(|c| c.decoded_bytes).sum()
+    }
+
+    /// Keep `program`, weighed at `weight` bytes, and drop entries where a
+    /// limit asks for it:
     ///
-    /// Which entries are dropped is the map's iteration order, so arbitrary.
-    /// Dropping only some of them, rather than clearing the class, matters for
-    /// a working set larger than the class: then the scripts cycle, and after
-    /// a clear every one of them misses again. Measured with 200 distinct real
-    /// validators cycled five times, clearing gave 0.5% hits and dropping an
-    /// eighth gives about 66% (80% is the most five rounds allow).
+    /// - The thread holds at most [`SCRIPT_DECODE_CACHE_CAP`] entries and
+    ///   [`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES`], both classes together.
+    ///   At one of these it drops entries until it is an eighth below.
+    /// - Where the entry does not fit in what is left of
+    ///   [`SCRIPT_DECODE_CACHES_BUDGET`], a thread that has more than an even
+    ///   part of the budget goes down by the entry's weight. One that has less
+    ///   keeps what it has, and can come up to [`SCRIPT_DECODE_CACHE_SHARE`].
+    ///   The thread drops what no longer fits in that with the new entry.
     ///
-    /// An entry heavier than the whole class budget is not kept at all, so the
+    /// So while the budget is used up, the threads with the most give up as much
+    /// as they decode anew, a little for a small script, and the others can take
+    /// that up. Past the budget some thread has more than an even part, so the
+    /// count can always come back. If every thread gave up room, the smallest
+    /// caches would, for they decode the most, and they would stay small. A busy
+    /// thread has its share however much idle threads hold.
+    ///
+    /// The entries looked up longest ago go first, so that the popular scripts
+    /// stay. The map's own order would not do: it stays the same, so the same
+    /// scripts would go each time, popular or not. Dropping only some entries,
+    /// rather than clearing the cache, matters for a working set larger than the
+    /// cache: then the scripts cycle, and after a clear every one of them misses
+    /// again.
+    ///
+    /// The first new script at PV >= 11 drops all entries of the class below
+    /// it. After the hard fork nothing looks them up, and a thread that stays
+    /// under its limits would otherwise keep them for good. (A rollback over
+    /// the fork decodes them again.)
+    ///
+    /// An entry heavier than the room the thread has is not kept at all, so the
     /// bound holds whatever the largest script a transaction can carry.
-    fn insert(&mut self, bytes: &[u8], program: Program, weight: usize) {
+    ///
+    /// `bytes` are not in the cache: the caller has just looked.
+    fn insert(&mut self, class: usize, bytes: &[u8], program: Program, weight: usize) {
+        debug_assert!(!self.classes[class].programs.contains_key(bytes));
+        self.inserts += 1;
+        if class == 1 {
+            let old = std::mem::take(&mut self.classes[0]);
+            let old_bytes = old.decoded_bytes;
+            drop(old);
+            self.all.held.fetch_sub(old_bytes, Relaxed);
+            self.room -= old_bytes;
+        }
         if weight > SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES {
             return;
         }
-        if self.programs.len() >= SCRIPT_DECODE_CACHE_CAP
-            || self.decoded_bytes.saturating_add(weight) > SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES
+        let len = self.classes.iter().map(|c| c.programs.len()).sum::<usize>();
+        if len >= SCRIPT_DECODE_CACHE_CAP
+            || self.held() + weight > SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES
         {
-            let max_len = SCRIPT_DECODE_CACHE_CAP - SCRIPT_DECODE_CACHE_CAP / 8;
-            let max_bytes = (SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES
-                - SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES / 8)
-                .saturating_sub(weight);
-            let mut len = self.programs.len();
-            let mut held = self.decoded_bytes;
-            self.programs.retain(|_, (_, w)| {
-                if len > max_len || held > max_bytes {
-                    len -= 1;
-                    held -= *w;
-                    false
-                } else {
-                    true
-                }
-            });
-            self.decoded_bytes = held;
+            self.drop_entries(
+                SCRIPT_DECODE_CACHE_CAP - SCRIPT_DECODE_CACHE_CAP / 8,
+                (SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES - SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES / 8)
+                    .saturating_sub(weight),
+            );
         }
-        self.decoded_bytes += weight;
-        self.programs.insert(bytes.to_vec(), (program, weight));
+        // The count changes in one step, from the old room to the new one, so
+        // that no other thread takes what was dropped in between.
+        let (old_room, needed) = (self.room, self.held() + weight);
+        let within_budget = |all: usize| {
+            Some(all - old_room + needed).filter(|&sum| sum <= SCRIPT_DECODE_CACHES_BUDGET)
+        };
+        if self
+            .all
+            .held
+            .fetch_update(Relaxed, Relaxed, within_budget)
+            .is_ok()
+        {
+            self.room = needed;
+        } else {
+            let even_part = SCRIPT_DECODE_CACHES_BUDGET / self.all.threads.load(Relaxed).max(1);
+            let kept = if old_room > even_part {
+                old_room.saturating_sub(weight)
+            } else {
+                old_room
+            };
+            let room = kept.max(needed.min(SCRIPT_DECODE_CACHE_SHARE));
+            if weight > room {
+                return;
+            }
+            self.drop_entries(usize::MAX, room - weight);
+            if room > old_room {
+                self.all.held.fetch_add(room - old_room, Relaxed);
+            } else {
+                self.all.held.fetch_sub(old_room - room, Relaxed);
+            }
+            self.room = room;
+        }
+        let class = &mut self.classes[class];
+        class.decoded_bytes += weight;
+        class
+            .programs
+            .insert(bytes.to_vec(), (program, weight, self.inserts.into()));
+    }
+
+    /// Drop entries, those of the class below PV 11 first and in each class those
+    /// looked up longest ago, until at most `max_len` entries and `max_bytes` are
+    /// left.
+    fn drop_entries(&mut self, max_len: usize, max_bytes: usize) {
+        use std::cmp::Reverse;
+        let mut len = self.classes.iter().map(|c| c.programs.len()).sum::<usize>();
+        let mut held = self.held();
+        for class in &mut self.classes {
+            if len <= max_len && held <= max_bytes {
+                return;
+            }
+            // A heap, not a sort: past the budget this runs for each new script,
+            // mostly to drop a few of many.
+            let entries: Vec<_> = class.programs.iter().collect();
+            let mut oldest: std::collections::BinaryHeap<_> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, (_, (_, _, last_used)))| Reverse((last_used.get(), i)))
+                .collect();
+            let mut keys = Vec::new();
+            while len > max_len || held > max_bytes {
+                let Some(Reverse((_, i))) = oldest.pop() else {
+                    break;
+                };
+                let (key, (_, weight, _)) = entries[i];
+                len -= 1;
+                held -= weight;
+                keys.push(key.clone());
+            }
+            for key in keys {
+                if let Some((_, weight, _)) = class.programs.remove(&key) {
+                    class.decoded_bytes -= weight;
+                }
+            }
+        }
+    }
+}
+
+/// A thread that ends frees its cache, and then takes it off the count.
+impl Drop for ThreadCache {
+    fn drop(&mut self) {
+        self.classes = Default::default();
+        self.all.held.fetch_sub(self.room, Relaxed);
+        self.all.threads.fetch_sub(1, Relaxed);
     }
 }
 
 /// Bound on distinct cached scripts per thread (popular mainnet validators
 /// number in the hundreds; the cap is a memory backstop, not a working-set
-/// limit). On overflow some entries are dropped (see [`DecodeCache::insert`]).
+/// limit). On overflow some entries are dropped (see [`ThreadCache::insert`]).
 const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 
 /// A decode whose constants hold more than this many heap bytes (as
-/// [`crate::retained::retained_bytes`] measures them) is not kept. The bound applies to one script, in one cache class
-/// (PV < 11 or PV >= 11), on one thread: the cache is per thread.
+/// [`crate::retained::retained_bytes`] measures them) is not kept.
 ///
 /// Before PV11 plutus bounds neither the size of a constant's type nor how
 /// deeply its values nest, so a few KiB of script can decode to hundreds of
@@ -906,13 +1088,13 @@ const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 /// script is simply decoded again where it is next needed.
 const SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES: usize = 1024 * 1024;
 
-/// Bound on the heap bytes one class of the cache holds, per thread: all that
-/// every entry's decoded program holds, measured by walking it
+/// Bound on the heap bytes one thread's cache holds, both classes together: all
+/// that every entry's decoded program holds, measured by walking it
 /// ([`crate::retained::program_retained_bytes`]: term nodes, constants, types,
 /// `data` trees, integer digits, vector capacities), plus its key bytes and map
-/// slot (every thread has its own cache, so the process-wide total is this times
-/// the classes times the threads). On overflow some entries are dropped, as
-/// when the count cap is reached (see [`DecodeCache::insert`]).
+/// slot. On overflow some entries are dropped, as when the count cap is reached
+/// (see [`ThreadCache::insert`]). What all threads hold together has a bound of
+/// its own, see [`ThreadCache`].
 ///
 /// Term nodes are counted here but not in the per-entry bound
 /// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`]. A term node costs a fixed
@@ -923,11 +1105,21 @@ const SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES: usize = 1024 * 1024;
 /// keep, and an entry heavier than the whole budget is not kept at all.
 ///
 /// The size: 64 MiB holds about 170 real validators of the fixtures' sizes.
-/// The bound is per thread and every thread that validates has its own cache
-/// (the tokio workers that admit transactions, the block-apply thread, the
-/// phase-2 pools), so the process can hold this many times over; doubling it
-/// doubles that worst case.
 const SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the caches of all threads may hold together before a thread that wants
+/// to keep one more script has to drop some of its own, unless it holds less
+/// than [`SCRIPT_DECODE_CACHE_SHARE`]. Enough for four full caches; many
+/// threads (the tokio workers that admit transactions, the block-apply thread,
+/// the phase-2 pools) decode the same popular scripts, each for itself.
+const SCRIPT_DECODE_CACHES_BUDGET: usize = 256 * 1024 * 1024;
+
+/// What each thread may hold however much the others do: about 16 real
+/// validators of the fixtures' sizes, and more than the heaviest entry a 16 KiB
+/// transaction can make (a term node is at least four bits of script and at
+/// most about 160 bytes of heap, so about 5 MiB). The part of the bound that
+/// grows with the number of threads, see [`ThreadCache`].
+const SCRIPT_DECODE_CACHE_SHARE: usize = 6 * 1024 * 1024;
 
 /// Decode the script bytes the wire / reference-input provides.
 ///
@@ -953,13 +1145,10 @@ const SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// performance optimisation that does not change the decoded program. A decode
 /// whose constants hold more than
 /// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`] is returned but not kept,
-/// and each class of the cache holds at most
-/// [`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES`] of decoded programs in total.
+/// and the caches of all threads together are bounded (see [`ThreadCache`]).
 fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
     let class = usize::from(major_pv >= crate::flat::term::VAN_ROSSEM_PV);
-    if let Some(prog) =
-        SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.get(bytes).map(|e| e.0.clone()))
-    {
+    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow().get(class, bytes)) {
         return Ok(prog);
     }
     let (prog, weight) = decode_script_bytes_uncached(bytes, major_pv)?;
@@ -970,8 +1159,11 @@ fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoE
     let entry_bytes = weight
         .total()
         .saturating_add(bytes.len())
-        .saturating_add(std::mem::size_of::<(Vec<u8>, (Program, usize))>());
-    SCRIPT_DECODE_CACHE.with(|c| c.borrow_mut()[class].insert(bytes, prog.clone(), entry_bytes));
+        .saturating_add(std::mem::size_of::<(Vec<u8>, CacheEntry)>());
+    SCRIPT_DECODE_CACHE.with(|c| {
+        c.borrow_mut()
+            .insert(class, bytes, prog.clone(), entry_bytes)
+    });
     Ok(prog)
 }
 
@@ -1357,13 +1549,13 @@ mod tests {
 
     fn decode_cache_class(class: usize) -> (usize, usize) {
         SCRIPT_DECODE_CACHE.with(|c| {
-            let c = c.borrow();
-            (c[class].programs.len(), c[class].decoded_bytes)
+            let c = &c.borrow().classes[class];
+            (c.programs.len(), c.decoded_bytes)
         })
     }
 
     fn is_cached(class: usize, bytes: &[u8]) -> bool {
-        SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.contains_key(bytes))
+        SCRIPT_DECODE_CACHE.with(|c| c.borrow().classes[class].programs.contains_key(bytes))
     }
 
     /// An ordinary script (constants of a few bytes) is kept, so the next
@@ -1630,10 +1822,12 @@ mod tests {
         assert!(held >= weight.total() + bytes.len(), "{held} held");
     }
 
-    /// Distinct term-only scripts cannot add up past the class budget, in
+    /// Distinct term-only scripts cannot add up past the thread's budget, in
     /// either class.
     #[test]
     fn decode_cache_bounds_the_term_nodes_it_holds() {
+        // Tests that run at the same time may use up the process's budget.
+        decode_on_own_count(own_count());
         for (class, pv) in [(0usize, 10u32), (1, 11)] {
             for i in 0..80 {
                 let bytes = term_only_script(15_700 + i);
@@ -1651,25 +1845,478 @@ mod tests {
             // An overflow drops some entries, not all, and the running total is
             // the sum of what is held.
             assert!(len > 10, "PV{pv}: the class was not emptied, {len} held");
-            let sum: usize = SCRIPT_DECODE_CACHE
-                .with(|c| c.borrow()[class].programs.values().map(|e| e.1).sum());
+            let sum: usize = SCRIPT_DECODE_CACHE.with(|c| {
+                c.borrow().classes[class]
+                    .programs
+                    .values()
+                    .map(|e| e.1)
+                    .sum()
+            });
             assert_eq!(held, sum, "PV{pv}");
         }
     }
 
-    /// An entry heavier than the class budget is refused outright, and leaves
+    /// An entry heavier than the thread's budget is refused outright, and leaves
     /// what the class already holds alone.
     #[test]
     fn decode_cache_refuses_an_entry_heavier_than_the_class_budget() {
         let small = term_only_script(3);
         let program = Program::from_cbor(&small).expect("decodes");
-        let mut cache = DecodeCache::default();
-        cache.insert(&small, program.clone(), 1_000);
-        cache.insert(b"heavy", program, SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES + 1);
+        let mut cache = ThreadCache::new(own_count());
+        cache.insert(0, &small, program.clone(), 1_000);
+        cache.insert(
+            0,
+            b"heavy",
+            program,
+            SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES + 1,
+        );
+        let cache = &cache.classes[0];
         assert_eq!(cache.programs.len(), 1);
         assert!(cache.programs.contains_key(&small));
         assert!(!cache.programs.contains_key(b"heavy".as_slice()));
         assert_eq!(cache.decoded_bytes, 1_000);
+    }
+
+    /// A count for one test's caches, apart from the process's.
+    fn own_count() -> &'static AllCaches {
+        Box::leak(Box::new(AllCaches {
+            held: AtomicUsize::new(0),
+            threads: AtomicUsize::new(0),
+        }))
+    }
+
+    /// Give this thread an empty decode cache that is part of `all` only.
+    fn decode_on_own_count(all: &'static AllCaches) {
+        SCRIPT_DECODE_CACHE.with(|c| *c.borrow_mut() = ThreadCache::new(all));
+    }
+
+    fn any_program() -> Program {
+        Program::from_cbor(&term_only_script(3)).expect("decodes")
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// What `n` threads may hold together (see [`ThreadCache`]).
+    fn bound(n: usize) -> usize {
+        256 * MIB + n * 6 * MIB
+    }
+
+    /// Insert distinct scripts of `weight` until `cache` holds `bytes`, or for
+    /// 1,000 scripts. (No panic: some callers have threads waiting for them.)
+    fn fill(cache: &mut ThreadCache, class: usize, tag: u8, weight: usize, bytes: usize) {
+        for i in 0u32..1_000 {
+            if cache.held() >= bytes {
+                return;
+            }
+            let mut key = vec![tag];
+            key.extend(i.to_be_bytes());
+            cache.insert(class, &key, any_program(), weight);
+        }
+    }
+
+    /// Many threads, each with more distinct scripts than fit, never hold more
+    /// than the bound together, read after every insert; and the count is back
+    /// at zero when they have ended.
+    #[test]
+    fn the_caches_of_all_threads_stay_within_one_bound() {
+        for n in [13usize, 31, 33, 71] {
+            let all = own_count();
+            let highest = AtomicUsize::new(0);
+            let highest_of_one = AtomicUsize::new(0);
+            let not_kept = AtomicUsize::new(0);
+            let barrier = std::sync::Barrier::new(n);
+            std::thread::scope(|s| {
+                for t in 0..n {
+                    let (highest, highest_of_one) = (&highest, &highest_of_one);
+                    let (not_kept, barrier) = (&not_kept, &barrier);
+                    // Nothing in here panics: the others would wait for ever.
+                    s.spawn(move || {
+                        let program = any_program();
+                        let mut cache = ThreadCache::new(all);
+                        barrier.wait();
+                        for i in 0..600usize {
+                            // 0.25 to 3.75 MiB, over 1 GiB for each thread.
+                            let weight = (1 + (i * 7 + t) % 15) * MIB / 4;
+                            cache.insert(1, &i.to_be_bytes(), program.clone(), weight);
+                            highest.fetch_max(all.held.load(Relaxed), Relaxed);
+                            highest_of_one.fetch_max(cache.held(), Relaxed);
+                            if cache.get(1, &i.to_be_bytes()).is_none() {
+                                not_kept.fetch_add(1, Relaxed);
+                            }
+                        }
+                        // All caches are alive here.
+                        barrier.wait();
+                    });
+                }
+            });
+            let highest = highest.load(Relaxed);
+            assert!(highest <= bound(n), "{n} threads held {highest} bytes");
+            assert!(
+                highest > 200 * MIB,
+                "{n} threads used the budget: {highest} bytes"
+            );
+            assert!(highest_of_one.load(Relaxed) <= SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES);
+            assert_eq!(not_kept.load(Relaxed), 0, "{n} threads: just decoded");
+            assert_eq!(all.held.load(Relaxed), 0, "{n} threads have ended");
+        }
+    }
+
+    /// The bound's worst case, step by step: idle threads use up the budget, then
+    /// every other thread takes its share, and no more.
+    #[test]
+    fn past_the_budget_a_thread_gets_its_share_and_no_more() {
+        let all = own_count();
+        let mut idle: Vec<_> = (0..4).map(|_| ThreadCache::new(all)).collect();
+        for cache in &mut idle {
+            fill(cache, 1, 0, MIB, 64 * MIB);
+        }
+        assert_eq!(all.held.load(Relaxed), 256 * MIB);
+        let mut busy: Vec<_> = (0..27).map(|_| ThreadCache::new(all)).collect();
+        for cache in &mut busy {
+            fill(cache, 1, 1, MIB, 6 * MIB);
+            assert_eq!(cache.held(), 6 * MIB);
+            cache.insert(1, b"one more", any_program(), MIB);
+            assert!(cache.held() <= 6 * MIB, "{} bytes", cache.held());
+            assert!(cache.get(1, b"one more").is_some());
+            // Heavier than the share: used, not kept.
+            cache.insert(1, b"heavy", any_program(), 6 * MIB + 1);
+            assert!(cache.get(1, b"heavy").is_none());
+        }
+        assert!(all.held.load(Relaxed) <= bound(31));
+    }
+
+    /// Past the budget by the shares of 27 threads: four caches of 64 MiB, and
+    /// the others.
+    fn past_the_budget(all: &'static AllCaches) -> (Vec<ThreadCache>, Vec<ThreadCache>) {
+        let mut large: Vec<_> = (0..4).map(|_| ThreadCache::new(all)).collect();
+        for cache in &mut large {
+            fill(cache, 1, 0, MIB, 64 * MIB);
+        }
+        let mut others: Vec<_> = (0..27).map(|_| ThreadCache::new(all)).collect();
+        for cache in &mut others {
+            fill(cache, 1, 1, MIB, 6 * MIB);
+        }
+        assert_eq!(all.held.load(Relaxed), 418 * MIB);
+        (large, others)
+    }
+
+    /// With the budget used up, many small scripts take little from a large
+    /// cache, although it holds only entries far heavier than they are.
+    #[test]
+    fn past_the_budget_small_scripts_take_little_from_a_large_cache() {
+        let all = own_count();
+        let (mut large, _others) = past_the_budget(all);
+        let cache = &mut large[0];
+        // At the thread's own limit an eighth goes, once.
+        cache.insert(1, b"first", any_program(), 1024);
+        assert!(cache.held() > 55 * MIB, "{} bytes", cache.held());
+        // Use up what is left of that, so that the next have to make room.
+        for i in 0u8..10 {
+            if cache.room - cache.held() < MIB {
+                break;
+            }
+            cache.insert(1, &[2, i], any_program(), MIB);
+        }
+        let heavy = |c: &ThreadCache| {
+            c.classes[1]
+                .programs
+                .values()
+                .filter(|e| e.1 == MIB)
+                .count()
+        };
+        let before = heavy(cache);
+        assert!(before >= 50, "{before}");
+        // 2 MiB of them: that much is kept, and that much is given up.
+        fill_n(cache, 3, 1024, 2048);
+        let gone = before - heavy(cache);
+        assert!((1..=5).contains(&gone), "{gone} of {before} are gone");
+        assert!(all.held.load(Relaxed) <= 418 * MIB);
+    }
+
+    /// Insert `n` distinct scripts of `weight`.
+    fn fill_n(cache: &mut ThreadCache, tag: u8, weight: usize, n: u32) {
+        for i in 0..n {
+            let mut key = vec![tag];
+            key.extend(i.to_be_bytes());
+            cache.insert(1, &key, any_program(), weight);
+        }
+    }
+
+    /// Past the budget, caches with more than an even part give up as much as they
+    /// decode anew: together until the count is within the budget, and one alone
+    /// down to the even part (256 MiB / 31, so 8 whole MiB) and no further.
+    #[test]
+    fn past_the_budget_a_cache_gives_up_what_it_decodes_anew() {
+        let all = own_count();
+        let (mut large, _others) = past_the_budget(all);
+        let mut inserts = 0u32;
+        while all.held.load(Relaxed) > 256 * MIB && inserts < 1_000 {
+            let cache = &mut large[inserts as usize % 4];
+            cache.insert(1, &inserts.to_be_bytes(), any_program(), MIB);
+            inserts += 1;
+        }
+        assert_eq!(inserts, 418 - 256, "one MiB for each");
+        for cache in &large {
+            let held = cache.held() / MIB;
+            assert!((22..=24).contains(&held), "{held} MiB");
+        }
+
+        let all = own_count();
+        let (mut large, _others) = past_the_budget(all);
+        for i in 0..200usize {
+            large[0].insert(1, &i.to_be_bytes(), any_program(), MIB);
+            assert_eq!(large[0].room, 8.max(63usize.saturating_sub(i)) * MIB);
+        }
+        assert_eq!(large[0].held(), 8 * MIB);
+        assert_eq!(all.held.load(Relaxed), (418 - 64 + 8) * MIB);
+    }
+
+    /// Past the budget a cache with less than an even part keeps its room however
+    /// much it decodes, and takes up what one with more gives up, so that caches
+    /// that are used alike come to hold about the same.
+    #[test]
+    fn past_the_budget_a_small_cache_grows_at_the_expense_of_a_large_one() {
+        let all = own_count();
+        let mut caches: Vec<_> = (0..8).map(|_| ThreadCache::new(all)).collect();
+        for (cache, mib) in caches.iter_mut().zip([64, 64, 64, 40, 6, 6, 6, 6]) {
+            fill(cache, 1, 0, MIB, mib * MIB);
+        }
+        assert_eq!(all.held.load(Relaxed), 256 * MIB);
+        // Only the small ones decode: nobody gives up anything.
+        for cache in &mut caches[4..] {
+            fill_n(cache, 1, MIB, 50);
+            assert_eq!(cache.held(), 6 * MIB);
+        }
+        for i in 0..200u32 {
+            for cache in &mut caches {
+                cache.insert(1, &i.to_be_bytes(), any_program(), MIB);
+            }
+            assert!(all.held.load(Relaxed) <= 256 * MIB);
+        }
+        for cache in &caches {
+            let held = cache.held() / MIB;
+            assert!((24..=40).contains(&held), "{held} MiB, even is 32");
+        }
+    }
+
+    /// Threads above their shares that insert at the same moment, with room in
+    /// the budget for only some of them, do not go past the budget together.
+    #[test]
+    fn a_race_for_the_last_room_does_not_exceed_the_budget() {
+        const THREADS: usize = 8;
+        let all = own_count();
+        let highest = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let (highest, start) = (&highest, &start);
+                s.spawn(move || {
+                    let program = any_program();
+                    let mut cache = ThreadCache::new(all);
+                    fill(&mut cache, 1, 0, MIB, 32 * MIB);
+                    // Few enough that no thread comes down to its share, from
+                    // where it may go past the budget.
+                    for i in 0..400u32 {
+                        if i % 8 == 0 {
+                            start.wait();
+                        }
+                        cache.insert(1, &i.to_be_bytes(), program.clone(), MIB / 4);
+                        highest.fetch_max(all.held.load(Relaxed), Relaxed);
+                    }
+                    start.wait();
+                });
+            }
+        });
+        let highest = highest.load(Relaxed);
+        assert!(highest > 255 * MIB, "the budget was used up: {highest}");
+        assert!(highest <= 256 * MIB, "{highest} bytes");
+    }
+
+    /// A busy thread's working set that fits its share is all hits while idle
+    /// threads hold the whole budget.
+    #[test]
+    fn a_busy_thread_keeps_a_working_cache_while_others_hold_the_budget() {
+        let all = own_count();
+        let mut idle: Vec<_> = (0..4).map(|_| ThreadCache::new(all)).collect();
+        for cache in &mut idle {
+            fill(cache, 1, 0, MIB, 64 * MIB);
+        }
+        let mut busy = ThreadCache::new(all);
+        let mut hits = 0;
+        for _round in 0..5 {
+            for script in 0u8..15 {
+                if busy.get(1, &[script]).is_some() {
+                    hits += 1;
+                } else {
+                    busy.insert(1, &[script], any_program(), 400 * 1024);
+                }
+            }
+        }
+        assert_eq!(hits, 60, "every script after the first round");
+        assert!(idle.iter().all(|c| c.held() == 64 * MIB), "left alone");
+    }
+
+    /// The first new script at PV >= 11 drops what the thread kept from below
+    /// PV 11, also where no limit is near; driven through the decode.
+    #[test]
+    fn entries_from_below_pv_11_go_once_the_thread_decodes_at_11() {
+        for i in 0..5 {
+            decode_script_bytes(&term_only_script(10 + i), 10).expect("decodes");
+        }
+        let (len, held) = decode_cache_class(0);
+        assert_eq!(len, 5);
+        assert!(held > 0);
+        decode_script_bytes(&term_only_script(10), 11).expect("decodes");
+        assert_eq!(decode_cache_class(0), (0, 0));
+        assert_eq!(decode_cache_class(1).0, 1);
+        // Below PV 11 again, as after a rollback: kept again, and the other
+        // class stays.
+        decode_script_bytes(&term_only_script(10), 10).expect("decodes");
+        assert_eq!(decode_cache_class(0).0, 1);
+        assert_eq!(decode_cache_class(1).0, 1);
+    }
+
+    /// The scripts a thread looks up stay when it drops entries, however many
+    /// others pass through, as long as something else can go.
+    #[test]
+    fn scripts_in_use_stay_when_entries_are_dropped() {
+        let mut cache = ThreadCache::new(own_count());
+        // Many of them: with a few, an order that ignores the lookups could pass
+        // by luck.
+        for key in 0u8..30 {
+            cache.insert(1, &[key], any_program(), MIB);
+        }
+        for i in 0u32..500 {
+            for key in 0u8..30 {
+                assert!(cache.get(1, &[key]).is_some(), "after {i} other scripts");
+            }
+            cache.insert(1, &i.to_be_bytes(), any_program(), MIB);
+        }
+        // Not looked up any more, they make room too.
+        for i in 500u32..1_000 {
+            cache.insert(1, &i.to_be_bytes(), any_program(), MIB);
+        }
+        let left = (0u8..30).filter(|key| cache.get(1, &[*key]).is_some());
+        assert!(left.count() < 30);
+    }
+
+    /// Exactly the entries looked up longest ago go, an insert counting as a
+    /// lookup, and no more of them than needed.
+    #[test]
+    fn the_entries_looked_up_longest_ago_go_first() {
+        let mut cache = ThreadCache::new(own_count());
+        for key in 0u8..64 {
+            cache.insert(1, &[key], any_program(), MIB);
+        }
+        for key in 0u8..10 {
+            assert!(cache.get(1, &[key]).is_some());
+        }
+        // At the limit: down to 56 MiB with the new one, so nine go.
+        cache.insert(1, &[64], any_program(), MIB);
+        let gone = |cache: &ThreadCache| -> Vec<u8> {
+            let held = &cache.classes[1].programs;
+            (0..=u8::MAX)
+                .filter(|k| !held.contains_key(&[*k][..]))
+                .collect()
+        };
+        let expected: Vec<u8> = (10..19).chain(65..=u8::MAX).collect();
+        assert_eq!(gone(&cache), expected);
+        // Eight more fit. Then the next nine go, but for one just looked up.
+        for key in 65u8..73 {
+            cache.insert(1, &[key], any_program(), MIB);
+        }
+        assert!(cache.get(1, &[20]).is_some());
+        cache.insert(1, &[73], any_program(), MIB);
+        let expected: Vec<u8> = (10..20).chain(21..29).chain(74..=u8::MAX).collect();
+        assert_eq!(gone(&cache), expected);
+    }
+
+    /// Both classes count towards one limit of the thread, and the class below
+    /// PV 11 makes room first.
+    #[test]
+    fn both_classes_share_the_limit_of_a_thread_and_the_old_one_goes_first() {
+        let all = own_count();
+        let mut cache = ThreadCache::new(all);
+        fill(&mut cache, 1, 1, MIB, 40 * MIB);
+        fill(&mut cache, 0, 0, MIB, 64 * MIB);
+        assert_eq!(cache.held(), 64 * MIB);
+        cache.insert(0, b"one more", any_program(), MIB);
+        assert_eq!(cache.held(), 56 * MIB);
+        assert_eq!(cache.classes[1].decoded_bytes, 40 * MIB);
+        assert_eq!(all.held.load(Relaxed), 56 * MIB);
+    }
+
+    /// After any sequence of inserts, in both classes and with other caches
+    /// that come and go, the count is the sum of the rooms, no cache holds more
+    /// than its room, and within the budget the count is what is really held.
+    #[test]
+    fn the_count_is_the_sum_of_what_is_held_after_a_random_sequence() {
+        let all = own_count();
+        let mut caches: Vec<_> = (0..12).map(|_| ThreadCache::new(all)).collect();
+        // xorshift64: the same sequence in every run.
+        let mut x = 0x2265_2265_2265_2265u64;
+        let mut next = |below: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % below) as usize
+        };
+        let real = |caches: &[ThreadCache]| -> usize {
+            let classes = caches.iter().flat_map(|c| &c.classes);
+            classes.flat_map(|c| c.programs.values()).map(|e| e.1).sum()
+        };
+        for step in 0u32..20_000 {
+            let i = next(12);
+            if next(500) == 0 {
+                caches[i] = ThreadCache::new(all);
+            }
+            let class = usize::from(next(20) != 0);
+            // Mostly ordinary, sometimes tiny, or heavier than a limit.
+            let weight = match next(40) {
+                0 => next(70 << 20),
+                1..=5 => next(300),
+                _ => next(3 << 20),
+            };
+            caches[i].insert(class, &step.to_be_bytes(), any_program(), weight);
+            let rooms: usize = caches.iter().map(|c| c.room).sum();
+            assert_eq!(all.held.load(Relaxed), rooms, "step {step}");
+            for c in &caches {
+                assert!(c.held() <= c.room, "step {step}");
+            }
+            let held: usize = caches.iter().map(|c| c.held()).sum();
+            assert_eq!(held, real(&caches), "step {step}");
+            assert!(rooms <= bound(12), "step {step}: {rooms} bytes");
+        }
+        // Within the budget nothing is counted but the entries.
+        caches.truncate(3);
+        for (i, cache) in (0u32..).zip(&mut caches) {
+            cache.insert(1, &i.to_be_bytes()[1..], any_program(), 1);
+        }
+        assert_eq!(all.held.load(Relaxed), real(&caches));
+        drop(caches);
+        assert_eq!(all.held.load(Relaxed), 0);
+    }
+
+    /// The cache a thread decodes into is on the process's count, and a thread
+    /// that ends takes its cache off the count.
+    #[test]
+    fn a_thread_that_ends_takes_its_cache_off_the_count() {
+        let all = own_count();
+        std::thread::spawn(move || {
+            SCRIPT_DECODE_CACHE.with(|c| {
+                assert!(std::ptr::eq(c.borrow().all, &SCRIPT_DECODE_CACHES));
+            });
+            // Other tests of this process may use that one at this moment.
+            decode_on_own_count(all);
+            decode_script_bytes(&term_only_script(15_700), 11).expect("decodes");
+            let (_, held) = decode_cache_class(1);
+            assert!(held > 2 * MIB, "{held} bytes");
+            assert_eq!(all.held.load(Relaxed), held);
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(all.held.load(Relaxed), 0);
+        assert_eq!(all.threads.load(Relaxed), 0);
     }
 
     /// The program the cache returns is the program an uncached decode
