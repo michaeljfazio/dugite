@@ -4368,7 +4368,7 @@ mod tests {
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
                 header_protocol: HeaderProtocol::Praos,
-                prev_nonce: None,
+                leios: None,
                 block_number: BlockNo(block_no),
                 slot: SlotNo(slot),
                 epoch_nonce: Hash32::ZERO,
@@ -4387,6 +4387,7 @@ mod tests {
             era: dugite_primitives::era::Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         }
     }
 

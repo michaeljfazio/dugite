@@ -450,7 +450,7 @@ pub fn forge_block(
         nonce_vrf_output,
         nonce_vrf_proof: vec![], // Praos blocks have single VRF, no separate nonce proof
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
     };
 
     // Encode the header body for KES signing: the same function the verifier re-encodes with
@@ -513,6 +513,7 @@ pub fn forge_block(
         // dugite never forges a Byron (OBFT) block — forging is Praos/Conway+
         // only.
         byron: None,
+        dijkstra: None,
     };
     block.header.header_hash = header_hash;
     block.header.kes_signature = kes_signature.clone();

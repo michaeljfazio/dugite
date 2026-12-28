@@ -212,7 +212,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         };
         SelectView::of_header(era, &header, false)
     }

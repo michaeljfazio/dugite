@@ -152,7 +152,7 @@ fn praos_header(n: u64) -> dugite_primitives::block::BlockHeader {
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         header_protocol: HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
     }
 }
 

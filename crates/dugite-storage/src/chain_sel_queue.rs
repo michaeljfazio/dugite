@@ -2917,7 +2917,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         };
         // These tests name an era by its protocol major.
         SelectView::of_header(Era::from_protocol_major(protocol_major), &header, false)

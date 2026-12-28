@@ -127,7 +127,7 @@ fn block(era: Era, pv: u64, slot: u64, txs: Vec<Transaction>) -> Block {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -149,6 +149,7 @@ fn block(era: Era, pv: u64, slot: u64, txs: Vec<Transaction>) -> Block {
         era,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

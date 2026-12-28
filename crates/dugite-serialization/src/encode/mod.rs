@@ -26,9 +26,10 @@ mod value;
 // Re-export all public items for backwards compatibility
 pub use block::{
     compute_block_body_hash, encode_aux_data_segment, encode_block, encode_block_header,
-    encode_block_header_body, encode_header_body_for_kes, encode_invalid_indices_segment,
-    encode_operational_cert, encode_protocol_version, encode_tpraos_header_body,
-    encode_tx_bodies_segment, encode_vrf_result, encode_witness_sets_segment,
+    encode_block_header_body, encode_dijkstra_block_body, encode_dijkstra_header_body,
+    encode_header_body_for_kes, encode_invalid_indices_segment, encode_operational_cert,
+    encode_protocol_version, encode_tpraos_header_body, encode_tx_bodies_segment,
+    encode_vrf_result, encode_witness_sets_segment, into_dijkstra_header,
 };
 pub use certificate::encode_certificate;
 pub use governance::{
@@ -418,7 +419,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(100),
             slot: SlotNo(500),
             epoch_nonce: Hash32::ZERO,
@@ -453,7 +454,7 @@ mod tests {
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
                 header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-                prev_nonce: None,
+                leios: None,
                 block_number: BlockNo(100),
                 slot: SlotNo(500),
                 epoch_nonce: Hash32::ZERO,
@@ -472,6 +473,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
 
         let kes_sig = vec![0u8; 448]; // KES signature placeholder

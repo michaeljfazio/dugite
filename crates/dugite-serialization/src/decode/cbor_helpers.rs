@@ -14,6 +14,9 @@
 //! [`crate::haskell_snapshot::cbor_utils::skip_cbor_value`] primitive, which has
 //! been validated against the Haskell cardano-node CBOR encoder.
 
+/// The storage tag of a Dijkstra block.
+const DIJKSTRA_TAG: u64 = 8;
+
 /// Read one CBOR head at the start of `buf`: `(major type, argument, head length)`.
 ///
 /// `argument` is `None` for an indefinite-length head (`info == 31`). Every head width
@@ -123,13 +126,13 @@ fn typed_block_components(raw_cbor: &[u8]) -> Option<(usize, Vec<(usize, usize)>
             era_babbage::decode_babbage_block_spans(inner, az, Some(&mut spans)).ok()?;
         }
         EraTag::Conway => {
-            era_conway::decode_conway_block_spans(inner, sh, Era::Conway, Some(&mut spans)).ok()?;
+            era_conway::decode_conway_block_spans(inner, sh, Some(&mut spans)).ok()?;
         }
-        EraTag::Dijkstra => {
-            era_conway::decode_conway_block_spans(inner, sh, Era::Dijkstra, Some(&mut spans))
-                .ok()?;
+        // A structural walk is exact at decoder version 12, so a Dijkstra block gets here only
+        // when the walk failed.
+        EraTag::Dijkstra | EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => {
+            return None
         }
-        EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => return None,
     }
     let body_start = spans.first()?.0 + inner_off;
     Some((
@@ -164,6 +167,8 @@ fn locate_block_components_structural(
     if era_major != 0 || era_val? <= 1 {
         return None;
     }
+    // `[header, body]`: the block body is one item, over which the body hash is taken.
+    let dijkstra = era_val == Some(DIJKSTRA_TAG);
     off += skip_cbor_value(raw_cbor.get(off..)?).ok()?;
 
     // Inner array: [header, c_0, ..., c_{N-1}]
@@ -180,8 +185,8 @@ fn locate_block_components_structural(
     let mut spans = Vec::new();
     match inner_len {
         Some(n) => {
-            // Shelley+ blocks have 4 or 5 elements; fewer is not a block.
-            if n < 4 {
+            // Shelley to Conway blocks have 4 or 5 elements; fewer is not a block.
+            if (dijkstra && n != 2) || (!dijkstra && n < 4) {
                 return None;
             }
             for _ in 0..(n - 1) {
@@ -200,10 +205,15 @@ fn locate_block_components_structural(
                 spans.push((off, off + size));
                 off += size;
             }
-            if spans.len() < 3 {
+            if (dijkstra && spans.len() != 1) || (!dijkstra && spans.len() < 3) {
                 return None;
             }
         }
+    }
+    if dijkstra {
+        // Every record is read field by field at decoder version 12, so `9f ff` is what it
+        // looks like: an empty list.
+        *ambiguous = false;
     }
     Some((body_start, spans))
 }
@@ -220,7 +230,7 @@ pub fn block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
     if major != 4 || len != Some(2) {
         return None;
     }
-    let (era_major, _, _) = read_head(raw_cbor.get(off..)?)?;
+    let (era_major, era_tag, _) = read_head(raw_cbor.get(off..)?)?;
     if era_major != 0 {
         return None;
     }
@@ -232,7 +242,7 @@ pub fn block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
     }
     off += hdr_bytes;
     let (walked, ambiguous) = skip_cbor_value_flagged(raw_cbor.get(off..)?);
-    if !ambiguous {
+    if !ambiguous || era_tag == Some(DIJKSTRA_TAG) {
         return walked.ok().map(|n| (off, off + n));
     }
     typed_block_header_span(raw_cbor)
@@ -256,8 +266,10 @@ fn typed_block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
         EraTag::Alonzo => Era::Alonzo,
         EraTag::Babbage => Era::Babbage,
         EraTag::Conway => Era::Conway,
-        EraTag::Dijkstra => Era::Dijkstra,
-        EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => return None,
+        // Only when the walk failed, as in `typed_block_components`.
+        EraTag::Dijkstra | EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => {
+            return None
+        }
     };
     let mut r = Reader::for_era(inner, era);
     r.read_array_header().ok()?;
@@ -273,7 +285,7 @@ fn typed_block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
             KeepRaw::parse_with(&mut r, era_babbage::decode_babbage_header_inner).ok()?;
         }
         _ => {
-            KeepRaw::parse_with(&mut r, |r| era_conway::decode_conway_header_inner(r, era)).ok()?;
+            KeepRaw::parse_with(&mut r, era_conway::decode_conway_header_inner).ok()?;
         }
     }
     Some((inner_off + start, inner_off + r.position()))

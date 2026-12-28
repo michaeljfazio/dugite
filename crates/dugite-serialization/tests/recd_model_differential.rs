@@ -1017,11 +1017,25 @@ fn conway_block_with_map_redeemers_forms_match_the_model() {
     run_block("conway block (map redeemers)", 9, &ty, 300);
 }
 
+/// `[header, [transactions, null, null]]`, the header left as it is
+/// (`dijkstra_block_codec.rs` has its forms).
 #[test]
 fn dijkstra_block_forms_match_the_model() {
-    let (_, header) = fixture_header();
-    // the Dijkstra envelope index
-    let ty = conway_block(8, header, conway_body(), witness_set(redeemers_map()));
+    let block = include_bytes!("fixtures/dijkstra/dijkstra_131760054.cbor");
+    let header = leaf(block[3..block.len() - 4].to_vec());
+    let null = || leaf(vec![0xf6]);
+    let tx = rec(
+        K::Named,
+        vec![
+            conway_body(),
+            witness_set(redeemers_map()),
+            null(),
+            leaf(vec![0xf5]),
+        ],
+    );
+    let body = rec(K::Named, vec![Ty::Seq(vec![tx]), null(), null()]);
+    let block = rec(K::Named, vec![header, body]);
+    let ty = rec(K::Exact, vec![leaf(vec![8]), block]);
     run_block("dijkstra block", 12, &ty, 300);
 }
 

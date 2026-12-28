@@ -104,7 +104,7 @@ impl Tip {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         };
         SelectView::of_header(self.era, &header, self.is_ebb)
     }

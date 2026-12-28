@@ -1936,6 +1936,9 @@ impl OuroborosPraos {
         // indefinite record) and Haskell still accepts it, so verifying over the wire bytes
         // would reject a header Haskell accepts. The header hash, by contrast, stays over the
         // wire bytes (it is computed at decode).
+        //
+        // A Dijkstra header is the exception: it is signed over the original bytes of its body
+        // (`getSignableRepresentation = originalBytes`, `Leios/BlockHeader.hs`).
         let header_body_cbor = dugite_serialization::encode_header_body_for_kes(header);
 
         // Parse the KES signature and verify against the hot verification key
@@ -2190,13 +2193,19 @@ pub fn verify_leader_eligibility(
 ///
 /// The number of components is era-dependent:
 /// - Shelley/Allegra/Mary: 3 (`tx_bodies`, `tx_witness_sets`, `aux_data`)
-/// - Alonzo and later: 4 (the same plus `invalid_transactions`)
+/// - Alonzo to Conway: 4 (the same plus `invalid_transactions`)
+/// - Dijkstra: 1, the block body, whose hash is the plain `blake2b_256(body)` of its original
+///   bytes (`hashBlockBody (MkDijkstraBlockBody m) = extractHash $ getMemoBytesHash m`,
+///   cardano-node 12.0.1 `Dijkstra/BlockBody/Internal.hs`)
 ///
 /// Verified byte-exact against real on-chain blocks for Shelley, Mary, Alonzo,
 /// Babbage and Conway (see `compute_bbhash_matches_*` tests).
 ///
 /// Issue #550 (audit #545 E5).
 pub fn compute_block_body_hash(components: &[&[u8]]) -> Hash32 {
+    if let [body] = components {
+        return blake2b_256(body);
+    }
     // Concatenate the Blake2b-256 hash of each component into a single buffer.
     let mut concat = Vec::with_capacity(components.len() * 32);
     for c in components {
@@ -2318,7 +2327,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -5093,7 +5102,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::TPraos,
-            prev_nonce: None,
+            leios: None,
         }
     }
 

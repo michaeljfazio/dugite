@@ -1,4 +1,5 @@
-//! In-house decoder for the Conway era (era tag 7) and Dijkstra era (era tag 8).
+//! In-house decoder for the Conway era (era tag 7), and for the transactions of the Dijkstra
+//! era, whose block and header are in `super::era_dijkstra`.
 //!
 //! # Conway block wire format
 //!
@@ -85,25 +86,12 @@ use std::collections::BTreeMap;
 
 /// Decode a Conway block from the inner CBOR (after HFC envelope stripping).
 pub fn decode_conway_block(inner_cbor: &[u8]) -> Result<Block, SerializationError> {
-    decode_conway_block_mode(inner_cbor, DecodeMode::Full, Era::Conway)
+    decode_conway_block_spans(inner_cbor, DecodeMode::Full, None)
 }
 
 /// Decode a Conway block in minimal mode (witness set skipped).
 pub fn decode_conway_block_minimal(inner_cbor: &[u8]) -> Result<Block, SerializationError> {
-    decode_conway_block_mode(inner_cbor, DecodeMode::Minimal, Era::Conway)
-}
-
-/// Decode a Dijkstra block from the inner CBOR (after HFC envelope stripping).
-///
-/// Dijkstra uses the same structure as Conway but with era tag 8.
-/// Unknown TxBody keys (e.g. 14/23/25/26 per current CIPs) are silently skipped.
-pub fn decode_dijkstra_block(inner_cbor: &[u8]) -> Result<Block, SerializationError> {
-    decode_conway_block_mode(inner_cbor, DecodeMode::Full, Era::Dijkstra)
-}
-
-/// Decode a Dijkstra block in minimal mode.
-pub fn decode_dijkstra_block_minimal(inner_cbor: &[u8]) -> Result<Block, SerializationError> {
-    decode_conway_block_mode(inner_cbor, DecodeMode::Minimal, Era::Dijkstra)
+    decode_conway_block_spans(inner_cbor, DecodeMode::Minimal, None)
 }
 
 /// Decode JUST the block header from the inner header CBOR (issue #654 —
@@ -114,15 +102,9 @@ pub fn decode_dijkstra_block_minimal(inner_cbor: &[u8]) -> Result<Block, Seriali
 /// HFC wrap for a `MsgRollForward` payload), not a full block CBOR. The
 /// returned `BlockHeader.header_hash` is `blake2b_256(inner_cbor)` —
 /// matching the canonical Cardano block hash.
-///
-/// Covers both Conway and Dijkstra eras, which share the Praos header; `era` selects the
-/// decoder version (Dijkstra decodes at 12).
-pub fn decode_conway_block_header(
-    inner_cbor: &[u8],
-    era: Era,
-) -> Result<BlockHeader, SerializationError> {
-    let mut r = Reader::for_era(inner_cbor, era);
-    let raw = KeepRaw::parse_with(&mut r, |r| decode_conway_header_inner(r, era))?;
+pub fn decode_conway_block_header(inner_cbor: &[u8]) -> Result<BlockHeader, SerializationError> {
+    let mut r = Reader::for_era(inner_cbor, Era::Conway);
+    let raw = KeepRaw::parse_with(&mut r, decode_conway_header_inner)?;
     // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
     r.expect_full("block header")?;
     let header_hash = blake2b_256(raw.raw);
@@ -159,26 +141,18 @@ pub fn ppu_from_cbor(cbor: &[u8], era: Era) -> Result<ProtocolParamUpdate, Seria
 }
 
 // ============================================================================
-// Block decoder (Conway + Dijkstra share the same structure)
+// Block decoder
 // ============================================================================
 
-fn decode_conway_block_mode(
-    inner_cbor: &[u8],
-    mode: DecodeMode,
-    era: Era,
-) -> Result<Block, SerializationError> {
-    decode_conway_block_spans(inner_cbor, mode, era, None)
-}
-
-/// [`decode_conway_block_mode`], additionally recording the `(start, end)` offsets (into
+/// Decode a Conway block, additionally recording the `(start, end)` offsets (into
 /// `inner_cbor`) of each body component into `spans`: the typed measure of the segments the
 /// block-body hash covers.
 pub(crate) fn decode_conway_block_spans(
     inner_cbor: &[u8],
     mode: DecodeMode,
-    era: Era,
     mut spans: Option<&mut Vec<(usize, usize)>>,
 ) -> Result<Block, SerializationError> {
+    let era = Era::Conway;
     let mut r = Reader::for_era(inner_cbor, era);
 
     // block = [header, tx_bodies, tx_witness_sets, auxiliary_data_set, invalid_txs]
@@ -190,7 +164,7 @@ pub(crate) fn decode_conway_block_spans(
     // 1. Header
     // -------------------------------------------------------------------------
     let header = {
-        let raw = KeepRaw::parse_with(&mut r, |r| decode_conway_header_inner(r, era))?;
+        let raw = KeepRaw::parse_with(&mut r, decode_conway_header_inner)?;
         let header_hash = blake2b_256(raw.raw);
         let mut h = raw.value;
         h.header_hash = header_hash;
@@ -337,10 +311,11 @@ pub(crate) fn decode_conway_block_spans(
         era,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     })
 }
 
-fn empty_witness_set() -> TransactionWitnessSet {
+pub(crate) fn empty_witness_set() -> TransactionWitnessSet {
     TransactionWitnessSet {
         vkey_witnesses: Vec::new(),
         native_scripts: Vec::new(),
@@ -362,7 +337,6 @@ fn empty_witness_set() -> TransactionWitnessSet {
 
 pub(crate) fn decode_conway_header_inner(
     r: &mut Reader<'_>,
-    _era: Era,
 ) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]
     //
@@ -388,13 +362,8 @@ pub(crate) fn decode_conway_header_inner(
     // <fields>` does not). dugite follows 11.2.3.
     let hdr_indef = r.read_recd_header("conway header", 2)?;
 
-    // Dijkstra uses the same header: `ShelleyBlock (Praos c) DijkstraEra`
-    // (ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`) with `ShelleyProtocolHeader
-    // (Praos c) = Header c` from `Cardano.Protocol.Praos.BlockHeader` (`Shelley/Protocol/
-    // Praos.hs:12,46`). No pinned era defines an eleven-element body, so a `prevNonce` 11th
-    // element is refused in every era. Accepting it would also be unsafe: the KES signature
-    // covers the ten-field re-encoding, so an 11th element would be unauthenticated and anyone
-    // could add, change or remove it on an honest header.
+    // Exactly ten fields: the KES signature covers the ten-field re-encoding, so an eleventh
+    // would be unauthenticated and anyone could add, change or remove it on an honest header.
     let body_indef = r.read_record_header("header_body", 10)?;
 
     // 0: block_number
@@ -418,11 +387,6 @@ pub(crate) fn decode_conway_header_inner(
     // 9: protocol_version = [major, minor]
     let protocol_version = read_protocol_version(r)?;
     r.close_record(body_indef)?;
-
-    // The header body carries no `prevNonce`: `prevNonceBlockHeaderL`
-    // (`Cardano.Ledger.Dijkstra.Era`, `Era.hs:74-75`) is a lens a header type may provide, not a
-    // field of the pinned Praos `HeaderBody`.
-    let prev_nonce: Option<Hash32> = None;
 
     // The KES signature covers `serialize' (pvMajor ..) headerBody` (`SignableRepresentation
     // (HeaderBody c)`, `Praos/BlockHeader.hs:117`): Haskell re-encodes the decoded body, so
@@ -449,7 +413,7 @@ pub(crate) fn decode_conway_header_inner(
         operational_cert: op_cert,
         protocol_version,
         kes_signature,
-        // Babbage/Conway/Dijkstra Praos: nonce_vrf_output = blake2b_256("N" || vrf_result.output)
+        // Babbage/Conway Praos: nonce_vrf_output = blake2b_256("N" || vrf_result.output)
         // This matches the `vrfNonceValue` computation in the Haskell Praos era.
         nonce_vrf_output: {
             let mut nonce_input = Vec::with_capacity(1 + vrf_output.len());
@@ -461,7 +425,7 @@ pub(crate) fn decode_conway_header_inner(
         // The decoder family, not any field's contents, picks the KES message and the
         // consensus protocol (`BlockHeader::header_protocol`).
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce,
+        leios: None,
     })
 }
 

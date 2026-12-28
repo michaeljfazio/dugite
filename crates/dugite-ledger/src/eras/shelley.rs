@@ -1551,7 +1551,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         }
     }
 
@@ -1673,6 +1673,7 @@ mod tests {
             transactions: vec![],
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
 
         assert!(rules.validate_block_body(&block, &ctx, &utxo).is_ok());

@@ -24,6 +24,9 @@
 //! entry the mempool uses). The control rows decode and apply the same bytes without the repeat,
 //! so a refusal can only be the repeated key.
 
+#[path = "../../dugite-serialization/tests/support/dijkstra.rs"]
+mod dijkstra;
+
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -46,11 +49,12 @@ struct EraCase {
     tag: u8,
     /// `decode_transaction` era id.
     era_id: u16,
-    /// Real block vector whose header is reused (the decoder family picks the era).
+    /// Real block vector whose header is reused (the decoder family picks the era). Not for
+    /// Dijkstra, which has a block of its own.
     vector: &'static str,
     /// Protocol major version of the ledger the block is applied to.
     protocol_major: u64,
-    /// Alonzo and later blocks carry a fifth element, the invalid-tx index list.
+    /// Alonzo to Conway blocks carry a fifth element, the invalid-tx index list.
     five_elements: bool,
     /// Shelley's body also requires key 3 (ttl).
     needs_ttl: bool,
@@ -276,8 +280,13 @@ fn tx_bytes(era: &EraCase, body: &[u8], wits: &[u8], aux: Option<&[u8]>) -> Vec<
     t
 }
 
-/// A one-tx block. `aux_map` is the raw auxiliary-data-set map, `a0` when `None`.
+/// A one-tx block. `aux_map` is the raw auxiliary-data-set map, `a0` when `None`. A Dijkstra
+/// block has no such map: the entry for the tx is taken out of it.
 fn block_bytes(era: &EraCase, body: &[u8], wits: &[u8], aux_map: Option<&[u8]>) -> Vec<u8> {
+    if era.tag == 8 {
+        let aux = aux_map.map(|m| m.strip_prefix(&[0xa1, 0x00]).expect("one entry"));
+        return dijkstra::block(&[dijkstra::tx(body, wits, aux)]);
+    }
     let mut b = vec![0x82, era.tag, if era.five_elements { 0x85 } else { 0x84 }];
     b.extend(header_of(era.vector));
     b.push(0x81);
@@ -433,6 +442,9 @@ fn apply_block_to_ledger(era: &EraCase, block: &[u8], body_start: usize) -> Ledg
 }
 
 fn body_start(era: &EraCase) -> usize {
+    if era.tag == 8 {
+        return dijkstra::block(&[]).len() - 4;
+    }
     3 + header_of(era.vector).len()
 }
 
@@ -598,10 +610,11 @@ fn a_repeated_key_inside_a_metadatum_is_accepted_and_kept() {
 }
 
 /// The block auxiliary-data SET is an `IntMap` keyed by transaction index: the same index
-/// twice is refused from version 9, and the last entry wins below it.
+/// twice is refused from version 9, and the last entry wins below it. (Dijkstra has no such
+/// set.)
 #[test]
 fn aux_data_set_index_repeat_is_refused_from_version_9_and_last_wins_below() {
-    each_era(ERAS.iter(), |era| {
+    each_era(ERAS.iter().filter(|e| e.tag <= 7), |era| {
         let body = body_bytes(era, &[]);
         let wits = empty_witness();
         let first = metadata_map(&[(5, 7)]);

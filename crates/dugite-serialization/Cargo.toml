@@ -17,6 +17,8 @@ tracing = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 crc32fast = { workspace = true }
+# A Leios certificate's signature must be a point on the curve to decode.
+blst = "0.3"
 
 [features]
 # Rule-level decode/encode entry points for the node-diversity cbor-decoding conformance harness

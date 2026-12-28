@@ -144,7 +144,7 @@ fn forged_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<u8>) {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         };
         // [7, [[header body, signature], [], [], {}, []]]
         let mut cbor = vec![0x82, CONWAY.2, 0x85, 0x82];

@@ -114,9 +114,6 @@ fn the_served_header_is_cardano_nodes_in_every_era() {
         let [era, block, header] = line.split(' ').collect::<Vec<_>>()[..] else {
             panic!("three fields: {line}");
         };
-        if block == "-" {
-            continue;
-        }
         let (block, header) = (hex::decode(block).unwrap(), hex::decode(header).unwrap());
         let served = extract_header_for_chainsync(&block).unwrap();
         if era.starts_with("Byron") {
@@ -140,7 +137,8 @@ fn the_served_header_is_cardano_nodes_in_every_era() {
             "Mary",
             "Alonzo",
             "Babbage",
-            "Conway"
+            "Conway",
+            "Dijkstra"
         ]
     );
 }

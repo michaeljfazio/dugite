@@ -55,6 +55,7 @@ use crate::immutable_db::{
     SECONDARY_ENTRY_SIZE,
 };
 use dugite_primitives::block::Block;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value;
 use dugite_serialization::supported::{unsupported_block, UnsupportedBlock};
@@ -211,7 +212,11 @@ fn read_header(cbor: &[u8], byron_epoch_length: u64) -> Option<HeaderFacts> {
         Some(Hash32::from_bytes(d.bytes().ok()?.try_into().ok()?))
     };
     Some(HeaderFacts {
-        hash: blake2b_256(header),
+        hash: match era {
+            // Not the hash of the header's CBOR.
+            8 => dugite_serialization::header_hash(Era::Dijkstra, header)?,
+            _ => blake2b_256(header),
+        },
         prev,
         slot,
         is_ebb: false,
@@ -3771,5 +3776,34 @@ mod tests {
             ebbs += u32::from(facts.is_ebb);
         }
         assert!(read > 8 && ebbs > 0, "{read} blocks, {ebbs} EBBs");
+    }
+
+    /// The hash of a Dijkstra header is not that of its CBOR. Those expected here are the
+    /// chain's.
+    #[test]
+    fn the_header_hash_of_a_dijkstra_block_is_that_of_the_chain() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dugite-serialization/tests/fixtures/dijkstra");
+        let table = std::fs::read_to_string(dir.join("expected.tsv")).unwrap();
+        let mut last = None;
+        for line in table.lines().skip(1) {
+            let c: Vec<&str> = line.split('\t').collect();
+            let cbor = std::fs::read(dir.join(c[0])).unwrap();
+            let facts = read_header(&cbor, 21_600).expect("a header");
+            assert_eq!(facts.hash.to_hex(), c[3], "{}", c[0]);
+            assert_eq!(facts.slot.to_string(), c[1], "{}", c[0]);
+            if facts.slot <= 131_760_054 {
+                // The last Conway block and the first two of Dijkstra follow each other.
+                if let Some(before) = last.replace(facts.hash) {
+                    assert_eq!(facts.prev, Some(before), "{}", c[0]);
+                }
+                let mut damaged = cbor.clone();
+                let block = dugite_serialization::decode_block_minimal(&cbor).unwrap();
+                assert!(shelley_body_check(&block, &cbor), "{}", c[0]);
+                *damaged.last_mut().unwrap() ^= 1;
+                assert!(!shelley_body_check(&block, &damaged), "{}", c[0]);
+            }
+        }
+        assert!(last.is_some());
     }
 }

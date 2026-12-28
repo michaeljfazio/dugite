@@ -37,15 +37,14 @@ fn wrap(hfc_index: u8, header: &[u8]) -> Vec<u8> {
 
 /// One case per era tag: (fixture, wire HFC index of the era its header decoder serves).
 /// Shelley takes the Shelley decoder, Allegra to Alonzo the Alonzo-family one, Babbage the
-/// Praos one, and Conway and Dijkstra the Conway-family one.
-const ERAS: [(&str, u8); 7] = [
+/// Praos one, and Conway its own. (Dijkstra: `dijkstra_block_codec.rs`.)
+const ERAS: [(&str, u8); 6] = [
     ("shelley", 1),
     ("mary", 2),
     ("mary", 3),
     ("alonzo", 4),
     ("babbage", 5),
     ("conway", 6),
-    ("conway", 7),
 ];
 
 #[test]

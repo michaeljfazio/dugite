@@ -17,6 +17,9 @@
 //! (`decode_block`). The script is `any[[6, [0, h]], [5, 2000]]`: the second branch alone
 //! satisfies it, so a node that accepts tag 6 admits a spend that Haskell refuses to decode.
 
+#[path = "support/dijkstra.rs"]
+mod dijkstra;
+
 use dugite_primitives::transaction::NativeScript;
 use dugite_serialization::{
     decode_block, decode_native_script_cbor, decode_transaction, decode_transaction_output,
@@ -126,9 +129,13 @@ fn tx_bytes(era_id: u16, script: &[u8], site: Site) -> Vec<u8> {
     v
 }
 
-/// A one-transaction block of `era_tag` (7 Conway, 8 Dijkstra), under the header of the
-/// Conway test vector.
+/// A one-transaction block of `era_tag`: 7 Conway, under the header of the Conway test
+/// vector, or 8 Dijkstra.
 fn block_bytes(era_tag: u8, script: &[u8], site: Site) -> Vec<u8> {
+    if era_tag == 8 {
+        let (body, wits, aux) = parts(script, site);
+        return dijkstra::block(&[dijkstra::tx(&body, &wits, aux.as_deref())]);
+    }
     let path = format!(
         "{}/tests/test_vectors/conway.hex",
         env!("CARGO_MANIFEST_DIR")

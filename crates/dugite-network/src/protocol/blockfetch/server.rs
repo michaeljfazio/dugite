@@ -24,7 +24,7 @@
 //!   - Alonzo            → [5, body]
 //!   - Babbage           → [6, body]
 //!   - Conway            → [7, body]
-//!   - Dijkstra          → [8, body]  (future era)
+//!   - Dijkstra          → [8, body]
 //!
 //! Therefore the complete MsgBlock wire encoding is:
 //!

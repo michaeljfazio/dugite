@@ -828,7 +828,20 @@ mod tests {
                 db.add_block(hash, slot, number, prev, b.cbor).unwrap();
             }
             assert_eq!(header.header_cbor[..2], [0x82, 5]);
-            header.header_cbor[1] = era;
+            if era == 7 {
+                // A Dijkstra header has two fields more.
+                use dugite_serialization::encode;
+                let read = theirs.header.clone();
+                let read = encode::into_dijkstra_header(read, false, None);
+                let inner = encode::encode_block_header(&read, &theirs.header.kes_signature);
+                let mut wire = minicbor::Encoder::new(Vec::new());
+                wire.array(2).unwrap().u8(era).unwrap();
+                wire.tag(minicbor::data::Tag::new(24)).unwrap();
+                wire.bytes(&inner).unwrap();
+                header.header_cbor = wire.into_writer();
+            } else {
+                header.header_cbor[1] = era;
+            }
             let got = is_plausible(&c, &[header], &db, K, &mut LastVerdict::default());
             assert_eq!(got, want, "slot {slot}, era {era}");
         }
@@ -979,7 +992,7 @@ mod tests {
             nonce_vrf_output: Vec::new(),
             nonce_vrf_proof: Vec::new(),
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         };
         for (era, slot, vrf, want) in [
             (Era::Conway, 105, 7, true),

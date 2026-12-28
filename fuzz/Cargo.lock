@@ -995,6 +995,7 @@ dependencies = [
 name = "dugite-serialization"
 version = "2.8.0"
 dependencies = [
+ "blst",
  "bytes",
  "crc32fast",
  "dugite-primitives",

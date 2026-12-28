@@ -1009,7 +1009,7 @@ pub(super) mod tests {
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
                 header_protocol: HeaderProtocol::Praos,
-                prev_nonce: None,
+                leios: None,
                 block_number: dugite_primitives::time::BlockNo(ls.tip.block_number.0 + 1),
                 slot: SlotNo(slot),
                 epoch_nonce: Hash32::ZERO,
@@ -1031,6 +1031,7 @@ pub(super) mod tests {
             era: ls.era,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         }
     }
 
@@ -1539,7 +1540,7 @@ pub(super) mod tests {
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
                 header_protocol: HeaderProtocol::Praos,
-                prev_nonce: None,
+                leios: None,
                 block_number: BlockNo(11),
                 slot: SlotNo(ls.first_slot_of_epoch(4) + 10),
                 epoch_nonce: Hash32::ZERO,
@@ -1561,6 +1562,7 @@ pub(super) mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         ls.apply_block(&block, dugite_ledger::state::BlockValidationMode::ApplyOnly)
             .expect("the real ledger applies the block");
@@ -2221,7 +2223,7 @@ pub(super) mod tests {
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
                 header_protocol: HeaderProtocol::Praos,
-                prev_nonce: None,
+                leios: None,
                 block_number: BlockNo(11),
                 slot: SlotNo(slot),
                 epoch_nonce: Hash32::ZERO,
@@ -2243,6 +2245,7 @@ pub(super) mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         let mut fresh = ls.clone();
         fresh

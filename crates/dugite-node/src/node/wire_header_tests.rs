@@ -20,16 +20,18 @@ const ERAS: [(u8, Era, &str); 7] = [
     (4, Era::Alonzo, "alonzo"),
     (5, Era::Babbage, "babbage"),
     (6, Era::Conway, "conway"),
-    (7, Era::Dijkstra, "conway"),
+    (7, Era::Dijkstra, "dijkstra"),
 ];
 
 /// The bytes of the header of a stored block.
 fn header_of(name: &str) -> Vec<u8> {
-    let path = format!(
-        "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let block = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/../dugite-serialization/tests");
+    let block = if name == "dijkstra" {
+        std::fs::read(format!("{tests}/fixtures/dijkstra/dijkstra_131760020.cbor")).unwrap()
+    } else {
+        let path = format!("{tests}/test_vectors/{name}.hex");
+        hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+    };
     let mut d = minicbor::Decoder::new(&block);
     d.array().unwrap();
     d.u64().unwrap();
@@ -48,7 +50,7 @@ fn wrap(index: u8, header: &[u8]) -> Vec<u8> {
 }
 
 /// Everything read is of the one header, and its hash is that of the bytes inside the
-/// envelope.
+/// envelope (of the parts of them that Dijkstra hashes).
 #[test]
 fn a_header_of_each_era_is_read_whole() {
     for (index, era, name) in ERAS {
@@ -56,8 +58,16 @@ fn a_header_of_each_era_is_read_whole() {
         let read = WireHeader::read(&wrap(index, &bytes), 0).unwrap();
         let header = read.header.as_ref().expect("not Byron");
         assert_eq!(read.era, era, "{name}");
-        assert_eq!(read.size, bytes.len() as u64, "{name}");
-        assert_eq!(read.facts.hash, *blake2b_256(&bytes).as_bytes(), "{name}");
+        if era == Era::Dijkstra {
+            // The body and the raw signature: not the array head, nor that of the bytes.
+            let body = bytes.len() - 448 - 3;
+            let hashed = [&bytes[1..body], &bytes[body + 3..]].concat();
+            assert_eq!(read.size, hashed.len() as u64);
+            assert_eq!(read.facts.hash, *blake2b_256(&hashed).as_bytes());
+        } else {
+            assert_eq!(read.size, bytes.len() as u64, "{name}");
+            assert_eq!(read.facts.hash, *blake2b_256(&bytes).as_bytes(), "{name}");
+        }
         assert_eq!(read.facts.hash, *header.header_hash.as_bytes(), "{name}");
         assert_eq!(read.body_size(), Some(header.body_size), "{name}");
         assert!(!read.facts.byron && !read.facts.byron_ebb, "{name}");

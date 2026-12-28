@@ -11,6 +11,9 @@
 //! Each case is driven through `decode_block` and `evaluate_plutus_scripts` at PV12, with a
 //! Plutus V2 always-succeeds validator so a real redeemer is evaluated.
 
+#[path = "../../dugite-serialization/tests/support/dijkstra.rs"]
+mod dijkstra;
+
 use dugite_ledger::plutus::{
     capture_phase2_work_item, evaluate_plutus_scripts, evaluate_plutus_scripts_with_reports,
     run_phase2_parallel, run_phase2_parallel_pooled, SlotConfig,
@@ -104,25 +107,7 @@ fn build(native: &[u8], at: Where) -> (Vec<u8>, Vec<u8>) {
     ws.extend_from_slice(&[0x06, 0x81, 0x58, plutus.len() as u8]);
     ws.extend_from_slice(&plutus);
 
-    let path = format!(
-        "{}/../dugite-serialization/tests/test_vectors/conway.hex",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let full = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
-    let mut d = minicbor::Decoder::new(&full);
-    d.array().unwrap();
-    d.u64().unwrap();
-    d.array().unwrap();
-    let hs = d.position();
-    d.skip().unwrap();
-    // `[era 8, [header, [body], [ws], {}, []]]`
-    let mut blk = vec![0x82, 0x08, 0x85];
-    blk.extend_from_slice(&full[hs..d.position()]);
-    blk.push(0x81);
-    blk.extend(body);
-    blk.push(0x81);
-    blk.extend(ws);
-    blk.extend_from_slice(&[0xa0, 0x80]);
+    let blk = dijkstra::block(&[dijkstra::tx(&body, &ws, None)]);
     (blk, out)
 }
 

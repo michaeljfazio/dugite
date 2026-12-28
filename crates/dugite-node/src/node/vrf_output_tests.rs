@@ -112,7 +112,7 @@ pub(super) async fn signed_block(
         } else {
             HeaderProtocol::Praos
         },
-        prev_nonce: None,
+        leios: None,
     };
     edit(&mut header);
 

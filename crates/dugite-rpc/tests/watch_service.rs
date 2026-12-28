@@ -346,7 +346,7 @@ fn minimal_header(slot: u64, block_no: u64) -> BlockHeader {
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
         block_number: BlockNo(block_no),
         slot: SlotNo(slot),
         epoch_nonce: Hash32::ZERO,
@@ -375,6 +375,7 @@ fn conway_block(slot: u64, block_no: u64, hash_byte: u8, txs: Vec<Transaction>) 
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     };
     // A well-sized (448-byte, all-zero) KES signature: the header decoder refuses any other
     // length, as Haskell's `decodeFixedSized` does. Nothing here verifies it.

@@ -1211,7 +1211,7 @@ pub fn decode_byron_main_block(
         nonce_vrf_output: Vec::new(),
         nonce_vrf_proof: Vec::new(),
         header_protocol: dugite_primitives::block::HeaderProtocol::Byron,
-        prev_nonce: None,
+        leios: None,
     };
 
     let byron_aux = ByronBlockAux {
@@ -1233,6 +1233,7 @@ pub fn decode_byron_main_block(
         era: Era::Byron,
         raw_cbor: None, // set by caller from full block CBOR
         byron: Some(Box::new(byron_aux)),
+        dijkstra: None,
     })
 }
 
@@ -1360,7 +1361,7 @@ pub fn decode_byron_ebb_block(
         nonce_vrf_output: Vec::new(),
         nonce_vrf_proof: Vec::new(),
         header_protocol: dugite_primitives::block::HeaderProtocol::Byron,
-        prev_nonce: None,
+        leios: None,
     };
 
     Ok(Block {
@@ -1370,6 +1371,7 @@ pub fn decode_byron_ebb_block(
         raw_cbor: None,
         // EBBs have no body — no `dlgPayload`/`updPayload` to carry.
         byron: None,
+        dijkstra: None,
     })
 }
 

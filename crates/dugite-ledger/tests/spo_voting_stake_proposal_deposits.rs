@@ -126,7 +126,7 @@ fn header(slot: u64, number: u64, pv: u64, prev: Hash32) -> BlockHeader {
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
         block_number: BlockNo(number),
         slot: SlotNo(slot),
         epoch_nonce: Hash32::ZERO,
@@ -327,6 +327,7 @@ impl Chain {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         self.ledger
             .apply_block(&block, BlockValidationMode::ApplyOnly)

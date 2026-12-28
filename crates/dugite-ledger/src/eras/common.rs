@@ -1467,7 +1467,7 @@ mod tests {
             nonce_vrf_output,
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         }
     }
 
@@ -2776,6 +2776,7 @@ mod tests {
             transactions: vec![tx],
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
 
         let result = validate_block_ex_units(&block, &ctx);

@@ -18,6 +18,8 @@
 
 use std::collections::BTreeMap;
 
+use super::era_dijkstra as dijkstra;
+use super::era_shelley::DecodeMode;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -177,14 +179,17 @@ pub fn operational_cert(bytes: &[u8]) -> Res<OperationalCert> {
 /// A block as `[header, tx_bodies, tx_witness_sets, aux_data, invalid_txs]` (no era envelope).
 pub fn block(bytes: &[u8], era: Era) -> Res<Block> {
     match era {
-        Era::Dijkstra => conway::decode_dijkstra_block(bytes),
+        Era::Dijkstra => dijkstra::decode_dijkstra_block(bytes, DecodeMode::Full),
         _ => conway::decode_conway_block(bytes),
     }
 }
 
 /// A block header `[header_body, kes_signature]`.
 pub fn block_header(bytes: &[u8], era: Era) -> Res<BlockHeader> {
-    conway::decode_conway_block_header(bytes, era)
+    match era {
+        Era::Dijkstra => dijkstra::decode_dijkstra_block_header(bytes),
+        _ => conway::decode_conway_block_header(bytes),
+    }
 }
 
 pub fn transaction(bytes: &[u8], era: Era) -> Res<Transaction> {

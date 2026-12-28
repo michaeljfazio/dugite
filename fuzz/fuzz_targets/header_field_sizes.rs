@@ -111,7 +111,7 @@ fuzz_target!(|data: &[u8]| {
             minor: 0,
         },
         kes_signature: vec![0u8; kes_sig_len],
-        prev_nonce: None,
+        leios: None,
         header_protocol: if proto_major < 7 {
             dugite_primitives::block::HeaderProtocol::TPraos
         } else {
