@@ -1665,6 +1665,16 @@ impl LedgerState {
 
             // ── Step 8a: Phase-1 + Phase-2 validation (ValidateAll only) ──
             if let Some(contexts) = &tx_contexts {
+                let form =
+                    crate::eras::dijkstra_unjudged::runs_unjudged_script(tx, &self.utxo.utxo_set);
+                if let Some(form) = form {
+                    return Err(LedgerError::UnjudgedTransaction {
+                        slot: block.slot().0,
+                        tx_hash: tx.hash.to_hex(),
+                        form,
+                    });
+                }
+
                 // Per-tx ref script size limit
                 use crate::validation::dijkstra as limits;
                 if limits::treasury_and_ref_scripts_are_checked(tx, &self.epochs.protocol_params) {

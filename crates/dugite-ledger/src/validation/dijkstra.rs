@@ -109,6 +109,19 @@ fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
     needed.iter().any(is_old)
 }
 
+/// Whether `tx` needs a PlutusV4 script that it finds on an output of the UTxO. dugite does not
+/// create such an output (`unjudged_form`), but a ledger state it imported can hold one.
+pub(crate) fn runs_a_v4_script(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
+    if tx.era < Era::Dijkstra || tx.witness_set.redeemers.is_empty() {
+        return false;
+    }
+    let provided = super::plutus_script_version_map(tx, utxo_set);
+    provided.values().any(|language| *language == 4)
+        && super::phase1::script_hashes_needed(tx, utxo_set)
+            .iter()
+            .any(|hash| provided.get(hash) == Some(&4))
+}
+
 // ---------------------------------------------------------------------------
 // Withdrawals (ENTITIES)
 // ---------------------------------------------------------------------------
