@@ -85,9 +85,15 @@ __pycache__/
 
 # dugite-cli cardano-cli 11.7 goldens: throwaway test-only keys and cardano-cli
 # outputs that keys/, *.skey, *.vkey, *.signed and *.raw above would drop.
-# Only those fixture types, only in that directory; see its README.md.
+# Only those fixture types, only in that directory; see its README.md. The same
+# for the outputs of cardano-cli 12.0 with a BLS key, see gen.sh there.
 !/crates/dugite-cli/tests/golden/cli-11.7/keys/
 !/crates/dugite-cli/tests/golden/cli-11.7/keys/*.skey
 !/crates/dugite-cli/tests/golden/cli-11.7/keys/*.vkey
 !/crates/dugite-cli/tests/golden/cli-11.7/subtx/*.raw
 !/crates/dugite-cli/tests/golden/cli-11.7/subtx/*.signed
+!/crates/dugite-cli/tests/golden/cli-12.0/keys/
+!/crates/dugite-cli/tests/golden/cli-12.0/keys/*.skey
+!/crates/dugite-cli/tests/golden/cli-12.0/keys/*.vkey
+!/crates/dugite-cli/tests/golden/cli-12.0/subtx/*.raw
+!/crates/dugite-cli/tests/golden/cli-12.0/subtx/*.signed

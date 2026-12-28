@@ -48,18 +48,6 @@ DH=ff00000000000000000000000000000000000000000000000000000000000001
 # per line (values contain spaces). tests/cli_11_7_golden.rs replays them.
 args() { local f=$1; shift; printf '%s\n' "$@" > "$f.args"; }
 args subtx/minimal --tx-in $T1#0 --tx-out "$ADDR+5000000"
-args subtx/full --tx-in $T1#1 --tx-in $T2#7 --tx-in $T1#0 --tx-in $T1#1 \
-  --read-only-tx-in-reference $T2#0 --read-only-tx-in-reference $T1#3 \
-  --tx-out "$ADDR+2000000" \
-  --tx-out "$ADDR2+3000000 + 7 $POL1.cafe + 1 $POL0 + 2 $POL1" --tx-out-datum-hash $DH \
-  --tx-out "$ADDR+1" \
-  --invalid-before 100 --invalid-hereafter 2000 \
-  --certificate-file certs/stake-reg.cert --certificate-file certs/deleg-vote-key.cert \
-  --certificate-file certs/pool-reg.cert --certificate-file certs/pool-reg-bls.cert \
-  --certificate-file certs/stake-reg.cert \
-  --withdrawal "$STAKE+5" --withdrawal "$STAKE_SCRIPT+6" --withdrawal "$STAKE_MAIN+7" \
-  --current-treasury-value 1000 --treasury-donation 10 \
-  --guard-key-hash $PKH --guard-verification-key-file $K/pay.vkey
 args subtx/nodonation --tx-in $T1#0 --tx-out "$ADDR+5000000" --treasury-donation 0 --invalid-hereafter 5
 
 for a in subtx/*.args; do
@@ -79,9 +67,6 @@ for a in subtx/*.args; do
 done
 
 set +e
-# A witness for one body does not assemble into another.
-"$C" dijkstra sub-transaction assemble --sub-tx-file subtx/full.raw --witness-file subtx/minimal.pay.witness --out-file subtx/bad.assembled 2> subtx/bad-witness.stderr
-echo "$?" > subtx/bad-witness.rc
 "$C" dijkstra sub-transaction build-raw --tx-in $T1#0 --tx-out $ADDR+1 --guard-key-hash $PKH --guard-key-hash $PKH --out-file subtx/dup.raw 2> subtx/dup-guards.stderr
 echo "$?" > subtx/dup-guards.rc
 

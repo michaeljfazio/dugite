@@ -1,0 +1,21 @@
+{
+    "Pool registration": {
+        "pool params": {
+            "bls key": {
+                "blsPossessionProof": "00760d3492f0b57cd3f894d820c667891388931a29c66d5c38bcd3297de9fba36b9ce9c831b489489018b40b22eaf63f0ac347defa0678c172853f131078df9799ab0320cb3b57ec47052733dce56d48f4b0a706ea5464a58950390ac95a0569",
+                "blsPubKey": "0e4ffdd7aaa5f50218df1def143073c0efa1858e3fb95399383d2966b46e30ad915c4ac5f47a48b8d421ef11faa7096414841bbfa7bfe6f2403774c9efabe6505505547119732b621145139b85c9e505a26a178f563387839b1c0ac955a1a1c70b3cbae84183ede5e455ded21d7f9761ee71c7f6f8390bdc1a9c44d2841dcac55dac62fbcc3fb51bc27288022fccfe0d0c44972d12131d788e8e9e92cc4a2dbec118c7f9a03fa8fbdd4674dee01fe1fd3ef8aa7d4e662c86d6619e7308dd478a"
+            },
+            "cost": 340000000,
+            "margin": "1/20",
+            "metadata": null,
+            "owners": [
+                "de798a883255564bcdf1a8537049d13868955156587101e656e5c509"
+            ],
+            "pledge": 1000,
+            "pool id": "pool1pc7mxrddjkqahnjkd6xncr2cyulses5n5827x7t2eu6lzlsl00n",
+            "relays": [],
+            "reward account": "stake_test1ur08nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgm73w92",
+            "vrf key hash": "855a234e281bfe976d7b273479cfb21b440c1c74e3fc97bcc6605667ec0aaea3"
+        }
+    }
+}

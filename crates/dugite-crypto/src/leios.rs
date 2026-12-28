@@ -30,10 +30,31 @@ pub fn proves_possession(public_key: &[u8], proof: &[u8]) -> bool {
     proof.verify(true, &message, POSSESSION_DST, &[], &key, true) == BLST_ERROR::BLST_SUCCESS
 }
 
+/// Whether the bytes decode as a public key and a proof of possession: uncompressed points of the
+/// curve other than that at infinity (L464-480, L652-672). The subgroup is not checked there.
+pub fn are_points(public_key: &[u8], proof: &[u8]) -> bool {
+    // The second bit of an encoding says "at infinity".
+    let finite = |point: &[u8]| point.first().is_some_and(|first| first & 0x40 == 0);
+    finite(public_key)
+        && finite(proof)
+        && PublicKey::deserialize(public_key).is_ok()
+        && Signature::deserialize(proof).is_ok()
+}
+
 /// `hashLeiosVerificationKey` (cardano-ledger-core 12.0.1 `State/StakePool.hs` L549): Blake2b-256
 /// of the uncompressed public key.
 pub fn hash_public_key(public_key: &[u8]) -> Hash32 {
     blake2b_256(public_key)
+}
+
+/// What a pool registers for its secret key, 32 bytes, big-endian: the public key and the proof of
+/// possession, both uncompressed (`toLedgerBlsKey`, cardano-api 12.0.0.0
+/// `Cardano/Api/Key/Internal/Leios.hs`). `None` if the bytes are no secret key.
+pub fn registration_key(secret: &[u8]) -> Option<([u8; 192], [u8; 96])> {
+    let secret = blst::min_sig::SecretKey::from_bytes(secret).ok()?;
+    let key = secret.sk_to_pk();
+    let proof = secret.sign(&key.compress(), POSSESSION_DST, &[]);
+    Some((key.serialize(), proof.serialize()))
 }
 
 /// A key pair's public key and proof of possession, both uncompressed. The secret key is derived
@@ -41,9 +62,8 @@ pub fn hash_public_key(public_key: &[u8]) -> Hash32 {
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn key_with_proof(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let secret = blst::min_sig::SecretKey::key_gen(seed, &[]).expect("a seed of 32 bytes or more");
-    let key = secret.sk_to_pk();
-    let proof = secret.sign(&key.compress(), POSSESSION_DST, &[]);
-    (key.serialize().to_vec(), proof.serialize().to_vec())
+    let (key, proof) = registration_key(&secret.to_bytes()).expect("a secret key");
+    (key.to_vec(), proof.to_vec())
 }
 
 #[cfg(test)]
@@ -56,6 +76,12 @@ mod tests {
         let (other_key, other_proof) = key_with_proof(&[2; 32]);
         assert_eq!((key.len(), proof.len()), (192, 96));
         assert!(proves_possession(&key, &proof));
+        assert!(are_points(&key, &proof));
+        let infinity = |size: usize| [&[0x40u8][..], &vec![0; size - 1]].concat();
+        assert!(!are_points(&infinity(192), &proof));
+        assert!(!are_points(&key, &infinity(96)));
+        assert!(!are_points(&[1; 192], &proof));
+        assert!(!are_points(&key, &[1; 96]));
         assert!(proves_possession(&other_key, &other_proof));
         assert!(!proves_possession(&key, &other_proof));
         assert!(!proves_possession(&other_key, &proof));

@@ -14090,7 +14090,15 @@ fn genesis_pool_registration(
         relays: pool.relays.iter().map(|r| r.to_ledger()).collect(),
         metadata_url: pool.metadata.as_ref().map(|m| m.url.clone()),
         metadata_hash: pool.metadata.as_ref().map(|m| m.hash.clone()),
-        bls_key: None,
+        // `mkStakePoolState (nes ^. nesELL) ..` at the genesis, of epoch 0. The proof of
+        // possession was checked when the file was read.
+        bls_key: pool
+            .bls_key
+            .as_ref()
+            .map(|key| dugite_ledger::state::RegisteredBlsKey::Active {
+                public_key: key.public_key.clone(),
+                registered_in: dugite_primitives::time::EpochNo(0),
+            }),
     }
 }
 

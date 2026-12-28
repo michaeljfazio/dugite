@@ -269,8 +269,11 @@ fn pool_params(d: &mut Decoder<'_>, remaining: u64, era: CertEra) -> Result<Pool
         match d.datatype()? {
             Type::Array | Type::ArrayIndef => {
                 expect_array(d, 2, "BlsKey")?;
-                let pk = bytes_len(d, 96, "BLS public key")?;
-                let pop = bytes_len(d, 48, "BLS proof of possession")?;
+                let pk = bytes_len(d, 192, "BLS public key")?;
+                let pop = bytes_len(d, 96, "BLS proof of possession")?;
+                if !dugite_crypto::leios::are_points(&pk, &pop) {
+                    bail!("BLS key: not on the curve");
+                }
                 bls = Some((pk, pop));
                 fields = 10;
             }

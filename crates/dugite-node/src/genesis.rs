@@ -8,7 +8,7 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::nonce::Nonce;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::GenesisSlotLength;
-use dugite_primitives::transaction::{DRep, Rational};
+use dugite_primitives::transaction::{DRep, PoolBlsKey, Rational};
 use dugite_primitives::value::Lovelace;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -778,6 +778,7 @@ pub struct ShelleyGenesisStaking {
 #[serde(try_from = "RawGenesisPool")]
 pub struct ShelleyGenesisPool {
     pub vrf: Hash32,
+    pub bls_key: Option<PoolBlsKey>,
     pub pledge: u64,
     pub cost: u64,
     /// `ppMargin :: UnitInterval`
@@ -798,7 +799,7 @@ struct RawGenesisPool {
     public_key: Option<serde_json::Value>,
     vrf: Hash32,
     #[serde(default)]
-    bls_key: Option<serde_json::Value>,
+    bls_key: Option<RawBlsKey>,
     pledge: u64,
     cost: u64,
     #[serde(deserialize_with = "de_pool_margin")]
@@ -812,6 +813,32 @@ struct RawGenesisPool {
     // `Option::deserialize` makes the key required, and `null` still `None`.
     #[serde(deserialize_with = "Option::deserialize")]
     metadata: Option<GenesisPoolMetadata>,
+}
+
+/// `FromJSON BlsKey` (cardano-ledger-core 12.0.1 `State/StakePool.hs` L568-582).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawBlsKey {
+    bls_pub_key: String,
+    bls_possession_proof: String,
+}
+
+impl TryFrom<RawBlsKey> for PoolBlsKey {
+    type Error = String;
+
+    fn try_from(raw: RawBlsKey) -> std::result::Result<Self, String> {
+        let bytes = |name: &str, text: &str| {
+            hex::decode(text).map_err(|e| format!("genesis pool: `blsKey`: `{name}`: {e}"))
+        };
+        let key = PoolBlsKey {
+            public_key: bytes("blsPubKey", &raw.bls_pub_key)?,
+            possession_proof: bytes("blsPossessionProof", &raw.bls_possession_proof)?,
+        };
+        if !dugite_crypto::leios::are_points(&key.public_key, &key.possession_proof) {
+            return Err("genesis pool: `blsKey`: not two points of the curves".into());
+        }
+        Ok(key)
+    }
 }
 
 /// aeson's `(obj .: first) <|> (obj .: second)` (`State/StakePool.hs` L595, L601, cardano-ledger
@@ -848,16 +875,13 @@ impl TryFrom<RawGenesisPool> for ShelleyGenesisPool {
         // Parsed as Haskell parses it, then dropped: the pool is registered under the key
         // of its map entry.
         let _pool_id: Hash28 = either_key(("poolId", raw.pool_id), ("publicKey", raw.public_key))?;
-        if raw.bls_key.is_some() {
-            // Haskell keeps the key; the ledger state here has nowhere to put it.
-            return Err("genesis pool: `blsKey` is not supported".into());
-        }
         let account_address: GenesisAccountAddress = either_key(
             ("accountAddress", raw.account_address),
             ("rewardAccount", raw.reward_account),
         )?;
         Ok(ShelleyGenesisPool {
             vrf: raw.vrf,
+            bls_key: raw.bls_key.map(PoolBlsKey::try_from).transpose()?,
             pledge: raw.pledge,
             cost: raw.cost,
             margin: raw.margin,
@@ -1152,6 +1176,7 @@ impl ShelleyGenesis {
             .with_context(|| format!("Shelley genesis extraConfig: {}", path.display()))?;
         genesis
             .check_delegations_target_registered_pools()
+            .and_then(|()| genesis.check_pool_keys())
             .with_context(|| format!("Shelley genesis staking: {}", path.display()))?;
         let hash = dugite_primitives::hash::blake2b_256(content.as_bytes());
         debug!(
@@ -1218,6 +1243,21 @@ impl ShelleyGenesis {
         // `resolveShelleyInitialFunds` (`LedgerState.hs` L1637-1643) does the same
         // (`secInitialFunds = NoInjection`) for the field it resolves.
         self.extra_config = Some(ShelleyExtraConfig::default());
+        Ok(())
+    }
+
+    /// Refuse a genesis pool whose BLS key has no good proof of possession: `verifyBlsKey` fails
+    /// and `injectStakePools` is an `error` (cardano-ledger 12.0.1 `Shelley/Transition.hs`
+    /// L540-543).
+    fn check_pool_keys(&self) -> Result<()> {
+        for (id, pool) in self.staking.iter().flat_map(|staking| staking.pools.iter()) {
+            if let Some(key) = &pool.bls_key {
+                anyhow::ensure!(
+                    dugite_crypto::leios::proves_possession(&key.public_key, &key.possession_proof),
+                    "Genesis pool {id}: the proof of possession of its BLS key is not good"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -4948,6 +4988,27 @@ mod tests {
             .expect("a second resolution succeeds");
         assert_eq!(seeded(&g), once, "and changes nothing");
         assert_eq!(once.0.len(), 21);
+    }
+
+    #[test]
+    fn a_pool_key_needs_a_good_proof_of_possession() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |secret: u8, proof_of: u8| {
+            let key = |n: u8| dugite_crypto::leios::registration_key(&[n; 32]).unwrap();
+            let json = with(&legacy_layout(CLI_11_7_GENESIS), |v| {
+                let pools = v["staking"]["pools"].as_object_mut().unwrap();
+                pools.values_mut().next().unwrap()["blsKey"] = serde_json::json!({
+                    "blsPubKey": hex::encode(key(secret).0),
+                    "blsPossessionProof": hex::encode(key(proof_of).1),
+                });
+            });
+            ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json))
+        };
+        let (genesis, _) = load(1, 1).expect("a good key");
+        let pools = &genesis.staking.as_ref().unwrap().pools;
+        assert_eq!(pools.iter().filter(|(_, p)| p.bls_key.is_some()).count(), 1);
+        let e = format!("{:#}", load(1, 2).unwrap_err());
+        assert!(e.contains("proof of possession"), "{e}");
     }
 
     #[test]

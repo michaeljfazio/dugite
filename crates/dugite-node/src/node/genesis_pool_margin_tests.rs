@@ -178,3 +178,46 @@ fn a_pool_with_both_names_of_a_field_is_read_as_haskell_reads_it() {
         }
     }
 }
+
+/// `blsKey` is optional, and a pool that has one is registered with it from epoch 0
+/// (`mkStakePoolState (nes ^. nesELL) ..`, cardano-ledger 12.0.1 `Shelley/Transition.hs` L541).
+#[test]
+fn a_pool_key_is_registered_from_the_genesis_epoch() {
+    let with_key = |json: &str| -> Result<ShelleyGenesisPool, String> {
+        serde_json::from_str(&format!(
+            r#"{{ "cost": 340000000, "margin": 0, "metadata": null, "owners": [], "pledge": 1,
+                "poolId": "{POOL}", "vrf": "{VRF}", "relays": [], "blsKey": {json},
+                "accountAddress": {{ "credential": {{ "keyHash": "{POOL}" }}, "network": "Testnet" }} }}"#
+        ))
+        .map_err(|e| e.to_string())
+    };
+    let (key, proof) = dugite_crypto::leios::registration_key(&[1; 32]).unwrap();
+    let json = |key: &[u8], proof: &[u8]| {
+        format!(
+            r#"{{ "blsPubKey": "{}", "blsPossessionProof": "{}" }}"#,
+            hex::encode(key),
+            hex::encode(proof)
+        )
+    };
+    let registered = |json: &str| {
+        let pool = with_key(json).unwrap();
+        genesis_pool_registration(Hash28::from_hex(POOL).unwrap(), &pool).bls_key
+    };
+    assert_eq!(registered("null"), None);
+    assert_eq!(
+        registered(&json(&key, &proof)),
+        Some(dugite_ledger::state::RegisteredBlsKey::Active {
+            public_key: key.to_vec(),
+            registered_in: dugite_primitives::time::EpochNo(0),
+        })
+    );
+    for refused in [
+        json(&key[..96], &proof),
+        json(&key, &[1; 96]),
+        json(&proof, &key),
+        r#"{ "blsPubKey": "00" }"#.into(),
+        "7".into(),
+    ] {
+        assert!(with_key(&refused).is_err(), "{refused}");
+    }
+}

@@ -1,0 +1,5 @@
+{
+    "type": "BlsVerificationKey_bls12-381-BLS-Signature-Minimal-Signature-Size",
+    "description": "BLS12-381 verification key",
+    "cborHex": "58c00e4ffdd7aaa5f50218df1def143073c0efa1858e3fb95399383d2966b46e30ad915c4ac5f47a48b8d421ef11faa7096414841bbfa7bfe6f2403774c9efabe6505505547119732b621145139b85c9e505a26a178f563387839b1c0ac955a1a1c70b3cbae84183ede5e455ded21d7f9761ee71c7f6f8390bdc1a9c44d2841dcac55dac62fbcc3fb51bc27288022fccfe0d0c44972d12131d788e8e9e92cc4a2dbec118c7f9a03fa8fbdd4674dee01fe1fd3ef8aa7d4e662c86d6619e7308dd478a"
+}
