@@ -435,6 +435,10 @@ impl EraRules for ConwayRules {
         // and dispatch each one to both handlers (non-matching cert variants
         // are no-ops), preserving Haskell's sequential semantics.
         for (cert_index, cert) in tx.body.certificates.iter().enumerate() {
+            if let (Era::Dijkstra, Certificate::PoolRegistration(pool)) = (ctx.era, cert) {
+                super::dijkstra_pool::apply_registration(pool, ctx.current_epoch, certs, epochs);
+                continue;
+            }
             common::apply_shelley_cert(
                 cert,
                 cert_index,
@@ -642,7 +646,7 @@ impl EraRules for ConwayRules {
         // Apply future pool parameters (re-registrations deferred from previous epoch).
         if !certs.future_pool_params.is_empty() {
             let pool_params = Arc::make_mut(&mut certs.pool_params);
-            for (pool_id, pool_reg) in certs.future_pool_params.drain() {
+            for (pool_id, pool_reg) in std::mem::take(&mut certs.future_pool_params) {
                 if pool_params.contains_key(&pool_id) {
                     pool_params.insert(pool_id, pool_reg);
                 }
@@ -1946,7 +1950,7 @@ fn make_empty_cert_sub() -> CertSubState {
     CertSubState {
         delegations: imbl::HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
-        future_pool_params: HashMap::new(),
+        future_pool_params: Default::default(),
         pending_retirements: HashMap::new(),
         vrf_key_hashes: Default::default(),
         reward_accounts: imbl::HashMap::new(),
@@ -1962,6 +1966,7 @@ fn make_empty_cert_sub() -> CertSubState {
         pending_mir_treasury: std::collections::HashMap::new(),
         pending_mir_delta_reserves: 0,
         pending_mir_delta_treasury: 0,
+        bls_key_hashes: Default::default(),
     }
 }
 
@@ -2118,6 +2123,7 @@ mod tests {
             conway_genesis: None,
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         }
     }
 
@@ -2138,7 +2144,7 @@ mod tests {
         CertSubState {
             delegations: imbl::HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
-            future_pool_params: HashMap::new(),
+            future_pool_params: Default::default(),
             pending_retirements: HashMap::new(),
             vrf_key_hashes: Default::default(),
             reward_accounts: imbl::HashMap::new(),
@@ -2154,6 +2160,7 @@ mod tests {
             pending_mir_treasury: std::collections::HashMap::new(),
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
+            bls_key_hashes: Default::default(),
         }
     }
 
@@ -4005,6 +4012,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         Arc::make_mut(&mut certs.pool_params).insert(pool_id, pool_reg);
         certs.pool_deposits.insert(pool_id, 500_000_000);
@@ -4064,6 +4072,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         if let Some(deposit) = stored {
@@ -4663,6 +4672,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
 
@@ -4768,6 +4778,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let run = |v3_pre: Option<Vec<i64>>| {
@@ -4855,6 +4866,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let mut utxo = make_utxo_sub(vec![]);
@@ -4952,6 +4964,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let mut utxo = make_utxo_sub(vec![]);
@@ -5033,6 +5046,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let mut utxo = make_utxo_sub(vec![]);
@@ -5116,6 +5130,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let mut utxo = make_utxo_sub(vec![]);
@@ -5231,6 +5246,7 @@ mod tests {
             conway_genesis: Some(&genesis),
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         // Build a Conway-era ledger sub-state with governance that diverges
@@ -5993,6 +6009,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             let stake_key = Hash32::from_bytes([150u8 + i; 32]);
@@ -6020,6 +6037,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6239,6 +6258,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             let stake_key = Hash32::from_bytes([150u8 + i; 32]);
@@ -6263,6 +6283,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6471,6 +6493,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             let stake_key = Hash32::from_bytes([150u8 + i; 32]);
@@ -6499,6 +6522,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());

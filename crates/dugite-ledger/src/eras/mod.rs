@@ -11,6 +11,7 @@ pub mod byron_witness;
 pub mod common;
 pub mod conway;
 pub mod dijkstra;
+pub(crate) mod dijkstra_pool;
 pub mod dijkstra_unjudged;
 mod epoch_steps;
 pub mod shelley;
@@ -75,6 +76,9 @@ pub struct RuleContext<'a> {
     pub conway_genesis: Option<&'a ConwayGenesisInit>,
     /// The Dijkstra genesis, which the translation into that era needs.
     pub dijkstra_genesis: Option<&'a dugite_primitives::genesis::DijkstraGenesis>,
+    /// For how many epochs after its registration a pool's BLS key counts, see
+    /// `LedgerState::leios_max_key_age`.
+    pub leios_max_key_age: u32,
     /// Maximum lovelace supply (Haskell `Globals.maxLovelaceSupply`). Threaded
     /// from `LedgerState.max_lovelace_supply` so reward calculations use the
     /// genesis-derived cap, not the mainnet constant.

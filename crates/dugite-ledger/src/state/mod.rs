@@ -185,6 +185,9 @@ pub struct LedgerState {
     /// there would refuse the first block of the next hard fork. It is known again
     /// from the next epoch on.
     pub blocks_after_voting: Option<u32>,
+    /// The endorser block that the last block announces (`lsLastEbAnnouncement`, cardano-ledger
+    /// 12.0.1). `None` before Dijkstra.
+    pub last_eb_announcement: Option<EbAnnouncement>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -257,6 +260,9 @@ pub struct LedgerState {
     /// Security parameter k — maximum rollback depth.
     /// Not persisted in snapshots; set from genesis config at startup.
     pub security_param: u64,
+    /// For how many slots a KES key lasts, from the genesis; not in snapshots. See
+    /// [`Self::leios_max_key_age`].
+    pub kes_key_lifetime: u64,
     /// Conway genesis initialization data (needed by era-transition rules).
     /// Populated from conway-genesis.json at node startup; not persisted in snapshots.
     pub conway_genesis_init: Option<crate::eras::ConwayGenesisInit>,
@@ -1459,6 +1465,43 @@ impl StakeSnapshot {
             .iter()
             .filter_map(|(id, stake)| Some((id, *stake, self.pool_params.get(id)?)))
     }
+
+    /// The Leios committee of the epoch after the one that began with this snapshot, in which it
+    /// is the `set` (CIP-0164; cardano-ledger-core 12.0.1 `State/Leios.hs` L92-124,
+    /// `State/SnapShots.hs` L464-470): the pools with the most stake, equal stakes in ascending
+    /// order of pool id. Empty before Dijkstra.
+    ///
+    /// It is a function of the snapshot, so it is not stored; cardano-node keeps it beside the
+    /// `set` snapshot because its `set` has neither the size nor the age.
+    pub fn leios_committee(&self) -> Vec<LeiosSeat> {
+        if self.leios_committee_size == 0 {
+            return Vec::new();
+        }
+        let total_active_stake = Lovelace(self.pool_stake.values().map(|s| s.0).sum());
+        let committee_epoch = self.epoch.0.saturating_add(1);
+        let mut candidates: Vec<_> = self.pool_distr().collect();
+        candidates.sort_unstable_by_key(|(id, stake, _)| (std::cmp::Reverse(stake.0), **id));
+        candidates.truncate(usize::from(self.leios_committee_size));
+        let seat = |(id, stake, pool): (&Hash28, Lovelace, &PoolRegistration)| LeiosSeat {
+            pool: *id,
+            stake,
+            total_active_stake,
+            public_key: match &pool.bls_key {
+                Some(RegisteredBlsKey::Active {
+                    public_key,
+                    registered_in,
+                }) if committee_epoch
+                    < registered_in
+                        .0
+                        .saturating_add(u64::from(self.leios_max_key_age)) =>
+                {
+                    Some(public_key.clone())
+                }
+                _ => None,
+            },
+        };
+        candidates.into_iter().map(seat).collect()
+    }
 }
 
 /// A snapshot of the stake distribution at an epoch boundary.
@@ -1497,6 +1540,41 @@ pub struct StakeSnapshot {
     /// `selfDelegatedOwners = owners ∩ spsDelegators`), zero-stake ones
     /// included. Pools with none have no entry.
     pub pool_self_delegated_owners: HashMap<Hash28, Vec<Hash28>>,
+    /// `msLeiosCommitteeSize`: `leiosCommitteeSize` when the snapshot was taken, 0 before
+    /// Dijkstra. See [`Self::leios_committee`].
+    pub leios_committee_size: u16,
+    /// `msLeiosMaxKeyAge`: for how many epochs after its registration a pool's BLS key counts.
+    /// 0 before Dijkstra.
+    pub leios_max_key_age: u32,
+}
+
+/// `EbAnnouncement` (cardano-ledger-core 12.0.1 `State/Leios.hs` L136-147): an announced endorser
+/// block and the header that announces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EbAnnouncement {
+    pub announcement: dugite_primitives::block::EbReferencesAnnouncement,
+    /// The pool that issued the header, which only the state of the headers holds in cardano-node
+    /// (`LeiosAnnouncement`, ouroboros-consensus 12.0.1 `Leios/Protocol.hs` L73-75).
+    pub issuer: Hash28,
+    pub slot: SlotNo,
+    pub header_hash: Hash32,
+    /// Whether the transactions of the endorser block have been applied (rule `EB`).
+    pub is_applied: bool,
+}
+
+impl EbAnnouncement {
+    /// What the BBODY rule leaves after `block`: its header's announcement, or none, whatever the
+    /// block before announced (`Dijkstra/Rules/Bbody.hs` L481-492).
+    fn of(block: &dugite_primitives::block::Block) -> Option<Self> {
+        let announcement = block.header.leios.as_deref()?.eb_announcement?;
+        Some(EbAnnouncement {
+            announcement,
+            issuer: dugite_primitives::hash::blake2b_224(&block.header.issuer_vkey),
+            slot: block.slot(),
+            header_hash: *block.hash(),
+            is_applied: false,
+        })
+    }
 }
 
 impl StakeSnapshot {
@@ -1513,6 +1591,8 @@ impl StakeSnapshot {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: HashMap::new(),
             pool_self_delegated_owners: HashMap::new(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         }
     }
 }
@@ -1535,6 +1615,70 @@ pub struct PoolRegistration {
     pub metadata_url: Option<String>,
     /// Pool metadata hash, the bytes as registered (`pmHash :: ByteArray`, any length)
     pub metadata_hash: Option<Vec<u8>>,
+    /// The key that the pool votes on endorser blocks with, from Dijkstra on.
+    pub bls_key: Option<RegisteredBlsKey>,
+}
+
+impl PoolRegistration {
+    /// The parameters as registered. A BLS key is that of future parameters: the one of a new
+    /// pool still has to get its age.
+    pub(crate) fn from_certificate(params: &dugite_primitives::transaction::PoolParams) -> Self {
+        PoolRegistration {
+            pool_id: params.operator,
+            vrf_keyhash: params.vrf_keyhash,
+            pledge: params.pledge,
+            cost: params.cost,
+            margin_numerator: params.margin.numerator,
+            margin_denominator: params.margin.denominator,
+            reward_account: params.reward_account.clone(),
+            owners: params.pool_owners.clone(),
+            relays: params.relays.clone(),
+            metadata_url: params.pool_metadata.as_ref().map(|m| m.url.clone()),
+            metadata_hash: params.pool_metadata.as_ref().map(|m| m.hash.clone()),
+            bls_key: params.bls_key.clone().map(RegisteredBlsKey::Future),
+        }
+    }
+}
+
+/// A pool's BLS key as the ledger state holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisteredBlsKey {
+    /// `BlsKeyState`, of an active pool (`spsBlsKey`): the uncompressed public key, and the epoch
+    /// that its age counts from. The proof of possession has done its work and is gone.
+    Active {
+        public_key: Vec<u8>,
+        registered_in: EpochNo,
+    },
+    /// `BlsKey`, of parameters that wait for the epoch boundary (`psFutureStakePoolParams`): as
+    /// the certificate had it.
+    Future(dugite_primitives::transaction::PoolBlsKey),
+}
+
+impl RegisteredBlsKey {
+    /// The uncompressed public key.
+    pub fn public_key(&self) -> &[u8] {
+        match self {
+            RegisteredBlsKey::Active { public_key, .. } => public_key,
+            RegisteredBlsKey::Future(key) => &key.public_key,
+        }
+    }
+
+    /// `BlsVerKeyHash`, by which `psBlsKeyHashes` knows the key.
+    pub fn key_hash(&self) -> Hash32 {
+        dugite_crypto::leios::hash_public_key(self.public_key())
+    }
+}
+
+/// One seat of the Leios voting committee (`LeiosSeat`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeiosSeat {
+    pub pool: Hash28,
+    /// `seatWeight` is `stake / total`, the pool's share of the active stake.
+    pub stake: Lovelace,
+    pub total_active_stake: Lovelace,
+    /// The uncompressed public key, `None` for a pool that has none or whose key is too old:
+    /// it has the seat all the same.
+    pub public_key: Option<Vec<u8>>,
 }
 
 /// Haskell `computeDRepExpiry`: `(current + drepActivity) - numDormantEpochs`,
@@ -1757,7 +1901,7 @@ impl LedgerState {
             certs: CertSubState {
                 delegations: ImblHashMap::new(),
                 pool_params: Arc::new(HashMap::new()),
-                future_pool_params: HashMap::new(),
+                future_pool_params: Default::default(),
                 pending_retirements: HashMap::new(),
                 vrf_key_hashes: ImblHashMap::new(),
                 reward_accounts: ImblHashMap::new(),
@@ -1771,6 +1915,7 @@ impl LedgerState {
                 pending_mir_treasury: std::collections::HashMap::new(),
                 pending_mir_delta_reserves: 0,
                 pending_mir_delta_treasury: 0,
+                bls_key_hashes: Default::default(),
             },
             gov: GovSubState {
                 governance: Arc::new(GovernanceState::default()),
@@ -1824,6 +1969,7 @@ impl LedgerState {
             pending_era_transition: None,
             era_starts: Vec::new(),
             blocks_after_voting: Some(0),
+            last_eb_announcement: None,
             epoch: EpochNo(0),
             epoch_length: 432000,          // mainnet default
             shelley_transition_epoch: 208, // mainnet default
@@ -1840,6 +1986,7 @@ impl LedgerState {
             randomness_stabilisation_window: 172800, // 4k/f on mainnet: ceil(4*2160/0.05)
             stability_window_3kf: 129600,            // 3k/f on mainnet: ceil(3*2160/0.05)
             security_param: 2160,
+            kes_key_lifetime: 62 * 129_600, // mainnet default
             conway_genesis_init: None,
             dijkstra_genesis: None,
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
@@ -1962,7 +2109,7 @@ impl LedgerState {
         }
 
         // ── Future pool params ───────────────────────────────────────────
-        let mut future_pool_params = HashMap::new();
+        let mut future_pool_params = ImblHashMap::new();
         for (pool_id, pool) in &hs.new_epoch_state.cert_state.pstate.future_pool_params {
             future_pool_params.insert(*pool_id, convert_pool_registration(*pool_id, pool, network));
         }
@@ -2016,6 +2163,24 @@ impl LedgerState {
         // ── Opcert counters ──────────────────────────────────────────────
         let opcert_counters = hs.praos_state.opcert_counters.clone();
 
+        // The ledger and the header state both have the announcement of the last header, only the
+        // latter with the issuer.
+        let announced_by = match (hs.last_eb_announcement, hs.praos_state.leios_announcement) {
+            (None, _) => Hash28::ZERO,
+            (
+                Some(eb),
+                Some(dugite_serialization::haskell_snapshot::types::HaskellCertifiable::Announced(
+                    issuer,
+                    announcement,
+                )),
+            ) if announcement == eb.announcement => issuer,
+            (Some(_), other) => {
+                return Err(format!(
+                    "lsLastEbAnnouncement is not what the header state has: {other:?}"
+                ))
+            }
+        };
+
         // ── Epoch block production ───────────────────────────────────────
         let epoch_blocks_by_pool = hs.new_epoch_state.blocks_made_cur.clone();
         let epoch_block_count: u64 = epoch_blocks_by_pool.values().sum();
@@ -2024,21 +2189,39 @@ impl LedgerState {
         //
         // The owners of a pool are those its snapshot holds, not those
         // registered now; see `convert_stake_snapshot`.
-        let mark_snapshot = convert_stake_snapshot(
+        let mut mark_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.mark,
             hs.epoch,
             &pool_params_map,
             network,
         )
         .map_err(|e| format!("mark snapshot: {e}"))?;
+        let wire = &hs.new_epoch_state.snapshots;
+        if let Some(epoch) = wire.mark_epoch.filter(|epoch| *epoch != hs.epoch) {
+            return Err(format!(
+                "mark snapshot: msEpochNo is {}, the state is of epoch {}",
+                epoch.0, hs.epoch.0
+            ));
+        }
+        mark_snapshot.leios_committee_size = wire.mark_leios_committee_size;
+        mark_snapshot.leios_max_key_age = wire.mark_leios_max_key_age;
         let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
-        let set_snapshot = convert_stake_snapshot(
+        let mut set_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
             &pool_params_map,
             network,
         )
         .map_err(|e| format!("set snapshot: {e}"))?;
+        // cardano-node keeps the committee beside the `set` instead of the size and the age it
+        // was selected with. The number of seats selects the same pools as the size did. The age
+        // is that of the mark, unless a parameter change lies between: then the check fails.
+        set_snapshot.leios_committee_size = u16::try_from(wire.set_leios_committee.len())
+            .map_err(|_| "ssLeiosCommittee: more than 65535 seats".to_string())?;
+        if !wire.set_leios_committee.is_empty() {
+            set_snapshot.leios_max_key_age = wire.mark_leios_max_key_age;
+        }
+        check_imported_leios_committee(&set_snapshot, &wire.set_leios_committee)?;
         let go_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.go,
             EpochNo(hs.epoch.0.saturating_sub(2)),
@@ -2418,6 +2601,14 @@ impl LedgerState {
                 pending_mir_treasury,
                 pending_mir_delta_reserves: to_treasury.max(0),
                 pending_mir_delta_treasury: (-to_treasury).max(0),
+                bls_key_hashes: hs
+                    .new_epoch_state
+                    .cert_state
+                    .pstate
+                    .bls_key_hashes
+                    .iter()
+                    .copied()
+                    .collect(),
             },
             gov: GovSubState {
                 governance: Arc::new(gov),
@@ -2471,7 +2662,7 @@ impl LedgerState {
             },
             header_history: None,
             tip,
-            era: Era::Conway,
+            era: hs.era,
             pending_era_transition: None,
             // The eras of epoch 0 come from the configuration (`eras_of_own_epochs`).
             era_starts: hs
@@ -2481,6 +2672,13 @@ impl LedgerState {
                 .copied()
                 .collect(),
             blocks_after_voting: hs.blocks_after_voting,
+            last_eb_announcement: hs.last_eb_announcement.map(|eb| EbAnnouncement {
+                announcement: eb.announcement,
+                issuer: announced_by,
+                slot: eb.slot,
+                header_hash: eb.header_hash,
+                is_applied: eb.is_applied,
+            }),
             epoch: hs.epoch,
             // Genesis-derived fields — caller applies via set_epoch_length() etc.
             epoch_length: 432000,
@@ -2502,7 +2700,8 @@ impl LedgerState {
             byron: crate::eras::byron::ByronSubState::default(),
             update_quorum: 5,
             hard_fork_triggers: Default::default(),
-            node_network: None, // Will be set by caller
+            node_network: None,             // Will be set by caller
+            kes_key_lifetime: 62 * 129_600, // Will be set by caller
             network_magic: dugite_primitives::network::NetworkId::Mainnet.magic(), // Will be set by caller
             // Will be recalculated by set_epoch_length()
             randomness_stabilisation_window: 0,
@@ -2616,6 +2815,7 @@ impl LedgerState {
             pending_era_transition: self.pending_era_transition,
             era_starts: self.era_starts.clone(),
             blocks_after_voting: self.blocks_after_voting,
+            last_eb_announcement: self.last_eb_announcement,
             epoch: self.epoch,
             epoch_length: self.epoch_length,
             shelley_transition_epoch: self.shelley_transition_epoch,
@@ -2632,6 +2832,7 @@ impl LedgerState {
             randomness_stabilisation_window: self.randomness_stabilisation_window,
             stability_window_3kf: self.stability_window_3kf,
             security_param: self.security_param,
+            kes_key_lifetime: self.kes_key_lifetime,
             conway_genesis_init: self.conway_genesis_init.clone(),
             dijkstra_genesis: self.dijkstra_genesis.clone(),
             max_lovelace_supply: self.max_lovelace_supply,
@@ -2678,6 +2879,13 @@ impl LedgerState {
             .unwrap_or(dugite_primitives::time::SlotNo(0));
         self.epochs.rupd_pulser_started =
             window.classify(tip_slot) != crate::state::reward_pulser::RewardTiming::TooEarly;
+    }
+
+    /// `leiosMaxKeyAge`: for how many epochs after its registration the BLS key of a pool counts
+    /// for the Leios committee (cardano-ledger 12.0.1, `Dijkstra/Rules/Snap.hs` L177-179).
+    pub fn leios_max_key_age(&self) -> u32 {
+        let epochs = self.kes_key_lifetime.div_ceil(self.epoch_length.max(1));
+        u32::try_from(epochs.saturating_add(2)).unwrap_or(u32::MAX)
     }
 
     pub fn set_epoch_length(&mut self, epoch_length: u64, security_param: u64) {
@@ -2806,6 +3014,7 @@ impl LedgerState {
                 snapshot_state.node_network = self.node_network;
                 snapshot_state.network_magic = self.network_magic;
                 snapshot_state.security_param = self.security_param;
+                snapshot_state.kes_key_lifetime = self.kes_key_lifetime;
                 snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
                 snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
                 snapshot_state.dijkstra_genesis = self.dijkstra_genesis.take();
@@ -4166,6 +4375,8 @@ impl LedgerState {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         self.epochs.snapshots.mark = Some(snap.clone());
@@ -4194,8 +4405,11 @@ impl LedgerState {
     /// `injectIntoTestState` (`resetStakeDistribution`, which seeds only
     /// `ssStakeMark` and `nesPd`). `mkSetSnapShot`/`mkGoSnapShot`
     /// (cardano-ledger-core `State/SnapShots.hs:499-521`) copy the mark's
-    /// `SnapShot` unchanged; the Leios committee they also build is empty
-    /// before Dijkstra. `ssFee`, `nesBprev` and the epoch are untouched.
+    /// `SnapShot` unchanged. `ssFee`, `nesBprev` and the epoch are untouched.
+    ///
+    /// A chain that starts in Dijkstra has a Leios committee from its first epoch on
+    /// (cardano-ledger 12.0.1 `Dijkstra/Transition.hs`, `seatInitialLeiosCommittee`),
+    /// and the VRF and BLS keys of its genesis pools count as in use (`injectIntoTestState`).
     ///
     /// Only the epoch-0 branch is reachable: the injection runs on the era
     /// that `injectInitialExtLedgerState` reaches at slot 0, and an era is
@@ -4207,13 +4421,23 @@ impl LedgerState {
     /// A genesis without staking leaves `mark` as `None` (Haskell: an empty
     /// snapshot), and `set`/`go` stay `None` (also empty).
     pub fn seed_initial_stake_snapshots(&mut self) {
-        let Some(mark) = self.epochs.snapshots.mark.as_ref() else {
+        let (committee_size, max_key_age) = match &self.epochs.protocol_params.dijkstra {
+            Some(own) => (own.leios_committee_size, self.leios_max_key_age()),
+            None => (0, 0),
+        };
+        if self.epochs.protocol_params.dijkstra.is_some() {
+            // `populateBlsKeyHashes . populateVRFKeyHashes`
+            crate::eras::dijkstra_pool::recount_keys(&mut self.certs);
+        }
+        let Some(mark) = self.epochs.snapshots.mark.as_mut() else {
             return;
         };
+        // seedGo: go = mkGoSnapShot set, the stake alone
+        let go = mark.clone();
+        mark.leios_committee_size = committee_size;
+        mark.leios_max_key_age = max_key_age;
         // seedSet: set = mkSetSnapShot mark
         let set = mark.clone();
-        // seedGo: go = mkGoSnapShot set (the set just seeded)
-        let go = set.clone();
         self.epochs.snapshots.set = Some(set);
         self.epochs.snapshots.go = Some(go);
     }
@@ -4433,6 +4657,7 @@ impl LedgerState {
         self.pending_era_transition = new_state.pending_era_transition;
         self.era_starts = new_state.era_starts.clone();
         self.blocks_after_voting = new_state.blocks_after_voting;
+        self.last_eb_announcement = new_state.last_eb_announcement;
         self.utxo.epoch_fees = new_state.utxo.epoch_fees;
         self.utxo.pending_donations = new_state.utxo.pending_donations;
         // #782: top-level field, not covered by the sub-state copies above.
@@ -4508,7 +4733,53 @@ fn convert_pool_registration(
         relays,
         metadata_url,
         metadata_hash,
+        bls_key: pool.bls_key.as_ref().map(convert_bls_key),
     }
+}
+
+/// Convert a pool's BLS key.
+fn convert_bls_key(
+    key: &dugite_serialization::haskell_snapshot::types::HaskellBlsKey,
+) -> RegisteredBlsKey {
+    use dugite_serialization::haskell_snapshot::types::HaskellBlsKey;
+    match key {
+        HaskellBlsKey::State {
+            public_key,
+            registered_in,
+        } => RegisteredBlsKey::Active {
+            public_key: public_key.clone(),
+            registered_in: *registered_in,
+        },
+        HaskellBlsKey::Certified(key) => RegisteredBlsKey::Future(key.clone()),
+    }
+}
+
+/// Whether the committee computed from an imported `set` snapshot is the one the file has.
+fn check_imported_leios_committee(
+    set: &StakeSnapshot,
+    imported: &[dugite_serialization::haskell_snapshot::types::HaskellLeiosSeat],
+) -> Result<(), String> {
+    let computed = set.leios_committee();
+    if computed.len() != imported.len() {
+        return Err(format!(
+            "ssLeiosCommittee has {} seats, the set snapshot gives {}",
+            imported.len(),
+            computed.len()
+        ));
+    }
+    for (index, (ours, theirs)) in computed.iter().zip(imported).enumerate() {
+        let (num, den) = theirs.weight;
+        let same_weight = u128::from(ours.stake.0) * u128::from(den)
+            == u128::from(num) * u128::from(ours.total_active_stake.0);
+        if !same_weight || ours.public_key != theirs.public_key {
+            return Err(format!(
+                "ssLeiosCommittee: seat {index} is not that of pool {}, which the set snapshot \
+                 gives",
+                ours.pool.to_hex()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Convert a Haskell `HaskellSnapShot` to dugite's `StakeSnapshot`.
@@ -4629,6 +4900,8 @@ fn convert_stake_snapshot(
         epoch_fees: Lovelace(0), // Not stored per-snapshot in Haskell
         epoch_block_count: 0,    // Not stored per-snapshot in Haskell
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     })
 }
 
@@ -4677,6 +4950,7 @@ fn convert_snapshot_pool_registration(
         relays,
         metadata_url,
         metadata_hash,
+        bls_key: pool.bls_key.as_ref().map(convert_bls_key),
     }
 }
 

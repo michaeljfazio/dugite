@@ -267,6 +267,7 @@ pub fn ledger(size: Size) -> LedgerState {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         pools.insert(pool_id, registration);
     }

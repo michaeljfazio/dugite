@@ -12653,6 +12653,9 @@ impl Node {
                 ),
                 update_quorum: g.update_quorum,
                 genesis_delegates: g.gen_delegs_entries(),
+                kes_key_lifetime: g
+                    .max_k_e_s_evolutions
+                    .saturating_mul(g.slots_per_k_e_s_period),
             }),
             genesis_hash: shelley_genesis_hash,
             shelley_transition_epoch,
@@ -14086,6 +14089,7 @@ fn genesis_pool_registration(
         relays: pool.relays.iter().map(|r| r.to_ledger()).collect(),
         metadata_url: pool.metadata.as_ref().map(|m| m.url.clone()),
         metadata_hash: pool.metadata.as_ref().map(|m| m.hash.clone()),
+        bls_key: None,
     }
 }
 
@@ -15833,6 +15837,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
         let pool_params = Arc::make_mut(&mut state.certs.pool_params);

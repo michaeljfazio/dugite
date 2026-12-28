@@ -85,7 +85,10 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
         .iter()
         .map(|err| {
             let mut failure = Vec::new();
-            encode_conway_ledger_pred_failure(&mut Encoder::new(&mut failure), err);
+            let mut enc = Encoder::new(&mut failure);
+            if era_id < DIJKSTRA_ERA_ID || !encode_dijkstra_pool_failure(&mut enc, err) {
+                encode_conway_ledger_pred_failure(&mut enc, err);
+            }
             failure
         })
         .collect();
@@ -103,6 +106,8 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
 
 /// The hard-fork combinator's index of Conway.
 const CONWAY_ERA_ID: u16 = 6;
+/// That of Dijkstra.
+const DIJKSTRA_ERA_ID: u16 = 7;
 
 /// `ConwayLedgerPredFailure` tags in the order Conway's MEMPOOL rule reports them: LEDGER's own
 /// checks, CERTS, GOV, UTXOW (`Conway/Rules/Ledger.hs:376-447`; the two withdrawal failures in
@@ -1156,6 +1161,12 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }),
             _ => partial_fallback(enc, err),
         },
+        TxValidationError::BlsKeyInvalidProofOfPossessionPOOL { pool_id, bls_key } => {
+            encode_bls_key_failure(enc, err, 7, pool_id, bls_key)
+        }
+        TxValidationError::BlsKeyAlreadyRegisteredPOOL { pool_id, bls_key } => {
+            encode_bls_key_failure(enc, err, 8, pool_id, bls_key)
+        }
         TxValidationError::StakePoolRetirementWrongEpochPOOL {
             gt_expected,
             lt_supplied,
@@ -2301,6 +2312,92 @@ fn encode_pool_failure(
     });
 }
 
+/// A failure of Dijkstra's POOL rule (`DijkstraPoolPredFailure`, cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Pool.hs`), with nothing written and `false` if `err` is not one of those that
+/// differ from Conway's.
+///
+/// Two of the failures have another form there: `WrongEpoch` is `[1, gt, lt]` and `WrongNetwork`
+/// `[4, network, pool]`, each mismatch `[supplied, expected]`. All of them are deeper in the tree:
+/// `LedgerFailure` 1 (`Rules/Mempool.hs` L120), `DijkstraEntitiesFailure` 2 (`Rules/Ledger.hs`
+/// L257), `CertsFailure` 0 (`Rules/Entities.hs` L156), `CertFailure` 1, `PoolFailure` 2.
+///
+/// The failures of the other rules still have Conway's form in a Dijkstra reply.
+fn encode_dijkstra_pool_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationError) -> bool {
+    let mut pool = Vec::new();
+    let mut e = Encoder::new(&mut pool);
+    let mismatch = |e: &mut Encoder<&mut Vec<u8>>, supplied: u64, expected: u64| {
+        e.array(2).expect("infallible");
+        e.u64(supplied).expect("infallible");
+        e.u64(expected).expect("infallible");
+    };
+    match err {
+        TxValidationError::StakePoolRetirementWrongEpochPOOL {
+            gt_expected,
+            lt_supplied,
+            lt_expected,
+        } => {
+            e.array(3).expect("infallible");
+            e.u8(1).expect("infallible");
+            // Both are about the epoch of the certificate (`Rules/Pool.hs`).
+            mismatch(&mut e, *lt_supplied, *gt_expected);
+            mismatch(&mut e, *lt_supplied, *lt_expected);
+        }
+        TxValidationError::WrongNetworkPOOL {
+            expected,
+            supplied,
+            pool_id,
+        } => {
+            let Some(id) = parse_hex_28(pool_id) else {
+                return false;
+            };
+            e.array(3).expect("infallible");
+            e.u8(4).expect("infallible");
+            mismatch(&mut e, u64::from(*supplied), u64::from(*expected));
+            e.bytes(&id).expect("infallible");
+        }
+        TxValidationError::StakePoolNotRegisteredOnKeyPOOL { .. }
+        | TxValidationError::PoolMedataHashTooBigPOOL { .. }
+        | TxValidationError::VrfKeyHashAlreadyRegisteredPOOL { .. }
+        | TxValidationError::BlsKeyInvalidProofOfPossessionPOOL { .. }
+        | TxValidationError::BlsKeyAlreadyRegisteredPOOL { .. } => {
+            // The same as Conway's, but for the levels above: `[2, [1, [2, <pool>]]]`.
+            let mut conway = Vec::new();
+            encode_conway_ledger_pred_failure(&mut Encoder::new(&mut conway), err);
+            let Some(own) = conway.strip_prefix(&[0x82, 2, 0x82, 1, 0x82, 2]) else {
+                return false; // a text in place of the failure
+            };
+            pool.extend_from_slice(own);
+        }
+        _ => return false,
+    }
+    let levels = [0x82, 1, 0x82, 2, 0x82, 0, 0x82, 1, 0x82, 2];
+    enc.writer_mut().extend_from_slice(&levels);
+    enc.writer_mut().extend_from_slice(&pool);
+    true
+}
+
+/// `BlsKeyInvalidProofOfPossession` and `BlsKeyAlreadyRegistered` (cardano-ledger 12.0.1,
+/// `Dijkstra/Rules/Pool.hs`): the pool, then the key with its proof as registered.
+fn encode_bls_key_failure(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    err: &TxValidationError,
+    tag: u8,
+    pool_id: &str,
+    key: &dugite_primitives::transaction::PoolBlsKey,
+) {
+    let Some(pool) = parse_hex_28(pool_id) else {
+        return partial_fallback(enc, err);
+    };
+    encode_pool_failure(enc, |e| {
+        e.array(3).expect("infallible");
+        e.u8(tag).expect("infallible");
+        e.bytes(&pool).expect("infallible");
+        e.array(2).expect("infallible");
+        e.bytes(&key.public_key).expect("infallible");
+        e.bytes(&key.possession_proof).expect("infallible");
+    });
+}
+
 // ── Encoding helpers ──
 
 /// Encode a `ConwayUtxoPredFailure` wrapped in the full three-level nesting:
@@ -2893,6 +2990,38 @@ mod tests {
         );
     }
 
+    /// `encodeListLen 3 <> encCBOR (7 :: Word8) <> encCBOR a <> encCBOR b`, 8 for the other.
+    #[test]
+    fn golden_bls_key_failures() {
+        let bls_key = Box::new(dugite_primitives::transaction::PoolBlsKey {
+            public_key: vec![0x66; 192],
+            possession_proof: vec![0x77; 96],
+        });
+        let pool_id = hex::encode([0x44; 28]);
+        for (tag, err) in [
+            (
+                7,
+                TxValidationError::BlsKeyInvalidProofOfPossessionPOOL {
+                    pool_id: pool_id.clone(),
+                    bls_key: bls_key.clone(),
+                },
+            ),
+            (
+                8,
+                TxValidationError::BlsKeyAlreadyRegisteredPOOL { pool_id, bls_key },
+            ),
+        ] {
+            let mut want = pool_prefix();
+            want.extend_from_slice(&[0x83, tag, 0x58, 0x1c]);
+            want.extend_from_slice(&[0x44; 28]);
+            want.extend_from_slice(&[0x82, 0x58, 0xc0]);
+            want.extend_from_slice(&[0x66; 192]);
+            want.extend_from_slice(&[0x58, 0x60]);
+            want.extend_from_slice(&[0x77; 96]);
+            assert_ledger_bytes(&err, &want, "a BLS key failure");
+        }
+    }
+
     /// THREE fields, not four: the first Mismatch's `supplied` is discarded
     /// by the encoder (`Mismatch _ gtExpected`).
     #[test]
@@ -2909,6 +3038,52 @@ mod tests {
             &want,
             "StakePoolRetirementWrongEpochPOOL",
         );
+    }
+
+    /// Dijkstra's POOL failures: other levels above, two failures of another form, the rest as
+    /// Conway has it.
+    #[test]
+    fn golden_dijkstra_pool_failures() {
+        let pool_id = hex::encode([0x44; 28]);
+        let id = [&[0x58, 0x1c][..], &[0x44; 28]].concat();
+        for (err, own) in [
+            (
+                TxValidationError::StakePoolRetirementWrongEpochPOOL {
+                    gt_expected: 5,
+                    lt_supplied: 99,
+                    lt_expected: 10,
+                },
+                // [1, [99, 5], [99, 10]]
+                vec![0x83, 1, 0x82, 0x18, 99, 5, 0x82, 0x18, 99, 10],
+            ),
+            (
+                TxValidationError::WrongNetworkPOOL {
+                    expected: 1,
+                    supplied: 0,
+                    pool_id: pool_id.clone(),
+                },
+                // [4, [0, 1], pool]
+                [&[0x83, 4, 0x82, 0, 1][..], &id].concat(),
+            ),
+            (
+                TxValidationError::StakePoolNotRegisteredOnKeyPOOL {
+                    pool_id: pool_id.clone(),
+                },
+                [&[0x82, 0][..], &id].concat(),
+            ),
+            (
+                TxValidationError::PoolMedataHashTooBigPOOL { pool_id, size: 64 },
+                [&[0x83, 5][..], &id, &[0x18, 64]].concat(),
+            ),
+        ] {
+            let head = [0x81, 0x82, 7, 0x81];
+            let levels = [0x82, 1, 0x82, 2, 0x82, 0, 0x82, 1, 0x82, 2];
+            assert_eq!(
+                hex::encode(encode_apply_tx_err(&err, DIJKSTRA_ERA_ID)),
+                hex::encode([&head[..], &levels, &own].concat()),
+                "{err:?}"
+            );
+        }
     }
 
     /// `InvalidMetadata` carries NO payload upstream — `Sum InvalidMetadata 8`

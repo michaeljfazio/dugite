@@ -60,6 +60,7 @@ fn fee_delta(slot: u64, hash_byte: u8, running_fees: u64, block_no: u64) -> Ledg
         era_start: None,
         ptr_stake_excluded: false,
         blocks_after_voting: Some(0),
+        last_eb_announcement: None,
         opcert_counter_update: None,
     };
     delta
@@ -492,6 +493,7 @@ fn pool_registration_reflected_in_tip_state() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
 
     let mut delta = LedgerDelta::new(SlotNo(1), h(1), BlockNo(1));
@@ -526,6 +528,7 @@ fn pool_reregistration_queued_in_future_pool_params() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
     let updated_params = PoolRegistration {
         pledge: Lovelace(200_000_000),
@@ -1009,6 +1012,7 @@ fn apply_block_with_inserts(
         era_start: None,
         ptr_stake_excluded: false,
         blocks_after_voting: Some(0),
+        last_eb_announcement: None,
         opcert_counter_update: None,
     };
     // Mirror the tip update apply_delta_to_state would do.

@@ -252,19 +252,8 @@ impl From<&BlockHeader> for HeaderTip {
 /// The endorser block that the last header of a chain announces (`praosStateLeiosAnnouncement`,
 /// ouroboros-consensus 12.0.1 `Protocol/PolyPraos.hs`). The state of an earlier era is translated
 /// to one with none (`Protocol/Praos2.hs`, `translateChainDepState`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LastAnnouncement {
-    /// The ledger came from a snapshot, which does not have it. The next block makes it known.
-    Unknown,
-    Nothing,
-    EndorserBlock(EbReferencesAnnouncement),
-}
-
-impl LastAnnouncement {
-    fn of(header: &BlockHeader) -> Self {
-        let announced = header.leios.as_deref().and_then(|l| l.eb_announcement);
-        announced.map_or(Self::Nothing, Self::EndorserBlock)
-    }
+fn announced_by(header: &BlockHeader) -> Option<EbReferencesAnnouncement> {
+    header.leios.as_deref()?.eb_announcement
 }
 
 /// The header state after one header of a chain (Haskell `HeaderState`: the
@@ -274,7 +263,7 @@ pub struct HeaderState {
     tip: Option<HeaderTip>,
     nonces: Nonces,
     after_voting: AfterVoting,
-    announcement: LastAnnouncement,
+    announcement: Option<EbReferencesAnnouncement>,
     opcert_counters: imbl::HashMap<Hash28, u64>,
 }
 
@@ -312,11 +301,7 @@ impl HeaderState {
                     }
                 }
             },
-            announcement: if tip.is_some() && ledger.era >= Era::Dijkstra {
-                LastAnnouncement::Unknown
-            } else {
-                LastAnnouncement::Nothing
-            },
+            announcement: ledger.last_eb_announcement.map(|eb| eb.announcement),
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
     }
@@ -356,11 +341,8 @@ impl HeaderState {
         let predecessor = self.tip.map(|t| t.slot);
         let nothing = |why| Certifiable::Nothing { why, predecessor };
         match (self.announcement, predecessor) {
-            (LastAnnouncement::Unknown, _) => Certifiable::Unknown,
-            (LastAnnouncement::Nothing, _) | (_, None) => {
-                nothing(WhyNotCertifiable::NothingAnnounced)
-            }
-            (LastAnnouncement::EndorserBlock(_), Some(announced)) => {
+            (None, _) | (_, None) => nothing(WhyNotCertifiable::NothingAnnounced),
+            (Some(_), Some(announced)) => {
                 if clock.epoch_of_slot(slot) == clock.epoch_of_slot(announced) {
                     Certifiable::AnnouncedAt(announced)
                 } else {
@@ -446,7 +428,7 @@ impl HeaderState {
             era,
             HeaderTip::from(header),
             nonces,
-            LastAnnouncement::of(header),
+            announced_by(header),
             Some(counter),
         )
     }
@@ -455,14 +437,7 @@ impl HeaderState {
     fn follow_byron(&mut self, clock: &HeaderClock, tip: HeaderTip) -> Undo {
         let mut nonces = self.ticked(clock, Era::Byron, Nonce::Neutral, tip.slot);
         nonces.lab = Hash32::ZERO;
-        self.advance(
-            clock,
-            Era::Byron,
-            tip,
-            nonces,
-            LastAnnouncement::Nothing,
-            None,
-        )
+        self.advance(clock, Era::Byron, tip, nonces, None, None)
     }
 
     /// Move to the state after `tip`.
@@ -472,7 +447,7 @@ impl HeaderState {
         era: Era,
         tip: HeaderTip,
         nonces: Nonces,
-        announcement: LastAnnouncement,
+        announcement: Option<EbReferencesAnnouncement>,
         counter: Option<(Hash28, u64)>,
     ) -> Undo {
         let mut after_voting = self.after_voting;
@@ -499,7 +474,7 @@ struct Undo {
     tip: Option<HeaderTip>,
     nonces: Nonces,
     after_voting: AfterVoting,
-    announcement: LastAnnouncement,
+    announcement: Option<EbReferencesAnnouncement>,
     /// The issuer and its counter before the header, `None` when it had none.
     counter: Option<(Hash28, Option<u64>)>,
 }
@@ -899,7 +874,7 @@ impl LedgerState {
             era,
             tip,
             Nonces::of(&self.consensus),
-            header.map_or(LastAnnouncement::Nothing, LastAnnouncement::of),
+            header.and_then(announced_by),
             counter,
         );
         h.undo.push_back(Arc::new(undo));

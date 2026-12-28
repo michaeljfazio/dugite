@@ -2680,6 +2680,7 @@ mod tests {
             conway_genesis: None,
             dijkstra_genesis: None,
             max_lovelace_supply: 45_000_000_000_000_000,
+            leios_max_key_age: 0,
         };
         let rules = ConwayRules::new();
         for (i, cert) in certs.into_iter().enumerate() {
@@ -4206,6 +4207,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         let go = StakeSnapshot {
             delegations: Arc::new(delegations.clone()),
@@ -4480,6 +4482,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         let go = StakeSnapshot {
             delegations: Arc::new(delegations),
@@ -5214,6 +5217,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         let mut snap = StakeSnapshot::empty(EpochNo(1));
         snap.delegations = Arc::new([(funded, pool_p)].into_iter().collect());

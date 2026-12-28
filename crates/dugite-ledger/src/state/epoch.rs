@@ -491,6 +491,8 @@ impl LedgerState {
             epoch_fees: self.utxo.epoch_fees,
             epoch_block_count: self.consensus.epoch_block_count,
             epoch_blocks_by_pool: Arc::clone(&self.consensus.epoch_blocks_by_pool),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         // NOTE: DRep distribution snapshot is NOT captured here.  It is captured
@@ -514,7 +516,7 @@ impl LedgerState {
             let mut applied = 0u64;
             let mut dropped = 0u64;
             let pool_params = Arc::make_mut(&mut self.certs.pool_params);
-            for (pool_id, pool_reg) in self.certs.future_pool_params.drain() {
+            for (pool_id, pool_reg) in std::mem::take(&mut self.certs.future_pool_params) {
                 #[allow(clippy::map_entry)] // intentional: different side-effects per branch
                 if pool_params.contains_key(&pool_id) {
                     // Pool still registered: update with new params
@@ -1346,6 +1348,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
 
@@ -1364,6 +1367,8 @@ mod tests {
             }),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         // Wire up GO snapshot and bprev block data so the RUPD fires.
@@ -1570,6 +1575,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
 
@@ -1588,6 +1594,8 @@ mod tests {
             }),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         state.epochs.snapshots.go = Some(go_snap);

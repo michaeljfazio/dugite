@@ -12147,6 +12147,14 @@ mod tests {
     // Pool registration: VRF key deduplication (Conway+, `VRFKeyHashAlreadyRegistered`)
     // -----------------------------------------------------------------------
 
+    /// A pool with `vrf` in its active parameters.
+    fn holds_vrf(vrf: Hash32) -> crate::eras::dijkstra_pool::Held {
+        crate::eras::dijkstra_pool::Held {
+            active: crate::eras::dijkstra_pool::OwnKeys { vrf, bls: None },
+            future: None,
+        }
+    }
+
     /// Helper: build a PoolRegistration cert with a given pool ID and VRF key.
     fn make_pool_params_with_vrf(pool_id: Hash28, vrf_keyhash: Hash32) -> PoolParams {
         PoolParams {
@@ -12166,6 +12174,84 @@ mod tests {
             pool_metadata: None,
             bls_key: None,
         }
+    }
+
+    /// `verifyBlsKey` and `BlsKeyAlreadyRegistered` (`Dijkstra/Rules/Pool.hs`): what the rules
+    /// say about the BLS keys of the registrations of one transaction.
+    #[test]
+    fn a_dijkstra_registration_proves_a_bls_key_that_no_other_pool_uses() {
+        let pool = |n: u8| Hash28::from_bytes([n; 28]);
+        let key = |seed: u8, proof_of: u8| {
+            let key = |seed| dugite_crypto::leios::key_with_proof(&[seed; 32]);
+            dugite_primitives::transaction::PoolBlsKey {
+                public_key: key(seed).0,
+                possession_proof: key(proof_of).1,
+            }
+        };
+        let held = key(9, 9);
+        let mut registry = crate::validation::VrfKeyRegistry::default();
+        let mut of_nine = make_pool_params_with_vrf(pool(9), Hash32::from_bytes([9; 32]));
+        of_nine.bls_key = Some(held.clone());
+        registry.register(&of_nine);
+
+        let judge = |pools: Vec<(u8, dugite_primitives::transaction::PoolBlsKey)>, is_valid| {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = 12;
+            let input = TransactionInput {
+                transaction_id: Hash32::from_bytes([1; 32]),
+                index: 0,
+            };
+            let mut tx = make_simple_tx(input, 1, 1);
+            tx.is_valid = is_valid;
+            for (n, key) in pools {
+                let mut cert = make_pool_params_with_vrf(pool(n), Hash32::from_bytes([n; 32]));
+                cert.bls_key = Some(key);
+                let certificates = &mut tx.body.certificates;
+                certificates.push(Certificate::PoolRegistration(cert));
+            }
+            let result = validate_transaction_with_pools(
+                &tx,
+                &UtxoSet::new(),
+                &params,
+                100,
+                300,
+                None,
+                Some(&Default::default()),
+                None,
+                None,
+                None,
+                None, // registered_dreps
+                Some(&registry),
+                None, // node_network
+                None, // committee_members
+                None, // committee_resigned
+                None, // stake_key_deposits
+                None, // constitution_script_hash
+                None, // vote_delegations
+            );
+            let of_bls = |error: &ValidationError| match error {
+                ValidationError::BlsKeyInvalidProofOfPossession { pool, .. } => {
+                    Some(("no proof", pool.clone()))
+                }
+                ValidationError::BlsKeyAlreadyRegistered { pool, .. } => {
+                    Some(("taken", pool.clone()))
+                }
+                _ => None,
+            };
+            // The input does not exist, so there is always another error.
+            let errors = result.unwrap_err();
+            errors.iter().filter_map(of_bls).collect::<Vec<_>>()
+        };
+        assert_eq!(judge(vec![(1, key(1, 1)), (2, key(2, 2))], true), []);
+        let no_proof = [("no proof", pool(1).to_hex())];
+        assert_eq!(judge(vec![(1, key(1, 2))], true), no_proof);
+        assert_eq!(judge(vec![(1, key(1, 2))], false), []);
+        let taken = |n| [("taken", pool(n).to_hex())];
+        assert_eq!(judge(vec![(1, held.clone())], true), taken(1));
+        // By a registration before it in the same transaction.
+        assert_eq!(judge(vec![(1, key(1, 1)), (2, key(1, 1))], true), taken(2));
+        // By itself.
+        assert_eq!(judge(vec![(9, held)], true), []);
     }
 
     #[test]
@@ -12209,13 +12295,13 @@ mod tests {
             )));
 
         // registered_vrf_keys: shared_vrf is already held by pool_a
-        // `psVRFKeyHashes` holds an occurrence count; `pool_current_vrf` carries
-        // the pool -> its-own-key map the re-registration exemption needs.
+        // `psVRFKeyHashes` holds an occurrence count; the exemption of a re-registration needs
+        // what the pool itself holds.
         let mut registered_vrf_keys = crate::validation::VrfKeyRegistry::default();
         registered_vrf_keys.occurrences.insert(shared_vrf, 1);
         registered_vrf_keys
-            .pool_current_vrf
-            .insert(pool_a, shared_vrf);
+            .registered_since
+            .insert(pool_a, holds_vrf(shared_vrf));
 
         // registered_pools: pool_b is NEW (so deposit is charged → value conserved)
         let registered_pools: std::collections::HashSet<Hash28> = std::collections::HashSet::new();
@@ -12297,7 +12383,9 @@ mod tests {
         // VRF key is currently held by pool_a itself — re-registration is fine.
         let mut registered_vrf_keys = crate::validation::VrfKeyRegistry::default();
         registered_vrf_keys.occurrences.insert(own_vrf, 1);
-        registered_vrf_keys.pool_current_vrf.insert(pool_a, own_vrf);
+        registered_vrf_keys
+            .registered_since
+            .insert(pool_a, holds_vrf(own_vrf));
 
         // pool_a is already registered → re-reg (no deposit charged)
         let mut registered_pools: std::collections::HashSet<Hash28> =
@@ -12370,13 +12458,13 @@ mod tests {
                 pool_b, shared_vrf,
             )));
 
-        // `psVRFKeyHashes` holds an occurrence count; `pool_current_vrf` carries
-        // the pool -> its-own-key map the re-registration exemption needs.
+        // `psVRFKeyHashes` holds an occurrence count; the exemption of a re-registration needs
+        // what the pool itself holds.
         let mut registered_vrf_keys = crate::validation::VrfKeyRegistry::default();
         registered_vrf_keys.occurrences.insert(shared_vrf, 1);
         registered_vrf_keys
-            .pool_current_vrf
-            .insert(pool_a, shared_vrf);
+            .registered_since
+            .insert(pool_a, holds_vrf(shared_vrf));
 
         let registered_pools: std::collections::HashSet<Hash28> = std::collections::HashSet::new();
 
@@ -12456,8 +12544,8 @@ mod tests {
             let mut registered_vrf_keys = crate::validation::VrfKeyRegistry::default();
             registered_vrf_keys.occurrences.insert(shared_vrf, 1);
             registered_vrf_keys
-                .pool_current_vrf
-                .insert(pool_a, shared_vrf);
+                .registered_since
+                .insert(pool_a, holds_vrf(shared_vrf));
             let registered_pools: std::collections::HashSet<Hash28> =
                 std::collections::HashSet::new();
 
@@ -12569,7 +12657,8 @@ mod tests {
 
     #[test]
     fn test_pool_cost_below_min_rejected() {
-        // A pool registration with cost < min_pool_cost must be rejected.
+        // A pool registration with cost < min_pool_cost must be rejected, up to protocol version
+        // 11: `Dijkstra/Rules/Pool.hs` has no such rule, the rewards take the minimum instead.
         let pool_id = Hash28::from_bytes([0xC0u8; 28]);
 
         let mut params = ProtocolParameters::mainnet_defaults();
@@ -12607,26 +12696,30 @@ mod tests {
 
         let registered_pools: std::collections::HashSet<Hash28> = std::collections::HashSet::new();
 
-        let result = validate_transaction_with_pools(
-            &tx,
-            &utxo_set,
-            &params,
-            100,
-            300,
-            None,
-            Some(&registered_pools),
-            None,
-            None,
-            None,
-            None, // registered_dreps
-            None, // registered_vrf_keys
-            None, // node_network
-            None, // committee_members
-            None, // committee_resigned
-            None, // stake_key_deposits
-            None, // constitution_script_hash
-            None, // vote_delegations
-        );
+        let judge = |params: &ProtocolParameters| {
+            validate_transaction_with_pools(
+                &tx,
+                &utxo_set,
+                params,
+                100,
+                300,
+                None,
+                Some(&registered_pools),
+                None,
+                None,
+                None,
+                None, // registered_dreps
+                None, // registered_vrf_keys
+                None, // node_network
+                None, // committee_members
+                None, // committee_resigned
+                None, // stake_key_deposits
+                None, // constitution_script_hash
+                None, // vote_delegations
+            )
+        };
+        params.protocol_version_major = 11;
+        let result = judge(&params);
 
         assert!(
             result.is_err(),
@@ -12638,6 +12731,15 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ValidationError::StakePoolCostTooLow { .. })),
             "Expected StakePoolCostTooLow; got: {errors:?}"
+        );
+
+        params.protocol_version_major = 12;
+        let errors = judge(&params).err().unwrap_or_default();
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::StakePoolCostTooLow { .. })),
+            "{errors:?}"
         );
     }
 

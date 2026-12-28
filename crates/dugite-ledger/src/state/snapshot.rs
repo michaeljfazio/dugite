@@ -1048,7 +1048,11 @@ impl LedgerState {
     // 56: LAYOUT CHANGE. `ProtocolParameters` and `ProtocolParamUpdate` have, in place of
     //     the four parameters of an old Dijkstra draft, `dijkstra`: all 23 that
     //     cardano-node 12.0.1 has. No release has written version 55.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 56;
+    //
+    // 57: LAYOUT CHANGE. What Dijkstra adds to the state: a pool's BLS key, the keys in use
+    //     (`bls_key_hashes`), the committee size and the age limit in a stake snapshot, and
+    //     `last_eb_announcement`. No release has written version 56.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 57;
 
     /// The current on-disk snapshot layout version.
     ///

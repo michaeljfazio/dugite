@@ -359,6 +359,7 @@ impl LedgerState {
                     relays: params.relays.clone(),
                     metadata_url: params.pool_metadata.as_ref().map(|m| m.url.clone()),
                     metadata_hash: params.pool_metadata.as_ref().map(|m| m.hash.clone()),
+                    bls_key: None,
                 };
                 // If the pool is re-registering, cancel any pending retirement
                 // and store new params in future_pool_params (applied at next epoch

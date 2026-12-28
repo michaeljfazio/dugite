@@ -145,6 +145,7 @@ impl Chain {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         let seq = LedgerSeq::with_defaults(ledger.clone_without_utxos(), 100);

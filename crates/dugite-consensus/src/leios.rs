@@ -51,7 +51,6 @@ pub fn check_leios_header(
             }
             Ok(())
         }
-        Certifiable::Unknown => Ok(()),
     }
 }
 
@@ -100,6 +99,11 @@ mod tests {
         certification_gap: 14,
     };
 
+    const NOTHING: Certifiable = Certifiable::Nothing {
+        why: WhyNotCertifiable::NothingAnnounced,
+        predecessor: None,
+    };
+
     fn header(slot: u64, cert: bool, announced: Option<u32>) -> BlockHeader {
         let mut header = empty().header;
         header.slot = SlotNo(slot);
@@ -114,8 +118,7 @@ mod tests {
 
     #[test]
     fn an_announcement_is_at_most_as_large_as_the_parameter() {
-        let check =
-            |size| check_leios_header(&header(9, false, size), Some(&LIMITS), Certifiable::Unknown);
+        let check = |size| check_leios_header(&header(9, false, size), Some(&LIMITS), NOTHING);
         assert!(check(None).is_ok());
         assert!(check(Some(40_000)).is_ok());
         assert!(matches!(
@@ -140,7 +143,6 @@ mod tests {
                 earliest: 114
             })
         ));
-        assert!(check(113, Certifiable::Unknown).is_ok());
         for why in [
             WhyNotCertifiable::NothingAnnounced,
             WhyNotCertifiable::AnnouncedInPreviousEpoch,
@@ -162,13 +164,13 @@ mod tests {
     fn only_a_dijkstra_header_needs_the_parameters() {
         let h = header(9, false, None);
         assert!(matches!(
-            check_leios_header(&h, None, Certifiable::Unknown),
+            check_leios_header(&h, None, NOTHING),
             Err(ConsensusError::LeiosParametersUnknown)
         ));
         let conway = real(include_bytes!(
             "../../dugite-serialization/tests/fixtures/dijkstra/conway_131759954.cbor"
         ));
-        assert!(check_leios_header(&conway.header, None, Certifiable::Unknown).is_ok());
+        assert!(check_leios_header(&conway.header, None, NOTHING).is_ok());
     }
 
     /// The bytes and the decoded form of `block` with another flag and body, bound by its hash.

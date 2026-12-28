@@ -397,6 +397,8 @@ pub(super) fn rotate_snapshots(
         epoch_fees: utxo.epoch_fees,
         epoch_block_count: bprev_block_count,
         epoch_blocks_by_pool: bprev_blocks_by_pool,
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 }
 

@@ -186,6 +186,7 @@ async fn world() -> World {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         registered.insert(pool_id, registration);
     }

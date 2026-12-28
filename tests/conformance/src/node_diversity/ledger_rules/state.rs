@@ -754,6 +754,7 @@ fn apply_section(
                         relays: Vec::new(),
                         metadata_url: None,
                         metadata_hash: None,
+                        bls_key: None,
                     },
                 );
                 ledger

@@ -268,6 +268,7 @@ fn registration(id: u8, relays: Vec<Relay>) -> PoolRegistration {
         relays,
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 

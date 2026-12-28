@@ -9,7 +9,7 @@
 
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
-use dugite_primitives::transaction::{Certificate, ScriptRef, Transaction, TransactionOutput};
+use dugite_primitives::transaction::{ScriptRef, Transaction, TransactionOutput};
 
 /// The first form in `tx` that has no rule, in words for the refusal. `None` for every
 /// transaction of an earlier era.
@@ -22,16 +22,9 @@ pub fn unjudged_form(tx: &Transaction) -> Option<&'static str> {
         return None;
     }
     let body = &tx.body;
-    let has_bls_key = |cert: &Certificate| matches!(cert, Certificate::PoolRegistration(pool) if pool.bls_key.is_some());
     let is_v4 =
         |output: &TransactionOutput| matches!(output.script_ref, Some(ScriptRef::PlutusV4(_)));
     [
-        // The decoder has checked the points only: not the subgroup, not the proof of
-        // possession, and not that no other pool has the key.
-        (
-            body.certificates.iter().any(has_bls_key),
-            "a pool registration with a BLS key",
-        ),
         (!body.sub_transactions.is_empty(), "sub-transactions"),
         (
             !body.required_top_level_guards.is_empty(),

@@ -455,6 +455,7 @@ fn register_pools(ls: &mut LedgerState) {
                 }],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         let (delegator, coin) = (Hash32::from_bytes([0x40 + i as u8; 32]), 1_000_000_000_000);

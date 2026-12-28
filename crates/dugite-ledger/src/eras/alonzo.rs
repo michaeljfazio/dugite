@@ -317,7 +317,7 @@ fn make_empty_cert_sub() -> CertSubState {
     CertSubState {
         delegations: imbl::HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
-        future_pool_params: HashMap::new(),
+        future_pool_params: Default::default(),
         pending_retirements: HashMap::new(),
         vrf_key_hashes: Default::default(),
         reward_accounts: imbl::HashMap::new(),
@@ -333,6 +333,7 @@ fn make_empty_cert_sub() -> CertSubState {
         pending_mir_treasury: std::collections::HashMap::new(),
         pending_mir_delta_reserves: 0,
         pending_mir_delta_treasury: 0,
+        bls_key_hashes: Default::default(),
     }
 }
 
@@ -415,6 +416,7 @@ mod tests {
             conway_genesis: None,
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         }
     }
 
@@ -435,7 +437,7 @@ mod tests {
         CertSubState {
             delegations: imbl::HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
-            future_pool_params: HashMap::new(),
+            future_pool_params: Default::default(),
             pending_retirements: HashMap::new(),
             vrf_key_hashes: Default::default(),
             reward_accounts: imbl::HashMap::new(),
@@ -451,6 +453,7 @@ mod tests {
             pending_mir_treasury: std::collections::HashMap::new(),
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
+            bls_key_hashes: Default::default(),
         }
     }
 

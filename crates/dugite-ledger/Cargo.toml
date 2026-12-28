@@ -49,6 +49,7 @@ test-fixtures = []
 
 [dev-dependencies]
 dugite-ledger = { path = ".", features = ["test-fixtures"] }
+dugite-crypto = { workspace = true, features = ["test-fixtures"] }
 serde_json = { workspace = true }
 hex = { workspace = true }
 proptest = { workspace = true }

@@ -147,6 +147,7 @@ fn genesis() -> GenesisConfig {
                     )
                 })
                 .collect(),
+            kes_key_lifetime: 62 * 129_600,
         }),
         genesis_hash: None,
         shelley_transition_epoch: 4,

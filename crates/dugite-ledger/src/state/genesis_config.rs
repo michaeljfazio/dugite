@@ -62,6 +62,8 @@ pub struct ShelleyGenesisTerms {
     pub slot_config: SlotConfig,
     /// `updateQuorum`.
     pub update_quorum: u64,
+    /// For how many slots a KES key lasts: `maxKESEvolutions * slotsPerKESPeriod`.
+    pub kes_key_lifetime: u64,
     /// `genDelegs` as `(genesis key hash, delegate key hash, VRF key hash)` raw bytes. The
     /// They are for a ledger without a block; any other has its own map
     /// (see [`LedgerState::seed_genesis_delegates_if_absent`]).
@@ -122,10 +124,12 @@ impl LedgerState {
             slot_config,
             update_quorum,
             genesis_delegates,
+            kes_key_lifetime,
         }) = shelley
         {
             self.apply_max_lovelace_supply(*max_lovelace_supply);
             self.set_epoch_length(*epoch_length, *security_param);
+            self.kes_key_lifetime = *kes_key_lifetime;
             self.set_slot_config(*slot_config);
             self.set_update_quorum(*update_quorum);
             if !genesis_delegates.is_empty() {

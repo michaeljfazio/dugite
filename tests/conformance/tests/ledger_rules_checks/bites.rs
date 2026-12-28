@@ -84,6 +84,7 @@ fn pool_reg() -> PoolRegistration {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 

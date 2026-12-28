@@ -950,6 +950,7 @@ impl LedgerState {
                     relays: Vec::new(),
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 });
         }
         mark.pool_params = Arc::new(registered);
@@ -1833,6 +1834,31 @@ pub(crate) fn update_drep_delegations(gov: &mut GovernanceState) {
     }
     for stake_cred in dangling {
         gov.vote_delegations.remove(&stake_cred);
+    }
+}
+
+/// The votes of `pools` go off every proposal (`gasStakePoolVotes`; `Dijkstra/Rules/PoolReap.hs`).
+pub(crate) fn remove_pool_votes(gov: &mut GovSubState, pools: &[Hash28]) {
+    let voters: Vec<Voter> = pools
+        .iter()
+        .map(|pool| Voter::StakePool(pool.to_hash32_padded()))
+        .collect();
+    let votes = &gov.governance.votes_by_action;
+    let concerned: Vec<GovActionId> = votes
+        .iter()
+        .filter(|(_, votes)| voters.iter().any(|voter| votes.contains_key(voter)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if concerned.is_empty() {
+        return;
+    }
+    let votes = &mut Arc::make_mut(&mut gov.governance).votes_by_action;
+    for id in &concerned {
+        if let Some(votes) = votes.get_mut(id) {
+            for voter in &voters {
+                votes.remove(voter);
+            }
+        }
     }
 }
 
@@ -4766,6 +4792,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         }
     }
 
@@ -5074,6 +5101,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             let stake_key = Hash32::from_bytes([150 + i as u8; 32]);
@@ -9142,6 +9170,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         let mut set_pool_stake = std::collections::HashMap::new();
@@ -9157,6 +9187,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         // SPO voting power must come from mark (5B), not set (1B)
@@ -9192,6 +9224,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         // Set has only one pool: total = 1B (stale, should NOT be used)
@@ -9208,6 +9242,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         let total = state.compute_total_spo_stake();
@@ -9275,6 +9311,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
 
@@ -9292,6 +9329,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         // Override: pool has 3B (simulates the set snapshot = previous mark)
@@ -9379,6 +9418,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             mark_pool_stake.insert(pool_id, Lovelace(1_000_000_000));
@@ -9395,6 +9435,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
 
         state

@@ -424,6 +424,24 @@ pub fn diff_snapshots(left: &LedgerStateSnapshot, right: &LedgerStateSnapshot) -
     );
     diff_btree(
         &mut diffs,
+        "vrf_key_hashes",
+        &left.vrf_key_hashes,
+        &right.vrf_key_hashes,
+    );
+    diff_btree_set(
+        &mut diffs,
+        "bls_key_hashes",
+        &left.bls_key_hashes,
+        &right.bls_key_hashes,
+    );
+    cmp_eq(
+        &mut diffs,
+        "last_eb_announcement",
+        &left.last_eb_announcement,
+        &right.last_eb_announcement,
+    );
+    diff_btree(
+        &mut diffs,
         "reward_accounts",
         &left.reward_accounts,
         &right.reward_accounts,

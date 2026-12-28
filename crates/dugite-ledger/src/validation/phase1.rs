@@ -2205,7 +2205,9 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
-            if pool_params.cost.0 < params.min_pool_cost.0 {
+            // Dijkstra's POOL rule has no such failure (`Dijkstra/Rules/Pool.hs`): a cost under
+            // the minimum counts as the minimum for the rewards.
+            if params.protocol_version_major < 12 && pool_params.cost.0 < params.min_pool_cost.0 {
                 errors.push(ValidationError::StakePoolCostTooLow {
                     actual: pool_params.cost.0,
                     minimum: params.min_pool_cost.0,
