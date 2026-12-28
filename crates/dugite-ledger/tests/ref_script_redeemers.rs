@@ -292,6 +292,18 @@ fn build(
     fails: bool,
 ) -> Built {
     let bytes = script_bytes(row.lang, purpose, fails);
+    build_with_script(row, purpose, provision, with_redeemer, bytes, params(row))
+}
+
+/// [`build`] with the given script and protocol parameters.
+fn build_with_script(
+    row: Row,
+    purpose: Purpose,
+    provision: Provision,
+    with_redeemer: bool,
+    bytes: Vec<u8>,
+    p: ProtocolParameters,
+) -> Built {
     let hash = blake2b_224_tagged(row.lang, &bytes);
     let provided_ref = || Some(script_ref(row.lang, &bytes));
 
@@ -473,7 +485,6 @@ fn build(
             _ => witness_set.plutus_v3_scripts.push(bytes.clone()),
         }
     }
-    let p = params(row);
     if with_redeemer {
         witness_set.redeemers.push(Redeemer {
             tag: purpose.redeemer_tag(),
@@ -2165,6 +2176,95 @@ fn the_mempool_refuses_both_mismatches_and_admits_both_agreeing_pairs() {
                         });
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A spending validator that ends in `last` after it built a nested value: 60
+/// levels that each hold the one before twice, or (`endless`) one level after
+/// the other until the budget is spent. A level is a `constr` in PlutusV3 and a
+/// partly applied `chooseData` in PlutusV2.
+fn nesting_script(lang: u8, endless: bool, last: Term) -> Vec<u8> {
+    let var = |i: u64| Rc::new(Term::Var(i));
+    let lam = |body: Term| Term::Lam(Rc::new(body));
+    let app = |f: Term, a: Term| Term::App(Rc::new(f), Rc::new(a));
+    let level = |copies: usize| {
+        if lang == 3 {
+            return Term::Constr {
+                tag: 0,
+                args: vec![var(1); copies],
+            };
+        }
+        let data = Term::Const(Constant::Data(Rc::new(dugite_uplc::Data::I(0.into()))));
+        let choose = Term::Builtin(dugite_uplc::term::BuiltinId::ChooseData);
+        let partial = app(Term::Force(Rc::new(choose)), data);
+        (0..copies).fold(partial, |f, _| Term::App(Rc::new(f), var(1)))
+    };
+    let unit = Term::Const(Constant::Unit);
+    let nested = if endless {
+        let step = lam(lam(app(Term::App(var(2), var(2)), level(1))));
+        app(app(lam(Term::App(var(1), var(1))), step), unit)
+    } else {
+        (0..60).fold(unit, |inner, _| app(lam(level(2)), inner))
+    };
+    let body = app(lam(last), nested);
+    let args = if lang == 3 { 1 } else { 3 };
+    Program {
+        version: Program::version_triple(1, u64::from(lang == 3), 0),
+        term: (0..args).fold(body, |t, _| lam(t)),
+    }
+    .to_cbor()
+    .expect("encode script")
+}
+
+/// Scripts whose values share their parts, or nest as deep as the budget
+/// allows, get their verdict in the mempool and in a block, with both tags.
+#[test]
+fn scripts_that_nest_values_get_their_verdict_in_mempool_and_block() {
+    let unit = || Term::Const(Constant::Unit);
+    for row in [BABBAGE_V2, CONWAY9_V3, CONWAY10_V3] {
+        for (endless, last, fails) in [
+            (false, unit(), false),
+            (false, Term::Error, true),
+            (true, unit(), true), // out of budget
+        ] {
+            for is_valid in [true, false] {
+                let label = format!("{row:?} endless={endless} fails={fails} valid={is_valid}");
+                // Every step costs 1, so the redeemer's budget allows about
+                // 100,000 levels.
+                let mut p = params(row);
+                p.cost_models.plutus_v2 = Some(vec![1; 175]);
+                p.cost_models.plutus_v3 = Some(vec![1; 251]);
+                let bytes = nesting_script(row.lang, endless, last.clone());
+                let mut b =
+                    build_with_script(row, Purpose::Spend, Provision::Witness, true, bytes, p);
+                b.tx.is_valid = is_valid;
+                let agrees = is_valid != fails;
+
+                let ledger = ledger_for(&b, row);
+                let mempool = validate_transaction_with_context(
+                    &b.tx,
+                    &b.utxo_set(),
+                    &ledger.epochs.protocol_params,
+                    100,
+                    600,
+                    Some(&SlotConfig::preview()),
+                    ledger.mempool_validation_context(),
+                );
+                assert_eq!(mempool.is_ok(), agrees, "{label}: mempool: {mempool:?}");
+
+                let (ledger, block) = apply_one(&b, row);
+                assert_eq!(block.is_ok(), agrees, "{label}: block: {block:?}");
+                if let Err(e) = block {
+                    assert!(e.contains("ValidationTagMismatch"), "{label}: {e}");
+                }
+                let collateral = &b.tx.body.collateral[0];
+                assert_eq!(
+                    ledger.utxo.utxo_set.contains(collateral),
+                    !(agrees && fails),
+                    "{label}: only an agreeing invalid transaction consumes the collateral"
+                );
             }
         }
     }

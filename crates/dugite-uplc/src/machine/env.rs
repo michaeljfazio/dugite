@@ -24,20 +24,20 @@
 //! Lookup walks the parent chain (`O(index)`), matching the reference
 //! machine's cons-list lookup.
 
-use crate::machine::value::Value;
+use crate::machine::value::{equal, release, Value};
 use crate::UplcError;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 /// A single environment cell: a bound value and a shared pointer to the
 /// enclosing environment.
-#[derive(Debug, PartialEq, Eq)]
 struct Node {
     value: Value,
     parent: Option<Rc<Node>>,
 }
 
 /// CEK environment — a shared persistent cons-list of bound values.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Env {
     /// Innermost binder (De Bruijn index 1). `None` is the empty env.
     head: Option<Rc<Node>>,
@@ -96,23 +96,70 @@ impl Env {
     pub fn depth(&self) -> usize {
         self.depth
     }
-}
 
-impl Drop for Env {
-    /// Drop the cons-list iteratively rather than letting the compiler's
-    /// recursive `Rc<Node>` drop blow the stack on a deeply-nested
-    /// environment (a recursive script can build a chain thousands deep).
-    /// We only unwind cells we uniquely own; the moment a node is still
-    /// shared by another `Env`, its tail is reachable elsewhere and we
-    /// stop.
-    fn drop(&mut self) {
+    /// Take the cells only this environment holds and append their values to
+    /// `pending` (see [`release`]). Values that hold nothing are freed here.
+    pub(super) fn release_into(&mut self, pending: &mut Vec<Value>) {
         let mut link = self.head.take();
         while let Some(rc) = link {
             match Rc::try_unwrap(rc) {
-                Ok(mut node) => link = node.parent.take(),
+                Ok(node) => {
+                    link = node.parent;
+                    if !matches!(node.value, Value::Const(_)) {
+                        pending.push(node.value);
+                    }
+                }
+                // Still shared: the rest is reachable elsewhere.
                 Err(_) => break,
             }
         }
+    }
+
+    /// Append the pairs of values at the same depth of two environments to
+    /// `values`, leaving out cells that are the same or in `seen`. False if the
+    /// depths differ. See [`equal`].
+    pub(super) fn pairs<'a>(
+        &'a self,
+        other: &'a Env,
+        seen: &mut HashSet<(usize, usize)>,
+        values: &mut Vec<(&'a Value, &'a Value)>,
+    ) -> bool {
+        let (mut a, mut b) = (&self.head, &other.head);
+        while let (Some(x), Some(y)) = (a, b) {
+            let cells = (Rc::as_ptr(x) as usize, Rc::as_ptr(y) as usize);
+            if cells.0 == cells.1 || !seen.insert(cells) {
+                break;
+            }
+            values.push((&x.value, &y.value));
+            (a, b) = (&x.parent, &y.parent);
+        }
+        self.depth == other.depth
+    }
+}
+
+impl PartialEq for Env {
+    fn eq(&self, other: &Self) -> bool {
+        let mut values = Vec::new();
+        self.pairs(other, &mut HashSet::new(), &mut values) && equal(values)
+    }
+}
+
+impl Eq for Env {}
+
+impl std::fmt::Debug for Env {
+    /// The depth only: an environment can hold any amount of shared values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Env(depth {})", self.depth)
+    }
+}
+
+impl Drop for Env {
+    /// Free the cells and the values in them iteratively: a script can build a
+    /// chain, or closures within closures, many thousands deep.
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.release_into(&mut pending);
+        release(pending);
     }
 }
 

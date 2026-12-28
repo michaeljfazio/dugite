@@ -3,7 +3,7 @@
 use crate::builtin::semantics::{CaserBuiltin, SemanticsVariant};
 use crate::machine::context::{Frame, Kont};
 use crate::machine::env::Env;
-use crate::machine::value::{rc_into_term, Value};
+use crate::machine::value::{rc_into_term, Args, Value};
 use crate::term::Term;
 use crate::UplcError;
 use std::rc::Rc;
@@ -175,7 +175,7 @@ fn compute(term: Term, env: Env, mut kont: Kont) -> Result<State, UplcError> {
             let v = Value::Builtin {
                 id,
                 forces: 0,
-                args: Vec::new(),
+                args: Args::default(),
             };
             // Defensive check: a zero-force, zero-arity builtin would
             // be a value already and should fire its denotation here.
@@ -196,7 +196,7 @@ fn compute(term: Term, env: Env, mut kont: Kont) -> Result<State, UplcError> {
                 return Ok(State::Return {
                     value: Value::Constr {
                         tag,
-                        args: Vec::new(),
+                        args: Args::default(),
                     },
                     kont,
                 });
@@ -303,7 +303,7 @@ fn return_compute(
                 Ok(State::Return {
                     value: Value::Constr {
                         tag,
-                        args: evaluated,
+                        args: evaluated.into(),
                     },
                     kont,
                 })
@@ -330,7 +330,7 @@ fn return_compute(
                 Vec<crate::machine::value::Value>,
                 Option<usize>,
             ) = match value {
-                crate::machine::value::Value::Constr { tag, args } => (tag, args, None),
+                crate::machine::value::Value::Constr { tag, args } => (tag, args.into_vec(), None),
                 crate::machine::value::Value::Const(c) => {
                     // PLC 1.1.0 `case`-on-Constant (the "caser builtin") is
                     // gated behind `vanRossemPV` (PV11): below PV11
@@ -767,7 +767,7 @@ mod tests {
             v,
             Value::Constr {
                 tag: 0,
-                args: vec![]
+                args: Args::default()
             }
         );
     }
@@ -784,7 +784,7 @@ mod tests {
             v,
             Value::Constr {
                 tag: 3,
-                args: vec![int_val(1), int_val(2)]
+                args: vec![int_val(1), int_val(2)].into()
             }
         );
     }

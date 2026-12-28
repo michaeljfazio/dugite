@@ -13,7 +13,7 @@ use crate::builtin::arity::arity_of;
 use crate::builtin::denotations::denote;
 use crate::builtin::semantics::SemanticsVariant;
 use crate::machine::cost::BudgetTracker;
-use crate::machine::value::Value;
+use crate::machine::value::{Args, Value};
 use crate::term::BuiltinId;
 use crate::UplcError;
 
@@ -48,7 +48,7 @@ pub enum ForceOutcome {
 pub fn force_builtin(
     id: BuiltinId,
     forces: u8,
-    args: Vec<Value>,
+    args: Args,
     tracker: Option<&mut BudgetTracker>,
     trace_log: Option<&mut Vec<String>>,
     variant: SemanticsVariant,
@@ -93,7 +93,7 @@ pub fn force_builtin(
 pub fn apply_builtin(
     id: BuiltinId,
     forces: u8,
-    mut args: Vec<Value>,
+    mut args: Args,
     arg: Value,
     tracker: Option<&mut BudgetTracker>,
     trace_log: Option<&mut Vec<String>>,
@@ -142,7 +142,7 @@ pub fn apply_builtin(
         record_builtin_charge(id, cost);
         t.charge(cost)?;
     }
-    denote(id, args, trace_log, variant)
+    denote(id, args.into_vec(), trace_log, variant)
 }
 
 /// Return a `'static str` identifier for the builtin (alias for the
@@ -215,7 +215,7 @@ mod tests {
         match force_builtin(
             BuiltinId::AddInteger,
             0,
-            vec![],
+            vec![].into(),
             None,
             None,
             SemanticsVariant::LATEST,
@@ -233,7 +233,7 @@ mod tests {
         let v1 = match force_builtin(
             BuiltinId::IfThenElse,
             0,
-            vec![],
+            vec![].into(),
             None,
             None,
             SemanticsVariant::LATEST,
@@ -254,7 +254,7 @@ mod tests {
         match force_builtin(
             BuiltinId::IfThenElse,
             1,
-            vec![],
+            vec![].into(),
             None,
             None,
             SemanticsVariant::LATEST,
@@ -273,7 +273,7 @@ mod tests {
         let err = apply_builtin(
             BuiltinId::IfThenElse,
             0,
-            vec![],
+            vec![].into(),
             int_val(1),
             None,
             None,
@@ -289,7 +289,7 @@ mod tests {
         let v = apply_builtin(
             BuiltinId::AddInteger,
             0,
-            vec![],
+            vec![].into(),
             int_val(1),
             None,
             None,
@@ -325,7 +325,7 @@ mod tests {
         let mut partial = Value::Builtin {
             id,
             forces: 0,
-            args: vec![],
+            args: Args::default(),
         };
         let mut last = Ok(int_val(0));
         for arg in args {
