@@ -24,6 +24,9 @@
 //! declare 1.1.0, created at PV10 where 1.1.0 is unavailable for V2; Haskell
 //! accepted them, so a V2 1.1.0 reference script must be well-formed at PV10.
 //!
+//! The same rule holds for the scripts in the auxiliary data, from Alonzo on
+//! (`validateAlonzoTxAuxData`, `Alonzo/TxAuxData.hs` L363-373 of cardano-ledger 11.2.4).
+//!
 //! Every case is driven through BOTH production paths: the mempool entry
 //! (`validate_transaction_with_context`) and `apply_block(ValidateAll)` with a
 //! single-transaction block. Transactions are built as wire CBOR and decoded by
@@ -55,6 +58,7 @@ use minicbor::Encoder;
 #[path = "common/byron_fixture.rs"]
 mod byron_fixture;
 
+const ALONZO_ERA_ID: u16 = 4;
 const BABBAGE_ERA_ID: u16 = 5;
 const CONWAY_ERA_ID: u16 = 6;
 // Big enough for the real on-chain scripts (up to ~25 KB): minUTxO of an output
@@ -168,16 +172,20 @@ fn params_at(pv: u64) -> ProtocolParameters {
 fn era_id_for(pv: u64) -> u16 {
     if pv >= 9 {
         CONWAY_ERA_ID
-    } else {
+    } else if pv >= 7 {
         BABBAGE_ERA_ID
+    } else {
+        ALONZO_ERA_ID
     }
 }
 
 fn era_for(pv: u64) -> Era {
     if pv >= 9 {
         Era::Conway
-    } else {
+    } else if pv >= 7 {
         Era::Babbage
+    } else {
+        Era::Alonzo
     }
 }
 
@@ -197,7 +205,7 @@ fn script_ref_cbor(lang: u8, script: &[u8]) -> Vec<u8> {
     inner
 }
 
-/// Where the reference script sits in the tx.
+/// Where the script sits in the tx.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
     /// On the (only) normal output.
@@ -205,6 +213,43 @@ enum Place {
     /// On the collateral-return output. Haskell's `txOuts` for the well-formed
     /// check is `normalOuts <> collateralReturn`.
     CollateralReturn,
+    /// In the auxiliary data, which every era from Alonzo on asks the same of
+    /// (`validateAlonzoTxAuxData`).
+    AuxiliaryData,
+}
+
+impl Place {
+    /// The failure of a malformed script there.
+    fn failure(self) -> &'static str {
+        match self {
+            Place::Output | Place::CollateralReturn => "MalformedReferenceScripts",
+            Place::AuxiliaryData => "InvalidMetadata",
+        }
+    }
+
+    fn is_failure(self, error: &ValidationError) -> bool {
+        match error {
+            ValidationError::MalformedReferenceScripts { .. } => self != Place::AuxiliaryData,
+            ValidationError::InvalidMetadata {
+                malformed_scripts, ..
+            } => self == Place::AuxiliaryData && !malformed_scripts.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+/// `#6.259({ <1 + language> => [script] })`.
+fn aux_data_cbor(lang: u8, scripts: &[&[u8]]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut enc = Encoder::new(&mut buf);
+    enc.tag(minicbor::data::Tag::new(259)).unwrap();
+    enc.map(1).unwrap();
+    enc.u8(1 + lang).unwrap();
+    enc.array(scripts.len() as u64).unwrap();
+    for script in scripts {
+        enc.bytes(script).unwrap();
+    }
+    buf
 }
 
 const REF_INPUT_ID: [u8; 32] = [0x3A; 32];
@@ -225,13 +270,18 @@ fn build_ref_script_tx_cbor(
     recipient.extend_from_slice(&[0xBB; 28]);
     let write_out = |enc: &mut Encoder<&mut Vec<u8>>, value: u64, with_script: bool| {
         let carries = with_script && ref_script.is_some();
-        enc.map(if carries { 3 } else { 2 }).unwrap();
-        enc.u8(0).unwrap();
-        enc.bytes(&recipient).unwrap();
-        enc.u8(1).unwrap();
-        enc.u64(value).unwrap();
-        if carries {
+        if !carries {
+            // The form of Alonzo, which every later era reads too.
+            enc.array(2).unwrap();
+            enc.bytes(&recipient).unwrap();
+            enc.u64(value).unwrap();
+        } else {
             let (lang, script) = ref_script.unwrap();
+            enc.map(3).unwrap();
+            enc.u8(0).unwrap();
+            enc.bytes(&recipient).unwrap();
+            enc.u8(1).unwrap();
+            enc.u64(value).unwrap();
             enc.u8(3).unwrap();
             enc.tag(minicbor::data::Tag::new(24)).unwrap();
             enc.bytes(&script_ref_cbor(lang, script)).unwrap();
@@ -241,8 +291,14 @@ fn build_ref_script_tx_cbor(
     let mut buf = Vec::new();
     let mut enc = Encoder::new(&mut buf);
     enc.array(4).unwrap();
-    enc.map(3 + u64::from(ref_input) + 2 * u64::from(with_collateral_return))
-        .unwrap();
+    let aux_data = ref_script
+        .filter(|_| place == Place::AuxiliaryData)
+        .map(|(lang, script)| aux_data_cbor(lang, &[script]));
+    let fields = 3
+        + u64::from(ref_input)
+        + 2 * u64::from(with_collateral_return)
+        + u64::from(aux_data.is_some());
+    enc.map(fields).unwrap();
     enc.u8(0).unwrap();
     enc.array(1).unwrap();
     tx_in_cbor(&mut enc, &BYRON_INPUT_ID);
@@ -251,6 +307,11 @@ fn build_ref_script_tx_cbor(
     write_out(&mut enc, INPUT_VALUE - fee, place == Place::Output);
     enc.u8(2).unwrap();
     enc.u64(fee).unwrap();
+    if let Some(aux_data) = &aux_data {
+        enc.u8(7).unwrap();
+        enc.bytes(dugite_primitives::hash::blake2b_256(aux_data).as_bytes())
+            .unwrap();
+    }
     if with_collateral_return {
         enc.u8(13).unwrap();
         enc.array(1).unwrap();
@@ -265,7 +326,12 @@ fn build_ref_script_tx_cbor(
     }
     enc.map(0).unwrap();
     enc.bool(true).unwrap();
-    enc.null().unwrap();
+    match aux_data {
+        Some(aux_data) => buf.extend(aux_data),
+        None => {
+            enc.null().unwrap();
+        }
+    }
     buf
 }
 
@@ -411,10 +477,18 @@ fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
             .collateral_return
             .as_ref()
             .is_some_and(|o| o.script_ref.is_some()),
+        Place::AuxiliaryData => tx.auxiliary_data.as_ref().is_some_and(|aux| {
+            let of_language = match case.lang {
+                1 => &aux.plutus_v1_scripts,
+                2 => &aux.plutus_v2_scripts,
+                _ => &aux.plutus_v3_scripts,
+            };
+            *of_language == [case.script.clone()]
+        }),
     };
     assert!(
         carried,
-        "{}: the fixture must carry the reference script through the production decoder",
+        "{}: the fixture must carry the script through the production decoder",
         case.name
     );
 
@@ -428,14 +502,13 @@ fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
                 case.name, case.pv
             ));
         }
-    } else if !errors
-        .iter()
-        .any(|e| matches!(e, ValidationError::MalformedReferenceScripts { .. }))
-    {
+    } else if !errors.iter().any(|e| place.is_failure(e)) {
         failures.push(format!(
             "[mempool] {}: Haskell's deserialiseScript refuses this script at PV{}, so the \
-             mempool must report MalformedReferenceScripts; got {errors:?}",
-            case.name, case.pv
+             mempool must report {}; got {errors:?}",
+            case.name,
+            case.pv,
+            place.failure()
         ));
     }
 
@@ -453,11 +526,11 @@ fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
             case.name, case.pv
         )),
         (false, Err(e)) => {
-            if !e.contains("(MalformedReferenceScripts)") {
+            if !e.contains(place.failure()) {
                 failures.push(format!(
-                    "[block] {}: the block must be refused with MalformedReferenceScripts; \
-                     got {e}",
-                    case.name
+                    "[block] {}: the block must be refused with {}; got {e}",
+                    case.name,
+                    place.failure()
                 ));
             }
         }
@@ -466,14 +539,17 @@ fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
 }
 
 fn check_ref_script_case(case: &Case, salt: u64) {
-    let failures = ref_case_failures(case, Place::Output, salt);
+    let mut failures = ref_case_failures(case, Place::Output, salt);
+    failures.extend(ref_case_failures(case, Place::AuxiliaryData, salt));
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn run_cases(cases: Vec<Case>, salt_base: u64) {
     let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        failures.extend(ref_case_failures(case, Place::Output, salt_base + i as u64));
+        for place in [Place::Output, Place::AuxiliaryData] {
+            failures.extend(ref_case_failures(case, place, salt_base + i as u64));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -1319,6 +1395,103 @@ mod real_scripts {
             !errors.iter().any(is_malformed),
             "Haskell accepted this tx; got {errors:?}"
         );
+    }
+}
+
+/// The languages that each era's auxiliary data can hold, from the first protocol version of the
+/// era to its last, with a script that is well-formed there and with bytes that are none.
+#[test]
+fn a_malformed_script_in_auxiliary_data_is_refused_in_every_era() {
+    let good = cbor_of((1, 0, 0), validator(unit_body()));
+    // Not the CBOR of a byte string; and one whose content is no program.
+    let bad: [&[u8]; 2] = [&[0xff], &[0x41, 0xff]];
+    let mut failures = Vec::new();
+    let mut salt = 5_000;
+    for (pvs, languages) in [(5..=6, 1..=1), (7..=8, 1..=2), (9..=11, 1..=3)] {
+        for pv in pvs {
+            for lang in languages.clone() {
+                let scripts = bad.iter().map(|bad| (bad.to_vec(), false));
+                for (script, well_formed) in scripts.chain([(good.clone(), true)]) {
+                    let case = Case {
+                        name: "auxiliary data",
+                        lang,
+                        pv,
+                        script,
+                        well_formed,
+                    };
+                    salt += 1;
+                    failures.extend(ref_case_failures(&case, Place::AuxiliaryData, salt));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Alonzo has no `MalformedScriptWitnesses`, and still asks what its language can do at its
+/// protocol version of a script in the auxiliary data.
+#[test]
+fn alonzo_auxiliary_data_has_the_builtins_of_alonzo() {
+    let serialise = validator(mentions_builtin(BuiltinId::SerialiseData));
+    let case = Case {
+        name: "V1 serialiseData at PV6",
+        lang: 1,
+        pv: 6,
+        script: cbor_of((1, 0, 0), serialise),
+        well_formed: false,
+    };
+    let failures = ref_case_failures(&case, Place::AuxiliaryData, 5_100);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every script counts, not the first alone, and a transaction whose script does not run is
+/// refused the same (`validateMetadata` is asked before `isValid` is). A node that applies a block
+/// again without judging it asks nothing.
+#[test]
+fn every_auxiliary_script_is_checked_whatever_is_valid_says() {
+    let pv = 10;
+    let good = cbor_of((1, 0, 0), validator(unit_body()));
+    let bad = [0x41, 0xff];
+    let cbor = build_ref_script_tx_cbor(Some((2, &good)), Place::AuxiliaryData, false, 5_200);
+    let decoded = decode_spending_byron(era_id_for(pv), &cbor);
+    for is_valid in [true, false] {
+        for (scripts, malformed) in [
+            (vec![good.clone()], vec![]),
+            (
+                vec![good.clone(), bad.to_vec()],
+                vec![dugite_primitives::hash::blake2b_224_tagged(2, &bad).to_hex()],
+            ),
+        ] {
+            let mut tx = decoded.clone();
+            tx.is_valid = is_valid;
+            tx.auxiliary_data.as_mut().unwrap().plutus_v2_scripts = scripts;
+            let (ledger, utxo) = ref_script_ledger(pv);
+            let errors = mempool_errors(&ledger, &utxo, &tx);
+            let found = errors.iter().find_map(|e| match e {
+                ValidationError::InvalidMetadata {
+                    malformed_scripts, ..
+                } => Some(malformed_scripts.clone()),
+                _ => None,
+            });
+            assert_eq!(found.unwrap_or_default(), malformed, "{errors:?}");
+            let block = apply_single_tx_block(ledger, tx.clone(), pv);
+            let refused = block.is_err_and(|e| e.contains("InvalidMetadata"));
+            assert_eq!(refused, !malformed.is_empty());
+            // Without a hash in the body, that is what is wrong (`MissingTxBodyMetadataHash`,
+            // `Shelley/Rules/Utxow.hs` L446-447).
+            let mut without = tx.clone();
+            without.body.auxiliary_data_hash = None;
+            let (ledger, utxo) = ref_script_ledger(pv);
+            let errors = mempool_errors(&ledger, &utxo, &without);
+            assert!(!errors.is_empty());
+            assert!(!errors.iter().any(|e| Place::AuxiliaryData.is_failure(e)));
+            if is_valid {
+                let (mut ledger, _) = ref_script_ledger(pv);
+                let block = block_of(tx, era_for(pv), pv);
+                let again = ledger.apply_block(&block, BlockValidationMode::ApplyOnly);
+                again.expect("applied without judging it");
+            }
+        }
     }
 }
 

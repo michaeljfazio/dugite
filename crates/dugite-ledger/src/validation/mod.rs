@@ -1529,18 +1529,23 @@ pub enum ValidationError {
     /// here to `ValidationContext::reward_accounts`).
     #[error("TreasuryWithdrawalReturnAccountsDoNotExist: {bad_addrs:?}")]
     TreasuryWithdrawalReturnAccountsDoNotExist { bad_addrs: Vec<String> },
-    /// Allegra+ Shelley UTXOW: a metadata leaf (`Bytes` or `Text`) at any
-    /// depth exceeds 64 bytes. Haskell enforces this at CBOR-decode time
-    /// (`decodeMetadatum` in `Cardano.Ledger.Metadata`), and the
-    /// `InvalidMetadata` predicate is dead code on the validation side.
-    /// dugite's decoder accepts arbitrary sizes, so we mirror Haskell's
-    /// constraint at the validation step. PV >= 3 means Allegra+
-    /// (decoder version > 2).
+    /// UTXOW's `InvalidMetadata`: from Alonzo on, a Plutus script in the auxiliary data is not
+    /// well-formed (`validateAlonzoTxAuxData`, `Alonzo/TxAuxData.hs` L363-373 of cardano-ledger
+    /// 11.2.4).
     ///
-    /// Reference: Haskell `decodeMetadatum` in
-    /// `libs/cardano-ledger-core/src/Cardano/Ledger/Metadata.hs`.
-    #[error("InvalidMetadata (oversize leaf at labels {labels:?}; max 64 bytes per Bytes/Text)")]
-    InvalidMetadata { labels: Vec<u64> },
+    /// Also, from Allegra on (PV >= 3), a metadata leaf (`Bytes` or `Text`) at any depth that
+    /// exceeds 64 bytes, which Haskell refuses in the decoder (`decodeMetadatum` in
+    /// `libs/cardano-ledger-core/src/Cardano/Ledger/Metadata.hs`).
+    #[error(
+        "InvalidMetadata (malformed Plutus scripts: {malformed_scripts:?}; labels with a leaf \
+         over 64 bytes: {labels:?})"
+    )]
+    InvalidMetadata {
+        /// Metadata labels.
+        labels: Vec<u64>,
+        /// Script hashes, hex.
+        malformed_scripts: Vec<String>,
+    },
     /// Conway GOV rule: one or more voters in the transaction's
     /// `voting_procedures` are not registered / authorised, and therefore
     /// cannot vote on any governance action:
