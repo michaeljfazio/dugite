@@ -1692,6 +1692,9 @@ pub fn convert_validation_error(
                 size: hash_size as u64,
             }
         }
+        VE::PtrPresentInCollateralReturn => TxValidationError::ScriptFailed {
+            reason: "PtrPresentInCollateralReturn".into(),
+        },
         VE::OutputBootAddrAttrsTooBig { oversized_outputs } => TxValidationError::ScriptFailed {
             reason: format!("OutputBootAddrAttrsTooBig: {oversized_outputs:?}"),
         },
@@ -2125,6 +2128,10 @@ mod tests {
             ),
             ("ZeroWithdrawal", "no Conway constructor"),
             // ── Dijkstra-only: no typed arm yet ──
+            (
+                "PtrPresentInCollateralReturn",
+                "Dijkstra UTXO; Dijkstra-only, no TxValidationError arm yet",
+            ),
             (
                 "WithdrawalsExceedAccountBalance",
                 "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",

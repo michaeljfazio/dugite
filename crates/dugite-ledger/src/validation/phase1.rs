@@ -2711,6 +2711,8 @@ pub(super) fn run_phase1_rules(
         }
     }
 
+    super::dijkstra::check_collateral_return(tx, errors);
+
     // ------------------------------------------------------------------
     // Rule 5c: Unconditional output address network check
     //

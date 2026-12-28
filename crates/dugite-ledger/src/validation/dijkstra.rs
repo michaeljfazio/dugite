@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use dugite_primitives::address::Address;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
@@ -275,6 +276,20 @@ fn is_the_same_pool(new: &PoolParams, old: &PoolRegistration, skip: usize) -> bo
         && new.relays == old.relays
         && metadata.map(|m| &m.url) == old.metadata_url.as_ref()
         && metadata.map(|m| &m.hash) == old.metadata_hash.as_ref()
+}
+
+// ---------------------------------------------------------------------------
+// Collateral return (UTXO)
+// ---------------------------------------------------------------------------
+
+/// `validateNoPtrInCollateralReturn` (`Rules/Utxo.hs:249-260`, L433): the collateral return names
+/// no stake by a pointer, for either tag and whether or not a script runs. Conway takes one.
+pub(super) fn check_collateral_return(tx: &Transaction, errors: &mut Vec<ValidationError>) {
+    let output = tx.body.collateral_return.as_ref();
+    let has_pointer = output.is_some_and(|o| matches!(o.address, Address::Pointer(_)));
+    if tx.era >= Era::Dijkstra && has_pointer {
+        errors.push(ValidationError::PtrPresentInCollateralReturn);
+    }
 }
 
 #[cfg(test)]
