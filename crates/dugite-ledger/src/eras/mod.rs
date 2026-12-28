@@ -12,6 +12,7 @@ pub mod common;
 pub mod conway;
 pub mod dijkstra;
 pub mod dijkstra_unjudged;
+mod epoch_steps;
 pub mod shelley;
 
 use std::collections::{HashMap, HashSet};
