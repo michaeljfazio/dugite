@@ -40,7 +40,7 @@ docker pull ghcr.io/michaeljfazio/dugite:latest
 docker pull ghcr.io/michaeljfazio/dugite:<version>
 ```
 
-The image is distroless, runs as non-root (uid 65532), ships all four binaries (`dugite-node`, `dugite-cli`, `dugite-config`, `dugite-monitor`), and bundles the `config/` tree at `/opt/dugite/config/`. `ENTRYPOINT` is `dugite-node`; the default command runs a preview relay.
+The image is distroless, runs as non-root (uid 65532), ships all four binaries (`dugite-node`, `dugite-cli`, `dugite-config`, `dugite-monitor`), and bundles the `config/` tree at `/opt/dugite/config/`. `ENTRYPOINT` is `dugite-node`; the default command runs a preview relay, so give the arguments below, which run one on preprod. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 ```bash
 docker run --rm --stop-timeout 300 \
@@ -48,8 +48,8 @@ docker run --rm --stop-timeout 300 \
   -v dugite-ipc:/opt/dugite/ipc \
   -p 3001:3001 \
   ghcr.io/michaeljfazio/dugite:latest \
-  run --config /opt/dugite/config/preview/config.json \
-      --topology /opt/dugite/config/preview/topology.json \
+  run --config /opt/dugite/config/preprod/config.json \
+      --topology /opt/dugite/config/preprod/topology.json \
       --database-path /opt/dugite/db \
       --socket-path /opt/dugite/ipc/node.sock \
       --host-addr 0.0.0.0 --port 3001
@@ -62,7 +62,7 @@ A Helm chart is published alongside the image as an OCI artifact:
 ```bash
 helm install dugite-relay \
   oci://ghcr.io/michaeljfazio/charts/dugite-node \
-  --set network.name=preview
+  --set network.name=preprod
 ```
 
 See [Kubernetes Deployment](./running/kubernetes.md) for the full chart reference.

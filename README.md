@@ -51,22 +51,23 @@ Dugite ships a top-level [`justfile`](./justfile) — install [just](https://git
 # Build, lint, test (full CI gate)
 just check
 
-# Fast sync with a Mithril snapshot (recommended), then run as a relay on preview.
-just mithril-import preview
-just run-relay preview
+# Fast sync with a Mithril snapshot (recommended), then run as a relay on preprod.
+just mithril-import preprod
+just run-relay preprod
 ```
 
 `mithril-import`, `run-relay`, and `run-bp` each take `mainnet`, `preview`, or `preprod`.
+Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 Without `just`, the same steps map directly to the underlying scripts and `cargo` commands:
 
 ```bash
 cargo build --release
-./scripts/mithril/import.sh preview
+./scripts/mithril/import.sh preprod
 ./target/release/dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock \
   --host-addr 0.0.0.0 \
   --port 3001
@@ -77,8 +78,8 @@ For installation, configuration, networks, monitoring, block-producer setup, and
 | Network | Magic | Config |
 |---------|-------|--------|
 | Mainnet | `764824073` | `config/mainnet/` |
-| Preview | `2` | `config/preview/` |
 | Preprod | `1` | `config/preprod/` |
+| Preview | `2` | `config/preview/` |
 
 Each config directory is self-contained: `config.json`, `topology.json`, and the Byron, Shelley, Alonzo, and Conway genesis files.
 

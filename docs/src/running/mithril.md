@@ -32,7 +32,7 @@ Or via the justfile wrapper, which builds the release binary if needed and picks
 the magic and database path for you (`./db-<network>`):
 
 ```bash
-just mithril-import preview     # preview | preprod | mainnet
+just mithril-import preprod     # preprod | mainnet | preview
 ```
 
 The wrapper passes no `--temp-dir`. If the system's temp folder is on another disk, use the
@@ -66,15 +66,6 @@ dugite-node mithril-import \
   --temp-dir ./mithril-tmp
 ```
 
-**Preview testnet:**
-
-```bash
-dugite-node mithril-import \
-  --network-magic 2 \
-  --database-path ./db-preview \
-  --temp-dir ./mithril-tmp
-```
-
 **Preprod testnet:**
 
 ```bash
@@ -83,6 +74,10 @@ dugite-node mithril-import \
   --database-path ./db-preprod \
   --temp-dir ./mithril-tmp
 ```
+
+**Preview testnet:** Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it. The
+import downloads the snapshot, stops with an error that names the first block of that era, and
+does not replace the database.
 
 ## Mithril Aggregator Endpoints
 
