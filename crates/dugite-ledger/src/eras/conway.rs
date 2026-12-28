@@ -41,6 +41,7 @@ use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{Certificate, GovActionId, Transaction, Voter};
 use dugite_primitives::value::Lovelace;
@@ -76,14 +77,18 @@ impl ConwayRules {
     }
 }
 
-impl EraRules for ConwayRules {
-    /// Validate Conway block body constraints.
-    ///
-    /// Checks:
-    /// 1. Total ExUnit budget (memory + steps) does not exceed block limits.
-    /// 2. Total reference script size across all transactions does not exceed
-    ///    1 MiB (Conway `ppMaxRefScriptSizePerBlockG`).
-    fn validate_block_body(
+/// The highest protocol major that the header of a Conway block may name while the chain is at
+/// `current`: `checkHeaderProtVerTooHigh` (cardano-ledger 8af7a3a915, `Conway/Rules/Bbody.hs`
+/// L311-328). `None`: any, on every network but mainnet (`when (netId == Mainnet)`).
+///
+/// This is a rule of the BODY. The header check does not look at the version a header names.
+pub(crate) fn newest_header_major(network: Option<NetworkId>, current: u64) -> Option<u64> {
+    (network == Some(NetworkId::Mainnet)).then(|| current.saturating_add(1))
+}
+
+impl ConwayRules {
+    /// The limits on the ExUnits and the reference scripts of a block.
+    pub(super) fn validate_body_limits(
         &self,
         block: &Block,
         ctx: &RuleContext,
@@ -218,6 +223,36 @@ impl EraRules for ConwayRules {
         }
 
         Ok(())
+    }
+}
+
+impl EraRules for ConwayRules {
+    /// Validate Conway block body constraints.
+    ///
+    /// Checks:
+    /// 1. On mainnet, the protocol version in the header is at most one above the
+    ///    current one ([`newest_header_major`]).
+    /// 2. Total ExUnit budget (memory + steps) does not exceed block limits.
+    /// 3. Total reference script size across all transactions does not exceed
+    ///    1 MiB (Conway `ppMaxRefScriptSizePerBlockG`).
+    fn validate_block_body(
+        &self,
+        block: &Block,
+        ctx: &RuleContext,
+        utxo: &UtxoSubState,
+    ) -> Result<(), LedgerError> {
+        let supplied = block.header.protocol_version.major;
+        match newest_header_major(ctx.node_network, ctx.params.protocol_version_major) {
+            Some(newest) if supplied > newest => Err(LedgerError::BlockTxValidationFailed {
+                slot: ctx.current_slot,
+                tx_hash: String::from("(block-level check)"),
+                errors: format!(
+                    "HeaderProtVerTooHigh: the header names protocol version {supplied}, the \
+                     highest allowed is {newest} (Conway Bbody rule)"
+                ),
+            }),
+            _ => self.validate_body_limits(block, ctx, utxo),
+        }
     }
 
     /// Apply a single valid Conway transaction (IsValid=true).

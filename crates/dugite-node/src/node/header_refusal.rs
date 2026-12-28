@@ -123,9 +123,7 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
         // `envelopeChecks` reads the limits and the version from the ledger view
         // (`Shelley/Protocol/Praos.hs` L59-78).
         BlockHeaderTooLarge { .. } | BlockBodyTooLarge { .. } => (Reason::Size, PeerByOurState),
-        ObsoleteNode { .. } | HeaderProtVerTooHigh { .. } => {
-            (Reason::ProtocolVersion, PeerByOurState)
-        }
+        ObsoleteNode { .. } => (Reason::ProtocolVersion, PeerByOurState),
         // `HardForkEnvelopeErrWrongEra`: the era is forecast from our ledger.
         WrongEra(_) => (Reason::Era, PeerByOurState),
         // The overlay schedule: `d` and the genesis delegates.

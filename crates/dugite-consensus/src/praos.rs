@@ -97,10 +97,6 @@ pub enum ConsensusError {
     OpcertCounterOverIncremented { got: u64, last_seen: u64 },
     #[error("Obsolete node: chain protocol version {chain_pv} exceeds node maximum {node_max_pv} — upgrade required")]
     ObsoleteNode { chain_pv: u64, node_max_pv: u64 },
-    #[error(
-        "Header protocol version too high: block claims {supplied}, max allowed is {max_expected}"
-    )]
-    HeaderProtVerTooHigh { supplied: u64, max_expected: u64 },
     #[error("Body hash mismatch: header={header_hash}, computed={computed_hash}")]
     BodyHashMismatch {
         header_hash: Hash32,
@@ -5408,15 +5404,18 @@ mod tests {
     // Both share identical envelope logic; testing both paths independently
     // catches regressions in either copy.
     //
+    // The version a header names is not checked here: Conway's block rule does that, in the
+    // ledger and on mainnet only (`HeaderProtVerTooHigh`).
+    //
     // Matrix (max_major_prot_ver | ledger_pv | header pv | expected):
     //   11 | 11 | 11 → Ok
-    //   11 | 11 | 12 → Ok  (header may propose pv+1)
-    //   11 | 11 | 13 → Err(HeaderProtVerTooHigh)
+    //   11 | 11 | 12 → Ok
+    //   11 | 11 | 13 → Ok
     //   11 | 12 | 12 → Err(ObsoleteNode)
     //   10 | 11 | 11 → Err(ObsoleteNode)
     //   12 | 12 | 12 → Ok  (PV12 experimental_hard_forks_enabled)
-    //   12 | 12 | 13 → Ok  (PV+1 proposal under PV12 config)
-    //   12 | 12 | 14 → Err(HeaderProtVerTooHigh)
+    //   12 | 12 | 13 → Ok
+    //   12 | 12 | 14 → Ok
     //   12 | 13 | 13 → Err(ObsoleteNode)
     // -----------------------------------------------------------------------
 

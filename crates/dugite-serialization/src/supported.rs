@@ -145,7 +145,11 @@ mod tests {
     #[test]
     fn a_conway_block_may_name_any_version() {
         for major in [9, 11, 12, 13, 14, 23] {
-            assert_eq!(unsupported_block(&conway_with_major(major)), None, "{major}");
+            assert_eq!(
+                unsupported_block(&conway_with_major(major)),
+                None,
+                "{major}"
+            );
         }
     }
 

@@ -64,7 +64,6 @@ pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
         | ConsensusError::VrfKeyMismatch
         | ConsensusError::UnknownBlockIssuer(_)
         | ConsensusError::OpcertCounterOverIncremented { .. }
-        | ConsensusError::HeaderProtVerTooHigh { .. }
         | ConsensusError::UnregisteredPool { .. }
         | ConsensusError::BlockBodyTooLarge { .. }
         | ConsensusError::BlockHeaderTooLarge { .. }

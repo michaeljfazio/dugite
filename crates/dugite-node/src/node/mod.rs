@@ -14768,6 +14768,25 @@ impl Node {
         let ls = base.state();
         let (max_block_body_size, _, _) = ls.block_capacity_after_tick(next_slot.0);
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
+        // Software capability version from config, NOT the on-chain ledger version, as
+        // cardano-node's `cardanoProtocolVersion`.
+        let protocol_version = self.config.node_protocol_version();
+        // Every node would refuse the block, this one too: mainnet's Conway blocks may name
+        // one version above the chain's and no more.
+        if let Some(newest) = ls.newest_header_major_after_tick(next_slot.0) {
+            if protocol_version.major > newest {
+                self.count_forge_failure();
+                error!(
+                    target: "forge",
+                    slot = next_slot.0,
+                    node_version = protocol_version.major,
+                    highest_allowed = newest,
+                    "Not forging: the protocol version this node names in its blocks is more \
+                     than one above the chain's, and mainnet refuses such a block",
+                );
+                return;
+            }
+        }
         // The pool as `implGetSnapshotFor` hands it to the forger: revalidated against the
         // ledger ticked to the forging slot (#1623). The ledger read lock is held across the
         // revalidation (as the post-block sweep holds it) and released before forging. The
@@ -14810,10 +14829,7 @@ impl Node {
             "TraceForgingMempoolSnapshot",
         );
         let config = crate::forge::BlockProducerConfig {
-            // Node software capability version from config, NOT the on-chain ledger version.
-            // Matches cardano-node's cardanoProtocolVersion (hardcoded per software release).
-            // Respects ExperimentalHardForksEnabled: false→10,8  true→11,0
-            protocol_version: self.config.node_protocol_version(),
+            protocol_version,
             max_block_body_size,
             era: current_era,
             slots_per_kes_period: self.consensus.slots_per_kes_period,
