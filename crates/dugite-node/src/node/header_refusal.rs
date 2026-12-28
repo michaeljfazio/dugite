@@ -47,12 +47,14 @@ pub(crate) enum Reason {
     KesPeriod,
     KesSignature,
     Overlay,
+    LeiosAnnouncement,
+    LeiosCert,
     Other,
 }
 
 impl Reason {
     /// Each of them, in the order of the variants, with its `reason` in the metrics.
-    pub(crate) const ALL: [(Self, &'static str); 16] = [
+    pub(crate) const ALL: [(Self, &'static str); 18] = [
         (Self::Malformed, "malformed"),
         (Self::Predecessor, "predecessor"),
         (Self::Checkpoint, "checkpoint"),
@@ -68,6 +70,8 @@ impl Reason {
         (Self::KesPeriod, "kes_period"),
         (Self::KesSignature, "kes_signature"),
         (Self::Overlay, "overlay"),
+        (Self::LeiosAnnouncement, "leios_announcement"),
+        (Self::LeiosCert, "leios_cert"),
         (Self::Other, "other"),
     ];
 }
@@ -101,7 +105,16 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
         // output, which no proof gives in another length: `VRFKeyBadProof`, by any nonce.
         EmptyVrfKey | EmptyIssuerVkey | MalformedHeaderField { .. } => (Reason::Malformed, Peer),
         // About a block's body: no header check gives them.
-        BodyHashMismatch { .. } | BodyExtractionFailed => (Reason::Other, Peer),
+        BodyHashMismatch { .. }
+        | BodyExtractionFailed
+        | LeiosCertFlagMismatch { .. }
+        | LeiosCertWithTransactions { .. } => (Reason::Other, Peer),
+
+        // What the predecessor's header announces, and whether an epoch began since.
+        LeiosCertWithoutAnnouncement { .. } => (Reason::LeiosCert, Peer),
+        // The periods and the size are parameters.
+        LeiosCertTooYoung { .. } => (Reason::LeiosCert, PeerByOurState),
+        LeiosEbTooBig { .. } => (Reason::LeiosAnnouncement, PeerByOurState),
 
         // `VRFKeyUnknown`, `VRFKeyWrongVRFKey`: the pool distribution.
         UnregisteredPool { .. } | UnknownBlockIssuer(_) => (Reason::UnknownPool, PeerByOurState),
@@ -132,7 +145,10 @@ pub(crate) fn class_of(error: &ConsensusError) -> (Reason, Blame) {
         | UnknownGenesisKey(_)
         | GenesisVrfKeyMismatch { .. } => (Reason::Overlay, PeerByOurState),
 
-        FutureBlock { .. } | OutsideForecast(_) | HeaderUnmeasurable(_) => (Reason::Other, Nobody),
+        FutureBlock { .. }
+        | OutsideForecast(_)
+        | HeaderUnmeasurable(_)
+        | LeiosParametersUnknown => (Reason::Other, Nobody),
     }
 }
 
@@ -310,6 +326,58 @@ mod tests {
             },
         ];
         assert_eq!(by_itself.map(|e| class_of(&e).1), [Blame::Peer; 3]);
+
+        // Leios. The body is the peer's; the parameters are our state; a node without them has
+        // its own configuration to blame.
+        use dugite_primitives::leios::WhyNotCertifiable::NothingAnnounced;
+        for (error, reason, blame) in [
+            (
+                ConsensusError::LeiosCertWithoutAnnouncement {
+                    why: NothingAnnounced,
+                    predecessor: None,
+                    slot: 1,
+                },
+                Reason::LeiosCert,
+                Blame::Peer,
+            ),
+            (
+                ConsensusError::LeiosCertTooYoung {
+                    announced: 1,
+                    slot: 2,
+                    earliest: 3,
+                },
+                Reason::LeiosCert,
+                Blame::PeerByOurState,
+            ),
+            (
+                ConsensusError::LeiosEbTooBig {
+                    announced: 2,
+                    max: 1,
+                },
+                Reason::LeiosAnnouncement,
+                Blame::PeerByOurState,
+            ),
+            (
+                ConsensusError::LeiosCertFlagMismatch {
+                    header: true,
+                    body: false,
+                },
+                Reason::Other,
+                Blame::Peer,
+            ),
+            (
+                ConsensusError::LeiosCertWithTransactions { transactions: 1 },
+                Reason::Other,
+                Blame::Peer,
+            ),
+            (
+                ConsensusError::LeiosParametersUnknown,
+                Reason::Other,
+                Blame::Nobody,
+            ),
+        ] {
+            assert_eq!(class_of(&error), (reason, blame), "{error}");
+        }
         assert_eq!(
             by_our_state.map(|e| class_of(&e).1),
             [Blame::PeerByOurState; 5]

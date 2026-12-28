@@ -1,0 +1,99 @@
+//! What a header check needs to know of Leios: the limits of the parameters, and the endorser
+//! block that the predecessor announces.
+
+use serde::{Deserialize, Serialize};
+
+use crate::dijkstra_params::DijkstraPParams;
+use crate::time::SlotNo;
+
+/// The parameters that the Leios checks of a header read (`LeiosLedgerView`,
+/// ouroboros-consensus 12.0.1), as they are at the header's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeiosHeaderLimits {
+    /// `llvMaxEbBodySize`, the parameter `maxEndorserBlockReferencesSize`: bytes.
+    pub max_eb_references_size: u32,
+    /// The slots from an announcement to the first block that may certify it.
+    pub certification_gap: u64,
+}
+
+impl LeiosHeaderLimits {
+    /// The gap is that of `minCertificationSlot` (`Ouroboros/Consensus/Leios/Types.hs:598-618`):
+    /// three announcement periods, the vote period and the diffusion period, rounded up to whole
+    /// slots.
+    pub fn new(params: &DijkstraPParams, slot_length_ms: u32) -> Self {
+        let total_ms = 3 * u64::from(params.leios_announcement_period_length)
+            + u64::from(params.leios_vote_period_length)
+            + u64::from(params.leios_diffusion_period_length);
+        Self {
+            max_eb_references_size: params.max_endorser_block_references_size,
+            // A slot length of 0 is an error in Haskell. No genesis has one.
+            certification_gap: total_ms.div_ceil(u64::from(slot_length_ms.max(1))),
+        }
+    }
+
+    /// `minCertificationSlot`.
+    pub fn earliest_certification(&self, announced: SlotNo) -> SlotNo {
+        SlotNo(announced.0.saturating_add(self.certification_gap))
+    }
+}
+
+/// Why the next header may certify no announcement (`WhyNotCertifiable`,
+/// `Ouroboros/Consensus/Leios/Protocol.hs`). Its third reason, an announcement of the previous
+/// era, needs an era after Dijkstra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhyNotCertifiable {
+    /// The predecessor announces nothing. So does every block of an earlier era.
+    NothingAnnounced,
+    /// The predecessor is in an earlier epoch: an endorser block is not certified across an
+    /// epoch boundary.
+    AnnouncedInPreviousEpoch,
+}
+
+impl std::fmt::Display for WhyNotCertifiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NothingAnnounced => "its predecessor announces none",
+            Self::AnnouncedInPreviousEpoch => "its predecessor announced one in an earlier epoch",
+        })
+    }
+}
+
+/// What a header may certify, by its predecessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Certifiable {
+    /// The endorser block that the predecessor, at this slot, announces.
+    AnnouncedAt(SlotNo),
+    Nothing {
+        why: WhyNotCertifiable,
+        /// `None` at genesis.
+        predecessor: Option<SlotNo>,
+    },
+    /// This node does not know what the predecessor announces. cardano-node has it in its
+    /// chain-dependent state.
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::genesis::DijkstraGenesis;
+
+    /// 3 * 1000 + 4000 + 7000 ms with the shipped parameters.
+    #[test]
+    fn the_gap_is_rounded_up_to_whole_slots() {
+        let params = DijkstraGenesis::shipped_for_tests().pparams;
+        let gap = |slot_ms| LeiosHeaderLimits::new(&params, slot_ms).certification_gap;
+        assert_eq!(gap(1000), 14);
+        assert_eq!(gap(14_000), 1);
+        assert_eq!(gap(13_999), 2);
+        assert_eq!(gap(3_000), 5);
+        let mut each = params.clone();
+        each.leios_announcement_period_length = 1;
+        each.leios_vote_period_length = 10;
+        each.leios_diffusion_period_length = 100;
+        assert_eq!(LeiosHeaderLimits::new(&each, 1).certification_gap, 113);
+        let limits = LeiosHeaderLimits::new(&params, 1000);
+        assert_eq!(limits.max_eb_references_size, 40_000);
+        assert_eq!(limits.earliest_certification(SlotNo(100)), SlotNo(114));
+    }
+}

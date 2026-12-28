@@ -75,11 +75,16 @@ pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
         | ConsensusError::WrongGenesisDelegate { .. }
         | ConsensusError::UnknownGenesisKey(_)
         | ConsensusError::GenesisVrfKeyMismatch { .. }
+        | ConsensusError::LeiosEbTooBig { .. }
+        | ConsensusError::LeiosCertWithoutAnnouncement { .. }
+        | ConsensusError::LeiosCertTooYoung { .. }
         | ConsensusError::MalformedHeaderField { .. } => true,
         // Only an upgrade of the node changes this one, and peers have the block.
         ConsensusError::ObsoleteNode { .. } => true,
         // Like `BlockBodyUnmeasurable`: dugite could not read the bytes.
         ConsensusError::HeaderUnmeasurable(_) => false,
+        // The node's configuration is at fault.
+        ConsensusError::LeiosParametersUnknown => false,
         // The clock, the parent, the reach of the ledger view, or the stored copy. The
         // check of a stored block at the start returns none of the first three
         // (`validate_stored_header_full` looks at neither the clock nor the forecast).
@@ -88,7 +93,9 @@ pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
         | ConsensusError::OutsideForecast(_)
         | ConsensusError::WrongEra(_)
         | ConsensusError::BodyHashMismatch { .. }
-        | ConsensusError::BodyExtractionFailed => false,
+        | ConsensusError::BodyExtractionFailed
+        | ConsensusError::LeiosCertFlagMismatch { .. }
+        | ConsensusError::LeiosCertWithTransactions { .. } => false,
     }
 }
 

@@ -29,9 +29,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use dugite_primitives::block::{BlockHeader, Point, Tip};
+use dugite_primitives::block::{BlockHeader, EbReferencesAnnouncement, Point, Tip};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
+use dugite_primitives::leios::{Certifiable, LeiosHeaderLimits, WhyNotCertifiable};
 use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 
@@ -248,6 +249,24 @@ impl From<&BlockHeader> for HeaderTip {
     }
 }
 
+/// The endorser block that the last header of a chain announces (`praosStateLeiosAnnouncement`,
+/// ouroboros-consensus 12.0.1 `Protocol/PolyPraos.hs`). The state of an earlier era is translated
+/// to one with none (`Protocol/Praos2.hs`, `translateChainDepState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastAnnouncement {
+    /// The ledger came from a snapshot, which does not have it. The next block makes it known.
+    Unknown,
+    Nothing,
+    EndorserBlock(EbReferencesAnnouncement),
+}
+
+impl LastAnnouncement {
+    fn of(header: &BlockHeader) -> Self {
+        let announced = header.leios.as_deref().and_then(|l| l.eb_announcement);
+        announced.map_or(Self::Nothing, Self::EndorserBlock)
+    }
+}
+
 /// The header state after one header of a chain (Haskell `HeaderState`: the
 /// annotated tip and the chain-dependent state).
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +274,7 @@ pub struct HeaderState {
     tip: Option<HeaderTip>,
     nonces: Nonces,
     after_voting: AfterVoting,
+    announcement: LastAnnouncement,
     opcert_counters: imbl::HashMap<Hash28, u64>,
 }
 
@@ -292,6 +312,11 @@ impl HeaderState {
                     }
                 }
             },
+            announcement: if tip.is_some() && ledger.era >= Era::Dijkstra {
+                LastAnnouncement::Unknown
+            } else {
+                LastAnnouncement::Nothing
+            },
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
     }
@@ -322,6 +347,27 @@ impl HeaderState {
     #[cfg(test)]
     pub(super) fn chain_state(&self) -> impl PartialEq + std::fmt::Debug + '_ {
         (self.nonces, &self.opcert_counters)
+    }
+
+    /// The endorser block that a header at `slot` on top of this state may certify, but for the
+    /// time that must have passed (`certifiablePolyPraos`, and the epoch boundary of
+    /// `tickChainDepStatePolyPraos`, `Protocol/PolyPraos.hs`).
+    pub fn certifiable_at(&self, clock: &HeaderClock, slot: SlotNo) -> Certifiable {
+        let predecessor = self.tip.map(|t| t.slot);
+        let nothing = |why| Certifiable::Nothing { why, predecessor };
+        match (self.announcement, predecessor) {
+            (LastAnnouncement::Unknown, _) => Certifiable::Unknown,
+            (LastAnnouncement::Nothing, _) | (_, None) => {
+                nothing(WhyNotCertifiable::NothingAnnounced)
+            }
+            (LastAnnouncement::EndorserBlock(_), Some(announced)) => {
+                if clock.epoch_of_slot(slot) == clock.epoch_of_slot(announced) {
+                    Certifiable::AnnouncedAt(announced)
+                } else {
+                    nothing(WhyNotCertifiable::AnnouncedInPreviousEpoch)
+                }
+            }
+        }
     }
 
     /// The operational-certificate counter recorded for `pool`. `None` is not 0:
@@ -395,14 +441,28 @@ impl HeaderState {
             blake2b_224(&header.issuer_vkey),
             header.operational_cert.sequence_number,
         );
-        self.advance(clock, era, HeaderTip::from(header), nonces, Some(counter))
+        self.advance(
+            clock,
+            era,
+            HeaderTip::from(header),
+            nonces,
+            LastAnnouncement::of(header),
+            Some(counter),
+        )
     }
 
     /// The same for a Byron header, which has no nonce and no counter.
     fn follow_byron(&mut self, clock: &HeaderClock, tip: HeaderTip) -> Undo {
         let mut nonces = self.ticked(clock, Era::Byron, Nonce::Neutral, tip.slot);
         nonces.lab = Hash32::ZERO;
-        self.advance(clock, Era::Byron, tip, nonces, None)
+        self.advance(
+            clock,
+            Era::Byron,
+            tip,
+            nonces,
+            LastAnnouncement::Nothing,
+            None,
+        )
     }
 
     /// Move to the state after `tip`.
@@ -412,6 +472,7 @@ impl HeaderState {
         era: Era,
         tip: HeaderTip,
         nonces: Nonces,
+        announcement: LastAnnouncement,
         counter: Option<(Hash28, u64)>,
     ) -> Undo {
         let mut after_voting = self.after_voting;
@@ -427,6 +488,7 @@ impl HeaderState {
             tip: self.tip.replace(tip),
             nonces: std::mem::replace(&mut self.nonces, nonces),
             after_voting: std::mem::replace(&mut self.after_voting, after_voting),
+            announcement: std::mem::replace(&mut self.announcement, announcement),
         }
     }
 }
@@ -437,6 +499,7 @@ struct Undo {
     tip: Option<HeaderTip>,
     nonces: Nonces,
     after_voting: AfterVoting,
+    announcement: LastAnnouncement,
     /// The issuer and its counter before the header, `None` when it had none.
     counter: Option<(Hash28, Option<u64>)>,
 }
@@ -693,6 +756,7 @@ impl HeaderHistory {
             }
             self.current.nonces = undo.nonces;
             self.current.after_voting = undo.after_voting;
+            self.current.announcement = undo.announcement;
             self.current.tip = undo.tip;
         }
         true
@@ -756,6 +820,30 @@ impl LedgerState {
         }
     }
 
+    /// What a header at `slot` on top of our tip may certify, see
+    /// [`HeaderState::certifiable_at`].
+    pub fn certifiable_at(&self, slot: SlotNo) -> Certifiable {
+        let clock = HeaderClock::of(self);
+        match &self.header_history {
+            Some(h) if h.describes(self) => h.current.certifiable_at(&clock, slot),
+            _ => HeaderState::of_ledger(self).certifiable_at(&clock, slot),
+        }
+    }
+
+    /// The limits of the parameters for the Leios part of a header at `slot`. For a slot past
+    /// the fork that starts Dijkstra they are the genesis's, which the translation applies.
+    pub fn leios_header_limits_at(&self, slot: u64) -> Option<LeiosHeaderLimits> {
+        let params = self.ticked_protocol_params(slot);
+        let params = match (&params.dijkstra, &self.dijkstra_genesis) {
+            (Some(own), _) => own,
+            (None, Some(genesis)) if self.era_at_slot_after_tick(slot) == Era::Dijkstra => {
+                &genesis.pparams
+            }
+            _ => return None,
+        };
+        Some(LeiosHeaderLimits::new(params, self.slot_config.slot_length))
+    }
+
     /// A history with the state of our tip only, in place of the one we have.
     fn new_header_history(&self) -> HeaderHistory {
         let mut new = HeaderHistory::new(HeaderState::of_ledger(self));
@@ -791,23 +879,29 @@ impl LedgerState {
     }
 
     /// Record the block the ledger has just moved its tip to. What the block did
-    /// is read from the ledger, so the history cannot differ from it. `issuer` is
-    /// `None` for a block without an operational certificate (Byron).
-    pub(crate) fn record_header_state(&mut self, issuer: Option<Hash28>) {
+    /// is read from the ledger, so the history cannot differ from it. `header` is `None`
+    /// for a block without an operational certificate (Byron).
+    pub(crate) fn record_header_state(&mut self, header: Option<&BlockHeader>) {
         let clock = HeaderClock::of(self);
         let (Some(h), Some(tip)) = (&mut self.header_history, HeaderTip::of_tip(&self.tip)) else {
             return;
         };
-        let era = if issuer.is_some() {
+        let era = if header.is_some() {
             self.era
         } else {
             Era::Byron
         };
+        let issuer = header.map(|h| blake2b_224(&h.issuer_vkey));
         let counters = &self.consensus.opcert_counters;
         let counter = issuer.and_then(|pool| Some((pool, *counters.get(&pool)?)));
-        let undo = h
-            .current
-            .advance(&clock, era, tip, Nonces::of(&self.consensus), counter);
+        let undo = h.current.advance(
+            &clock,
+            era,
+            tip,
+            Nonces::of(&self.consensus),
+            header.map_or(LastAnnouncement::Nothing, LastAnnouncement::of),
+            counter,
+        );
         h.undo.push_back(Arc::new(undo));
         // As `DiffSeq::push_bounded`: 0 is a ledger without its genesis terms.
         while self.security_param > 0 && h.undo.len() as u64 > self.security_param {
@@ -889,6 +983,8 @@ pub struct EpochHeaderView {
     pub max_block_body_size: u64,
     /// `plvMaxHeaderSize`.
     pub max_block_header_size: u64,
+    /// `plvLeios`. `None` before Dijkstra, and in Dijkstra only without its genesis.
+    pub leios: Option<LeiosHeaderLimits>,
     pool_distribution: Arc<PoolDistribution>,
 }
 
@@ -920,6 +1016,7 @@ impl EpochHeaderView {
             protocol_major: ledger.protocol_major_for_slot(slot),
             max_block_body_size: ledger.block_capacity_after_tick(slot).0,
             max_block_header_size: ledger.max_block_header_size_after_tick(slot),
+            leios: ledger.leios_header_limits_at(slot),
             pool_distribution,
         }
     }

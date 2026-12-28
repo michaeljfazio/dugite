@@ -102,6 +102,45 @@ pub enum ConsensusError {
         header_hash: Hash32,
         computed_hash: Hash32,
     },
+    /// `LeiosEbTooBig` (ouroboros-consensus 12.0.1 `Protocol/PolyPraos.hs`).
+    #[error(
+        "LeiosEbTooBig: the header announces an endorser block with {announced} bytes of \
+         references, at most {max} are allowed"
+    )]
+    LeiosEbTooBig { announced: u32, max: u32 },
+    /// `LeiosCertWithoutAnnouncement`. `predecessor` is its slot, `None` at genesis.
+    #[error(
+        "LeiosCertWithoutAnnouncement: the header at slot {slot} has the certificate of an \
+         endorser block, and {why} (slot {predecessor:?})"
+    )]
+    LeiosCertWithoutAnnouncement {
+        why: dugite_primitives::leios::WhyNotCertifiable,
+        predecessor: Option<u64>,
+        slot: u64,
+    },
+    /// `LeiosCertTooYoung`.
+    #[error(
+        "LeiosCertTooYoung: the header at slot {slot} has the certificate of the endorser block \
+         announced at slot {announced}, which none may have before slot {earliest}"
+    )]
+    LeiosCertTooYoung {
+        announced: u64,
+        slot: u64,
+        earliest: u64,
+    },
+    /// This node has no Dijkstra parameters to judge a Dijkstra header by. cardano-node has no
+    /// such case: a ledger in that era has them.
+    #[error("The Leios parameters are not known: no Dijkstra genesis is configured")]
+    LeiosParametersUnknown,
+    /// Of `blockMatchesHeader`: the certificate flag is not covered by the body hash.
+    #[error(
+        "The header says that the block has a Leios certificate: {header}, and its body has \
+         one: {body}"
+    )]
+    LeiosCertFlagMismatch { header: bool, body: bool },
+    /// Of `blockMatchesHeader`: a certificate stands in the place of transactions.
+    #[error("The block has a Leios certificate and {transactions} transactions")]
+    LeiosCertWithTransactions { transactions: usize },
     /// The block CBOR could not be parsed into its per-component body slices.
     /// Returned by `validate_block_body_hash` when the wire format does not
     /// match the expected `[era_tag, [header, c_0, c_1, ...]]` shape (e.g.
