@@ -1018,6 +1018,7 @@ pub fn has_plutus_scripts(tx: &Transaction) -> bool {
     !tx.witness_set.plutus_v1_scripts.is_empty()
         || !tx.witness_set.plutus_v2_scripts.is_empty()
         || !tx.witness_set.plutus_v3_scripts.is_empty()
+        || !tx.witness_set.plutus_v4_scripts.is_empty()
         || !tx.witness_set.redeemers.is_empty()
 }
 

@@ -473,6 +473,12 @@ impl World {
         self.ledger.apply_block(&block, mode).map(|_| ())
     }
 
+    /// The same in `mode`, and the ledger stays as it is.
+    pub fn clone_of_ledger_applies(&self, mode: BlockValidationMode) -> Result<(), LedgerError> {
+        let block = block_of(vec![self.tx.clone()]);
+        self.ledger.clone().apply_block(&block, mode).map(|_| ())
+    }
+
     /// What STAKER's account holds.
     pub fn balance(&self) -> Option<u64> {
         let key = key_cred(STAKER).to_typed_hash32();

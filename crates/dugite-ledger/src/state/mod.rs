@@ -5128,7 +5128,7 @@ pub enum LedgerError {
          verify"
     )]
     UnsupportedCertificate { slot: u64 },
-    /// A Dijkstra transaction with a form that dugite decodes and has no rule for, see
+    /// A Dijkstra transaction that does what dugite has no rule for, see
     /// `eras::dijkstra_unjudged`. As with [`Self::UnsupportedCertificate`], the node has to stop
     /// and nobody is to blame.
     #[error(

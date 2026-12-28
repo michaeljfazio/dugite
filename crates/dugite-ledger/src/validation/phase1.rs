@@ -643,6 +643,9 @@ pub(crate) fn sub_txs_witness_script_hashes(tx: &Transaction) -> HashSet<Hash28>
         for s in &ws.plutus_v3_scripts {
             hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
         }
+        for s in &ws.plutus_v4_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(4, s));
+        }
     }
     hashes
 }

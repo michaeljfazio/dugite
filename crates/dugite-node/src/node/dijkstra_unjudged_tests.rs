@@ -1,8 +1,8 @@
 //! A Dijkstra block that dugite cannot judge, on every path that applies blocks: one with a Leios
-//! certificate, or with a transaction of a form that has no rule yet.
+//! certificate.
 //!
-//! dugite cannot verify the certificate and does not have the transactions it stands for, and it
-//! does not know what the transaction does, so the ledger cannot go on. That is no verdict on the block: the node halts and says so, the block
+//! dugite cannot verify the certificate and does not have the transactions it stands for, so the
+//! ledger cannot go on. That is no verdict on the block: the node halts and says so, the block
 //! stays stored, its hash is not cached as invalid and nobody is reported. A block that breaks a
 //! rule dugite does have is refused as any other.
 //!
@@ -15,7 +15,6 @@ use dugite_primitives::block::{
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::time::SlotNo;
-use dugite_primitives::transaction::Transaction;
 use dugite_serialization::{encode_block, encode_dijkstra_block_body, into_dijkstra_header};
 
 use super::connection_lifecycle::PeerFailureKind;
@@ -39,15 +38,12 @@ struct Content {
     announces: Option<u32>,
     flag: bool,
     cert: bool,
-    /// A transaction that registers a pool with a BLS key.
-    bls_pool: bool,
 }
 
 const PLAIN: Content = Content {
     announces: None,
     flag: false,
     cert: false,
-    bls_pool: false,
 };
 const ANNOUNCES: Content = Content {
     announces: Some(1_000),
@@ -59,15 +55,8 @@ const CERTIFIES: Content = Content {
     ..PLAIN
 };
 
-const BLS_POOL: Content = Content {
-    bls_pool: true,
-    ..PLAIN
-};
 /// What dugite cannot judge, and the words the halt names it with.
-const UNJUDGED: [(Content, &str); 2] = [
-    (CERTIFIES, "Leios certificate"),
-    (BLS_POOL, "a pool registration with a BLS key"),
-];
+const UNJUDGED: [(Content, &str); 1] = [(CERTIFIES, "Leios certificate")];
 
 fn point(p: At) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
@@ -96,15 +85,6 @@ async fn harness() -> (Harness, At) {
     (h, tip)
 }
 
-/// The transaction of a real block, which registers a pool with a BLS key.
-fn registers_a_bls_pool() -> Transaction {
-    let block = dugite_serialization::decode_block(include_bytes!(
-        "../../../dugite-serialization/tests/fixtures/dijkstra/dijkstra_131770082.cbor"
-    ))
-    .expect("a real block");
-    block.transactions.into_iter().next().expect("one")
-}
-
 impl Harness {
     /// A Dijkstra block of the harness's pool at `slot`, or `None` if the slot is lost.
     async fn dijkstra_block(
@@ -130,12 +110,7 @@ impl Harness {
             }),
             peras: None,
         };
-        let txs: Vec<Transaction> = content
-            .bls_pool
-            .then(registers_a_bls_pool)
-            .into_iter()
-            .collect();
-        let body = encode_dijkstra_block_body(&txs, &certs);
+        let body = encode_dijkstra_block_body(&[], &certs);
         let header = BlockHeader {
             header_hash: Hash32::ZERO,
             prev_hash,
@@ -184,7 +159,6 @@ impl Harness {
         assert!(block.transactions.is_empty(), "control");
         block.header = header;
         block.dijkstra = Some(Box::new(certs));
-        block.transactions = txs;
         Some(encode_block(&block, &signature))
     }
 

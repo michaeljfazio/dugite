@@ -111,7 +111,7 @@ pub enum MempoolRefusal {
     /// No spending input of the tx is in the UTxO. The rule stops there (`whenFailureFreeDefault`),
     /// so this is the ONLY failure: no LEDGER failure may be reported with it.
     AllInputsSpent,
-    /// The tx has this form, which dugite decodes and has no rule for
+    /// The tx does or has this, which dugite has no rule for
     /// (`dugite_ledger::eras::dijkstra_unjudged`). Not a failure of cardano-node: a limit of this
     /// version. No rule is run on such a tx, so this is the only failure too.
     Unjudged(&'static str),
@@ -168,9 +168,8 @@ pub fn mempool_only_refusal(
     pv_major: u64,
     utxo_view: &impl dugite_ledger::utxo::UtxoLookup,
 ) -> Option<MempoolRefusal> {
-    use dugite_ledger::eras::dijkstra_unjudged::{runs_unjudged_script, unjudged_form};
-    let form = unjudged_form(tx).or_else(|| runs_unjudged_script(tx, utxo_view));
-    if let Some(form) = form {
+    use dugite_ledger::eras::dijkstra_unjudged::runs_unjudged_script;
+    if let Some(form) = runs_unjudged_script(tx, utxo_view) {
         return Some(MempoolRefusal::Unjudged(form));
     }
     // The first protocol version of Conway.
