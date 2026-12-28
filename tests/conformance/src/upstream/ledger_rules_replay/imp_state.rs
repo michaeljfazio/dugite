@@ -44,6 +44,7 @@ use dugite_serialization::haskell_snapshot::{
     HaskellNewEpochState, HaskellNonMyopic, HaskellPraosState, HaskellSnapShot, HaskellSnapShots,
     HaskellUtxoEntry,
 };
+use dugite_serialization::mempack::compact::MultiAssetLayout;
 
 use crate::upstream::ledger_rules_replay::vector::ImpVector;
 
@@ -146,6 +147,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
                     set: empty(),
                     go: empty(),
                     fee: 0,
+                    ..Default::default()
                 },
                 pool_distr: HashMap::new(),
                 pool_distr_total_stake: 0,
@@ -249,23 +251,21 @@ fn convert_utxo(
                 transaction_id: e.txid,
                 index: e.txix as u32,
             };
-            let (txout, _) =
-                dugite_serialization::mempack::txout::decode_mempack_txout(&e.txout_mempack)
-                    .map_err(|er| {
-                        format!("MemPack TxOut for {}#{}: {er}", e.txid.to_hex(), e.txix)
-                    })?;
+            let (txout, _) = dugite_serialization::mempack::txout::decode_mempack_txout(
+                &e.txout_mempack,
+                MultiAssetLayout::Regions,
+            )
+            .map_err(|er| format!("MemPack TxOut for {}#{}: {er}", e.txid.to_hex(), e.txix))?;
             if txout.address.is_empty() {
                 return Err(format!("empty address for {}#{}", e.txid.to_hex(), e.txix));
             }
             let address = Address::from_bytes(&txout.address)
                 .map_err(|er| format!("address for {}#{}: {er}", e.txid.to_hex(), e.txix))?;
             let mut value = Value::lovelace(txout.coin);
-            if let Some(rep) = &txout.multi_asset {
-                let triples = dugite_serialization::mempack::compact::parse_multi_asset_rep(
-                    rep,
-                    txout.num_assets as usize,
-                )
-                .map_err(|er| format!("multi-asset for {}#{}: {er}", e.txid.to_hex(), e.txix))?;
+            {
+                let triples = txout.assets().map_err(|er| {
+                    format!("multi-asset for {}#{}: {er}", e.txid.to_hex(), e.txix)
+                })?;
                 for (pid, name, qty) in triples {
                     let asset = AssetName::new(name).map_err(|er| {
                         format!("asset name for {}#{}: {er}", e.txid.to_hex(), e.txix)
@@ -352,6 +352,7 @@ fn zero_praos() -> HaskellPraosState {
         previous_epoch_nonce: Hash32::ZERO,
         lab_nonce: Hash32::ZERO,
         last_epoch_block_nonce: Hash32::ZERO,
+        leios_announcement: None,
     }
 }
 
@@ -376,6 +377,9 @@ pub fn to_haskell_ledger_state(
         blocks_after_voting: None,
         new_epoch_state: nes,
         praos_state: zero_praos(),
+        last_tick_slot: None,
+        tables_layout: MultiAssetLayout::Regions,
+        last_eb_announcement: None,
     }
 }
 

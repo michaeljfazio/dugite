@@ -17067,6 +17067,8 @@ fn haskell_state_with_retiring_pool(
             relays: vec![],
             metadata: None,
             deposit,
+            bls_key: None,
+            delegators: None,
         },
     );
     pstate.retirements.insert(pool_id, EpochNo(1));
@@ -18579,6 +18581,8 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
             )],
             metadata: Some(("https://example.test/pool.json".to_string(), vec![0x48; 20])),
             deposit: 500_000_000,
+            bls_key: None,
+            delegators: None,
         },
     );
 
@@ -18598,6 +18602,8 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         self_delegated_owners: vec![owner_a, owner_b],
         self_delegated_owners_stake: Some(0),
         num_delegators: Some(2),
+        bls_key: None,
+        stake: None,
     };
     hs.new_epoch_state
         .snapshots
@@ -18717,6 +18723,8 @@ fn state_with_pools(
                     self_delegated_owners: p.owners_then.clone(),
                     self_delegated_owners_stake: Some(owners_stake),
                     num_delegators: Some(p.stake.len() as u64),
+                    bls_key: None,
+                    stake: None,
                 },
             );
         }
@@ -18745,6 +18753,8 @@ fn state_with_pools(
                     relays: vec![],
                     metadata: None,
                     deposit: 500 * ADA,
+                    bls_key: None,
+                    delegators: None,
                 },
             );
         }
@@ -18946,6 +18956,8 @@ fn an_import_keeps_pool_metadata_hashes_of_any_length() {
             relays: vec![],
             metadata: metadata(len),
             deposit: 500_000_000,
+            bls_key: None,
+            delegators: None,
         };
         let pstate = &mut hs.new_epoch_state.cert_state.pstate;
         pstate.stake_pools.insert(pool_id, registered(len));
@@ -18967,6 +18979,8 @@ fn an_import_keeps_pool_metadata_hashes_of_any_length() {
                 self_delegated_owners: vec![],
                 self_delegated_owners_stake: None,
                 num_delegators: None,
+                bls_key: None,
+                stake: None,
             },
         );
         let state = LedgerState::from_haskell_snapshot(&hs);
@@ -19005,6 +19019,8 @@ fn an_imported_pool_has_a_reward_address_of_the_network_of_the_node() {
         relays: vec![],
         metadata: None,
         deposit: 500_000_000,
+        bls_key: None,
+        delegators: None,
     };
     let in_snapshot = |reward_account| HaskellSnapShotPool {
         vrf_hash: Hash32::from_bytes([0x83; 32]),
@@ -19019,6 +19035,8 @@ fn an_imported_pool_has_a_reward_address_of_the_network_of_the_node() {
         self_delegated_owners: vec![],
         self_delegated_owners_stake: Some(0),
         num_delegators: Some(0),
+        bls_key: None,
+        stake: None,
     };
     let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
         ProtocolParameters::mainnet_defaults(),
@@ -22857,6 +22875,8 @@ fn haskell_snapshot_import_carries_delegator_facts() {
         self_delegated_owners: owners,
         self_delegated_owners_stake: num.map(|_| 0),
         num_delegators: num,
+        bls_key: None,
+        stake: None,
     };
     let mut pool_params = std::collections::HashMap::new();
     pool_params.insert(pool_q, mk(Some(1), vec![owner]));
@@ -25540,6 +25560,8 @@ mod gov_import_forest {
                 relays: vec![],
                 metadata: None,
                 deposit: 500_000_000,
+                bls_key: None,
+                delegators: None,
             },
         );
         hs.new_epoch_state.instant_stake.insert(staker, STAKE);

@@ -71,7 +71,10 @@
 //!   `writeWord64BE`/`writeWord32BE`)
 
 use crate::error::SerializationError;
-use crate::mempack::compact::{decode_compact_addr, decode_compact_value_exact, decode_varlen};
+use crate::mempack::compact::{
+    decode_compact_addr, decode_compact_value_exact, decode_varlen, parse_multi_asset_rep,
+    parse_packed_multi_asset, MultiAssetEntry, MultiAssetLayout,
+};
 
 /// A decoded MemPack TxOut.
 ///
@@ -94,8 +97,10 @@ pub struct MemPackTxOut {
     /// `CompactValue` `numMA` header). `0` when ADA-only or when the multi-asset
     /// blob came from the opaque (tags 0–3) path. Needed to split the `rep`
     /// ShortByteString into `(PolicyID, AssetName, Quantity)` triples via
-    /// [`crate::mempack::compact::parse_multi_asset_rep`].
+    /// [`crate::mempack::compact::parse_multi_asset_rep`]. See [`Self::assets`].
     pub num_assets: u64,
+    /// How `multi_asset` is to be read.
+    pub layout: MultiAssetLayout,
     /// 32-byte datum hash (tags 1, 3).
     pub datum_hash: Option<[u8; 32]>,
     /// Inline datum bytes (tags 4, 5).
@@ -112,6 +117,19 @@ pub struct MemPackTxOut {
     pub opaque_tail: Option<Vec<u8>>,
 }
 
+impl MemPackTxOut {
+    /// The native assets, with their quantities.
+    pub fn assets(&self) -> Result<Vec<MultiAssetEntry>, SerializationError> {
+        match (&self.multi_asset, self.layout) {
+            (None, _) => Ok(Vec::new()),
+            (Some(rep), MultiAssetLayout::Regions) => {
+                parse_multi_asset_rep(rep, self.num_assets as usize)
+            }
+            (Some(bytes), MultiAssetLayout::Packed) => parse_packed_multi_asset(bytes),
+        }
+    }
+}
+
 /// Decode a MemPack TxOut from raw bytes.
 ///
 /// The input is the value payload of a `tvar` map entry (already unwrapped from
@@ -119,7 +137,10 @@ pub struct MemPackTxOut {
 ///
 /// Returns `(txout, bytes_consumed)`.  For a well-formed entry `bytes_consumed`
 /// equals `data.len()`.
-pub fn decode_mempack_txout(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+pub fn decode_mempack_txout(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<(MemPackTxOut, usize), SerializationError> {
     if data.is_empty() {
         return Err(SerializationError::CborDecode(
             "mempack_txout: empty input".into(),
@@ -128,12 +149,12 @@ pub fn decode_mempack_txout(data: &[u8]) -> Result<(MemPackTxOut, usize), Serial
 
     let tag = data[0];
     match tag {
-        0 => decode_tag0(data),
-        1 => decode_tag1(data),
+        0 => decode_tag0(data, layout),
+        1 => decode_tag1(data, layout),
         2 => decode_tag2(data),
         3 => decode_tag3(data),
-        4 => decode_tag4(data),
-        5 => decode_tag5(data),
+        4 => decode_tag4(data, layout),
+        5 => decode_tag5(data, layout),
         _ => Err(SerializationError::CborDecode(format!(
             "mempack_txout: unknown tag {tag}"
         ))),
@@ -141,7 +162,10 @@ pub fn decode_mempack_txout(data: &[u8]) -> Result<(MemPackTxOut, usize), Serial
 }
 
 /// Tag 0: `TxOutCompact` — CompactAddr + CompactValue.
-fn decode_tag0(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+fn decode_tag0(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<(MemPackTxOut, usize), SerializationError> {
     let mut off = 1; // skip tag byte
 
     // CompactAddr: VarLen(len) + raw_addr_bytes.
@@ -158,7 +182,7 @@ fn decode_tag0(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
     // dropped every native token on import — the #10 MultiAssetNotConserved /
     // input_side:0 bug. Verified empirically: 898,515 tag-0 multi-asset preprod
     // UTxOs were all decoded with num_assets=0 before this change.
-    let val = decode_compact_value_exact(&data[off..])?;
+    let val = decode_compact_value_exact(&data[off..], layout)?;
     off += val.consumed;
 
     Ok((
@@ -168,6 +192,7 @@ fn decode_tag0(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: val.coin,
             multi_asset: val.multi_asset_raw,
             num_assets: val.num_assets,
+            layout,
             datum_hash: None,
             datum: None,
             script_ref: None,
@@ -180,7 +205,10 @@ fn decode_tag0(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
 /// Tag 1: `TxOutCompactDH` — CompactAddr + CompactValue + DataHash(32 bytes).
 ///
 /// The datum hash is the last 32 bytes of the blob.
-fn decode_tag1(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+fn decode_tag1(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<(MemPackTxOut, usize), SerializationError> {
     if data.len() < 34 {
         // tag(1) + at minimum some addr + value + 32-byte hash
         return Err(SerializationError::CborDecode(
@@ -201,7 +229,7 @@ fn decode_tag1(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
     // multi-asset preprod UTxOs were affected). The exact parse recovers the
     // numMA header and rep length so the triples can be reconstructed, and the
     // DataHash offset is now derived from the value extent rather than assumed.
-    let val = decode_compact_value_exact(&data[off..])?;
+    let val = decode_compact_value_exact(&data[off..], layout)?;
     off += val.consumed;
 
     let datum_end = off.checked_add(32).ok_or_else(|| {
@@ -224,6 +252,7 @@ fn decode_tag1(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: val.coin,
             multi_asset: val.multi_asset_raw,
             num_assets: val.num_assets,
+            layout,
             datum_hash: Some(datum_hash_bytes),
             datum: None,
             script_ref: None,
@@ -362,6 +391,7 @@ fn decode_tag2(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: decoded.coin,
             multi_asset: None,
             num_assets: 0,
+            layout: MultiAssetLayout::default(),
             datum_hash: None,
             datum: None,
             script_ref: None,
@@ -401,6 +431,7 @@ fn decode_tag3(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: decoded.coin,
             multi_asset: None,
             num_assets: 0,
+            layout: MultiAssetLayout::default(),
             datum_hash: Some(datum_hash),
             datum: None,
             script_ref: None,
@@ -432,7 +463,10 @@ fn decode_tag3(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
 /// Both the ADA-only and multi-asset CompactValue cases are parsed exactly (via
 /// [`decode_compact_value_exact`]) so the `BinaryData` datum tail is recovered
 /// from the correct offset.
-fn decode_tag4(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+fn decode_tag4(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<(MemPackTxOut, usize), SerializationError> {
     let mut off = 1;
 
     let (address, addr_consumed) = decode_compact_addr(&data[off..])?;
@@ -446,7 +480,7 @@ fn decode_tag4(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
 
     // CompactValue (ADA-only or multi-asset), parsed exactly so we land on the
     // BinaryData length prefix.
-    let val = decode_compact_value_exact(&data[off..])?;
+    let val = decode_compact_value_exact(&data[off..], layout)?;
     off += val.consumed;
 
     // BinaryData : ShortByteString = VarLen(len) ‖ raw_cbor.
@@ -460,6 +494,7 @@ fn decode_tag4(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: val.coin,
             multi_asset: val.multi_asset_raw,
             num_assets: val.num_assets,
+            layout,
             datum_hash: None,
             datum: Some(datum),
             script_ref: None,
@@ -511,7 +546,10 @@ fn decode_binary_data(data: &[u8]) -> Result<(Vec<u8>, usize), SerializationErro
 /// Both the ADA-only and multi-asset CompactValue cases are now parsed exactly
 /// (via [`decode_compact_value_exact`]) so the Datum + Script tail is recovered
 /// rather than dumped into `opaque_tail`.
-fn decode_tag5(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+fn decode_tag5(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<(MemPackTxOut, usize), SerializationError> {
     let mut off = 1;
 
     let (address, addr_consumed) = decode_compact_addr(&data[off..])?;
@@ -525,7 +563,7 @@ fn decode_tag5(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
 
     // CompactValue (ADA-only or multi-asset) — exact length so we land on the
     // Datum option byte.
-    let val = decode_compact_value_exact(&data[off..])?;
+    let val = decode_compact_value_exact(&data[off..], layout)?;
     off += val.consumed;
 
     // Datum option.
@@ -545,6 +583,7 @@ fn decode_tag5(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError>
             coin: val.coin,
             multi_asset: val.multi_asset_raw,
             num_assets: val.num_assets,
+            layout,
             datum_hash: datum_opt.datum_hash,
             datum: datum_opt.datum,
             script_ref: Some(script_blob),

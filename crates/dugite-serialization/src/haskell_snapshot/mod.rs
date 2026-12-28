@@ -17,10 +17,12 @@ pub use snapshots::decode_snapshots;
 pub use types::*;
 
 use crate::error::SerializationError;
+use crate::mempack::compact::MultiAssetLayout;
 use cbor_utils::{
     decode_array_len, decode_credential, decode_hash28, decode_hash32, decode_rational,
     decode_uint, decode_with_origin_len, skip_cbor_value, MapReader,
 };
+use dugite_primitives::block::EbReferencesAnnouncement;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::{EpochNo, SlotNo};
@@ -31,7 +33,7 @@ use std::collections::HashMap;
 ///
 /// The outer structure is:
 /// ```text
-/// state_file = array(2) [version=1, ExtLedgerState]
+/// state_file = array(2) [version = 1 | 3, ExtLedgerState]
 /// ExtLedgerState = array(2|3) [HFC_Ledger_Telescope, HeaderState, PerasState]
 /// ```
 ///
@@ -40,7 +42,11 @@ use std::collections::HashMap;
 /// (`Ouroboros/Consensus/Ledger/Extended.hs` L454-507 at
 /// 88ae3dbc203891130b77247d9efd0f5606da1533, release 5.5.0.0).
 ///
-/// This function navigates the HFC telescope structures to reach the Conway-era
+/// cardano-node 12.0.1 writes version 3 (ouroboros-consensus 12.0.1 `Storage/LedgerDB/Snapshots.hs`
+/// L456-483). The states inside have no version of their own any more, and the `NewEpochState` is
+/// laid out differently.
+///
+/// This function navigates the HFC telescope structures to reach the current era's
 /// `ShelleyLedgerState` and `PraosState`, then calls the sub-decoders from
 /// Tasks 2-6 to populate a [`HaskellLedgerState`].
 pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, SerializationError> {
@@ -55,14 +61,17 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         )));
     }
 
-    // Version must be 1.
     let (version, n) = decode_uint(&data[off..])?;
     off += n;
-    if version != 1 {
-        return Err(SerializationError::CborDecode(format!(
-            "state file: expected version 1, got {version}"
-        )));
-    }
+    let layout = match version {
+        1 => FileLayout::V1,
+        3 => FileLayout::V3,
+        _ => {
+            return Err(SerializationError::CborDecode(format!(
+                "state file: expected version 1 or 3, got {version}"
+            )))
+        }
+    };
 
     // ── ExtLedgerState: array(2|3) [ledger_telescope, header_state, peras_state] ──
     let (ext_len, n) = decode_array_len(&data[off..])?;
@@ -80,15 +89,21 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         tip_hash,
         epoch,
         new_epoch_state,
+        extra,
         blocks_after_voting,
         era_starts,
         n,
-    ) = decode_ledger_telescope(&data[off..])?;
+    ) = decode_ledger_telescope(&data[off..], layout)?;
     off += n;
 
     // ── Header state: array(2) [WithOrigin(AnnTip), consensus_telescope] ──
-    let (praos_state, n) = decode_header_state(&data[off..])?;
+    let (praos_state, n) = decode_header_state(&data[off..], layout)?;
     off += n;
+    if praos_state.leios_announcement.is_some() != (era_starts.len() > 6) {
+        return Err(SerializationError::CborDecode(
+            "PraosState: a Leios announcement belongs to Dijkstra, and only there".into(),
+        ));
+    }
 
     // ── Peras state: dugite has no Peras, so only its shape is checked ─────
     if ext_len == 3 {
@@ -103,7 +118,18 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         )));
     }
 
+    let ExtraEpochFields {
+        last_tick_slot,
+        last_eb_announcement,
+    } = extra;
+
     Ok(HaskellLedgerState {
+        tables_layout: match layout {
+            FileLayout::V1 => MultiAssetLayout::Regions,
+            FileLayout::V3 => MultiAssetLayout::Packed,
+        },
+        last_tick_slot,
+        last_eb_announcement,
         tip_slot,
         tip_block_no,
         tip_hash,
@@ -119,6 +145,22 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
 // ═══════════════════════════════════════════════════════════════════════════════
 // Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════════
+
+/// The version of a `state` file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileLayout {
+    /// cardano-node up to 11.2.x: each state inside has a version of its own.
+    V1,
+    /// cardano-node 12.0.1: they have none.
+    V3,
+}
+
+/// What cardano-node 12.0.1 adds to the `NewEpochState`.
+#[derive(Default)]
+struct ExtraEpochFields {
+    last_tick_slot: Option<SlotNo>,
+    last_eb_announcement: Option<HaskellEbAnnouncement>,
+}
 
 /// Check the shape of a `PerasState` and return its length.
 ///
@@ -175,14 +217,15 @@ pub(crate) fn telescope_era(tele_len: usize) -> Result<Era, SerializationError> 
         })
 }
 
-/// Navigate the HFC ledger telescope to the Conway era and decode the
+/// Navigate the HFC ledger telescope to the current era, Conway or Dijkstra, and decode the
 /// `ShelleyLedgerState` payload.
 ///
-/// Returns `(tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, blocks_after_voting,
-/// era_starts, bytes_consumed)`.
+/// Returns `(tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, extra fields,
+/// blocks_after_voting, era_starts, bytes_consumed)`.
 #[allow(clippy::type_complexity)]
 fn decode_ledger_telescope(
     data: &[u8],
+    layout: FileLayout,
 ) -> Result<
     (
         SlotNo,
@@ -190,6 +233,7 @@ fn decode_ledger_telescope(
         Hash32,
         EpochNo,
         HaskellNewEpochState,
+        ExtraEpochFields,
         u32,
         Vec<(Era, EpochNo)>,
         usize,
@@ -212,10 +256,17 @@ fn decode_ledger_telescope(
     // Dijkstra 7). The reference scripts of the snapshot's UTxO are decoded with that era's
     // grammar (Allegra's `Timelock` through Conway; Dijkstra's adds tag 6).
     let era = telescope_era(tele_len)?;
-    if era != Era::Conway {
+    if !matches!(era, Era::Conway | Era::Dijkstra) {
         return Err(SerializationError::CborDecode(format!(
-            "the snapshot is of the {era:?} era; only a Conway one can be imported"
+            "the snapshot is of the {era:?} era; only a Conway or Dijkstra one can be imported"
         )));
+    }
+    if era == Era::Dijkstra && layout == FileLayout::V1 {
+        return Err(SerializationError::CborDecode(
+            "the snapshot is of the Dijkstra era as a cardano-node before 12.0.1 had it, which no \
+             chain ever was in"
+                .into(),
+        ));
     }
 
     // Past eras (indices 0..N-2): each is array(2) [start_bound, end_bound].
@@ -255,20 +306,23 @@ fn decode_ledger_telescope(
         .filter(|(era, _)| *era != Era::Byron)
         .collect();
 
-    // current_state = array(2) [shelley_version=2, ShelleyLedgerState]
-    let (cs_len, n) = decode_array_len(&data[off..])?;
-    off += n;
-    if cs_len != 2 {
-        return Err(SerializationError::CborDecode(format!(
-            "current_state: expected array(2), got array({cs_len})"
-        )));
-    }
-    let (shelley_ver, n) = decode_uint(&data[off..])?;
-    off += n;
-    if shelley_ver != 2 {
-        return Err(SerializationError::CborDecode(format!(
-            "ShelleyLedgerState version: expected 2, got {shelley_ver}"
-        )));
+    // Version 1: current_state = array(2) [shelley_version=2, ShelleyLedgerState]. Version 3: the
+    // ShelleyLedgerState itself.
+    if layout == FileLayout::V1 {
+        let (cs_len, n) = decode_array_len(&data[off..])?;
+        off += n;
+        if cs_len != 2 {
+            return Err(SerializationError::CborDecode(format!(
+                "current_state: expected array(2), got array({cs_len})"
+            )));
+        }
+        let (shelley_ver, n) = decode_uint(&data[off..])?;
+        off += n;
+        if shelley_ver != 2 {
+            return Err(SerializationError::CborDecode(format!(
+                "ShelleyLedgerState version: expected 2, got {shelley_ver}"
+            )));
+        }
     }
 
     // ShelleyLedgerState = array(3|4) [tip, NewEpochState, transition, peras?]
@@ -285,7 +339,7 @@ fn decode_ledger_telescope(
     off += n;
 
     // [1] NewEpochState
-    let (epoch, new_epoch_state, n) = decode_new_epoch_state(&data[off..])?;
+    let (epoch, new_epoch_state, extra, n) = decode_new_epoch_state(&data[off..])?;
     off += n;
 
     // [2] ShelleyTransition: `shelleyAfterVoting :: Word32` (`Shelley/Ledger/Ledger.hs`
@@ -309,6 +363,7 @@ fn decode_ledger_telescope(
         tip_hash,
         epoch,
         new_epoch_state,
+        extra,
         after_voting,
         era_starts,
         off,
@@ -374,9 +429,18 @@ fn decode_shelley_tip(data: &[u8]) -> Result<(SlotNo, u64, Hash32, usize), Seria
 /// Decode `NewEpochState = array(7) [...]` and return `(epoch, HaskellNewEpochState, consumed)`.
 fn decode_new_epoch_state(
     data: &[u8],
-) -> Result<(EpochNo, HaskellNewEpochState, usize), SerializationError> {
-    let (epoch, nes, _utxo, n) = decode_new_epoch_state_core(data, false)?;
-    Ok((epoch, nes, n))
+) -> Result<(EpochNo, HaskellNewEpochState, ExtraEpochFields, usize), SerializationError> {
+    let core = decode_new_epoch_state_core(data, false)?;
+    Ok((core.epoch, core.state, core.extra, core.length))
+}
+
+/// What [`decode_new_epoch_state_core`] reads.
+struct DecodedEpochState {
+    epoch: EpochNo,
+    state: HaskellNewEpochState,
+    extra: ExtraEpochFields,
+    utxo: Vec<HaskellUtxoEntry>,
+    length: usize,
 }
 
 /// Shared body of [`decode_new_epoch_state`] and [`decode_bare_new_epoch_state`].
@@ -385,10 +449,15 @@ fn decode_new_epoch_state(
 /// is an `EmptyMK` snapshot whose UTxO lives in the sibling tables file, so
 /// production leaves it skipped (`false`). A bare `NewEpochState` dumped by the
 /// cardano-ledger ImpSpec harness carries the UTxO inline (`true`).
+///
+/// Both layouts have seven fields. Up to cardano-node 11.2.x they are `[nesEL, nesBprev, nesBcur,
+/// nesEs, nesRu, nesPd, stashedAVVMAddresses]`; cardano-node 12.0.1 puts `nesLastTickSlotNo` first
+/// and has no `nesPd` (cardano-ledger 12.0.1 `Shelley/LedgerState/Types.hs`). The second field
+/// tells them apart: a map there, the epoch here.
 fn decode_new_epoch_state_core(
     data: &[u8],
     inline_utxo: bool,
-) -> Result<(EpochNo, HaskellNewEpochState, Vec<HaskellUtxoEntry>, usize), SerializationError> {
+) -> Result<DecodedEpochState, SerializationError> {
     let mut off = 0;
 
     let (nes_len, n) = decode_array_len(&data[off..])?;
@@ -397,6 +466,15 @@ fn decode_new_epoch_state_core(
         return Err(SerializationError::CborDecode(format!(
             "NewEpochState: expected array(7), got array({nes_len})"
         )));
+    }
+
+    let first = skip_cbor_value(&data[off..])?;
+    let has_last_tick = data.get(off + first).is_some_and(|byte| byte >> 5 == 0);
+    let mut extra = ExtraEpochFields::default();
+    if has_last_tick {
+        let (slot, n) = decode_uint(&data[off..])?;
+        off += n;
+        extra.last_tick_slot = Some(SlotNo(slot));
     }
 
     // [0] epoch: uint
@@ -434,7 +512,7 @@ fn decode_new_epoch_state_core(
     let (reserves, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [3][1] LedgerState = array(2) [CertState, UTxOState]
+    // [3][1] LedgerState = array(2|3) [CertState, UTxOState, lastEbAnnouncement?]
     let (ls, skipped_utxo_entries, n) = decode_ledger_state_core(&data[off..], inline_utxo)?;
     off += n;
     let HaskellBareLedgerState {
@@ -445,7 +523,9 @@ fn decode_new_epoch_state_core(
         gov_state,
         instant_stake,
         donation,
+        last_eb_announcement,
     } = ls;
+    extra.last_eb_announcement = last_eb_announcement;
 
     // [3][2] SnapShots
     let (snapshots, n) = decode_snapshots(&data[off..])?;
@@ -459,9 +539,14 @@ fn decode_new_epoch_state_core(
     let (reward_update, n) = reward_update::decode_reward_update(&data[off..])?;
     off += n;
 
-    // [5] PoolDistr = array(2) [map, total_stake]
-    let (pool_distr, pool_distr_total_stake, n) = decode_pool_distr(&data[off..])?;
-    off += n;
+    // [5] PoolDistr = array(2) [map, total_stake], up to cardano-node 11.2.x
+    let (pool_distr, pool_distr_total_stake) = if has_last_tick {
+        (HashMap::new(), 0)
+    } else {
+        let (pool_distr, total, n) = decode_pool_distr(&data[off..])?;
+        off += n;
+        (pool_distr, total)
+    };
 
     // [6] stashedAVVM: null (Conway era)
     off += skip_cbor_value(&data[off..])?;
@@ -492,10 +577,17 @@ fn decode_new_epoch_state_core(
         skipped_utxo_entries,
     };
 
-    Ok((epoch, new_epoch_state, utxo, off))
+    Ok(DecodedEpochState {
+        epoch,
+        state: new_epoch_state,
+        extra,
+        utxo,
+        length: off,
+    })
 }
 
-/// Decode `LedgerState = array(2) [CertState, UTxOState]`.
+/// Decode `LedgerState = array(2) [CertState, UTxOState]`, to which cardano-node 12.0.1 adds a
+/// third field, `lsLastEbAnnouncement :: StrictMaybe EbAnnouncement`.
 ///
 /// `UTxOState = array(6) [utxo, deposited, fees, GovState, instantStake, donation]`.
 /// See [`decode_new_epoch_state_core`] for what `inline_utxo` selects. Returned with the state
@@ -508,9 +600,9 @@ fn decode_ledger_state_core(
 
     let (ls_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if ls_len != 2 {
+    if ls_len != 2 && ls_len != 3 {
         return Err(SerializationError::CborDecode(format!(
-            "LedgerState: expected array(2), got array({ls_len})"
+            "LedgerState: expected array(2|3), got array({ls_len})"
         )));
     }
 
@@ -567,6 +659,18 @@ fn decode_ledger_state_core(
     let (donation, n) = decode_uint(&data[off..])?;
     off += n;
 
+    // LedgerState[2] lsLastEbAnnouncement
+    let mut last_eb_announcement = None;
+    if ls_len == 3 {
+        let (announcement, n) = cbor_utils::decode_strict_maybe(
+            &data[off..],
+            "lsLastEbAnnouncement",
+            decode_eb_announcement,
+        )?;
+        off += n;
+        last_eb_announcement = announcement;
+    }
+
     Ok((
         HaskellBareLedgerState {
             cert_state,
@@ -576,10 +680,65 @@ fn decode_ledger_state_core(
             gov_state,
             instant_stake,
             donation,
+            last_eb_announcement,
         },
         skipped_utxo_entries,
         off,
     ))
+}
+
+/// Decode `EbAnnouncement = array(4) [EbReferencesAnnouncement, slot, header hash, isApplied]`
+/// (cardano-ledger-core 12.0.1 `State/Leios.hs` L152-167).
+fn decode_eb_announcement(
+    data: &[u8],
+) -> Result<(HaskellEbAnnouncement, usize), SerializationError> {
+    let (len, mut off) = decode_array_len(data)?;
+    if len != 4 {
+        return Err(SerializationError::CborDecode(format!(
+            "EbAnnouncement: expected array(4), got array({len})"
+        )));
+    }
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if len != 2 {
+        return Err(SerializationError::CborDecode(format!(
+            "EbReferencesAnnouncement: expected array(2), got array({len})"
+        )));
+    }
+    let (announcement, n) = decode_eb_references(&data[off..])?;
+    off += n;
+    let (slot, n) = decode_uint(&data[off..])?;
+    off += n;
+    let (header_hash, n) = decode_hash32(&data[off..])?;
+    off += n;
+    let is_applied = match data.get(off) {
+        Some(0xf4) => false,
+        Some(0xf5) => true,
+        other => {
+            return Err(SerializationError::CborDecode(format!(
+                "EbAnnouncement: ebIsApplied is not a boolean: {other:x?}"
+            )))
+        }
+    };
+    let announcement = HaskellEbAnnouncement {
+        announcement,
+        slot: SlotNo(slot),
+        header_hash,
+        is_applied,
+    };
+    Ok((announcement, off + 1))
+}
+
+/// The hash and the size of an endorser block, two items without an array header.
+pub(crate) fn decode_eb_references(
+    data: &[u8],
+) -> Result<(EbReferencesAnnouncement, usize), SerializationError> {
+    let (hash, off) = decode_hash32(data)?;
+    let (size, n) = decode_uint(&data[off..])?;
+    let size = size.try_into().map_err(|_| {
+        SerializationError::CborDecode(format!("EbReferencesAnnouncement: size {size} > Word32"))
+    })?;
+    Ok((EbReferencesAnnouncement { hash, size }, off + n))
 }
 
 /// Decode an inline `UTxO` map: `map(bytes(34, MemPack TxIn) → bytes(MemPack TxOut))`.
@@ -640,7 +799,12 @@ pub fn decode_bare_ledger_state(data: &[u8]) -> Result<HaskellBareLedgerState, S
 pub fn decode_bare_new_epoch_state(
     data: &[u8],
 ) -> Result<(HaskellNewEpochState, Vec<HaskellUtxoEntry>), SerializationError> {
-    let (_epoch, nes, utxo, n) = decode_new_epoch_state_core(data, true)?;
+    let DecodedEpochState {
+        state: nes,
+        utxo,
+        length: n,
+        ..
+    } = decode_new_epoch_state_core(data, true)?;
     if n != data.len() {
         return Err(SerializationError::CborDecode(format!(
             "bare NewEpochState: {} trailing byte(s)",
@@ -658,7 +822,10 @@ pub fn decode_bare_new_epoch_state(
 ///   HFC_Consensus_Telescope       // navigate to last element → PraosState
 /// ]
 /// ```
-fn decode_header_state(data: &[u8]) -> Result<(HaskellPraosState, usize), SerializationError> {
+fn decode_header_state(
+    data: &[u8],
+    layout: FileLayout,
+) -> Result<(HaskellPraosState, usize), SerializationError> {
     let mut off = 0;
 
     let (hs_len, n) = decode_array_len(&data[off..])?;
@@ -706,7 +873,10 @@ fn decode_header_state(data: &[u8]) -> Result<(HaskellPraosState, usize), Serial
     off += skip_cbor_value(&data[off..])?;
 
     // Decode PraosState.
-    let (praos, n) = decode_praos_state(&data[off..])?;
+    let (praos, n) = match layout {
+        FileLayout::V1 => decode_praos_state(&data[off..])?,
+        FileLayout::V3 => praos::decode_unversioned_praos_state(&data[off..])?,
+    };
     off += n;
 
     Ok((praos, off))
@@ -974,6 +1144,7 @@ pub fn minimal_haskell_state_for_test(
         set: empty_snap(),
         go: empty_snap(),
         fee: 0,
+        ..Default::default()
     };
     let gov_state = HaskellGovState {
         // `Proposals` with no roots and no actions: array(2)[array(4)[[],[],[],[]], []].
@@ -998,6 +1169,7 @@ pub fn minimal_haskell_state_for_test(
             stake_pools: HashMap::new(),
             future_pool_params: HashMap::new(),
             retirements: HashMap::new(),
+            bls_key_hashes: Default::default(),
         },
         dstate: HaskellDState {
             accounts: HashMap::new(),
@@ -1039,9 +1211,13 @@ pub fn minimal_haskell_state_for_test(
         previous_epoch_nonce: Hash32::ZERO,
         lab_nonce: Hash32::ZERO,
         last_epoch_block_nonce: Hash32::ZERO,
+        leios_announcement: None,
     };
     HaskellLedgerState {
         blocks_after_voting: None,
+        tables_layout: MultiAssetLayout::default(),
+        last_tick_slot: None,
+        last_eb_announcement: None,
         tip_slot: SlotNo(0),
         tip_block_no: 0,
         tip_hash: Hash32::ZERO,

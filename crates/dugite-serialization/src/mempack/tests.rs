@@ -1,8 +1,15 @@
 //! Tests for the MemPack UTxO decoder.
 
 use super::compact::decode_varlen;
-use super::txout::decode_mempack_txout;
+use super::compact::MultiAssetLayout;
+use super::txout::MemPackTxOut;
+
 use super::{decode_mempack_txin, TvarIterator};
+
+/// The layout of cardano-node 11.2.x, which these outputs are from.
+fn decode_mempack_txout(data: &[u8]) -> Result<(MemPackTxOut, usize), SerializationError> {
+    super::txout::decode_mempack_txout(data, MultiAssetLayout::Regions)
+}
 
 #[test]
 fn test_decode_varlen_small() {
