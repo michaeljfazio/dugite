@@ -260,6 +260,9 @@ pub struct LedgerState {
     /// Conway genesis initialization data (needed by era-transition rules).
     /// Populated from conway-genesis.json at node startup; not persisted in snapshots.
     pub conway_genesis_init: Option<crate::eras::ConwayGenesisInit>,
+    /// The Dijkstra genesis, applied by the translation into that era. From the node's
+    /// configuration at startup; not persisted in snapshots.
+    pub dijkstra_genesis: Option<Arc<dugite_primitives::genesis::DijkstraGenesis>>,
     /// Maximum total lovelace supply for the network (Haskell `Globals.maxLovelaceSupply`,
     /// from `ShelleyGenesis.sgMaxLovelaceSupply`). Mainnet/preview/preprod all use
     /// 45_000_000_000_000_000; custom devnets may differ. Used to (a) initialize
@@ -1838,6 +1841,7 @@ impl LedgerState {
             stability_window_3kf: 129600,            // 3k/f on mainnet: ceil(3*2160/0.05)
             security_param: 2160,
             conway_genesis_init: None,
+            dijkstra_genesis: None,
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             genesis_config: None,
             phase2_apply_horizon: None,
@@ -2505,6 +2509,7 @@ impl LedgerState {
             stability_window_3kf: 0,
             security_param: 0,         // Will be set by set_epoch_length()
             conway_genesis_init: None, // Will be set by caller
+            dijkstra_genesis: None,    // Will be set by caller
             max_lovelace_supply: MAX_LOVELACE_SUPPLY, // Set by `apply_genesis_config`
             genesis_config: None,
             phase2_apply_horizon: None,
@@ -2628,6 +2633,7 @@ impl LedgerState {
             stability_window_3kf: self.stability_window_3kf,
             security_param: self.security_param,
             conway_genesis_init: self.conway_genesis_init.clone(),
+            dijkstra_genesis: self.dijkstra_genesis.clone(),
             max_lovelace_supply: self.max_lovelace_supply,
             genesis_config: self.genesis_config.clone(),
             phase2_apply_horizon: None,
@@ -2802,6 +2808,7 @@ impl LedgerState {
                 snapshot_state.security_param = self.security_param;
                 snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
                 snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
+                snapshot_state.dijkstra_genesis = self.dijkstra_genesis.take();
             }
         }
         // The snapshot is of an earlier block of the chain this ledger was on, or
@@ -3650,7 +3657,14 @@ impl LedgerState {
     /// (enactment of other governance actions, committee changes, reward and pool updates)
     /// is not, so a predicate that reads that state still sees the tip's.
     pub fn protocol_params_after_tick(&self, slot: u64) -> ProtocolParameters {
-        self.ticked_protocol_params(slot).into_owned()
+        let mut params = self.ticked_protocol_params(slot).into_owned();
+        // The tick translates the state into the era it reaches before it crosses the boundary.
+        if self.era < Era::Dijkstra && self.era_at_slot_after_tick(slot) == Era::Dijkstra {
+            if let Some(genesis) = &self.dijkstra_genesis {
+                genesis.upgrade(&mut params);
+            }
+        }
+        params
     }
 
     /// [`Self::protocol_params_after_tick`] without a copy where the answer is a set the ledger

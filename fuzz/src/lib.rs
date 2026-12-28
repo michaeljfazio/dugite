@@ -59,6 +59,7 @@ use dugite_primitives::address::{
     Address, BaseAddress, ByronAddress, EnterpriseAddress, PointerAddress,
 };
 use dugite_primitives::credentials::{Credential, Pointer};
+use dugite_primitives::dijkstra_params::DijkstraParamUpdate;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash, Hash28, Hash32, PolicyId};
 use dugite_primitives::network::NetworkId;
@@ -66,6 +67,7 @@ use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::*;
 use dugite_primitives::value::{AssetName, Lovelace, MultiAsset, Value};
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 /// Entropy-stream wrapper with Cardano-shaped, boundary-biased draws.
 ///
@@ -515,7 +517,7 @@ impl<'a> Gen<'a> {
     ///   Dijkstra only — Shelley/Allegra/Mary predate Plutus
     /// - keys 25-33 (voting thresholds, governance params): Conway/Dijkstra
     ///   only
-    /// - keys 34-37 (Dijkstra ref-script params): Dijkstra only
+    /// - keys 34-56 (what Dijkstra adds): Dijkstra only
     pub fn ppu_for(&mut self, shape: PpuShape) -> ProtocolParamUpdate {
         use PpuShape::*;
 
@@ -540,8 +542,8 @@ impl<'a> Gen<'a> {
         let has_plutus_params = matches!(shape, Alonzo | Babbage | Conway | Dijkstra);
         // Keys 25-33 — Conway governance params.
         let has_governance = matches!(shape, Conway | Dijkstra);
-        // Keys 34-37 — Dijkstra ref-script params.
-        let has_dijkstra_refscript = matches!(shape, Dijkstra);
+        // Keys 34-56 — what Dijkstra adds.
+        let has_dijkstra_params = matches!(shape, Dijkstra);
 
         // Keys 25 and 26 are POSITIONAL ARRAYS — five pool thresholds and ten
         // DRep thresholds — not fifteen independent map keys. A partial group
@@ -666,22 +668,47 @@ impl<'a> Gen<'a> {
             min_committee_size: has_governance.then(|| opt!(self, self.word16())).flatten(),
             committee_term_limit: has_governance.then(|| opt!(self, self.word32())).flatten(),
             drep_activity: has_governance.then(|| opt!(self, self.word32())).flatten(),
-            // Dijkstra keys 34-37.
-            max_ref_script_size_per_block: has_dijkstra_refscript
-                .then(|| opt!(self, self.u32()))
-                .flatten(),
-            max_ref_script_size_per_tx: has_dijkstra_refscript
-                .then(|| opt!(self, self.u32()))
-                .flatten(),
-            // NonZero Word32 upstream.
-            ref_script_cost_stride: has_dijkstra_refscript
-                .then(|| opt!(self, self.u32().max(1)))
-                .flatten(),
-            // `PositiveInterval` upstream (`dppRefScriptCostMultiplier`,
-            // `Dijkstra/PParams.hs` L235): the domain is `[1 % 10^19, maxBound]`.
-            ref_script_cost_multiplier: has_dijkstra_refscript
-                .then(|| opt!(self, self.positive_interval()))
-                .flatten(),
+            // Dijkstra keys 34-56.
+            dijkstra: if has_dijkstra_params {
+                self.dijkstra_ppu()
+            } else {
+                Default::default()
+            },
+        }
+    }
+
+    /// The Dijkstra part of an update: every value drawn over the whole domain of its type
+    /// (cardano-ledger 12.0.1 `Dijkstra/PParams.hs`).
+    fn dijkstra_ppu(&mut self) -> DijkstraParamUpdate {
+        macro_rules! opt {
+            ($e:expr) => {
+                self.chance(230).then(|| $e)
+            };
+        }
+        DijkstraParamUpdate {
+            max_ref_script_size_per_block: opt!(self.u32()),
+            max_ref_script_size_per_tx: opt!(self.u32()),
+            ref_script_cost_stride: opt!(NonZeroU32::new(self.u32()).unwrap_or(NonZeroU32::MIN)),
+            ref_script_cost_multiplier: opt!(self.positive_interval()),
+            max_pledge_leverage: opt!(self.chance(170).then(|| self.rational())),
+            min_pool_margin: opt!(self.unit_interval()),
+            leios_announcement_period_length: opt!(self.u32()),
+            leios_vote_period_length: opt!(self.u32()),
+            leios_diffusion_period_length: opt!(self.u32()),
+            leios_committee_size: opt!(self.u32() as u16),
+            leios_quorum_stake_threshold: opt!(self.unit_interval()),
+            max_endorser_block_references_size: opt!(self.u32()),
+            max_endorser_block_txs_size: opt!(self.u32()),
+            max_endorser_block_ex_units: opt!(self.ex_units()),
+            max_ref_script_size_per_endorser_block: opt!(self.u32()),
+            peras_min_candidate_block_age: opt!(self.u32()),
+            peras_healing_factor: opt!(self.positive_interval()),
+            peras_cert_boost: opt!(self.u32() as u16),
+            peras_target_committee_size: opt!(self.u32() as u16),
+            peras_bootstrap_round: opt!(self.chance(170).then(|| self.u32())),
+            peras_quorum_threshold_safety_margin: opt!(self.unit_interval()),
+            ref_inputs_cost_per_multi_asset_byte: opt!(self.u64()),
+            ref_inputs_cost_per_datum_byte: opt!(self.u64()),
         }
     }
 

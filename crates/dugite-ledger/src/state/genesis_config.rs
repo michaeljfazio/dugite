@@ -43,6 +43,7 @@ use super::{LedgerState, Lovelace};
 use crate::eras::ConwayGenesisInit;
 use crate::plutus::SlotConfig;
 use dugite_primitives::era::Era;
+use dugite_primitives::genesis::DijkstraGenesis;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::network::NetworkId;
 use std::collections::BTreeMap;
@@ -84,6 +85,8 @@ pub struct GenesisConfig {
     pub node_network: NetworkId,
     /// The Conway genesis, for the era-transition rules.
     pub conway_genesis_init: Option<ConwayGenesisInit>,
+    /// The Dijkstra genesis. Without one the ledger cannot enter that era.
+    pub dijkstra_genesis: Option<Arc<DijkstraGenesis>>,
     /// The `TestXHardForkAtEpoch` triggers from the node config.
     pub hard_fork_triggers: BTreeMap<Era, u64>,
 }
@@ -108,6 +111,7 @@ impl LedgerState {
             network_magic,
             node_network,
             conway_genesis_init,
+            dijkstra_genesis,
             hard_fork_triggers,
         } = config;
 
@@ -139,6 +143,7 @@ impl LedgerState {
             self.genesis_hash = *hash;
         }
         self.conway_genesis_init = conway_genesis_init.clone();
+        self.dijkstra_genesis = dijkstra_genesis.clone();
         self.set_hard_fork_triggers(hard_fork_triggers.clone());
         if self.tip.point == dugite_primitives::block::Point::Origin {
             self.era = super::start_era(hard_fork_triggers, *shelley_transition_epoch);

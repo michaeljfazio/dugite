@@ -114,7 +114,7 @@ pub fn parse_bounded_ratio_word64(
 
 /// A JSON object of which, as in cardano-node 11.2.4, the first of two equal keys counts:
 /// cardano-cli 11.7.0.0 reads `{"numerator":1,"numerator":3,"denominator":20}` as 0.05.
-struct FirstOfEachKey(HashMap<String, Box<serde_json::value::RawValue>>);
+pub(super) struct FirstOfEachKey(pub(super) HashMap<String, Box<serde_json::value::RawValue>>);
 
 impl<'de> Deserialize<'de> for FirstOfEachKey {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -165,24 +165,7 @@ fn parse_bounded_ratio_object(
         let raw = fields
             .get(name)
             .ok_or_else(|| format!("Rational object: key \"{name}\" not found"))?;
-        let raw = raw.get().trim();
-        let d = ExactDecimal::parse(raw)
-            .ok_or_else(|| format!("Rational {name}: expected Number, got {raw}"))?;
-        // `withBoundedScientific_`: the exponent as parsed, before normalising.
-        if d.exp10.unsigned_abs() > 1024 {
-            return Err(format!(
-                "Rational {name}: found a number with exponent {}, but it must not be \
-                 greater than 1024 or less than -1024",
-                d.exp10
-            ));
-        }
-        // `floatingOrInteger`: integral after normalising, or refused.
-        let n = d.normalize();
-        if n.exp10 < 0 {
-            return Err(format!("Rational {name}: unexpected floating number {raw}"));
-        }
-        let magnitude = BigInt::from(n.coeff) * BigInt::from(10u8).pow(n.exp10 as u32);
-        Ok(if n.negative { -magnitude } else { magnitude })
+        parse_aeson_integer(raw.get()).map_err(|e| format!("Rational {name}: {e}"))
     };
     let numerator = field("numerator")?;
     let denominator = field("denominator")?;
@@ -190,6 +173,45 @@ fn parse_bounded_ratio_object(
         return Err(format!("Ratio denominator was 0: {text}"));
     }
     bounded_ratio(numerator, denominator, text, bounds)
+}
+
+/// aeson's `FromJSON Integer` (`parseIntegral`) on the exact JSON text: any number whose value is
+/// integral (`1e3`, `1.0`, negatives), with the exponent as written bounded to +-1024.
+pub(super) fn parse_aeson_integer(raw: &str) -> std::result::Result<BigInt, String> {
+    let raw = raw.trim();
+    let d = ExactDecimal::parse(raw).ok_or_else(|| format!("expected Number, got {raw}"))?;
+    // `withBoundedScientific_`: the exponent as parsed, before normalising.
+    if d.exp10.unsigned_abs() > 1024 {
+        return Err(format!(
+            "found a number with exponent {}, but it must not be greater than 1024 or less \
+             than -1024",
+            d.exp10
+        ));
+    }
+    // `floatingOrInteger`: integral after normalising, or refused.
+    let n = d.normalize();
+    if n.exp10 < 0 {
+        return Err(format!("unexpected floating number {raw}"));
+    }
+    let magnitude = BigInt::from(n.coeff) * BigInt::from(10u8).pow(n.exp10 as u32);
+    Ok(if n.negative { -magnitude } else { magnitude })
+}
+
+/// aeson's parser for a bounded integer type (`parseBoundedIntegral`, i.e.
+/// `Data.Scientific.toBoundedInteger`) on the exact JSON text: a number with an integral value
+/// (`1e3` and `1.0` included) that fits `T`.
+pub(super) fn parse_aeson_bounded<T: TryFrom<BigInt>>(raw: &str) -> std::result::Result<T, String> {
+    let raw = raw.trim();
+    let n = ExactDecimal::parse(raw)
+        .ok_or_else(|| format!("expected Number, got {raw}"))?
+        .normalize();
+    let refused = || format!("{raw} is either floating or out of range");
+    // Every type read this way is below 10^20, so a larger exponent needs no computing.
+    if !(0..=20).contains(&n.exp10) {
+        return Err(refused());
+    }
+    let magnitude = BigInt::from(n.coeff) * BigInt::from(10u8).pow(n.exp10 as u32);
+    T::try_from(if n.negative { -magnitude } else { magnitude }).map_err(|_| refused())
 }
 
 /// `n % d` (reduced, denominator positive), then Haskell `fromRationalEither`:

@@ -337,7 +337,7 @@ fn configuration_of(
     let genesis: ShelleyGenesis = serde_json::from_slice(genesis).unwrap();
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
-    let config = Node::build_genesis_config(
+    let mut config = Node::build_genesis_config(
         Some(&genesis),
         Some(Hash32::from_bytes([0x07; 32])),
         42,
@@ -347,6 +347,8 @@ fn configuration_of(
         triggers,
     )
     .unwrap();
+    let dijkstra = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+    config.dijkstra_genesis = Some(std::sync::Arc::new(dijkstra));
     (genesis, params, config)
 }
 

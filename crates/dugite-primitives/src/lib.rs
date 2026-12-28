@@ -3,6 +3,7 @@
 pub mod address;
 pub mod block;
 pub mod credentials;
+pub mod dijkstra_params;
 pub mod era;
 pub mod genesis;
 pub mod governance;

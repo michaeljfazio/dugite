@@ -1,4 +1,5 @@
 use super::{LedgerError, LedgerState};
+use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{ProtocolParamUpdate, Rational};
 
 impl LedgerState {
@@ -97,6 +98,7 @@ impl LedgerState {
             Self::validate_threshold("pvt_pp_security_group", v)?;
         }
 
+        apply_dijkstra_params(&mut self.epochs.protocol_params, update)?;
         // --- All fallible checks passed: apply every field unconditionally. ---
         if let Some(v) = update.min_fee_a {
             self.epochs.protocol_params.min_fee_a = v;
@@ -263,27 +265,31 @@ impl LedgerState {
         if let Some(v) = update.protocol_version_minor {
             self.epochs.protocol_params.protocol_version_minor = v;
         }
-        // Dijkstra-era parameters (keys 34-37).
-        if let Some(v) = update.max_ref_script_size_per_block {
-            self.epochs.protocol_params.max_ref_script_size_per_block = Some(v);
-        }
-        if let Some(v) = update.max_ref_script_size_per_tx {
-            self.epochs.protocol_params.max_ref_script_size_per_tx = Some(v);
-        }
-        if let Some(v) = update.ref_script_cost_stride {
-            self.epochs.protocol_params.ref_script_cost_stride = Some(v);
-        }
-        if let Some(ref v) = update.ref_script_cost_multiplier {
-            self.epochs.protocol_params.ref_script_cost_multiplier = Some(v.clone());
-        }
         Ok(())
     }
+}
+
+/// The part of an update only Dijkstra has. Such an update cannot come from an earlier era (its
+/// decoder knows none of the keys), so one without a Dijkstra ledger to apply to is an error.
+pub(crate) fn apply_dijkstra_params(
+    params: &mut ProtocolParameters,
+    update: &ProtocolParamUpdate,
+) -> Result<(), LedgerError> {
+    match &mut params.dijkstra {
+        Some(current) => current.apply(&update.dijkstra),
+        None if update.dijkstra.is_empty() => {}
+        None => {
+            return Err(LedgerError::InvalidProtocolParam(
+                "a Dijkstra parameter in an update of a ledger that has none".into(),
+            ))
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dugite_primitives::protocol_params::ProtocolParameters;
 
     // -----------------------------------------------------------------------
     // Helpers

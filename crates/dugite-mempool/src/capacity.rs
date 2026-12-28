@@ -138,9 +138,11 @@ fn max_ref_scripts_per_block(pp: &ProtocolParameters, era: Era) -> Option<u64> {
     match era {
         Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK),
         e if e > Era::Conway => Some(
-            pp.max_ref_script_size_per_block
-                .map(u64::from)
-                .unwrap_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK),
+            pp.dijkstra
+                .as_ref()
+                .map_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK, |d| {
+                    u64::from(d.max_ref_script_size_per_block)
+                }),
         ),
         _ => None,
     }
@@ -151,9 +153,11 @@ fn max_ref_scripts_per_tx(pp: &ProtocolParameters, era: Era) -> Option<u64> {
     match era {
         Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX),
         e if e > Era::Conway => Some(
-            pp.max_ref_script_size_per_tx
-                .map(u64::from)
-                .unwrap_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX),
+            pp.dijkstra
+                .as_ref()
+                .map_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX, |d| {
+                    u64::from(d.max_ref_script_size_per_tx)
+                }),
         ),
         _ => None,
     }

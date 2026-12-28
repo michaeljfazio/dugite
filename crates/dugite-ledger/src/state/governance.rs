@@ -4,6 +4,7 @@ use super::{
     VotingStakePoolDistr,
 };
 use super::{CertSubState, EpochSubState, GovSubState};
+use dugite_primitives::dijkstra_params::DijkstraParamUpdate;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
@@ -2912,6 +2913,7 @@ pub(crate) fn apply_protocol_param_update_impl(
     }
 
     // --- All fallible checks passed: apply every field unconditionally. ---
+    super::protocol_params::apply_dijkstra_params(params, update)?;
     if let Some(v) = update.min_fee_a {
         params.min_fee_a = v;
     }
@@ -3841,6 +3843,67 @@ pub(crate) fn modified_pp_groups(
     }
     if ppu.collateral_percentage.is_some() {
         groups.push((Technical, NoVote));
+    }
+
+    // Dijkstra's own (cardano-ledger 12.0.1, `Dijkstra/PParams.hs:233-303`, the `PPGroups` of
+    // each field). No `..`: a new parameter must be given its groups here.
+    let DijkstraParamUpdate {
+        max_ref_script_size_per_block,
+        max_ref_script_size_per_tx,
+        ref_script_cost_stride,
+        ref_script_cost_multiplier,
+        max_pledge_leverage,
+        min_pool_margin,
+        leios_announcement_period_length,
+        leios_vote_period_length,
+        leios_diffusion_period_length,
+        leios_committee_size,
+        leios_quorum_stake_threshold,
+        max_endorser_block_references_size,
+        max_endorser_block_txs_size,
+        max_endorser_block_ex_units,
+        max_ref_script_size_per_endorser_block,
+        peras_min_candidate_block_age,
+        peras_healing_factor,
+        peras_cert_boost,
+        peras_target_committee_size,
+        peras_bootstrap_round,
+        peras_quorum_threshold_safety_margin,
+        ref_inputs_cost_per_multi_asset_byte,
+        ref_inputs_cost_per_datum_byte,
+    } = &ppu.dijkstra;
+    let network_security = [
+        max_ref_script_size_per_block.is_some(),
+        max_ref_script_size_per_tx.is_some(),
+        ref_script_cost_stride.is_some(),
+        ref_script_cost_multiplier.is_some(),
+        leios_announcement_period_length.is_some(),
+        leios_vote_period_length.is_some(),
+        leios_diffusion_period_length.is_some(),
+        leios_committee_size.is_some(),
+        leios_quorum_stake_threshold.is_some(),
+        max_endorser_block_references_size.is_some(),
+        max_endorser_block_txs_size.is_some(),
+        max_endorser_block_ex_units.is_some(),
+        max_ref_script_size_per_endorser_block.is_some(),
+        peras_min_candidate_block_age.is_some(),
+        peras_healing_factor.is_some(),
+        peras_cert_boost.is_some(),
+        peras_target_committee_size.is_some(),
+        peras_bootstrap_round.is_some(),
+        peras_quorum_threshold_safety_margin.is_some(),
+    ];
+    if network_security.contains(&true) {
+        groups.push((Network, Security));
+    }
+    if max_pledge_leverage.is_some() {
+        groups.push((Technical, NoVote));
+    }
+    if min_pool_margin.is_some() {
+        groups.push((Economic, NoVote));
+    }
+    if ref_inputs_cost_per_multi_asset_byte.is_some() || ref_inputs_cost_per_datum_byte.is_some() {
+        groups.push((Economic, Security));
     }
 
     // Gov + Security
@@ -4830,6 +4893,93 @@ mod tests {
                 denominator: 1,
             }
         );
+    }
+
+    /// Each Dijkstra parameter alone, with its groups in cardano-ledger 12.0.1
+    /// `Dijkstra/PParams.hs:229-303`, in the order of the update keys 34 to 56.
+    #[test]
+    fn every_dijkstra_parameter_has_the_groups_haskell_gives_it() {
+        use DRepPPGroup::*;
+        use StakePoolPPGroup::*;
+        let full = DijkstraParamUpdate::from(
+            dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().pparams,
+        );
+        let none = DijkstraParamUpdate::default();
+        let mut expected = vec![(Network, Security); 23];
+        expected[4] = (Technical, NoVote); // 38 maxPledgeLeverage
+        expected[5] = (Economic, NoVote); // 39 minPoolMargin
+        expected[21] = (Economic, Security); // 55 refInputsCostPerMultiAssetByte
+        expected[22] = (Economic, Security); // 56 refInputsCostPerDatumByte
+        let mut seen = Vec::new();
+        macro_rules! one {
+            ($($field:ident)+) => {$(
+                let dijkstra = DijkstraParamUpdate { $field: full.$field.clone(), ..none.clone() };
+                assert_eq!(dijkstra.len(), 1);
+                seen.push(modified_pp_groups(&ProtocolParamUpdate {
+                    dijkstra,
+                    ..Default::default()
+                }));
+            )+};
+        }
+        one!(max_ref_script_size_per_block max_ref_script_size_per_tx ref_script_cost_stride
+            ref_script_cost_multiplier max_pledge_leverage min_pool_margin
+            leios_announcement_period_length leios_vote_period_length
+            leios_diffusion_period_length leios_committee_size leios_quorum_stake_threshold
+            max_endorser_block_references_size max_endorser_block_txs_size
+            max_endorser_block_ex_units max_ref_script_size_per_endorser_block
+            peras_min_candidate_block_age peras_healing_factor peras_cert_boost
+            peras_target_committee_size peras_bootstrap_round
+            peras_quorum_threshold_safety_margin ref_inputs_cost_per_multi_asset_byte
+            ref_inputs_cost_per_datum_byte);
+        assert_eq!(
+            seen,
+            expected.into_iter().map(|g| vec![g]).collect::<Vec<_>>()
+        );
+    }
+
+    /// An enacted update replaces what it names and nothing else, `null` included; one that
+    /// names a Dijkstra parameter before Dijkstra changes nothing at all.
+    #[test]
+    fn a_dijkstra_update_applies_to_a_dijkstra_ledger_only() {
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let update = |leverage, round| ProtocolParamUpdate {
+            min_fee_a: Some(45),
+            dijkstra: DijkstraParamUpdate {
+                max_pledge_leverage: Some(leverage),
+                peras_bootstrap_round: Some(round),
+                leios_committee_size: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut params = ProtocolParameters::mainnet_defaults();
+        let before = params.clone();
+        let refused = apply_protocol_param_update_impl(&mut params, &update(None, None));
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("Dijkstra parameter"));
+        assert_eq!(params, before);
+
+        genesis.upgrade(&mut params);
+        let mut expected = params.clone();
+        let ten = Rational {
+            numerator: 10,
+            denominator: 1,
+        };
+        apply_protocol_param_update_impl(&mut params, &update(Some(ten.clone()), Some(9))).unwrap();
+        expected.min_fee_a = 45;
+        let own = expected.dijkstra.as_mut().unwrap();
+        own.leios_committee_size = 7;
+        own.max_pledge_leverage = Some(ten);
+        own.peras_bootstrap_round = Some(9);
+        assert_eq!(params, expected);
+
+        apply_protocol_param_update_impl(&mut params, &update(None, None)).unwrap();
+        let own = expected.dijkstra.as_mut().unwrap();
+        own.max_pledge_leverage = None;
+        own.peras_bootstrap_round = None;
+        assert_eq!(params, expected);
     }
 
     pub(super) fn make_anchor() -> Anchor {

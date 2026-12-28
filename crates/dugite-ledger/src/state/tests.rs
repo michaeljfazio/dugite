@@ -21906,6 +21906,7 @@ fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
         network_magic: 42,
         node_network: dugite_primitives::network::NetworkId::Testnet,
         conway_genesis_init: None,
+        dijkstra_genesis: None,
         // The fixture's chain is in Conway from its first block.
         hard_fork_triggers: [
             Era::Shelley,
@@ -23238,6 +23239,8 @@ fn genesis_at_babbage_keeps_counting_pointer_stake() {
 #[test]
 fn genesis_at_dijkstra_excludes_pointer_stake() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     let blk = first_block_with_pointer_output(Era::Dijkstra);
     state
         .apply_block(&blk, BlockValidationMode::ApplyOnly)

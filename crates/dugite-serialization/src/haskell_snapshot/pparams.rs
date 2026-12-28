@@ -1,4 +1,4 @@
-//! Conway PParams array(31) decoder for Haskell ledger snapshots.
+//! Conway (`array(31)`) and Dijkstra (`array(54)`) PParams decoder for Haskell ledger snapshots.
 //!
 //! Haskell serialises `ConwayPParams StrictMaybe ConwayEra` as a flat CBOR
 //! array of exactly 31 elements in a fixed positional order.  This module
@@ -56,8 +56,11 @@
 //!   dvtPPNetworkGroup, dvtPPEconomicGroup, dvtPPTechnicalGroup,
 //!   dvtPPGovGroup, dvtTreasuryWithdrawal]`
 
+use crate::decode::era_conway::read_dijkstra_param;
+use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::{
+    dijkstra_params::{DijkstraPParams, DijkstraParamUpdate, DIJKSTRA_PARAM_COUNT},
     protocol_params::ProtocolParameters,
     transaction::{CostModels, ExUnitPrices, ExUnits, Rational},
     value::Lovelace,
@@ -69,7 +72,12 @@ use super::cbor_utils::{
 
 // ── Public entry point ──────────────────────────────────────────────────────
 
-/// Decode Conway `PParams` from a CBOR `array(31)`.
+/// Number of fields of a Conway `PParams`.
+const CONWAY_PPARAMS_LEN: usize = 31;
+/// Number of fields of a Dijkstra `PParams`: Conway's 31, then the 23 Dijkstra adds.
+const DIJKSTRA_PPARAMS_LEN: usize = CONWAY_PPARAMS_LEN + DIJKSTRA_PARAM_COUNT;
+
+/// Decode a Conway `PParams` (`array(31)`) or a Dijkstra one (`array(54)`).
 ///
 /// Returns `(ProtocolParameters, bytes_consumed)`.
 ///
@@ -84,11 +92,16 @@ pub fn decode_pparams(data: &[u8]) -> Result<(ProtocolParameters, usize), Serial
     // ── outer array header ──────────────────────────────────────────────────
     let (arr_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if arr_len != 31 {
-        return Err(SerializationError::CborDecode(format!(
-            "PParams: expected array(31), got array({arr_len})"
-        )));
-    }
+    let is_dijkstra = match arr_len {
+        CONWAY_PPARAMS_LEN => false,
+        DIJKSTRA_PPARAMS_LEN => true,
+        _ => {
+            return Err(SerializationError::CborDecode(format!(
+                "PParams: expected array({CONWAY_PPARAMS_LEN}) (Conway) or \
+                 array({DIJKSTRA_PPARAMS_LEN}) (Dijkstra), got array({arr_len})"
+            )))
+        }
+    };
 
     // ── [0] txFeePerByte (minFeeA) ──────────────────────────────────────────
     let (min_fee_a, n) = decode_uint(&data[off..])?;
@@ -297,6 +310,15 @@ pub fn decode_pparams(data: &[u8]) -> Result<(ProtocolParameters, usize), Serial
     let (min_fee_ref_script_cost_per_byte, n) = decode_min_fee_ref_script(&data[off..])?;
     off += n;
 
+    // ── [31]..[53] what Dijkstra adds ───────────────────────────────────────
+    let dijkstra = if is_dijkstra {
+        let (tail, n) = decode_dijkstra_pparams_tail(&data[off..])?;
+        off += n;
+        Some(tail)
+    } else {
+        None
+    };
+
     // ── Assemble ────────────────────────────────────────────────────────────
     let pp = ProtocolParameters {
         min_fee_a,
@@ -442,14 +464,45 @@ pub fn decode_pparams(data: &[u8]) -> Result<(ProtocolParameters, usize), Serial
             numerator: 0,
             denominator: 1,
         },
-        // Dijkstra-era PParams (keys 34-37): absent in Conway-era snapshots.
-        max_ref_script_size_per_block: None,
-        max_ref_script_size_per_tx: None,
-        ref_script_cost_stride: None,
-        ref_script_cost_multiplier: None,
+        dijkstra,
     };
 
     Ok((pp, off))
+}
+
+/// Decode positions 31 to 53 of a Dijkstra `PParams`, the inverse of
+/// [`crate::encode::protocol_params::encode_dijkstra_pparams_tail`].
+fn decode_dijkstra_pparams_tail(
+    data: &[u8],
+) -> Result<(DijkstraPParams, usize), SerializationError> {
+    const FIRST_KEY: u64 = 34;
+    const BOOTSTRAP_ROUND_KEY: u64 = 53;
+    let mut r = Reader::new(data).with_decoder_version(Reader::WORD64_RATIONAL_VERSION);
+    let mut fields = DijkstraParamUpdate::default();
+    for key in FIRST_KEY..FIRST_KEY + DIJKSTRA_PARAM_COUNT as u64 {
+        if key == BOOTSTRAP_ROUND_KEY {
+            // `StrictMaybe Word32`: a list of none or one.
+            fields.peras_bootstrap_round = match r.read_array_header()? {
+                Some(0) => Some(None),
+                Some(1) => {
+                    read_dijkstra_param(&mut r, key, &mut fields)?;
+                    fields.peras_bootstrap_round
+                }
+                len => {
+                    return Err(SerializationError::CborDecode(format!(
+                        "PParams: perasBootstrapRound: expected array(0) or array(1), got {len:?}"
+                    )))
+                }
+            };
+        } else {
+            read_dijkstra_param(&mut r, key, &mut fields)?;
+        }
+    }
+    let consumed = r.position();
+    fields
+        .complete()
+        .map(|p| (p, consumed))
+        .ok_or_else(|| SerializationError::CborDecode("PParams: a Dijkstra field is unset".into()))
 }
 
 // ── Cost model decoder ──────────────────────────────────────────────────────
@@ -461,7 +514,7 @@ pub fn decode_pparams(data: &[u8]) -> Result<(ProtocolParameters, usize), Serial
 /// - `0` → PlutusV1
 /// - `1` → PlutusV2
 /// - `2` → PlutusV3
-/// - `3` → PlutusV4 (Dijkstra, issue #475 Phase 5)
+/// - `3` → PlutusV4
 ///
 /// Both definite-length (`map(n)`) and indefinite-length (`*_`) maps are
 /// accepted, since the Haskell serialiser has historically used both.

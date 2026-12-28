@@ -1044,7 +1044,11 @@ impl LedgerState {
     //     from protocol version 11 on judge a pool registration as no other node does.
     //     Nothing in it tells that, and the keys cannot be had from the other fields.
     //     The ledger is rebuilt by replay. No release has written version 54.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 55;
+    //
+    // 56: LAYOUT CHANGE. `ProtocolParameters` and `ProtocolParamUpdate` have, in place of
+    //     the four parameters of an old Dijkstra draft, `dijkstra`: all 23 that
+    //     cardano-node 12.0.1 has. No release has written version 55.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 56;
 
     /// The current on-disk snapshot layout version.
     ///

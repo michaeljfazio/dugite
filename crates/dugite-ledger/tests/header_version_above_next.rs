@@ -63,6 +63,8 @@ fn ledger(era: Era, current: u64, network: Option<NetworkId>) -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = current;
     let mut ls = LedgerState::new(params);
+    ls.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     ls.apply_block(&block(&ls, era, 100, current), ApplyOnly)
         .expect("the first block");
     ls.node_network = network;

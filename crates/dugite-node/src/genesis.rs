@@ -13,7 +13,7 @@ use dugite_primitives::value::Lovelace;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Byron genesis
@@ -2452,6 +2452,14 @@ pub fn load_dijkstra_genesis_with_hash(
         .with_context(|| format!("Failed to read Dijkstra genesis: {}", path.display()))?;
     let genesis = DijkstraGenesis::from_json_str(&content)
         .with_context(|| format!("Failed to parse Dijkstra genesis: {}", path.display()))?;
+    let unknown = DijkstraGenesis::unknown_keys(&content);
+    if !unknown.is_empty() {
+        warn!(
+            file = %path.display(),
+            keys = %unknown.join(", "),
+            "The Dijkstra genesis has keys that nothing reads; cardano-node ignores them too"
+        );
+    }
     let hash = dugite_primitives::hash::blake2b_256(content.as_bytes());
     debug!(
         genesis_hash = %hash.to_hex(),

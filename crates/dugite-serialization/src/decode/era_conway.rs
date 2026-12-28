@@ -66,6 +66,7 @@ use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
+use dugite_primitives::dijkstra_params::DijkstraParamUpdate;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
@@ -1995,16 +1996,8 @@ pub(crate) fn read_protocol_param_update_for_test(
 ///   positional list, at the same array slot key 14 would occupy) carries
 ///   `ppUpdate = Nothing` — present for the POSITIONAL `GetCurrentPParams`
 ///   encoding, absent from the sparse PPU update map.
-/// - **Dijkstra** (`eras/dijkstra/impl/.../Dijkstra/PParams.hs:450-572`): 0-11,
-///   16-39 — same four gaps as Conway (imports `ppGovProtocolVersion` directly
-///   from Conway; `hkdMinUTxOValueCompactL = notSupportedInThisEraL`). Adds SIX
-///   keys, not four: 34 `maxRefScriptSizePerBlock`, 35 `maxRefScriptSizePerTx`,
-///   36 `refScriptCostStride`, 37 `refScriptCostMultiplier`, 38
-///   `maxPledgeLeverage`, 39 `minPoolMargin`. `ProtocolParamUpdate` has no
-///   fields for 38/39 yet (dugite's prior "34-37" doc comment undercounted
-///   Dijkstra by two keys) — those two are rejected as unknown even under
-///   `Era::Dijkstra`, a documented fail-closed gap (Dijkstra is unreleased)
-///   for whoever adds the missing fields, tracked separately from this fix.
+/// - **Dijkstra** (cardano-ledger 12.0.1 `eras/dijkstra/impl/.../Dijkstra/PParams.hs`,
+///   `eraPParams`): 0-11, 16-56, the same four gaps as Conway.
 pub(crate) fn read_protocol_param_update(
     r: &mut Reader<'_>,
     era: Era,
@@ -2072,53 +2065,13 @@ pub(crate) fn read_protocol_param_update(
                 // so truncating the denominator would diverge for a fractional value.
                 ppu.min_fee_ref_script_cost_per_byte = Some(r.read_non_negative_interval()?);
             }
-            // Dijkstra-era PParams (keys 34-37). Conway's `eraPParams` list has
-            // NO entries for these tags (verified — see the function doc
-            // comment), so they must hard-reject when `era == Era::Conway`;
-            // only Dijkstra's `eraPParams` list includes them.
-            34 if era == Era::Dijkstra => {
-                // maxRefScriptSizePerBlock: Word32 encoded as uint
-                ppu.max_ref_script_size_per_block =
-                    Some(crate::decode::helpers::read_word32(r)? as u32);
-            }
-            35 if era == Era::Dijkstra => {
-                // maxRefScriptSizePerTx: Word32 encoded as uint
-                ppu.max_ref_script_size_per_tx =
-                    Some(crate::decode::helpers::read_word32(r)? as u32);
-            }
-            36 if era == Era::Dijkstra => {
-                // refScriptCostStride: NonZero Word32 encoded as uint
-                // Must be >= 1 on the wire; we store as u32 (caller enforces > 0).
-                // `NonZero Word32`: `decCBOR >>= nonZeroM` (`BaseTypes/NonZero.hs:102-103`).
-                let stride = crate::decode::helpers::read_word32(r)? as u32;
-                if stride == 0 {
-                    return Err(SerializationError::CborDecode(
-                        "refScriptCostStride: NonZero cannot be zero".into(),
-                    ));
-                }
-                ppu.ref_script_cost_stride = Some(stride);
-            }
-            37 if era == Era::Dijkstra => {
-                // refScriptCostMultiplier: PositiveInterval — a tag 30 rational; the
-                // tag is required (`assertTag 30`), there is no bare `[uint, uint]` form.
-                // `PositiveInterval` (`BaseTypes.hs:504-510`): `minBound = 1 % 10^19`,
-                // `maxBound = maxBound % 1`; a value outside fails the decode.
-                let rat = r.read_positive_interval()?;
-                ppu.ref_script_cost_multiplier = Some(Rational {
-                    numerator: rat.numerator,
-                    denominator: rat.denominator,
-                });
-            }
+            34..=56 if era == Era::Dijkstra => read_dijkstra_param(r, key, &mut ppu.dijkstra)?,
             _ => {
                 // Unknown/out-of-era PPU key — HARD REJECT (issue #1013), per
                 // upstream `updateFieldMap`/`invalidField`/`decodeSparseKeyed`
                 // (see the function doc comment for the full oracle citation).
-                // This also catches keys 12/13/14/15 (never valid in Conway OR
-                // Dijkstra — no match arm exists for them above, by design),
-                // keys 34-37 reached under `Era::Conway` (guard above did not
-                // match), and keys 38/39 (Dijkstra-valid upstream, but
-                // `ProtocolParamUpdate` has no fields for them yet — a
-                // documented fail-closed gap, not this fix's scope).
+                // This also catches keys 12-15 (in no Conway or Dijkstra list) and the
+                // Dijkstra keys 34-56 in a Conway update.
                 return Err(SerializationError::CborDecode(format!(
                     "{era:?} protocol_param_update: unknown/invalid key {key}"
                 )));
@@ -2127,6 +2080,76 @@ pub(crate) fn read_protocol_param_update(
         Ok(())
     })?;
     Ok(ppu)
+}
+
+/// Read the value of one of the parameters only Dijkstra has, by its update key.
+///
+/// cardano-ledger 12.0.1 `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/PParams.hs`: the types are
+/// those of `DijkstraPParams` (L163-303), each read by its own `DecCBOR`. A value of the wrong
+/// type or out of its bounds is refused, never cut down.
+pub(crate) fn read_dijkstra_param(
+    r: &mut Reader<'_>,
+    key: u64,
+    p: &mut DijkstraParamUpdate,
+) -> Result<(), SerializationError> {
+    // `decodeNullStrictMaybe`
+    fn nullable<T>(
+        r: &mut Reader<'_>,
+        read: impl FnOnce(&mut Reader<'_>) -> Result<T, SerializationError>,
+    ) -> Result<Option<T>, SerializationError> {
+        if r.peek_major()? == Type::Null {
+            r.read_null()?;
+            return Ok(None);
+        }
+        read(r).map(Some)
+    }
+    match key {
+        34 => p.max_ref_script_size_per_block = Some(read_u32(r)?),
+        35 => p.max_ref_script_size_per_tx = Some(read_u32(r)?),
+        36 => {
+            // `NonZero Word32`: `decCBOR >>= nonZeroM` (`BaseTypes/NonZero.hs:102-109`).
+            let stride = std::num::NonZeroU32::new(read_u32(r)?).ok_or_else(|| {
+                SerializationError::CborDecode("refScriptCostStride: NonZero cannot be zero".into())
+            })?;
+            p.ref_script_cost_stride = Some(stride);
+        }
+        37 => p.ref_script_cost_multiplier = Some(r.read_positive_interval()?),
+        38 => p.max_pledge_leverage = Some(nullable(r, |r| r.read_non_negative_interval())?),
+        39 => p.min_pool_margin = Some(r.read_unit_interval()?),
+        40 => p.leios_announcement_period_length = Some(read_u32(r)?),
+        41 => p.leios_vote_period_length = Some(read_u32(r)?),
+        42 => p.leios_diffusion_period_length = Some(read_u32(r)?),
+        43 => p.leios_committee_size = Some(read_u16(r)?),
+        44 => p.leios_quorum_stake_threshold = Some(r.read_unit_interval()?),
+        45 => p.max_endorser_block_references_size = Some(read_u32(r)?),
+        46 => p.max_endorser_block_txs_size = Some(read_u32(r)?),
+        47 => p.max_endorser_block_ex_units = Some(read_ex_units(r)?),
+        48 => p.max_ref_script_size_per_endorser_block = Some(read_u32(r)?),
+        49 => p.peras_min_candidate_block_age = Some(read_u32(r)?),
+        50 => p.peras_healing_factor = Some(r.read_positive_interval()?),
+        51 => p.peras_cert_boost = Some(read_u16(r)?),
+        52 => p.peras_target_committee_size = Some(read_u16(r)?),
+        53 => p.peras_bootstrap_round = Some(nullable(r, read_u32)?),
+        54 => p.peras_quorum_threshold_safety_margin = Some(r.read_unit_interval()?),
+        55 => p.ref_inputs_cost_per_multi_asset_byte = Some(read_lovelace(r)?.0),
+        56 => p.ref_inputs_cost_per_datum_byte = Some(read_lovelace(r)?.0),
+        _ => {
+            return Err(SerializationError::CborDecode(format!(
+                "no Dijkstra protocol parameter has key {key}"
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn read_u32(r: &mut Reader<'_>) -> Result<u32, SerializationError> {
+    let v = crate::decode::helpers::read_word32(r)?;
+    u32::try_from(v).map_err(|e| SerializationError::CborDecode(e.to_string()))
+}
+
+fn read_u16(r: &mut Reader<'_>) -> Result<u16, SerializationError> {
+    let v = crate::decode::helpers::read_word16(r)?;
+    u16::try_from(v).map_err(|e| SerializationError::CborDecode(e.to_string()))
 }
 
 pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, SerializationError> {
@@ -4803,8 +4826,7 @@ mod tests {
         entries
     }
 
-    /// `conway_ppu_entries()` plus the 4 Dijkstra-only additions (34-37) —
-    /// valid under `Era::Dijkstra` only (issue #1013).
+    /// `conway_ppu_entries()` plus four of the parameters only Dijkstra has.
     fn dijkstra_ppu_entries() -> Vec<(u64, Vec<u8>)> {
         let mut entries = conway_ppu_entries();
         entries.push((34, cbor_uint(200_000)));
@@ -4891,7 +4913,7 @@ mod tests {
     }
 
     /// Issue #1013: the Dijkstra counterpart of the test above — the same
-    /// past-23-key indefinite-map coverage, but including keys 34-37 and
+    /// past-23-key indefinite-map coverage, but including Dijkstra keys and
     /// decoded under `Era::Dijkstra`. Proves the era-gating added for #1013
     /// does not regress #1012's indefinite-map fix for the Dijkstra-only keys.
     #[test]
@@ -4909,8 +4931,11 @@ mod tests {
             .expect("indefinite-form >23-key Dijkstra PPU map must decode");
 
         assert_eq!(indefinite_ppu, definite_ppu);
-        assert!(definite_ppu.ref_script_cost_multiplier.is_some());
-        assert!(definite_ppu.max_ref_script_size_per_block.is_some());
+        assert!(definite_ppu.dijkstra.ref_script_cost_multiplier.is_some());
+        assert!(definite_ppu
+            .dijkstra
+            .max_ref_script_size_per_block
+            .is_some());
         assert_ne!(definite_ppu, ProtocolParamUpdate::default());
     }
 
@@ -5834,65 +5859,33 @@ mod tests {
         }
     }
 
-    /// Issue #1013: keys 34-37 are Dijkstra-only. Conway's `eraPParams` has
-    /// no entries for them (verified against
-    /// `eras/conway/impl/.../Conway/PParams.hs:862-894`), so a `ParameterChange`
-    /// carrying one of these keys inside a CONWAY (PV9-11) transaction must be
-    /// rejected — accepting it would be accept-where-Haskell-rejects, live on
-    /// mainnet today, not merely an unreleased-era edge case.
+    /// Keys 34-56 are Dijkstra's alone: Conway's `eraPParams` has no entry for them
+    /// (`eras/conway/impl/.../Conway/PParams.hs:862-894`), so a Conway `ParameterChange` that
+    /// names one is refused. Key 57 is in no era.
     #[test]
-    fn pparam_update_keys_34_37_rejected_under_conway_accepted_under_dijkstra() {
-        for key in [34u64, 35, 36, 37] {
+    fn dijkstra_keys_are_read_in_dijkstra_only() {
+        for key in 34u64..=57 {
+            let value = match key {
+                37 | 39 | 44 | 50 | 54 => cbor_rational(1, 1),
+                38 | 53 => vec![0xf6],
+                47 => cbor_arr(&[&cbor_uint(1), &cbor_uint(1)]),
+                _ => cbor_uint(1),
+            };
             let mut data = vec![0xa1];
             data.extend(cbor_uint(key));
-            // A value shape valid for all four keys' decoders: uint(1) works
-            // for 34/35/36 (Word32); 37 needs a rational, handled below.
-            if key == 37 {
-                data.extend(cbor_rational(1, 1));
+            data.extend(value);
+
+            let conway = read_protocol_param_update(&mut Reader::new(&data), Era::Conway);
+            assert!(
+                matches!(conway, Err(SerializationError::CborDecode(_))),
+                "key {key} in Conway: {conway:?}"
+            );
+            let dijkstra = read_protocol_param_update(&mut Reader::new(&data), Era::Dijkstra);
+            if key == 57 {
+                assert!(dijkstra.is_err(), "key 57: {dijkstra:?}");
             } else {
-                data.extend(cbor_uint(1));
+                assert_eq!(dijkstra.expect("read in Dijkstra").dijkstra.len(), 1);
             }
-
-            let mut r_conway = Reader::new(&data);
-            let conway_result = read_protocol_param_update(&mut r_conway, Era::Conway);
-            assert!(
-                matches!(conway_result, Err(SerializationError::CborDecode(_))),
-                "key {key} must be rejected under Era::Conway (Dijkstra-only), got {conway_result:?}"
-            );
-
-            let mut r_dijkstra = Reader::new(&data);
-            let dijkstra_result = read_protocol_param_update(&mut r_dijkstra, Era::Dijkstra);
-            assert!(
-                dijkstra_result.is_ok(),
-                "key {key} must be ACCEPTED under Era::Dijkstra, got {dijkstra_result:?}"
-            );
-        }
-    }
-
-    /// Issue #1013: Dijkstra upstream defines keys 34-39 (six new keys, not
-    /// four — oracle-verified against
-    /// `eras/dijkstra/impl/.../Dijkstra/PParams.hs:490-572`), but
-    /// `ProtocolParamUpdate` has no fields for 38 (`maxPledgeLeverage`) or 39
-    /// (`minPoolMargin`) yet. Document the resulting fail-closed gap: dugite
-    /// rejects what Haskell would accept for these two keys, even under
-    /// `Era::Dijkstra`. Safe direction (never accept-where-Haskell-rejects),
-    /// and Dijkstra is unreleased, but this is NOT full Dijkstra PPU coverage
-    /// — a follow-up needs `dugite-primitives::ProtocolParamUpdate` fields for
-    /// 38/39 before this test's expectation should flip to `is_ok()`.
-    #[test]
-    fn pparam_update_keys_38_39_rejected_under_dijkstra_known_gap() {
-        for key in [38u64, 39] {
-            let mut data = vec![0xa1];
-            data.extend(cbor_uint(key));
-            data.extend(cbor_uint(1));
-            let mut r = Reader::new(&data);
-            let result = read_protocol_param_update(&mut r, Era::Dijkstra);
-            assert!(
-                matches!(result, Err(SerializationError::CborDecode(_))),
-                "key {key} is rejected under Era::Dijkstra today (no ProtocolParamUpdate \
-                 field yet) — if this now passes, dugite gained 38/39 support and this \
-                 test's expectation should flip, got {result:?}"
-            );
         }
     }
 
@@ -5921,32 +5914,6 @@ mod tests {
         assert!(
             read_protocol_param_update(&mut r34_dijkstra, Era::Dijkstra).is_ok(),
             "key 34 must decode under Era::Dijkstra"
-        );
-    }
-
-    /// Issue #1013 boundary: the highest key dugite currently supports under
-    /// Dijkstra (37 — see the 38/39 gap test above) decodes; the next key
-    /// (38) is rejected even under Dijkstra (known gap, not full coverage).
-    #[test]
-    fn pparam_update_boundary_key_37_38() {
-        let mut data37 = vec![0xa1];
-        data37.extend(cbor_uint(37));
-        data37.extend(cbor_rational(1, 1));
-        let mut r37 = Reader::new(&data37);
-        assert!(
-            read_protocol_param_update(&mut r37, Era::Dijkstra).is_ok(),
-            "key 37 (ref_script_cost_multiplier) is the highest dugite-supported \
-             Dijkstra key and must decode"
-        );
-
-        let mut data38 = vec![0xa1];
-        data38.extend(cbor_uint(38));
-        data38.extend(cbor_uint(1));
-        let mut r38 = Reader::new(&data38);
-        assert!(
-            read_protocol_param_update(&mut r38, Era::Dijkstra).is_err(),
-            "key 38 is rejected even under Era::Dijkstra today (known gap — see \
-             pparam_update_keys_38_39_rejected_under_dijkstra_known_gap)"
         );
     }
 

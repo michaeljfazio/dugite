@@ -312,6 +312,8 @@ fn apply(case: &Case) -> Result<(), String> {
     params.protocol_version_major = PV;
     let mut ledger = LedgerState::new(params.clone());
     ledger.epochs.protocol_params = params;
+    ledger.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     ledger.epoch_length = 100;
     for (input, output) in utxos {
         ledger.utxo.utxo_set.insert(input, output);

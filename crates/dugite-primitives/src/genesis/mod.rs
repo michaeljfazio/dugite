@@ -8,4 +8,4 @@
 pub mod dijkstra;
 pub mod ratio;
 
-pub use dijkstra::{DijkstraGenesis, PositiveInterval};
+pub use dijkstra::{DijkstraGenesis, DijkstraGenesisError};

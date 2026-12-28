@@ -2854,40 +2854,10 @@ impl Node {
             alonzo.apply_extra_config_cost_models(&mut protocol_params);
         }
 
-        // Load Dijkstra genesis if configured (issue #462 Phase 6 — parse only).
-        //
-        // The parsed values are not yet applied to `protocol_params`; pparams
-        // 34-37 (max_ref_script_size_per_block/_per_tx, ref_script_cost_stride,
-        // ref_script_cost_multiplier) are wired in a separate phase. We still
-        // perform full validation here so a malformed genesis is rejected at
-        // startup and a configured `DijkstraGenesisHash` is honoured.
-        //
-        // cardano-node reads it ONLY when `ExperimentalHardForksEnabled` is on.
-        // cardano-config 2.2.3.0 `File.hs` L354-359:
-        //   experimentalGenesisData <-
-        //     if experimentalEnabled
-        //       then readExperimentalGenesisOrThrow root experimentalRef
-        //       else pure Nothing
-        // and for the flat form cardano-node 11.2.3 `POM.hs` L361:
-        //   (if npcExperimentalHardForksEnabled hfp then Just <$> parseDijkstraProtocol v
-        //    else pure Nothing)
-        // With the flag off a named file "is passed over in silence: the file
-        // is not opened" (`File.hs` L349-352), so it is not opened here either.
-        if let Some((genesis, _)) = load_configured_dijkstra_genesis(&args.config, &config_dir)? {
-            // This info-log is the only consumer until pparams 34-37 wiring
-            // lands in a follow-up phase.
-            info!(
-                max_ref_script_size_per_block = genesis.max_ref_script_size_per_block,
-                max_ref_script_size_per_tx = genesis.max_ref_script_size_per_tx,
-                ref_script_cost_stride = genesis.ref_script_cost_stride,
-                ref_script_cost_multiplier = %format!(
-                    "{}/{}",
-                    genesis.ref_script_cost_multiplier.numerator(),
-                    genesis.ref_script_cost_multiplier.denominator(),
-                ),
-                "Dijkstra genesis loaded (parse-only — pparams 34-37 not yet wired)",
-            );
-        }
+        // The protocol parameters the Dijkstra era starts from. The ledger applies them when
+        // the chain enters it.
+        let dijkstra_genesis = load_configured_dijkstra_genesis(&args.config, &config_dir)?
+            .map(|(genesis, _)| Arc::new(genesis));
 
         info!(
             network = match network_magic {
@@ -2929,7 +2899,7 @@ impl Node {
         // Every genesis- and config-derived term the ledger keeps outside its snapshot, built
         // once and applied by `LedgerState::apply_genesis_config` on every path that produces
         // a running ledger: the Haskell import, the snapshot restore and the genesis start.
-        let genesis_config = Self::build_genesis_config(
+        let mut genesis_config = Self::build_genesis_config(
             shelley_genesis.as_ref(),
             shelley_genesis_hash,
             network_magic,
@@ -2938,6 +2908,7 @@ impl Node {
             conway_genesis_init,
             args.config.hard_fork_triggers(),
         )?;
+        genesis_config.dijkstra_genesis = dijkstra_genesis;
 
         // ── Haskell ledger snapshot import (from Mithril ancillary) ─��──────
         //
@@ -12670,6 +12641,8 @@ impl Node {
             network_magic,
             node_network: crate::genesis::ledger_network_id(shelley_genesis, network_magic),
             conway_genesis_init,
+            // Its caller adds it.
+            dijkstra_genesis: None,
             hard_fork_triggers,
         })
     }
@@ -13475,6 +13448,27 @@ impl Node {
                 if current.is_none() {
                     *current = Some(v3.clone());
                 }
+            }
+        }
+        // A chain that starts in Dijkstra has no block that brings its parameters either.
+        // As with PlutusV3, `extraConfig` is applied after the translation and wins.
+        // The ledger is in the era already, so its first block translates nothing.
+        if start_era >= dugite_primitives::era::Era::Dijkstra {
+            ledger.era = start_era;
+            match &genesis_config.dijkstra_genesis {
+                Some(genesis) => {
+                    genesis.upgrade(&mut ledger.epochs.prev_protocol_params);
+                    let current = &mut ledger.epochs.protocol_params;
+                    let extra = current.cost_models.plutus_v4.take();
+                    genesis.upgrade(current);
+                    if extra.is_some() {
+                        current.cost_models.plutus_v4 = extra;
+                    }
+                }
+                None => error!(
+                    "The chain starts in the Dijkstra era and there is no Dijkstra genesis: its \
+                     protocol parameters are unknown"
+                ),
             }
         }
         // Every genesis-derived term goes in through the one function (the same one a

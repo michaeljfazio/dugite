@@ -245,6 +245,8 @@ fn apply(era: Era, tx: Transaction) -> Result<LedgerState, String> {
     params.drep_deposit = Lovelace(DREP_DEPOSIT);
     let mut ledger = LedgerState::new(params.clone());
     ledger.epochs.protocol_params = params;
+    ledger.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     ledger.epoch_length = 100;
     for (input, output) in original_utxo() {
         ledger.utxo.utxo_set.insert(input, output);

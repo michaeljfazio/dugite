@@ -640,6 +640,7 @@ impl LedgerState {
             randomness_stabilisation_window: self.randomness_stabilisation_window,
             tx_index,
             conway_genesis: self.conway_genesis_init.as_ref(),
+            dijkstra_genesis: self.dijkstra_genesis.as_deref(),
             max_lovelace_supply: self.max_lovelace_supply,
         }
     }
@@ -910,6 +911,7 @@ impl LedgerState {
                 randomness_stabilisation_window: self.randomness_stabilisation_window,
                 tx_index: 0,
                 conway_genesis: self.conway_genesis_init.as_ref(),
+                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
             };
             transition_rules.on_era_transition(
@@ -985,6 +987,7 @@ impl LedgerState {
                     stability_window_3kf: self.stability_window_3kf,
                     randomness_stabilisation_window: self.randomness_stabilisation_window,
                     conway_genesis: self.conway_genesis_init.as_ref(),
+                    dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                     max_lovelace_supply: self.max_lovelace_supply,
                     tx_index: 0,
                 };
@@ -1508,6 +1511,7 @@ impl LedgerState {
                 randomness_stabilisation_window: self.randomness_stabilisation_window,
                 tx_index: 0,
                 conway_genesis: self.conway_genesis_init.as_ref(),
+                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
             };
             rules.validate_block_body(block, &body_ctx, &self.utxo)?;
@@ -1904,6 +1908,7 @@ impl LedgerState {
                 randomness_stabilisation_window: self.randomness_stabilisation_window,
                 tx_index: tx_idx as u64,
                 conway_genesis: self.conway_genesis_init.as_ref(),
+                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
             };
 
@@ -2084,6 +2089,7 @@ impl LedgerState {
                 randomness_stabilisation_window: self.randomness_stabilisation_window,
                 tx_index: 0,
                 conway_genesis: self.conway_genesis_init.as_ref(),
+                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
             };
             rules.evolve_nonce(&block.header, &nonce_ctx, &mut self.consensus);
