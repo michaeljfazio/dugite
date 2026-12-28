@@ -1233,6 +1233,8 @@ impl EraRules for ConwayRules {
         // era's code wholesale instead.
         let candidate = consensus.candidate_nonce;
         let prev_hash_nonce = consensus.last_epoch_block_nonce;
+        // `praosStatePreviousEpochNonce` (ouroboros-consensus 11.2.4 `Protocol/Praos.hs` L464-465).
+        consensus.previous_epoch_nonce = consensus.epoch_nonce;
         consensus.epoch_nonce = super::common::compute_epoch_boundary_nonce(
             super::common::EpochNonceMode::for_era(ctx.era),
             candidate,
@@ -2662,6 +2664,52 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             epoch_block_count: 0,
             opcert_counters: HashMap::new(),
+        }
+    }
+
+    /// The nonces across a boundary, by the rules a block goes through. The values are those of
+    /// cardano-node 12.0.1 on preview, after the last Conway block (slot 131759954) and after
+    /// the first block of the next epoch, whose tick gives these fields the values Conway's does
+    /// (ouroboros-consensus 11.2.4 `Protocol/Praos.hs` L458-468). TPraos has no previous nonce.
+    #[test]
+    fn a_boundary_of_a_praos_era_keeps_the_nonce_of_the_epoch_that_ends() {
+        use crate::eras::EraRulesImpl;
+        let nonce = |hex: &str| Hash32::from_hex(hex).unwrap();
+        let ended = nonce("879023a3adaea22ab9813ff008023c1be9323f33495654efe7044bc7b284a1a5");
+        let before_it = nonce("d4ef8379f52fd38aae0e82e545ccd444c939445829e963457e5420a2870f36c8");
+        let lab = nonce("74d9eda8cc0663f8f5d650d604ff8b83d981dc3ef5e5cafdd46b031ab3c9a792");
+        for (era, previous) in [
+            (Era::Shelley, before_it),
+            (Era::Alonzo, before_it),
+            (Era::Babbage, ended),
+            (Era::Conway, ended),
+        ] {
+            let params = ProtocolParameters::mainnet_defaults();
+            let mut ctx = make_conway_ctx(&params);
+            ctx.era = era;
+            let mut consensus = make_consensus_sub();
+            consensus.epoch_nonce = ended;
+            consensus.previous_epoch_nonce = before_it;
+            consensus.lab_nonce = lab;
+            consensus.candidate_nonce =
+                nonce("de5a6ea854c9df894e0f6d09e3497b5026d344d4e8ea8fda74033085fbbcd5c2");
+            consensus.last_epoch_block_nonce =
+                nonce("558efd79b47203a4b79303d778727eccc4cfacd08924da63bd034d31763cfb5f");
+            EraRulesImpl::for_era(era)
+                .process_epoch_transition(
+                    EpochNo(6),
+                    &ctx,
+                    &mut make_utxo_sub(vec![]),
+                    &mut make_cert_sub(),
+                    &mut make_gov_sub(),
+                    &mut make_epoch_sub(),
+                    &mut consensus,
+                )
+                .unwrap();
+            let next = nonce("9da2a75a1c331e27524cb576c9d2144bda7e5bfe51d2a445198a247145a478e1");
+            assert_eq!(consensus.epoch_nonce, next, "{era:?}");
+            assert_eq!(consensus.previous_epoch_nonce, previous, "{era:?}");
+            assert_eq!(consensus.last_epoch_block_nonce, lab, "{era:?}");
         }
     }
 
