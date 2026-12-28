@@ -1333,6 +1333,159 @@ fn pools_of_sub_transactions() {
     });
 }
 
+/// `operator`'s pool with the VRF key and the BLS key of `seed`, and the proof of `proof_of`'s.
+fn bls_pool(operator: u8, seed: u8, proof_of: u8) -> PoolParams {
+    let key = |seed: u8| dugite_crypto::leios::key_with_proof(&[seed; 32]);
+    PoolParams {
+        operator: key_hash(operator),
+        vrf_keyhash: Hash32::from_bytes([operator; 32]),
+        bls_key: Some(PoolBlsKey {
+            public_key: key(seed).0,
+            possession_proof: key(proof_of).1,
+        }),
+        ..pool()
+    }
+}
+
+/// `Dijkstra/Rules/Pool.hs` L230-335, which SUBPOOL runs too (`SubPool.hs` L83): a pool proves that
+/// it has its BLS key, and no other pool has it, at any level.
+#[test]
+fn bls_keys_of_pools_at_every_level() {
+    use dugite_ledger::state::RegisteredBlsKey;
+    const TAKEN: &str = "BlsKeyAlreadyRegistered";
+    const NO_PROOF: &str = "BlsKeyInvalidProofOfPossession";
+    let all: &[u8] = &[OPERATOR, OWNER];
+    let cheap = |w: &mut World| w.params().pool_deposit = Lovelace(5 * ADA);
+    let top = |w: &mut World, params: PoolParams| {
+        w.register(params);
+        w.signers.push(OWNER);
+    };
+    let key_of = |params: &PoolParams| params.bls_key.as_ref().unwrap().public_key.clone();
+    let hash =
+        |seed| dugite_crypto::leios::hash_public_key(&key_of(&bls_pool(OPERATOR, seed, seed)));
+    let known = |w: &World, seeds: &[u8]| {
+        let want: std::collections::HashSet<Hash32> = seeds.iter().map(|s| hash(*s)).collect();
+        let held: std::collections::HashSet<Hash32> =
+            w.ledger.certs.bls_key_hashes.iter().copied().collect();
+        assert_eq!(held, want);
+    };
+
+    // A new pool has its key at once, with the age of this epoch.
+    let in_sub = accepted("in a sub", |w| {
+        cheap(w);
+        w.sub(all, registers(bls_pool(OPERATOR, 1, 1)));
+    });
+    let at_top = accepted("at the top level", |w| {
+        cheap(w);
+        top(w, bls_pool(OPERATOR, 1, 1));
+    });
+    for w in [&in_sub, &at_top] {
+        let active = RegisteredBlsKey::Active {
+            public_key: key_of(&bls_pool(OPERATOR, 1, 1)),
+            registered_in: w.ledger.epoch,
+        };
+        let pool = &w.ledger.certs.pool_params[&key_hash(OPERATOR)];
+        assert_eq!(pool.bls_key, Some(active));
+        known(w, &[1]);
+    }
+    // The next parameters of a pool have it as the certificate has it.
+    let again = accepted("another key, then the first again", |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        w.sub(all, registers(bls_pool(OPERATOR, 2, 2)));
+        w.sub(all, registers(bls_pool(OPERATOR, 2, 2)));
+        top(w, bls_pool(OPERATOR, 1, 1));
+    });
+    let waits = &again.ledger.certs.future_pool_params[&key_hash(OPERATOR)];
+    let future = bls_pool(OPERATOR, 1, 1)
+        .bls_key
+        .map(RegisteredBlsKey::Future);
+    assert_eq!(waits.bls_key, future);
+    known(&again, &[1]);
+
+    let infinity = |size: usize| [&[0x40u8][..], &vec![0; size - 1]].concat();
+    let mut no_point = bls_pool(OPERATOR, 1, 1);
+    no_point.bls_key = Some(PoolBlsKey {
+        public_key: infinity(PoolBlsKey::PUBLIC_KEY_SIZE),
+        possession_proof: infinity(PoolBlsKey::POSSESSION_PROOF_SIZE),
+    });
+    for bad in [bls_pool(OPERATOR, 1, 2), no_point] {
+        refused_in_sub("no proof, in a sub", NO_PROOF, |w| {
+            cheap(w);
+            w.sub(all, registers(bad.clone()));
+        });
+        refused("no proof, at the top level", NO_PROOF, |w| {
+            cheap(w);
+            top(w, bad.clone());
+        });
+    }
+    // CERTS does not run for it.
+    let invalid = judge_new("no proof, phase-2-invalid", OK, |w| {
+        cheap(w);
+        w.sub(all, registers(bls_pool(OPERATOR, 1, 2)));
+        top(w, bls_pool(OPERATOR, 1, 2));
+        w.phase_2_invalid();
+    });
+    known(&invalid, &[]);
+
+    refused_in_sub("the key of another sub's pool", TAKEN, |w| {
+        cheap(w);
+        w.sub(all, registers(bls_pool(OPERATOR, 1, 1)));
+        w.sub(all, registers(bls_pool(PAYER, 1, 1)));
+    });
+    refused("the key of a sub's pool", TAKEN, |w| {
+        cheap(w);
+        w.sub(all, registers(bls_pool(OPERATOR, 1, 1)));
+        top(w, bls_pool(PAYER, 1, 1));
+    });
+    refused_in_sub("the key of a registered pool", TAKEN, |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        w.sub(all, registers(bls_pool(PAYER, 1, 1)));
+    });
+    refused("the key of a registered pool, at the top", TAKEN, |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        top(w, bls_pool(PAYER, 1, 1));
+    });
+    // The active key stays taken when the pool has registered another.
+    refused("the key a registered pool replaces", TAKEN, |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        w.sub(all, registers(bls_pool(OPERATOR, 2, 2)));
+        top(w, bls_pool(PAYER, 1, 1));
+    });
+    refused("a key that waits", TAKEN, |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        w.sub(all, registers(bls_pool(OPERATOR, 2, 2)));
+        top(w, bls_pool(PAYER, 2, 2));
+    });
+    let given_up = accepted("a key that a sub claimed and another gave up", |w| {
+        cheap(w);
+        w.registered_as(&bls_pool(OPERATOR, 1, 1));
+        w.sub(all, registers(bls_pool(OPERATOR, 2, 2)));
+        w.sub(all, registers(bls_pool(OPERATOR, 3, 3)));
+        top(w, bls_pool(PAYER, 2, 2));
+    });
+    known(&given_up, &[1, 2, 3]);
+
+    // The next transaction of the block finds what a sub-transaction claimed.
+    let world = || {
+        let mut w = World::new(Era::Dijkstra);
+        cheap(&mut w);
+        let funds = output(key_cred(PAYER), SUB_FUNDS);
+        w.ledger.utxo.utxo_set.insert(input_of(0), funds);
+        w
+    };
+    let first = |w: &mut World| w.sub(all, registers(bls_pool(OPERATOR, 1, 1)));
+    let other = |w: &mut World| top(w, bls_pool(PAYER, 2, 2));
+    let same = |w: &mut World| top(w, bls_pool(PAYER, 1, 1));
+    in_one_block(world(), &[&first, &other]).1.unwrap();
+    let error = in_one_block(world(), &[&first, &same]).1.unwrap_err();
+    assert!(error.contains(TAKEN), "{error}");
+}
+
 #[test]
 fn dreps_and_committee_of_sub_transactions() {
     let reg = || Certificate::RegDRep {

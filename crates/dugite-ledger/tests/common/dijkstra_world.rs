@@ -3,7 +3,10 @@
 #![allow(dead_code)]
 
 use dugite_crypto::keys::PaymentSigningKey;
-use dugite_ledger::state::{BlockValidationMode, LedgerError, LedgerState, PoolRegistration};
+use dugite_crypto::leios::hash_public_key;
+use dugite_ledger::state::{
+    BlockValidationMode, LedgerError, LedgerState, PoolRegistration, RegisteredBlsKey,
+};
 use dugite_ledger::validation::validate_transaction_with_context;
 use dugite_primitives::address::{Address, EnterpriseAddress, PointerAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
@@ -12,7 +15,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, blake2b_224_tagged, Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 use dugite_primitives::transaction::*;
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use dugite_uplc::term::{Constant, Term};
@@ -344,10 +347,22 @@ impl World {
 
     /// OPERATOR's pool is registered with [`pool`]'s parameters.
     pub fn registered_pool(&mut self) {
-        let registered = registration(&pool());
+        self.registered_as(&pool());
+    }
+
+    /// The pool of `params` is registered, since epoch 0.
+    pub fn registered_as(&mut self, params: &PoolParams) {
+        let mut registered = registration(params);
         let certs = &mut self.ledger.certs;
         certs.vrf_key_hashes.insert(registered.vrf_keyhash, 1);
-        Arc::make_mut(&mut certs.pool_params).insert(key_hash(OPERATOR), registered);
+        if let Some(PoolBlsKey { public_key, .. }) = params.bls_key.clone() {
+            certs.bls_key_hashes.insert(hash_public_key(&public_key));
+            registered.bls_key = Some(RegisteredBlsKey::Active {
+                public_key,
+                registered_in: EpochNo(0),
+            });
+        }
+        Arc::make_mut(&mut certs.pool_params).insert(params.operator, registered);
     }
 
     pub fn pending(&mut self, waiting: PoolParams) {
