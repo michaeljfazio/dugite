@@ -921,15 +921,17 @@ impl TxInfoV3 {
 
 impl ScriptContextV3 {
     pub fn to_data(&self) -> Data {
-        data_constr(
-            0,
-            vec![
-                self.tx_info.to_data(),
-                self.redeemer.clone(),
-                self.script_info.to_data(),
-            ],
+        script_context_v3(
+            self.tx_info.to_data(),
+            self.redeemer.clone(),
+            &self.script_info,
         )
     }
+}
+
+/// The V3 context around the `Data` of its `TxInfo`.
+pub(crate) fn script_context_v3(tx_info: Data, redeemer: Data, script_info: &ScriptInfo) -> Data {
+    data_constr(0, vec![tx_info, redeemer, script_info.to_data()])
 }
 
 impl TxInfoV1 {
@@ -988,14 +990,13 @@ impl TxInfoV1 {
 
 impl ScriptContextV1 {
     pub fn to_data(&self, conway_or_later: bool) -> Data {
-        data_constr(
-            0,
-            vec![
-                self.tx_info.to_data(conway_or_later),
-                self.purpose.to_data(),
-            ],
-        )
+        script_context_v1(self.tx_info.to_data(conway_or_later), &self.purpose)
     }
+}
+
+/// The V1 context around the `Data` of its `TxInfo`.
+pub(crate) fn script_context_v1(tx_info: Data, purpose: &ScriptPurpose) -> Data {
+    data_constr(0, vec![tx_info, purpose.to_data()])
 }
 
 impl TxInfoV2 {
@@ -1063,14 +1064,13 @@ impl TxInfoV2 {
 
 impl ScriptContextV2 {
     pub fn to_data(&self, conway_or_later: bool) -> Data {
-        data_constr(
-            0,
-            vec![
-                self.tx_info.to_data(conway_or_later),
-                self.purpose.to_data(),
-            ],
-        )
+        script_context_v2(self.tx_info.to_data(conway_or_later), &self.purpose)
     }
+}
+
+/// The V2 context around the `Data` of its `TxInfo`.
+pub(crate) fn script_context_v2(tx_info: Data, purpose: &ScriptPurpose) -> Data {
+    data_constr(0, vec![tx_info, purpose.to_data()])
 }
 
 #[cfg(test)]

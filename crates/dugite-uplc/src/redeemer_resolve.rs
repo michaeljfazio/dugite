@@ -22,6 +22,9 @@
 //! `ScriptContext` construction (UPLC-9 part 4b) takes that struct
 //! and produces the actual `Data` value passed to the CEK machine.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
 use crate::phase_two::PhaseTwoError;
 use crate::script_context::ScriptPurpose;
 use crate::tx_info_populate::{script_ref_hash, sort_inputs};
@@ -74,8 +77,11 @@ pub enum ScriptLanguage {
 
 /// Everything a [`crate::phase_two::eval_phase_two_raw`] needs to know
 /// about a single redeemer before invoking the CEK machine on it.
+///
+/// It refers to the transaction and the resolved outputs: many redeemers can
+/// share one script or datum.
 #[derive(Debug, Clone)]
-pub struct ResolvedRedeemer {
+pub struct ResolvedRedeemer<'a> {
     /// The redeemer's tag (Spend / Mint / Cert / Reward / Vote / Propose).
     pub tag: RedeemerTag,
     /// Index into the relevant tx-body list.
@@ -90,7 +96,7 @@ pub struct ResolvedRedeemer {
     /// scripts; see `crate::eval_redeemer::decode_script_bytes`'s doc
     /// comment). There is no source-dependent decode distinction to
     /// track here.
-    pub script_bytes: Vec<u8>,
+    pub script_bytes: &'a [u8],
     /// Plutus language version the script targets.
     pub language: ScriptLanguage,
     /// The Plutus `ScriptPurpose` value the script context exposes.
@@ -101,10 +107,10 @@ pub struct ResolvedRedeemer {
     /// `ScriptInfo::Spending { datum: Option<Data> }`, so this field
     /// stays `None` for them; the per-redeemer ScriptContext builder
     /// (UPLC-9 part 4b) handles V3 inline-datum lookup separately.
-    pub datum: Option<PrimPlutusData>,
+    pub datum: Option<&'a PrimPlutusData>,
     /// The redeemer's declared `ExUnits` budget. Per-redeemer
     /// budget enforcement happens at eval time.
-    pub redeemer_data: PrimPlutusData,
+    pub redeemer_data: &'a PrimPlutusData,
     /// (cpu, mem) declared per the redeemer wire entry.
     pub declared_ex_units: (u64, u64),
 }
@@ -113,35 +119,52 @@ pub struct ResolvedRedeemer {
 /// resolved-UTxO map and the witness set scripts/datums. Returns one
 /// [`ResolvedRedeemer`] per witness-set redeemer in the order they
 /// appear.
-pub fn resolve_redeemers(
-    tx: &Transaction,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+pub fn resolve_redeemers<'a>(
+    tx: &'a Transaction,
+    resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)],
     major_pv: u32,
-) -> Result<Vec<ResolvedRedeemer>, PhaseTwoError> {
-    let mut out = Vec::with_capacity(tx.witness_set.redeemers.len());
-    for r in &tx.witness_set.redeemers {
-        out.push(resolve_redeemer(tx, resolved, r, major_pv)?);
+) -> Result<Vec<ResolvedRedeemer<'a>>, PhaseTwoError> {
+    let redeemers = &tx.witness_set.redeemers;
+    if redeemers.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let found = Lookup::new(tx, resolved);
+    redeemers
+        .iter()
+        .map(|r| resolve_redeemer(&found, r, major_pv))
+        .collect()
+}
+
+/// What redeemers are resolved against, by key. Built once per transaction:
+/// the scripts and datums, which it hashes, can be large and the redeemers
+/// many.
+struct Lookup<'a> {
+    tx: &'a Transaction,
+    /// The spent inputs in the order of the ledger's set.
+    inputs: Vec<PrimTxIn>,
+    outputs: HashMap<([u8; 32], u32), &'a PrimTxOut>,
+    /// `None` is a native script.
+    scripts: HashMap<[u8; 28], Option<(&'a [u8], ScriptLanguage)>>,
+    /// The witness datums; made when the first datum hash is looked up.
+    datums: OnceCell<HashMap<[u8; 32], &'a PrimPlutusData>>,
 }
 
 /// Resolve a single redeemer entry.
-pub fn resolve_redeemer(
-    tx: &Transaction,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-    r: &Redeemer,
+fn resolve_redeemer<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
     major_pv: u32,
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
     match r.tag {
-        RedeemerTag::Spend => resolve_spend(tx, resolved, r),
-        RedeemerTag::Mint => resolve_mint(tx, r, resolved),
-        RedeemerTag::Cert => resolve_cert(tx, r, resolved, major_pv),
-        RedeemerTag::Reward => resolve_reward(tx, r, resolved),
-        RedeemerTag::Vote => resolve_vote(tx, r, resolved),
-        RedeemerTag::Propose => resolve_propose(tx, r, resolved),
+        RedeemerTag::Spend => resolve_spend(found, r),
+        RedeemerTag::Mint => resolve_mint(found, r),
+        RedeemerTag::Cert => resolve_cert(found, r, major_pv),
+        RedeemerTag::Reward => resolve_reward(found, r),
+        RedeemerTag::Vote => resolve_vote(found, r),
+        RedeemerTag::Propose => resolve_propose(found, r),
         // Dijkstra `DijkstraGuarding` — credential-based guard
         // satisfied by a Plutus script.
-        RedeemerTag::Guarding => resolve_guarding(tx, r, resolved),
+        RedeemerTag::Guarding => resolve_guarding(found, r),
     }
 }
 
@@ -149,11 +172,10 @@ pub fn resolve_redeemer(
 // Per-purpose resolvers
 // ────────────────────────────────────────────────────────────────────
 
-fn resolve_spend(
-    tx: &Transaction,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-    r: &Redeemer,
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_spend<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
     let idx = r.index as usize;
     // cardano-ledger's `alonzoRedeemerPointer` / `conwayRedeemerPointer`
     // resolve a `Spending` redeemer index into `Set.elemAt idx (txBody ^.
@@ -164,17 +186,15 @@ fn resolve_spend(
     // wrong input when the on-chain encoding order differs from the sorted
     // order — the confirmed Alonzo mainnet divergence (tx
     // 4a3b78c246f30425754966396d10ffcba0b9cc8b97c6d3f9f54d8c6d30154422).
-    let sorted_inputs = sort_inputs(&tx.body.inputs);
-    let input = sorted_inputs.get(idx).ok_or_else(|| {
+    let input = found.inputs.get(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(
             "spend redeemer references inputs[{idx}] but tx has {n} inputs",
-            n = tx.body.inputs.len()
+            n = found.tx.body.inputs.len()
         ))
     })?;
-    // Find the resolved output for this input.
-    let (_, resolved_out, _) = resolved
-        .iter()
-        .find(|(i, _, _)| i.transaction_id == input.transaction_id && i.index == input.index)
+    let resolved_out = *found
+        .outputs
+        .get(&(input.transaction_id.0, input.index))
         .ok_or_else(|| {
             PhaseTwoError::UtxoDecode(format!(
                 "spend redeemer #{idx}: input not in resolved utxo map"
@@ -186,14 +206,14 @@ fn resolve_spend(
             "spend redeemer #{idx}: spent output's address is not script-locked"
         ))
     })?;
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     // Datum lookup for V1/V2 only. V3/V4 inline the datum into
     // `ScriptInfo::Spending` instead (resolved later by
-    // `resolve_spend_datum_v3` — V4 shares the V3 ScriptContext builder,
+    // `crate::eval_redeemer::spending_datum` — V4 shares the V3 ScriptContext builder,
     // see `ScriptLanguage`'s doc comment).
     let datum = match language {
         ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
-            Some(resolve_spend_datum(tx, resolved_out, &script_hash)?)
+            Some(resolve_spend_datum(found, resolved_out, &script_hash)?)
         }
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => None,
     };
@@ -209,16 +229,16 @@ fn resolve_spend(
         language,
         purpose,
         datum,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
 
-fn resolve_mint(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_mint<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     let idx = r.index as usize;
     // The mint map is ordered by `BTreeMap` iteration (lex by policy id).
     // The redeemer's index corresponds to the i-th policy in that order.
@@ -234,7 +254,7 @@ fn resolve_mint(
             ))
         })?
         .0;
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &policy_id)?;
+    let (script_bytes, language) = found.script(&policy_id)?;
     Ok(ResolvedRedeemer {
         tag: r.tag.clone(),
         index: r.index,
@@ -243,17 +263,17 @@ fn resolve_mint(
         language,
         purpose: ScriptPurpose::Minting(policy_id),
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
 
-fn resolve_cert(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+fn resolve_cert<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
     major_pv: u32,
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     // The pointer is a plain list position in every era, as in Haskell's
     // `redeemerPointerInverse`. Before PV9 a repeated certificate is needed
     // under its FIRST occurrence's index (`addUniqueTxCertPurpose`), which is
@@ -272,7 +292,7 @@ fn resolve_cert(
             "cert redeemer #{idx}: cert does not carry a script credential"
         ))
     })?;
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     // The `Certifying` purpose carries the cert as Data. The SCHEMA is
     // version-specific: V1/V2 use the `DCert` shape (StakingHash-wrapped, no
     // index in the purpose); V3 uses the Conway `TxCert` shape (index kept).
@@ -297,16 +317,16 @@ fn resolve_cert(
         language,
         purpose,
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
 
-fn resolve_reward(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_reward<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     let idx = r.index as usize;
     // The Reward redeemer index addresses the LEDGER `Map RewardAccount Coin`
     // `Set.elemAt`/`redeemerPointerInverse` order, NOT the dugite blob
@@ -331,7 +351,7 @@ fn resolve_reward(
             )));
         }
     };
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     let purpose = ScriptPurpose::Rewarding(crate::script_context::Credential::Script(script_hash));
     Ok(ResolvedRedeemer {
         tag: r.tag.clone(),
@@ -341,7 +361,7 @@ fn resolve_reward(
         language,
         purpose,
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
@@ -357,11 +377,11 @@ fn resolve_reward(
 /// the sorted `VotingProcedures` map via `redeemerPointerInverse`.
 /// `transPlutusPurposeV3` → `VotingPurpose (AsIxItem _ voter) → PV3.Voting (transVoter voter)`.
 /// Conway TxInfo.hs `transVoter`: CommitteeVoter=0, DRepVoter=1, StakePoolVoter=2.
-fn resolve_vote(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_vote<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     let idx = r.index as usize;
     // `voting_procedures` is `BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>>`.
     // The `ConwayVoting` redeemer index addresses the LEDGER `Map Voter`
@@ -386,7 +406,7 @@ fn resolve_vote(
              are key-only; only DRep and CommitteeVoter with Script credential can run Plutus)"
         ))
     })?;
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     let purpose = ScriptPurpose::Voting(crate::populate_gov::voter_to_plutus(voter));
     Ok(ResolvedRedeemer {
         tag: r.tag.clone(),
@@ -396,7 +416,7 @@ fn resolve_vote(
         language,
         purpose,
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
@@ -412,11 +432,11 @@ fn resolve_vote(
 ///   PV3.Proposing (toInteger ix) (transProposal proxy proposal)`.
 /// The `ScriptPurpose::Proposing(idx, ProposalProcedure)` shape carries the
 /// proposal index and the proposal's Data encoding as a `PlProposalProcedure`.
-fn resolve_propose(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_propose<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     let idx = r.index as usize;
     let proposal = tx.body.proposal_procedures.get(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(
@@ -434,7 +454,7 @@ fn resolve_propose(
              (only ParameterChange and TreasuryWithdrawals can have a mandatory Plutus script)"
         ))
     })?;
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     let pl_proposal = crate::populate_gov::proposal_to_plutus(proposal)?;
     let purpose = ScriptPurpose::Proposing(idx as u64, pl_proposal);
     Ok(ResolvedRedeemer {
@@ -445,7 +465,7 @@ fn resolve_propose(
         language,
         purpose,
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
@@ -458,11 +478,11 @@ fn resolve_propose(
 /// invoke a script. Per
 /// `Cardano.Ledger.Dijkstra.Scripts.DijkstraGuarding` (`Sum 6`) and the
 /// V3/V4 script-context emission in `populate_v3`. Issue #475 Phase 3.5.
-fn resolve_guarding(
-    tx: &Transaction,
-    r: &Redeemer,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ResolvedRedeemer, PhaseTwoError> {
+fn resolve_guarding<'a>(
+    found: &Lookup<'a>,
+    r: &'a Redeemer,
+) -> Result<ResolvedRedeemer<'a>, PhaseTwoError> {
+    let tx = found.tx;
     let idx = r.index as usize;
     let cred = tx.body.guards.get(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(
@@ -479,7 +499,7 @@ fn resolve_guarding(
             )));
         }
     };
-    let (script_bytes, language) = find_script_bytes(tx, resolved, &script_hash)?;
+    let (script_bytes, language) = found.script(&script_hash)?;
     Ok(ResolvedRedeemer {
         tag: r.tag.clone(),
         index: r.index,
@@ -488,7 +508,7 @@ fn resolve_guarding(
         language,
         purpose: ScriptPurpose::Guarding(script_hash),
         datum: None,
-        redeemer_data: r.data.clone(),
+        redeemer_data: &r.data,
         declared_ex_units: (r.ex_units.mem, r.ex_units.steps),
     })
 }
@@ -579,16 +599,16 @@ fn proposal_script_hash(p: &dugite_primitives::transaction::ProposalProcedure) -
     }
 }
 
-/// Find the script bytes for `script_hash` by checking, in order:
+/// The script bytes by script hash. Of two sources of one script the first in
+/// this order counts:
 ///
-/// 1. `tx.witness_set.plutus_v1_scripts` (hash each, match)
+/// 1. `tx.witness_set.plutus_v1_scripts`
 /// 2. `tx.witness_set.plutus_v2_scripts`
 /// 3. `tx.witness_set.plutus_v3_scripts`
 /// 4. Each `resolved` UTxO's `script_ref` (V1/V2/V3/V4 Plutus scripts).
 ///
-/// Returns the raw script bytes + the language version. Native
-/// scripts surface a typed `Internal` error — phase-2 only runs
-/// Plutus.
+/// With the bytes goes the language version. A native script has neither: a
+/// redeemer for one is an `Internal` error, because phase-2 only runs Plutus.
 ///
 /// ## No witness-set step for PlutusV4 — deliberate, oracle-verified
 ///
@@ -619,20 +639,13 @@ fn proposal_script_hash(p: &dugite_primitives::transaction::ProposalProcedure) -
 /// respectively). See `ScriptLanguage`'s doc comment for the full research
 /// trail; re-check `plutus#7342` / the Dijkstra `TxWits.hs` before ever
 /// adding a witness-set arm here.
-fn find_script_bytes(
-    tx: &Transaction,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-    script_hash: &[u8; 28],
-) -> Result<(Vec<u8>, ScriptLanguage), PhaseTwoError> {
+fn find_script_bytes<'a>(
+    tx: &'a Transaction,
+    resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)],
+) -> HashMap<[u8; 28], Option<(&'a [u8], ScriptLanguage)>> {
     use dugite_primitives::hash::blake2b_224;
 
-    fn hash_with_tag(tag: u8, bytes: &[u8]) -> [u8; 28] {
-        let mut buf = Vec::with_capacity(1 + bytes.len());
-        buf.push(tag);
-        buf.extend_from_slice(bytes);
-        blake2b_224(&buf).0
-    }
-
+    let mut scripts = HashMap::new();
     // 1-3. Witness-set Plutus scripts, by language.
     for (lang_tag, list, language) in [
         (
@@ -652,88 +665,119 @@ fn find_script_bytes(
         ),
     ] {
         for raw in list {
-            if &hash_with_tag(lang_tag, raw) == script_hash {
-                return Ok((raw.clone(), language));
-            }
+            let mut buf = Vec::with_capacity(1 + raw.len());
+            buf.push(lang_tag);
+            buf.extend_from_slice(raw);
+            scripts
+                .entry(blake2b_224(&buf).0)
+                .or_insert(Some((raw.as_slice(), language)));
         }
     }
     // 4. Reference scripts on the resolved UTxOs.
     for (_, out, _) in resolved {
         if let Some(sref) = &out.script_ref {
-            if &script_ref_hash(sref) == script_hash {
-                match sref {
-                    PrimScriptRef::PlutusV1(b) => return Ok((b.clone(), ScriptLanguage::PlutusV1)),
-                    PrimScriptRef::PlutusV2(b) => return Ok((b.clone(), ScriptLanguage::PlutusV2)),
-                    PrimScriptRef::PlutusV3(b) => return Ok((b.clone(), ScriptLanguage::PlutusV3)),
-                    // PlutusV4 (Dijkstra) reference script — the one
-                    // currently-real on-chain V4 surface (see this
-                    // function's doc comment). Evaluated via the same
-                    // pipeline as V3 (see `ScriptLanguage`'s doc comment).
-                    PrimScriptRef::PlutusV4(b) => return Ok((b.clone(), ScriptLanguage::PlutusV4)),
-                    PrimScriptRef::NativeScript { .. } => {
-                        return Err(PhaseTwoError::Internal(format!(
-                            "find_script_bytes: script {h} resolves to a native script — \
-                             phase-2 only evaluates Plutus",
-                            h = hex::encode(script_hash)
-                        )));
-                    }
-                }
-            }
+            let script = match sref {
+                PrimScriptRef::PlutusV1(b) => Some((b.as_slice(), ScriptLanguage::PlutusV1)),
+                PrimScriptRef::PlutusV2(b) => Some((b.as_slice(), ScriptLanguage::PlutusV2)),
+                PrimScriptRef::PlutusV3(b) => Some((b.as_slice(), ScriptLanguage::PlutusV3)),
+                // PlutusV4 (Dijkstra) reference script — the one
+                // currently-real on-chain V4 surface (see this
+                // function's doc comment). Evaluated via the same
+                // pipeline as V3 (see `ScriptLanguage`'s doc comment).
+                PrimScriptRef::PlutusV4(b) => Some((b.as_slice(), ScriptLanguage::PlutusV4)),
+                PrimScriptRef::NativeScript { .. } => None,
+            };
+            scripts.entry(script_ref_hash(sref)).or_insert(script);
         }
     }
-    Err(PhaseTwoError::MissingScript(hex::encode(script_hash)))
+    scripts
+}
+
+impl<'a> Lookup<'a> {
+    fn new(tx: &'a Transaction, resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)]) -> Self {
+        let mut outputs = HashMap::with_capacity(resolved.len());
+        for (input, out, _) in resolved {
+            outputs
+                .entry((input.transaction_id.0, input.index))
+                .or_insert(out);
+        }
+        Lookup {
+            tx,
+            inputs: sort_inputs(&tx.body.inputs),
+            outputs,
+            scripts: find_script_bytes(tx, resolved),
+            datums: OnceCell::new(),
+        }
+    }
+
+    fn script(&self, hash: &[u8; 28]) -> Result<(&'a [u8], ScriptLanguage), PhaseTwoError> {
+        match self.scripts.get(hash) {
+            Some(Some(found)) => Ok(*found),
+            Some(None) => Err(PhaseTwoError::Internal(format!(
+                "script {h} resolves to a native script — phase-2 only evaluates Plutus",
+                h = hex::encode(hash)
+            ))),
+            None => Err(PhaseTwoError::MissingScript(hex::encode(hash))),
+        }
+    }
+
+    /// The witness datum with this hash.
+    ///
+    /// A datum hash is `blake2b_256` over the witness datum's ORIGINAL CBOR
+    /// bytes (Haskell hashes the memoised raw bytes). Many on-chain datums are
+    /// encoded non-canonically (e.g. the general `Constr` tag-102 form for
+    /// small indices) and do NOT round-trip through a re-encode, so the
+    /// preserved per-element raw spans are what is hashed (as in the phase-1
+    /// datum-witness check), and a canonical re-encode only when there are no
+    /// raw bytes (datums the node constructs itself).
+    fn datum(&self, hash: &[u8; 32]) -> Result<Option<&'a PrimPlutusData>, PhaseTwoError> {
+        use dugite_primitives::hash::blake2b_256;
+        if let Some(datums) = self.datums.get() {
+            return Ok(datums.get(hash).copied());
+        }
+        let witnesses = &self.tx.witness_set;
+        let spans = witnesses
+            .raw_plutus_data_cbor
+            .as_deref()
+            .and_then(dugite_serialization::plutus_data_element_spans)
+            .filter(|s| s.len() == witnesses.plutus_data.len());
+        let mut datums = HashMap::with_capacity(witnesses.plutus_data.len());
+        for (i, d) in witnesses.plutus_data.iter().enumerate() {
+            let hash = match &spans {
+                Some(spans) => blake2b_256(&spans[i]).0,
+                None => {
+                    let cbor = crate::tx_info_populate::plutus_data_to_data(d)
+                        .to_cbor()
+                        .map_err(|e| {
+                            PhaseTwoError::Internal(format!("witness datum: to_cbor: {e}"))
+                        })?;
+                    blake2b_256(&cbor).0
+                }
+            };
+            datums.entry(hash).or_insert(d);
+        }
+        Ok(self.datums.get_or_init(|| datums).get(hash).copied())
+    }
 }
 
 /// Resolve the datum for a V1/V2 spending redeemer. Two cases:
 ///
 /// 1. The spent output has an inline datum (Babbage+): use it directly.
-/// 2. The spent output has a datum hash: look up the matching `PlutusData`
-///    in `tx.witness_set.plutus_data` and verify the hash matches.
-fn resolve_spend_datum(
-    tx: &Transaction,
-    spent_output: &PrimTxOut,
+/// 2. The spent output has a datum hash: the witness datum with that hash.
+fn resolve_spend_datum<'a>(
+    found: &Lookup<'a>,
+    spent_output: &'a PrimTxOut,
     script_hash: &[u8; 28],
-) -> Result<PrimPlutusData, PhaseTwoError> {
-    use dugite_primitives::hash::blake2b_256;
+) -> Result<&'a PrimPlutusData, PhaseTwoError> {
     use dugite_primitives::transaction::OutputDatum as PrimOutputDatum;
     match &spent_output.datum {
-        PrimOutputDatum::InlineDatum { data, .. } => Ok(data.clone()),
+        PrimOutputDatum::InlineDatum { data, .. } => Ok(data),
         PrimOutputDatum::DatumHash(h) => {
-            // A datum hash is `blake2b_256` over the witness datum's ORIGINAL
-            // CBOR bytes (Haskell hashes the memoised raw bytes). Many on-chain
-            // datums are encoded non-canonically (e.g. the general `Constr`
-            // tag-102 form for small indices) and do NOT round-trip through a
-            // re-encode, so re-encoding each witness datum and hashing it fails
-            // to match — the "datum not found" phase-2 divergence. Match against
-            // the preserved per-element raw spans first (same fix as the phase-1
-            // datum-witness check); fall back to a canonical re-encode only when
-            // no raw bytes exist (datums the node constructs itself).
-            let spans = tx
-                .witness_set
-                .raw_plutus_data_cbor
-                .as_deref()
-                .and_then(dugite_serialization::plutus_data_element_spans)
-                .filter(|s| s.len() == tx.witness_set.plutus_data.len());
-            if let Some(spans) = spans {
-                for (i, raw) in spans.iter().enumerate() {
-                    if blake2b_256(raw).0 == h.0 {
-                        return Ok(tx.witness_set.plutus_data[i].clone());
-                    }
-                }
-            } else {
-                for d in &tx.witness_set.plutus_data {
-                    let translated = crate::tx_info_populate::plutus_data_to_data(d);
-                    let cbor = translated.to_cbor().map_err(|e| {
-                        PhaseTwoError::Internal(format!("resolve_spend_datum: to_cbor: {e}"))
-                    })?;
-                    if blake2b_256(&cbor).0 == h.0 {
-                        return Ok(d.clone());
-                    }
-                }
-            }
-            Err(PhaseTwoError::MissingDatum {
-                hash: hex::encode(h.0),
-            })
+            found
+                .datum(&h.0)?
+                .ok_or_else(|| PhaseTwoError::MissingDatum {
+                    hash: hex::encode(h.0),
+                })
         }
         PrimOutputDatum::None => Err(PhaseTwoError::MissingDatum {
             hash: format!(
@@ -741,80 +785,6 @@ fn resolve_spend_datum(
                 hex::encode(script_hash)
             ),
         }),
-    }
-}
-
-/// Resolve the V3 spending datum for a spent output, returning `None`
-/// when the output carries no datum (a **valid** state for a V3
-/// spending script — unlike V1/V2 where a missing datum is a hard
-/// `MissingDatum` error).
-///
-/// Mirrors `Cardano.Ledger.Babbage.UTxO.getBabbageSpendingDatum`:
-///
-/// ```haskell
-/// getBabbageSpendingDatum (UTxO utxo) tx sp = do
-///   AsItem txIn <- toSpendingPurpose sp
-///   txOut <- Map.lookup txIn utxo
-///   let txOutDataFromWits = do
-///         dataHash <- strictMaybeToMaybe (txOut ^. dataHashTxOutL)
-///         Map.lookup dataHash (tx ^. witsTxL . datsTxWitsL . unTxDatsL)
-///   strictMaybeToMaybe (txOut ^. dataTxOutL) <|> txOutDataFromWits
-/// ```
-///
-/// I.e. **inline datum first** (`dataTxOutL`), then the datum-hash
-/// witness-set fallback (`dataHashTxOutL` then `Map.lookup`), then
-/// `Nothing`. The Conway `toPlutusV3Args` lifts the result via
-/// `transDatum = PV2.Datum . dataToBuiltinData . getPlutusData`, which
-/// is the **canonical structural** `Data` (the ledger `MemoBytes` are
-/// stripped by `getPlutusData` before the CEK ever sees the value) —
-/// so the caller translates with `plutus_data_to_data`, NOT verbatim
-/// wire bytes.
-pub fn resolve_spend_datum_v3(
-    tx: &Transaction,
-    spent_output: &PrimTxOut,
-) -> Result<Option<PrimPlutusData>, PhaseTwoError> {
-    use dugite_primitives::hash::blake2b_256;
-    use dugite_primitives::transaction::OutputDatum as PrimOutputDatum;
-    match &spent_output.datum {
-        // Inline datum: `strictMaybeToMaybe (txOut ^. dataTxOutL)`.
-        PrimOutputDatum::InlineDatum { data, .. } => Ok(Some(data.clone())),
-        // Datum hash: `dataHash <- …; Map.lookup dataHash (… datsTxWitsL)`.
-        // The hash is over the witness datum's ORIGINAL CBOR bytes
-        // (`hashData`/`hashAnnotated` over the ledger MemoBytes), so match
-        // against the preserved per-element raw spans first; fall back to a
-        // canonical re-encode only when no raw bytes exist.
-        PrimOutputDatum::DatumHash(h) => {
-            let spans = tx
-                .witness_set
-                .raw_plutus_data_cbor
-                .as_deref()
-                .and_then(dugite_serialization::plutus_data_element_spans)
-                .filter(|s| s.len() == tx.witness_set.plutus_data.len());
-            if let Some(spans) = spans {
-                for (i, raw) in spans.iter().enumerate() {
-                    if blake2b_256(raw).0 == h.0 {
-                        return Ok(Some(tx.witness_set.plutus_data[i].clone()));
-                    }
-                }
-            } else {
-                for d in &tx.witness_set.plutus_data {
-                    let translated = crate::tx_info_populate::plutus_data_to_data(d);
-                    let cbor = translated.to_cbor().map_err(|e| {
-                        PhaseTwoError::Internal(format!("resolve_spend_datum_v3: to_cbor: {e}"))
-                    })?;
-                    if blake2b_256(&cbor).0 == h.0 {
-                        return Ok(Some(d.clone()));
-                    }
-                }
-            }
-            // Datum hash present but no matching witness datum. `Map.lookup`
-            // returns `Nothing`; the `<|>` then also fails the inline branch
-            // (already absent), so the whole expression is `Nothing`.
-            Ok(None)
-        }
-        // No datum at all: both branches of the `<|>` are `Nothing`. For V3
-        // this is a VALID `Nothing`, not a hard error.
-        PrimOutputDatum::None => Ok(None),
     }
 }
 
@@ -971,9 +941,9 @@ mod tests {
         raw_array.extend_from_slice(&original);
         ws.raw_plutus_data_cbor = Some(raw_array);
         let tx = build_tx(minimal_body(), ws);
-        let resolved =
-            resolve_spend_datum(&tx, &out, &[0xAA; 28]).expect("datum must resolve via raw spans");
-        assert_eq!(resolved, datum);
+        let resolved = resolve_spend_datum(&Lookup::new(&tx, &[]), &out, &[0xAA; 28])
+            .expect("datum must resolve via raw spans");
+        assert_eq!(*resolved, datum);
 
         // Without raw bytes → the canonical re-encode (tag-121) cannot match.
         let mut ws2 = empty_witness();
@@ -981,7 +951,7 @@ mod tests {
         ws2.raw_plutus_data_cbor = None;
         let tx2 = build_tx(minimal_body(), ws2);
         assert!(
-            resolve_spend_datum(&tx2, &out, &[0xAA; 28]).is_err(),
+            resolve_spend_datum(&Lookup::new(&tx2, &[]), &out, &[0xAA; 28]).is_err(),
             "re-encode fallback must not match a non-canonically-encoded datum hash"
         );
     }
@@ -1015,21 +985,38 @@ mod tests {
             data: datum.clone(),
             raw_cbor: Some(verbatim.clone()),
         };
-        let tx = build_tx(minimal_body(), empty_witness());
+        // The datum a V3 context gives a script that spends `out`.
+        let spending_datum = |out: &TransactionOutput| {
+            let input = TransactionInput {
+                transaction_id: Hash([0x77; 32]),
+                index: 3,
+            };
+            let mut body = minimal_body();
+            body.inputs = vec![input.clone()];
+            let tx = build_tx(body, empty_witness());
+            let resolved = [(input, out.clone(), vec![])];
+            let slots = crate::phase_two::SlotConfig {
+                network_start_unix_seconds: 0,
+                slot_zero_offset: 0,
+                slot_length_ms: 1000,
+                safe_zone_horizon_slot: None,
+            };
+            let info = crate::populate_v3::populate_tx_info_v3(&tx, &resolved, &slots, 10).unwrap();
+            let out_ref = info.inputs[0].out_ref.clone();
+            crate::eval_redeemer::spending_datum(&info.inputs, &info.datums, &out_ref)
+        };
 
         // (1) Inline datum → Some(datum).
-        let resolved = resolve_spend_datum_v3(&tx, &out).expect("inline datum resolves");
+        let translated = crate::tx_info_populate::plutus_data_to_data(&datum);
         assert_eq!(
-            resolved,
-            Some(datum.clone()),
+            spending_datum(&out),
+            Some(translated.clone()),
             "inline datum must resolve to Some, not None"
         );
 
         // serialiseData over the resolved datum == CANONICAL encode_data,
         // and NOT the verbatim (tag-102) wire bytes.
-        let canonical = crate::tx_info_populate::plutus_data_to_data(&datum)
-            .to_cbor()
-            .expect("canonical encode");
+        let canonical = translated.to_cbor().expect("canonical encode");
         assert_ne!(canonical, verbatim, "test vector must be non-canonical");
         // The canonical form uses the compact constructor tag (0xd879 = tag 121).
         assert_eq!(
@@ -1041,7 +1028,7 @@ mod tests {
         // (2) No datum → None (valid for V3, not an error).
         let bare = enterprise_script_output([0xBB; 28], 1);
         assert_eq!(
-            resolve_spend_datum_v3(&tx, &bare).expect("no-datum is not an error for V3"),
+            spending_datum(&bare),
             None,
             "V3 spending with no datum resolves to None, not MissingDatum"
         );
@@ -1200,7 +1187,7 @@ mod tests {
         let resolved = vec![(input, spent_out, vec![])];
         let r = resolve_redeemers(&tx, &resolved, 10).unwrap();
         assert_eq!(r[0].language, ScriptLanguage::PlutusV2);
-        assert_eq!(r[0].datum, Some(datum));
+        assert_eq!(r[0].datum, Some(&datum));
     }
 
     #[test]

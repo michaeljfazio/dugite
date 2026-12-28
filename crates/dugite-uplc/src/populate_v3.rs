@@ -160,7 +160,7 @@ pub fn populate_tx_info_v3(
                     }
                     other => other,
                 };
-                Ok((purpose, plutus_data_to_data(&rr.redeemer_data)))
+                Ok((purpose, plutus_data_to_data(rr.redeemer_data)))
             })
             .collect::<Result<Vec<_>, PhaseTwoError>>()?
     };
