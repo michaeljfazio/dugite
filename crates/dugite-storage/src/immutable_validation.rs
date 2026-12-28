@@ -39,6 +39,13 @@
 //! (`reconstructPrimaryIndex`, "blocks have non-increasing slot numbers"): no
 //! damage makes these.
 //!
+//! An intact block of an era that this program does not support
+//! ([`dugite_serialization::supported`]) ends the start too. Such a block is told by its CRC32
+//! and its first fields, since its header can neither be decoded nor hashed. What comes first
+//! in the chain decides. Damage before that block, a missing block included, is cut as always:
+//! no version of the program could use what is behind it. Damage after it is left to a version
+//! that supports the era.
+//!
 //! The chunk files are the source of truth: a damaged or missing index is
 //! written again from them, as in `validateChunk`. That includes the primary index,
 //! which only cardano-node reads.
@@ -50,6 +57,7 @@ use crate::immutable_db::{
 use dugite_primitives::block::Block;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value;
+use dugite_serialization::supported::{unsupported_block, UnsupportedBlock};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -219,6 +227,15 @@ struct Damage {
     reason: String,
 }
 
+/// An intact block that this program does not support.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("chunk {chunk:05} of the ImmutableDB holds, at slot {slot}, {block}")]
+pub struct Unsupported {
+    pub chunk: u64,
+    pub slot: u64,
+    pub block: UnsupportedBlock,
+}
+
 /// One chunk, read on its own: how it follows the chunk before is checked after.
 struct ReadChunk {
     chunk: u64,
@@ -232,6 +249,8 @@ struct ReadChunk {
     last: Option<HeaderFacts>,
     /// The chunk's data goes on after `data_end`, and what is there is damaged.
     damage: Option<Damage>,
+    /// The block at `data_end` is intact and not supported. Nothing after it was read.
+    unsupported: Option<Unsupported>,
     /// The damage is what one append leaves that did not finish: at most one block,
     /// which the index does not have.
     unfinished_write: bool,
@@ -319,6 +338,7 @@ impl Reader<'_> {
             first: None,
             last: None,
             damage: None,
+            unsupported: None,
             unfinished_write: false,
             index_differs: index.len() % SECONDARY_ENTRY_SIZE != 0,
             indexed: raw.len() as u64,
@@ -388,6 +408,10 @@ impl Reader<'_> {
                 }
             }
 
+            // Intact by now, and one that is not supported by its CRC32. The start of an unknown header is no reason to see a gap.
+            let unsupported = unsupported_block(cbor);
+            let facts = facts.filter(|_| unsupported.is_none_or(|b| b.header.is_some()));
+
             if let Some(facts) = facts {
                 if out.entries.is_empty() {
                     out.first = Some(facts);
@@ -401,8 +425,17 @@ impl Reader<'_> {
                 if let Some(before) = out.last.filter(|before| !facts.is_after(before)) {
                     return Err(slots_do_not_increase(chunk, facts.slot, before.slot));
                 }
-            } else {
+            } else if unsupported.is_none() {
                 out.undecoded += 1;
+            }
+            if let Some(block) = unsupported {
+                let slot = block.header.map(|h| h.slot).or(slot_in_index);
+                out.unsupported = Some(Unsupported {
+                    chunk,
+                    slot: slot.unwrap_or(chunk * self.chunk_size),
+                    block,
+                });
+                break;
             }
             out.last = facts;
 
@@ -432,6 +465,40 @@ impl Reader<'_> {
         }
         crate::progress::mark();
         Ok(out)
+    }
+
+    /// The first intact block of `chunk` that is not supported, and whether there is a
+    /// supported one. An index without a CRC32 (zero) is older than every unsupported era.
+    fn first_unsupported(
+        &self,
+        chunk: u64,
+    ) -> Result<(Option<Unsupported>, bool), ImmutableDBError> {
+        let data = self.chunk_data(chunk)?;
+        let index = self.read(&chunk_file(self.dir, chunk, "secondary"), chunk)?;
+        let index = index.unwrap_or_default();
+        let word =
+            |e: &[u8], at: usize| u64::from_be_bytes(e[at..at + 8].try_into().expect("8 bytes"));
+        let entries: Vec<&[u8]> = index.chunks_exact(SECONDARY_ENTRY_SIZE).collect();
+        let mut holds_supported = false;
+        for (i, entry) in entries.iter().enumerate() {
+            let crc = u32::from_be_bytes(entry[12..16].try_into().expect("4 bytes"));
+            let end = entries.get(i + 1).map_or(data.len() as u64, |e| word(e, 0));
+            let block = usize::try_from(word(entry, 0))
+                .ok()
+                .zip(usize::try_from(end).ok())
+                .and_then(|(from, to)| data.get(from..to))
+                .filter(|b| crc != 0 && !b.is_empty() && crc32fast::hash(b) == crc);
+            match block.map(unsupported_block) {
+                Some(Some(block)) => {
+                    let slot = block.header.map_or(word(entry, 48), |h| h.slot);
+                    let found = Unsupported { chunk, slot, block };
+                    return Ok((Some(found), holds_supported));
+                }
+                Some(None) => holds_supported = true,
+                None => holds_supported |= crc == 0,
+            }
+        }
+        Ok((None, holds_supported))
     }
 
     /// Whether the primary index of a chunk whose other files are as they should be is
@@ -529,7 +596,12 @@ impl Reader<'_> {
             Some(_) => "fails its CRC32",
             None => "is not in the index",
         };
-        let (Some(facts), Some((_, block))) = (facts, self.decoded_header(cbor)) else {
+        // The header's hash does not cover the era tag. So nothing but the CRC32 tells a block
+        // of a later era from one whose tag is damaged, although some of these decode.
+        let decoded = self
+            .decoded_header(cbor)
+            .filter(|_| unsupported_block(cbor).is_none());
+        let (Some(facts), Some((_, block))) = (facts, decoded) else {
             return Ok(Err(format!("{why} and cannot be decoded")));
         };
         // Haskell accepts an EBB without a body check.
@@ -680,6 +752,32 @@ pub(crate) fn last_of_is_intact(
         }
     }
     Ok(true)
+}
+
+/// The first of the unsupported blocks at the end of the chain, if it ends in such blocks.
+/// Writes nothing, and reads only the chunks at the end.
+///
+/// The eras of a chain only go up, so its last intact block tells.
+pub fn unsupported_end(dir: &Path) -> Result<Option<Unsupported>, ImmutableDBError> {
+    let numbers = chunk_numbers(dir)?;
+    let reader = Reader {
+        dir,
+        numbers: &numbers,
+        // Not used: the blocks are found by the index.
+        chunk_size: 1,
+        body_check: shelley_body_check,
+        #[cfg(test)]
+        fail_read: FAIL_READ.with(|f| f.borrow().clone()),
+    };
+    let mut first = None;
+    for &chunk in numbers.iter().rev() {
+        let (found, holds_supported) = reader.first_unsupported(chunk)?;
+        first = found.or(first);
+        if holds_supported {
+            break;
+        }
+    }
+    Ok(first)
 }
 
 /// How the chain of the configured network starts.
@@ -936,7 +1034,8 @@ fn check(
                 out.primaries.push(found.chunk);
             }
             out.bytes += found.bytes;
-            let holds_data = !found.entries.is_empty() || found.damage.is_some();
+            let holds_data =
+                !found.entries.is_empty() || found.damage.is_some() || found.unsupported.is_some();
             if found.bytes == 0 && found.indexed > 0 {
                 emptied.get_or_insert(found.chunk);
             }
@@ -1003,6 +1102,9 @@ fn check(
                         _ => {}
                     }
                 }
+            }
+            if let Some(unsupported) = found.unsupported {
+                return Err(ImmutableDBError::Unsupported(unsupported));
             }
             out.blocks += found.entries.len() as u64;
             out.undecoded += found.undecoded;
@@ -3210,6 +3312,261 @@ mod tests {
             .expect("a cut");
         assert_eq!((cut.chunk, cut.from_slot), (1, Some(chain[4].slot)));
         assert_holds(&open(dir.path()).unwrap(), &chain, 4);
+    }
+
+    /// The protocol version in a header does not decide: a stored Conway block that names 13
+    /// (which preprod and preview take) is kept by every start, like the blocks after it.
+    #[test]
+    fn a_stored_conway_block_may_name_any_version() {
+        let mut chain = chain();
+        for n in 7..LEN {
+            let block = dugite_serialization::decode_block_minimal(&chain[n].cbor).unwrap();
+            let sigma = block.header.operational_cert.sigma;
+            let parent = chain[n - 1].hash;
+            let cbor = &mut chain[n].cbor;
+            let at = cbor
+                .windows(32)
+                .position(|w| w == block.header.prev_hash.as_bytes())
+                .unwrap();
+            cbor[at..at + 32].copy_from_slice(parent.as_bytes());
+            if n < 9 {
+                // `[major, minor]` is behind the certificate's signature.
+                let at = cbor.windows(64).position(|w| w == &sigma[..]).unwrap() + 64;
+                assert_eq!(cbor[at], 0x82, "control");
+                cbor[at + 1] = 13;
+            }
+            let block = dugite_serialization::decode_block_minimal(cbor).unwrap();
+            assert_eq!(block.header.protocol_version.major == 13, n < 9, "control");
+            chain[n].hash = *block.hash();
+        }
+        // The version is in the last block, in a chunk before the last one, and in between.
+        for len in [8, 9, LEN] {
+            for clean in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = open(dir.path()).unwrap();
+                append(&mut db, &chain[..len]);
+                db.flush().unwrap();
+                drop(db);
+                if !clean {
+                    std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
+                }
+                assert_holds(&open(dir.path()).unwrap(), &chain, len);
+            }
+        }
+    }
+
+    /// [`chain`] from block `first` on made of a real Dijkstra block (preview, slot
+    /// 131,763,848), with the slots and parents of this chain.
+    fn chain_into_dijkstra(first: usize) -> Vec<Stored> {
+        let base = include_bytes!(
+            "../../dugite-serialization/tests/fixtures/preview_dijkstra_block_5003366.cbor"
+        );
+        let mut chain = chain();
+        for n in first..LEN {
+            let mut cbor = base.to_vec();
+            // [8, [[[number, slot, prev, ..], signature], body]]
+            assert_eq!(cbor[..6], [0x82, 0x08, 0x82, 0x82, 0x8c, 0x1a], "control");
+            assert_eq!((cbor[10], &cbor[15..17]), (0x1a, &[0x58, 0x20][..]));
+            let slot = chain[n].slot;
+            cbor[11..15].copy_from_slice(&u32::try_from(slot).unwrap().to_be_bytes());
+            cbor[17..49].copy_from_slice(chain[n - 1].hash.as_bytes());
+            // The hash of a Dijkstra header is over its body and the bare signature, which
+            // has 448 bytes and a head of three.
+            let (start, end) = dugite_serialization::block_header_span(&cbor).unwrap();
+            let body = &cbor[start + 1..end - 451];
+            let hash = blake2b_256(&[body, &cbor[end - 448..end]].concat());
+            chain[n] = Stored { slot, hash, cbor };
+        }
+        chain
+    }
+
+    /// That chain on disk.
+    fn stored_into_dijkstra(first: usize, clean: bool) -> (tempfile::TempDir, Vec<Stored>) {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain_into_dijkstra(first);
+        let mut db = open(dir.path()).unwrap();
+        for (n, b) in chain.iter().enumerate() {
+            db.append_block(b.slot, n as u64, &b.hash, &b.cbor, false)
+                .unwrap();
+        }
+        db.flush().unwrap();
+        drop(db);
+        if !clean {
+            std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
+        }
+        (dir, chain)
+    }
+
+    /// The start is refused for the block `n`, and no file is changed.
+    fn assert_unsupported(dir: &Path, chain: &[Stored], n: usize, what: &str) {
+        let before = files(dir);
+        let Err(refused) = open(dir) else {
+            panic!("{what}: opened");
+        };
+        let ImmutableDBError::Unsupported(found) = &refused else {
+            panic!("{what}: {refused}");
+        };
+        assert_eq!(
+            (found.chunk, found.slot, found.block.era_tag),
+            (chain[n].slot / CHUNK, chain[n].slot, 8),
+            "{what}"
+        );
+        let text = refused.to_string();
+        for part in [
+            &format!("slot {}", chain[n].slot),
+            "era tag 8",
+            "protocol version 12",
+            "does not support",
+            "nothing was changed",
+        ] {
+            assert!(text.contains(part), "{what}: {part}: {text}");
+        }
+        assert!(files(dir) == before, "{what}: a file was changed");
+    }
+
+    /// Intact blocks of a later era end the start, wherever they begin in a chunk. What a
+    /// start writes otherwise, it does not write then: the index of a chunk, the hash index,
+    /// `tip.meta` and the recorded chunk size.
+    #[test]
+    fn an_unsupported_era_ends_the_start_and_changes_no_file() {
+        for first in [6, 7, 8, 9, LEN - 1] {
+            for clean in [true, false] {
+                let what = format!("from block {first}, clean: {clean}");
+                let (dir, chain) = stored_into_dijkstra(first, clean);
+                assert_unsupported(dir.path(), &chain, first, &what);
+                for file in [
+                    crate::immutable_db::CHUNK_SIZE_MARKER,
+                    "tip.meta",
+                    "hash_index.dat",
+                    "00001.primary",
+                    "00001.secondary",
+                ] {
+                    let _ = std::fs::remove_file(dir.path().join(file));
+                    assert_unsupported(dir.path(), &chain, first, &format!("{what}, {file}"));
+                }
+            }
+        }
+    }
+
+    /// Damage before the first unsupported block is cut, also in the same chunk and also if
+    /// that block itself is the damaged one. Damage after it does not count.
+    #[test]
+    fn damage_is_cut_only_before_the_first_unsupported_block() {
+        const FIRST: usize = 7;
+        for n in 0..LEN {
+            for clean in [true, false] {
+                let what = format!("block {n}, clean: {clean}");
+                let (dir, chain) = stored_into_dijkstra(FIRST, clean);
+                damage(dir.path(), &chain, n);
+                if n > FIRST {
+                    assert_unsupported(dir.path(), &chain, FIRST, &what);
+                } else {
+                    let found = validate(dir.path(), CHUNK, &[genesis()], shelley_body_check);
+                    let cut = found.unwrap().cut.expect("a cut");
+                    assert_eq!(cut.from_slot, Some(chain[n].slot), "{what}");
+                    assert!(cut.reason.contains("CRC32"), "{what}: {}", cut.reason);
+                    assert_holds(&open(dir.path()).unwrap(), &chain, n);
+                }
+            }
+        }
+    }
+
+    /// The rule goes by the era tag and the first fields of the header. A changed byte in them is
+    /// damage and not a later era, also where the block still decodes and the index names its
+    /// header, as with the era tag.
+    #[test]
+    fn a_flipped_byte_does_not_make_an_unsupported_block() {
+        let last = LEN - 1;
+        for at in 0..60 {
+            let (dir, chain) = stored(false);
+            let path = chunk_file(dir.path(), 4, "chunk");
+            let mut data = std::fs::read(&path).unwrap();
+            let start = data.len() - chain[last].cbor.len();
+            data[start + at] ^= 0x0f;
+            if at == 1 {
+                assert_eq!(data[start + 1], 8, "control: Dijkstra's tag");
+            }
+            std::fs::write(&path, data).unwrap();
+            assert_holds(&open(dir.path()).unwrap(), &chain, last);
+        }
+    }
+
+    /// Blocks that are missing right before the first unsupported one are damage.
+    #[test]
+    fn a_gap_before_an_unsupported_block_is_cut() {
+        for clean in [true, false] {
+            // The first one starts chunk 3, and chunk 2 is gone.
+            let (dir, chain) = stored_into_dijkstra(9, clean);
+            for extension in ["chunk", "secondary", "primary"] {
+                std::fs::remove_file(chunk_file(dir.path(), 2, extension)).unwrap();
+            }
+            assert_holds(&open(dir.path()).unwrap(), &chain, 6);
+
+            // The first one is the last of chunk 2, and the block before it is gone.
+            let (dir, chain) = stored_into_dijkstra(8, clean);
+            let path = chunk_file(dir.path(), 2, "chunk");
+            let data = [&chain[6].cbor[..], &chain[8].cbor].concat();
+            std::fs::write(&path, data).unwrap();
+            let index = path.with_extension("secondary");
+            let mut entries = std::fs::read(&index).unwrap();
+            entries.drain(SECONDARY_ENTRY_SIZE..2 * SECONDARY_ENTRY_SIZE);
+            let offset = (chain[6].cbor.len() as u64).to_be_bytes();
+            entries[SECONDARY_ENTRY_SIZE..][..8].copy_from_slice(&offset);
+            std::fs::write(&index, entries).unwrap();
+            assert_holds(&open(dir.path()).unwrap(), &chain, 7);
+        }
+    }
+
+    /// Of an era after Dijkstra only the tag is known: whatever its header holds is no gap.
+    #[test]
+    fn an_unknown_header_is_no_gap() {
+        let (dir, chain) = stored(false);
+        let path = chunk_file(dir.path(), 4, "chunk");
+        let index = path.with_extension("secondary");
+        let mut data = std::fs::read(&path).unwrap();
+        let mut entries = std::fs::read(&index).unwrap();
+        let start = data.len() - chain[LEN - 1].cbor.len();
+        data[start + 1] = 9;
+        // The parent's hash.
+        let parent = chain[LEN - 2].hash;
+        let at = data[start..]
+            .windows(32)
+            .position(|w| w == parent.as_bytes());
+        data[start + at.unwrap()] ^= 1;
+        let crc = crc32fast::hash(&data[start..]).to_be_bytes();
+        entries[2 * SECONDARY_ENTRY_SIZE + 12..][..4].copy_from_slice(&crc);
+        std::fs::write(&path, data).unwrap();
+        std::fs::write(&index, entries).unwrap();
+        let before = files(dir.path());
+        let refused = open(dir.path()).err().expect("refused").to_string();
+        let slot = format!("slot {}", chain[LEN - 1].slot);
+        for part in [&slot, "era tag 9", "an unknown protocol version"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert!(files(dir.path()) == before);
+    }
+
+    /// The end of the chain tells the first unsupported block, also behind damaged and empty
+    /// chunks. A chain without one costs the reading of its last chunk.
+    #[test]
+    fn the_unsupported_end_is_found_from_the_last_chunk() {
+        let end = |dir: &Path| unsupported_end(dir).unwrap().map(|u| u.slot);
+        for first in [5, 6, 9, LEN - 1] {
+            let (dir, chain) = stored_into_dijkstra(first, true);
+            assert_eq!(end(dir.path()), Some(chain[first].slot), "from {first}");
+        }
+        let (dir, chain) = stored_into_dijkstra(9, true);
+        for n in 12..LEN {
+            damage(dir.path(), &chain, n);
+        }
+        std::fs::write(chunk_file(dir.path(), 5, "chunk"), b"").unwrap();
+        assert_eq!(end(dir.path()), Some(chain[9].slot));
+        let (dir, _) = stored(true);
+        // Only the last chunk is read.
+        std::fs::write(chunk_file(dir.path(), 3, "chunk"), b"").unwrap();
+        std::fs::remove_file(chunk_file(dir.path(), 3, "secondary")).unwrap();
+        std::fs::create_dir(chunk_file(dir.path(), 3, "secondary")).unwrap();
+        assert_eq!(end(dir.path()), None);
     }
 
     /// Byron chunk 3 of a chain with 21,600 slots per chunk: an EBB and the main

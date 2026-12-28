@@ -32,7 +32,7 @@ use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
     change, last_chunk_is_intact, last_of_is_intact, read_file, remove_if_there,
-    shelley_body_check, validate_from, BodyCheck, GenesisStart,
+    shelley_body_check, unsupported_end, validate_from, BodyCheck, GenesisStart, Unsupported,
 };
 use crate::stop::{StopCause, StopState};
 #[cfg(test)]
@@ -82,6 +82,12 @@ pub enum ImmutableDBError {
     /// The stored blocks are intact but are not this node's chain. Nothing is cut.
     #[error("the ImmutableDB cannot be used, see chunk {chunk:05}: {reason}")]
     NotThisChain { chunk: u64, reason: String },
+    /// The stored chain goes on in an era that this program does not support. Nothing is cut.
+    #[error(
+        "{0}. The block is intact, this is no damage, and nothing was changed. Use a version of \
+         dugite that supports this era: it can go on with this database"
+    )]
+    Unsupported(Unsupported),
     /// A file could not be read while the stored blocks were checked at startup.
     /// That says nothing about the blocks, so nothing is cut.
     #[error(
@@ -223,7 +229,7 @@ fn first_old_number(chunks: &[ChunkMeta], chunk_size: u64) -> Option<&ChunkMeta>
 /// chunk size from the same genesis on every open and a wrong genesis fails
 /// earlier. dugite substitutes a default `k` when Byron genesis will not load,
 /// so the value it would use is not guaranteed to be the one already on disk.
-const CHUNK_SIZE_MARKER: &str = "chunk_size";
+pub(crate) const CHUNK_SIZE_MARKER: &str = "chunk_size";
 
 /// Read a big-endian u64 from an 8-byte slice without panicking.
 ///
@@ -2527,7 +2533,8 @@ impl ImmutableDB {
     /// damaged one. With it, only the blocks of the last chunk are, and their index
     /// entries are compared with them; of the others the
     /// indexes are looked over and that each chunk follows the one before. What that
-    /// finds is then settled by the full check.
+    /// finds is then settled by the full check. A chain that ends in blocks this program does
+    /// not support ends the start, see [`ImmutableDBError::Unsupported`].
     ///
     /// `genesis`: what the first block of the chain may name as its parent,
     /// see [`validate`].
@@ -2551,7 +2558,7 @@ impl ImmutableDB {
         // refuse a mismatch, so a misconfiguration is a startup error rather
         // than a database no implementation can read.
         let recorded_path = dir.join(CHUNK_SIZE_MARKER);
-        match fs::read_to_string(&recorded_path)
+        let is_recorded = match fs::read_to_string(&recorded_path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
         {
@@ -2567,13 +2574,19 @@ impl ImmutableDB {
                     ),
                 });
             }
-            Some(_) => {}
-            None => fs::write(&recorded_path, chunk_size.to_string())?,
-        }
+            recorded => recorded.is_some(),
+        };
 
-        let clean = has_clean_marker(dir)?;
+        // `scan` repairs the end of the chain, so blocks that are not supported have to be
+        // told before it. Whether there is damage before them is then settled by the full
+        // check, which without such damage ends the start.
+        let clean = has_clean_marker(dir)? && unsupported_end(dir)?.is_none();
         if !clean {
             validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
+        }
+        // Not before the check: a start that it ends changes no file.
+        if !is_recorded {
+            fs::write(&recorded_path, chunk_size.to_string())?;
         }
         let mut db = match Self::scan(dir, config, Some(chunk_size), None) {
             Err(ImmutableDBError::InconsistentChunk { chunk, reason }) if clean => {
