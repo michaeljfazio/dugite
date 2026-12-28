@@ -6,13 +6,13 @@
 //! 11.2.4. What Dijkstra adds to a transaction and has no rule here is refused before, see
 //! `crate::eras::dijkstra_unjudged`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::Hash32;
+use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{Rational, Transaction};
+use dugite_primitives::transaction::{PoolParams, Rational, Transaction};
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -20,10 +20,12 @@ use num_traits::{ToPrimitive, Zero};
 
 use super::withdrawals::hex_encode;
 use super::{dijkstra_account_key, ValidationError};
+use crate::state::PoolRegistration;
 use crate::utxo::UtxoLookup;
 
 type Accounts = imbl::HashMap<Hash32, Lovelace>;
 type Withdrawals = BTreeMap<Vec<u8>, Lovelace>;
+type Pools = HashMap<Hash28, PoolRegistration>;
 
 // ---------------------------------------------------------------------------
 // Reference scripts: limits and price
@@ -210,6 +212,69 @@ pub(super) fn balance_after(withdrawals: &Withdrawals, key: &Hash32, balance: Lo
         .iter()
         .filter(|(address, _)| dijkstra_account_key(address).as_ref() == Some(key));
     of_the_account.fold(balance.0, |left, (_, amount)| left.saturating_sub(amount.0))
+}
+
+// ---------------------------------------------------------------------------
+// Owners of a pool as witnesses (UTXOW)
+// ---------------------------------------------------------------------------
+
+/// The registered pools: the parameters in force, and those that wait for the next epoch.
+#[derive(Clone, Copy)]
+pub(crate) struct RegisteredPools<'a> {
+    pub current: &'a Pools,
+    pub future: &'a imbl::HashMap<Hash28, PoolRegistration>,
+}
+
+/// Whether the owners in the registration `new` have to sign (`validateDijkstraNeededWitnesses`,
+/// `Rules/Utxow.hs:512-527`; `poolOwnersWitnessRequired`, `UTxO.hs:187-203`). The operator always
+/// has to, and in Conway the owners do too.
+///
+/// They need not for a phase-2-invalid transaction, nor when the pool is registered and nothing
+/// but its BLS key changes: then the operator repeats what they have signed. The parameters that
+/// wait for the next epoch count before those in force. Without the pools the owners have to sign.
+pub(super) fn owners_must_sign(
+    is_valid: bool,
+    new: &PoolParams,
+    pools: Option<RegisteredPools<'_>>,
+) -> bool {
+    if !is_valid {
+        return false;
+    }
+    let Some((pools, current)) = pools.and_then(|p| Some((p, p.current.get(&new.operator)?)))
+    else {
+        return true;
+    };
+    match pools.future.get(&new.operator) {
+        // The account's network is that of the registration (`stakePoolStateToStakePoolParams`).
+        None => !is_the_same_pool(new, current, 1),
+        Some(waiting) => !is_the_same_pool(new, waiting, 0),
+    }
+}
+
+/// `==` on `StakePoolParams` without the BLS key. The first `skip` bytes of the account address
+/// are not compared: the header, whose credential kind is compared all the same.
+fn is_the_same_pool(new: &PoolParams, old: &PoolRegistration, skip: usize) -> bool {
+    let account = |a: &[u8]| {
+        (
+            a.first().map(|h| h & 0xF0),
+            a.get(skip..).map(<[u8]>::to_vec),
+        )
+    };
+    let owners = |o: &[Hash28]| o.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    let (margin_new, margin_old) = (
+        u128::from(new.margin.numerator) * u128::from(old.margin_denominator),
+        u128::from(old.margin_numerator) * u128::from(new.margin.denominator),
+    );
+    let metadata = new.pool_metadata.as_ref();
+    new.vrf_keyhash == old.vrf_keyhash
+        && new.pledge == old.pledge
+        && new.cost == old.cost
+        && margin_new == margin_old
+        && account(&new.reward_account) == account(&old.reward_account)
+        && owners(&new.pool_owners) == owners(&old.owners)
+        && new.relays == old.relays
+        && metadata.map(|m| &m.url) == old.metadata_url.as_ref()
+        && metadata.map(|m| &m.hash) == old.metadata_hash.as_ref()
 }
 
 #[cfg(test)]
