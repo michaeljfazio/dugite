@@ -14,7 +14,7 @@ use dugite_primitives::transaction::{PlutusData, TransactionInput, TransactionMe
 ///
 /// Currently delegates to [`crate::decode::decode_block_minimal`]. A future
 /// optimisation could replace this with a header-only CBOR walker (Shelley+:
-/// `blake2b_256(header_cbor)` over the first inner-array element; Byron:
+/// [`crate::header_hash`] over the first inner-array element; Byron:
 /// the Cardano-ledger `coerceHash` wrapper). The current implementation
 /// does a minimal body decode — correct, but heavier than needed for
 /// pure identity extraction.

@@ -362,6 +362,7 @@ pub(crate) fn decode_alonzo_family_block_spans(
         era,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     })
 }
 

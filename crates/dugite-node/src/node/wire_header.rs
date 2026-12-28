@@ -25,7 +25,8 @@ pub(crate) struct WireHeader {
     pub facts: HeaderFacts,
     /// The era it is tagged with. The hash does not cover it.
     pub era: Era,
-    /// The length of the header without its envelope. 0 for Byron.
+    /// The size of the header as `maxBlockHeaderSize` limits it
+    /// ([`dugite_serialization::header_size`]). 0 for Byron.
     pub size: u64,
     /// `None` for Byron.
     pub header: Option<BlockHeader>,
@@ -84,7 +85,7 @@ impl WireHeader {
                 byron_ebb: false,
             },
             era,
-            size: inner.len() as u64,
+            size: dugite_serialization::header_size(era, inner).ok_or(Unreadable::Era(index))?,
             header: Some(header),
         })
     }

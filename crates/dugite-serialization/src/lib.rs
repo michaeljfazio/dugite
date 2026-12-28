@@ -19,6 +19,9 @@ pub use decode::cbor_helpers::{
     block_header_span, compute_block_body_size_from_cbor, extract_block_body_cbor,
     extract_block_body_components,
 };
+pub use decode::era_dijkstra::{
+    dijkstra_header_hash, header_hash, header_size, split_block, DijkstraBlockParts, TxSpans,
+};
 pub use decode::{
     decode_block, decode_block_minimal, decode_block_minimal_with_byron_epoch_length,
     decode_block_with_byron_epoch_length, decode_byron_ebb_block, decode_byron_header,

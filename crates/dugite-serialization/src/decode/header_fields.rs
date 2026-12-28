@@ -13,8 +13,8 @@
 //!   check), so a non-minimal integer head is accepted. `decodeWord32` rejects a value above
 //!   `0xffffffff`, and the protocol major goes through `mkVersion32` (`Version.hs:111-123`).
 //! - Byte strings: `decodeBytes` (`Decoding/Decoder.hs:355-372`) accepts any definite length
-//!   head (`readBytes8..64` record but never check `lengthCanonical`), and the indefinite
-//!   chunked form only from decoder version 12.
+//!   head (`readBytes8..64` record but never check `lengthCanonical`), and never the
+//!   indefinite chunked form.
 //! - Arrays: record heads go through `decodeListLenOrIndef` and the VRF certificate through
 //!   `enforceSize` (`decodeListLen`, definite only), both without a canonical check.
 
@@ -23,24 +23,20 @@ use crate::error::SerializationError;
 use dugite_primitives::hash::Hash32;
 use minicbor::data::Type;
 
-/// The decoder version from which `decodeBytes` also accepts an indefinite byte string
-/// (`ifDecoderVersionAtLeast (natVersion @12) decodeBytesDefOrIndef decodeBytesDefinite`).
-pub(crate) const INDEFINITE_BYTES_VERSION: u8 = 12;
-
 /// `MaxVersion` (`Version.hs:63`): `mkVersion32` fails above it.
 pub(crate) const MAX_PROTOCOL_MAJOR: u64 = 13;
 
-/// `decodeBytes`: a definite byte string at any length-head width; the indefinite chunked
-/// form only from [`INDEFINITE_BYTES_VERSION`].
+/// `decodeBytes`: a definite byte string at any length-head width. The indefinite chunked form
+/// is refused at every decoder version (ledger-binary 1.10.3.0 of cardano-node 12.0.1,
+/// `Decoding/Decoder.hs:353-359`; its 1.10.2.0 took back the version 12 form of 1.9).
 pub(crate) fn read_header_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, SerializationError> {
-    if r.peek_major()? == Type::BytesIndef && r.decoder_version() < INDEFINITE_BYTES_VERSION {
-        return Err(SerializationError::CborDecode(format!(
-            "header: an indefinite byte string decodes only from decoder version \
-             {INDEFINITE_BYTES_VERSION} (decodeBytes), this header decodes at version {}",
-            r.decoder_version()
-        )));
+    if r.peek_major()? == Type::BytesIndef {
+        return Err(SerializationError::CborDecode(
+            "header: an indefinite byte string where a definite one is expected (decodeBytes)"
+                .into(),
+        ));
     }
-    r.read_bytes_vec()
+    Ok(r.read_bytes()?.to_vec())
 }
 
 /// A 32-byte hash (`Hash` via `PackedBytes`, `decodeBytes`).
@@ -84,7 +80,7 @@ pub(crate) fn read_prev_hash(r: &mut Reader<'_>) -> Result<Hash32, Serialization
 
 /// A fixed-size crypto field, read as Haskell's `decodeFixedSized`
 /// (`decodeFixedSized = FSC.rawDecodeFixedSized =<< decodeBytes`, `Decoder.hs:375-376`):
-/// `decodeBytes` (any definite length head; indefinite from version 12), then a length that
+/// `decodeBytes` (any definite length head), then a length that
 /// must equal the type's fixed size, or decoding fails.
 ///
 /// Every header field below uses it, at `StandardCrypto` sizes:
@@ -99,7 +95,8 @@ pub(crate) fn read_prev_hash(r: &mut Reader<'_>) -> Result<Hash32, Serialization
 /// | KES signature | `SignedKES (Sum6KES ..)` (`TPraos/BlockHeader.hs:225,241`, `Praos/BlockHeader.hs:125,229`) | `decodeFixedSized` | 448 |
 ///
 /// The VRF OUTPUT is not one of them: `OutputVRF <$> decCBOR` (`DecCBOR.hs:564-565`) reads a
-/// plain `ByteString` of any length, so dugite does not check it at decode either.
+/// plain `ByteString` of any length below decoder version 12, so dugite does not check it at
+/// decode either. From version 12 it must have 64 bytes; the Dijkstra header checks that.
 pub(crate) fn read_fixed_bytes(
     r: &mut Reader<'_>,
     size: usize,

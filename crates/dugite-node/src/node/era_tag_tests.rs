@@ -794,6 +794,20 @@ pub(super) fn retag(cbor: &[u8], new_tag: u8) -> Vec<u8> {
     out
 }
 
+/// The Dijkstra block that has the fields of a forged Conway block without transactions. Its
+/// KES signature is that of the Conway header: no check of an era tag gets as far.
+fn as_dijkstra(cbor: &[u8]) -> Vec<u8> {
+    use dugite_serialization::{encode_block, encode_dijkstra_block_body};
+    let mut block = dugite_serialization::decode_block(cbor).expect("forged block");
+    assert!(block.transactions.is_empty());
+    let body = encode_dijkstra_block_body(&[], &Default::default());
+    block.header.body_hash = blake2b_256(&body);
+    block.header.body_size = body.len() as u64;
+    block.era = Era::Dijkstra;
+    let signature = block.header.kes_signature.clone();
+    encode_block(&block, &signature)
+}
+
 /// Hand-built Byron epoch boundary block `[0, [header, body, extra]]` that
 /// extends `prev_hash`. An EBB has no signature, no VRF and no KES: nothing but
 /// its wrapper says it is not an ordinary block.
@@ -896,7 +910,13 @@ async fn retagged_case(honest_era: Era, pv: u64, new_tag: u8) {
         .await
         .expect("control: honest bytes validate");
 
-    let bad_cbor = retag(&honest_cbor, new_tag);
+    let bad_cbor = if new_tag == 8 {
+        // The bytes under the other tag are no block at all.
+        assert!(h.decode(&retag(&honest_cbor, 8)).is_err());
+        as_dijkstra(&honest_cbor)
+    } else {
+        retag(&honest_cbor, new_tag)
+    };
     let bad_block = h.decode(&bad_cbor).expect("re-tagged bytes decode by tag");
     assert_ne!(
         bad_block.era, honest_era,
@@ -908,16 +928,15 @@ async fn retagged_case(honest_era: Era, pv: u64, new_tag: u8) {
         .await
         .expect_err("a wrongly tagged block must fail header validation");
     assert!(err.to_string().contains("era tag check"), "{err}");
-    // Same header bytes, so the same hash as the honest block.
     assert_eq!(bad_block.header.slot, SlotNo(slot));
 
     let failures = h.header_failures();
     let bad = h.deliver(&bad_cbor).await;
     assert_rejected(&mut h, &bad, honest_era, parent, failures).await;
 
-    // The re-tagged copy arrived FIRST. The honest copy has the SAME hash and
-    // must still apply.
-    assert_eq!(bad.hash(), honest_block.hash(), "same header, same hash");
+    // The re-tagged copy arrived FIRST. The honest copy has the SAME hash, up to
+    // Conway, and must still apply.
+    assert_eq!(bad.hash() == honest_block.hash(), new_tag != 8);
     let honest = h.deliver(&honest_cbor).await;
     assert_eq!(
         h.ledger_tip_point().await,
@@ -1054,9 +1073,9 @@ async fn conway_tag_on_the_first_block_of_an_epoch_with_no_fork_due_is_rejected(
     assert_honest_block_applies(&mut h, Era::Babbage, 8, parent, slot).await;
 }
 
-/// THE PROBE. On a PV10 Conway ledger the honest first block of epoch 1 is
-/// re-tagged 7 -> 8 (Dijkstra). No hard fork is due, so it must be rejected; the
-/// honest copy (same hash) must then apply, and so must the next block. (The old
+/// THE PROBE. On a PV10 Conway ledger the first block of epoch 1 comes as a Dijkstra
+/// block. No hard fork is due, so it must be rejected; the
+/// honest one must then apply, and so must the next block. (The old
 /// rule accepted it, the ledger became Dijkstra at PV10, and the next honest
 /// block was rejected as an "era downgrade": a stake-free permanent wedge.)
 #[tokio::test(flavor = "multi_thread")]
@@ -1079,7 +1098,7 @@ async fn retagged_first_block_of_an_epoch_with_no_fork_due_is_rejected_and_the_c
         Era::Conway,
         "no hard fork is due"
     );
-    let bad_cbor = retag(&honest_cbor, 8);
+    let bad_cbor = as_dijkstra(&honest_cbor);
     let failures = h.header_failures();
     let bad = h.deliver(&bad_cbor).await;
     assert_eq!(bad.era, Era::Dijkstra);

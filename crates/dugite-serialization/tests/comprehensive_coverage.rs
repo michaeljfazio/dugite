@@ -156,7 +156,7 @@ fn test_header() -> BlockHeader {
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
         block_number: BlockNo(1),
         slot: SlotNo(1000),
         epoch_nonce: Hash32::ZERO,
@@ -2292,6 +2292,7 @@ fn test_encode_block_era_tags() {
             era,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         let enc = encode_block(&block, &[]);
         assert_eq!(enc[0], 0x82, "era {era:?} outer must be array(2)");
@@ -2318,6 +2319,7 @@ fn test_encode_block_invalid_tx_indices() {
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     };
 
     let enc = encode_block(&block, &[]);

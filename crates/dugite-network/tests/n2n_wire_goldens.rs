@@ -103,12 +103,8 @@ fn chainsync_refuses_a_header_that_is_not_an_hfc_wrapped_tag24() {
 
 #[test]
 fn blockfetch_decodes_every_block_cardano_node_writes() {
-    let mut seen = 0;
     for era in ERAS {
-        let Some(block) = golden("Block", era) else {
-            continue; // the golden set has no Dijkstra block
-        };
-        seen += 1;
+        let block = golden("Block", era).unwrap_or_else(|| panic!("fixture Block_{era}"));
         let mut msg = vec![0x82, 0x04];
         msg.extend_from_slice(&block);
         match blockfetch::decode_message(&msg).unwrap_or_else(|e| panic!("{era}: {e}")) {
@@ -127,7 +123,6 @@ fn blockfetch_decodes_every_block_cardano_node_writes() {
             other => panic!("{era}: {other:?}"),
         }
     }
-    assert!(seen >= 8, "{seen} golden blocks");
 }
 
 #[test]

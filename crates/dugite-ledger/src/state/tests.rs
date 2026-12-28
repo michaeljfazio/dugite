@@ -68,7 +68,7 @@ pub(super) fn make_test_block(
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(block_no),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -87,6 +87,7 @@ pub(super) fn make_test_block(
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 
@@ -9802,7 +9803,7 @@ fn make_byron_block_ebb_test(slot: u64, block_no: u64, prev_hash: Hash32) -> Blo
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(block_no),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -9821,6 +9822,7 @@ fn make_byron_block_ebb_test(slot: u64, block_no: u64, prev_hash: Hash32) -> Blo
         era: Era::Byron,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

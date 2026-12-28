@@ -28,15 +28,16 @@
 //! | 5   | Alonzo     | Plutus V1                                          |
 //! | 6   | Babbage    | Plutus V2 + inline datums + reference inputs       |
 //! | 7   | Conway     | Governance (CIP-1694), Plutus V3                   |
-//! | 8   | Dijkstra   | Peras + new TxBody keys 14/23/25/26                |
+//! | 8   | Dijkstra   | Leios header, `[header, body]` with the certificates|
 
 use crate::decode::era_allegra;
 use crate::decode::era_alonzo;
 use crate::decode::era_babbage;
 use crate::decode::era_byron;
 use crate::decode::era_conway;
+use crate::decode::era_dijkstra;
 use crate::decode::era_mary;
-use crate::decode::era_shelley;
+use crate::decode::era_shelley::{self, DecodeMode};
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::block::Block;
@@ -306,9 +307,9 @@ pub fn decode_block(
         }
         EraTag::Dijkstra => {
             if minimal {
-                era_conway::decode_dijkstra_block_minimal(inner_cbor)
+                era_dijkstra::decode_dijkstra_block(inner_cbor, DecodeMode::Minimal)
             } else {
-                era_conway::decode_dijkstra_block(inner_cbor)
+                era_dijkstra::decode_dijkstra_block(inner_cbor, DecodeMode::Full)
             }
         }
         EraTag::Unknown(tag) => Err(SerializationError::CborDecode(format!(

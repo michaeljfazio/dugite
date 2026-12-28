@@ -307,7 +307,7 @@ fn block_at(txs: Vec<Transaction>, block_no: u64) -> Block {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(block_no),
             slot: SlotNo(block_no),
             epoch_nonce: Hash32::ZERO,
@@ -329,6 +329,7 @@ fn block_at(txs: Vec<Transaction>, block_no: u64) -> Block {
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

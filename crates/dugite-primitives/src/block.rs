@@ -86,7 +86,7 @@ impl Ord for Point {
 /// HFC era index), never by the header's contents.
 ///
 /// Haskell decodes a Shelley-to-Alonzo header as the TPraos `BHeader` (15-field `BHBody`) and a
-/// Babbage-onward header as the Praos `Header` (10-field `HeaderBody`); the era picks the type,
+/// Babbage-onward header as the Praos `Header` (10-field `HeaderBody`; 12 fields in Dijkstra); the era picks the type,
 /// so a header's field values cannot move it from one family to the other. dugite records the
 /// family here at decode for the same reason: the KES message
 /// (`dugite_serialization::encode_header_body_for_kes`) and the consensus protocol
@@ -154,20 +154,14 @@ pub struct BlockHeader {
     #[serde(default)]
     pub nonce_vrf_proof: Vec<u8>,
 
-    /// Dijkstra-era header field: previous epoch nonce (`prevNonce`).
+    /// What a Dijkstra header carries and no earlier one does. `Some` exactly for a header
+    /// decoded as era 8, which is also what makes its KES message the original header body
+    /// bytes rather than a re-encoding.
     ///
-    /// Added in protocol version 12+ (Dijkstra era) for cross-epoch nonce
-    /// chaining adjustments via `prevNonceBlockHeaderL` (see
-    /// `Cardano.Ledger.Dijkstra.Era.DijkstraEraBlockHeader`). The field is
-    /// obtained from the consensus header, not the ledger block body.
-    ///
-    /// Wire encoding: the Dijkstra `header_body` may extend the Conway
-    /// `array(10)` with an 11th element — a 32-byte bytes value for the
-    /// previous epoch nonce, or `null` / absent if not applicable.
-    ///
-    /// `None` for all pre-Dijkstra eras (Byron through Conway).
+    /// The header's software tag (`BlockHeaderVersionInfo`, cardano-ledger-core
+    /// `Block.hs:165-192`) is in `protocol_version.minor`.
     #[serde(default)]
-    pub prev_nonce: Option<Hash32>,
+    pub leios: Option<Box<LeiosHeaderFields>>,
 
     /// The decoder family this header was decoded with; see [`HeaderProtocol`].
     pub header_protocol: HeaderProtocol,
@@ -201,6 +195,48 @@ impl BlockHeader {
     pub fn is_tpraos(&self) -> bool {
         self.header_protocol != HeaderProtocol::Praos
     }
+}
+
+/// The fields and the original bytes of a Dijkstra header body
+/// (`Cardano.Protocol.Leios.BlockHeader`, cardano-node 12.0.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeiosHeaderFields {
+    /// The header body exactly as received. The KES signature is made over these bytes, and
+    /// the header hash is `blake2b_256(body_cbor || kes_signature)`. Never empty in a decoded
+    /// header; an encoder writes the fields if it is.
+    pub body_cbor: Vec<u8>,
+    /// `hbContainsLeiosCert`: whether the header says that the block body has a Leios
+    /// certificate.
+    pub contains_leios_cert: bool,
+    /// `hbEbAnnouncement`: the endorser block this block announces.
+    pub eb_announcement: Option<EbReferencesAnnouncement>,
+}
+
+/// The hash and size of the reference list of an announced endorser block
+/// (`EbReferencesAnnouncement`, cardano-ledger-core `Block.hs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EbReferencesAnnouncement {
+    pub hash: Hash32,
+    pub size: u32,
+}
+
+/// The certificates of a Dijkstra block body (`DijkstraBlockBodyRaw`). They are kept as
+/// decoded and not judged here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DijkstraBlockCerts {
+    pub leios: Option<LeiosCert>,
+    /// `PerasCert`: a byte string of any length.
+    pub peras: Option<Vec<u8>>,
+}
+
+/// A Leios certificate: who signed, and the aggregated signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeiosCert {
+    /// The bit field of the signers, at most 8192 bytes.
+    pub signers: Vec<u8>,
+    /// A compressed BLS12-381 G1 point (48 bytes) that is on the curve. That it is in the
+    /// subgroup is for the verification to check.
+    pub signature: Vec<u8>,
 }
 
 /// VRF output
@@ -259,6 +295,9 @@ pub struct Block {
     /// only one `Option` niche.
     #[serde(default)]
     pub byron: Option<Box<ByronBlockAux>>,
+    /// The certificates in a Dijkstra block body. `Some` exactly for a block of that era.
+    #[serde(default)]
+    pub dijkstra: Option<Box<DijkstraBlockCerts>>,
 }
 
 /// Byron header/body fields needed for the era's update-proposal and
@@ -722,7 +761,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         }
     }
 
@@ -762,6 +801,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         }
     }
 
@@ -1048,6 +1088,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: Some(raw),
             byron: None,
+            dijkstra: None,
         }
     }
 
@@ -1114,6 +1155,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: Some(vec![0x80]),
             byron: None,
+            dijkstra: None,
         };
         let ranges = block.tx_byte_ranges().expect("ranges");
         assert!(ranges.is_empty());

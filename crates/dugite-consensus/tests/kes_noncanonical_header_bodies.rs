@@ -705,34 +705,6 @@ fn word32_and_version_bounds_are_enforced_at_decode() {
     }
 }
 
-/// From decoder version 12 (Dijkstra) `decodeBytes` also takes the indefinite chunked form:
-/// a Praos header decoded as Dijkstra accepts indefinite byte strings, and the re-encoded
-/// body still verifies.
-#[test]
-fn indefinite_byte_strings_decode_from_version_12() {
-    for fx in all().into_iter().filter(|f| !f.tpraos) {
-        let plan: Plan = fx
-            .bytes_paths()
-            .into_iter()
-            .map(|p| (p, Form::IndefBytes))
-            .collect();
-        let h = fx.rewrite(&fx.header, &plan);
-        // HFC index 7 is Dijkstra
-        let mut wrapped = vec![0x82, 0x07, 0xd8, 0x18, 0x5a];
-        wrapped.extend((h.len() as u32).to_be_bytes());
-        wrapped.extend_from_slice(&h);
-        let d = decode_wire_wrapped_block_header(&wrapped)
-            .unwrap_or_else(|e| panic!("{}: Dijkstra indefinite bytes: {e}", fx.name));
-        assert_eq!(d.header_hash, blake2b_256(&h));
-        consensus()
-            .verify_kes_signature(&d)
-            .unwrap_or_else(|e| panic!("{}: {e}", fx.name));
-        // and the same bytes as Conway (HFC index 6) do not decode
-        wrapped[1] = 0x06;
-        assert!(decode_wire_wrapped_block_header(&wrapped).is_err());
-    }
-}
-
 fn wrap(hfc: u8, header: &[u8]) -> Vec<u8> {
     let mut w = vec![0x82, hfc, 0xd8, 0x18, 0x5a];
     w.extend((header.len() as u32).to_be_bytes());
@@ -740,11 +712,10 @@ fn wrap(hfc: u8, header: &[u8]) -> Vec<u8> {
     w
 }
 
-/// The pinned Praos `HeaderBody` has exactly ten fields in every era, Dijkstra included
-/// (`ShelleyBlock (Praos c) DijkstraEra`, ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`;
-/// `decodeRecordNamed "HeaderBody" (const 10)`, `Praos/BlockHeader.hs:204-218`). An 11th element (a `prevNonce`, null
-/// or a hash) appended to an honest header would sit outside the ten-field KES message, so it
-/// must be refused at decode, under the Conway and the Dijkstra tag alike.
+/// The Praos `HeaderBody` has exactly ten fields (`decodeRecordNamed "HeaderBody" (const 10)`,
+/// `Praos/BlockHeader.hs:204-218`). An 11th element appended to an honest header would sit outside
+/// the ten-field KES message, so it must be refused at decode. Under the Dijkstra tag no Praos
+/// header decodes.
 #[test]
 fn an_eleventh_header_body_element_is_refused() {
     for fx in all().into_iter().filter(|f| !f.tpraos) {
@@ -765,11 +736,10 @@ fn an_eleventh_header_body_element_is_refused() {
                     );
                 }
             }
-            // and the honest ten-field header still decodes under both tags
-            for hfc in [6u8, 7] {
-                let d = decode_wire_wrapped_block_header(&wrap(hfc, fx.header_bytes())).unwrap();
-                consensus().verify_kes_signature(&d).unwrap();
-            }
+            // and the honest ten-field header decodes as Conway only
+            let d = decode_wire_wrapped_block_header(&wrap(6, fx.header_bytes())).unwrap();
+            consensus().verify_kes_signature(&d).unwrap();
+            assert!(decode_wire_wrapped_block_header(&wrap(7, fx.header_bytes())).is_err());
         }
     }
 }
@@ -1028,5 +998,41 @@ fn the_kes_message_follows_the_decoder_family() {
                 fx.name
             );
         }
+    }
+}
+
+/// A Dijkstra header is signed over the ORIGINAL bytes of its body (`getSignableRepresentation =
+/// originalBytes`, cardano-protocol `Leios/BlockHeader.hs`). So a real one verifies, and the
+/// same fields in another encoding do not, unlike those of every header above.
+#[test]
+fn a_dijkstra_header_is_signed_over_its_original_bytes() {
+    for slot in [131_760_020, 131_760_054, 131_787_516, 131_787_700] {
+        let path = format!(
+            "{}/../dugite-serialization/tests/fixtures/dijkstra/dijkstra_{slot}.cbor",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let block = std::fs::read(path).unwrap();
+        let real = decode_block(&block).unwrap();
+        consensus().verify_kes_signature(&real.header).unwrap();
+        consensus()
+            .validate_block_body_hash(&real.header, &block)
+            .unwrap();
+
+        // `[8, [[body, signature], ..`: the head of the body is the fifth byte.
+        assert_eq!(block[..5], [0x82, 0x08, 0x82, 0x82, 0x8c]);
+        let other = [&block[..4], &[0x98, 12], &block[5..]].concat();
+        let other = decode_block(&other).expect("the wide head decodes");
+        assert_eq!(other.header.slot, real.header.slot);
+        assert!(consensus().verify_kes_signature(&other.header).is_err());
+
+        // The fields that only this era has are signed too.
+        let leios = real.header.leios.as_deref().unwrap();
+        let flag = leios.body_cbor.len() - 2;
+        assert_eq!(leios.body_cbor[flag..], [0xf4, 0xf6]);
+        let mut flagged = block.clone();
+        assert_eq!(flagged[4 + flag], 0xf4);
+        flagged[4 + flag] = 0xf5;
+        let flagged = decode_block(&flagged).unwrap();
+        assert!(consensus().verify_kes_signature(&flagged.header).is_err());
     }
 }

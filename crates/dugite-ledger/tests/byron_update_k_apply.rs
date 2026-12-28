@@ -44,7 +44,7 @@ fn block(slot: u64, byron: Option<ByronBlockAux>) -> Block {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -63,6 +63,7 @@ fn block(slot: u64, byron: Option<ByronBlockAux>) -> Block {
         era: Era::Byron,
         raw_cbor: None,
         byron: byron.map(Box::new),
+        dijkstra: None,
     }
 }
 

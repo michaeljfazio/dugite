@@ -265,6 +265,7 @@ pub(crate) fn decode_babbage_block_spans(
         era: Era::Babbage,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     })
 }
 
@@ -294,7 +295,7 @@ pub(crate) fn decode_babbage_header_inner(
     // Babbage and Conway share the Praos header (`Cardano.Protocol.Praos.BlockHeader`:
     // `decodeRecordNamed "HeaderRaw"`, `decodeRecordNamed "HeaderBody"`, ten fields,
     // `CBORGroup` operational cert and protocol version), so one decoder covers both.
-    crate::decode::era_conway::decode_conway_header_inner(r, Era::Babbage)
+    crate::decode::era_conway::decode_conway_header_inner(r)
 }
 
 // ============================================================================

@@ -118,7 +118,7 @@ pub(super) fn block(number: u64, slot: u64, prev: Hash32, by: Leader) -> TestBlo
         nonce_vrf_output: Vec::new(),
         nonce_vrf_proof: Vec::new(),
         header_protocol: HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
     };
     let cbor = dugite_serialization::encode_block(
         &Block {
@@ -127,6 +127,7 @@ pub(super) fn block(number: u64, slot: u64, prev: Hash32, by: Leader) -> TestBlo
             era: Era::Babbage,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         },
         &[7; 448],
     );

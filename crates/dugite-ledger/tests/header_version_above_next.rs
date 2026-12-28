@@ -35,7 +35,7 @@ fn block(ls: &LedgerState, era: Era, slot: u64, major: u64) -> Block {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(number),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -54,6 +54,7 @@ fn block(ls: &LedgerState, era: Era, slot: u64, major: u64) -> Block {
         era,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

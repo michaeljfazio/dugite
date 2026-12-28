@@ -294,8 +294,15 @@ async fn a_relabelled_copy_does_not_keep_the_honest_one_out() {
             let mut liar = honest.clone();
             assert_eq!(liar[0].block[..2], [0x82, CONWAY.2]);
             liar[0].block[1] = other;
-            let relabelled = us.h.decode(&liar[0].block).expect("it decodes by its tag");
-            assert_eq!(*relabelled.hash(), honest[0].hash, "control: the same hash");
+            let relabelled = us.h.decode(&liar[0].block).ok();
+            assert_eq!(
+                relabelled.is_some(),
+                other != 8,
+                "Dijkstra has another block"
+            );
+            if let Some(relabelled) = relabelled {
+                assert_eq!(*relabelled.hash(), honest[0].hash, "control: the same hash");
+            }
             us.refuses(&liar, &format!("{window:?}: block tagged {other}"))
                 .await;
 

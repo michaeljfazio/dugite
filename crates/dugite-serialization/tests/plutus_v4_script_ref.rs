@@ -24,6 +24,9 @@
 //! `TxOut` type. These tests drive `decode_block` (the function BlockFetch runs on every fetched
 //! block before it can reach the apply loop) and `decode_transaction` (the tx-submission decode).
 
+#[path = "support/dijkstra.rs"]
+mod dijkstra;
+
 use dugite_primitives::transaction::ScriptRef;
 use dugite_serialization::{decode_block, decode_transaction, decode_transaction_output};
 
@@ -85,9 +88,12 @@ fn tx_bytes(era_id: u16, lang: u8, site: Site) -> Vec<u8> {
     v
 }
 
-/// A one-transaction block of `era_tag` (6 Babbage, 7 Conway, 8 Dijkstra), under the header of the
-/// Conway test vector.
+/// A one-transaction block of `era_tag`: 6 Babbage or 7 Conway, under the header of the Conway
+/// test vector, or 8 Dijkstra.
 fn block_bytes(era_tag: u8, lang: u8, site: Site) -> Vec<u8> {
+    if era_tag == 8 {
+        return dijkstra::block(&[dijkstra::tx(&body(lang, site), &[0xa0], None)]);
+    }
     let path = format!(
         "{}/tests/test_vectors/conway.hex",
         env!("CARGO_MANIFEST_DIR")
@@ -149,7 +155,7 @@ fn a_conway_block_with_a_plutus_v4_reference_script_does_not_decode() {
     }
 }
 
-/// The same block under the Dijkstra era tag decodes and keeps the script as V4.
+/// The same transaction in a Dijkstra block decodes and keeps the script as V4.
 #[test]
 fn a_dijkstra_block_with_a_plutus_v4_reference_script_decodes() {
     for site in SITES {

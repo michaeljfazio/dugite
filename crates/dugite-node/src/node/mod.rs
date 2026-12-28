@@ -862,7 +862,8 @@ fn import_inline_datum(inline_cbor: &[u8]) -> dugite_primitives::transaction::Ou
 /// The size in bytes of a block's header as it was received: the original
 /// header CBOR, the item the block's hash is taken over. This is what Haskell's
 /// envelope check counts for `ccMaxBHSize` (`originalBytesSize` of the
-/// `MemoBytes` header, in both TPraos and Praos), not a re-encoding. `None` for
+/// `MemoBytes` header, in both TPraos and Praos; for Dijkstra the header body and
+/// the raw signature), not a re-encoding. `None` for
 /// a Byron header (own rules, `Ok(None)`) and for a block with no preserved
 /// bytes at all (`Ok(None)`: built in memory, never received).
 ///
@@ -879,8 +880,10 @@ pub(crate) fn block_header_wire_size(
     let Some(raw) = block.raw_cbor.as_deref() else {
         return Ok(None);
     };
-    match dugite_serialization::block_header_span(raw) {
-        Some((start, end)) => Ok(Some((end - start) as u64)),
+    let size = dugite_serialization::block_header_span(raw)
+        .and_then(|(start, end)| dugite_serialization::header_size(block.era, &raw[start..end]));
+    match size {
+        Some(size) => Ok(Some(size)),
         None => Err(format!(
             "the header of the {} block at slot {} cannot be measured: no header span in its {} bytes",
             block.era,
@@ -936,7 +939,7 @@ pub(crate) fn undo_failed_block_apply(
 /// The rejected copy is thrown away, so without this the only record of a
 /// mismatch is two hashes. With it, a recurrence can be diffed against the
 /// honest copy of the same block (length, whole-block digest, and the length
-/// and digest of each of the four `bbHash` components) to tell a peer that sent
+/// and digest of each of the components `bbHash` covers) to tell a peer that sent
 /// different bytes from a segmentation difference on this side.
 pub(crate) struct BodyMismatchDiag {
     pub raw_len: usize,

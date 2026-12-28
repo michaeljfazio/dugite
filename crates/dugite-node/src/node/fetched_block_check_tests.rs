@@ -236,19 +236,22 @@ mod every_era {
             .collect()
     }
 
-    /// No chain has a Dijkstra block yet: cardano-node's golden header, and an
-    /// empty body.
-    fn dijkstra_block() -> Vec<u8> {
-        let golden =
-            include_str!("../../../dugite-network/tests/fixtures/cardano_node_headers.txt");
-        let line = golden.lines().find(|l| l.starts_with("Dijkstra ")).unwrap();
-        let wire = hex::decode(line.rsplit(' ').next().unwrap()).unwrap();
-        let mut d = minicbor::Decoder::new(&wire);
-        d.array().unwrap();
-        d.u64().unwrap();
-        d.tag().unwrap();
-        let header = d.bytes().unwrap();
-        [&[0x82, 8, 0x85], header, &[0x80, 0x80, 0xa0, 0x80]].concat()
+    /// The last Conway block of preview and the first two Dijkstra ones.
+    fn preview_hard_fork() -> Vec<Vec<u8>> {
+        macro_rules! block {
+            ($name:literal) => {
+                include_bytes!(concat!(
+                    "../../../dugite-serialization/tests/fixtures/dijkstra/",
+                    $name
+                ))
+                .to_vec()
+            };
+        }
+        vec![
+            block!("conway_131759954.cbor"),
+            block!("dijkstra_131760020.cbor"),
+            block!("dijkstra_131760054.cbor"),
+        ]
     }
 
     /// Stored blocks of an era. A new era needs its own.
@@ -264,7 +267,7 @@ mod every_era {
             Era::Alonzo => tagged(5),
             Era::Babbage => tagged(6),
             Era::Conway => tagged(7),
-            Era::Dijkstra => vec![dijkstra_block()],
+            Era::Dijkstra => preview_hard_fork()[1..].to_vec(),
         }
     }
 
@@ -344,8 +347,7 @@ mod every_era {
                     .check(&block)
                     .unwrap_or_else(|e| panic!("{case}: {e}"));
                 expected.finish().unwrap_or_else(|e| panic!("{case}: {e}"));
-                // The golden header is not that of the empty body we gave it.
-                assert_eq!(has_its_body(&block), era != Era::Dijkstra, "{case}");
+                assert!(has_its_body(&block), "{case}");
 
                 // The same header, said to be of a neighbouring era.
                 for other in [index.wrapping_sub(1), index + 1] {
@@ -371,6 +373,7 @@ mod every_era {
         assert_eq!(byron.last(), changes.first(), "the last Byron block");
         byron.push(changes[1].clone());
         ranges.push(byron);
+        ranges.push(preview_hard_fork()[..2].to_vec());
         for stored in ranges {
             let headers: Vec<PendingHeader> = stored
                 .iter()

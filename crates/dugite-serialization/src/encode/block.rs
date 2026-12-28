@@ -1,6 +1,7 @@
 use crate::cbor::*;
 use dugite_primitives::block::{
-    Block, BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
+    Block, BlockHeader, DijkstraBlockCerts, EbReferencesAnnouncement, HeaderProtocol,
+    LeiosHeaderFields, OperationalCert, ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::Transaction;
@@ -47,6 +48,62 @@ pub fn encode_protocol_version(pv: &ProtocolVersion) -> Vec<u8> {
 /// will never collide with all zeros.
 pub fn encode_block_header_body(header: &BlockHeader) -> Vec<u8> {
     let mut buf = encode_array_header(10);
+    buf.extend(encode_common_header_fields(header));
+    buf
+}
+
+/// Encode a Dijkstra block header body, 12 fields (`EncCBOR (HeaderBodyRaw crypto)`,
+/// cardano-protocol `Leios/BlockHeader.hs`): the ten of the Praos header body, whether the block
+/// body has a Leios certificate, and the endorser block announced or null. The minor version
+/// of `header` is the software tag.
+pub fn encode_dijkstra_header_body(
+    header: &BlockHeader,
+    contains_leios_cert: bool,
+    eb_announcement: Option<&EbReferencesAnnouncement>,
+) -> Vec<u8> {
+    let mut buf = encode_array_header(12);
+    buf.extend(encode_common_header_fields(header));
+    buf.extend(encode_bool(contains_leios_cert));
+    match eb_announcement {
+        Some(announcement) => {
+            buf.extend(encode_array_header(2));
+            buf.extend(encode_hash32(&announcement.hash));
+            buf.extend(encode_uint(u64::from(announcement.size)));
+        }
+        None => buf.extend(encode_null()),
+    }
+    buf
+}
+
+/// `header` as a Dijkstra header: its body is encoded, and [`BlockHeader::leios`] keeps it.
+/// The signature is then to be made over [`encode_header_body_for_kes`].
+pub fn into_dijkstra_header(
+    mut header: BlockHeader,
+    contains_leios_cert: bool,
+    eb_announcement: Option<EbReferencesAnnouncement>,
+) -> BlockHeader {
+    let body_cbor =
+        encode_dijkstra_header_body(&header, contains_leios_cert, eb_announcement.as_ref());
+    header.leios = Some(Box::new(LeiosHeaderFields {
+        body_cbor,
+        contains_leios_cert,
+        eb_announcement,
+    }));
+    header
+}
+
+/// The kept bytes of the body, or its encoding if there are none.
+fn dijkstra_header_body(header: &BlockHeader, leios: &LeiosHeaderFields) -> Vec<u8> {
+    if leios.body_cbor.is_empty() {
+        let flag = leios.contains_leios_cert;
+        encode_dijkstra_header_body(header, flag, leios.eb_announcement.as_ref())
+    } else {
+        leios.body_cbor.clone()
+    }
+}
+
+fn encode_common_header_fields(header: &BlockHeader) -> Vec<u8> {
+    let mut buf = Vec::new();
     buf.extend(encode_uint(header.block_number.0));
     buf.extend(encode_uint(header.slot.0));
     if header.prev_hash == Hash32::ZERO {
@@ -108,10 +165,17 @@ pub fn encode_tpraos_header_body(header: &BlockHeader) -> Vec<u8> {
 /// A Byron header has no KES signature; it gets the Praos encoding, which nothing verifies.
 ///
 /// This is sound only because every element the wire body can carry is a decoded field that
-/// these encoders re-emit: the decoders accept exactly fifteen (TPraos) or ten (Praos, every
-/// era including Dijkstra) elements, and refuse any other count, so nothing on the wire is
-/// left outside the signed message.
+/// these encoders re-emit: the decoders accept exactly fifteen (TPraos) or ten (Praos)
+/// elements, and refuse any other count, so nothing on the wire is left outside the signed
+/// message.
+///
+/// A Dijkstra header is signed over the ORIGINAL bytes of its body
+/// (`getSignableRepresentation = originalBytes`, cardano-protocol `Leios/BlockHeader.hs`), which
+/// the decoder keeps.
 pub fn encode_header_body_for_kes(header: &BlockHeader) -> Vec<u8> {
+    if let Some(leios) = &header.leios {
+        return dijkstra_header_body(header, leios);
+    }
     match header.header_protocol {
         HeaderProtocol::TPraos => encode_tpraos_header_body(header),
         HeaderProtocol::Praos | HeaderProtocol::Byron => encode_block_header_body(header),
@@ -123,14 +187,18 @@ pub fn encode_header_body_for_kes(header: &BlockHeader) -> Vec<u8> {
 /// The `kes_signature` parameter is the KES signature over the header body.
 pub fn encode_block_header(header: &BlockHeader, kes_signature: &[u8]) -> Vec<u8> {
     let mut buf = encode_array_header(2);
-    buf.extend(encode_block_header_body(header));
+    match &header.leios {
+        Some(leios) => buf.extend(dijkstra_header_body(header, leios)),
+        None => buf.extend(encode_block_header_body(header)),
+    }
     buf.extend(encode_bytes(kes_signature));
     buf
 }
 
 /// Encode a complete Shelley+ era block.
 ///
-/// Block = [storage_era_tag, [header, tx_bodies, tx_witness_sets, aux_data_map, invalid_txs]]
+/// Block = [storage_era_tag, [header, tx_bodies, tx_witness_sets, aux_data_map, invalid_txs]],
+/// and for Dijkstra [8, [header, block_body]] ([`encode_dijkstra_block_body`]).
 ///
 /// Uses **on-disk/ImmutableDB storage era tags**, which differ from the HFC NS
 /// indices used in the N2N ChainSync header wire format:
@@ -144,6 +212,7 @@ pub fn encode_block_header(header: &BlockHeader, kes_signature: &[u8]) -> Vec<u8
 /// | Alonzo  | 5                     | 4                               |
 /// | Babbage | 6                     | 5                               |
 /// | Conway  | 7                     | 6                               |
+/// | Dijkstra| 8                     | 7                               |
 ///
 /// When serving headers over N2N ChainSync, `extract_header_for_chainsync` in
 /// `dugite-network` converts the storage tag to the correct HFC NS index.
@@ -163,6 +232,21 @@ pub fn encode_block(block: &Block, kes_signature: &[u8]) -> Vec<u8> {
     let mut buf = encode_array_header(2);
     buf.extend(encode_uint(era_tag));
 
+    if block.era == dugite_primitives::era::Era::Dijkstra {
+        let none = DijkstraBlockCerts::default();
+        let certs = block.dijkstra.as_deref().unwrap_or(&none);
+        buf.extend(encode_array_header(2));
+        if block.header.leios.is_some() {
+            buf.extend(encode_block_header(&block.header, kes_signature));
+        } else {
+            // A header made in memory and not yet given its Dijkstra body.
+            let header = into_dijkstra_header(block.header.clone(), certs.leios.is_some(), None);
+            buf.extend(encode_block_header(&header, kes_signature));
+        }
+        buf.extend(encode_dijkstra_block_body(&block.transactions, certs));
+        return buf;
+    }
+
     // Block content: [header, tx_bodies, tx_witness_sets, aux_data_map, invalid_txs]
     buf.extend(encode_array_header(5));
 
@@ -176,6 +260,53 @@ pub fn encode_block(block: &Block, kes_signature: &[u8]) -> Vec<u8> {
     buf.extend(encode_aux_data_segment(&block.transactions));
     buf.extend(encode_invalid_indices_segment(&block.transactions));
 
+    buf
+}
+
+/// Encode a Dijkstra block body, `[[* transaction], leios_cert / nil, peras_cert / nil]`
+/// (`EncCBOR (DijkstraBlockBodyRaw era)`, `Dijkstra/BlockBody/Internal.hs`). The header's body
+/// size is its length and the header's body hash its hash.
+///
+/// Each transaction is `[body, witness_set, auxiliary_data / nil, is_valid]` of the original
+/// bytes of its parts, where it has them.
+pub fn encode_dijkstra_block_body(
+    transactions: &[Transaction],
+    certs: &DijkstraBlockCerts,
+) -> Vec<u8> {
+    let mut buf = encode_array_header(3);
+    buf.extend(encode_array_open(transactions.len()));
+    for tx in transactions {
+        buf.extend(encode_array_header(4));
+        match &tx.raw_body_cbor {
+            Some(raw) => buf.extend_from_slice(raw),
+            None => buf.extend(encode_transaction_body_for_era(&tx.body, tx.era)),
+        }
+        match &tx.raw_witness_cbor {
+            Some(raw) => buf.extend_from_slice(raw),
+            None => buf.extend(encode_witness_set_for_era(&tx.witness_set, tx.era)),
+        }
+        match &tx.auxiliary_data {
+            Some(aux) => match &aux.raw_cbor {
+                Some(raw) => buf.extend_from_slice(raw),
+                None => buf.extend(encode_auxiliary_data_for_era(aux, tx.era)),
+            },
+            None => buf.extend(encode_null()),
+        }
+        buf.extend(encode_bool(tx.is_valid));
+    }
+    encode_array_close(&mut buf, transactions.len());
+    match &certs.leios {
+        Some(cert) => {
+            buf.extend(encode_array_header(2));
+            buf.extend(encode_bytes(&cert.signers));
+            buf.extend(encode_bytes(&cert.signature));
+        }
+        None => buf.extend(encode_null()),
+    }
+    match &certs.peras {
+        Some(cert) => buf.extend(encode_bytes(cert)),
+        None => buf.extend(encode_null()),
+    }
     buf
 }
 
@@ -279,7 +410,8 @@ pub fn encode_aux_data_segment(transactions: &[Transaction]) -> Vec<u8> {
     buf
 }
 
-/// Compute the block body hash using the Alonzo+ segregated witness structure.
+/// Compute the block body hash using the Alonzo to Conway segregated witness structure. The
+/// one of a Dijkstra block is the hash of [`encode_dijkstra_block_body`].
 ///
 /// Per Haskell cardano-ledger, the block body hash is:
 ///   blake2b_256(h1 || h2 || h3 || h4)
@@ -349,7 +481,7 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
         }
     }
 
@@ -648,6 +780,7 @@ mod tests {
             era,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         }
     }
 
@@ -948,6 +1081,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         let enc = encode_block(&block, &[0x07; 448]);
         let segment = raw_aux_segment(24, true);
@@ -968,6 +1102,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         let enc256 = encode_block(&block256, &[0x07; 448]);
         assert!(
@@ -988,6 +1123,7 @@ mod tests {
             era: Era::Conway,
             raw_cbor: None,
             byron: None,
+            dijkstra: None,
         };
         let enc = encode_block(&block, &[0x07; 448]);
         let decoded = crate::decode::decode_block(&enc).expect("block must decode");

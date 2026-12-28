@@ -13,6 +13,9 @@
 //! and applies the decoded block with `apply_block(ValidateAll)` as the sync pipeline does. The
 //! control rows apply the same body without the repeat, so a refusal can only be the repeated key.
 
+#[path = "../../dugite-serialization/tests/support/dijkstra.rs"]
+mod dijkstra;
+
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -200,6 +203,9 @@ fn body_bytes(era: &EraCase, shape: Shape) -> Vec<u8> {
 
 /// Wire bytes of a one-tx block of `era`.
 fn block_bytes(era: &EraCase, shape: Shape) -> Vec<u8> {
+    if era.tag == 8 {
+        return dijkstra::block(&[dijkstra::tx(&body_bytes(era, shape), &[0xa0], None)]);
+    }
     let mut b = vec![0x82, era.tag, if era.five_elements { 0x85 } else { 0x84 }];
     b.extend(header_of(era.vector));
     b.push(0x81);

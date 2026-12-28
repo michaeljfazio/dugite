@@ -322,6 +322,7 @@ pub(crate) fn decode_shelley_block_spans(
         era: Era::Shelley,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     })
 }
 
@@ -425,7 +426,7 @@ pub(crate) fn decode_shelley_header_inner(
         // The decoder family, not any field's contents, picks the KES message and the
         // consensus protocol (`BlockHeader::header_protocol`).
         header_protocol: dugite_primitives::block::HeaderProtocol::TPraos,
-        prev_nonce: None,
+        leios: None,
     })
 }
 

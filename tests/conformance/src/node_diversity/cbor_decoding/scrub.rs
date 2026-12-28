@@ -41,6 +41,7 @@ pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
     ("TransactionWitnessSet", "original_script_data_hash"),
     ("AuxiliaryData", "raw_cbor"),
     ("Block", "raw_cbor"),
+    ("LeiosHeaderFields", "body_cbor"),
 ];
 
 /// Byte-carrying fields (of `dugite-primitives` and `dugite-serialization`) that are NOT preserved
@@ -60,6 +61,9 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("BlockHeader", "nonce_vrf_output", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding (derived)"),
     ("BlockHeader", "nonce_vrf_proof", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("BlockHeader", "vrf_vkey", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
+    ("LeiosCert", "signers", "the item's own value (a bit field): decoded content, not a copy of its encoding"),
+    ("LeiosCert", "signature", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
+    ("DijkstraBlockCerts", "peras", "an opaque certificate, the item's own value: the CBOR head around it is not kept"),
     ("BootstrapWitness", "attributes", "the Byron address attributes of a bootstrap witness: the witness's own value"),
     ("BootstrapWitness", "chain_code", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("BootstrapWitness", "signature", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
@@ -420,10 +424,17 @@ impl Scrub for Transaction {
 /// message is the re-encoding of the decoded body.
 impl Scrub for BlockHeader {
     fn scrub(&mut self) -> Vec<&'static str> {
-        Vec::new()
+        let found = self.populated();
+        if let Some(leios) = &mut self.leios {
+            leios.body_cbor.clear();
+        }
+        found
     }
     fn populated(&self) -> Vec<&'static str> {
-        Vec::new()
+        match &self.leios {
+            Some(leios) if !leios.body_cbor.is_empty() => vec!["LeiosHeaderFields.body_cbor"],
+            _ => Vec::new(),
+        }
     }
 }
 

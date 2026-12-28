@@ -486,6 +486,10 @@ fn without_epoch_data(gov: &GovernanceState) -> Box<GovernanceState> {
     })
 }
 
+fn sorted<'a, V>(pools: impl IntoIterator<Item = (&'a Hash28, V)>) -> BTreeMap<&'a Hash28, V> {
+    pools.into_iter().collect()
+}
+
 fn assert_same_certs(kept: &CertSubState, expected: &CertSubState, after: &str) {
     let CertSubState {
         delegations,
@@ -499,16 +503,14 @@ fn assert_same_certs(kept: &CertSubState, expected: &CertSubState, after: &str) 
         ..
     } = kept;
     assert_eq!(*delegations, expected.delegations, "after {after}");
-    let pools =
-        |p: &std::collections::HashMap<_, _>| p.clone().into_iter().collect::<BTreeMap<_, _>>();
     assert_eq!(
-        format!("{:?}", pools(pool_params)),
-        format!("{:?}", pools(&expected.pool_params)),
+        format!("{:?}", sorted(pool_params.iter())),
+        format!("{:?}", sorted(expected.pool_params.iter())),
         "after {after}"
     );
     assert_eq!(
-        format!("{:?}", pools(future_pool_params)),
-        format!("{:?}", pools(&expected.future_pool_params)),
+        format!("{:?}", sorted(future_pool_params.iter())),
+        format!("{:?}", sorted(expected.future_pool_params.iter())),
         "after {after}"
     );
     assert_eq!(
@@ -615,7 +617,7 @@ fn block(
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(number),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -637,6 +639,7 @@ fn block(
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

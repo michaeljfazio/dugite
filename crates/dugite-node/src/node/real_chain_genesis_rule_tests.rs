@@ -483,7 +483,7 @@ fn block_of(
             } else {
                 HeaderProtocol::TPraos
             },
-            prev_nonce: None,
+            leios: None,
             block_number: BlockNo(stored.block),
             slot: SlotNo(stored.slot),
             epoch_nonce: Hash32::ZERO,
@@ -505,6 +505,7 @@ fn block_of(
         era,
         raw_cbor: None,
         byron: None,
+        dijkstra: None,
     }
 }
 

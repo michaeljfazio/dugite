@@ -41,7 +41,7 @@ fn make_header(slot: u64, block_no: u64, hash_byte: u8, prev_byte: u8) -> BlockH
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+        leios: None,
     }
 }
 

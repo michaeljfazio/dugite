@@ -166,57 +166,6 @@ fn test_body_size_from_cbor_returns_none_for_invalid() {
     assert!(dugite_serialization::compute_block_body_size_from_cbor(&[0xff, 0xfe]).is_none());
 }
 
-// ── Dijkstra native dispatch tests (M4c, #466) ──────────────────────────────
-//
-// M4c added native Dijkstra (era tag 8) dispatch — a thin wrapper over the
-// Conway decoder that stamps `Era::Dijkstra` on the result. These tests
-// synthesize a Dijkstra-tagged block from the real Conway test vector (same
-// wire structure, different outer era byte) to exercise the end-to-end
-// dispatch path.
-
-/// Conway block CBOR with the outer era tag flipped from 7 to 8 so it looks
-/// like a Dijkstra block on the wire.
-fn dijkstra_synthetic_from_conway() -> Vec<u8> {
-    let mut cbor = load_vector("conway");
-    assert_eq!(
-        cbor[0], 0x82,
-        "conway vector must start with array(2) header"
-    );
-    assert_eq!(cbor[1], 0x07, "conway vector must have era tag 7");
-    cbor[1] = 0x08;
-    cbor
-}
-
-#[test]
-fn test_decode_block_dijkstra_native_dispatch() {
-    // Era tag 8 must be routed to the in-house Dijkstra decoder (M4c) and
-    // produce Era::Dijkstra.
-    let cbor = dijkstra_synthetic_from_conway();
-    let block = decode_block(&cbor).expect("Dijkstra-tagged block must decode via native dispatch");
-
-    assert_eq!(block.era, Era::Dijkstra, "era must be Dijkstra");
-    // raw_cbor MUST preserve the original tag-8 bytes so ChainDB serves the
-    // wire-faithful block on N2N BlockFetch.
-    let raw = block.raw_cbor.as_deref().expect("raw_cbor preserved");
-    assert_eq!(raw[1], 0x08, "raw_cbor must retain the Dijkstra era tag");
-}
-
-#[test]
-fn test_dijkstra_body_size_matches_header_for_conway_compatible() {
-    // The header's claimed body_size must agree with the byte size we measure
-    // from the raw CBOR.  Conway-compatible Dijkstra blocks (same structure,
-    // different era tag) must round-trip this field correctly under the native
-    // in-house decoder.
-    let cbor = dijkstra_synthetic_from_conway();
-    let block = decode_block(&cbor).expect("decode");
-    let measured =
-        dugite_serialization::compute_block_body_size_from_cbor(&cbor).expect("measured body size");
-    assert_eq!(
-        measured, block.header.body_size,
-        "Conway-compatible Dijkstra block must round-trip body_size cleanly"
-    );
-}
-
 #[test]
 fn test_non_dijkstra_blocks_dispatch_correctly() {
     // Regression guard: the Dijkstra dispatch branch (era tag 8) must not

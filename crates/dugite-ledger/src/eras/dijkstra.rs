@@ -46,7 +46,6 @@
 //!   accessor in `dugite_primitives::protocol_params`. Round-trip test at the
 //!   end of this file (`min_fee_a_coin_per_byte_encoding`).
 //! - **`dijkstra-genesis.json`** — PParams seeding for keys 34-37.
-//! - **`prevNonce` header field** — consensus-level nonce chaining.
 //! - **PlutusV4 parse + hash** — script-language tag 4, hash prefix `\x04`,
 //!   cost-model wire slot 3. See the caveat below.
 //! - **Sub-transaction SUBUTXO / SUBUTXOW / SUBENTITIES / SUBCERTS /
@@ -421,10 +420,7 @@ impl EraRules for DijkstraRules {
         ctx: &RuleContext,
         consensus: &mut ConsensusSubState,
     ) {
-        // Issue #462 Phase 7.3: Dijkstra adds a `prevNonceBlockHeaderL` lens
-        // for cross-epoch nonce chaining adjustments. The wire-level header
-        // may gain a `prevNonce` field. Until the upstream spec exposes it our header
-        // type carries no extra slot, so we evolve nonce per Conway/Praos.
+        // The nonce rules of Praos stay (`PolyPraos.hs`, ouroboros-consensus 6.1.0.0).
         self.conway().evolve_nonce(header, ctx, consensus)
     }
 
@@ -7100,118 +7096,6 @@ mod tests {
         // the parent `tests` module (`min_fee_a_coin_per_byte_encoding`)
         // because it needs `dugite_serialization` symbols that aren't
         // re-imported into this stripped-down placeholder submodule.
-
-        /// Dijkstra block body is `array(3)`: invalid-tx-index set, tx
-        /// sequence, **nullable `peras_certificate`**.
-        ///
-        /// Issue: #462 Phase 1.4 (blocked on #466 + Peras spec stability).
-        #[test]
-        #[ignore = "Dijkstra peras_certificate — blocked on upstream Peras spec, see #607"]
-        fn block_body_peras_certificate_arm() {
-            unimplemented!();
-        }
-
-        /// Dijkstra header may add a `prevNonce` field (consensus-level
-        /// cross-epoch nonce chaining via `prevNonceBlockHeaderL`).
-        ///
-        /// Issue: #462 Phase 7.3.
-        #[test]
-        fn header_prev_nonce_field_decode_and_evolve() {
-            use dugite_primitives::hash::Hash32;
-            use dugite_serialization::decode::decode_block;
-
-            // ----------------------------------------------------------------
-            // Verify that BlockHeader::prev_nonce is None for pre-Dijkstra
-            // blocks (i.e. the field is not present in the Conway header wire
-            // format and defaults to None).
-            // ----------------------------------------------------------------
-
-            // A minimal Conway header_body is array(10). We use the
-            // `BlockHeader::prev_nonce` field directly rather than parsing a
-            // full block (which would require a complete valid CBOR block).
-            // We construct a BlockHeader by hand and verify the field.
-            let mut header = dugite_primitives::block::BlockHeader {
-                header_hash: Hash32::ZERO,
-                prev_hash: Hash32::ZERO,
-                issuer_vkey: vec![0u8; 32],
-                vrf_vkey: vec![0u8; 32],
-                vrf_result: dugite_primitives::block::VrfOutput {
-                    output: vec![0u8; 64],
-                    proof: vec![0u8; 80],
-                },
-                block_number: dugite_primitives::time::BlockNo(1),
-                slot: dugite_primitives::time::SlotNo(1_000_000),
-                epoch_nonce: Hash32::ZERO,
-                body_size: 0,
-                body_hash: Hash32::ZERO,
-                operational_cert: dugite_primitives::block::OperationalCert {
-                    hot_vkey: vec![0u8; 32],
-                    sequence_number: 0,
-                    kes_period: 0,
-                    sigma: vec![0u8; 64],
-                },
-                protocol_version: dugite_primitives::block::ProtocolVersion {
-                    major: 12, // Dijkstra
-                    minor: 0,
-                },
-                kes_signature: vec![0u8; 448],
-                nonce_vrf_output: vec![0u8; 32],
-                nonce_vrf_proof: vec![],
-                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-                // Pre-Dijkstra: no prevNonce
-                prev_nonce: None,
-            };
-
-            // Conway/pre-Dijkstra headers: prev_nonce is None.
-            assert!(
-                header.prev_nonce.is_none(),
-                "pre-Dijkstra header must have prev_nonce = None"
-            );
-
-            // ----------------------------------------------------------------
-            // Simulate Dijkstra: set prev_nonce to a known hash and verify
-            // that evolve_nonce (via DijkstraRules → ConwayRules delegation)
-            // still works correctly — the nonce evolution is unchanged.
-            // ----------------------------------------------------------------
-            let prev_nonce_value = Hash32::from_bytes([0x42u8; 32]);
-            header.prev_nonce = Some(prev_nonce_value);
-
-            assert_eq!(
-                header.prev_nonce,
-                Some(prev_nonce_value),
-                "Dijkstra header must store prev_nonce"
-            );
-
-            // The prevNonce is available for Peras certificate validation in
-            // the BBODY rule (via `prevNonceBlockHeaderL`). Verify the value
-            // round-trips through serde_json without loss.
-            let json = serde_json::to_string(&header.prev_nonce).unwrap();
-            let decoded: Option<Hash32> = serde_json::from_str(&json).unwrap();
-            assert_eq!(
-                decoded,
-                Some(prev_nonce_value),
-                "prev_nonce must round-trip through JSON"
-            );
-
-            // ----------------------------------------------------------------
-            // Verify the CBOR decoder accepts an array(11) Dijkstra header by
-            // checking the wire format: Conway header_body is array(10), and
-            // when the decoder sees array(11) for a Dijkstra block it reads
-            // the 11th field as prevNonce.
-            //
-            // We test this at the struct level since constructing a
-            // cryptographically valid full block CBOR is out of scope here
-            // (see devnet integration tests for end-to-end validation).
-            // ----------------------------------------------------------------
-            let _ = decode_block; // referenced to ensure the import is used
-
-            // Null prevNonce (array(11) with 11th element = null) decodes to None.
-            header.prev_nonce = None;
-            assert!(
-                header.prev_nonce.is_none(),
-                "CBOR null prevNonce must decode to None"
-            );
-        }
 
         /// `dijkstra-genesis.json` carries `UpgradeDijkstraPParams` (the
         /// four new PParams above). Node-config loader + `--dijkstra-genesis`
