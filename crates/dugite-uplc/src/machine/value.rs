@@ -5,15 +5,8 @@ use crate::term::{BuiltinId, Constant, DebugScope, Term};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-/// Extract the owned `Term` from an `Rc<Term>`.
-///
-/// When this is the sole live reference (ref_count == 1), `Rc::try_unwrap`
-/// succeeds and moves the term out for free — zero allocation, zero copy.
-/// When the env node still holds a second reference (ref_count ≥ 2), we fall
-/// back to a `(*rc).clone()` — the same cost as the old `Box<Term>` path, but
-/// this now happens at most once per *distinct* apply site rather than once per
-/// *lookup*. For a lambda called N times from the same env binding, the Rc path
-/// saves N-1 deep-clone+drop cycles over the `Box` path.
+/// The term itself, moved out if `rc` is its only owner, else a copy of the
+/// one node. Not used by the machine, which shares terms.
 #[inline]
 pub fn rc_into_term(rc: Rc<Term>) -> Term {
     Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())

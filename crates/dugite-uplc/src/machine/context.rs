@@ -1,7 +1,7 @@
 //! CEK continuation stack.
 
 use crate::machine::env::Env;
-use crate::machine::value::Value;
+use crate::machine::value::{Args, Value};
 use crate::term::Term;
 use std::rc::Rc;
 
@@ -16,32 +16,27 @@ pub enum Frame {
         env: Env,
     },
     Force,
-    /// `ApplyValue arg` — when the current return value lands, apply
-    /// it to `arg` (which is already an evaluated `Value`). Used by
-    /// `Case` dispatch to apply the matching branch to the
-    /// Constr-payload values in left-to-right order.
-    ApplyValue {
-        argument: Value,
+    /// The current value is applied to `args[next..]`, one after the other.
+    /// Used by `case`, for the fields of the scrutinee. The arguments stay
+    /// shared with the scrutinee: Haskell keeps their spine in one frame
+    /// (`FrameAwaitFunValueN` / `FrameAwaitFunConN`, plutus-core
+    /// `Cek/Internal.hs`). `next` is within `args`.
+    ApplyArgs {
+        args: Args,
+        next: usize,
     },
-    /// `Constr tag pending_args evaluated_args env` — we're evaluating
-    /// the arguments of a `Constr` left-to-right. The next pending arg
-    /// is at `pending_args.front()`; already-evaluated args are kept
-    /// in order in `evaluated_args`.
-    ///
-    /// We use `Vec<Term>` for the pending list (popping from the front
-    /// via swap-remove or by tracking an offset would be cheaper, but
-    /// the SoP arg-count is small).
+    /// The fields of the `constr` term `term` are being evaluated from left to
+    /// right; `evaluated` holds the finished ones, so the next one is
+    /// `args[evaluated.len()]`. The term is shared, not copied.
     Constr {
-        tag: u64,
-        pending: Vec<Rc<Term>>,
+        term: Rc<Term>,
         evaluated: Vec<Value>,
         env: Env,
     },
-    /// `Case branches env` — the scrutinee has been reduced to a
-    /// `Constr`; we pick a branch from `branches` indexed by the
-    /// constr tag, apply the constr args, and evaluate.
+    /// The scrutinee of the `case` term `term` is being evaluated. The term is
+    /// shared, not copied.
     Cases {
-        branches: Vec<Rc<Term>>,
+        term: Rc<Term>,
         env: Env,
     },
 }

@@ -56,14 +56,14 @@ pub fn readback(value: Value) -> Result<Term, String> {
 }
 
 fn quote(term: Term, env: &Env, depth: u64) -> Result<Term, String> {
-    let sub = |t: Rc<Term>, d: u64| -> Result<Rc<Term>, String> {
-        Ok(Rc::new(quote(rc_into_term(t), env, d)?))
+    let sub = |t: &Rc<Term>, d: u64| -> Result<Rc<Term>, String> {
+        Ok(Rc::new(quote(rc_into_term(Rc::clone(t)), env, d)?))
     };
-    Ok(match term {
-        Term::Var(i) if i <= depth => Term::Var(i),
+    Ok(match &term {
+        Term::Var(i) if *i <= depth => Term::Var(*i),
         Term::Var(i) => {
             let captured = env
-                .lookup(i - depth)
+                .lookup(*i - depth)
                 .map_err(|e| format!("captured Var({i}) lookup failed: {e}"))?
                 .clone();
             readback(captured)?
@@ -72,13 +72,13 @@ fn quote(term: Term, env: &Env, depth: u64) -> Result<Term, String> {
         Term::App(f, a) => Term::App(sub(f, depth)?, sub(a, depth)?),
         Term::Delay(b) => Term::Delay(sub(b, depth)?),
         Term::Force(b) => Term::Force(sub(b, depth)?),
-        Term::Const(c) => Term::Const(c),
+        Term::Const(c) => Term::Const(c.clone()),
         Term::Error => Term::Error,
-        Term::Builtin(id) => Term::Builtin(id),
+        Term::Builtin(id) => Term::Builtin(*id),
         Term::Constr { tag, args } => Term::Constr {
-            tag,
+            tag: *tag,
             args: args
-                .into_iter()
+                .iter()
                 .map(|a| sub(a, depth))
                 .collect::<Result<_, _>>()?,
         },
@@ -88,7 +88,7 @@ fn quote(term: Term, env: &Env, depth: u64) -> Result<Term, String> {
         } => Term::Case {
             scrutinee: sub(scrutinee, depth)?,
             branches: branches
-                .into_iter()
+                .iter()
                 .map(|b| sub(b, depth))
                 .collect::<Result<_, _>>()?,
         },

@@ -329,14 +329,13 @@ fn flat_round_trips_data_constant() {
     let decoded = Program::from_flat(&flat).expect("decode Data constant program");
 
     assert_eq!(decoded.version, ver(1, 0, 0));
-    let Term::Lam(body) = decoded.term else {
+    let Term::Lam(body) = &decoded.term else {
         panic!("expected Lam");
     };
-    // body is Rc<Term>; clone to get an owned Term for pattern matching.
-    let Term::Const(Constant::Data(d)) = (*body).clone() else {
+    let Term::Const(Constant::Data(d)) = &**body else {
         panic!("expected Const(Data(_))");
     };
-    assert_eq!(*d, data_val, "Data constant must survive flat round-trip");
+    assert_eq!(**d, data_val, "Data constant must survive flat round-trip");
 }
 
 /// A program containing a `List(Integer)` constant must round-trip.
@@ -364,12 +363,12 @@ fn flat_round_trips_list_integer_constant() {
     let Term::Const(Constant::ProtoList {
         elements: decoded_elems,
         ..
-    }) = decoded.term
+    }) = &decoded.term
     else {
         panic!("expected Const(ProtoList)");
     };
     assert_eq!(
-        decoded_elems.into_vec(),
+        decoded_elems.clone().into_vec(),
         elements,
         "List elements must survive flat round-trip"
     );
@@ -394,11 +393,11 @@ fn flat_round_trips_pair_constant() {
     let flat = program.to_flat().expect("encode Pair program");
     let decoded = Program::from_flat(&flat).expect("decode Pair program");
 
-    let Term::Const(Constant::ProtoPair { a, b, .. }) = decoded.term else {
+    let Term::Const(Constant::ProtoPair { a, b, .. }) = &decoded.term else {
         panic!("expected Const(ProtoPair)");
     };
-    assert_eq!(*a, Constant::Integer(BigInt::from(99i64)));
-    assert_eq!(*b, Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef]));
+    assert_eq!(**a, Constant::Integer(BigInt::from(99i64)));
+    assert_eq!(**b, Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef]));
 }
 
 /// A program containing a `List(Data)` constant must round-trip.
@@ -427,11 +426,11 @@ fn flat_round_trips_list_data_constant() {
     let Term::Const(Constant::ProtoList {
         elements: decoded_items,
         ..
-    }) = decoded.term
+    }) = &decoded.term
     else {
         panic!("expected Const(ProtoList)");
     };
-    assert_eq!(decoded_items.into_vec(), items);
+    assert_eq!(decoded_items.clone().into_vec(), items);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -657,10 +656,10 @@ fn flat_round_trips_large_integer_constant() {
     };
     let flat = program.to_flat().expect("encode large integer");
     let decoded = Program::from_flat(&flat).expect("decode large integer");
-    let Term::Const(Constant::Integer(n)) = decoded.term else {
+    let Term::Const(Constant::Integer(n)) = &decoded.term else {
         panic!("expected Const(Integer)");
     };
-    assert_eq!(n, large, "large Integer must survive flat round-trip");
+    assert_eq!(*n, large, "large Integer must survive flat round-trip");
 }
 
 /// Negative integers must round-trip correctly via zig-zag.
@@ -676,10 +675,10 @@ fn flat_round_trips_negative_integer_constant() {
         };
         let flat = program.to_flat().expect("encode negative int");
         let decoded = Program::from_flat(&flat).expect("decode negative int");
-        let Term::Const(Constant::Integer(v)) = decoded.term else {
+        let Term::Const(Constant::Integer(v)) = &decoded.term else {
             panic!("expected Const(Integer)");
         };
-        assert_eq!(v, BigInt::from(n), "negative int {n} must round-trip");
+        assert_eq!(*v, BigInt::from(n), "negative int {n} must round-trip");
     }
 }
 

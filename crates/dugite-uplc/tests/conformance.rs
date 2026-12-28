@@ -362,8 +362,9 @@ fn readback(value: Value) -> Result<Term, String> {
 /// `i > depth` is a capture and resolves to `env.lookup(i - depth)`
 /// (1-based, innermost first), itself read back recursively.
 fn quote_term(term: Term, env: &Env, depth: u64) -> Result<Term, String> {
-    Ok(match term {
+    Ok(match &term {
         Term::Var(i) => {
+            let i = *i;
             if i <= depth {
                 Term::Var(i)
             } else {
@@ -376,31 +377,46 @@ fn quote_term(term: Term, env: &Env, depth: u64) -> Result<Term, String> {
                 readback(captured)?
             }
         }
-        Term::Lam(body) => Term::Lam(Rc::new(quote_term(rc_into_term(body), env, depth + 1)?)),
+        Term::Lam(body) => Term::Lam(Rc::new(quote_term(
+            rc_into_term(Rc::clone(body)),
+            env,
+            depth + 1,
+        )?)),
         Term::App(f, a) => Term::App(
-            Rc::new(quote_term(rc_into_term(f), env, depth)?),
-            Rc::new(quote_term(rc_into_term(a), env, depth)?),
+            Rc::new(quote_term(rc_into_term(Rc::clone(f)), env, depth)?),
+            Rc::new(quote_term(rc_into_term(Rc::clone(a)), env, depth)?),
         ),
-        Term::Const(c) => Term::Const(c),
-        Term::Delay(body) => Term::Delay(Rc::new(quote_term(rc_into_term(body), env, depth)?)),
-        Term::Force(body) => Term::Force(Rc::new(quote_term(rc_into_term(body), env, depth)?)),
+        Term::Const(c) => Term::Const(c.clone()),
+        Term::Delay(body) => Term::Delay(Rc::new(quote_term(
+            rc_into_term(Rc::clone(body)),
+            env,
+            depth,
+        )?)),
+        Term::Force(body) => Term::Force(Rc::new(quote_term(
+            rc_into_term(Rc::clone(body)),
+            env,
+            depth,
+        )?)),
         Term::Error => Term::Error,
-        Term::Builtin(id) => Term::Builtin(id),
+        Term::Builtin(id) => Term::Builtin(*id),
         Term::Constr { tag, args } => {
             let mut out: Vec<Rc<Term>> = Vec::with_capacity(args.len());
             for a in args {
-                out.push(Rc::new(quote_term(rc_into_term(a), env, depth)?));
+                out.push(Rc::new(quote_term(rc_into_term(Rc::clone(a)), env, depth)?));
             }
-            Term::Constr { tag, args: out }
+            Term::Constr {
+                tag: *tag,
+                args: out,
+            }
         }
         Term::Case {
             scrutinee,
             branches,
         } => {
-            let scrutinee = Rc::new(quote_term(rc_into_term(scrutinee), env, depth)?);
+            let scrutinee = Rc::new(quote_term(rc_into_term(Rc::clone(scrutinee)), env, depth)?);
             let mut out: Vec<Rc<Term>> = Vec::with_capacity(branches.len());
             for b in branches {
-                out.push(Rc::new(quote_term(rc_into_term(b), env, depth)?));
+                out.push(Rc::new(quote_term(rc_into_term(Rc::clone(b)), env, depth)?));
             }
             Term::Case {
                 scrutinee,
