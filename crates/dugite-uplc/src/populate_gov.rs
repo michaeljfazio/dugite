@@ -1476,6 +1476,7 @@ mod tests {
             pool_owners: vec![],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         };
         let c = PrimCert::PoolRegistration(params);
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();

@@ -538,12 +538,16 @@ fn relays() -> Ty {
     ])
 }
 
-/// Conway certificates, one of each shape that holds a record.
-fn conway_certs() -> Vec<Ty> {
+/// Certificates of Conway, or of Dijkstra, one of each shape that holds a record.
+fn conway_certs(dijkstra: bool) -> Vec<Ty> {
     let c = |n| cred(0, n);
     vec![
-        // 0 stake_registration
-        rec(K::Named, vec![leaf(uint(0)), c(1)]),
+        // 0 stake_registration, which Dijkstra has with a deposit only (7)
+        if dijkstra {
+            rec(K::Named, vec![leaf(uint(7)), c(1), leaf(uint(5))])
+        } else {
+            rec(K::Named, vec![leaf(uint(0)), c(1)])
+        },
         // 3 pool_registration: `1 + 9` flat fields, relays, metadata
         rec(
             K::Named,
@@ -649,6 +653,14 @@ fn gov_actions() -> Vec<Ty> {
 }
 
 fn conway_body() -> Ty {
+    body_with(conway_certs(false))
+}
+
+fn dijkstra_body() -> Ty {
+    body_with(conway_certs(true))
+}
+
+fn body_with(certificates: Vec<Ty>) -> Ty {
     let voter = rec(K::Named, vec![leaf(uint(0)), leaf(hash28(0x66))]);
     // `VotingProcedure` (`Procedures.hs:456`)
     let vp = rec(K::RecDGated, vec![leaf(uint(1)), anchor()]);
@@ -656,7 +668,7 @@ fn conway_body() -> Ty {
         (0, Ty::Seq(vec![txin(0xa1), txin(0xa2)])),
         (1, Ty::Seq(vec![out_map_full(), out_legacy()])),
         (2, leaf(uint(200_000))),
-        (4, Ty::Seq(conway_certs())),
+        (4, Ty::Seq(certificates)),
         (13, Ty::Seq(vec![txin(0xa3)])),
         (16, out_map_full()),
         (18, Ty::Seq(vec![txin(0xa4)])),
@@ -999,7 +1011,7 @@ fn conway_tx_forms_match_the_model_map_redeemers() {
 #[test]
 fn dijkstra_tx_forms_match_the_model() {
     // Dijkstra decodes at version 12 and takes the map-form redeemers only.
-    let ty = conway_tx(conway_body(), witness_set(redeemers_map()));
+    let ty = conway_tx(dijkstra_body(), witness_set(redeemers_map()));
     run_tx("dijkstra tx", 7, 12, &ty, 400);
 }
 
@@ -1027,7 +1039,7 @@ fn dijkstra_block_forms_match_the_model() {
     let tx = rec(
         K::Named,
         vec![
-            conway_body(),
+            dijkstra_body(),
             witness_set(redeemers_map()),
             null(),
             leaf(vec![0xf5]),

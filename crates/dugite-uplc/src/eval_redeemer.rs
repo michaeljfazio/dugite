@@ -2609,6 +2609,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -2620,6 +2621,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![script_cbor.clone()],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![Redeemer {
                 tag: RedeemerTag::Spend,
@@ -2881,6 +2883,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -2892,6 +2895,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![script_cbor.clone()],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![Redeemer {
                 tag: RedeemerTag::Spend,
@@ -3186,6 +3190,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -3198,6 +3203,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![Redeemer {
                 tag: RedeemerTag::Spend,

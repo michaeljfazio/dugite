@@ -1506,6 +1506,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -1517,6 +1518,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -1814,6 +1816,7 @@ mod tests {
             pool_owners: vec![pool_id],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         };
 
         let mut tx = make_tx(Hash32::from_bytes([52u8; 32]), vec![], vec![], 0);

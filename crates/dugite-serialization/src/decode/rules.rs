@@ -33,6 +33,7 @@ use dugite_primitives::transaction::{
 };
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 
+use super::dijkstra_tx;
 use super::era_conway as conway;
 use super::helpers;
 use super::reader::Reader;
@@ -48,7 +49,7 @@ std::thread_local! {
 /// Run `f` with every rule-level decoder that takes no `era` argument reading at `era`'s Haskell
 /// decoder version, exactly as the production block and transaction decoders do for that era
 /// (`Reader::for_era`).  Several Haskell decoders change with the decoder version (the `RecD`
-/// records, the `Tuple` instance and the byte-string chunk rule all change at 12), so a bare
+/// records and the `Tuple` instance change at 12), so a bare
 /// `ex_units` decoded for a Dijkstra sample must read at version 12, not at Conway's version.
 /// Without this scope a decoder reads at the Conway version, as before.
 pub fn with_era<R>(era: Era, f: impl FnOnce() -> R) -> R {
@@ -194,17 +195,20 @@ pub fn block_header(bytes: &[u8], era: Era) -> Res<BlockHeader> {
 
 pub fn transaction(bytes: &[u8], era: Era) -> Res<Transaction> {
     match era {
-        Era::Dijkstra => conway::decode_dijkstra_tx_standalone(bytes),
-        _ => conway::decode_conway_tx_standalone(bytes, era),
+        Era::Dijkstra => dijkstra_tx::decode_dijkstra_tx_standalone(bytes),
+        _ => conway::decode_conway_tx_standalone(bytes),
     }
 }
 
 pub fn transaction_body(bytes: &[u8], era: Era) -> Res<TransactionBody> {
-    whole(bytes, |r| conway::decode_conway_tx_body(r, era))
+    match era {
+        Era::Dijkstra => whole(bytes, dijkstra_tx::decode_dijkstra_tx_body),
+        _ => whole(bytes, conway::decode_conway_tx_body),
+    }
 }
 
 pub fn sub_transaction_body(bytes: &[u8]) -> Res<SubTransaction> {
-    whole(bytes, conway::decode_sub_tx_body)
+    whole(bytes, dijkstra_tx::decode_sub_tx_body)
 }
 
 pub fn transaction_witness_set(bytes: &[u8], era: Era) -> Res<TransactionWitnessSet> {
@@ -360,12 +364,12 @@ pub fn cost_models(bytes: &[u8]) -> Res<CostModels> {
 }
 
 pub fn account_balance_interval(bytes: &[u8]) -> Res<AccountBalanceInterval> {
-    whole(bytes, conway::decode_account_balance_interval)
+    whole(bytes, dijkstra_tx::decode_account_balance_interval)
 }
 
 pub fn account_balance_intervals(bytes: &[u8]) -> Res<Vec<(Vec<u8>, AccountBalanceInterval)>> {
     whole(bytes, |r| {
-        let v = conway::decode_account_balance_intervals(r)?;
+        let v = dijkstra_tx::decode_account_balance_intervals(r)?;
         helpers::require_non_empty(v.is_empty(), "AccountBalanceIntervals")?;
         Ok(v)
     })

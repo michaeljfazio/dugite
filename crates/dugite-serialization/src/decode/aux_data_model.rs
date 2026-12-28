@@ -17,12 +17,6 @@
 //! - `Decoder.hs:810-832`: `Map` decoding, duplicates rejected from version 9.
 //! - `Metadata.hs:decodeMetadatum`, `Scripts.hs` of Shelley/Allegra/Dijkstra, `Credential.hs`.
 //!
-//! Two leaf behaviours are deliberately NOT the upstream ones, because this change leaves them
-//! as they were: Haskell accepts an indefinite byte string for a key hash and for a metadatum
-//! chunk from decoder version 12 (`decodeByteArray`, `decodeBytes`), and dugite reads both
-//! definite-only (tracked in #1260). The model pins the definite-only
-//! reading at every version, so a disagreement it reports is about the aux-data grammar.
-//!
 //! The 64-byte metadatum leaf bound (`Metadata.hs`, enforced above decoder version 2) is
 //! enforced by dugite's Phase-1 rule rather than at decode time; the model reports it as
 //! [`Why::Oversize`] so the harness can keep it apart from a real disagreement.
@@ -344,21 +338,10 @@ mod model {
         }
     }
 
-    /// `[PlutusBinary]`: definite byte strings (indefinite from version 12).
-    fn plutus_list(c: &mut Cur, v: u32) -> M<()> {
+    /// `[PlutusBinary]`: definite byte strings.
+    fn plutus_list(c: &mut Cur) -> M<()> {
         c.list(|c| match c.head()? {
             (2, Arg::Val(n)) => c.payload(n).map(|_| ()),
-            (2, Arg::Indef) if v >= 12 => {
-                while !c.is_break() {
-                    match c.head()? {
-                        (2, Arg::Val(n)) => {
-                            c.payload(n)?;
-                        }
-                        _ => return Err(Why::Bad),
-                    }
-                }
-                c.eat_break()
-            }
             _ => Err(Why::Bad),
         })
     }
@@ -405,10 +388,10 @@ mod model {
                     match k {
                         0 => metadata_map(c, v),
                         1 => c.list(|c| script(c, d)),
-                        2 if v >= 5 => plutus_list(c, v),
-                        3 if v >= 7 => plutus_list(c, v),
-                        4 if v >= 9 => plutus_list(c, v),
-                        5 if v >= 12 => plutus_list(c, v),
+                        2 if v >= 5 => plutus_list(c),
+                        3 if v >= 7 => plutus_list(c),
+                        4 if v >= 9 => plutus_list(c),
+                        5 if v >= 12 => plutus_list(c),
                         _ => Err(Why::Bad),
                     }
                 };

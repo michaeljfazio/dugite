@@ -2,6 +2,7 @@ use crate::cbor::*;
 use dugite_primitives::transaction::*;
 
 use super::governance::{encode_drep, encode_optional_anchor};
+use super::transaction::{encode_plain_array, encode_tagged_set};
 
 /// Encode a credential [type, hash]
 pub(crate) fn encode_credential(cred: &dugite_primitives::credentials::Credential) -> Vec<u8> {
@@ -75,26 +76,37 @@ pub(crate) fn encode_relay(relay: &Relay) -> Vec<u8> {
     }
 }
 
-/// Encode pool parameters
-pub(crate) fn encode_pool_params(params: &PoolParams) -> Vec<u8> {
+/// Encode pool parameters. `dijkstra` writes the owners as the ledger does from version 9 on, a
+/// set behind tag 258; the encoder of the earlier eras writes a plain array.
+fn encode_pool_params(params: &PoolParams, dijkstra: bool) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend(encode_hash28(&params.operator));
     buf.extend(encode_hash32(&params.vrf_keyhash));
+    // `withStakePoolParamsFlatEncoding`: nothing is written when there is no key.
+    if let Some(key) = params.bls_key.as_ref().filter(|_| dijkstra) {
+        buf.extend(encode_array_header(2));
+        buf.extend(encode_bytes(&key.public_key));
+        buf.extend(encode_bytes(&key.possession_proof));
+    }
     buf.extend(encode_uint(params.pledge.0));
     buf.extend(encode_uint(params.cost.0));
     buf.extend(encode_rational(&params.margin));
     buf.extend(encode_bytes(&params.reward_account));
 
-    // pool_owners as set
-    buf.extend(encode_array_header(params.pool_owners.len()));
-    for owner in &params.pool_owners {
-        buf.extend(encode_hash28(owner));
-    }
-
-    // relays
-    buf.extend(encode_array_header(params.relays.len()));
-    for relay in &params.relays {
-        buf.extend(encode_relay(relay));
+    if dijkstra {
+        // `Set` and `StrictSeq` of `withStakePoolParamsFlatEncoding` (cardano-ledger 12.0.1
+        // `State/StakePool.hs`).
+        buf.extend(encode_tagged_set(&params.pool_owners, encode_hash28));
+        buf.extend(encode_plain_array(&params.relays, encode_relay));
+    } else {
+        buf.extend(encode_array_header(params.pool_owners.len()));
+        for owner in &params.pool_owners {
+            buf.extend(encode_hash28(owner));
+        }
+        buf.extend(encode_array_header(params.relays.len()));
+        for relay in &params.relays {
+            buf.extend(encode_relay(relay));
+        }
     }
 
     // pool_metadata
@@ -114,7 +126,18 @@ pub(crate) fn encode_pool_metadata(meta: &PoolMetadata) -> Vec<u8> {
     buf
 }
 
-/// Encode a certificate
+/// Encode a certificate of a Dijkstra transaction.
+pub fn encode_dijkstra_certificate(cert: &Certificate) -> Vec<u8> {
+    let Certificate::PoolRegistration(params) = cert else {
+        return encode_certificate(cert);
+    };
+    let mut buf = encode_array_header(10 + usize::from(params.bls_key.is_some()));
+    buf.extend(encode_uint(3));
+    buf.extend(encode_pool_params(params, true));
+    buf
+}
+
+/// Encode a certificate, as the eras before Dijkstra have it
 pub fn encode_certificate(cert: &Certificate) -> Vec<u8> {
     match cert {
         Certificate::StakeRegistration(cred) => {
@@ -161,7 +184,7 @@ pub fn encode_certificate(cert: &Certificate) -> Vec<u8> {
         Certificate::PoolRegistration(params) => {
             let mut buf = encode_array_header(10);
             buf.extend(encode_uint(3));
-            buf.extend(encode_pool_params(params));
+            buf.extend(encode_pool_params(params, false));
             buf
         }
         Certificate::PoolRetirement { pool_hash, epoch } => {
@@ -369,6 +392,7 @@ mod tests {
             pool_owners: vec![zero28()],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         }
     }
 
@@ -553,7 +577,7 @@ mod tests {
     #[test]
     fn test_encode_pool_params_basic_structure() {
         let params = make_pool_params();
-        let encoded = encode_pool_params(&params);
+        let encoded = encode_pool_params(&params, false);
 
         // Starts with operator bstr(28) — 0x58 0x1c
         assert_eq!(encoded[0], 0x58, "operator bstr prefix");
@@ -571,7 +595,7 @@ mod tests {
     #[test]
     fn test_encode_pool_params_null_metadata() {
         let params = make_pool_params();
-        let encoded = encode_pool_params(&params);
+        let encoded = encode_pool_params(&params, false);
         // Last byte should be 0xf6 (null) since pool_metadata is None
         assert_eq!(*encoded.last().unwrap(), 0xf6, "null pool_metadata");
     }
@@ -596,10 +620,9 @@ mod tests {
         }
     }
 
-    /// `decodeByteArray` takes a chunked string from decoder version 12 (`Decoder.hs`
-    /// L1379-1384) and joins the chunks; below it, a chunked string does not decode.
+    /// `decodeByteArray` takes a definite string only (`Decoder.hs:1380-1384`).
     #[test]
-    fn a_chunked_pool_metadata_hash_decodes_from_dijkstra_on() {
+    fn a_chunked_pool_metadata_hash_does_not_decode() {
         use dugite_primitives::era::Era;
         let wire = [
             &[0x82, 0x61, b'u', 0x5f, 0x54][..],
@@ -611,11 +634,10 @@ mod tests {
         .concat();
         for era in [Era::Shelley, Era::Conway, Era::Dijkstra] {
             let mut r = crate::decode::reader::Reader::for_era(&wire, era);
-            let hash = crate::decode::era_shelley::read_pool_metadata(&mut r)
-                .ok()
-                .map(|md| md.expect("not null").hash);
-            let joined = [&[0xab; 20][..], &[0xcd; 13]].concat();
-            assert_eq!(hash, (era == Era::Dijkstra).then_some(joined), "{era:?}");
+            assert!(
+                crate::decode::era_shelley::read_pool_metadata(&mut r).is_err(),
+                "{era:?}"
+            );
         }
     }
 
@@ -626,7 +648,7 @@ mod tests {
             url: "https://my.pool".to_string(),
             hash: vec![0; 32],
         });
-        let encoded = encode_pool_params(&params);
+        let encoded = encode_pool_params(&params, false);
         // Last byte should NOT be null — it should be part of hash32
         // The metadata section starts with array(2)
         // We just verify it doesn't end in 0xf6
@@ -1197,6 +1219,7 @@ mod tests {
                 pool_owners: vec![Hash28::from_bytes([0x77; 28])],
                 relays: vec![],
                 pool_metadata: None,
+                bls_key: None,
             }),
             Certificate::VoteRegDeleg {
                 credential: key.clone(),

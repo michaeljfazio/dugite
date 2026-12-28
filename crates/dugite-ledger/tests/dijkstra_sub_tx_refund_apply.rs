@@ -161,6 +161,7 @@ fn block_of(tx: Transaction) -> Block {
 
 /// Apply one block; `deposit` is the entry held for the (registered) credential.
 fn apply(tx: Transaction, deposit: Option<u64>) -> (LedgerState, Result<(), String>) {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = PV;
     let mut ledger = LedgerState::new(params.clone());

@@ -158,6 +158,7 @@ fn build_tx_bytes(
         plutus_v1_scripts: vec![],
         plutus_v2_scripts: vec![],
         plutus_v3_scripts: vec![],
+        plutus_v4_scripts: Vec::new(),
         plutus_data: vec![],
         redeemers: vec![],
         raw_redeemers_cbor: None,

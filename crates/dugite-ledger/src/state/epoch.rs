@@ -1203,6 +1203,7 @@ mod tests {
             pool_owners: vec![pool_id],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         }
     }
 

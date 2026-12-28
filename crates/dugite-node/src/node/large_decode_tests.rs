@@ -89,6 +89,7 @@ fn with_auxiliary_scripts(i: u32, fill: impl FnOnce(&mut AuxiliaryData)) -> Vec<
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: vec![],
             raw_cbor: None,
         };
         fill(&mut aux);

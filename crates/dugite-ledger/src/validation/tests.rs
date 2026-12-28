@@ -84,6 +84,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -95,6 +96,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -552,6 +554,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -563,6 +566,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -646,6 +650,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -657,6 +662,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -1989,6 +1995,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         });
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
@@ -2011,6 +2018,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         });
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
@@ -2126,6 +2134,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -2137,6 +2146,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -2344,6 +2354,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -2355,6 +2366,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0x01]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -2450,6 +2462,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -2461,6 +2474,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0x01]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![Redeemer {
                     tag: RedeemerTag::Spend,
@@ -2722,6 +2736,7 @@ mod tests {
             pool_owners: vec![pool_owner_hash()],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         }
     }
 
@@ -3027,6 +3042,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -3038,6 +3054,7 @@ mod tests {
                 plutus_v1_scripts,
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers,
                 raw_redeemers_cbor: None,
@@ -3984,6 +4001,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         });
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 200, None);
@@ -4033,6 +4051,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         tx.auxiliary_data = Some(empty_aux);
@@ -4063,6 +4082,7 @@ mod tests {
             plutus_v1_scripts: vec![vec![0x01, 0x02, 0x03]],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         tx.auxiliary_data = Some(script_only_aux);
@@ -4096,6 +4116,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![vec![0xAA, 0xBB]],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         tx.auxiliary_data = Some(mixed_aux);
@@ -4830,6 +4851,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -4841,6 +4863,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Reward redeemer — this is the bug we are testing.
                 redeemers: vec![],
@@ -4936,6 +4959,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -4947,6 +4971,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xAB]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Reward redeemer at index 0 — matches the single withdrawal.
                 redeemers: vec![Redeemer {
@@ -5056,6 +5081,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5068,6 +5094,7 @@ mod tests {
                 // The Plutus V2 script is present in the witness set.
                 plutus_v2_scripts: vec![script_bytes],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Mint redeemer — this is the bug we are testing.
                 redeemers: vec![],
@@ -5164,6 +5191,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5175,6 +5203,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![script_bytes],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Mint redeemer at index 0 — matches the single minting policy.
                 redeemers: vec![Redeemer {
@@ -5295,6 +5324,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5306,6 +5336,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![script_a, script_b],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Only the first policy has a redeemer.
                 redeemers: vec![Redeemer {
@@ -5448,6 +5479,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5459,6 +5491,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![script_a, script_b],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Spend redeemers for sorted index 0 (input_a) and index 1 (input_b).
                 redeemers: vec![
@@ -5589,6 +5622,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5600,6 +5634,7 @@ mod tests {
                 plutus_v1_scripts: vec![script_v1],
                 plutus_v2_scripts: vec![script_v2],
                 plutus_v3_scripts: vec![script_v3],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -5699,6 +5734,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5710,6 +5746,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![script_v2],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -5837,6 +5874,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5849,6 +5887,7 @@ mod tests {
                 // Script body NOT in witness set — it's in the reference input.
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No redeemers — must trigger MissingSpendRedeemer.
                 redeemers: vec![],
@@ -5971,6 +6010,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -5982,6 +6022,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Spend redeemer at index 0 — matches the single script-locked input.
                 redeemers: vec![Redeemer {
@@ -6106,6 +6147,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6117,6 +6159,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Cert redeemer — this is what we are testing.
                 redeemers: vec![],
@@ -6213,6 +6256,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6224,6 +6268,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xAA]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Cert redeemer at index 0 — matches the certificate.
                 redeemers: vec![Redeemer {
@@ -6329,6 +6374,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6340,6 +6386,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -6434,6 +6481,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6445,6 +6493,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xCC]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Cert redeemer — registration must not require one.
                 redeemers: vec![],
@@ -6556,6 +6605,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6567,6 +6617,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script.clone()],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers,
                 raw_redeemers_cbor: None,
@@ -6691,6 +6742,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6702,6 +6754,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Cert redeemer — VKey credential must not require one.
                 redeemers: vec![],
@@ -6818,6 +6871,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6829,6 +6883,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![script_a, script_b],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Only cert index 1 has a redeemer.  Index 2 is missing.
                 redeemers: vec![Redeemer {
@@ -6961,6 +7016,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -6972,6 +7028,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script.clone()],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -7041,6 +7098,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7052,6 +7110,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Cert redeemer — must trigger MissingRedeemer.
                 redeemers: vec![],
@@ -7149,6 +7208,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7160,6 +7220,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -7275,6 +7336,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7287,6 +7349,7 @@ mod tests {
                 // Include a V2 script — the DRep voter's script credential.
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Vote redeemer — this is what we are testing.
                 redeemers: vec![],
@@ -7395,6 +7458,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7406,6 +7470,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xE2]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Vote redeemer at index 0 — matches the script DRep voter.
                 redeemers: vec![Redeemer {
@@ -7525,6 +7590,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7536,6 +7602,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // Redeemer at index 1, but the script voter is at position 0.
                 redeemers: vec![Redeemer {
@@ -7658,6 +7725,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7669,6 +7737,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xE4]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Vote redeemer — but none is required for a key-credential voter.
                 redeemers: vec![],
@@ -7776,6 +7845,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7787,6 +7857,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xE5]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -7898,6 +7969,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -7910,6 +7982,7 @@ mod tests {
                 // Include the constitutionality script so check_script_redeemers
                 // treats this as a Plutus transaction.
                 plutus_v3_scripts: vec![vec![0xF1]],
+                plutus_v4_scripts: Vec::new(),
                 plutus_v2_scripts: vec![],
                 plutus_data: vec![],
                 // No Propose redeemer — this is what we are testing.
@@ -8022,6 +8095,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -8032,6 +8106,7 @@ mod tests {
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
                 plutus_v3_scripts: vec![vec![0xF3]],
+                plutus_v4_scripts: Vec::new(),
                 plutus_v2_scripts: vec![],
                 plutus_data: vec![],
                 redeemers: vec![],
@@ -8134,6 +8209,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -8145,6 +8221,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xF4]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 // No Propose redeemer — must not be required when policy_hash is None.
                 redeemers: vec![],
@@ -8246,6 +8323,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -8257,6 +8335,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![vec![0xF5]],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -8360,6 +8439,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -8370,6 +8450,7 @@ mod tests {
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
                 plutus_v3_scripts: vec![vec![0xF6]],
+                plutus_v4_scripts: Vec::new(),
                 plutus_v2_scripts: vec![],
                 plutus_data: vec![],
                 // Propose redeemer at index 0 — matches the ParameterChange proposal.
@@ -8523,6 +8604,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: Vec::new(),
@@ -8534,6 +8616,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script_bytes],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![Redeemer {
                     tag: RedeemerTag::Spend,
@@ -8641,6 +8724,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: Vec::new(),
@@ -8652,6 +8736,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_script_bytes], // Plutus V2 script present
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![], // NO Spend redeemer — this is the bug scenario
                 raw_redeemers_cbor: None,
@@ -8821,6 +8906,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: Vec::new(),
@@ -8833,6 +8919,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![plutus_v2_bytes],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![Redeemer {
                     tag: RedeemerTag::Spend,
@@ -8999,6 +9086,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9010,6 +9098,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // No datum witness supplied — must trigger MissingDatumWitness.
                 plutus_data: vec![],
                 redeemers: vec![],
@@ -9091,6 +9180,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9102,6 +9192,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // Matching datum supplied — no error expected.
                 plutus_data: vec![datum],
                 redeemers: vec![],
@@ -9180,6 +9271,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9191,6 +9283,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // No witness datum — inline UTxO datum is sufficient.
                 plutus_data: vec![],
                 redeemers: vec![],
@@ -9272,6 +9365,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9283,6 +9377,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // No datum witness — VKey input, none required.
                 plutus_data: vec![],
                 redeemers: vec![],
@@ -9364,6 +9459,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9375,6 +9471,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // Spurious datum not needed by any input or output.
                 plutus_data: vec![spurious],
                 redeemers: vec![],
@@ -9475,6 +9572,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9486,6 +9584,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // Exactly the two needed datums — no extras.
                 plutus_data: vec![datum_a, datum_b],
                 redeemers: vec![],
@@ -9577,6 +9676,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9588,6 +9688,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 // Supplemental datum matching the output's DatumHash.
                 plutus_data: vec![datum],
                 redeemers: vec![],
@@ -9665,6 +9766,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -9676,6 +9778,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -12061,6 +12164,7 @@ mod tests {
             pool_owners: vec![pool_owner_hash()],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         }
     }
 
@@ -13145,6 +13249,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: Some(raw_cbor),
         });
 
@@ -13191,6 +13296,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: Some(raw_cbor),
         });
 
@@ -13232,6 +13338,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         });
 
@@ -13984,6 +14091,7 @@ mod tests {
             pool_owners: owners,
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         })
     }
 
@@ -14589,6 +14697,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -14600,6 +14709,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -15092,6 +15202,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -15103,6 +15214,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -15321,6 +15433,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -15332,6 +15445,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,

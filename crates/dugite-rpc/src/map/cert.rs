@@ -372,6 +372,7 @@ mod tests {
                 url: "https://example.com/pool.json".into(),
                 hash: vec![0xDD; 32],
             }),
+            bls_key: None,
         };
         let cert = Certificate::PoolRegistration(params);
         let pb_cert = certificate_to_proto(&cert);

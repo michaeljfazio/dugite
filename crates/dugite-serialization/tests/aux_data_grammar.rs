@@ -287,11 +287,11 @@ fn tag_259_unknown_duplicate_and_mistyped_keys_are_rejected() {
 }
 
 #[test]
-fn plutus_script_may_be_an_indefinite_byte_string_only_from_version_12() {
+fn a_plutus_script_is_a_definite_byte_string() {
     expect(
         "indefinite plutus bytes",
         "d9 0103 a1 02 81 5f 42 0102 41 03 ff",
-        &[DIJKSTRA],
+        &[],
     );
 }
 

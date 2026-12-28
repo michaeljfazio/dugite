@@ -104,6 +104,7 @@ fn minimal_body() -> TransactionBody {
         donation: None,
         sub_transactions: vec![],
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: vec![],
         direct_deposits: ::std::collections::BTreeMap::new(),
         guards: Vec::new(),
@@ -119,6 +120,7 @@ fn empty_witness_set() -> TransactionWitnessSet {
         plutus_v1_scripts: vec![],
         plutus_v2_scripts: vec![],
         plutus_v3_scripts: vec![],
+        plutus_v4_scripts: Vec::new(),
         plutus_data: vec![],
         redeemers: vec![],
         raw_redeemers_cbor: None,
@@ -1122,6 +1124,7 @@ fn test_encode_relay_single_host_addr_all_fields() {
         pool_owners: vec![],
         relays: vec![relay],
         pool_metadata: None,
+        bls_key: None,
     }));
     // array(10) for PoolRegistration
     assert_eq!(enc[0], 0x8A);
@@ -1146,6 +1149,7 @@ fn test_encode_relay_single_host_name() {
         pool_owners: vec![],
         relays: vec![relay],
         pool_metadata: None,
+        bls_key: None,
     }));
     assert_eq!(enc[0], 0x8A); // PoolRegistration
 }
@@ -1169,6 +1173,7 @@ fn test_encode_relay_multi_host_name() {
         pool_owners: vec![],
         relays: vec![relay],
         pool_metadata: None,
+        bls_key: None,
     });
     let enc = encode_certificate(&cert);
     assert_eq!(enc[0], 0x8A);
@@ -1258,6 +1263,7 @@ fn test_encode_rational_structure() {
         pool_owners: vec![],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     });
     let enc2 = encode_certificate(&cert2);
     // Parse past the fixed fields to find the rational tag 30
@@ -1883,6 +1889,7 @@ fn test_encode_auxiliary_data_with_native_scripts() {
         plutus_v1_scripts: vec![],
         plutus_v2_scripts: vec![],
         plutus_v3_scripts: vec![],
+        plutus_v4_scripts: Vec::new(),
         raw_cbor: None,
     };
 
@@ -1906,6 +1913,7 @@ fn test_encode_auxiliary_data_with_plutus_scripts() {
         plutus_v1_scripts: vec![vec![0x01, 0x02]],
         plutus_v2_scripts: vec![vec![0x03, 0x04]],
         plutus_v3_scripts: vec![vec![0x05, 0x06]],
+        plutus_v4_scripts: Vec::new(),
         raw_cbor: None,
     };
 

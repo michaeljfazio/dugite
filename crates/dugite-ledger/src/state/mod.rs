@@ -4843,6 +4843,17 @@ pub enum LedgerError {
         slot: u64,
         certificate: &'static str,
     },
+    /// A Dijkstra transaction with a form that dugite decodes and has no rule for. See
+    /// `eras::dijkstra_unjudged`.
+    #[error(
+        "Transaction {tx_hash} in the block at slot {slot} has {form}, which this version of the \
+         node cannot judge"
+    )]
+    UnjudgedTransaction {
+        slot: u64,
+        tx_hash: String,
+        form: &'static str,
+    },
     /// Phase-2 collection/context error on a block transaction — Haskell
     /// `UtxosFailure (CollectErrors …)` (Babbage+), raised regardless of
     /// the `is_valid` tag. Block-fatal at apply (#733): a block containing

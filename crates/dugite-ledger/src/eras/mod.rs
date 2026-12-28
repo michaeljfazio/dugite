@@ -11,6 +11,7 @@ pub mod byron_witness;
 pub mod common;
 pub mod conway;
 pub mod dijkstra;
+pub mod dijkstra_unjudged;
 pub mod shelley;
 
 use std::collections::{HashMap, HashSet};

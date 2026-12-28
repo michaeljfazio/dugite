@@ -7,11 +7,12 @@
 use dugite_primitives::block::{BlockHeader, EbReferencesAnnouncement};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
+use dugite_primitives::transaction::{Certificate, PoolBlsKey};
 use dugite_serialization::{
     decode_block, decode_block_minimal, decode_wire_wrapped_block_header,
     decode_wrapped_block_header, dijkstra_header_hash, encode_block, encode_block_header,
-    encode_dijkstra_block_body, encode_dijkstra_header_body, encode_header_body_for_kes,
-    header_hash, header_size, split_block,
+    encode_dijkstra_block_body, encode_dijkstra_certificate, encode_dijkstra_header_body,
+    encode_header_body_for_kes, header_hash, header_size, split_block,
 };
 
 struct Real {
@@ -61,8 +62,7 @@ fn dijkstra_blocks() -> Vec<Real> {
     blocks
 }
 
-/// The pool registration of this block has a BLS key, which the certificate decoder does not
-/// know.
+/// The pool registration of this block has a BLS key.
 const BLS_BLOCK: &str = "dijkstra_131770082.cbor";
 const EMPTY_BLOCK: &str = "dijkstra_131760054.cbor";
 
@@ -234,9 +234,6 @@ fn a_real_block_body_has_the_hash_and_the_size_of_its_header() {
 #[test]
 fn a_real_block_round_trips_to_the_same_bytes() {
     for b in dijkstra_blocks() {
-        if b.name == BLS_BLOCK {
-            continue;
-        }
         let block = decode_block(&b.cbor).unwrap_or_else(|e| panic!("{}: {e}", b.name));
         assert_eq!(block.era, Era::Dijkstra);
         assert_eq!(block.raw_cbor.as_deref(), Some(&b.cbor[..]));
@@ -262,24 +259,28 @@ fn a_real_block_round_trips_to_the_same_bytes() {
     }
 }
 
-/// What is in a transaction and not known is an error of the whole block in both modes, and
-/// the split still gives its bytes.
+/// The key and the proof of possession of a real registration, and the certificate written again
+/// from the decoded fields.
 #[test]
-fn a_block_with_a_bls_pool_registration_is_refused_not_skipped() {
-    let cbor = fixture(BLS_BLOCK);
-    for error in [
-        decode_block(&cbor).unwrap_err().to_string(),
-        decode_block_minimal(&cbor).unwrap_err().to_string(),
-    ] {
-        assert!(
-            error.contains("transaction 0 of a Dijkstra block"),
-            "{error}"
-        );
-    }
-    let parts = split_block(&cbor[2..]).unwrap();
-    let body = &cbor[2..][parts.transactions[0].body.clone()];
-    assert_eq!(body[0] >> 5, 5, "a map");
-    assert!(parts.transactions[0].is_valid);
+fn a_real_bls_pool_registration_is_decoded_and_encoded() {
+    let block = decode_block(&fixture(BLS_BLOCK)).unwrap();
+    let tx = &block.transactions[0];
+    let [Certificate::PoolRegistration(pool)] = &tx.body.certificates[..] else {
+        panic!("{:?}", tx.body.certificates);
+    };
+    let key = pool.bls_key.as_ref().expect("a BLS key");
+    assert_eq!(key.public_key.len(), PoolBlsKey::PUBLIC_KEY_SIZE);
+    assert_eq!(
+        key.possession_proof.len(),
+        PoolBlsKey::POSSESSION_PROOF_SIZE
+    );
+    let body = tx.raw_body_cbor.as_deref().unwrap();
+    let certificate = encode_dijkstra_certificate(&tx.body.certificates[0]);
+    assert_eq!(certificate[0], 0x8b, "eleven items");
+    assert!(
+        body.windows(certificate.len()).any(|w| w == certificate),
+        "the certificate is in the original body"
+    );
 }
 
 // ── golden files ────────────────────────────────────────────────────────────────────────────

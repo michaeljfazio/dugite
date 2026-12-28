@@ -2,10 +2,9 @@
 //! keys, signatures, chain codes, bootstrap attributes, addresses, reward accounts, asset names
 //! and script bytes.
 //!
-//! Both are `ifDecoderVersionAtLeast (natVersion @12) <definite-or-indefinite> <definite>`
-//! (`Cardano.Ledger.Binary.Decoding.Decoder`, `decodeBytes` and `decodeByteArray`), so a chunked
-//! string is a decode error in every era below Dijkstra and is concatenated at Dijkstra. Each
-//! case writes ONE field chunked in an otherwise definite transaction and decodes it through
+//! Both take a definite string only (cardano-ledger 12.0.1,
+//! `Cardano/Ledger/Binary/Decoding/Decoder.hs:354-359, 1380-1384`), so a chunked string is a
+//! decode error in every era. Each case writes ONE field chunked in an otherwise definite transaction and decodes it through
 //! `decode_transaction`, the entry point the block path shares.
 
 use dugite_serialization::decode_transaction;
@@ -280,8 +279,8 @@ fn every_era_decodes_the_definite_twin() {
 }
 
 #[test]
-fn every_era_below_dijkstra_refuses_a_chunked_key_signature_address_name_or_script() {
-    for era in [SHELLEY, ALLEGRA, MARY, ALONZO, BABBAGE, CONWAY] {
+fn every_era_refuses_a_chunked_key_signature_address_name_or_script() {
+    for era in [SHELLEY, ALLEGRA, MARY, ALONZO, BABBAGE, CONWAY, DIJKSTRA] {
         for field in fields_for(era) {
             let err = decoded(era, field)
                 .expect_err(&format!("era {era}: chunked {field:?} must be refused"));
@@ -290,15 +289,5 @@ fn every_era_below_dijkstra_refuses_a_chunked_key_signature_address_name_or_scri
                 "era {era}: chunked {field:?}: unexpected error {err}"
             );
         }
-    }
-}
-
-#[test]
-fn dijkstra_concatenates_each_chunked_field_to_the_definite_value() {
-    let plain = decoded(DIJKSTRA, Field::None).unwrap();
-    for field in fields_for(DIJKSTRA) {
-        let chunked = decoded(DIJKSTRA, field)
-            .unwrap_or_else(|e| panic!("chunked {field:?} must decode at Dijkstra: {e}"));
-        assert_eq!(chunked, plain, "chunked {field:?} decodes to another value");
     }
 }

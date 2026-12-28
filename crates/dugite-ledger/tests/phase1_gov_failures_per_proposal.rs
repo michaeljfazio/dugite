@@ -128,6 +128,7 @@ fn tx_with(tag: u8, proposals: Vec<ProposalProcedure>) -> Transaction {
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: Vec::new(),
             plutus_data: Vec::new(),
             redeemers: Vec::new(),
             raw_redeemers_cbor: None,

@@ -605,40 +605,11 @@ fn proposal_script_hash(p: &dugite_primitives::transaction::ProposalProcedure) -
 /// 1. `tx.witness_set.plutus_v1_scripts`
 /// 2. `tx.witness_set.plutus_v2_scripts`
 /// 3. `tx.witness_set.plutus_v3_scripts`
-/// 4. Each `resolved` UTxO's `script_ref` (V1/V2/V3/V4 Plutus scripts).
+/// 4. `tx.witness_set.plutus_v4_scripts` (Dijkstra, witness key 8)
+/// 5. Each `resolved` UTxO's `script_ref` (V1/V2/V3/V4 Plutus scripts).
 ///
 /// With the bytes goes the language version. A native script has neither: a
 /// redeemer for one is an `Internal` error, because phase-2 only runs Plutus.
-///
-/// ## No witness-set step for PlutusV4 — deliberate, oracle-verified
-///
-/// Unlike V1/V2/V3, there is no `tx.witness_set.plutus_v4_scripts` step
-/// here, and `TransactionWitnessSet` has no such field. This is NOT a gap:
-/// `IntersectMBO/cardano-ledger` @ `4849c13d6f70e5ab46add9af6e0ec5c537b61f69`
-/// has `type TxWits DijkstraEra = AlonzoTxWits DijkstraEra` — Dijkstra
-/// reuses Alonzo's witness-set type verbatim — and BOTH branches of its
-/// `DecCBOR` (the `natVersion @12`-gated `decoderByKey` and the legacy
-/// `txWitnessField`) enumerate only keys 0-7 (vkey/native/bootstrap/v1/
-/// data/redeemers/v2/v3); any other key hard-fails via `invalidField`/
-/// `Nothing`. The Dijkstra CDDL spec generator itself
-/// (`eras/dijkstra/impl/cddl/lib/.../HuddleSpec.hs`) has a literal
-/// `-- TODO: Add plutus_v4_script at index 8 once AlonzoTxWitsRaw
-/// encoder/decoder supports it`, and the era's own test fixtures document
-/// *"PlutusV4 scripts are NOT part of Dijkstra's transaction_witness_set
-/// CDDL (only V1/V2/V3 are). Including them here would cause a roundtrip
-/// failure as they get silently dropped during serialization."*
-///
-/// A real cardano-node peer therefore cannot produce a V4 witness-set
-/// script on the wire today, and dugite must not invent a key 8 slot that
-/// doesn't exist upstream — doing so would make dugite generate/accept a
-/// CBOR shape a genuine Haskell peer can neither emit nor decode, which is
-/// exactly the kind of divergence this project treats as a defect. V4
-/// scripts are only reachable on-chain today via a `TxOut` reference
-/// script (`script` CDDL sum, tag 4) or `auxiliary_data_map` key 5 — both
-/// already handled (step 4 below, and pre-existing aux-data decoding
-/// respectively). See `ScriptLanguage`'s doc comment for the full research
-/// trail; re-check `plutus#7342` / the Dijkstra `TxWits.hs` before ever
-/// adding a witness-set arm here.
 fn find_script_bytes<'a>(
     tx: &'a Transaction,
     resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)],
@@ -646,7 +617,7 @@ fn find_script_bytes<'a>(
     use dugite_primitives::hash::blake2b_224;
 
     let mut scripts = HashMap::new();
-    // 1-3. Witness-set Plutus scripts, by language.
+    // 1-4. Witness-set Plutus scripts, by language.
     for (lang_tag, list, language) in [
         (
             1u8,
@@ -663,6 +634,11 @@ fn find_script_bytes<'a>(
             &tx.witness_set.plutus_v3_scripts,
             ScriptLanguage::PlutusV3,
         ),
+        (
+            4u8,
+            &tx.witness_set.plutus_v4_scripts,
+            ScriptLanguage::PlutusV4,
+        ),
     ] {
         for raw in list {
             let mut buf = Vec::with_capacity(1 + raw.len());
@@ -673,17 +649,14 @@ fn find_script_bytes<'a>(
                 .or_insert(Some((raw.as_slice(), language)));
         }
     }
-    // 4. Reference scripts on the resolved UTxOs.
+    // 5. Reference scripts on the resolved UTxOs.
     for (_, out, _) in resolved {
         if let Some(sref) = &out.script_ref {
             let script = match sref {
                 PrimScriptRef::PlutusV1(b) => Some((b.as_slice(), ScriptLanguage::PlutusV1)),
                 PrimScriptRef::PlutusV2(b) => Some((b.as_slice(), ScriptLanguage::PlutusV2)),
                 PrimScriptRef::PlutusV3(b) => Some((b.as_slice(), ScriptLanguage::PlutusV3)),
-                // PlutusV4 (Dijkstra) reference script — the one
-                // currently-real on-chain V4 surface (see this
-                // function's doc comment). Evaluated via the same
-                // pipeline as V3 (see `ScriptLanguage`'s doc comment).
+                // Evaluated as V3 (see `ScriptLanguage`'s doc comment).
                 PrimScriptRef::PlutusV4(b) => Some((b.as_slice(), ScriptLanguage::PlutusV4)),
                 PrimScriptRef::NativeScript { .. } => None,
             };
@@ -849,6 +822,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -863,6 +837,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -1114,8 +1089,6 @@ mod tests {
     /// covers the "resolves" half at the `resolve_redeemers` layer (the
     /// full evaluate end-to-end path is
     /// `eval_redeemer::tests::smoke_v4_ref_script_runs_and_returns_unit`).
-    /// V4 only resolves via `script_ref` — there is no witness-set slot
-    /// upstream, see this module's `find_script_bytes` doc comment.
     #[test]
     fn spend_resolves_v4_reference_script() {
         let script_bytes = vec![0x11, 0x22, 0x33, 0x44];
@@ -1132,10 +1105,7 @@ mod tests {
         let mut body = minimal_body();
         body.inputs = vec![input.clone()];
         let mut ws = empty_witness();
-        // Deliberately empty: no `plutus_v4_scripts` field exists on
-        // `TransactionWitnessSet` at all (oracle-verified — see
-        // `find_script_bytes`'s doc comment), so the script MUST resolve
-        // via `script_ref`.
+        // No V4 script in the witness set: it must resolve through `script_ref`.
         ws.redeemers = vec![Redeemer {
             tag: RedeemerTag::Spend,
             index: 0,

@@ -1126,56 +1126,16 @@ impl<'b> Reader<'b> {
             .map_err(|e| SerializationError::CborDecode(format!("bytes: {e}")))
     }
 
-    /// The decoder version from which Haskell's `decodeBytes` / `decodeString` also accept an
-    /// indefinite-length (chunked) string:
-    /// `ifDecoderVersionAtLeast (natVersion @12) decodeBytesDefOrIndef decodeBytesDefinite`
-    /// (`Cardano.Ledger.Binary.Decoding.Decoder`, `decodeBytes`, and the same shape for
-    /// `decodeString`).  Below it a chunked string is refused, exactly as cborg's plain
-    /// `decodeBytes` does.
-    pub(crate) const CHUNKED_STRING_VERSION: u8 = 12;
-
-    /// Haskell's `decodeBytes`: a definite byte string as a zero-copy slice of the buffer, or,
-    /// from decoder version [`Self::CHUNKED_STRING_VERSION`], an indefinite one with its chunks
-    /// concatenated in wire order (`decodeBytesIndefLen`; each chunk must itself be a definite
-    /// byte string).  Below that version an indefinite string is refused.
-    ///
-    /// The indefinite arm is an owned copy, NOT a slice of the original bytes.  Anything that
-    /// must be hashed over wire bytes (a transaction id, a script hash) hashes the enclosing
-    /// item's original bytes, never this value.
-    pub fn read_bytes_cow(&mut self) -> Result<std::borrow::Cow<'b, [u8]>, SerializationError> {
-        if self.decoder_version >= Self::CHUNKED_STRING_VERSION
-            && self.peek_major()? == Type::BytesIndef
-        {
-            return Ok(std::borrow::Cow::Owned(self.read_indef_bytes()?));
-        }
-        Ok(std::borrow::Cow::Borrowed(self.read_bytes()?))
-    }
-
-    /// Haskell's `decodeString`: a definite text string as a zero-copy `&str`, or, from decoder
-    /// version [`Self::CHUNKED_STRING_VERSION`], an indefinite one with its chunks concatenated
-    /// (`decodeStringIndefLen`; each chunk a definite text string).  Below that version an
-    /// indefinite string is refused.
-    pub fn read_str_cow(&mut self) -> Result<std::borrow::Cow<'b, str>, SerializationError> {
-        if self.decoder_version >= Self::CHUNKED_STRING_VERSION
-            && self.peek_major()? == Type::StringIndef
-        {
-            return Ok(std::borrow::Cow::Owned(self.read_str_owned()?));
-        }
-        Ok(std::borrow::Cow::Borrowed(self.read_str()?))
-    }
-
-    /// Haskell's `decodeBytes` as an owned `Vec<u8>`: [`read_bytes_cow`](Self::read_bytes_cow)
-    /// copied out. A definite byte string at any version; an indefinite (chunked) one, with its
-    /// chunks concatenated, ONLY from decoder version [`Self::CHUNKED_STRING_VERSION`]. Below it
-    /// a chunked string is a decode error.
+    /// Haskell's `decodeBytes` as an owned `Vec<u8>`: a definite byte string, at every decoder
+    /// version. A chunked one is refused.
     ///
     /// This is the reader for every `ByteString` / `ShortByteString` / `ByteArray` field of the
     /// Shelley-family grammar (keys, signatures, chain codes, address and reward-account bytes,
-    /// asset names, script bytes): each is `decodeBytes` or `decodeByteArray`, both gated at 12.
-    /// Use it, never [`read_bytes_owned`](Self::read_bytes_owned), for a field read at a
-    /// decoder version.
+    /// asset names, script bytes). cardano-ledger-binary 1.10.2.0 (cardano-node 12.0.1) took
+    /// back the chunked form that version 12 had in the releases before it
+    /// (`Decoding/Decoder.hs:354-359, 1380-1384, 1551-1556`).
     pub fn read_bytes_vec(&mut self) -> Result<Vec<u8>, SerializationError> {
-        Ok(self.read_bytes_cow()?.into_owned())
+        Ok(self.read_bytes()?.to_vec())
     }
 
     /// The decoder version from which a bootstrap `ChainCode` must be 32 bytes.
@@ -1187,8 +1147,7 @@ impl<'b> Reader<'b> {
 
     /// Haskell's `decodeFixedSized` (`FSC.rawDecodeFixedSized =<< decodeBytes`,
     /// `Decoder.hs:365-366`): [`read_bytes_vec`](Self::read_bytes_vec), then the length must equal
-    /// the type's fixed size or decoding fails. The length is checked AFTER chunks are
-    /// concatenated.
+    /// the type's fixed size or decoding fails.
     pub(crate) fn read_bytes_exact(
         &mut self,
         size: usize,
@@ -1218,11 +1177,10 @@ impl<'b> Reader<'b> {
         Ok(bytes)
     }
 
-    /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`, at EVERY
-    /// decoder version.
+    /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`.
     ///
-    /// **Not version-gated.** Haskell refuses a chunked byte string below decoder version 12, so
-    /// a Shelley-family field read through this accepts what the reference refuses. Use
+    /// Haskell's `decodeBytes` refuses a chunked byte string, so a Shelley-family field read
+    /// through this accepts what the reference refuses. Use
     /// [`read_bytes_vec`](Self::read_bytes_vec) for those. The only legitimate callers are the
     /// ones whose Haskell decoder is NOT `decodeBytes`: the transaction metadatum (`decodeMetadatum` accepts both forms at every
     /// version) and the bignum mantissa of `read_bigint`. The set is pinned by the
@@ -1840,11 +1798,9 @@ impl<'b> Reader<'b> {
     ///
     /// Tag 24 wraps a byte string whose content is itself valid CBOR. Used in
     /// Cardano for `InlineDatum` and some governance fields.
-    pub fn read_embedded_cbor_bytes(
-        &mut self,
-    ) -> Result<std::borrow::Cow<'b, [u8]>, SerializationError> {
+    pub fn read_embedded_cbor_bytes(&mut self) -> Result<&'b [u8], SerializationError> {
         self.expect_tag(TAG_EMBEDDED_CBOR)?;
-        self.read_bytes_cow()
+        self.read_bytes()
     }
 }
 
@@ -2892,7 +2848,7 @@ mod tests {
         data.extend(cbor_bytes(&inner_cbor));
         let mut r = Reader::new(&data);
         let result = r.read_embedded_cbor_bytes().unwrap();
-        assert_eq!(&*result, &inner_cbor[..]);
+        assert_eq!(result, &inner_cbor[..]);
     }
 
     // -----------------------------------------------------------------------
@@ -3120,25 +3076,14 @@ mod tests {
         assert_eq!(last, 11);
     }
 
-    /// `decodeBytes` (`Decoder.hs:358-363`): a chunked byte string is read only from decoder
-    /// version 12, and the chunks are concatenated in wire order.
+    /// `decodeBytes` (`Decoder.hs:354-359`): a definite byte string only, at every version.
     #[test]
-    fn read_bytes_vec_is_gated_at_version_12() {
+    fn read_bytes_vec_refuses_a_chunked_string_at_every_version() {
         let chunked = [0x5f, 0x42, 0x01, 0x02, 0x41, 0x03, 0xff];
-        for version in [2u8, 5, 7, 9, 11] {
-            let mut r = Reader::new(&chunked).with_decoder_version(version);
-            assert!(
-                r.read_bytes_vec().is_err(),
-                "a chunked byte string must be refused at decoder version {version}"
-            );
-        }
-        for version in [12u8, 13] {
-            let mut r = Reader::new(&chunked).with_decoder_version(version);
-            assert_eq!(r.read_bytes_vec().unwrap(), vec![1, 2, 3]);
-        }
-        // A definite string is read at every version, `read_bytes_owned` included.
         let definite = [0x43, 0x01, 0x02, 0x03];
-        for version in [2u8, 9, 12] {
+        for version in 2u8..=13 {
+            let mut r = Reader::new(&chunked).with_decoder_version(version);
+            assert!(r.read_bytes_vec().is_err(), "chunked, version {version}");
             let mut r = Reader::new(&definite).with_decoder_version(version);
             assert_eq!(r.read_bytes_vec().unwrap(), vec![1, 2, 3]);
         }
@@ -3146,7 +3091,7 @@ mod tests {
 
     /// The ungated `read_bytes_owned` is for the fields whose Haskell decoder is NOT
     /// `decodeBytes` (the metadatum, the bignum mantissa). Every other caller in `src/`
-    /// must use the version-gated `read_bytes_vec`, so a new production call site fails here and
+    /// must use `read_bytes_vec`, so a new production call site fails here and
     /// has to be justified. The allowlist is EXACT call sites (file plus enclosing function), so
     /// a second use inside an allowed file is caught too.
     #[test]
@@ -3155,8 +3100,6 @@ mod tests {
         let allowed: &[(&str, &str)] = &[
             // `decodeMetadatum` takes a chunked byte string at every version.
             ("decode/helpers.rs", "read_metadatum"),
-            // The auxiliary-data Plutus list, gated by its own era check.
-            ("decode/era_alonzo.rs", "read_aux_plutus_list"),
             // `read_bigint`'s bignum mantissa: a tag-2/3 payload, not a `ByteString`.
             ("decode/reader.rs", "read_bigint"),
         ];

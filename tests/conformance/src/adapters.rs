@@ -431,6 +431,7 @@ fn to_transaction_inner(tx: &TestTransaction) -> Result<Transaction, AdapterErro
         donation: tx.donation.map(Lovelace),
         sub_transactions: Vec::new(),
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: Vec::new(),
         direct_deposits: BTreeMap::new(),
         guards: Vec::new(),
@@ -447,6 +448,7 @@ fn to_transaction_inner(tx: &TestTransaction) -> Result<Transaction, AdapterErro
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: Vec::new(),
             plutus_data: Vec::new(),
             redeemers: if tx.has_redeemers {
                 vec![transaction::Redeemer {
@@ -470,6 +472,7 @@ fn to_transaction_inner(tx: &TestTransaction) -> Result<Transaction, AdapterErro
                 plutus_v1_scripts: Vec::new(),
                 plutus_v2_scripts: Vec::new(),
                 plutus_v3_scripts: Vec::new(),
+                plutus_v4_scripts: Vec::new(),
                 raw_cbor: None,
             })
         } else {
@@ -597,6 +600,7 @@ pub fn to_pool_params(params: &TestPoolParams) -> Result<transaction::PoolParams
         pool_owners,
         relays: Vec::new(),
         pool_metadata: None,
+        bls_key: None,
     })
 }
 

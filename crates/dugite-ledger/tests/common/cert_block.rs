@@ -119,6 +119,7 @@ pub fn pool(operator: u32, vrf_keyhash: Hash32) -> Certificate {
         pool_owners: vec![key_hash(operator)],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     })
 }
 

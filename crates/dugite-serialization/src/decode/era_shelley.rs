@@ -96,8 +96,9 @@ use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::{
     AuxiliaryData, BootstrapWitness, Certificate, MIRSource, MIRTarget, NativeScript, OutputDatum,
-    PoolMetadata, PoolParams, ProtocolParamUpdate, Rational, Relay, Transaction, TransactionBody,
-    TransactionInput, TransactionOutput, TransactionWitnessSet, UpdateProposal, VKeyWitness,
+    PoolBlsKey, PoolMetadata, PoolParams, ProtocolParamUpdate, Rational, Relay, Transaction,
+    TransactionBody, TransactionInput, TransactionOutput, TransactionWitnessSet, UpdateProposal,
+    VKeyWitness,
 };
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use minicbor::data::Type;
@@ -334,6 +335,7 @@ fn empty_witness_set() -> TransactionWitnessSet {
         plutus_v1_scripts: Vec::new(),
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data: Vec::new(),
         redeemers: Vec::new(),
         raw_redeemers_cbor: None,
@@ -578,6 +580,7 @@ fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
         donation: None,
         sub_transactions: Vec::new(), // Dijkstra+
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: Vec::new(), // Dijkstra+
         direct_deposits: BTreeMap::new(),      // Dijkstra+
         guards: Vec::new(),                    // Dijkstra+
@@ -677,8 +680,8 @@ fn read_multiasset_map_u64(
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, u64>>, SerializationError> {
     let policy_pairs = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes_cow()?;
-            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -789,7 +792,7 @@ pub(crate) fn read_shelley_certificate(
         }
         3 => {
             // PoolRegistration — pool_params
-            let params = read_pool_params(r)?;
+            let (params, _) = read_pool_params(r, false)?;
             Ok(Certificate::PoolRegistration(params))
         }
         4 => {
@@ -840,23 +843,21 @@ pub(crate) fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, Se
 
 /// Read a 28-byte hash used in certificates (pool hash, credential hash).
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes_cow()?;
-    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes()?;
+    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
-}
-
-/// Read pool_params from the register pool certificate.
-fn read_pool_params(r: &mut Reader<'_>) -> Result<PoolParams, SerializationError> {
-    read_pool_params_inner(r, false)
 }
 
 /// The single `pool_params` decoder, shared by every era.
 ///
 /// `strict_owners` selects `read_set_strict` (Conway PV9+ duplicate rejection)
 /// over the lenient `read_set`; that is the ONLY per-era difference in this
-/// structure, since the `pool_params` CDDL is unchanged from Shelley on.
+/// structure up to Conway. Dijkstra adds the BLS key.
+///
+/// The second value: whether something stood in the place of the BLS key, which makes the
+/// record of the certificate one element longer. It may be null.
 ///
 /// It is shared because it was not, and that cost a real bug: #670 required
 /// relays to be decoded into `Relay` values rather than skipped, and the fix
@@ -870,10 +871,10 @@ fn read_pool_params(r: &mut Reader<'_>) -> Result<PoolParams, SerializationError
 ///
 /// Three copies of a decoder is the same mechanism behind #937 (three drifted
 /// `read_metadatum` copies) and #932/#938 (triplicated body encoders).
-pub(crate) fn read_pool_params_inner(
+pub(crate) fn read_pool_params(
     r: &mut Reader<'_>,
     strict_owners: bool,
-) -> Result<PoolParams, SerializationError> {
+) -> Result<(PoolParams, bool), SerializationError> {
     // pool_params = (
     //   operator: pool_keyhash,
     //   vrf_keyhash: vrf_keyhash,
@@ -889,6 +890,11 @@ pub(crate) fn read_pool_params_inner(
     // following the cert type discriminator in the [3, ...] array.
     let operator = read_hash28_cert(r)?;
     let vrf_keyhash = read_hash32(r)?;
+    let (bls_key, bls_slot) = if r.decoder_version() >= 12 {
+        read_pool_bls_key(r)?
+    } else {
+        (None, false)
+    };
     let pledge = read_lovelace(r)?;
     let cost = read_lovelace(r)?;
     // margin: unit_interval = tag(30)[numerator, denominator]
@@ -929,7 +935,7 @@ pub(crate) fn read_pool_params_inner(
     // pool_metadata: null or [url, hash]
     let pool_metadata = read_pool_metadata(r)?;
 
-    Ok(PoolParams {
+    let params = PoolParams {
         operator,
         vrf_keyhash,
         pledge,
@@ -942,7 +948,54 @@ pub(crate) fn read_pool_params_inner(
         pool_owners,
         relays,
         pool_metadata,
-    })
+        bls_key,
+    };
+    Ok((params, bls_slot))
+}
+
+/// `decodeBlsKeyBackwardsCompatible` (cardano-ledger-core 12.0.1 `State/StakePool.hs:834-848`):
+/// an array is the key, null is consumed and means none, and anything else belongs to the next
+/// field.
+fn read_pool_bls_key(r: &mut Reader<'_>) -> Result<(Option<PoolBlsKey>, bool), SerializationError> {
+    match r.peek_major()? {
+        Type::Array | Type::ArrayIndef => {}
+        Type::Null => {
+            r.read_null()?;
+            return Ok((None, true));
+        }
+        _ => return Ok((None, false)),
+    }
+    // Both parts are `decodeFixedSized` of an uncompressed point: on the curve and not the point
+    // at infinity. The subgroup is checked with the proof, by the POOL rule (cardano-crypto-class
+    // `DSIGN/BLS12381/Internal.hs:471-480, 654-666`).
+    use blst::min_sig;
+    /// The flag in the first byte of an encoded point.
+    const INFINITY: u8 = 0x40;
+    let refuse = |what: &str, why: &str| {
+        SerializationError::CborDecode(format!("BLS key of a pool registration: {what}: {why}"))
+    };
+    let indef = r.read_record_header("BlsKey", 2)?;
+    let public_key = r.read_bytes_exact(PoolBlsKey::PUBLIC_KEY_SIZE, "BLS public key")?;
+    min_sig::PublicKey::deserialize(&public_key)
+        .map_err(|e| refuse("public key", &format!("{e:?}")))?;
+    if public_key[0] & INFINITY != 0 {
+        return Err(refuse("public key", "infinity point"));
+    }
+    let possession_proof =
+        r.read_bytes_exact(PoolBlsKey::POSSESSION_PROOF_SIZE, "BLS possession proof")?;
+    min_sig::Signature::deserialize(&possession_proof)
+        .map_err(|e| refuse("possession proof", &format!("{e:?}")))?;
+    if possession_proof[0] & INFINITY != 0 {
+        return Err(refuse("possession proof", "infinity point"));
+    }
+    r.close_record(indef)?;
+    Ok((
+        Some(PoolBlsKey {
+            public_key,
+            possession_proof,
+        }),
+        true,
+    ))
 }
 
 /// Decode a single CBOR relay structure per the Shelley+ CDDL:
@@ -1011,7 +1064,7 @@ pub(crate) fn read_opt_ipv4(r: &mut Reader<'_>) -> Result<Option<[u8; 4]>, Seria
         r.read_null()?;
         return Ok(None);
     }
-    let bytes = r.read_bytes_cow()?;
+    let bytes = r.read_bytes()?;
     if bytes.len() != 4 {
         return Err(SerializationError::CborDecode(format!(
             "ipv4: expected 4 bytes, got {}",
@@ -1019,7 +1072,7 @@ pub(crate) fn read_opt_ipv4(r: &mut Reader<'_>) -> Result<Option<[u8; 4]>, Seria
         )));
     }
     let mut a = [0u8; 4];
-    a.copy_from_slice(&bytes);
+    a.copy_from_slice(bytes);
     Ok(Some(a))
 }
 
@@ -1028,7 +1081,7 @@ pub(crate) fn read_opt_ipv6(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, Seri
         r.read_null()?;
         return Ok(None);
     }
-    let bytes = r.read_bytes_cow()?;
+    let bytes = r.read_bytes()?;
     if bytes.len() != 16 {
         return Err(SerializationError::CborDecode(format!(
             "ipv6: expected 16 bytes, got {}",
@@ -1036,7 +1089,7 @@ pub(crate) fn read_opt_ipv6(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, Seri
         )));
     }
     let mut a = [0u8; 16];
-    a.copy_from_slice(&bytes);
+    a.copy_from_slice(bytes);
     Ok(Some(a))
 }
 
@@ -1202,6 +1255,7 @@ fn decode_shelley_witness_set(
         plutus_v1_scripts: Vec::new(),
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data: Vec::new(),
         redeemers: Vec::new(),
         raw_redeemers_cbor: None,

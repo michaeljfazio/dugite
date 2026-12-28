@@ -3,7 +3,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::*;
 
-use super::certificate::encode_certificate;
+use super::certificate::{encode_certificate, encode_dijkstra_certificate};
 use super::governance::{encode_proposal_procedure, encode_voting_procedures};
 use super::script::{
     encode_bootstrap_witness, encode_metadata_map, encode_native_script, encode_redeemer_tag,
@@ -16,7 +16,7 @@ use super::value::{encode_mint, encode_value};
 /// Per Conway CDDL: `set<a> = #6.258([* a])`. The canonical encoding wraps the
 /// items in tag 258. Items are sorted lexicographically by their CBOR encoding
 /// to produce canonical ordering.
-fn encode_tagged_set<T, F>(items: &[T], encode_item: F) -> Vec<u8>
+pub(super) fn encode_tagged_set<T, F>(items: &[T], encode_item: F) -> Vec<u8>
 where
     F: Fn(&T) -> Vec<u8>,
 {
@@ -108,6 +108,28 @@ fn encode_guards(guards: &[dugite_primitives::credentials::Credential]) -> Vec<u
     })
 }
 
+/// `encodeMap encCBOR (encodeNullStrictMaybe encCBOR)` of a `Map (Credential Guard)`
+/// (`Dijkstra/TxBody.hs`, key 24): in the order Haskell gives credentials, scripts first.
+fn encode_required_top_level_guards(
+    guards: &[(
+        dugite_primitives::credentials::Credential,
+        Option<PlutusData>,
+    )],
+) -> Vec<u8> {
+    let mut sorted: Vec<_> = guards.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp_ledger(&b.0));
+    let mut buf = encode_map_open(sorted.len());
+    for (credential, data) in sorted {
+        buf.extend(super::certificate::encode_credential(credential));
+        match data {
+            Some(data) => buf.extend(encode_plutus_data(data)),
+            None => buf.extend(encode_null()),
+        }
+    }
+    encode_map_close(&mut buf, guards.len());
+    buf
+}
+
 /// Encode a `withdrawals` map: `{ reward_account => coin }`, definite up to 23 entries and
 /// indefinite above (Haskell `encodeMap`, #932).
 pub(super) fn encode_withdrawals(
@@ -130,7 +152,7 @@ pub(super) fn encode_withdrawals(
 ///
 /// Still variable-length framed: Haskell `encodeSet` below PV9 drops the 258
 /// tag but keeps `variableListLenEncoding` (#938).
-fn encode_plain_array<T, F>(items: &[T], encode_item: F) -> Vec<u8>
+pub(super) fn encode_plain_array<T, F>(items: &[T], encode_item: F) -> Vec<u8>
 where
     F: Fn(&T) -> Vec<u8>,
 {
@@ -464,6 +486,9 @@ pub(super) fn encode_witness_set_for_era(ws: &TransactionWitnessSet, era: Era) -
     if !ws.plutus_v3_scripts.is_empty() {
         count += 1;
     }
+    if !ws.plutus_v4_scripts.is_empty() {
+        count += 1;
+    }
 
     // Haskell `AlonzoTxWits` (reused by Conway) wraps witness-set keys
     // 0/1/2/3/6/7 in CBOR tag 258 from PV9 on — keys 0 and 2 because `Set`'s own
@@ -594,6 +619,18 @@ pub(super) fn encode_witness_set_for_era(ws: &TransactionWitnessSet, era: Era) -
         encode_array_close(&mut buf, ws.plutus_v3_scripts.len());
     }
 
+    if !ws.plutus_v4_scripts.is_empty() {
+        buf.extend(encode_uint(8));
+        if use_set_tag {
+            buf.extend(encode_tag(258));
+        }
+        buf.extend(encode_array_open(ws.plutus_v4_scripts.len()));
+        for s in &ws.plutus_v4_scripts {
+            buf.extend(encode_bytes(s));
+        }
+        encode_array_close(&mut buf, ws.plutus_v4_scripts.len());
+    }
+
     buf
 }
 
@@ -607,7 +644,8 @@ pub(super) fn encode_witness_set_for_era(ws: &TransactionWitnessSet, era: Era) -
 /// value must clear `raw_cbor`.
 ///
 /// Otherwise, if only metadata and no scripts: metadata map directly.
-/// Otherwise: tag 259 with map {0: metadata, 1: native_scripts, 2: plutus_v1, 3: plutus_v2, 4: plutus_v3}
+/// Otherwise: tag 259 with map {0: metadata, 1: native_scripts, 2: plutus_v1, 3: plutus_v2, 4: plutus_v3,
+/// 5: plutus_v4}
 pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
     if let Some(raw) = &aux.raw_cbor {
         return raw.clone();
@@ -615,7 +653,8 @@ pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
     let has_scripts = !aux.native_scripts.is_empty()
         || !aux.plutus_v1_scripts.is_empty()
         || !aux.plutus_v2_scripts.is_empty()
-        || !aux.plutus_v3_scripts.is_empty();
+        || !aux.plutus_v3_scripts.is_empty()
+        || !aux.plutus_v4_scripts.is_empty();
 
     if !has_scripts {
         // Simple metadata map
@@ -638,6 +677,9 @@ pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
         count += 1;
     }
     if !aux.plutus_v3_scripts.is_empty() {
+        count += 1;
+    }
+    if !aux.plutus_v4_scripts.is_empty() {
         count += 1;
     }
 
@@ -679,6 +721,14 @@ pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
         }
         encode_array_close(&mut buf, aux.plutus_v3_scripts.len());
     }
+    if !aux.plutus_v4_scripts.is_empty() {
+        buf.extend(encode_uint(5));
+        buf.extend(encode_array_open(aux.plutus_v4_scripts.len()));
+        for s in &aux.plutus_v4_scripts {
+            buf.extend(encode_bytes(s));
+        }
+        encode_array_close(&mut buf, aux.plutus_v4_scripts.len());
+    }
 
     buf
 }
@@ -705,7 +755,8 @@ pub fn encode_auxiliary_data_for_era(aux: &AuxiliaryData, era: Era) -> Vec<u8> {
     let allegra_family = matches!(era, Era::Allegra | Era::Mary);
     let has_plutus = !aux.plutus_v1_scripts.is_empty()
         || !aux.plutus_v2_scripts.is_empty()
-        || !aux.plutus_v3_scripts.is_empty();
+        || !aux.plutus_v3_scripts.is_empty()
+        || !aux.plutus_v4_scripts.is_empty();
     if allegra_family && !aux.native_scripts.is_empty() && !has_plutus {
         let mut buf = encode_array_header(2);
         buf.extend(encode_metadata_map(&aux.metadata));
@@ -852,6 +903,11 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
         count += 1;
     }
 
+    let emit_required_guards = era >= Era::Dijkstra && !body.required_top_level_guards.is_empty();
+    if emit_required_guards {
+        count += 1;
+    }
+
     let mut buf = encode_map_header(count);
 
     // 0: inputs
@@ -888,7 +944,12 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     // untagged, equally order-preserving array. #940.
     if !body.certificates.is_empty() {
         buf.extend(encode_uint(4));
-        if matches!(era, Era::Conway | Era::Dijkstra) {
+        if era == Era::Dijkstra {
+            buf.extend(encode_ordered_set(
+                &body.certificates,
+                encode_dijkstra_certificate,
+            ));
+        } else if era == Era::Conway {
             buf.extend(encode_ordered_set(&body.certificates, encode_certificate));
         } else {
             buf.extend(encode_plain_array(&body.certificates, encode_certificate));
@@ -1072,10 +1133,7 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     // pair rather than a fixed definite header (#938). Each element is a
     // full `DijkstraSubTx` = `[body, wits, auxData]` record (#1010), not a
     // bare body map — see `encode_sub_tx_entry`. When a sub-tx was decoded
-    // from chain, its BODY portion round-trips via `raw_body_cbor`
-    // verbatim (so the reconstructed TxId stays byte-exact); the
-    // witness_set/auxiliary_data are always freshly encoded from the
-    // parsed fields (dugite does not separately capture their raw bytes).
+    // from chain, each of its three parts is written back from its original bytes.
     if emit_sub_transactions {
         let len = body.sub_transactions.len();
         buf.extend(encode_uint(23));
@@ -1084,6 +1142,14 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
             buf.extend(encode_sub_tx_entry(sub));
         }
         encode_array_close(&mut buf, len);
+    }
+
+    // 24: required_top_level_guards (Dijkstra+)
+    if emit_required_guards {
+        buf.extend(encode_uint(24));
+        buf.extend(encode_required_top_level_guards(
+            &body.required_top_level_guards,
+        ));
     }
 
     // 25: direct_deposits (Dijkstra+) — atomic ADA flow into reward
@@ -1180,9 +1246,6 @@ pub(crate) fn encode_account_balance_interval(
 /// body's identically-numbered field (`encode_transaction_body_for_era`),
 /// confirmed by the oracle's direct comparison of both `encodeTxBodyRaw`
 /// clauses (TopTx and SubTx share the same key numbers for shared fields).
-///
-/// Key 24 (`required_top_level_guards`) is not modelled on `SubTransaction`
-/// and therefore never emitted — see that struct's doc comment.
 pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransaction) -> Vec<u8> {
     let mut count = 2; // inputs + outputs (always present)
     if sub.ttl.is_some() {
@@ -1233,6 +1296,9 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     if !sub.account_balance_intervals.is_empty() {
         count += 1;
     }
+    if !sub.required_top_level_guards.is_empty() {
+        count += 1;
+    }
 
     let mut buf = encode_map_header(count);
     // 0: inputs (Dijkstra: tag 258 set semantics)
@@ -1257,17 +1323,15 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     // 4: certificates — OSet, order-preserving, same as top-level key 4.
     if !sub.certificates.is_empty() {
         buf.extend(encode_uint(4));
-        buf.extend(encode_ordered_set(&sub.certificates, encode_certificate));
+        buf.extend(encode_ordered_set(
+            &sub.certificates,
+            encode_dijkstra_certificate,
+        ));
     }
     // 5: withdrawals
     if !sub.withdrawals.is_empty() {
         buf.extend(encode_uint(5));
-        buf.extend(encode_map_open(sub.withdrawals.len()));
-        for (addr, amount) in &sub.withdrawals {
-            buf.extend(encode_bytes(addr));
-            buf.extend(encode_uint(amount.0));
-        }
-        encode_map_close(&mut buf, sub.withdrawals.len());
+        buf.extend(encode_withdrawals(&sub.withdrawals));
     }
     // 7: auxiliary_data_hash
     if let Some(h) = &sub.auxiliary_data_hash {
@@ -1335,6 +1399,13 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
         buf.extend(encode_uint(22));
         buf.extend(encode_uint(donation.0));
     }
+    // 24: required_top_level_guards
+    if !sub.required_top_level_guards.is_empty() {
+        buf.extend(encode_uint(24));
+        buf.extend(encode_required_top_level_guards(
+            &sub.required_top_level_guards,
+        ));
+    }
     // 25: direct_deposits
     if !sub.direct_deposits.is_empty() {
         buf.extend(encode_uint(25));
@@ -1373,7 +1444,10 @@ fn encode_sub_tx_entry(sub: &dugite_primitives::transaction::SubTransaction) -> 
         Some(bytes) => buf.extend_from_slice(bytes),
         None => buf.extend(encode_sub_tx_body(sub)),
     }
-    buf.extend(encode_witness_set_for_era(&sub.witness_set, Era::Dijkstra));
+    match &sub.raw_witness_cbor {
+        Some(bytes) => buf.extend_from_slice(bytes),
+        None => buf.extend(encode_witness_set_for_era(&sub.witness_set, Era::Dijkstra)),
+    }
     match &sub.auxiliary_data {
         Some(aux) => buf.extend(encode_auxiliary_data(aux)),
         None => buf.extend(encode_null()),
@@ -1597,6 +1671,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: vec![],
@@ -1612,6 +1687,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -2213,6 +2289,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         let encoded = encode_auxiliary_data(&aux);
@@ -2238,6 +2315,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         let encoded = encode_auxiliary_data(&aux);
@@ -2260,6 +2338,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         }
     }
@@ -3604,7 +3683,6 @@ mod tests {
             // Round-trips regardless of framing.
             let decoded = crate::decode::era_conway::decode_conway_tx_body(
                 &mut crate::decode::reader::Reader::new(&enc),
-                Era::Conway,
             )
             .expect("body must decode");
             assert_eq!(decoded.outputs.len(), n, "output count at n={n}");
@@ -3634,7 +3712,6 @@ mod tests {
             }
             let decoded = crate::decode::era_conway::decode_conway_tx_body(
                 &mut crate::decode::reader::Reader::new(&enc),
-                Era::Conway,
             )
             .expect("body must decode");
             assert_eq!(decoded.inputs.len(), n, "input count at n={n}");
@@ -3751,7 +3828,6 @@ mod tests {
 
         let decoded = crate::decode::era_conway::decode_conway_tx_body(
             &mut crate::decode::reader::Reader::new(&enc),
-            Era::Conway,
         )
         .expect("body must decode");
         assert_eq!(decoded.certificates, body_certs, "order must round-trip");
@@ -3918,9 +3994,8 @@ mod tests {
         );
         assert_eq!(enc[pos], 0x83, "3 sub-txs => definite array of 3");
 
-        let decoded = crate::decode::era_conway::decode_conway_tx_body(
-            &mut crate::decode::reader::Reader::new(&enc),
-            Era::Dijkstra,
+        let decoded = crate::decode::dijkstra_tx::decode_dijkstra_tx_body(
+            &mut crate::decode::reader::Reader::for_era(&enc, Era::Dijkstra),
         )
         .expect("Dijkstra body must decode");
         assert_eq!(decoded.sub_transactions.len(), 3);
@@ -3950,9 +4025,8 @@ mod tests {
         body.sub_transactions = vec![sub_tx(9), sub_tx(9)];
 
         let enc = encode_transaction_body_for_era(&body, Era::Dijkstra);
-        let result = crate::decode::era_conway::decode_conway_tx_body(
-            &mut crate::decode::reader::Reader::new(&enc),
-            Era::Dijkstra,
+        let result = crate::decode::dijkstra_tx::decode_dijkstra_tx_body(
+            &mut crate::decode::reader::Reader::for_era(&enc, Era::Dijkstra),
         );
         let err = format!(
             "{:?}",
@@ -3979,9 +4053,8 @@ mod tests {
             } else {
                 assert_eq!(enc[pos], 0x80 | 23, "sub_transactions definite at n={n}");
             }
-            let decoded = crate::decode::era_conway::decode_conway_tx_body(
-                &mut crate::decode::reader::Reader::new(&enc),
-                Era::Dijkstra,
+            let decoded = crate::decode::dijkstra_tx::decode_dijkstra_tx_body(
+                &mut crate::decode::reader::Reader::for_era(&enc, Era::Dijkstra),
             )
             .expect("body must decode");
             assert_eq!(decoded.sub_transactions.len(), n, "count at n={n}");
@@ -4097,6 +4170,7 @@ mod tests {
                 },
             ],
             pool_metadata: None,
+            bls_key: None,
         };
 
         let body = TransactionBody {
