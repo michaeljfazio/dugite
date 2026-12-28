@@ -1,112 +1,16 @@
-//! Dijkstra era ledger rules (protocol version 12+).
+//! The rules of the Dijkstra era (protocol version 12).
 //!
-//! Dijkstra is the post-Conway hard fork. From the cardano-ledger source
-//! tree (`eras/dijkstra/impl/`) and the Dijkstra CDDL spec, the new era is
-//! **structurally a superset of Conway** at the state level:
+//! The state is Conway's, with more protocol parameters. What a transaction of Conway's form is
+//! judged by, and where that differs from Conway, is in `crate::validation::dijkstra`, and its
+//! withdrawals are applied here ([`apply_withdrawals`]). The epoch boundary has an order of its own
+//! (`process_epoch_transition`), and the pools have BLS keys and rules of their own
+//! ([`dijkstra_pool`]). Everything else about such a transaction is [`ConwayRules`]' own code.
 //!
-//! - `NewEpochState`, `EpochState`, `LedgerState`, `UTxOState`, `CertState`,
-//!   `GovState` are all pure type aliases of the Conway types.
-//! - Governance (DReps, SPO voting, CC, ratification) is identical to Conway.
-//! - The Conway → Dijkstra translation extends the protocol parameters from the
-//!   Dijkstra genesis, counts the keys of the pools anew and carries the rest over
-//!   (see `on_era_transition`).
-//! - The epoch boundary has an order of its own (see `process_epoch_transition`), and the pools
-//!   have BLS keys and rules of their own ([`dijkstra_pool`]).
-//!
-//! Dijkstra **does** add new tx-level / block-level features layered on top
-//! of the unchanged state machine. Most of those landed under #462 / #475;
-//! the exceptions are listed below and each has an open tracking issue.
-//!
-//! ## What's implemented now
-//!
-//! Every method but those two either delegates to [`ConwayRules`] or layers a
-//! Dijkstra-only step on top of it.
-//!
-//! Landed and verified in-tree:
-//!
-//! - **`direct_deposits`** (TxBody key 25) — ADA flowing directly into reward
-//!   accounts; applied by `apply_direct_deposits` before sub-transactions.
-//! - **Sub-transactions** (TxBody key 23) — wire surface plus the UTxO and
-//!   incremental `stake_map` / `ptr_stake` effects (`apply_sub_transactions`),
-//!   applied with the same all-or-nothing failure semantics as upstream
-//!   `SUBLEDGERS` (#1001, fixed). See the caveat below for what is still
-//!   unmodelled.
-//! - **`account_balance_intervals`** (TxBody key 26) — UTXO predicate gating a
-//!   tx on reward-account balance ranges.
-//! - **`guards`** (TxBody key 14, semantic upgrade) — credential-based guards,
-//!   native-script tag-6 `RequireGuard`, Plutus purpose `Guarding`.
-//! - **Protocol parameters 34-56** — [`dugite_primitives::dijkstra_params`]:
-//!   state, updates, governance groups, and their values at the fork from the
-//!   Dijkstra genesis. No rule reads one of them yet.
-//! - **`minFeeA` type change** (PParams key 0 → `CoinPerByte`, renamed
-//!   `txFeePerByte`) — semantic-only soft break. The wire/JSON shape is
-//!   byte-identical to Conway; the Haskell rename surfaces via the
-//!   [`CoinPerByte`] newtype + [`ProtocolParameters::tx_fee_per_byte`]
-//!   accessor in `dugite_primitives::protocol_params`. Round-trip test at the
-//!   end of this file (`min_fee_a_coin_per_byte_encoding`).
-//! - **PlutusV4 parse + hash** — script-language tag 4, hash prefix `\x04`,
-//!   cost-model wire slot 3. See the caveat below.
-//! - **Sub-transaction SUBUTXO / SUBUTXOW / SUBENTITIES / SUBCERTS /
-//!   SUBDELEG / SUBPOOL / SUBGOVCERT** (#1001, #1010, #1011) —
-//!   `SubTransaction` models the FULL oracle-verified `DijkstraSubTxBodyRaw`
-//!   field set plus its own independent `dstWits` witness set (#1010). The
-//!   fold ORDER/ABORT semantics match upstream `SUBLEDGERS`'s `foldM` (any
-//!   sub-tx failure aborts the WHOLE top-level tx, #1001). Certificates
-//!   (SUBCERTS → SUBCERT → SUBDELEG/SUBPOOL/SUBGOVCERT), withdrawals +
-//!   direct_deposits (SUBENTITIES), `account_balance_intervals` (the
-//!   Dijkstra UTXO `AccountBalanceOutOfRange` predicate) and witness
-//!   sufficiency + real cryptographic signature verification (SUBUTXOW) are
-//!   validated AND applied (#1011) — see the doc comment on
-//!   [`apply_sub_transactions`] and [`validate_sub_certificate`] for the
-//!   full oracle-pinned predicate semantics and what remains unmodelled
-//!   within each of those families (e.g.
-//!   `SubWrongNetworkIn{Withdrawals,DirectDeposits}`, the 15 SUBUTXOW
-//!   redeemer/datum/script constructors — a sub-tx has no Plutus fields at
-//!   all yet).
-//!
-//! ## Known gaps (each has an open issue — do not assume these are done)
-//!
-//! - **`SUBGOV`** (votes + proposals inside a sub-tx) **and `mint`** remain
-//!   unmodelled — `apply_sub_transactions` REJECTS any sub-tx declaring
-//!   non-empty `voting_procedures`, `proposal_procedures` or `mint` rather
-//!   than silently dropping those effects (the #1010 shape one layer up).
-//!   SUBGOV is Conway's entire `conwayGovTransition` (19 predicate-failure
-//!   constructors: proposal deposits, guardrail script hash, prev-gov-
-//!   action-id chains, bootstrap-phase gating, ratification-adjacent
-//!   state) and reimplementing it byte-exact for a second, sub-tx-scoped
-//!   call site was judged too large to land safely alongside SUBCERTS/
-//!   SUBENTITIES in one issue (#1011); mint has no established sub-tx
-//!   value-balance-check infrastructure at all (a sub-tx has no fee field
-//!   and no Phase-1 admission path). See the doc comment on
-//!   `apply_sub_transactions` for the exact guard condition.
-//! - **No rule yet for some forms**, which stop a block and keep a transaction out of the
-//!   mempool: see [`super::dijkstra_unjudged`], which has the list. The rules above for
-//!   sub-transactions, direct deposits and balance intervals were written from drafts of the
-//!   era and are behind it.
-//! - **`peras_certificate`** in the block body — blocked upstream, tracked in
-//!   #607. The field itself is stable (`StrictMaybe PerasCert`, a real
-//!   record field in `DijkstraBlockBodyRaw`), but the certificate CONTENT is
-//!   an explicit upstream stub on BOTH sides (`cardano-ledger`'s
-//!   `newtype PerasCert = PerasCert ByteArray` /
-//!   `validatePerasCert _ _ _ = True`, and `cardano-base`'s
-//!   `cardano-crypto-peras` package independently stubs its own `PerasCert`
-//!   with a `NOTE: this will be fleshed out in the future`), so byte-exact
-//!   validation is not yet definable. Pinned as the one `#[ignore]`
-//!   placeholder in the `dijkstra_unimplemented` module below.
-//!
-//! `apply_invalid_tx` **permanently** delegates to [`ConwayRules`] — this is
-//! not a stopgap. #1002 confirmed upstream `Cardano.Ledger.Dijkstra.Rules.
-//! Utxos` has zero `transitionRules` of its own; it is pure type-family
-//! wiring (`type instance EraRuleFailure "UTXOS" DijkstraEra =
-//! Conway.ConwayUtxosPredFailure DijkstraEra`) that inherits Conway's
-//! `UTXOS` instance — including `babbageEvalScriptsTxInvalid`, the actual
-//! collateral-consumption logic — byte-for-byte, unmodified. CIP-0167's
-//! landed change (merged cardano-ledger PR #5480) is narrower than its name
-//! suggests: it only drops the standalone-tx-envelope `isValid` bool (a
-//! submitter can no longer claim `false`); the block-embedded invalid-tx
-//! mechanism (a separate invalid-index list in the block body) and its
-//! collateral semantics are untouched. See the doc comment on
-//! `apply_invalid_tx` below for the pinned SHA and quoted source.
+//! The rest of this file is about what Dijkstra adds to a transaction: sub-transactions, script
+//! guards, direct deposits and balance intervals. It was written from drafts of the era
+//! (cardano-ledger before 12.0.1) and is not reached in production: such a transaction is refused
+//! before, see [`super::dijkstra_unjudged`]. Within it, a sub-transaction with votes, proposals or
+//! a mint is refused.
 
 use std::collections::HashSet;
 
@@ -191,24 +95,7 @@ impl EraRules for DijkstraRules {
         gov: &mut GovSubState,
         epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // 0a) Dijkstra witness predicate `MissingGuardWitness`
-        //     (issue #475 Phase 3.5).
-        //
-        //     TxBody key 14 — `guards` — declares a set of stake
-        //     credentials each of which must be additionally authorised
-        //     by the tx. Authorisation is satisfied either:
-        //       - VerificationKey credential: a matching vkey or bootstrap
-        //         witness (key-hash present in `keyHashWitnessesTxWits`, the
-        //         union of both).
-        //       - Script credential: a script in the witness set (native
-        //         or Plutus) whose hash matches the credential AND which
-        //         itself successfully evaluates.
-        //
-        //     This check runs BEFORE any state mutation so a missing
-        //     guard rejects the entire tx with no UTxO side-effects.
-        //     Conway-shaped Dijkstra txs (no guards declared) pay no cost
-        //     here — the loop is empty.
-        check_guard_witnesses(tx, ctx, utxo)?;
+        check_script_guards(tx, ctx, utxo)?;
 
         // 0b) UTXOS predicate `DirectDepositToUnregisteredAccount`
         //     (issue #475 Phase 3.4).
@@ -299,7 +186,7 @@ impl EraRules for DijkstraRules {
             None
         };
 
-        // 2) Run the parent (top-level) Conway pipeline. Only reached once
+        // 2) Run the parent (top-level) pipeline. Only reached once
         //    every sub-tx has validated AND committed for real (step 1's
         //    `?` above returns before this if any sub-tx failed, so the
         //    parent's own effects are provably never applied in that case
@@ -307,9 +194,9 @@ impl EraRules for DijkstraRules {
         //    outputs, processes its certs, governance actions and
         //    withdrawals. The returned diff is the parent contribution to
         //    the UtxoSubState delta.
-        let mut diff = self
-            .conway()
-            .apply_valid_tx(tx, mode, ctx, utxo, certs, gov, epochs)?;
+        super::conway::check_treasury_value(tx, mode, ctx, epochs)?;
+        apply_withdrawals(tx, ctx, certs)?;
+        let mut diff = super::conway::apply_after_withdrawals(tx, ctx, utxo, certs, gov, epochs)?;
         if let Some(sub_diff) = sub_diff {
             diff.merge(&sub_diff);
         }
@@ -345,58 +232,8 @@ impl EraRules for DijkstraRules {
         certs: &mut CertSubState,
         epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // Permanent delegation to Conway — confirmed, not a stopgap (#1002).
-        //
-        // Oracle-verified against `IntersectMBO/cardano-ledger` pinned SHA
-        // `4849c13d6f70e5ab46add9af6e0ec5c537b61f69`,
-        // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxos.hs`,
-        // in full:
-        //
-        //   module Cardano.Ledger.Dijkstra.Rules.Utxos () where
-        //   type instance EraRuleFailure "UTXOS" DijkstraEra =
-        //     Conway.ConwayUtxosPredFailure DijkstraEra
-        //   type instance EraRuleEvent "UTXOS" DijkstraEra =
-        //     Conway.ConwayUtxosEvent DijkstraEra
-        //   instance InjectRuleFailure "UTXOS" Conway.ConwayUtxosPredFailure DijkstraEra
-        //   instance InjectRuleEvent "UTXOS" Conway.ConwayUtxosEvent DijkstraEra
-        //   ...
-        //
-        // Zero `transitionRules` — pure type-family wiring. Conway's own
-        // `STS (UTXOS era)` instance is era-polymorphic
-        // (`eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Utxos.hs`) and
-        // Dijkstra inherits it, dispatch included:
-        //
-        //   utxosTransition = ... case tx ^. isPhase2ValidTxL of
-        //     Phase2Valid   -> conwayEvalScriptsTxValid
-        //     Phase2Invalid -> Babbage.babbageEvalScriptsTxInvalid @era stAnnTx
-        //
-        // `Babbage.babbageEvalScriptsTxInvalid` — collateral consumed,
-        // `collateralReturn` inserted, regular inputs/outputs skipped — is
-        // reused byte-for-byte through this chain, untouched by Dijkstra.
-        // Delegating to `ConwayRules::apply_invalid_tx` (which itself
-        // shares `common::apply_collateral_consumption` with Babbage) is
-        // therefore not an approximation of Dijkstra's rule; it IS
-        // Dijkstra's rule.
-        //
-        // CIP-0167 (merged cardano-ledger PR #5480, 2025-12-22) does NOT
-        // touch this path. It is narrower than its "isValid removal" name
-        // suggests: `DijkstraSubTx`/`DijkstraTx`'s standalone-envelope
-        // encoder (`toCBORForMempoolSubmission`) drops the `isValid` bool
-        // from the wire (`OmitC dtIsPhase2Valid`) and the decoder hard-fails
-        // on a literal `false` (`decodeDijkstraTopTx`) — a *submitter* can no
-        // longer claim their own tx is invalid. The block-embedded mechanism
-        // (a separate per-block invalid-tx-index list, decoded with the
-        // bool disallowed entirely and patched back in per-index) is
-        // structurally identical to Alonzo/Babbage/Conway and unchanged by
-        // Dijkstra. `DijkstraSubTx` (sub-transactions) has no validity flag
-        // of its own at all — see `Rules/SubUtxo.hs`
-        // (`sueTopTxIsPhase2Valid`): a sub-tx's own UTxO effects are
-        // skipped wholesale, gated on the *parent* tx's phase-2 result, and
-        // its `DijkstraSubUtxoPredFailure` has zero collateral-related
-        // constructors (every Babbage/Conway collateral constructor maps to
-        // `error "Impossible: ... for SUBUTXO"` in
-        // `dijkstraUtxoToDijkstraSubUtxoPredFailure`) — consistent with
-        // `apply_sub_transactions` below never calling `apply_invalid_tx`.
+        // UTXOS is Conway's (`Dijkstra/Rules/Utxos.hs` has no transition of its own): the
+        // collateral is spent and its return created.
         self.conway()
             .apply_invalid_tx(tx, mode, ctx, utxo, certs, epochs)
     }
@@ -2111,42 +1948,66 @@ fn validate_sub_certificate(
     Ok(())
 }
 
+/// `applyWithdrawals` (cardano-ledger-core 12.0.1 `Cardano/Ledger/State/Account.hs:272-280`): the
+/// top-level withdrawals leave the accounts. Conway empties an account, Dijkstra subtracts,
+/// because a withdrawal may take a part.
+///
+/// Phase 1 has refused a withdrawal from an account that is not there or holds less. A block
+/// that is applied without it and has one does not fit this ledger state, so it is refused here
+/// too, as Conway's application does.
+fn apply_withdrawals(
+    tx: &Transaction,
+    ctx: &RuleContext,
+    certs: &mut CertSubState,
+) -> Result<(), LedgerError> {
+    let refused = |why: String| LedgerError::BlockTxValidationFailed {
+        slot: ctx.current_slot,
+        tx_hash: tx.hash.to_hex(),
+        errors: why,
+    };
+    let withdrawals = &tx.body.withdrawals;
+    // Nothing changes unless all of them pass.
+    for (address, amount) in withdrawals {
+        let account = hex_encode(address);
+        let key = crate::validation::dijkstra_account_key(address)
+            .ok_or_else(|| refused(format!("WithdrawalKeyNotAnAccount: {account}")))?;
+        let balance = certs.reward_accounts.get(&key);
+        let balance = balance.ok_or_else(|| {
+            refused(format!(
+                "WithdrawalAccountsMissing: {account} is not registered"
+            ))
+        })?;
+        if amount > balance {
+            return Err(refused(format!(
+                "WithdrawalAmountsExceedingOriginalBalance: {} from {account}, which holds {}",
+                amount.0, balance.0
+            )));
+        }
+    }
+    for (address, amount) in withdrawals {
+        let key = common::reward_account_to_hash(address);
+        if let Some(balance) = certs.reward_accounts.get_mut(&key) {
+            // Two addresses of one account differ in the network, and one of them was refused.
+            balance.0 = balance.0.saturating_sub(amount.0);
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Credential-based guards predicate (Phase 3.5)
 // ---------------------------------------------------------------------------
 
-/// Verify every declared `guards` entry (TxBody key 14, Dijkstra+) is
-/// satisfied by the surrounding witness set.
+/// Every script that guards the transaction (body key 14) is provided, and holds when it is a
+/// native one. A Plutus guard runs in phase 2 under its `Guarding` redeemer (tag 6).
 ///
-/// Mirrors the Dijkstra witness rule extension in
-/// `Cardano.Ledger.Dijkstra.Rules.Utxow` — each guard credential must be
-/// authorised by one of:
+/// A key that guards it is a required signer and phase 1 looks for its signature, with those of
+/// Conway's `required_signers` (`reqSignerHashesTxBodyG`, cardano-ledger 12.0.1
+/// `Dijkstra/TxBody.hs:1423`). It is not looked for here: application also runs for blocks that
+/// were decoded without their witnesses.
 ///
-/// - **Key-hash guard** (`Credential::VerificationKey`): a matching vkey
-///   signature in `witness_set.vkey_witnesses`, or a bootstrap witness whose
-///   key hash equals the guard. A key-hash guard is a required signer
-///   (`reqSignerHashesTxBodyG = guardsTxBodyL . to (foldr' insertKeyHash
-///   mempty ...)`, `Dijkstra/TxBody.hs:1420`, cardano-ledger 95b369053fd3)
-///   and is checked against `keyHashWitnessesTxWits`, the union of the vkey
-///   and bootstrap witness key hashes (`Core.hs:548-555`). Only the NATIVE
-///   SCRIPT evaluation below is vkey-only (`validateNativeScript`).
-///
-/// - **Script-hash guard** (`Credential::Script`): a script in the
-///   witness set (native or Plutus V1-V4) whose hash matches the guard.
-///   The script-hash discipline uses the canonical
-///   `blake2b_224(type_tag || script_bytes)` for native scripts and
-///   `blake2b_224(0x0N || flat_program)` for Plutus VN scripts. Each
-///   eligible Plutus script is considered satisfied here from a
-///   *witness-presence* standpoint; the actual UPLC evaluation +
-///   `Constr 0` return-value check is the responsibility of phase-2
-///   evaluation, which keys off the `Guarding` redeemer (tag 6). Native
-///   scripts are evaluated inline using the same signer set the rest of
-///   the Phase-1 witness pipeline derives.
-///
-/// **Failure mode**: returns `LedgerError::InvalidTransaction("MissingGuardWitness: ...")`
-/// containing the offending credential so the block-application path can
-/// surface it via the usual `BlockTxValidationFailed` envelope.
-fn check_guard_witnesses(
+/// Written from a draft of the era; a script guard is still refused before (`unjudged_form`).
+fn check_script_guards(
     tx: &Transaction,
     _ctx: &RuleContext,
     utxo: &UtxoSubState,
@@ -2158,7 +2019,8 @@ fn check_guard_witnesses(
     use dugite_primitives::credentials::Credential;
     use std::collections::HashSet;
 
-    if tx.body.guards.is_empty() {
+    let is_script = |guard: &Credential| matches!(guard, Credential::Script(_));
+    if !tx.body.guards.iter().any(is_script) {
         return Ok(());
     }
 
@@ -2175,9 +2037,6 @@ fn check_guard_witnesses(
         .filter(|w| w.vkey.len() == 32)
         .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
         .collect();
-    // A key-hash guard is satisfied by the vkey OR bootstrap witness key hashes
-    // (`keyHashWitnessesTxWits`), the same shared union the rest of Phase-1 uses.
-    let signed: HashSet<Hash28> = crate::validation::provided_witness_key_hashes(tx);
     // For native-script evaluation we use the padded `Hash32` form the
     // existing evaluator expects, over the VKEY witnesses only: Haskell's
     // `validateNativeScript` signs with `witVKeyHash` of `addrTxWitsL` alone.
@@ -2218,7 +2077,7 @@ fn check_guard_witnesses(
 
     for cred in &tx.body.guards {
         let ok = match cred {
-            Credential::VerificationKey(h) => signed.contains(h),
+            Credential::VerificationKey(_) => true,
             Credential::Script(sh) => {
                 // Try native first — evaluate it recursively. Script
                 // hashes for native scripts are 28 bytes; the
@@ -2247,8 +2106,7 @@ fn check_guard_witnesses(
         if !ok {
             return Err(LedgerError::InvalidTransaction(format!(
                 "MissingGuardWitness: guard credential {cred:?} not satisfied \
-                 (key-hash guards need a matching vkey or bootstrap witness; \
-                 script-hash guards need a matching native or Plutus script in the witness set)"
+                 (it needs a matching native or Plutus script)"
             )));
         }
     }
@@ -4505,34 +4363,6 @@ mod tests {
                 shelley_seed,
             );
             result.expect("a bootstrap witness whose hash is the payment key hash must cover it");
-
-            // (f) A key-hash GUARD is a required signer, met by the vkey OR
-            // bootstrap witness key hashes (`keyHashWitnessesTxWits`). The parent
-            // declares a guard on the bootstrap key hash: with its bootstrap
-            // witness it is accepted, with none it is `MissingGuardWitness`.
-            let parent_id = Hash32::from_bytes([0xDE; 32]);
-            let guard = dugite_primitives::credentials::Credential::VerificationKey(
-                make_bootstrap(&boot_sk, &boot_vk, parent_id).key_hash(),
-            );
-            let (result, _) = run_one_sub_with(
-                fixture_sub.clone(),
-                fixture_seed.clone(),
-                &|parent: &mut Transaction| {
-                    parent.body.guards = vec![guard.clone()];
-                    parent.witness_set.bootstrap_witnesses =
-                        vec![make_bootstrap(&boot_sk, &boot_vk, parent_id)];
-                },
-            );
-            result.expect("a key-hash guard met by a bootstrap witness must be accepted");
-            let (result, _) =
-                run_one_sub_with(fixture_sub, fixture_seed, &|parent: &mut Transaction| {
-                    parent.body.guards = vec![guard.clone()];
-                });
-            let err = result.expect_err("a key-hash guard with no witness at all");
-            assert!(
-                format!("{err:?}").contains("MissingGuardWitness"),
-                "must name MissingGuardWitness, got: {err:?}"
-            );
 
             // ---- #1011: SUBCERTS now routes + applies a plain StakeRegistration ----
             // Superseded expectation (pre-#1011 this asserted rejection
@@ -7041,11 +6871,14 @@ mod tests {
                     .expect("Script-guard with matching RequireGuard native + inner VK guard must apply");
             }
 
-            // ── Case 3: key-hash guard but NO vkey witness → REJECT ──
+            // ── Case 3: key-hash guard but NO vkey witness → phase 1's to refuse ──
+            //
+            // A block from the ImmutableDB is decoded without its witnesses, so application
+            // must not miss one.
             {
                 let (mut utxo, mut certs, mut gov, mut epochs) = build_state();
                 let tx = make_tx(vec![vk_cred.clone()], vec![], vec![]);
-                let err = rules
+                rules
                     .apply_valid_tx(
                         &tx,
                         BlockValidationMode::ApplyOnly,
@@ -7055,12 +6888,7 @@ mod tests {
                         &mut gov,
                         &mut epochs,
                     )
-                    .expect_err("missing vkey for VK-guard must reject");
-                let msg = format!("{err}");
-                assert!(
-                    msg.contains("MissingGuardWitness"),
-                    "expected MissingGuardWitness, got: {msg}"
-                );
+                    .expect("application does not look for signatures");
             }
 
             // ── Case 4: script-hash guard but NO matching script → REJECT ──

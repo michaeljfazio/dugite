@@ -1211,120 +1211,6 @@ fn sub_tx_network_checks(
     }
 }
 
-/// Dijkstra `validateBatchWithdrawals` (#1507). cardano-ledger a88b60bdcf32,
-/// `Rules/Utxo.hs:252-283`, run in the top-level UTXO at `Utxo.hs:404` (a88b60bdcf32; at the 95b369053fd3 pin it is
-/// `Rules/Entities.hs:368`):
-///
-/// ```haskell
-/// -- | For each account, the total withdrawals across the entire batch should not exceed the original account balance.
-/// -- Unregistered accounts are treated as having 0 balance.
-/// validateBatchWithdrawals accounts tx =
-///   let allWithdrawals =
-///         Map.unionsWith (<>) $
-///           unWithdrawals (tx ^. bodyTxL . withdrawalsTxBodyL)
-///             : [ unWithdrawals $ subTx ^. bodyTxL . withdrawalsTxBodyL
-///               | subTx <- OMap.elems $ tx ^. bodyTxL . subTransactionsTxBodyL ]
-///       badWithdrawals = Map.mapMaybeWithKey
-///           (\acctAddr withdrawn -> let balance = getAccountBalance acctAddr
-///               in if withdrawn > balance
-///                    then Just Mismatch {mismatchSupplied = withdrawn, mismatchExpected = balance}
-///                    else Nothing)
-///           allWithdrawals
-///    in failureOnNonEmptyMap badWithdrawals WithdrawalsExceedAccountBalance
-/// ```
-///
-/// `accounts` is the account state before the transaction (`Utxo.hs:373`). The
-/// map is keyed by reward address, the balance looked up by its credential. It
-/// is a UTXO predicate, so it runs for both `is_valid` tags. Skipped when the
-/// caller has no account state (`None`), the convention of every other
-/// account-reading predicate.
-pub(super) fn dijkstra_batch_withdrawals(
-    tx: &Transaction,
-    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
-    errors: &mut Vec<ValidationError>,
-) {
-    // A withdrawal key that is not an account address (not 29 bytes with
-    // header E0/E1/F0/F1) is refused outright, at any level and any amount,
-    // zero included: Haskell cannot even decode it. It never gets an entry in
-    // the per-credential map below, so it can neither pass as a zero
-    // withdrawal nor collide with a real account's key. This runs whether or
-    // not the caller has account state.
-    let levels = || {
-        std::iter::once(&tx.body.withdrawals)
-            .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals))
-    };
-    for withdrawals in levels() {
-        for addr in withdrawals.keys() {
-            if dijkstra_account_key(addr).is_none() {
-                errors.push(ValidationError::WithdrawalKeyNotAnAccount {
-                    key: to_hex_bytes(addr),
-                });
-            }
-        }
-    }
-    let Some(accounts) = reward_accounts else {
-        return;
-    };
-    // The account checks below are ENTITIES', which runs only for a `Phase2Valid`
-    // top level (cardano-ledger 95b369053fd3, `Rules/Ledger.hs:423`, else branch
-    // L466). An `is_valid = false` transaction withdraws nothing.
-    if !tx.is_valid {
-        return;
-    }
-    // `validateWithdrawalsAgainstOriginalAccounts` (cardano-ledger 95b369053fd3,
-    // `Rules/Entities.hs:291`; normal mode `checkNonLegacy`, L364-374, via
-    // `categorizeWithdrawals`, `State/Account.hs:236-262`): a TOP-LEVEL withdrawal
-    // whose account is absent from the ORIGINAL accounts fails with
-    // `WithdrawalAccountsMissingFromOriginal`, a zero withdrawal included. An
-    // account a sub-transaction registered is not in the original accounts, so the
-    // top level cannot withdraw from it (#1523). Fail closed in both modes.
-    let missing_from_original: Vec<(String, u64)> = tx
-        .body
-        .withdrawals
-        .iter()
-        .filter(|(addr, _)| {
-            dijkstra_account_key(addr).is_some_and(|key| !accounts.contains_key(&key))
-        })
-        .map(|(addr, amount)| (to_hex_bytes(addr), amount.0))
-        .collect();
-    if !missing_from_original.is_empty() {
-        errors.push(ValidationError::ConwayWithdrawalsMissingAccounts {
-            missing: missing_from_original,
-        });
-    }
-    // Summed per CREDENTIAL, not per address. Haskell keys by address, and
-    // two addresses of one credential differ only in the network nibble, so
-    // one of them always fails the network test. Keying by credential means
-    // such aliasing can never sum past the balance even where that test does
-    // not run (a caller with no configured network).
-    let mut all: BTreeMap<Hash32, (&Vec<u8>, u128)> = BTreeMap::new();
-    for withdrawals in levels() {
-        for (addr, amount) in withdrawals {
-            let Some(key) = dijkstra_account_key(addr) else {
-                continue; // refused above
-            };
-            let entry = all.entry(key).or_insert((addr, 0));
-            entry.1 += amount.0 as u128;
-        }
-    }
-    let exceeded: Vec<(String, u64, u64)> = all
-        .into_iter()
-        .filter_map(|(key, (addr, withdrawn))| {
-            let balance = accounts.get(&key).map(|l| l.0).unwrap_or(0);
-            (withdrawn > balance as u128).then(|| {
-                (
-                    to_hex_bytes(addr),
-                    withdrawn.min(u64::MAX as u128) as u64,
-                    balance,
-                )
-            })
-        })
-        .collect();
-    if !exceeded.is_empty() {
-        errors.push(ValidationError::WithdrawalsExceedAccountBalance { exceeded });
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Helper: pool metadata hash size cap (Haskell `PoolMedataHashTooBig`)
 // ---------------------------------------------------------------------------
@@ -1869,7 +1755,6 @@ pub(super) fn run_phase1_rules(
     current_epoch: Option<u64>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
-    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -2447,7 +2332,7 @@ pub(super) fn run_phase1_rules(
     // the rest of it balances (cardano-ledger 12.0.1 `Rules/Utxo.hs:386-401`; Conway checks both).
     if tx.era >= Era::Dijkstra {
         dijkstra_batch_input_checks(tx, utxo_set, node_network, errors);
-        dijkstra_batch_withdrawals(tx, reward_accounts, errors);
+        super::dijkstra::check_withdrawal_addresses(tx, errors);
     }
     let dijkstra_balance =
         if tx.era >= Era::Dijkstra && tx.is_valid && inputs_resolved(errors, spend_input_missing) {

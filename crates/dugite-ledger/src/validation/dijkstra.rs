@@ -6,12 +6,24 @@
 //! 11.2.4. What Dijkstra adds to a transaction and has no rule here is refused before, see
 //! `crate::eras::dijkstra_unjudged`.
 
+use std::collections::BTreeMap;
+
 use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{Rational, Transaction};
+use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
+
+use super::withdrawals::hex_encode;
+use super::{dijkstra_account_key, ValidationError};
+use crate::utxo::UtxoLookup;
+
+type Accounts = imbl::HashMap<Hash32, Lovelace>;
+type Withdrawals = BTreeMap<Vec<u8>, Lovelace>;
 
 // ---------------------------------------------------------------------------
 // Reference scripts: limits and price
@@ -63,6 +75,141 @@ pub(super) fn ref_script_fee(
     }
     fee += whole(left) * price;
     fee.floor().to_integer().to_u64().unwrap_or(u64::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+// ---------------------------------------------------------------------------
+
+/// `plutusLegacyModeStAnnTxG` (`Dijkstra.hs:206-215`): the transaction needs a script of PlutusV1
+/// to V3 and provides it. Such a script takes a withdrawal for the whole balance of the account.
+fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
+    let provided = super::plutus_script_version_map(tx, utxo_set);
+    if !provided.values().any(|language| *language <= 3) {
+        return false;
+    }
+    let needed = super::phase1::script_hashes_needed(tx, utxo_set);
+    let is_old = |hash| provided.get(hash).is_some_and(|language| *language <= 3);
+    needed.iter().any(is_old)
+}
+
+// ---------------------------------------------------------------------------
+// Withdrawals (ENTITIES)
+// ---------------------------------------------------------------------------
+
+/// What ENTITIES demands of the withdrawals of a phase-2-valid transaction
+/// (`Rules/Entities.hs:291-303`, L345-410).
+///
+/// Conway wants a delegation to a DRep and exactly the balance. Dijkstra dropped the first and
+/// takes any amount up to the balance, unless the transaction is in legacy mode, where the
+/// top-level amount must be the balance or zero. `original` are the accounts before the
+/// transaction, `current` those its sub-transactions leave.
+///
+/// An account on another network counts as missing (`categorizeWithdrawals`,
+/// `Cardano/Ledger/State/Account.hs:219-252` of cardano-ledger-core).
+pub(super) fn check_withdrawals(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    network: Option<NetworkId>,
+    original: &Accounts,
+    current: &Accounts,
+    errors: &mut Vec<ValidationError>,
+) {
+    let top = &tx.body.withdrawals;
+    let subs = &tx.body.sub_transactions;
+    if top.is_empty() && subs.iter().all(|sub| sub.withdrawals.is_empty()) {
+        return;
+    }
+    let balance = |accounts: &Accounts, address: &[u8]| {
+        let key = dijkstra_account_key(address)?;
+        if network.is_some_and(|n| address[0] & 0x01 != n.to_u8()) {
+            return None;
+        }
+        accounts.get(&key).map(|b| b.0)
+    };
+    let missing = |accounts: &Accounts| -> Vec<(String, u64)> {
+        // An address that is none is refused by `check_withdrawal_addresses`.
+        top.iter()
+            .filter(|(a, _)| dijkstra_account_key(a).is_some() && balance(accounts, a).is_none())
+            .map(|(a, amount)| (hex_encode(a), amount.0))
+            .collect()
+    };
+    let legacy = is_in_legacy_mode(tx, utxo_set);
+
+    // `validateWithdrawalsAgainstOriginalAccounts`, L345-388.
+    //
+    // Haskell sums by address. Two addresses of one account differ in the network, so one of them
+    // has no balance; without a configured network neither may pass on its own.
+    let mut sums: BTreeMap<Hash32, (&Vec<u8>, u64, u128)> = BTreeMap::new();
+    let of_top = (!legacy).then_some(top);
+    for (address, amount) in subs.iter().map(|s| &s.withdrawals).chain(of_top).flatten() {
+        let key = dijkstra_account_key(address);
+        if let Some((key, balance)) = key.zip(balance(original, address)) {
+            sums.entry(key).or_insert((address, balance, 0)).2 += u128::from(amount.0);
+        }
+    }
+    let exceeded: Vec<(String, u64, u64)> = sums
+        .into_values()
+        .filter_map(|(address, balance, sum)| {
+            let sum_64 = u64::try_from(sum).unwrap_or(u64::MAX);
+            (sum > u128::from(balance)).then(|| (hex_encode(address), sum_64, balance))
+        })
+        .collect();
+    let gone = if legacy { vec![] } else { missing(original) };
+    let elsewhere = |a: &Vec<u8>| network.is_some_and(|n| a[0] & 0x01 != n.to_u8());
+    let failed = !gone.is_empty()
+        || !exceeded.is_empty()
+        || top.keys().any(|a| !a.is_empty() && elsewhere(a));
+    if !gone.is_empty() {
+        errors.push(ValidationError::ConwayWithdrawalsMissingAccounts { missing: gone });
+    }
+    if !exceeded.is_empty() {
+        errors.push(ValidationError::WithdrawalsExceedAccountBalance { exceeded });
+    }
+    // L294-303: only when nothing has failed.
+    if failed {
+        return;
+    }
+    // `validateWithdrawalsAgainstCurrentAccounts`, L390-410.
+    let gone = missing(current);
+    if !gone.is_empty() {
+        errors.push(ValidationError::ConwayWithdrawalsMissingAccounts { missing: gone });
+    }
+    if legacy {
+        let incomplete: Vec<(String, u64, u64)> = top
+            .iter()
+            .filter_map(|(address, amount)| {
+                let balance = balance(current, address)?;
+                let drains = amount.0 == 0 || amount.0 == balance;
+                (!drains).then(|| (hex_encode(address), amount.0, balance))
+            })
+            .collect();
+        if !incomplete.is_empty() {
+            errors.push(ValidationError::ConwayIncompleteWithdrawals { incomplete });
+        }
+    }
+}
+
+/// Every key of a map of withdrawals is an account address. Haskell cannot decode another one, and
+/// dugite's decoder refuses it too: this is for a transaction built in memory.
+pub(super) fn check_withdrawal_addresses(tx: &Transaction, errors: &mut Vec<ValidationError>) {
+    let subs = tx.body.sub_transactions.iter().map(|s| &s.withdrawals);
+    for address in subs.chain([&tx.body.withdrawals]).flat_map(BTreeMap::keys) {
+        if dijkstra_account_key(address).is_none() {
+            let key = hex_encode(address);
+            errors.push(ValidationError::WithdrawalKeyNotAnAccount { key });
+        }
+    }
+}
+
+/// What the withdrawals leave of `balance` on the account `key`. CERTS runs after
+/// `applyWithdrawals` (`Rules/Entities.hs:305-313`), which subtracts, so an account is
+/// deregistered in the same transaction only if the withdrawal took all of it.
+pub(super) fn balance_after(withdrawals: &Withdrawals, key: &Hash32, balance: Lovelace) -> u64 {
+    let of_the_account = withdrawals
+        .iter()
+        .filter(|(address, _)| dijkstra_account_key(address).as_ref() == Some(key));
+    of_the_account.fold(balance.0, |left, (_, amount)| left.saturating_sub(amount.0))
 }
 
 #[cfg(test)]
