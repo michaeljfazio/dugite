@@ -12,7 +12,7 @@
 
 use crate::builtin::semantics::SemanticsVariant;
 use crate::machine::value::Value;
-use crate::term::{BuiltinId, Constant};
+use crate::term::{BuiltinId, Constant, TypeTag};
 use crate::UplcError;
 use num_bigint::BigInt;
 use std::collections::BTreeMap;
@@ -536,7 +536,7 @@ pub fn denote(
             let mut it = args.into_iter();
             let tag = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
-            let (_, elems) = unwrap_proto_list(list, id)?;
+            let elems = unwrap_list_of(list, TypeTag::Data, id)?;
             if variant.constr_data_requires_word64() && u64::try_from(&tag).is_err() {
                 return Err(builtin_failure(id, "constrData tag out of u64 range"));
             }
@@ -556,8 +556,11 @@ pub fn denote(
         }
         MapData => {
             // (list : ProtoList (Pair Data Data)) -> Data
-            let v = take_one(args, id)?;
-            let (_, elems) = unwrap_proto_list(v, id)?;
+            let pair = TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Data),
+                std::rc::Rc::new(TypeTag::Data),
+            );
+            let elems = unwrap_list_of(take_one(args, id)?, pair, id)?;
             let pairs: Result<Vec<(crate::data::Data, crate::data::Data)>, _> = elems
                 .into_iter()
                 .map(|c| match c {
@@ -582,8 +585,7 @@ pub fn denote(
         }
         ListData => {
             // (list : ProtoList Data) -> Data
-            let v = take_one(args, id)?;
-            let (_, elems) = unwrap_proto_list(v, id)?;
+            let elems = unwrap_list_of(take_one(args, id)?, TypeTag::Data, id)?;
             let datas: Result<Vec<crate::data::Data>, _> = elems
                 .into_iter()
                 .map(|c| match c {
@@ -1049,7 +1051,7 @@ pub fn denote(
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let indices_val = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let value = unwrap_bool(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let (_, idx_elems) = unwrap_proto_list(indices_val, id)?;
+            let idx_elems = unwrap_list_of(indices_val, TypeTag::Integer, id)?;
             // CIP-122/CIP-123 `ensurable` gate: variants D/E cap the input
             // bytestring at maximumInputLength = 4096 bytes (Bitwise.hs:82,
             // Builtins.hs:2199). A/B/C (incl. V3 at plominPV) impose no cap.
@@ -1405,30 +1407,20 @@ pub fn denote(
 
         ScaleValue => {
             // (factor: Integer) (value: Value) -> Value
-            // Multiplies every coin amount by `factor`. If a resulting
-            // amount is zero, the entry is removed.  Overflow → BuiltinFailure.
+            // Multiplies every coin amount by `factor`; a factor of zero gives
+            // the empty value. A product outside i128 → BuiltinFailure. The
+            // factor itself is not bounded (`scaleQuantity`: `quantity (x * y)`).
             let mut it = args.into_iter();
-            let factor_bi =
-                unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let val = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            use num_traits::ToPrimitive;
-            let factor = factor_bi
-                .to_i128()
-                .ok_or_else(|| builtin_failure(id, "scaleValue: factor out of i128 range"))?;
-            let mut out: ValueMap = BTreeMap::new();
-            for (policy, inner) in val {
-                let mut new_inner: BTreeMap<Vec<u8>, i128> = BTreeMap::new();
-                for (token, amt) in inner {
-                    let new_amt = amt.checked_mul(factor).ok_or_else(|| {
-                        builtin_failure(id, "scaleValue: multiplication overflow")
-                    })?;
-                    if new_amt != 0 {
-                        new_inner.insert(token, new_amt);
-                    }
-                }
-                if !new_inner.is_empty() {
-                    out.insert(policy, new_inner);
-                }
+            let factor = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
+            let mut out = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
+            use num_traits::{ToPrimitive, Zero};
+            if factor.is_zero() {
+                return Ok(Value::Const(Constant::Value(BTreeMap::new())));
+            }
+            for amt in out.values_mut().flat_map(|inner| inner.values_mut()) {
+                *amt = (&factor * *amt)
+                    .to_i128()
+                    .ok_or_else(|| builtin_failure(id, "scaleValue: quantity out of bounds"))?;
             }
             Ok(Value::Const(Constant::Value(out)))
         }
@@ -1540,7 +1532,12 @@ pub fn denote(
         ValueData => {
             // (value: Value) -> Data
             // Encodes as Map [(B policy, Map [(B token, I amount), ...]), ...].
+            // `valueDataMaxSize` tokens at most, at every protocol version.
+            const VALUE_DATA_MAX_SIZE: usize = 40_000;
             let val = unwrap_value(take_one(args, id)?, id)?;
+            if val.values().map(BTreeMap::len).sum::<usize>() > VALUE_DATA_MAX_SIZE {
+                return Err(builtin_failure(id, "valueData: more than 40000 tokens"));
+            }
             use crate::data::Data;
             let outer: Vec<(Data, Data)> = val
                 .into_iter()
@@ -1707,6 +1704,25 @@ fn unwrap_proto_list(
             ),
         }),
     }
+}
+
+/// The elements of a list argument whose type is fixed by the builtin
+/// (`[Integer]`, `[Data]`). The declared element type must match even when the
+/// list is empty: Haskell unlifts the constant by its type
+/// (`readKnownConstant`).
+fn unwrap_list_of(
+    v: Value,
+    expected: TypeTag,
+    id: BuiltinId,
+) -> Result<crate::term::ConstList, UplcError> {
+    let (elem_type, elements) = unwrap_proto_list(v, id)?;
+    if elem_type != expected {
+        return Err(UplcError::BuiltinTypeError {
+            builtin: id.name(),
+            reason: format!("expected a list of {expected:?}, got a list of {elem_type:?}"),
+        });
+    }
+    Ok(elements)
 }
 
 fn unwrap_proto_pair(
