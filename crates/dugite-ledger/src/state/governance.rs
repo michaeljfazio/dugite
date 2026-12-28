@@ -1441,10 +1441,15 @@ pub(crate) fn check_imported_plan_outcome(
     {
         problems.push("enacted governance roots".into());
     }
+    // In a chain that starts in this era the genesis makes the first pulser, and only then come
+    // the cost models of `extraConfig` in the Alonzo genesis: they are in the parameters and not
+    // in `ensCurPParams`. That one enacts nothing, and then the boundary keeps the parameters
+    // (`predictFuturePParams`, `Conway/Governance.hs`).
+    let of_genesis = epoch == EpochNo(0) && plan.enacted.is_empty();
     // `f` is not on the wire; the importer patches it from genesis.
     let mut expected = plan.cur_pparams.clone();
     expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff.clone();
-    if epochs.protocol_params != expected {
+    if epochs.protocol_params != expected && !of_genesis {
         // Name the fields that differ, so a failure is actionable.
         let differing = differing_params(&epochs.protocol_params, &expected);
         problems.push(format!("protocol parameters ({})", differing.join("; ")));

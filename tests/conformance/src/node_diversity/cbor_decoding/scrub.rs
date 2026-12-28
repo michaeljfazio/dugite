@@ -129,6 +129,8 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("DatumOption", "datum_hash", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("MemPackTxOut", "datum_hash", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("Hash", "0", "the hash's own bytes: the item's own value"),
+    ("HaskellBlsKey::State", "public_key", "ledger-state snapshot import type: not decoded by any rule of the dataset"),
+    ("HaskellLeiosSeat", "public_key", "ledger-state snapshot import type: not decoded by any rule of the dataset"),
     ("HaskellRelay::SingleHostAddr", "1", "ledger-state snapshot import type: not decoded by any rule of the dataset"),
     ("HaskellRelay::SingleHostAddr", "2", "ledger-state snapshot import type: not decoded by any rule of the dataset"),
     ("PlutusData::Bytes", "0", "a PlutusData byte string: the item's own value"),

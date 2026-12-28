@@ -3,12 +3,15 @@
 //! These mirror the Haskell CBOR structure and are converted to dugite's
 //! native LedgerState in a separate step.
 
+use crate::mempack::compact::MultiAssetLayout;
+use dugite_primitives::block::EbReferencesAnnouncement;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{EpochNo, SlotNo};
-use std::collections::HashMap;
+use dugite_primitives::transaction::PoolBlsKey;
+use std::collections::{HashMap, HashSet};
 
 /// Top-level decoded Haskell ledger snapshot.
 #[derive(Debug)]
@@ -20,6 +23,9 @@ pub struct HaskellLedgerState {
     /// The era of the telescope's current element (index = array length - 1). It fixes the
     /// native-script grammar of the UTxO's reference scripts.
     pub era: Era,
+    /// How the values in the tables file next to the state hold their native assets. The version
+    /// of the `state` file fixes it.
+    pub tables_layout: MultiAssetLayout,
     /// The epoch each era after Byron started in, up to the current one, ascending: the
     /// start bounds of the telescope. Several eras can start in one epoch. Empty when the
     /// source has no telescope.
@@ -27,8 +33,21 @@ pub struct HaskellLedgerState {
     /// `shelleyAfterVoting`: the blocks of the epoch from the voting deadline on. A
     /// `state` file always has it. `None` says that the source has not, never 0.
     pub blocks_after_voting: Option<u32>,
+    /// `nesLastTickSlotNo`, from cardano-node 12.0.1 on.
+    pub last_tick_slot: Option<SlotNo>,
+    /// `lsLastEbAnnouncement`, from cardano-node 12.0.1 on.
+    pub last_eb_announcement: Option<HaskellEbAnnouncement>,
     pub new_epoch_state: HaskellNewEpochState,
     pub praos_state: HaskellPraosState,
+}
+
+/// `EbAnnouncement` (cardano-ledger-core 12.0.1 `State/Leios.hs` L136-167).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HaskellEbAnnouncement {
+    pub announcement: EbReferencesAnnouncement,
+    pub slot: SlotNo,
+    pub header_hash: Hash32,
+    pub is_applied: bool,
 }
 
 /// One entry of an inline Haskell `UTxO` map: the `TxIn` and the era's MemPack
@@ -52,6 +71,8 @@ pub struct HaskellBareLedgerState {
     pub gov_state: HaskellGovState,
     pub instant_stake: HashMap<(u8, Hash28), u64>,
     pub donation: u64,
+    /// `lsLastEbAnnouncement`, from cardano-node 12.0.1 on.
+    pub last_eb_announcement: Option<HaskellEbAnnouncement>,
 }
 
 /// NewEpochState fields extracted from the CBOR.
@@ -69,6 +90,7 @@ pub struct HaskellNewEpochState {
     pub donation: u64,
     pub cert_state: HaskellCertState,
     pub snapshots: HaskellSnapShots,
+    /// `nesPd`. cardano-node 12.0.1 has none: it is what the `set` snapshot says.
     pub pool_distr: HashMap<Hash28, HaskellPoolDistrEntry>,
     pub pool_distr_total_stake: u64,
     pub gov_state: HaskellGovState,
@@ -109,6 +131,8 @@ pub enum HaskellRewardUpdate {
         likelihoods: HashMap<Hash28, Vec<f32>>,
         /// `fvTotalStake`
         total_stake: i64,
+        /// `fvMinPoolCost` and `fvMinPoolMargin`, from cardano-node 12.0.1 on.
+        min_pool: Option<(u64, (u64, u64))>,
         /// `fvAddrsRew`: the accounts registered when the computation started.
         accounts: Vec<(u8, Hash28)>,
         /// Credentials per block.
@@ -164,6 +188,20 @@ pub struct HaskellPraosState {
     pub previous_epoch_nonce: Hash32,
     pub lab_nonce: Hash32,
     pub last_epoch_block_nonce: Hash32,
+    /// `praosStateLeiosAnnouncement`, which the state of Dijkstra's protocol has.
+    pub leios_announcement: Option<HaskellCertifiable>,
+}
+
+/// What the next header may certify (ouroboros-consensus-protocol 12.0.1 `PolyPraos.hs`
+/// L435-452).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaskellCertifiable {
+    /// The last header announced nothing.
+    NothingAnnounced,
+    AnnouncedInPreviousEra,
+    AnnouncedInPreviousEpoch,
+    /// What the last header announced, and the pool that issued it.
+    Announced(Hash28, EbReferencesAnnouncement),
 }
 
 /// Individual pool stake entry from PoolDistr.
@@ -220,6 +258,21 @@ pub struct HaskellPState {
     pub stake_pools: HashMap<Hash28, HaskellStakePoolState>,
     pub future_pool_params: HashMap<Hash28, HaskellPoolParams>,
     pub retirements: HashMap<Hash28, EpochNo>,
+    /// `psBlsKeyHashes`, from cardano-node 12.0.1 on.
+    pub bls_key_hashes: HashSet<Hash32>,
+}
+
+/// The BLS key of a pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HaskellBlsKey {
+    /// `BlsKeyState`, of a registered pool: the uncompressed public key and the epoch it was
+    /// registered in.
+    State {
+        public_key: Vec<u8>,
+        registered_in: EpochNo,
+    },
+    /// `BlsKey`, of future pool parameters.
+    Certified(PoolBlsKey),
 }
 
 /// The reward account of a pool, as a snapshot has it.
@@ -265,7 +318,10 @@ pub struct HaskellStakePoolState {
     /// URL and hash; the hash is `pmHash :: ByteArray`, so of any length.
     pub metadata: Option<(String, Vec<u8>)>,
     pub deposit: u64,
-    // delegators (field 10) skipped — only in newer nodes
+    /// `spsBlsKey` or `sppBlsKey`.
+    pub bls_key: Option<HaskellBlsKey>,
+    /// `spsDelegators`. `None` where the layout has none.
+    pub delegators: Option<Vec<(u8, Hash28)>>,
 }
 
 /// PoolParams (array(9) from `futureStakePoolParams`).
@@ -319,16 +375,33 @@ pub enum HaskellDRep {
 }
 
 /// SnapShots (mark/set/go) decoded from the EpochState.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HaskellSnapShots {
     pub mark: HaskellSnapShot,
     pub set: HaskellSnapShot,
     pub go: HaskellSnapShot,
     pub fee: u64,
+    /// `msEpochNo`, from cardano-node 11.2.x on.
+    pub mark_epoch: Option<EpochNo>,
+    /// `msLeiosCommitteeSize`: 0 before Dijkstra.
+    pub mark_leios_committee_size: u16,
+    /// `msLeiosMaxKeyAge`: 0 before Dijkstra.
+    pub mark_leios_max_key_age: u32,
+    /// `ssLeiosCommittee`: empty before Dijkstra.
+    pub set_leios_committee: Vec<HaskellLeiosSeat>,
+}
+
+/// `LeiosSeat`, one seat of the Leios committee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaskellLeiosSeat {
+    /// `seatWeight`: the pool's share of the active stake, as a reduced fraction.
+    pub weight: (u64, u64),
+    /// `seatVKey`: the uncompressed public key.
+    pub public_key: Option<Vec<u8>>,
 }
 
 /// Individual stake snapshot. Handles both old (array 3) and new (array 2) formats.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HaskellSnapShot {
     /// Credential → staked lovelace.
     pub stake: HashMap<(u8, Hash28), u64>,
@@ -361,6 +434,10 @@ pub struct HaskellSnapShotPool {
     /// `spssNumDelegators` (`StakePoolSnapShot` field [8]), counted from the
     /// pool's unfiltered delegator set. `None` in the legacy layout.
     pub num_delegators: Option<u64>,
+    /// `spssBlsKey`, from cardano-node 11.2.x on.
+    pub bls_key: Option<HaskellBlsKey>,
+    /// `spssStake` and `spssStakeRatio`. `None` in the legacy layout.
+    pub stake: Option<(u64, (u64, u64))>,
 }
 
 /// Governance state decoded from `ConwayGovState array(7)`.

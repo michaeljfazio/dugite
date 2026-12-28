@@ -15,10 +15,10 @@
 
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
-    decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_int, decode_null, decode_rational, decode_relay_ip, decode_relay_port,
-    decode_reward_address, decode_seq, decode_text, decode_uint, expect_bls_key_nothing,
-    skip_cbor_value, MapReader,
+    decode_array_len, decode_bls_key, decode_bytes, decode_credential, decode_hash28,
+    decode_hash28_set, decode_hash32, decode_int, decode_null, decode_optional_bls_key_state,
+    decode_rational, decode_relay_ip, decode_relay_port, decode_reward_address, decode_seq,
+    decode_text, decode_uint, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
@@ -27,7 +27,7 @@ use crate::haskell_snapshot::types::{
 };
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Decode a complete `CertState = array(3) [VState, PState, DState]`.
 ///
@@ -63,6 +63,15 @@ pub fn decode_certstate(data: &[u8]) -> Result<(HaskellCertState, usize), Serial
         },
         off,
     ))
+}
+
+/// The length of the optional tag 258 of a set.
+fn set_tag(data: &[u8]) -> usize {
+    if data.starts_with(&[0xd9, 0x01, 0x02]) {
+        3
+    } else {
+        0
+    }
 }
 
 // ── VState ────────────────────────────────────────────────────────────────────
@@ -148,9 +157,7 @@ pub(super) fn decode_drep_state(
     off += n;
 
     // [3] drepDelegs :: Set (Credential Staking), tag 258 or a plain array
-    if data[off..].starts_with(&[0xd9, 0x01, 0x02]) {
-        off += 3;
-    }
+    off += set_tag(&data[off..]);
     let (delegators, n) = decode_seq(&data[off..], decode_credential)?;
     off += n;
 
@@ -204,15 +211,16 @@ fn decode_committee_auth(data: &[u8]) -> Result<(HaskellCommitteeAuth, usize), S
 
 // ── PState ────────────────────────────────────────────────────────────────────
 
-/// Decode `PState = array(4) [vrfKeyHashes, stakePools, futurePoolParams, retirements]`.
+/// Decode `PState = array(4) [vrfKeyHashes, stakePools, futurePoolParams, retirements]`, to
+/// which cardano-node 12.0.1 adds a fifth, `blsKeyHashes`.
 fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationError> {
     let mut off = 0;
 
     let (arr_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if arr_len != 4 {
+    if arr_len != 4 && arr_len != 5 {
         return Err(SerializationError::CborDecode(format!(
-            "PState: expected array(4), got array({arr_len})"
+            "PState: expected array(4|5), got array({arr_len})"
         )));
     }
 
@@ -279,12 +287,22 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
     }
     off += reader.finish(&data[off..])?;
 
+    // [4] blsKeyHashes: set(bytes(32))
+    let mut bls_key_hashes = HashSet::new();
+    if arr_len == 5 {
+        off += set_tag(&data[off..]);
+        let (hashes, n) = decode_seq(&data[off..], decode_hash32)?;
+        off += n;
+        bls_key_hashes.extend(hashes);
+    }
+
     Ok((
         HaskellPState {
             vrf_key_hashes,
             stake_pools,
             future_pool_params,
             retirements,
+            bls_key_hashes,
         },
         off,
     ))
@@ -320,11 +338,10 @@ pub(super) fn decode_reward_account(
 
 /// Decode a `StakePoolState` (array of 9, 10 or 11 fields).
 ///
-/// If 10 fields are present, the last field (delegators set) is skipped. The
-/// cardano-node 11.2.x form is `array(11)`: it adds `spsBlsKey :: StrictMaybe
-/// BlsKeyState` right after `spsVrf` (cardano-ledger-core 1.22.0.0,
-/// `State/StakePool.hs` `EncCBOR StakePoolState` at rev 95b369053fd3). Only
-/// `SNothing` is accepted there; a registered BLS key is refused.
+/// The tenth field is the set of delegators. The cardano-node 11.2.x form is
+/// `array(11)`: it adds `spsBlsKey :: StrictMaybe BlsKeyState` right after
+/// `spsVrf` (cardano-ledger-core 1.22.0.0, `State/StakePool.hs` `EncCBOR
+/// StakePoolState` at rev 95b369053fd3).
 fn decode_stake_pool_state(
     data: &[u8],
 ) -> Result<(HaskellStakePoolState, usize), SerializationError> {
@@ -342,10 +359,12 @@ fn decode_stake_pool_state(
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
 
-    // (array(11) only) spsBlsKey: StrictMaybe BlsKeyState. Only `SNothing` is
-    // accepted: a registered key is refused, since the ledger has nowhere to carry it.
+    // (array(11) only) spsBlsKey: StrictMaybe BlsKeyState
+    let mut bls_key = None;
     if arr_len == 11 {
-        off += expect_bls_key_nothing(&data[off..], "StakePoolState")?;
+        let (key, n) = decode_optional_bls_key_state(&data[off..], "StakePoolState BLS key")?;
+        off += n;
+        bls_key = key;
     }
 
     // [1] pledge: uint
@@ -392,10 +411,13 @@ fn decode_stake_pool_state(
     let (deposit, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [9] delegators set (array(10) and array(11)) — skip
+    // [9] delegators: set of credentials (array(10) and array(11))
+    let mut delegators = None;
     if arr_len >= 10 {
-        let n = skip_cbor_value(&data[off..])?;
+        off += set_tag(&data[off..]);
+        let (credentials, n) = decode_seq(&data[off..], decode_credential)?;
         off += n;
+        delegators = Some(credentials);
     }
 
     Ok((
@@ -410,6 +432,8 @@ fn decode_stake_pool_state(
             relays,
             metadata,
             deposit,
+            bls_key,
+            delegators,
         },
         off,
     ))
@@ -459,7 +483,7 @@ fn decode_pool_params(data: &[u8]) -> Result<(HaskellStakePoolState, usize), Ser
             if first_len_byte == 0x58 {
                 let len_byte = data.get(off + 1).copied().unwrap_or(0);
                 match len_byte {
-                    0x1c => decode_pool_params_array9(data, off),
+                    0x1c => decode_pool_params_with_key(data, off, false),
                     0x20 => decode_legacy_pool_state_array9(data, off),
                     n => Err(SerializationError::CborDecode(format!(
                         "PoolParams[0]: expected bytes(28) or bytes(32), got bytes({n})"
@@ -470,6 +494,10 @@ fn decode_pool_params(data: &[u8]) -> Result<(HaskellStakePoolState, usize), Ser
                     "PoolParams[0]: expected bytestring (major 2, info 24), got byte {first_len_byte:#04x}"
                 )))
             }
+        }
+        // Twelve's `StakePoolParams` with a BLS key: the operator, 28 bytes, comes first.
+        10 if data[off..].starts_with(&[0x58, 0x1c]) => {
+            decode_pool_params_with_key(data, off, true)
         }
         10 => {
             // Released `StakePoolState` shape — the live `psStakePools` layout.
@@ -537,6 +565,8 @@ fn decode_legacy_pool_state_array9(
             relays,
             metadata,
             deposit,
+            bls_key: None,
+            delegators: None,
         },
         off,
     ))
@@ -547,9 +577,13 @@ fn decode_legacy_pool_state_array9(
 ///
 /// Called after [`decode_pool_params`] has already consumed the array(9)
 /// header at byte 0; `off` points one byte past it.
-fn decode_pool_params_array9(
+///
+/// With a `sppBlsKey` cardano-node 12.0.1 writes an `array(10)`, the key after the VRF hash
+/// (cardano-ledger-core 12.0.1 `State/StakePool.hs` L790-815); without one, still nine fields.
+fn decode_pool_params_with_key(
     data: &[u8],
     mut off: usize,
+    has_bls_key: bool,
 ) -> Result<(HaskellStakePoolState, usize), SerializationError> {
     // [0] operator: bytes(28) — pool ID, already known from the map key, discard.
     let (_operator, n) = decode_hash28(&data[off..])?;
@@ -558,6 +592,13 @@ fn decode_pool_params_array9(
     // [1] vrf_hash: bytes(32)
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
+
+    let mut bls_key = None;
+    if has_bls_key {
+        let (key, n) = decode_bls_key(&data[off..])?;
+        off += n;
+        bls_key = Some(key);
+    }
 
     // [2] pledge: uint
     let (pledge, n) = decode_uint(&data[off..])?;
@@ -605,6 +646,8 @@ fn decode_pool_params_array9(
             metadata,
             // PoolParams has no deposit field — pending pools haven't paid yet.
             deposit: 0,
+            bls_key,
+            delegators: None,
         },
         off,
     ))
@@ -1033,10 +1076,8 @@ mod tests {
     /// `BlsKeyState = array(2)[BlsKey, EpochNo]`, `BlsKey = array(2)[bstr(96), bstr(48)]`
     /// (`State/StakePool.hs` `EncCBOR BlsKey`, `EncCBOR BlsKeyState`).
     fn some_bls_key() -> Vec<u8> {
-        let mut v = vec![0x81, 0x82, 0x82, 0x58, 0x60];
-        v.extend([0x11u8; 96]);
-        v.extend([0x58, 0x30]);
-        v.extend([0x22u8; 48]);
+        let mut v = vec![0x81, 0x82, 0x58, 0xc0];
+        v.extend([0x11u8; 192]);
         v.push(0x0a); // registered in epoch 10
         v
     }
@@ -1188,16 +1229,18 @@ mod tests {
         }
     }
 
-    /// A registered BLS key (`SJust BlsKeyState`) is refused, not skipped: dugite's
-    /// ledger has no field for it, so importing the pool would silently drop the key.
+    /// A registered BLS key (`SJust BlsKeyState`, cardano-ledger-core 12.0.1).
     #[test]
-    fn stake_pool_state_refuses_a_registered_bls_key() {
-        let e = decode_stake_pool_state(&pool_state(11, Some(some_bls_key())))
-            .expect_err("a registered BLS key must be refused");
-        assert!(
-            e.to_string().contains("StakePoolState") && e.to_string().contains("BLS key"),
-            "{e}"
-        );
+    fn stake_pool_state_has_its_registered_bls_key() {
+        let bytes = pool_state(11, Some(some_bls_key()));
+        let (pool, consumed) = decode_stake_pool_state(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        let key = super::super::types::HaskellBlsKey::State {
+            public_key: vec![0x11; 192],
+            registered_in: dugite_primitives::time::EpochNo(10),
+        };
+        assert_eq!(pool.bls_key, Some(key));
+        assert_eq!(pool.deposit, 500_000);
     }
 
     /// An `array(12)` is not any layout: refused, not guessed at.

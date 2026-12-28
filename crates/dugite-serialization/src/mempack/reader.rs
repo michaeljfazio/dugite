@@ -43,6 +43,12 @@ impl<R: Read> TvarReader<R> {
         Self::with_read_size(input, len, endianness, READ_SIZE)
     }
 
+    /// Read the values with this layout of the native assets.
+    pub fn with_layout(mut self, layout: super::compact::MultiAssetLayout) -> Self {
+        self.entries.layout = layout;
+        self
+    }
+
     fn with_read_size(
         mut input: R,
         len: u64,

@@ -12822,7 +12822,7 @@ impl Node {
             .map_err(|e| anyhow::anyhow!(e))
             .context("The reward update in the ledger state cannot be taken over")?;
         can_start_from(&state.tip.point)?;
-        let era = hs.era;
+        let (era, layout) = (hs.era, hs.tables_layout);
         drop(hs);
         dugite_storage::progress::mark();
 
@@ -12881,6 +12881,7 @@ impl Node {
                 len: tables_len,
                 endianness,
                 era,
+                layout,
             };
             let stopped = |what: String| import_stopped(&tvar_path, what);
 
@@ -19923,6 +19924,7 @@ struct ImportedTables<'a> {
     len: u64,
     endianness: dugite_serialization::mempack::TxIxEndianness,
     era: dugite_primitives::era::Era,
+    layout: dugite_serialization::mempack::compact::MultiAssetLayout,
 }
 
 impl ImportedTables<'_> {
@@ -19980,7 +19982,9 @@ impl ImportedTables<'_> {
                 anyhow::Error::new(e).context("Failed to decode the tables file")
             }
         };
-        let entries = TvarReader::new(file, self.len, self.endianness).map_err(read_failed)?;
+        let entries = TvarReader::new(file, self.len, self.endianness)
+            .map_err(read_failed)?
+            .with_layout(self.layout);
 
         let mut utxo_count = 0u64;
         // NO-SILENT-SKIP: every malformed UTxO entry (empty/un-parseable
@@ -20046,11 +20050,8 @@ impl ImportedTables<'_> {
             // native token, building wrong `txInfoInputs` values in the
             // phase-2 ScriptContext (the #10 secondary gap).
             let mut value = Value::lovelace(txout.coin);
-            if let Some(ref rep) = txout.multi_asset {
-                match dugite_serialization::mempack::compact::parse_multi_asset_rep(
-                    rep,
-                    txout.num_assets as usize,
-                ) {
+            {
+                match txout.assets() {
                     Ok(triples) => {
                         for (pid, name, qty) in triples {
                             let policy = PolicyId::from_bytes(pid);

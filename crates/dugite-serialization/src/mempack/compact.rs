@@ -118,6 +118,18 @@ pub fn decode_compact_addr(data: &[u8]) -> Result<(Vec<u8>, usize), Serializatio
     Ok((addr, total))
 }
 
+/// How a `CompactValue` holds its native assets. The bytes do not say it: it follows from the
+/// version of the `state` file that the outputs belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultiAssetLayout {
+    /// Up to cardano-node 11.2.x: the number of assets and a `ShortByteString` of five regions
+    /// ([`parse_multi_asset_rep`]).
+    #[default]
+    Regions,
+    /// cardano-node 12.0.1: `instance MemPack MultiAsset` ([`parse_packed_multi_asset`]).
+    Packed,
+}
+
 /// Result of decoding a CompactValue.
 #[derive(Debug, Clone)]
 pub struct CompactValueDecoded {
@@ -131,6 +143,8 @@ pub struct CompactValueDecoded {
     /// split the `rep` ShortByteString into triples. `0` for ADA-only values and
     /// for the opaque [`decode_compact_value`] path (which does not parse it).
     pub num_assets: u64,
+    /// How `multi_asset_raw` is to be read.
+    pub layout: MultiAssetLayout,
     /// Total bytes consumed from the input slice.
     pub consumed: usize,
 }
@@ -170,6 +184,7 @@ pub fn decode_compact_value(
                 coin,
                 multi_asset_raw: None,
                 num_assets: 0,
+                layout: MultiAssetLayout::Regions,
                 consumed: off,
             })
         }
@@ -188,6 +203,7 @@ pub fn decode_compact_value(
                 // This opaque path does not parse the numMA/rep split; callers
                 // that need triples must use `decode_compact_value_exact`.
                 num_assets: 0,
+                layout: MultiAssetLayout::Regions,
                 consumed: end,
             })
         }
@@ -216,7 +232,13 @@ pub fn decode_compact_value(
 /// `VarLen(rep_len) ‖ rep_bytes`. This lets us recover the exact extent of the
 /// value field even when it is followed by a Datum + Script tail (tag-5
 /// `TxOutCompactRefScript`).
-pub fn decode_compact_value_exact(data: &[u8]) -> Result<CompactValueDecoded, SerializationError> {
+///
+/// cardano-node 12.0.1 writes no `n` any more, and `rep` is a `ByteArray` with the same prefix
+/// (cardano-ledger 12.0.1, the same instance).
+pub fn decode_compact_value_exact(
+    data: &[u8],
+    layout: MultiAssetLayout,
+) -> Result<CompactValueDecoded, SerializationError> {
     if data.is_empty() {
         return Err(SerializationError::CborDecode(
             "compact_value_exact: empty input".into(),
@@ -235,12 +257,17 @@ pub fn decode_compact_value_exact(data: &[u8]) -> Result<CompactValueDecoded, Se
             coin,
             multi_asset_raw: None,
             num_assets: 0,
+            layout,
             consumed: off,
         }),
         1 => {
             // VarLen(numMA) — Word32 count of distinct (policy, asset) pairs.
-            let (num_ma, n_num) = decode_varlen(&data[off..])?;
-            off += n_num;
+            let mut num_ma = 0;
+            if layout == MultiAssetLayout::Regions {
+                let (count, n) = decode_varlen(&data[off..])?;
+                num_ma = count;
+                off += n;
+            }
             // rep : ShortByteString = VarLen(rep_len) ‖ rep_bytes.
             let (rep_len, n_rep_len) = decode_varlen(&data[off..])?;
             off += n_rep_len;
@@ -259,6 +286,7 @@ pub fn decode_compact_value_exact(data: &[u8]) -> Result<CompactValueDecoded, Se
                 coin,
                 multi_asset_raw: Some(data[rep_start..rep_end].to_vec()),
                 num_assets: num_ma,
+                layout,
                 consumed: rep_end,
             })
         }
@@ -380,9 +408,101 @@ pub fn parse_multi_asset_rep(
     Ok(out)
 }
 
+/// Parse the native assets of a `CompactValue` of cardano-node 12.0.1 (cardano-ledger 12.0.1
+/// `Mary/Value.hs`, `unpackMultiAssetM` L889-915):
+///
+/// ```text
+/// Length(policies) (policy id, Length(names) (header, quantity, name)*)*
+/// header = length of the name * 4 + n, where the quantity has 2^n bytes, little-endian
+/// ```
+///
+/// The policies, and the names under each, are in strictly descending order; anything else is
+/// refused, as `replicateDistinctDescM` does.
+pub fn parse_packed_multi_asset(data: &[u8]) -> Result<Vec<MultiAssetEntry>, SerializationError> {
+    let refuse = |what: &str| SerializationError::CborDecode(format!("packed multi-asset: {what}"));
+    let mut rest = data;
+    let mut take = |n: usize| -> Result<&[u8], SerializationError> {
+        let (taken, after) = rest
+            .split_at_checked(n)
+            .ok_or_else(|| refuse("too short"))?;
+        rest = after;
+        Ok(taken)
+    };
+    // `Length` is a `VarLen` whose first byte, for the one-byte form, has the high bit clear.
+    fn length<'a>(
+        take: &mut impl FnMut(usize) -> Result<&'a [u8], SerializationError>,
+    ) -> Result<u64, SerializationError> {
+        let mut bytes = Vec::with_capacity(2);
+        loop {
+            let byte = take(1)?[0];
+            bytes.push(byte);
+            if byte & 0x80 == 0 || bytes.len() > 10 {
+                return Ok(decode_varlen(&bytes)?.0);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    let mut last_policy: Option<[u8; 28]> = None;
+    for _ in 0..length(&mut take)? {
+        let mut policy = [0u8; 28];
+        policy.copy_from_slice(take(28)?);
+        if last_policy.is_some_and(|last| last <= policy) {
+            return Err(refuse("the policies are not in descending order"));
+        }
+        last_policy = Some(policy);
+        let mut last_name: Option<Vec<u8>> = None;
+        for _ in 0..length(&mut take)? {
+            let header = take(1)?[0];
+            let mut quantity = [0u8; 8];
+            let width = 1usize << (header & 0b11);
+            quantity[..width].copy_from_slice(take(width)?);
+            let name = take(usize::from(header >> 2))?.to_vec();
+            if last_name.as_ref().is_some_and(|last| *last <= name) {
+                return Err(refuse("the asset names are not in descending order"));
+            }
+            last_name = Some(name.clone());
+            entries.push((policy, name, u64::from_le_bytes(quantity)));
+        }
+    }
+    if !rest.is_empty() {
+        return Err(refuse("bytes after the last asset"));
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn a_packed_multi_asset_has_its_assets_in_descending_order() {
+        let policy = |n: u8| [n; 28];
+        // Policy 9 with the names "b" (quantity 0x0102, two bytes) and "" (one byte), policy 4
+        // with a name of 32 bytes and a quantity of eight.
+        let first = [&[2][..], &policy(9), &[2, 4 | 1, 2, 1, b'b', 0, 7]].concat();
+        let long = [&[32 * 4 + 3][..], &u64::MAX.to_le_bytes(), &[5; 32]].concat();
+        let bytes = [&first[..], &policy(4), &[1], &long].concat();
+        let entries = vec![
+            (policy(9), b"b".to_vec(), 0x0102),
+            (policy(9), vec![], 7),
+            (policy(4), vec![5; 32], u64::MAX),
+        ];
+        assert_eq!(parse_packed_multi_asset(&bytes).unwrap(), entries);
+
+        for cut in 0..bytes.len() {
+            assert!(parse_packed_multi_asset(&bytes[..cut]).is_err(), "{cut}");
+        }
+        assert!(parse_packed_multi_asset(&[&bytes[..], &[0]].concat()).is_err());
+        // Ascending, or twice the same.
+        for (a, b) in [(4, 9), (9, 9)] {
+            let bytes = [&[2][..], &policy(a), &[1, 0, 1], &policy(b), &[1, 0, 1]].concat();
+            assert!(parse_packed_multi_asset(&bytes).is_err());
+        }
+        for (a, b) in [(b'a', b'b'), (b'b', b'b')] {
+            let bytes = [&[1][..], &policy(4), &[2, 4, 1, a, 4, 1, b]].concat();
+            assert!(parse_packed_multi_asset(&bytes).is_err());
+        }
+    }
 
     #[test]
     fn test_decode_varlen_small() {

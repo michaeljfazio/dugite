@@ -1,8 +1,8 @@
 //! `nesRu`, the reward update of the running epoch (`NewEpochState[4]`).
 
 use super::cbor_utils::{
-    decode_array_len, decode_credential, decode_hash28, decode_int, decode_seq, decode_uint,
-    skip_cbor_value, MapReader,
+    decode_array_len, decode_credential, decode_hash28, decode_int, decode_rational, decode_seq,
+    decode_uint, skip_cbor_value, MapReader,
 };
 use super::types::{HaskellReward, HaskellRewardUpdate};
 use super::{decode_likelihoods, decode_nonmyopic};
@@ -140,14 +140,30 @@ fn decode_pulsing(data: &[u8]) -> Result<(HaskellRewardUpdate, usize), Serializa
     off += expect_array(&data[off..], "RewardPulser", 4)?;
     let (pulse_size, n) = decode_uint(&data[off..])?;
     off += n;
-    // FreeVars = [addrsRew, totalStake, protVer, poolRewardInfo]
-    off += expect_array(&data[off..], "FreeVars", 4)?;
+    // FreeVars = [addrsRew, totalStake, protVer, poolRewardInfo]; cardano-node 12.0.1 has
+    // [.., protVer, minPoolCost, minPoolMargin, poolRewardInfo] (`Shelley/RewardUpdate.hs`
+    // L224-242).
+    let (free_vars, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if free_vars != 4 && free_vars != 6 {
+        return Err(SerializationError::CborDecode(format!(
+            "FreeVars: expected array(4|6), got array({free_vars})"
+        )));
+    }
     off += set_tag(&data[off..]);
     let (accounts, n) = decode_seq(&data[off..], decode_credential)?;
     off += n;
     let (total_stake, n) = decode_int(&data[off..])?;
     off += n;
     off += skip_cbor_value(&data[off..])?;
+    let mut min_pool = None;
+    if free_vars == 6 {
+        let (cost, n) = decode_uint(&data[off..])?;
+        off += n;
+        let (margin, n) = decode_rational(&data[off..])?;
+        off += n;
+        min_pool = Some((cost, margin));
+    }
     off += skip_cbor_value(&data[off..])?;
 
     let (mut reader, n) = MapReader::new(&data[off..])?;
@@ -171,6 +187,7 @@ fn decode_pulsing(data: &[u8]) -> Result<(HaskellRewardUpdate, usize), Serializa
             delta_t1,
             likelihoods,
             total_stake,
+            min_pool,
             accounts,
             pulse_size,
             remaining,
@@ -212,6 +229,7 @@ mod tests {
             delta_t1,
             likelihoods,
             total_stake,
+            min_pool,
             accounts,
             pulse_size,
             remaining,
@@ -219,6 +237,7 @@ mod tests {
         else {
             panic!("{update:?}")
         };
+        assert_eq!(min_pool, None, "11.0.1 has neither");
         assert_eq!((fees, delta_r1), (0, 17_989_722_017_445));
         assert_eq!(delta_t1, 3_597_944_403_489);
         assert_eq!(likelihoods.len(), 2);

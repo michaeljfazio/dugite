@@ -4,8 +4,11 @@
 //! They follow the existing pattern in `crate::cbor` but add array/map/rational
 //! decoders needed for the Haskell ExtLedgerState format.
 
+use super::types::HaskellBlsKey;
 use crate::error::SerializationError;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::time::EpochNo;
+use dugite_primitives::transaction::PoolBlsKey;
 
 /// Decode a CBOR unsigned integer (major type 0).
 pub fn decode_uint(data: &[u8]) -> Result<(u64, usize), SerializationError> {
@@ -161,30 +164,91 @@ pub fn decode_array_len(data: &[u8]) -> Result<(usize, usize), SerializationErro
     Ok((len as usize, consumed))
 }
 
-/// Read a `spsBlsKey` / `spssBlsKey :: StrictMaybe BlsKeyState` field (cardano-node
-/// 11.2.x, cardano-ledger-core 1.22.0.0) and require it to be `SNothing`.
-///
-/// `encodeStrictMaybe` writes `SNothing` as `array(0)` and `SJust x` as
-/// `array(1)[x]` (`State/StakePool.hs`, `State/SnapShots.hs` L280-294 at
-/// cardano-ledger 95b369053fd3). dugite's ledger has no field for a pool's BLS key,
-/// so a state that holds one cannot be imported without losing it: it is refused
-/// with an error naming `what`, as a Leios committee is, never skipped.
-///
-/// Returns the bytes consumed (always 1 on success).
-pub fn expect_bls_key_nothing(data: &[u8], what: &str) -> Result<usize, SerializationError> {
-    let (len, n) = decode_array_len(data).map_err(|e| {
-        SerializationError::CborDecode(format!(
-            "{what}: BLS key is not a StrictMaybe (array(0) or array(1)): {e}"
-        ))
-    })?;
+/// Decode a `StrictMaybe`: `array(0)`, or `array(1)` with what `decode` reads. `what` names the
+/// field in an error.
+pub fn decode_strict_maybe<T>(
+    data: &[u8],
+    what: &str,
+    decode: impl FnOnce(&[u8]) -> Result<(T, usize), SerializationError>,
+) -> Result<(Option<T>, usize), SerializationError> {
+    let (len, n) = decode_array_len(data)
+        .map_err(|e| SerializationError::CborDecode(format!("{what}: not a StrictMaybe: {e}")))?;
     match len {
-        0 => Ok(n),
-        1 => Err(SerializationError::CborDecode(format!(
-            "{what}: the pool has a registered BLS key (SJust BlsKeyState); a state with \
-             pool BLS keys is not supported"
-        ))),
+        0 => Ok((None, n)),
+        1 => {
+            let (value, m) = decode(&data[n..])?;
+            Ok((Some(value), n + m))
+        }
         _ => Err(SerializationError::CborDecode(format!(
-            "{what}: BLS key StrictMaybe has {len} elements, expected 0 or 1"
+            "{what}: a StrictMaybe has 0 or 1 elements, got {len}"
+        ))),
+    }
+}
+
+/// Decode an uncompressed point of `size` bytes: a BLS public key or a proof of possession.
+/// Whether it is a point of the curve is not looked at: the node that wrote the state did.
+fn decode_bls_point(data: &[u8], size: usize) -> Result<(Vec<u8>, usize), SerializationError> {
+    let (bytes, n) = decode_bytes(data)?;
+    if bytes.len() != size {
+        return Err(SerializationError::CborDecode(format!(
+            "BLS point: expected {size} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok((bytes.to_vec(), n))
+}
+
+/// Decode a `StrictMaybe` BLS public key, as a `LeiosSeat` has it.
+pub fn decode_optional_bls_public_key(
+    data: &[u8],
+    what: &str,
+) -> Result<(Option<Vec<u8>>, usize), SerializationError> {
+    decode_strict_maybe(data, what, |d| {
+        decode_bls_point(d, PoolBlsKey::PUBLIC_KEY_SIZE)
+    })
+}
+
+/// Decode a `StrictMaybe BlsKeyState`, `spsBlsKey` or `spssBlsKey`: the public key and the epoch
+/// of its registration (cardano-ledger-core 12.0.1 `State/StakePool.hs` L611-623).
+pub fn decode_optional_bls_key_state(
+    data: &[u8],
+    what: &str,
+) -> Result<(Option<HaskellBlsKey>, usize), SerializationError> {
+    decode_strict_maybe(data, what, |d| {
+        let mut off = expect_pair(d, "BlsKeyState")?;
+        let (public_key, n) = decode_bls_point(&d[off..], PoolBlsKey::PUBLIC_KEY_SIZE)?;
+        off += n;
+        let (epoch, n) = decode_uint(&d[off..])?;
+        off += n;
+        let key = HaskellBlsKey::State {
+            public_key,
+            registered_in: EpochNo(epoch),
+        };
+        Ok((key, off))
+    })
+}
+
+/// Decode a `BlsKey`, `sppBlsKey` of future pool parameters: the public key and the proof of
+/// possession (cardano-ledger-core 12.0.1 `State/StakePool.hs` L584-594).
+pub fn decode_bls_key(data: &[u8]) -> Result<(HaskellBlsKey, usize), SerializationError> {
+    let mut off = expect_pair(data, "BlsKey")?;
+    let (public_key, n) = decode_bls_point(&data[off..], PoolBlsKey::PUBLIC_KEY_SIZE)?;
+    off += n;
+    let (possession_proof, n) = decode_bls_point(&data[off..], PoolBlsKey::POSSESSION_PROOF_SIZE)?;
+    off += n;
+    let key = PoolBlsKey {
+        public_key,
+        possession_proof,
+    };
+    Ok((HaskellBlsKey::Certified(key), off))
+}
+
+/// Read the header of an `array(2)`.
+fn expect_pair(data: &[u8], what: &str) -> Result<usize, SerializationError> {
+    match decode_array_len(data)? {
+        (2, n) => Ok(n),
+        (len, _) => Err(SerializationError::CborDecode(format!(
+            "{what}: expected array(2), got array({len})"
         ))),
     }
 }

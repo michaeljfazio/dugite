@@ -1824,8 +1824,7 @@ fn a_legacy_snapshot_pool_with_a_wrong_reward_address_is_refused() {
 /// built WRAPPED, as a real 11.2.2 state is (see the real-capture test below); the
 /// 11.0.1 case is three bare snapshots with `array(10)` pools. `SNothing` = `0x80`,
 /// `SJust x` = `0x81 <x>` (`encodeStrictMaybe`). Every field after the key must be
-/// read from the right offset. A registered key (`SJust`) is refused: dugite's
-/// ledger cannot carry it (reject over skip).
+/// read from the right offset.
 #[test]
 fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     let pool_id = [0x92u8; 28];
@@ -1867,10 +1866,9 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
         data.push(0x00);
         data
     };
-    let mut some_key = vec![0x81, 0x82, 0x82, 0x58, 0x60];
-    some_key.extend([0x11u8; 96]);
-    some_key.extend([0x58, 0x30]);
-    some_key.extend([0x22u8; 48]);
+    // `BlsKeyState`: the uncompressed key and the epoch it was registered in.
+    let mut some_key = vec![0x81, 0x82, 0x58, 0xc0];
+    some_key.extend([0x11u8; 192]);
     some_key.push(0x0a);
 
     for (name, data) in [
@@ -1899,14 +1897,22 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
         }
     }
 
-    // A registered BLS key (`SJust BlsKeyState`) is REFUSED, not skipped: the ledger
-    // has nowhere to carry it, so importing it would silently drop it.
-    let e = decode_snapshots(&build(11, Some(some_key.clone()), true))
-        .expect_err("a pool with a registered BLS key must be refused");
-    assert!(
-        e.to_string().contains("StakePoolSnapShot") && e.to_string().contains("BLS key"),
-        "{e}"
-    );
+    // A registered key.
+    let (snaps, _) = decode_snapshots(&build(11, Some(some_key.clone()), true)).unwrap();
+    for s in [&snaps.mark, &snaps.set, &snaps.go] {
+        let p = s.pool_params.values().next().unwrap();
+        let key = super::HaskellBlsKey::State {
+            public_key: vec![0x11; 192],
+            registered_in: dugite_primitives::time::EpochNo(10),
+        };
+        assert_eq!(p.bls_key, Some(key));
+        assert_eq!((p.pledge, p.cost), (1000, 340_000));
+    }
+    // A key of another length is none.
+    let mut short = vec![0x81, 0x82, 0x58, 0x60];
+    short.extend([0x11u8; 96]);
+    short.push(0x0a);
+    assert!(decode_snapshots(&build(11, Some(short), true)).is_err());
     // A StrictMaybe of length 2 is not a StrictMaybe.
     let mut two = some_key.clone();
     two[0] = 0x82;
@@ -1933,18 +1939,16 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     assert!(decode_snapshots(&data).is_err(), "65536 is not a Word16");
 }
 
-/// Dugite carries no Leios committee, so a state that has one must be REFUSED on
-/// import, not imported with the committee dropped (reject over skip). Before
-/// Dijkstra the mark's `msLeiosCommitteeSize` is 0 and the set's `ssLeiosCommittee` is
-/// `array(0)`, as a real cardano-node 11.2.2 writes them.
+/// What Dijkstra adds to the snapshots (cardano-ledger-core 12.0.1 `State/SnapShots.hs`): the
+/// size of the committee and the age limit in the mark, and the committee beside the set. Before
+/// Dijkstra they are 0 and empty, and cardano-node 11.2.x has no age limit.
 #[test]
-fn a_leios_committee_is_refused_not_dropped() {
+fn a_leios_committee_is_decoded() {
     let snap: &[u8] = &[0x82, 0xa0, 0xa0]; // an empty SnapShot
-    let build = |mark_size: &[u8], committee: &[u8]| -> Vec<u8> {
-        let mut d = vec![0x84, 0x83];
+    let build = |mark_rest: &[u8], committee: &[u8]| -> Vec<u8> {
+        let mut d = vec![0x84, 0x81 + mark_rest.len() as u8];
         d.extend(snap);
-        d.push(0x04); // msEpochNo
-        d.extend(mark_size); // msLeiosCommitteeSize
+        d.extend(mark_rest);
         d.push(0x82);
         d.extend(snap);
         d.extend(committee); // ssLeiosCommittee
@@ -1953,23 +1957,31 @@ fn a_leios_committee_is_refused_not_dropped() {
         d.push(0x00); // fee
         d
     };
-    // Control: size 0 and an empty committee import.
-    let ok = build(&[0x00], &[0x80]);
-    let (_, n) = decode_snapshots(&ok).expect("the pre-Dijkstra shape imports");
-    assert_eq!(n, ok.len());
+    let of = |data: &[u8]| {
+        let (s, n) = decode_snapshots(data).unwrap();
+        assert_eq!(n, data.len());
+        (
+            s.mark_epoch.unwrap().0,
+            s.mark_leios_committee_size,
+            s.mark_leios_max_key_age,
+            s.set_leios_committee,
+        )
+    };
+    assert_eq!(of(&build(&[4, 0], &[0x80])), (4, 0, 0, vec![]));
+    assert_eq!(of(&build(&[4, 5, 6], &[0x80])), (4, 5, 6, vec![]));
 
-    // A non-zero committee size.
-    let e = decode_snapshots(&build(&[0x05], &[0x80]))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
-    // A non-empty committee (one element).
-    let e = decode_snapshots(&build(&[0x00], &[0x81, 0x00]))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
-    // A committee that is not even an array.
-    assert!(decode_snapshots(&build(&[0x00], &[0xa0])).is_err());
+    // A seat with a key and one without.
+    let mut committee = vec![0x82, 0x82, 0xd8, 0x1e, 0x82, 1, 2, 0x81, 0x58, 0xc0];
+    committee.extend([0x11; 192]);
+    committee.extend([0x82, 0xd8, 0x1e, 0x82, 1, 3, 0x80]);
+    let seat = |weight, public_key| super::types::HaskellLeiosSeat { weight, public_key };
+    assert_eq!(
+        of(&build(&[4, 5, 6], &committee)).3,
+        vec![seat((1, 2), Some(vec![0x11; 192])), seat((1, 3), None)]
+    );
+    // Not an array, and a seat that is none.
+    assert!(decode_snapshots(&build(&[4, 5, 6], &[0xa0])).is_err());
+    assert!(decode_snapshots(&build(&[4, 5, 6], &[0x81, 0x00])).is_err());
 }
 
 /// A real cardano-node 11.2.2 `NewEpochState`, captured from its own N2C socket
@@ -2196,6 +2208,33 @@ fn the_conway_golden_of_ouroboros_consensus_decodes() {
         state.era_starts,
         starts.map(|(era, epoch)| (era, EpochNo(epoch)))
     );
+}
+
+/// The same goldens of cardano-node 12.0.1, whose state files are of version 3.
+#[test]
+fn the_goldens_of_cardano_node_12_0_1_decode() {
+    use dugite_primitives::era::Era::*;
+    let conway: &[u8] =
+        include_bytes!("../../tests/fixtures/consensus-golden-disk-12.0.1/ExtLedgerState_Conway");
+    let dijkstra: &[u8] =
+        include_bytes!("../../tests/fixtures/consensus-golden-disk-12.0.1/ExtLedgerState_Dijkstra");
+    for (era, golden) in [(Conway, conway), (Dijkstra, dijkstra)] {
+        let state = decode_state_file(&[&[0x82, 0x03], golden].concat())
+            .unwrap_or_else(|e| panic!("{era:?}: {e}"));
+        assert_eq!(state.era, era);
+        assert_eq!((state.tip_slot.0, state.tip_block_no), (9, 3));
+        assert!(state.last_tick_slot.is_some());
+        assert_eq!(
+            state.praos_state.leios_announcement.is_some(),
+            era == Dijkstra
+        );
+        assert_eq!(
+            state.new_epoch_state.cur_pparams.dijkstra.is_some(),
+            era == Dijkstra
+        );
+        // Each version with the bytes of the other.
+        assert!(decode_state_file(&[&[0x82, 0x01], golden].concat()).is_err());
+    }
 }
 
 /// The golden has a UTxO entry in the state itself, which cardano-node reads and does not

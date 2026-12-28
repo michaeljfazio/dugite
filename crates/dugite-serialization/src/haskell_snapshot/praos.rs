@@ -20,12 +20,17 @@
 //!
 //! The optional `previousEpochNonce` field was added between Babbage and Conway
 //! serialisers in the Haskell codebase; we need to handle both layouts.
+//!
+//! A `state` file of version 3 (cardano-node 12.0.1) has the `PraosState` without the wrapper, and
+//! `lastSlot` as `[]` or `[slot]`. Dijkstra's has a ninth field, what the next header may certify
+//! (ouroboros-consensus-protocol 12.0.1 `PolyPraos.hs` L384-452).
 
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
-    decode_array_len, decode_hash28, decode_map_len, decode_nonce, decode_uint,
+    decode_array_len, decode_hash28, decode_map_len, decode_nonce, decode_strict_maybe, decode_uint,
 };
-use crate::haskell_snapshot::types::HaskellPraosState;
+use crate::haskell_snapshot::decode_eb_references;
+use crate::haskell_snapshot::types::{HaskellCertifiable, HaskellPraosState};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use std::collections::HashMap;
@@ -57,38 +62,62 @@ pub fn decode_praos_state(data: &[u8]) -> Result<(HaskellPraosState, usize), Ser
         )));
     }
 
-    // ── inner PraosState: array(7) or array(8) ────────────────────────────────
+    let (state, n) = decode_praos_fields(&data[off..], false)?;
+    Ok((state, off + n))
+}
+
+/// Decode the `PraosState` of a `state` file of version 3: `array(8)`, or `array(9)` in Dijkstra.
+pub(super) fn decode_unversioned_praos_state(
+    data: &[u8],
+) -> Result<(HaskellPraosState, usize), SerializationError> {
+    decode_praos_fields(data, true)
+}
+
+/// Decode the fields of a `PraosState`. `v3` says which layout they have.
+fn decode_praos_fields(
+    data: &[u8],
+    v3: bool,
+) -> Result<(HaskellPraosState, usize), SerializationError> {
+    let mut off = 0;
     let (inner_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if inner_len != 7 && inner_len != 8 {
+    let allowed = if v3 { 8..=9 } else { 7..=8 };
+    if !allowed.contains(&inner_len) {
         return Err(SerializationError::CborDecode(format!(
-            "PraosState inner array: expected 7 or 8 elements, got {inner_len}"
+            "PraosState inner array: expected {allowed:?} elements, got {inner_len}"
         )));
     }
     // Whether a `previousEpochNonce` field is present before labNonce.
-    let has_previous_epoch_nonce = inner_len == 8;
+    let has_previous_epoch_nonce = inner_len >= 8;
 
     // ── [0] lastSlot: WithOrigin(SlotNo) ─────────────────────────────────────
     //
-    // Haskell encodes `WithOrigin SlotNo` identically to `Nonce`:
+    // Version 1 encodes `WithOrigin SlotNo` as it does `Nonce`:
     //   array(1) [0]          → Origin
     //   array(2) [1, slotNo]  → At slotNo
-    let (arr_len, n) = decode_array_len(&data[off..])?;
-    off += n;
-    let (tag, n) = decode_uint(&data[off..])?;
-    off += n;
-    let last_slot = match (arr_len, tag) {
-        (1, 0) => None,
-        (2, 1) => {
-            let (slot, n) = decode_uint(&data[off..])?;
-            off += n;
-            Some(SlotNo(slot))
-        }
-        _ => {
-            return Err(SerializationError::CborDecode(format!(
-                "lastSlot WithOrigin: expected array(1)[0] or array(2)[1, slot], \
-                 got array({arr_len})[tag={tag}]"
-            )))
+    // Version 3 has `encodeWithOrigin`: array(0) for Origin, array(1) [slotNo].
+    let last_slot = if v3 {
+        let (slot, n) = decode_strict_maybe(&data[off..], "lastSlot", decode_uint)?;
+        off += n;
+        slot.map(SlotNo)
+    } else {
+        let (arr_len, n) = decode_array_len(&data[off..])?;
+        off += n;
+        let (tag, n) = decode_uint(&data[off..])?;
+        off += n;
+        match (arr_len, tag) {
+            (1, 0) => None,
+            (2, 1) => {
+                let (slot, n) = decode_uint(&data[off..])?;
+                off += n;
+                Some(SlotNo(slot))
+            }
+            _ => {
+                return Err(SerializationError::CborDecode(format!(
+                    "lastSlot WithOrigin: expected array(1)[0] or array(2)[1, slot], \
+                     got array({arr_len})[tag={tag}]"
+                )))
+            }
         }
     };
 
@@ -163,6 +192,14 @@ pub fn decode_praos_state(data: &[u8]) -> Result<(HaskellPraosState, usize), Ser
     let (last_epoch_block_nonce, n) = decode_nonce(&data[off..])?;
     off += n;
 
+    // ── [8] what the next header may certify (Dijkstra) ───────────────────────
+    let mut leios_announcement = None;
+    if inner_len == 9 {
+        let (announcement, n) = decode_certifiable(&data[off..])?;
+        off += n;
+        leios_announcement = Some(announcement);
+    }
+
     Ok((
         HaskellPraosState {
             last_slot,
@@ -173,9 +210,43 @@ pub fn decode_praos_state(data: &[u8]) -> Result<(HaskellPraosState, usize), Ser
             previous_epoch_nonce,
             lab_nonce,
             last_epoch_block_nonce,
+            leios_announcement,
         },
         off,
     ))
+}
+
+/// Decode `Either WhyNotCertifiable LeiosAnnouncement` (`PolyPraos.hs` L435-452): `[0]`, `[1]` and
+/// `[3]` say why there is none, `[2, [issuer, hash, size]]` is one.
+fn decode_certifiable(data: &[u8]) -> Result<(HaskellCertifiable, usize), SerializationError> {
+    let (len, mut off) = decode_array_len(data)?;
+    let (tag, n) = decode_uint(&data[off..])?;
+    off += n;
+    let certifiable = match (len, tag) {
+        (1, 0) => HaskellCertifiable::NothingAnnounced,
+        (1, 1) => HaskellCertifiable::AnnouncedInPreviousEra,
+        (1, 3) => HaskellCertifiable::AnnouncedInPreviousEpoch,
+        (2, 2) => {
+            let (fields, n) = decode_array_len(&data[off..])?;
+            off += n;
+            if fields != 3 {
+                return Err(SerializationError::CborDecode(format!(
+                    "LeiosAnnouncement: expected array(3), got array({fields})"
+                )));
+            }
+            let (issuer, n) = decode_hash28(&data[off..])?;
+            off += n;
+            let (announcement, n) = decode_eb_references(&data[off..])?;
+            off += n;
+            HaskellCertifiable::Announced(issuer, announcement)
+        }
+        _ => {
+            return Err(SerializationError::CborDecode(format!(
+                "WhyNotCertifiable: tag {tag} in array({len})"
+            )))
+        }
+    };
+    Ok((certifiable, off))
 }
 
 #[cfg(test)]

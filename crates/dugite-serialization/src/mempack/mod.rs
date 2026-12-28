@@ -1418,6 +1418,7 @@ pub struct TvarIterator<'a> {
 struct EntryDecoder {
     finished: bool,
     endianness: TxIxEndianness,
+    layout: compact::MultiAssetLayout,
     /// `true` when the tables blob's map header was the CBOR indefinite-length form
     /// (`0xbf`), which MUST terminate with a `0xff` break byte. When this is set and
     /// the stream runs out at an entry boundary WITHOUT a `0xff` having been seen, the
@@ -1465,6 +1466,12 @@ impl<'a> TvarIterator<'a> {
         })
     }
 
+    /// Read the values with this layout of the native assets.
+    pub fn with_layout(mut self, layout: compact::MultiAssetLayout) -> Self {
+        self.entries.layout = layout;
+        self
+    }
+
     /// Return the current byte offset into the underlying data.
     pub fn offset(&self) -> usize {
         self.offset
@@ -1496,6 +1503,7 @@ impl EntryDecoder {
         EntryDecoder {
             finished: false,
             endianness,
+            layout: compact::MultiAssetLayout::default(),
             map_indefinite: body.indefinite,
             saw_break: false,
             entries_remaining: body.count,
@@ -1662,7 +1670,7 @@ impl EntryDecoder {
         // discarded `_consumed` would silently import a corrupt/extended TxOut that
         // Haskell rejects. (The KEY side is already full-consumption-strict:
         // `decode_mempack_txin` errors unless `data.len() == 34`.)
-        match txout::decode_mempack_txout(val_bytes) {
+        match txout::decode_mempack_txout(val_bytes, self.layout) {
             Ok((txout, consumed)) => {
                 if consumed != val_bytes.len() {
                     self.finished = true;
