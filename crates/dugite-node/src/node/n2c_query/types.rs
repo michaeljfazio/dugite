@@ -898,6 +898,8 @@ pub struct ProtocolParamsSnapshot {
     pub min_utxo_value: u64,
     /// `ppCoinsPerUTxOWord` (`CoinPerWord`): Alonzo only.
     pub coins_per_utxo_word: u64,
+    /// The parameters of a Dijkstra ledger that Conway does not have.
+    pub dijkstra: Option<dugite_primitives::dijkstra_params::DijkstraPParams>,
 }
 
 impl Default for ProtocolParamsSnapshot {
@@ -981,6 +983,7 @@ impl Default for ProtocolParamsSnapshot {
             extra_entropy: None,
             min_utxo_value: 1_000_000,
             coins_per_utxo_word: 34_482,
+            dijkstra: None,
         }
     }
 }
@@ -1312,8 +1315,8 @@ pub struct EnactStateSnapshot {
 ///   [0] Proposals (roots + ordered proposals)
 ///   [1] Committee (StrictMaybe)
 ///   [2] Constitution (anchor + optional script hash)
-///   [3] curPParams (array(31))
-///   [4] prevPParams (array(31))
+///   [3] curPParams (array(31), or 54 in Dijkstra)
+///   [4] prevPParams (array(31), or 54 in Dijkstra)
 ///   [5] FuturePParams (sum type)
 ///   [6] DRepPulsingState (DRComplete)
 #[derive(Debug, Clone, Default)]

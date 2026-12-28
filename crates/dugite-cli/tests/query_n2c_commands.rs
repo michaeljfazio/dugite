@@ -361,9 +361,16 @@ fn protocol_parameters(era: u8, reply: Vec<u8>) -> (std::process::Output, Vec<St
 /// The `.json` files are what cardano-cli 11.7.0.0 (`latest query protocol-parameters`)
 /// printed for the `.hex` replies, one for each shape of `PParams` up to Conway. The Conway
 /// reply holds a ratio without a finite decimal (1/3) and a cost model of an unknown language.
+/// The Dijkstra pair is from cardano-node 12.0.1 and cardano-cli 12.0.0.0 on preview, epoch 1525.
 #[test]
 fn protocol_parameters_are_what_cardano_cli_prints() {
-    for (name, era) in [("shelley", 1), ("alonzo", 4), ("babbage", 5), ("conway", 6)] {
+    for (name, era) in [
+        ("shelley", 1),
+        ("alonzo", 4),
+        ("babbage", 5),
+        ("conway", 6),
+        ("dijkstra", 7),
+    ] {
         let (output, asked) = protocol_parameters(era, fixture("n2c_pparams_replies", "", name));
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(output.status.success(), "{name}: {stderr} ({asked:?})");

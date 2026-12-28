@@ -1516,6 +1516,13 @@ fn genesis_testnet_magic(d: &mut minicbor::Decoder<'_>) -> Result<Option<u64>> {
     }
 }
 
+/// The era that the client's last reply is of.
+fn answered_era(client: &dugite_network::N2CClient) -> Result<u8> {
+    client
+        .answered_era()
+        .ok_or_else(|| anyhow::anyhow!("the era of the reply is not known"))
+}
+
 /// Release state and disconnect
 async fn release_and_done(client: &mut dugite_network::N2CClient) {
     client.release().await.ok();
@@ -2643,9 +2650,11 @@ impl QueryCmd {
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query governance state: {e}"))?;
 
+                let era = answered_era(&client)?;
                 release_and_done(&mut client).await;
 
-                let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::gov_state)?;
+                let state =
+                    ledger_json::whole(enter_msg_result(&raw)?, |d| gov_state::gov_state(d, era))?;
                 let output = if output_text {
                     gov_state::summary(&state)? + "\n"
                 } else if output_yaml {
@@ -3054,9 +3063,12 @@ impl QueryCmd {
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query ratify state: {e}"))?;
 
+                let era = answered_era(&client)?;
                 release_and_done(&mut client).await;
 
-                let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::ratify_state)?;
+                let state = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    gov_state::ratify_state(d, era)
+                })?;
                 write_json(out_file.as_deref(), &state, output_yaml)
             }
             QuerySubcommand::LeadershipSchedule {
@@ -3287,6 +3299,7 @@ impl QueryCmd {
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query ledger state: {e}"))?;
 
+                let era = answered_era(&client)?;
                 release_and_done(&mut client).await;
 
                 if output_text {
@@ -3294,15 +3307,17 @@ impl QueryCmd {
                     ledger_json::whole(enter_msg_result(&raw)?, |d| Ok(d.skip()?))?;
                     return write_output(out_file.as_deref(), &raw[start..]);
                 }
-                let state = ledger_json::whole(enter_msg_result(&raw)?, ledger_state::ledger_state)
-                    .map_err(|e| {
-                        let e = e.to_string();
-                        anyhow::anyhow!(
-                            "Cannot read the ledger state: {}\n\
+                let state = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    ledger_state::ledger_state(d, era)
+                })
+                .map_err(|e| {
+                    let e = e.to_string();
+                    anyhow::anyhow!(
+                        "Cannot read the ledger state: {}\n\
                              --output-text writes its CBOR.",
-                            super::terminal::printable_line(&e)
-                        )
-                    })?;
+                        super::terminal::printable_line(&e)
+                    )
+                })?;
                 // The reply is as large as the state, and is not needed any more.
                 drop(raw);
                 stream_output(out_file.as_deref(), |out, drain| {
@@ -3380,9 +3395,11 @@ impl QueryCmd {
                     .query_proposals_by_id(tx_id.as_ref().zip(governance_action_index))
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query proposals: {e}"))?;
+                let era = answered_era(&client)?;
                 release_and_done(&mut client).await;
 
-                let proposals = ledger_json::whole(enter_msg_result(&raw)?, gov_state::proposals)?;
+                let proposals =
+                    ledger_json::whole(enter_msg_result(&raw)?, |d| gov_state::proposals(d, era))?;
                 write_json(out_file.as_deref(), &proposals, output_yaml)
             }
             QuerySubcommand::DrepStakeDistribution {

@@ -18,13 +18,14 @@ use super::ledger_json::{
 use super::pool_state::{metadata, pool_params, relay};
 use super::tx_metadata::Json;
 
-/// `NewEpochState`. cardano-cli leaves out its last field, the AVVM addresses.
-pub(super) fn ledger_state(d: &mut Decoder<'_>) -> Result<Json> {
+/// `NewEpochState`. cardano-cli leaves out its last field, the AVVM addresses. `era` is the
+/// index of the era that the reply is of.
+pub(super) fn ledger_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 7, "NewEpochState")?;
     let epoch = field(d, "lastEpoch", natural)?;
     let before = field(d, "blocksBefore", |d| by_pool(d, natural))?;
     let current = field(d, "blocksCurrent", |d| by_pool(d, natural))?;
-    let state = field(d, "stateBefore", epoch_state)?;
+    let state = field(d, "stateBefore", |d| epoch_state(d, era))?;
     let update = field(d, "possibleRewardUpdate", |d| maybe(d, reward_update))?;
     let stake = field(d, "stakeDistrib", pool_distr)?;
     d.skip()?;
@@ -99,7 +100,7 @@ fn rational(d: &mut Decoder<'_>) -> Result<Json> {
     ]))
 }
 
-fn epoch_state(d: &mut Decoder<'_>) -> Result<Json> {
+fn epoch_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 4, "EpochState")?;
     let pots = field(d, "esChainAccountState", |d| {
         fields(d, 2, "ChainAccountState")?;
@@ -109,7 +110,7 @@ fn epoch_state(d: &mut Decoder<'_>) -> Result<Json> {
     let ledger = field(d, "esLState", |d| {
         fields(d, 2, "LedgerState")?;
         let certs = field(d, "delegationState", cert_state)?;
-        let utxo = field(d, "utxoState", utxo_state)?;
+        let utxo = field(d, "utxoState", |d| utxo_state(d, era))?;
         Ok(object([("delegationState", certs), ("utxoState", utxo)]))
     })?;
     let snapshots = field(d, "esSnapshots", snapshots)?;
@@ -124,7 +125,7 @@ fn epoch_state(d: &mut Decoder<'_>) -> Result<Json> {
 
 /// `UTxOState`. A node keeps the UTxO set outside of the state, so that it is empty here.
 /// cardano-cli leaves out the last field, the donations of the epoch.
-fn utxo_state(d: &mut Decoder<'_>) -> Result<Json> {
+fn utxo_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 6, "UTxOState")?;
     let outputs = field(d, "utxo", |d| {
         map(d, |_| -> Result<(String, Json)> {
@@ -133,7 +134,7 @@ fn utxo_state(d: &mut Decoder<'_>) -> Result<Json> {
     })?;
     let deposited = field(d, "deposited", natural)?;
     let fees = field(d, "fees", natural)?;
-    let gov = field(d, "ppups", gov_state)?;
+    let gov = field(d, "ppups", |d| gov_state(d, era))?;
     let stake = field(d, "stake", |d| by_credential(d, natural))?;
     field(d, "donation", natural)?;
     Ok(object([

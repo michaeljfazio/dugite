@@ -13,15 +13,16 @@ use super::ledger_json::{
 };
 use super::tx_metadata::Json;
 
-/// `ConwayGovState`.
-pub(super) fn gov_state(d: &mut Decoder<'_>) -> Result<Json> {
+/// `ConwayGovState`. `era` is the index of the era that the reply is of, here and below: it
+/// decides which parameters an update can name.
+pub(super) fn gov_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 7, "governance state")?;
     fields(d, 2, "proposals")?;
     // The roots, which cardano-cli leaves out.
     d.skip()?;
     // This list is an `OMap`: of an action that is there twice, the decoder keeps the first.
     let mut ids = std::collections::BTreeSet::new();
-    let mut actions = list(d, gov_action_state)?;
+    let mut actions = list(d, |d| gov_action_state(d, era))?;
     actions.retain(|(id, _)| ids.insert(id.clone()));
     let committee = or_null(maybe(d, committee)?);
     let constitution = constitution(d)?;
@@ -40,23 +41,23 @@ pub(super) fn gov_state(d: &mut Decoder<'_>) -> Result<Json> {
         ("currentPParams", current),
         ("previousPParams", previous),
         ("futurePParams", future),
-        ("nextRatifyState", ratify_state(d)?),
+        ("nextRatifyState", ratify_state(d, era)?),
     ]))
 }
 
 /// `Seq GovActionState`.
-pub(super) fn proposals(d: &mut Decoder<'_>) -> Result<Json> {
-    let actions = list(d, gov_action_state)?;
+pub(super) fn proposals(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
+    let actions = list(d, |d| gov_action_state(d, era))?;
     Ok(Json::Array(
         actions.into_iter().map(|(_, action)| action).collect(),
     ))
 }
 
 /// `RatifyState`.
-pub(super) fn ratify_state(d: &mut Decoder<'_>) -> Result<Json> {
+pub(super) fn ratify_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 4, "ratify state")?;
     let next = enact_state(d)?;
-    let enacted = proposals(d)?;
+    let enacted = proposals(d, era)?;
     let mut expired = set(d, action_id)?;
     expired.sort();
     let expired = expired.into_iter().map(ActionId::json).collect();
@@ -159,7 +160,7 @@ fn action_id(d: &mut Decoder<'_>) -> Result<ActionId> {
     })
 }
 
-fn gov_action_state(d: &mut Decoder<'_>) -> Result<(ActionId, Json)> {
+fn gov_action_state(d: &mut Decoder<'_>, era: u8) -> Result<(ActionId, Json)> {
     fields(d, 7, "governance action")?;
     let id = action_id(d)?;
     let action = object([
@@ -167,7 +168,7 @@ fn gov_action_state(d: &mut Decoder<'_>) -> Result<(ActionId, Json)> {
         ("committeeVotes", votes(d, |d| Ok(credential(d)?.text()))?),
         ("dRepVotes", votes(d, |d| Ok(credential(d)?.text()))?),
         ("stakePoolVotes", votes(d, hash::<28>)?),
-        ("proposalProcedure", procedure(d)?),
+        ("proposalProcedure", procedure(d, era)?),
         ("proposedIn", number(d.u64()?)),
         ("expiresAfter", number(d.u64()?)),
     ]);
@@ -199,17 +200,17 @@ pub(super) fn account_json((mainnet, credential): &(bool, Credential)) -> Json {
     ])
 }
 
-pub(super) fn procedure(d: &mut Decoder<'_>) -> Result<Json> {
+pub(super) fn procedure(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 4, "proposal procedure")?;
     Ok(object([
         ("deposit", number(d.u64()?)),
         ("returnAddr", account_json(&account(d)?)),
-        ("govAction", gov_action(d)?),
+        ("govAction", gov_action(d, era)?),
         ("anchor", anchor(d)?),
     ]))
 }
 
-fn gov_action(d: &mut Decoder<'_>) -> Result<Json> {
+fn gov_action(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     let len = d.array()?;
     let kind = d.u8()?;
     let name = match (kind, len) {
@@ -234,7 +235,7 @@ fn gov_action(d: &mut Decoder<'_>) -> Result<Json> {
         match kind {
             0 => Json::Array(vec![
                 previous,
-                parsed(&pparams_update_json(d)?)?,
+                parsed(&pparams_update_json(d, era)?)?,
                 policy(d)?,
             ]),
             1 => {

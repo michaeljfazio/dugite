@@ -12,6 +12,7 @@ use crate::node::n2c_query::types::{
     SnapshotStakeData, UtxoSnapshot,
 };
 use dugite_network::protocol::local_state_query::server::REPLY_PIECE;
+use dugite_primitives::dijkstra_params::DIJKSTRA_PARAM_COUNT;
 use dugite_primitives::transaction::GovAction;
 
 // ─── Top-level result encoder ────────────────────────────────────────────────
@@ -860,8 +861,7 @@ impl<'a> UtxoMapWriter<'a> {
 /// `shelleyPParams` (17 fields), Alonzo has 24, Babbage 22 and Conway 31. Writing Conway's 31
 /// fields for a pre-Conway ledger made every pre-Conway reply undecodable.
 ///
-/// Dijkstra keeps the Conway shape it was written in before; its own `eraPParams` is not
-/// reachable at the protocol versions this node accepts.
+/// Dijkstra has Conway's 31 and 23 of its own ([`encode_protocol_params_cbor`]).
 pub(crate) fn encode_era_pparams(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     era: ShelleyBasedEra,
@@ -1096,12 +1096,19 @@ fn encode_pparams_plutus(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pp: &Protoco
 ///   [24] committeeMinSize, [25] committeeMaxTermLength,
 ///   [26] govActionLifetime, [27] govActionDeposit,
 ///   [28] drepDeposit,    [29] drepActivity,
-///   [30] minFeeRefScriptCostPerByte
+///   [30] minFeeRefScriptCostPerByte,
+///   [31]..[53] Dijkstra's own, in a Dijkstra ledger
 pub(crate) fn encode_protocol_params_cbor(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pp: &ProtocolParamsSnapshot,
 ) {
-    enc.array(31).ok();
+    enc.array(
+        31 + pp
+            .dijkstra
+            .as_ref()
+            .map_or(0, |_| DIJKSTRA_PARAM_COUNT as u64),
+    )
+    .ok();
     encode_pparams_head(enc, pp); // [0]..[11]
     encode_pparams_protocol_version(enc, pp); // [12]
     enc.u64(pp.min_pool_cost).ok(); // [13] minPoolCost
@@ -1188,6 +1195,13 @@ pub(crate) fn encode_protocol_params_cbor(
         pp.min_fee_ref_script_cost_per_byte_num,
         pp.min_fee_ref_script_cost_per_byte_den,
     );
+    if let Some(dijkstra) = &pp.dijkstra {
+        // [31]..[53], cardano-ledger 12.0.1 `Dijkstra/PParams.hs` (`eraPParams @DijkstraEra`)
+        enc.writer_mut()
+            .extend(dugite_serialization::encode::encode_dijkstra_pparams_tail(
+                dijkstra,
+            ));
+    }
 }
 
 /// Helper to encode a tagged rational number: `tag(30)[numerator, denominator]`
@@ -1749,10 +1763,10 @@ fn encode_gov_state(
         enc.null().ok();
     }
 
-    // [3] curPParams = array(31)
+    // [3] curPParams = array(31), or 54 in Dijkstra
     encode_protocol_params_cbor(enc, &gov.cur_pparams);
 
-    // [4] prevPParams = array(31)
+    // [4] prevPParams = array(31), or 54 in Dijkstra
     encode_protocol_params_cbor(enc, &gov.prev_pparams);
 
     // [5] FuturePParams (#977) — a real tagged sum, not a constant.
