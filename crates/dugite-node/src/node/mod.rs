@@ -4903,7 +4903,7 @@ impl Node {
                             slot = next_slot.0,
                             "ImmutableDB catch-up: apply failed: {e}"
                         );
-                        self.halt_at_a_certificate(&e);
+                        self.halt_at_an_unjudged_block(&e);
                         break;
                     }
                 }
@@ -10279,7 +10279,7 @@ impl Node {
                                         self.publish_ledger_view(&ls);
                                         delta
                                     }
-                                    Err(e) if self.halt_at_a_certificate(&e) => {
+                                    Err(e) if self.halt_at_an_unjudged_block(&e) => {
                                         let seq = self.ledger_seq.read().await;
                                         undo_failed_block_apply(
                                             &mut ls,
@@ -11540,7 +11540,7 @@ impl Node {
                     }
                     let parent_point = ls.tip.point.clone();
                     drop(ls);
-                    if self.halt_at_a_certificate(&e) {
+                    if self.halt_at_an_unjudged_block(&e) {
                         return BlockOutcome::NotStored(e.to_string());
                     }
                     self.metrics
@@ -15475,9 +15475,9 @@ mod current_chain_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;
 #[cfg(test)]
-mod dijkstra_certificate_tests;
-#[cfg(test)]
 mod dijkstra_header_tests;
+#[cfg(test)]
+mod dijkstra_unjudged_tests;
 #[cfg(test)]
 mod empty_topology_tests;
 #[cfg(test)]
