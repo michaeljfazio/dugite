@@ -983,6 +983,13 @@ impl EraRules for ShelleyRules {
         let candidate = consensus.candidate_nonce;
         let prev_hash_nonce = consensus.last_epoch_block_nonce;
         let nonce_mode = super::common::EpochNonceMode::for_era(ctx.era);
+        if nonce_mode == super::common::EpochNonceMode::Praos {
+            // `praosStatePreviousEpochNonce` (ouroboros-consensus 11.2.4 `Protocol/Praos.hs`
+            // L464-465). The state of TPraos has no such field (`Protocol/TPraos.hs` L263-266);
+            // its translation at the Babbage fork sets it to the epoch nonce (`Protocol/Praos.hs`
+            // L775-776), which the tick of that same boundary then does again.
+            consensus.previous_epoch_nonce = consensus.epoch_nonce;
+        }
         consensus.epoch_nonce = super::common::compute_epoch_boundary_nonce(
             nonce_mode,
             candidate,
