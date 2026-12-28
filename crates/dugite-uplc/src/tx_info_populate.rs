@@ -682,6 +682,33 @@ pub fn guard_conway_features_for_v1v2(
     Ok(())
 }
 
+/// `guardDijkstraFeaturesForPlutusV1toV3` (cardano-ledger 12.0.1 `Dijkstra/TxInfo.hs:436-489`):
+/// what Dijkstra adds to a body and no context before PlutusV4 can hold. It is asked before
+/// anything of the context is built (V3), or right after [`guard_conway_features_for_v1v2`], for
+/// any script of these languages that runs. The first one is reported.
+pub fn guard_dijkstra_features_for_v1_to_v3(
+    tx: &dugite_primitives::transaction::Transaction,
+) -> Result<(), PhaseTwoError> {
+    use super::phase_two::ContextError as E;
+    let body = &tx.body;
+    let unsupported = [
+        (
+            !body.direct_deposits.is_empty(),
+            E::DirectDepositsNotSupported,
+        ),
+        (
+            !body.account_balance_intervals.is_empty(),
+            E::AccountBalanceIntervalsNotSupported,
+        ),
+        (
+            !body.starting_account_balance_intervals.is_empty(),
+            E::StartingAccountBalanceIntervalsNotSupported,
+        ),
+    ];
+    let first = unsupported.into_iter().find(|(present, _)| *present);
+    first.map_or(Ok(()), |(_, error)| Err(PhaseTwoError::Context(error)))
+}
+
 /// V1-only per-output/per-input restrictions (#818), era-matrixed exactly
 /// per cardano-ledger's Babbage-vs-Conway `transTxOutV1` divergence.
 /// Babbage's `transTxOutV1` checks reference-script presence, inline-datum

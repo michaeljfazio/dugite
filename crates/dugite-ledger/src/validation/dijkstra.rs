@@ -13,7 +13,9 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{PoolParams, Rational, ScriptRef, Transaction};
+use dugite_primitives::transaction::{
+    PoolParams, Rational, ScriptRef, Transaction, TransactionBody,
+};
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -23,6 +25,10 @@ use super::withdrawals::hex_encode;
 use super::{dijkstra_account_key, ValidationError};
 use crate::state::PoolRegistration;
 use crate::utxo::UtxoLookup;
+
+mod accounts;
+
+pub(crate) use accounts::{apply_direct_deposits, check_direct_deposits, check_intervals, CURRENT};
 
 type Accounts = imbl::HashMap<Hash32, Lovelace>;
 type Withdrawals = BTreeMap<Vec<u8>, Lovelace>;
@@ -229,6 +235,26 @@ pub(super) fn check_withdrawal_addresses(tx: &Transaction, errors: &mut Vec<Vali
             errors.push(ValidationError::WithdrawalKeyNotAnAccount { key });
         }
     }
+}
+
+/// The balance intervals and direct deposits of the top level (`Rules/Entities.hs:285-320`).
+/// `original` are the accounts before the transaction, `after_subs` those its sub-transactions
+/// leave.
+pub(super) fn check_accounts(
+    body: &TransactionBody,
+    original: &Accounts,
+    after_subs: &Accounts,
+    network: Option<NetworkId>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let (current, starting) = (
+        &body.account_balance_intervals,
+        &body.starting_account_balance_intervals,
+    );
+    check_intervals(current, after_subs, network, &CURRENT, errors);
+    check_intervals(starting, original, network, &accounts::STARTING, errors);
+    let (deposits, certificates) = (&body.direct_deposits, &body.certificates);
+    check_direct_deposits(deposits, certificates, after_subs, network, errors);
 }
 
 /// What the withdrawals leave of `balance` on the account `key`. CERTS runs after

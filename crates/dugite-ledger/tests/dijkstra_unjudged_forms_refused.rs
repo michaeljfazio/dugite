@@ -10,10 +10,8 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash28;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{
-    AccountBalanceInterval, AuxiliaryData, Certificate, NativeScript, ScriptRef, SubTransaction,
-    Transaction,
+    AuxiliaryData, Certificate, NativeScript, ScriptRef, SubTransaction, Transaction,
 };
-use dugite_primitives::value::Lovelace;
 
 /// A real block with one transaction, the registration of a pool with a BLS key.
 fn block() -> Block {
@@ -43,28 +41,13 @@ fn v4_output(tx: &mut Transaction) -> dugite_primitives::transaction::Transactio
     output
 }
 
-const INTERVAL: AccountBalanceInterval = AccountBalanceInterval {
-    lower: None,
-    upper: None,
-    exact: Some(Lovelace(1)),
-};
-
-const UNJUDGED: [(&str, Change); 10] = [
+const UNJUDGED: [(&str, Change); 7] = [
     ("sub-transactions", |tx| {
         tx.body.sub_transactions = vec![SubTransaction::default()];
     }),
     ("required top-level guards", |tx| {
         let guard = Credential::VerificationKey(Hash28::from_bytes([1; 28]));
         tx.body.required_top_level_guards = vec![(guard, None)];
-    }),
-    ("direct deposits", |tx| {
-        tx.body.direct_deposits = [(vec![0xe0; 29], Lovelace(1))].into_iter().collect();
-    }),
-    ("account balance intervals", |tx| {
-        tx.body.account_balance_intervals = vec![(vec![0xe0; 29], INTERVAL)];
-    }),
-    ("account balance intervals", |tx| {
-        tx.body.starting_account_balance_intervals = vec![(vec![0xe0; 29], INTERVAL)];
     }),
     ("a script as a guard", |tx| {
         tx.body.guards = vec![

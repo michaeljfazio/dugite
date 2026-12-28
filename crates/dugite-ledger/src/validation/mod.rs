@@ -2117,16 +2117,15 @@ pub enum ValidationError {
         /// offending account.
         exceeded: Vec<(String, u64, u64)>,
     },
-    /// Dijkstra account balance intervals (body keys 26 and 27) of one level that do not hold:
-    /// `failures` names the constructors of ENTITIES or SUBENTITIES
-    /// (`BalancesOutsideAccountBalanceIntervals` and the others) with their accounts.
-    ///
-    /// Reference: cardano-ledger 8af7a3a915, `Rules/Entities.hs` L280-288 and
-    /// `Rules/SubEntities.hs` L260.
-    #[error("{failures}")]
-    AccountBalanceIntervalsNotMet {
-        /// As block application words them.
-        failures: String,
+    /// A failure of Dijkstra's ENTITIES or SUBENTITIES about the accounts that a direct deposit or
+    /// an account balance interval names: `rule` is the constructor (cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/Entities.hs:117-134`).
+    #[error("{rule}: {}", .accounts.join(", "))]
+    DijkstraAccounts {
+        /// The constructor.
+        rule: &'static str,
+        /// The account addresses, hex, each with what is wrong if the rule does not say it.
+        accounts: Vec<String>,
     },
     /// A Dijkstra withdrawal key (at any level) that is not an account
     /// address: not 29 bytes with header E0/E1/F0/F1. Haskell fails such a key
@@ -2968,7 +2967,7 @@ impl ValidationError {
             | Self::ZeroWithdrawal { .. }
             | Self::ConwayWithdrawalsMissingAccounts { .. }
             | Self::ConwayIncompleteWithdrawals { .. }
-            | Self::AccountBalanceIntervalsNotMet { .. }
+            | Self::DijkstraAccounts { .. }
             | Self::StakeKeyHasNonZeroBalance { .. }
             | Self::StakeDeregistrationRefundMismatch { .. }
             | Self::StakeKeyAlreadyRegistered { .. }
@@ -3389,12 +3388,12 @@ pub fn validate_transaction_with_context(
     // against the original state: the batch value check's `isRegPoolId` and the
     // batch withdrawal cap. See [`conway::post_subledgers_context`].
     let pre_batch = context;
-    let mut interval_errors: Vec<ValidationError> = Vec::new();
+    let mut account_errors: Vec<ValidationError> = Vec::new();
     let post_sub = if tx.era >= dugite_primitives::era::Era::Dijkstra
         && tx.is_valid
         && !tx.body.sub_transactions.is_empty()
     {
-        conway::post_subledgers_context(&tx.body, &pre_batch, params, &mut interval_errors)
+        conway::post_subledgers_context(&tx.body, &pre_batch, params, &mut account_errors)
     } else {
         None
     };
@@ -3485,20 +3484,12 @@ pub fn validate_transaction_with_context(
         };
     }
 
-    // Dijkstra ENTITIES and SUBENTITIES: the account balance intervals (body keys 26 and 27).
-    // Those of the sub-transactions were tested on the way to `post_sub`. Skipped, like every
-    // account-reading predicate, for a caller without account state.
+    // Skipped, like every rule that reads the accounts, for a caller without them.
     if let (Some(original), Some(after_subs)) =
         (&pre_batch.reward_accounts, &context.reward_accounts)
     {
-        if let Err(failures) = crate::eras::dijkstra::check_top_level_intervals(
-            &tx.body,
-            original,
-            after_subs,
-            context.node_network,
-        ) {
-            interval_errors.push(ValidationError::AccountBalanceIntervalsNotMet { failures });
-        }
+        let network = context.node_network;
+        dijkstra::check_accounts(&tx.body, original, after_subs, network, &mut account_errors);
     }
 
     // ------------------------------------------------------------------
@@ -3537,7 +3528,7 @@ pub fn validate_transaction_with_context(
     // Reference: Haskell `ConwayDRepIncorrectRefund` in
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.GovCert`.
     // ------------------------------------------------------------------
-    let mut extra_errors_pre = interval_errors;
+    let mut extra_errors_pre = account_errors;
     if let Some(dreps) = registered::view(&context.registered_dreps) {
         // Left-to-right over the EVOLVING registry (Conway/Rules/Certs.hs
         // L242-246): a `RegDRep` earlier in this tx stores ITS deposit, which

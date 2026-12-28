@@ -47,9 +47,9 @@ use crate::populate_gov::{
 use crate::redeemer_resolve::resolve_redeemers;
 use crate::script_context::{Credential, ScriptPurpose, TxInfoV3};
 use crate::tx_info_populate::{
-    credential_to_plutus, datums_to_plutus, inputs_to_txininfos, mint_to_plutus, output_to_plutus,
-    plutus_data_to_data, required_signers_to_plutus_padded, sort_inputs, tx_hash_to_array,
-    valid_range_to_posix,
+    credential_to_plutus, datums_to_plutus, guard_dijkstra_features_for_v1_to_v3,
+    inputs_to_txininfos, mint_to_plutus, output_to_plutus, plutus_data_to_data,
+    required_signers_to_plutus_padded, sort_inputs, tx_hash_to_array, valid_range_to_posix,
 };
 use dugite_primitives::transaction::{
     RedeemerTag, Transaction as PrimTransaction, TransactionInput as PrimTxIn,
@@ -71,6 +71,7 @@ pub fn populate_tx_info_v3(
     slot_config: &SlotConfig,
     major_pv: u32,
 ) -> Result<TxInfoV3, PhaseTwoError> {
+    guard_dijkstra_features_for_v1_to_v3(tx)?;
     // Both `inputsTxBodyL` and `refInputsTxBodyL` are `Set TxIn` in
     // cardano-ledger — presented in ascending `Ord TxIn` order.
     let sorted = sort_inputs(&tx.body.inputs);

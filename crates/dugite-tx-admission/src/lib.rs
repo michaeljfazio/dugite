@@ -503,6 +503,10 @@ pub fn enrich_validation_errors(
                 },
                 K::TreasuryDonationFieldNotSupported(c) => C::TreasuryDonationFieldNotSupported(*c),
                 K::CurrentTreasuryFieldNotSupported(c) => C::CurrentTreasuryFieldNotSupported(*c),
+                // Dijkstra's own have no encoding here; the text says them.
+                K::DirectDepositsNotSupported
+                | K::AccountBalanceIntervalsNotSupported
+                | K::StartingAccountBalanceIntervalsNotSupported => continue,
                 K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
                     format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),
                 ),
@@ -1327,9 +1331,9 @@ pub fn convert_validation_error(
         VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
         },
-        VE::AccountBalanceIntervalsNotMet { failures } => {
-            TxValidationError::ScriptFailed { reason: failures }
-        }
+        VE::DijkstraAccounts { rule, accounts } => TxValidationError::ScriptFailed {
+            reason: format!("{rule}: {}", accounts.join(", ")),
+        },
         VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalKeyNotAnAccount: {key}"),
         },
@@ -2139,9 +2143,9 @@ mod tests {
                 "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
             ),
             (
-                "AccountBalanceIntervalsNotMet",
-                "Dijkstra ENTITIES / SUBENTITIES balance intervals; Dijkstra-only, no \
-                 TxValidationError arm yet",
+                "DijkstraAccounts",
+                "Dijkstra ENTITIES / SUBENTITIES balance intervals and direct deposits; \
+                 Dijkstra-only, no TxValidationError arm yet",
             ),
             (
                 "WithdrawalKeyNotAnAccount",
