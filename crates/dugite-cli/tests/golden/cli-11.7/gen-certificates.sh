@@ -15,7 +15,7 @@ set -euo pipefail
 C="${CARDANO_CLI:?set CARDANO_CLI to the cardano-cli 11.7.0.0 binary}"
 "$C" --version | grep -q '^cardano-cli 11\.7\.0\.0 ' || { echo "need cardano-cli 11.7.0.0" >&2; exit 1; }
 cd "$(dirname "$0")"
-rm -rf keys certs bls
+rm -rf keys certs
 mkdir -p keys certs
 K=keys
 
@@ -25,8 +25,6 @@ K=keys
 "$C" conway governance committee key-gen-hot --verification-key-file $K/cc-hot.vkey --signing-key-file $K/cc-hot.skey
 "$C" conway node key-gen --cold-verification-key-file $K/cold.vkey --cold-signing-key-file $K/cold.skey --operational-certificate-issue-counter-file $K/cold.counter
 "$C" conway node key-gen-VRF --verification-key-file $K/vrf.vkey --signing-key-file $K/vrf.skey
-"$C" dijkstra node key-gen-BLS --verification-key-file $K/bls1.vkey --signing-key-file $K/bls1.skey
-"$C" dijkstra node key-gen-BLS --verification-key-file $K/bls2.vkey --signing-key-file $K/bls2.skey
 cat > $K/script.json <<'EOF'
 {"type": "all", "scripts": []}
 EOF
@@ -76,11 +74,6 @@ $SP registration-certificate --cold-verification-key-file $K/cold.vkey --vrf-ver
   --pool-pledge 0 --pool-cost 170000000 --pool-margin 1/3 \
   --pool-reward-account-verification-key-file $K/stake.vkey --pool-owner-stake-verification-key-file $K/stake.vkey \
   --mainnet --out-file $P/pool-reg-min.cert
-"$C" dijkstra stake-pool registration-certificate --cold-verification-key-file $K/cold.vkey --vrf-verification-key-file $K/vrf.vkey \
-  --bls-signing-key-file $K/bls1.skey \
-  --pool-pledge 1000 --pool-cost 340000000 --pool-margin 0.05 \
-  --pool-reward-account-verification-key-file $K/stake.vkey --pool-owner-stake-verification-key-file $K/stake.vkey \
-  --testnet-magic 42 --out-file $P/pool-reg-bls.cert
 $SP deregistration-certificate --cold-verification-key-file $K/cold.vkey --epoch 300 --out-file $P/pool-retire.cert
 $SP registration-certificate --cold-verification-key-file $K/cold.vkey --vrf-verification-key-file $K/vrf.vkey \
   --pool-pledge 0 --pool-cost 170000000 --pool-margin 0 \
@@ -102,14 +95,3 @@ for f in $P/*.cert; do
   "$C" debug certificate view --certificate-file "$f" > "$b.view.json"
   "$C" debug certificate view --certificate-file "$f" --output-yaml > "$b.view.yaml"
 done
-
-# bls-registration-certificate: from a Conway-shaped certificate (no BLS key
-# yet), from a Dijkstra one with a different key, and with the same key.
-B="$C dijkstra stake-pool bls-registration-certificate offline"
-mkdir -p bls
-$B --registration-certificate-file $P/pool-reg.cert --bls-signing-key-file $K/bls2.skey --out-file bls/from-conway.cert 2> bls/from-conway.stderr
-$B --registration-certificate-file $P/pool-reg-bls.cert --bls-signing-key-file $K/bls2.skey --out-file bls/from-dijkstra.cert 2> bls/from-dijkstra.stderr
-$B --registration-certificate-file $P/pool-reg-bls.cert --bls-signing-key-file $K/bls1.skey --out-file bls/same-key.cert 2> bls/same-key.stderr
-set +e
-$B --registration-certificate-file $P/pool-retire.cert --bls-signing-key-file $K/bls2.skey --out-file bls/not-reg.cert 2> bls/not-reg.stderr
-echo "$?" > bls/not-reg.rc

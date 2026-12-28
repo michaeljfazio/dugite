@@ -752,7 +752,6 @@ dependencies = [
  "base64",
  "bech32",
  "blake2b_simd",
- "blst",
  "bs58",
  "chrono",
  "clap",

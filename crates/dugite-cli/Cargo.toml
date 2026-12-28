@@ -35,9 +35,6 @@ num-bigint = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 bech32 = { workspace = true }
-# BLS12-381 (min-sig) for `stake-pool bls-registration-certificate`; the
-# same binding dugite-uplc uses.
-blst = "0.3"
 minicbor = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }

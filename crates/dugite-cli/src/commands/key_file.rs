@@ -83,8 +83,8 @@ const VRF_VKEY: &str = "VrfVerificationKey_PraosVRF";
 const VRF_SKEY: &str = "VrfSigningKey_PraosVRF";
 const KES_VKEY: &str = "KesVerificationKey_ed25519_kes_2^6";
 const KES_SKEY: &str = "KesSigningKey_ed25519_kes_2^6";
-/// cardano-cli's type for a BLS signing key, with its spelling.
-const BLS_SKEY: &str = "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size";
+/// cardano-cli 12.0's type for a BLS signing key. That of 11.7 was misspelt, and 12.0 refuses it.
+const BLS_SKEY: &str = "BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size";
 /// `byron.rs` writes and reads this type; cardano-cli has no envelope for the key.
 const BYRON_GENESIS_VKEY: &str = "ByronGenesisVerificationKey";
 

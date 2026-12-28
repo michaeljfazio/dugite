@@ -1,26 +1,13 @@
 //! `dijkstra stake-pool bls-registration-certificate offline`.
 //!
-//! cardano-cli 11.7.0.0 `EraBased/StakePool/Run.hs`
-//! `runStakePoolBlsRegistrationCertificateCmd` (L157-196): read the
-//! certificate file as a Dijkstra `Certificate`, require a pool registration
-//! (`L.getRegPoolTxCert`, else `StakePoolCmdNotRegistrationCertificateError`),
-//! replace only `sppBlsKey` with `toLedgerBlsKey blsSkey`, print the pool id
-//! and the old/new BLS keys to stderr (warning when the key is unchanged),
-//! and write the result as a `"Certificate"` text envelope described
-//! `"Stake Pool Registration Certificate"`.
+//! cardano-cli 12.0.0.0 `EraBased/StakePool/Run.hs` `runStakePoolBlsRegistrationCertificateCmd`
+//! (L170-206): read the certificate file as a Dijkstra `Certificate`, require a pool registration,
+//! replace only `sppBlsKey` with `toLedgerBlsKey blsSkey`, print the pool id and the old and new
+//! BLS key to stderr (with a warning when the key is unchanged), and write the result as a
+//! `"Certificate"` text envelope described `"Stake Pool Registration Certificate"`.
 //!
-//! `toLedgerBlsKey` (cardano-api 11.12.0.0, `Cardano/Api/Key/Internal/
-//! Leios.hs` L25-30) pairs the derived verification key with
-//! `createPossessionProofDSIGN minSigPoPDST sk`. In cardano-crypto-class
-//! 2.6.0.0 (`DSIGN/BLS12381/Internal.hs` L129-130, L543-546) that is a
-//! minimal-signature-size BLS signature (G1, 48 bytes) over the compressed
-//! verification key (G2, 96 bytes) under the DST
-//! `BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_`, with no augmentation.
-//!
-//! The certificate is re-encoded with the Dijkstra (protocol version 12)
-//! pool-parameter encoding: the BLS key follows the VRF key hash, and the
-//! array grows to 11 elements (cardano-ledger 95b369053fd3,
-//! `libs/cardano-ledger-core/src/Cardano/Ledger/State/StakePool.hs`
+//! The certificate has the form of the Dijkstra ledger: the BLS key follows the VRF key hash, and
+//! the array grows to 11 elements (cardano-ledger 12.0.1, `State/StakePool.hs`
 //! `withStakePoolParamsFlatEncoding`).
 
 use super::key_file;
@@ -30,19 +17,6 @@ use std::path::Path;
 use super::cert_view::{
     decode_pool_registration, read_certificate_envelope, view_certificate, CertEra,
 };
-
-/// `minSigPoPDST`.
-const POP_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_";
-
-/// `(compressed verification key, proof of possession)` for a 32-byte
-/// big-endian BLS12-381 scalar.
-pub fn bls_key_from_secret(sk_bytes: &[u8]) -> Result<([u8; 96], [u8; 48])> {
-    let sk = blst::min_sig::SecretKey::from_bytes(sk_bytes)
-        .map_err(|e| anyhow!("invalid BLS signing key: {e:?}"))?;
-    let pk = sk.sk_to_pk().compress();
-    let pop = sk.sign(&pk, POP_DST, &[]).compress();
-    Ok((pk, pop))
-}
 
 fn read_bls_signing_key(path: &Path) -> Result<Vec<u8>> {
     Ok(key_file::read_key(path, key_file::BLS_SIGNING_TYPES)?.1)
@@ -80,7 +54,8 @@ pub fn run(
     })?;
 
     let sk = read_bls_signing_key(bls_signing_key_file)?;
-    let (pk, pop) = bls_key_from_secret(&sk)?;
+    let (pk, pop) = dugite_crypto::leios::registration_key(&sk)
+        .ok_or_else(|| anyhow!("invalid BLS signing key"))?;
 
     let pool_id = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("pool")?, &params.operator)?;
     eprintln!("Pool ID: {pool_id}");
@@ -110,23 +85,4 @@ pub fn run(
     );
     std::fs::write(out_file, text)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The derived verification key must be the one cardano-cli wrote next
-    /// to the signing key (golden `keys/bls1.{skey,vkey}`).
-    #[test]
-    fn derives_cardano_cli_verification_key() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cli-11.7/keys");
-        let sk = read_bls_signing_key(&dir.join("bls1.skey")).unwrap();
-        let vk_env: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("bls1.vkey")).unwrap()).unwrap();
-        let vk_cbor = hex::decode(vk_env["cborHex"].as_str().unwrap()).unwrap();
-        let (pk, _) = bls_key_from_secret(&sk).unwrap();
-        assert_eq!(&vk_cbor[2..], &pk[..]);
-    }
 }
