@@ -724,3 +724,67 @@ fn a_wrong_era_failure_does_not_blame_the_mempool_transactions() {
     let other = LedgerError::InvalidTransaction("bad tx".into());
     assert!(super::own_block_failure_blames_transactions(&other));
 }
+
+/// Conway's block rule on mainnet: a header names at most one version above the chain's. A
+/// block that names more is refused as a whole and remembered as invalid, on a testnet it is
+/// taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_names_two_versions_above_mainnets_is_invalid() {
+    use dugite_primitives::network::NetworkId;
+    for (network, major, taken) in [
+        (NetworkId::Mainnet, 12, false),
+        (NetworkId::Mainnet, 11, true),
+        (NetworkId::Testnet, 12, true),
+    ] {
+        let mut h = Harness::new(10).await;
+        let (parent_slot, parent) = h.bootstrap(Era::Conway, 10).await;
+        h.node.consensus.set_strict_verification(true);
+        h.node.ledger_state.write().await.set_node_network(network);
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, major, parent_slot + 1, 300, 2, parent)
+            .await;
+        let failures = h.header_failures();
+        let hash = *h.deliver(&cbor).await.hash();
+        let what = format!("{network:?}, header {major}");
+        let tip = if taken {
+            Point::Specific(SlotNo(slot), hash)
+        } else {
+            Point::Specific(SlotNo(parent_slot), parent)
+        };
+        assert_eq!(h.ledger_tip_point().await, tip, "{what}");
+        assert_eq!(h.chain_db_tip_point().await, tip, "{what}");
+        assert_eq!(h.is_marked_invalid(&hash).await, !taken, "{what}");
+        // The block's fault, not the header's.
+        assert_eq!(h.header_failures(), failures, "{what}");
+    }
+}
+
+/// This node names version 11. While mainnet is at 9 it does not sign a block that everyone
+/// would refuse; at 10, and on a testnet, it forges.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forger_makes_no_block_that_names_too_high_a_version() {
+    use dugite_primitives::network::NetworkId;
+    use std::sync::atomic::Ordering;
+    for (network, chain, forges) in [
+        (NetworkId::Mainnet, 9, false),
+        (NetworkId::Mainnet, 10, true),
+        (NetworkId::Testnet, 9, true),
+    ] {
+        let what = format!("{network:?}, chain at {chain}");
+        let mut h = Harness::new(chain).await;
+        assert_eq!(h.node.config.node_protocol_version().major, 11, "control");
+        let (parent_slot, _) = h.bootstrap(Era::Conway, chain).await;
+        h.node.ledger_state.write().await.set_node_network(network);
+        h.enable_forging().await;
+        let (log, _guard) = super::header_shadow_tests::Log::start();
+        let forged = h
+            .forge_first_block_in(parent_slot + 1, parent_slot + 60)
+            .await;
+        assert_eq!(forged.is_some(), forges, "{what}");
+        let log = log.take();
+        assert_eq!(log.contains("Not forging: the protocol version"), !forges);
+        assert_eq!(log.contains("TraceForgedBlock"), forges, "{what}: {log}");
+        let failures = h.node.metrics.forge_failures.load(Ordering::Relaxed);
+        assert_eq!(failures > 0, !forges, "{what}");
+    }
+}

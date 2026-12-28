@@ -172,7 +172,10 @@ impl EraRules for DijkstraRules {
         // types (issue #462 Phase 1.4 / Phase 4). Until then Conway's
         // hardcoded 1 MiB / 25 KiB / 1.2× tier is a correct conservative
         // floor for Dijkstra blocks decoded under the Conway shim.
-        self.conway().validate_block_body(block, ctx, utxo)
+        //
+        // Conway's `HeaderProtVerTooHigh` is not part of it: it is a rule of the Conway era
+        // alone.
+        self.conway().validate_body_limits(block, ctx, utxo)
     }
 
     fn apply_valid_tx(

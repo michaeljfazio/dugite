@@ -3598,6 +3598,17 @@ impl LedgerState {
         self.ticked_block_limits(slot).1
     }
 
+    /// The highest protocol major that the header of a block at `slot` may name, `None` for
+    /// any. Conway's block rule refuses a higher one on mainnet (`HeaderProtVerTooHigh`), so
+    /// the forger asks before it signs.
+    pub fn newest_header_major_after_tick(&self, slot: u64) -> Option<u64> {
+        if self.era_at_slot_after_tick(slot) != Era::Conway {
+            return None;
+        }
+        let current = self.ticked_protocol_params(slot).protocol_version_major;
+        crate::eras::conway::newest_header_major(self.node_network, current)
+    }
+
     /// The protocol-version major the envelope's `ObsoleteNode` check compares
     /// with the node's maximum, for `header`.
     ///
