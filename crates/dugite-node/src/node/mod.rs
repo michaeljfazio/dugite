@@ -17853,6 +17853,7 @@ mod tests {
                     vrf_keyhash: vec![0; 32],
                     total_circulation: 10,
                     delegator_count: 1,
+                    bls_key: None,
                 })
                 .collect(),
             pool_params_entries: (0..300)
@@ -17868,6 +17869,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 })
                 .collect(),
             ..Default::default()
@@ -18634,12 +18636,14 @@ mod tests {
                     stake: 250_000_000,
                     vrf_keyhash: vec![0xa1; 32],
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 PoolDistrEntry {
                     pool_id: vec![0x22; 28],
                     stake: 750_000_000,
                     vrf_keyhash: vec![0xa2; 32],
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             pool_distr_total_active_stake: 1_000_000_000,
@@ -18711,6 +18715,7 @@ mod tests {
             vrf_keyhash: vec![0xa0 + (byte >> 4); 32],
             total_circulation: 1_000_000_000,
             delegator_count: 1,
+            bls_key: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut client, server) = connect_to_lsq_state(
@@ -19068,6 +19073,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
                 deposit: 500_000_000,
                 delegators: vec![(0, [0x11; 28])],
@@ -19094,6 +19100,7 @@ mod tests {
                 delta_reserves: -50,
                 delta_treasury: 50,
             },
+            dijkstra: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut client, server) = connect_to_lsq_state(

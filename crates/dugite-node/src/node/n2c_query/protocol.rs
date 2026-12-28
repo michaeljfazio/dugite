@@ -1,7 +1,7 @@
 //! Protocol parameter, genesis, and reward query handlers (tags 2, 3, 4, 5, 8, 11, 12, 13, 14, 29).
 
 use num_bigint::BigInt;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::encoding::cmp_non_myopic_key;
 use super::filter::{err, FilterArgError, OnEmptySet};
@@ -502,38 +502,6 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
     }
 }
 
-/// The first protocol version at which the snapshot fields dugite writes as constants
-/// can be non-trivial: Dijkstra (`eraProtVerLow @DijkstraEra = 12`) introduces
-/// `ppLeiosCommitteeSize`, so from there `msLeiosCommitteeSize`, `ssLeiosCommittee`
-/// and `spssBlsKey` (`State/SnapShots.hs` L386-447, L197, cardano-ledger
-/// 95b369053fd3) need not be 0 / empty / `SNothing`.
-const SNAPSHOT_CONSTANTS_UNSUPPORTED_FROM_PV: u64 = 12;
-
-/// Guard for the two queries whose reply carries `SnapShots`.
-///
-/// `encode_snapshots` writes `msLeiosCommitteeSize = 0`, an empty `ssLeiosCommittee`
-/// and `spssBlsKey = SNothing` without reading them from the ledger, because dugite's
-/// ledger carries none of the three (an imported state that holds any of them is
-/// refused). That is exactly what a cardano-node 11.2.x writes before Dijkstra. At
-/// protocol version 12 or later the constants may be wrong, so the query is refused
-/// with an error instead of answered with bytes that might not be the node's.
-/// Lifting the refusal is tracked in #1442.
-fn snapshot_constants_unsupported(state: &NodeStateSnapshot, query: &str) -> Option<QueryResult> {
-    let pv = state.protocol_params.protocol_version_major;
-    if pv >= SNAPSHOT_CONSTANTS_UNSUPPORTED_FROM_PV {
-        warn!(
-            protocol_version_major = pv,
-            "Query: {query} refused: the Leios committee and pool BLS keys are not tracked \
-             at this protocol version"
-        );
-        return Some(QueryResult::refused(format!(
-            "{query} is not supported at protocol version {pv}: the snapshots' Leios \
-             committee and pool BLS keys (Dijkstra) are not tracked"
-        )));
-    }
-    None
-}
-
 /// Handle DebugEpochState (tag 8).
 ///
 /// Returns the full Haskell-compatible `EpochState` structure:
@@ -553,9 +521,6 @@ fn snapshot_constants_unsupported(state: &NodeStateSnapshot, query: &str) -> Opt
 /// need for epoch-boundary analysis.
 pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugEpochState");
-    if let Some(refused) = snapshot_constants_unsupported(state, "DebugEpochState") {
-        return refused;
-    }
     QueryResult::DebugEpochState {
         epoch: state.epoch.0,
         treasury: state.treasury,
@@ -581,9 +546,6 @@ pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult
 /// computation.  We return the full array(7) structure that Haskell encodes.
 pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugNewEpochState");
-    if let Some(refused) = snapshot_constants_unsupported(state, "DebugNewEpochState") {
-        return refused;
-    }
 
     // NewEpochState [1] = nesBprev (`blocksBefore`), [2] = nesBcur (`blocksCurrent`).
     // These were the wrong way round: the CURRENT epoch's counts were reported as the
@@ -664,6 +626,11 @@ pub(crate) fn handle_debug_chain_dep_state(state: &NodeStateSnapshot) -> QueryRe
         previous_epoch_nonce: state.previous_epoch_nonce.clone(),
         lab_nonce: state.lab_nonce.clone(),
         last_epoch_block_nonce: state.last_epoch_block_nonce.clone(),
+        leios: state
+            .ledger_detail
+            .dijkstra
+            .as_ref()
+            .map(|own| own.last_eb_announcement),
     }
 }
 
@@ -740,6 +707,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 StakePoolSnapshot {
                     pool_id: vec![2u8; 28],
@@ -747,6 +715,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -784,36 +753,6 @@ mod tests {
                 assert_eq!(reserves, 10_000_000_000);
             }
             _ => panic!("Expected DebugNewEpochState"),
-        }
-    }
-
-    /// At protocol version 12 (Dijkstra) the snapshot fields dugite writes as
-    /// constants (Leios committee size, Leios committee, pool BLS key) may be
-    /// non-trivial, so both snapshot-carrying queries are refused rather than
-    /// answered with bytes that may not be the node's. PV 11 still answers.
-    #[test]
-    fn snapshot_queries_are_refused_from_protocol_version_12() {
-        let mut state = make_state();
-        state.protocol_params.protocol_version_major = 11;
-        assert!(matches!(
-            handle_debug_epoch_state(&state),
-            QueryResult::DebugEpochState { .. }
-        ));
-        assert!(matches!(
-            handle_debug_new_epoch_state(&state),
-            QueryResult::DebugNewEpochState { .. }
-        ));
-        state.protocol_params.protocol_version_major = 12;
-        for r in [
-            handle_debug_epoch_state(&state),
-            handle_debug_new_epoch_state(&state),
-        ] {
-            match r {
-                QueryResult::Error(msg) => {
-                    assert!(msg.contains("protocol version 12"), "{msg}")
-                }
-                other => panic!("expected a refusal at PV12, got {other:?}"),
-            }
         }
     }
 
@@ -1026,6 +965,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 // Pool B: 30B stake, pledge 1B, cost 340M, margin 1%
                 StakePoolSnapshot {
@@ -1034,6 +974,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             pool_params_entries: vec![
@@ -1049,6 +990,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
                 PoolParamsSnapshot {
                     pool_id: vec![0xBBu8; 28],
@@ -1062,6 +1004,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             ],
             protocol_params: ProtocolParamsSnapshot {
@@ -1141,6 +1084,7 @@ mod tests {
                 vrf_keyhash: vec![0u8; 32],
                 total_circulation: 54_000_000_000_000_000,
                 delegator_count: 1,
+                bls_key: None,
             }],
             pool_params_entries: vec![PoolParamsSnapshot {
                 pool_id: vec![0xCCu8; 28],
@@ -1154,6 +1098,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }],
             protocol_params: ProtocolParamsSnapshot {
                 a0_num: 0,
@@ -1253,6 +1198,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 37_000 * T,
                     delegator_count: 1,
+                    bls_key: None,
                 })
                 .collect(),
             pool_params_entries: pools
@@ -1269,6 +1215,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 })
                 .collect(),
             stake_addresses,
@@ -1570,6 +1517,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 // Pool B has no pool_params entry — should be excluded.
                 StakePoolSnapshot {
@@ -1578,6 +1526,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             pool_params_entries: vec![PoolParamsSnapshot {
@@ -1592,6 +1541,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }],
             protocol_params: ProtocolParamsSnapshot {
                 rho_num: 1,

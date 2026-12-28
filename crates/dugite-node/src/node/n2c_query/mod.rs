@@ -767,7 +767,7 @@ pub(crate) fn has_constant_cost(query_cbor: &[u8]) -> bool {
 ///
 /// Used by the `dugite_network::QueryHandler` trait implementation to produce
 /// the pre-encoded CBOR that the new server infrastructure wraps.
-fn encode_result_value(result: &QueryResult) -> Vec<u8> {
+pub(crate) fn encode_result_value(result: &QueryResult) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut buf);
     encoding::encode_query_result_value(&mut enc, result);
@@ -1328,6 +1328,7 @@ mod tests {
                     vrf_keyhash: vec![0x11; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 StakePoolSnapshot {
                     pool_id: vec![0xbb; 28],
@@ -1335,6 +1336,7 @@ mod tests {
                     vrf_keyhash: vec![0x22; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             ..Default::default()
@@ -1647,6 +1649,7 @@ mod tests {
                 }],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }],
             ..Default::default()
         });
@@ -1680,6 +1683,7 @@ mod tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }],
             ..Default::default()
         });
@@ -1716,12 +1720,14 @@ mod tests {
                     stake: 1_000_000_000,
                     vrf_keyhash: vec![0x11; 32],
                     delegator_count: 4,
+                    bls_key: None,
                 },
                 crate::node::n2c_query::types::PoolDistrEntry {
                     pool_id: vec![0xbb; 28],
                     stake: 2_000_000_000,
                     vrf_keyhash: vec![0x22; 32],
                     delegator_count: 7,
+                    bls_key: None,
                 },
             ],
             pool_distr_total_active_stake: 3_000_000_000,

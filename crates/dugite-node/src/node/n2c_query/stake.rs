@@ -203,6 +203,22 @@ pub(crate) fn handle_stake_distribution2(state: &NodeStateSnapshot) -> QueryResu
     }
 }
 
+/// Handle GetLeiosCommittee (tag 41): that of the `set` snapshot votes in this epoch, that of the
+/// `mark` in the next (cardano-ledger 12.0.1 `Api/State/Query.hs` L1105-1118).
+///
+/// For `check-haskell-states`: cardano-node answers the query from version 24 of the protocol on,
+/// which dugite does not offer, so no client gets this.
+pub(crate) fn handle_leios_committee(state: &NodeStateSnapshot) -> QueryResult {
+    let of = |snapshot: &super::types::SnapshotStakeData| {
+        let leios = snapshot.leios.as_ref();
+        leios.map_or_else(Vec::new, |leios| leios.committee.clone())
+    };
+    QueryResult::LeiosCommittee {
+        current: of(&state.snap_set),
+        future: of(&state.snap_mark),
+    }
+}
+
 /// Handle GetPoolDistr2 (tag 36).
 ///
 /// Argument: `Maybe (Set (KeyHash StakePool))`, as for [`handle_pool_state`].
@@ -643,6 +659,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
                 StakePoolSnapshot {
                     pool_id: vec![2u8; 28],
@@ -650,6 +667,7 @@ mod tests {
                     vrf_keyhash: vec![0u8; 32],
                     total_circulation: 54_000_000_000_000_000,
                     delegator_count: 1,
+                    bls_key: None,
                 },
             ],
             total_active_stake,
@@ -663,12 +681,14 @@ mod tests {
                     stake: 600_000_000,
                     vrf_keyhash: vec![0u8; 32],
                     delegator_count: 3,
+                    bls_key: None,
                 },
                 PoolDistrEntry {
                     pool_id: vec![2u8; 28],
                     stake: 400_000_000,
                     vrf_keyhash: vec![0u8; 32],
                     delegator_count: 2,
+                    bls_key: None,
                 },
             ],
             pool_distr_total_active_stake: total_active_stake,
@@ -688,6 +708,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
                 PoolParamsSnapshot {
                     pool_id: vec![2u8; 28],
@@ -701,6 +722,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -750,6 +772,7 @@ mod tests {
                 ],
                 metadata_url: (i == 1).then(|| "https://x.example/m.json".to_string()),
                 metadata_hash: (i == 1).then(|| vec![3u8; 32]),
+                bls_key: None,
             })
             .collect();
         state
@@ -1248,12 +1271,14 @@ mod tests {
             stake: 0,
             vrf_keyhash: vec![0u8; 32],
             delegator_count: 1, // has a delegator, no stake -> STAYS
+            bls_key: None,
         });
         state.pool_distr.push(PoolDistrEntry {
             pool_id: vec![4u8; 28],
             stake: 999,
             vrf_keyhash: vec![0u8; 32],
             delegator_count: 0, // has stake, no delegators -> DROPPED
+            bls_key: None,
         });
 
         let cbor = make_nothing_filter_cbor();

@@ -11,6 +11,7 @@ use crate::node::n2c_query::types::{
     ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot,
     SnapshotStakeData, UtxoSnapshot,
 };
+use dugite_ledger::state::{EbAnnouncement, LeiosSeat, RegisteredBlsKey};
 use dugite_network::protocol::local_state_query::server::REPLY_PIECE;
 use dugite_primitives::dijkstra_params::DIJKSTRA_PARAM_COUNT;
 use dugite_primitives::transaction::GovAction;
@@ -460,6 +461,7 @@ pub(crate) fn encode_query_result_value(
             previous_epoch_nonce,
             lab_nonce,
             last_epoch_block_nonce,
+            leios,
         } => {
             encode_debug_chain_dep_state(
                 enc,
@@ -472,6 +474,7 @@ pub(crate) fn encode_query_result_value(
                 previous_epoch_nonce,
                 lab_nonce,
                 last_epoch_block_nonce,
+                leios.as_ref(),
             );
         }
         // GetRewardProvenance (tag 14) has no arm: the variant is gone. It used to
@@ -531,6 +534,9 @@ pub(crate) fn encode_query_result_value(
             total_active_stake,
         } => {
             encode_pool_distr2(enc, pools, *total_active_stake);
+        }
+        QueryResult::LeiosCommittee { current, future } => {
+            encode_leios_committee(enc, current, future);
         }
         QueryResult::StakeDistribution2 {
             pools,
@@ -1264,9 +1270,21 @@ fn encode_pool_params_entry(
     pool: &crate::node::n2c_query::types::PoolParamsSnapshot,
 ) {
     enc.bytes(&pool.pool_id).ok();
-    enc.array(9).ok();
+    // `withStakePoolParamsFlatEncoding` (cardano-ledger 12.0.1 `State/StakePool.hs` L789-806):
+    // the key is written if there is one. The parameters of an active pool have none, its state
+    // no longer has the proof of possession (`stakePoolStateToStakePoolParams`, L360-366).
+    let bls_key = match &pool.bls_key {
+        Some(RegisteredBlsKey::Future(key)) => Some(key),
+        Some(RegisteredBlsKey::Active { .. }) | None => None,
+    };
+    enc.array(if bls_key.is_some() { 10 } else { 9 }).ok();
     enc.bytes(&pool.pool_id).ok(); // operator
     enc.bytes(&pool.vrf_keyhash).ok();
+    if let Some(key) = &bls_key {
+        enc.array(2).ok();
+        enc.bytes(&key.public_key).ok();
+        enc.bytes(&key.possession_proof).ok();
+    }
     enc.u64(pool.pledge).ok();
     enc.u64(pool.cost).ok();
     encode_tagged_rational(enc, pool.margin_num, pool.margin_den);
@@ -1295,6 +1313,75 @@ fn encode_pool_params_entry(
     } else {
         enc.null().ok();
     }
+}
+
+/// `StrictMaybe BlsKeyState`: `array(0)`, or `array(1)[array(2)[public key, epoch]]`
+/// (cardano-ledger 12.0.1 `State/StakePool.hs` L611-616).
+fn encode_bls_key_state(enc: &mut minicbor::Encoder<&mut Vec<u8>>, key: &Option<RegisteredBlsKey>) {
+    match key {
+        Some(RegisteredBlsKey::Active {
+            public_key,
+            registered_in,
+        }) => {
+            enc.array(1).ok();
+            enc.array(2).ok();
+            enc.bytes(public_key).ok();
+            enc.u64(registered_in.0).ok();
+        }
+        // Only parameters that wait for the epoch boundary have the other form.
+        Some(RegisteredBlsKey::Future(_)) | None => {
+            enc.array(0).ok();
+        }
+    }
+}
+
+/// `StrictMaybe` of a public key, for a seat of the Leios committee.
+fn encode_seat_key(enc: &mut minicbor::Encoder<&mut Vec<u8>>, seat: &LeiosSeat) {
+    match &seat.public_key {
+        Some(key) => {
+            enc.array(1).ok();
+            enc.bytes(key).ok();
+        }
+        None => {
+            enc.array(0).ok();
+        }
+    }
+}
+
+/// `LeiosCommittee` of the `set` snapshot: its seats in order, `array(2)[weight, key]` each. It is
+/// encoded as a list (`encCBOR . VStrict.toList`, cardano-ledger 12.0.1 `Encoding/EncCBOR.hs`
+/// L504-505), which has an indefinite length above 23 seats (`encodeList`, `Encoder.hs` L499-508).
+fn encode_leios_seats(enc: &mut minicbor::Encoder<&mut Vec<u8>>, seats: &[LeiosSeat]) {
+    let indefinite = open_variable_array(enc, seats.len());
+    for seat in seats {
+        enc.array(2).ok();
+        encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake.0);
+        encode_seat_key(enc, seat);
+    }
+    close_if_indefinite(enc, indefinite);
+}
+
+/// `QueryResultLeiosCommittee`: `array(2)[current, StrictMaybe future]`, a seat being
+/// `array(3)[weight, key, pool]` (cardano-ledger 12.0.1 `Api/State/Query.hs` L1031-1103). The
+/// future committee is always there.
+fn encode_leios_committee(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    current: &[LeiosSeat],
+    future: &[LeiosSeat],
+) {
+    let seats = |enc: &mut minicbor::Encoder<&mut Vec<u8>>, seats: &[LeiosSeat]| {
+        enc.array(seats.len() as u64).ok();
+        for seat in seats {
+            enc.array(3).ok();
+            encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake.0);
+            encode_seat_key(enc, seat);
+            enc.bytes(seat.pool.as_ref()).ok();
+        }
+    };
+    enc.array(2).ok();
+    seats(enc, current);
+    enc.array(1).ok();
+    seats(enc, future);
 }
 
 fn encode_pool_state(
@@ -1362,10 +1449,15 @@ fn encode_stake_distribution2(
         |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
         |enc, pool| {
             enc.bytes(&pool.pool_id).ok();
-            enc.array(3).ok();
+            // `IndividualPoolStake`: the key is written if there is one (cardano-ledger 12.0.1
+            // `State/PoolDistr.hs` L86-98).
+            enc.array(if pool.bls_key.is_some() { 4 } else { 3 }).ok();
             encode_reduced_rational(enc, pool.stake, pool.total_circulation);
             enc.u64(pool.stake).ok();
             enc.bytes(&pool.vrf_keyhash).ok();
+            if pool.bls_key.is_some() {
+                encode_bls_key_state(enc, &pool.bls_key);
+            }
         },
     );
     enc.u64(total_active_stake).ok();
@@ -1410,12 +1502,17 @@ fn encode_pool_distr2(
         |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
         |enc, pool| {
             enc.bytes(&pool.pool_id).ok();
-            enc.array(3).ok();
+            // `QueryResultIndividualPoolStake`: from protocol version 12 on the key has its place
+            // whether there is one or not (cardano-ledger 12.0.1 `Api/State/Query.hs` L968-979).
+            enc.array(if pool.bls_key.is_some() { 4 } else { 3 }).ok();
             encode_reduced_rational(enc, pool.stake, total_active_stake.max(1));
             // `individualTotalPoolStake` — the pool's absolute stake.
             enc.u64(pool.stake).ok();
             // `individualPoolStakeVrf`.
             enc.bytes(&pool.vrf_keyhash).ok();
+            if let Some(key) = &pool.bls_key {
+                encode_bls_key_state(enc, key);
+            }
         },
     );
     // `pdTotalActiveStake` — CLAMPED, because it is a `NonZero Coin` upstream:
@@ -3008,12 +3105,9 @@ pub(crate) fn encode_non_myopic(
 /// A cardano-node 11.0.1 client (bare snapshots, 10-field pools) cannot decode this; the
 /// owner's rule is to match 11.2.x.
 ///
-/// GUARD: the committee size, the committee and every pool's `spssBlsKey` are written
-/// as the pre-Dijkstra constants (0, `array(0)`, `SNothing`), not read from the
-/// ledger, which tracks none of them. That is only right below protocol version 12:
-/// the two query handlers that reach this function refuse at PV >= 12
-/// (`protocol::snapshot_constants_unsupported`), and the importer refuses a state
-/// holding a Leios committee or a pool BLS key.
+/// In a Dijkstra ledger ([`SnapshotStakeData::leios`]) it is that of cardano-node 12.0.1 (`State/
+/// SnapShots.hs` L417-426, L489-497): `MarkSnapShot` has `msLeiosMaxKeyAge` as a fourth field.
+/// 12.0.1 writes that for a Conway ledger too, where dugite stays with 11.2.
 pub(crate) fn encode_snapshots(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     epoch: u64,
@@ -3024,15 +3118,23 @@ pub(crate) fn encode_snapshots(
 ) {
     enc.array(4).ok();
     // MarkSnapShot
-    enc.array(3).ok();
+    enc.array(if mark.leios.is_some() { 4 } else { 3 }).ok();
     encode_snap_shot(enc, mark);
     enc.u64(epoch).ok();
-    enc.u64(0).ok(); // msLeiosCommitteeSize: zero before Dijkstra
-                     // SetSnapShot
+    match &mark.leios {
+        Some(leios) => {
+            enc.u16(leios.committee_size).ok();
+            enc.u32(leios.max_key_age).ok();
+        }
+        None => {
+            enc.u64(0).ok();
+        }
+    }
+    // SetSnapShot
     enc.array(2).ok();
     encode_snap_shot(enc, set);
-    enc.array(0).ok(); // ssLeiosCommittee: empty before Dijkstra
-                       // GoSnapShot
+    encode_leios_seats(enc, set.leios.as_ref().map_or(&[], |l| &l.committee));
+    // GoSnapShot
     enc.array(1).ok();
     encode_snap_shot(enc, go);
     enc.u64(fee).ok();
@@ -3123,8 +3225,7 @@ fn encode_stake_pool_snap_shot(
     close_if_indefinite(enc, owners_indefinite);
     enc.u64(pe.self_delegated_owners_stake).ok();
     enc.bytes(&pe.vrf_keyhash).ok();
-    // spssBlsKey = SNothing: `encodeStrictMaybe` writes `encodeListLen 0`.
-    enc.array(0).ok();
+    encode_bls_key_state(enc, &pe.bls_key); // spssBlsKey
     enc.u64(pe.pledge).ok();
     enc.u64(pe.cost).ok();
     encode_rational(enc, pe.margin_num, pe.margin_den);
@@ -3201,7 +3302,10 @@ fn encode_ledger_state(
     gen_delegs: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
     detail: &crate::node::n2c_query::types::LedgerStateDetail,
 ) {
-    enc.array(2).ok();
+    // In a Dijkstra ledger the state is that of cardano-node 12.0.1, which has
+    // `lsLastEbAnnouncement` as well (`LedgerState/Types.hs` L509-513).
+    let dijkstra = detail.dijkstra.as_ref();
+    enc.array(if dijkstra.is_some() { 3 } else { 2 }).ok();
 
     // ── [0] CertState = array(3)[VState, PState, DState] ──
     enc.array(3).ok();
@@ -3215,13 +3319,23 @@ fn encode_ledger_state(
     // vsNumDormantEpochs :: EpochNo
     enc.u64(detail.num_dormant_epochs).ok();
 
-    // PState = array(4)[psVRFKeyHashes, psStakePools, psFutureStakePoolParams, psRetiring]
-    enc.array(4).ok();
+    // PState = array(4)[psVRFKeyHashes, psStakePools, psFutureStakePoolParams, psRetiring], and
+    // psBlsKeyHashes in 12.0.1.
+    enc.array(if dijkstra.is_some() { 5 } else { 4 }).ok();
     encode_vrf_key_hashes(enc, &detail.vrf_key_hashes); // psVRFKeyHashes
     encode_stake_pool_states(enc, &detail.stake_pools); // psStakePools
     encode_pool_params_map(enc, &detail.future_pool_params); // psFutureStakePoolParams
                                                              // psRetiring — REAL data, same source GetPoolState (tag 19) uses
     encode_pool_id_u64_map(enc, retiring);
+    if let Some(own) = dijkstra {
+        let mut hashes = own.bls_key_hashes.clone();
+        hashes.sort_unstable();
+        let indefinite = open_tagged_set(enc, hashes.len());
+        for hash in &hashes {
+            enc.bytes(hash).ok();
+        }
+        close_if_indefinite(enc, indefinite);
+    }
 
     // DState = array(4)[dsAccounts, dsFutureGenDelegs, dsGenDelegs, dsIRewards]
     enc.array(4).ok();
@@ -3243,6 +3357,25 @@ fn encode_ledger_state(
     encode_gov_state(enc, gov); // utxosGovState = ConwayGovState = array(7) — REAL data (#1027), shared with GetGovState (tag 24)
     encode_instant_stake(enc, &detail.instant_stake); // utxosInstantStake
     enc.u64(detail.donation).ok(); // utxosDonation
+
+    // ── [2] lsLastEbAnnouncement, `StrictMaybe EbAnnouncement` (`State/Leios.hs` L152-158) ──
+    if let Some(own) = dijkstra {
+        match &own.last_eb_announcement {
+            Some(eb) => {
+                enc.array(1).ok();
+                enc.array(4).ok();
+                enc.array(2).ok();
+                enc.bytes(eb.announcement.hash.as_ref()).ok();
+                enc.u32(eb.announcement.size).ok();
+                enc.u64(eb.slot.0).ok();
+                enc.bytes(eb.header_hash.as_ref()).ok();
+                enc.bool(eb.is_applied).ok();
+            }
+            None => {
+                enc.array(0).ok();
+            }
+        }
+    }
 }
 
 /// `InstantaneousRewards = array(4)[iRReserves, iRTreasury, deltaReserves, deltaTreasury]`
@@ -3377,7 +3510,7 @@ fn encode_stake_pool_states(
             enc.bytes(&p.pool_id).ok();
             enc.array(11).ok();
             enc.bytes(&p.vrf_keyhash).ok(); // spsVrf
-            enc.array(0).ok(); // spsBlsKey: SNothing, the pool carries no BLS key
+            encode_bls_key_state(enc, &p.bls_key); // spsBlsKey
             enc.u64(p.pledge).ok();
             enc.u64(p.cost).ok();
             encode_tagged_rational(enc, p.margin_num, p.margin_den);
@@ -3905,12 +4038,21 @@ fn encode_pulsing_reward_update(
     enc.array(4).ok();
     enc.u64(p.pulse_size).ok();
     // FreeVars
-    enc.array(4).ok();
+    enc.array(if p.min_pool_cost_and_margin.is_some() {
+        6
+    } else {
+        4
+    })
+    .ok();
     encode_credential_set(enc, &p.addrs_rew);
     enc.i64(p.total_stake).ok();
     enc.array(2).ok();
     enc.u64(p.fv_prot_ver.0).ok();
     enc.u64(p.fv_prot_ver.1).ok();
+    if let Some((cost, margin)) = p.min_pool_cost_and_margin {
+        enc.u64(cost).ok();
+        encode_reduced_rational(enc, margin.0, margin.1);
+    }
     write_ledger_map(
         enc,
         &p.pool_reward_info,
@@ -4019,7 +4161,14 @@ fn encode_debug_new_epoch_state(
     //
     // cncli reads [3][2] (SnapShots) to extract the per-credential
     // stake distribution for leader-schedule computation.
+    //
+    // cardano-node 12.0.1 (`LedgerState/Types.hs` L398-406) has `nesLastTickSlotNo` before all
+    // that, and no PoolDistr: that is how a Dijkstra ledger is written.
     enc.array(7).ok();
+    let dijkstra = ledger_detail.dijkstra.as_ref();
+    if let Some(own) = dijkstra {
+        enc.u64(own.last_tick_slot).ok();
+    }
 
     // [0] EpochNo
     enc.u64(epoch).ok();
@@ -4072,7 +4221,9 @@ fn encode_debug_new_epoch_state(
     // including the `NonZero` clamp on `pdTotalActiveStake` — a literal 0 there fails to
     // DECODE, which made the whole reply undecodable on a chain with no active stake.
     // Sharing it also keeps the N-copies drift behind #932/#938/#985 from recurring.
-    encode_pool_distr2(enc, pool_distr, total_active_stake);
+    if dijkstra.is_none() {
+        encode_pool_distr2(enc, pool_distr, total_active_stake);
+    }
 
     // [6] StashedAVVMAddresses = () = CBOR null. See the doc comment above.
     enc.null().ok();
@@ -4127,19 +4278,30 @@ fn encode_debug_chain_dep_state(
     previous_epoch_nonce: &[u8],
     lab_nonce: &[u8],
     last_epoch_block_nonce: &[u8],
+    leios: Option<&Option<EbAnnouncement>>,
 ) {
+    // The state of Dijkstra's protocol has no version and nine fields (ouroboros-consensus
+    // 12.0.1 `Protocol/PolyPraos.hs` L385-411).
     // encodeVersion 0: array(2) [0, payload]
-    enc.array(2).ok();
-    enc.u8(0).ok(); // version number
+    if leios.is_none() {
+        enc.array(2).ok();
+        enc.u8(0).ok(); // version number
+    }
 
     // PraosState: array(8) [lastSlot, ocertCounters, evolvingNonce,
     //   candidateNonce, epochNonce, previousEpochNonce, labNonce,
     //   lastEpochBlockNonce]
-    enc.array(8).ok();
+    enc.array(if leios.is_some() { 9 } else { 8 }).ok();
 
     // [0] praosStateLastSlot: WithOrigin SlotNo
     // WithOrigin<T> via generic Serialise: Origin=[0], At slot=[1, slot]
-    if last_slot_is_origin {
+    // `encodeWithOrigin`, in Dijkstra: `[]` or `[slot]`.
+    if leios.is_some() {
+        enc.array(u64::from(!last_slot_is_origin)).ok();
+        if !last_slot_is_origin {
+            enc.u64(last_slot).ok();
+        }
+    } else if last_slot_is_origin {
         enc.array(1).ok();
         enc.u8(0).ok();
     } else {
@@ -4189,6 +4351,24 @@ fn encode_debug_chain_dep_state(
     encode_nonce(enc, lab_nonce);
     // [7] praosStateLastEpochBlockNonce
     encode_nonce(enc, last_epoch_block_nonce);
+    // [8] praosStateLeiosAnnouncement: `[0]` if the last header announced nothing, else
+    // `[2, [issuer, hash, size]]` (`encodeCertifiable`, L436-441; `encodeLeiosAnnouncement`).
+    // The other forms are those of a state on its way into the next epoch or era.
+    match leios {
+        Some(Some(eb)) => {
+            enc.array(2).ok();
+            enc.u8(2).ok();
+            enc.array(3).ok();
+            enc.bytes(eb.issuer.as_ref()).ok();
+            enc.bytes(eb.announcement.hash.as_ref()).ok();
+            enc.u32(eb.announcement.size).ok();
+        }
+        Some(None) => {
+            enc.array(1).ok();
+            enc.u8(0).ok();
+        }
+        None => {}
+    }
 }
 
 fn encode_reward_info_pools(
@@ -4726,6 +4906,7 @@ mod tests {
             stake: 1_000_000,
             vrf_keyhash: vec![0xFFu8; 32],
             delegator_count: 3,
+            bls_key: None,
         }];
 
         let result = QueryResult::DebugNewEpochState {
@@ -5853,11 +6034,13 @@ mod tests {
                 num_delegators,
                 account_is_script,
                 account_hash28,
+                bls_key: None,
             });
         }
         SnapshotStakeData {
             stake_entries,
             pool_entries,
+            leios: None,
         }
     }
 
@@ -5918,6 +6101,7 @@ mod tests {
                 (0, [0x00; 28], 3, [0xAA; 28]),
             ],
             pool_entries: vec![],
+            leios: None,
         };
         let mut buf = Vec::new();
         encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
@@ -5951,6 +6135,7 @@ mod tests {
             num_delegators: 1,
             account_is_script: false,
             account_hash28: vec![0x22; 28],
+            bls_key: None,
         }
     }
 
@@ -5967,6 +6152,7 @@ mod tests {
                     .map(|i| (0u8, [i; 28], 1, [0xAA; 28]))
                     .collect(),
                 pool_entries: (0..n as u8).map(synthetic_pool).collect(),
+                leios: None,
             };
             let mut buf = Vec::new();
             encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
@@ -6012,6 +6198,7 @@ mod tests {
             let snap = SnapshotStakeData {
                 stake_entries: vec![],
                 pool_entries: vec![pool],
+                leios: None,
             };
             let result = QueryResult::DebugEpochState {
                 ledger_detail: Default::default(),
@@ -6076,6 +6263,7 @@ mod tests {
                 synthetic_pool(0x10),
                 synthetic_pool(0x20),
             ],
+            leios: None,
         };
         let mut buf = Vec::new();
         encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
@@ -6686,6 +6874,7 @@ mod tests {
             previous_epoch_nonce: prev_epoch.clone(),
             lab_nonce: lab.clone(),
             last_epoch_block_nonce: last_epoch_block.clone(),
+            leios: None,
         };
         let buf = encode_query_result(&result);
         let payload = strip_wrappers(&buf);
@@ -6748,6 +6937,7 @@ mod tests {
                 vrf_keyhash: vec![0u8; 32],
                 total_circulation: 54_000_000_000_000_000,
                 delegator_count: 1,
+                bls_key: None,
             }],
             total_active_stake: 1_000_000,
         };
@@ -6775,6 +6965,7 @@ mod tests {
                 stake: 500_000,
                 vrf_keyhash: vec![0u8; 32],
                 delegator_count: 1,
+                bls_key: None,
             }],
             total_active_stake: 1_000_000,
         };
@@ -7338,6 +7529,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -7391,6 +7583,7 @@ mod tests {
                 stake: 1_000_000,
                 vrf_keyhash: vec![0u8; 32],
                 delegator_count: 1,
+                bls_key: None,
             }],
             total_active_stake: 2_000_000,
         };
@@ -8655,6 +8848,7 @@ mod set_encoding_threshold_tests {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }]));
             let elems: Vec<Vec<u8>> = owners.iter().map(|h| bstr28(h)).collect();
             assert_set_in_reply(&reply, &haskell_set(&elems), "PoolParams owners", n);
@@ -8934,6 +9128,7 @@ mod set_encoding_threshold_tests {
                 relays: relays.clone(),
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }]));
             let elems: Vec<Vec<u8>> = relays
                 .iter()
@@ -9166,6 +9361,7 @@ mod map_encoding_threshold_tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         }
     }
 
@@ -9257,6 +9453,7 @@ mod map_encoding_threshold_tests {
                         stake: 10,
                         vrf_keyhash: vec![1u8; 32],
                         delegator_count: 1,
+                        bls_key: None,
                     })
                     .collect(),
                 total_active_stake: 100,
@@ -9273,6 +9470,7 @@ mod map_encoding_threshold_tests {
                         vrf_keyhash: vec![1u8; 32],
                         total_circulation: 1_000,
                         delegator_count: 1,
+                        bls_key: None,
                     })
                     .collect(),
                 total_active_stake: 100,
@@ -9890,6 +10088,7 @@ mod map_encoding_threshold_tests {
                 previous_epoch_nonce: vec![],
                 lab_nonce: vec![],
                 last_epoch_block_nonce: vec![],
+                leios: None,
             });
             let mut dec = result_of(&reply);
             assert_eq!(dec.array().unwrap(), Some(2)); // encodeVersion
@@ -10624,6 +10823,7 @@ mod ledger_state_golden_tests {
                         relays: vec![],
                         metadata_url: None,
                         metadata_hash: None,
+                        bls_key: None,
                     },
                     deposit,
                     delegators,
@@ -10845,6 +11045,7 @@ mod pulsing_golden_tests {
             num_delegators,
             account_is_script: t == 1,
             account_hash28: account_hash28.to_vec(),
+            bls_key: None,
         }
     }
 
@@ -10954,6 +11155,7 @@ mod pulsing_golden_tests {
             balance,
             accum,
             recent,
+            min_pool_cost_and_margin: None,
         }
     }
 
@@ -11024,5 +11226,278 @@ mod pulsing_golden_tests {
             &PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
         );
         assert_eq!(hex::encode(&buf), hex::encode(widened(&bytes)));
+    }
+
+    /// `FreeVars` of cardano-node 12.0.1: `fvMinPoolCost` and `fvMinPoolMargin` after the
+    /// protocol version (`Shelley/RewardUpdate.hs`).
+    #[test]
+    fn the_free_variables_of_dijkstra_have_the_least_cost_and_margin() {
+        let encode = |least| {
+            let mut buf = Vec::new();
+            let model = PulsingRewardUpdateSnapshot {
+                fv_prot_ver: (12, 0),
+                min_pool_cost_and_margin: least,
+                ..Default::default()
+            };
+            encode_pulsing_reward_update(&mut minicbor::Encoder::new(&mut buf), &model);
+            hex::encode(buf)
+        };
+        let conway = encode(None);
+        // [addrs, total stake, version, pools]
+        let (head, tail) = conway.split_once("84d9010280").expect("FreeVars");
+        let rest = tail.strip_prefix("00820c00").expect("the version");
+        let own = format!("{head}86d901028000820c001a0a21fe80d81e82011832{rest}");
+        assert_eq!(encode(Some((170_000_000, (2, 100)))), own);
+    }
+}
+
+/// The forms of cardano-node 12.0.1 that a Dijkstra ledger is answered in. The bytes are written
+/// out from the `EncCBOR` instances; whole replies are compared by `check-haskell-states
+/// --replies` with those of a node on preview, whose pools had no active key yet.
+#[cfg(test)]
+mod dijkstra_reply_tests {
+    use super::*;
+    use crate::node::n2c_query::types::{
+        DijkstraStateDetail, LedgerStateDetail, LeiosSnapshotPart, PoolDistrEntry,
+        PoolParamsSnapshot, StakePoolSnapshot,
+    };
+    use dugite_primitives::block::EbReferencesAnnouncement;
+    use dugite_primitives::hash::{Hash28, Hash32};
+    use dugite_primitives::time::{EpochNo, SlotNo};
+    use dugite_primitives::transaction::PoolBlsKey;
+    use dugite_primitives::value::Lovelace;
+
+    fn bytes(write: impl FnOnce(&mut minicbor::Encoder<&mut Vec<u8>>)) -> String {
+        let mut buf = Vec::new();
+        write(&mut minicbor::Encoder::new(&mut buf));
+        hex::encode(buf)
+    }
+
+    /// `StrictMaybe BlsKeyState` of the key `4b..` from epoch 9.
+    fn active() -> (Option<RegisteredBlsKey>, String) {
+        let key = RegisteredBlsKey::Active {
+            public_key: vec![0x4b; 192],
+            registered_in: EpochNo(9),
+        };
+        (Some(key), format!("818258c0{}09", "4b".repeat(192)))
+    }
+
+    fn announcement() -> EbAnnouncement {
+        EbAnnouncement {
+            announcement: EbReferencesAnnouncement {
+                hash: Hash32::from_bytes([0xeb; 32]),
+                size: 20,
+            },
+            issuer: Hash28::from_bytes([0x15; 28]),
+            slot: SlotNo(7),
+            header_hash: Hash32::from_bytes([0x4e; 32]),
+            is_applied: true,
+        }
+    }
+
+    fn seat(pool: u8, key: Option<u8>) -> LeiosSeat {
+        LeiosSeat {
+            pool: Hash28::from_bytes([pool; 28]),
+            stake: Lovelace(2),
+            total_active_stake: Lovelace(6),
+            public_key: key.map(|k| vec![k; 192]),
+        }
+    }
+
+    /// Future parameters have the key with its proof after the VRF key hash, active ones none.
+    #[test]
+    fn pool_parameters_have_a_key_only_before_the_epoch_boundary() {
+        let entry = |bls_key| {
+            bytes(|enc| {
+                encode_pool_params_entry(
+                    enc,
+                    &PoolParamsSnapshot {
+                        pool_id: vec![1; 28],
+                        vrf_keyhash: vec![2; 32],
+                        margin_den: 1,
+                        reward_account: vec![3; 29],
+                        bls_key,
+                        ..Default::default()
+                    },
+                )
+            })
+        };
+        let id = "01".repeat(28);
+        let vrf = "02".repeat(32);
+        let head = |n: &str| format!("581c{id}{n}581c{id}5820{vrf}");
+        let without = entry(None);
+        assert!(without.starts_with(&head("89")), "{without}");
+        assert_eq!(entry(active().0), without);
+        let with = entry(Some(RegisteredBlsKey::Future(PoolBlsKey {
+            public_key: vec![0x4b; 192],
+            possession_proof: vec![0x9f; 96],
+        })));
+        let key = format!("8258c0{}5860{}", "4b".repeat(192), "9f".repeat(96));
+        let rest = without.strip_prefix(&head("89")).unwrap();
+        assert_eq!(with, format!("{}{key}{rest}", head("8a")));
+    }
+
+    #[test]
+    fn a_stake_distribution_has_the_active_key() {
+        let (key, key_bytes) = active();
+        let entry = |bls_key| StakePoolSnapshot {
+            pool_id: vec![1; 28],
+            stake: 1,
+            vrf_keyhash: vec![2; 32],
+            total_circulation: 2,
+            delegator_count: 1,
+            bls_key,
+        };
+        let one = |n: &str, key: &str| {
+            let (id, vrf) = ("01".repeat(28), "02".repeat(32));
+            format!("82a1581c{id}{n}d81e820102015820{vrf}{key}02")
+        };
+        let distribution = |key| bytes(|enc| encode_stake_distribution2(enc, &[entry(key)], 2));
+        // `IndividualPoolStake`: the place is there only for a key.
+        assert_eq!(distribution(None), one("83", ""));
+        assert_eq!(distribution(key.clone()), one("84", &key_bytes));
+
+        // `QueryResultIndividualPoolStake`: from version 12 on it is always there.
+        let queried = |bls_key| {
+            let entry = PoolDistrEntry {
+                pool_id: vec![1; 28],
+                stake: 1,
+                vrf_keyhash: vec![2; 32],
+                delegator_count: 1,
+                bls_key,
+            };
+            bytes(|enc| encode_pool_distr2(enc, &[entry], 2))
+        };
+        assert_eq!(queried(None), one("83", ""));
+        assert_eq!(queried(Some(None)), one("84", "80"));
+        assert_eq!(queried(Some(key)), one("84", &key_bytes));
+    }
+
+    #[test]
+    fn the_snapshots_have_the_committee_and_the_age_of_keys() {
+        let empty = SnapshotStakeData::default();
+        let with = SnapshotStakeData {
+            leios: Some(LeiosSnapshotPart {
+                committee_size: 600,
+                max_key_age: 95,
+                committee: vec![seat(1, Some(0x4b)), seat(2, None)],
+            }),
+            ..Default::default()
+        };
+        let snap = bytes(|enc| encode_snap_shot(enc, &empty));
+        let of = |s: &SnapshotStakeData| bytes(|enc| encode_snapshots(enc, 3, s, s, s, 4));
+        assert_eq!(of(&empty), format!("8483{snap}030082{snap}8081{snap}04"));
+        // [snap, epoch, 600, 95], [snap, [[1/3, [key]], [1/3, []]]], [snap], fee
+        let seats = format!("8282d81e8201038158c0{}82d81e82010380", "4b".repeat(192));
+        assert_eq!(
+            of(&with),
+            format!("8484{snap}03190258185f82{snap}{seats}81{snap}04")
+        );
+    }
+
+    /// The committee in a snapshot is a list: indefinite above 23 seats. The one in the reply to
+    /// the query of its own is a vector: definite, whatever its size.
+    #[test]
+    fn a_committee_of_more_than_23_seats_is_an_indefinite_list_in_a_snapshot() {
+        for (n, in_snapshot, in_reply) in [(23, "97", "97"), (24, "9f", "9818")] {
+            let seats = vec![seat(2, None); n];
+            let one = "82d81e82010380";
+            let end = if n > 23 { "ff" } else { "" };
+            assert_eq!(
+                bytes(|enc| encode_leios_seats(enc, &seats)),
+                format!("{in_snapshot}{}{end}", one.repeat(n))
+            );
+            let one = format!("83d81e82010380581c{}", "02".repeat(28));
+            assert_eq!(
+                bytes(|enc| encode_leios_committee(enc, &seats, &[])),
+                format!("82{in_reply}{}8180", one.repeat(n))
+            );
+        }
+    }
+
+    #[test]
+    fn the_committee_reply_names_the_pools() {
+        let reply =
+            bytes(|enc| encode_leios_committee(enc, &[], &[seat(1, Some(0x4b)), seat(2, None)]));
+        let key = "4b".repeat(192);
+        let (one, two) = ("01".repeat(28), "02".repeat(28));
+        assert_eq!(
+            reply,
+            format!("8280818283d81e8201038158c0{key}581c{one}83d81e82010380581c{two}")
+        );
+    }
+
+    #[test]
+    fn the_ledger_state_has_the_keys_in_use_and_the_announcement() {
+        let state = |dijkstra| {
+            let detail = LedgerStateDetail {
+                dijkstra,
+                ..Default::default()
+            };
+            let mut buf = Vec::new();
+            let enc = &mut minicbor::Encoder::new(&mut buf);
+            encode_ledger_state(
+                enc,
+                &Default::default(),
+                &[],
+                &[],
+                &Default::default(),
+                &[],
+                &detail,
+            );
+            buf
+        };
+        let of = |last_eb_announcement| {
+            state(Some(DijkstraStateDetail {
+                bls_key_hashes: vec![[2; 32], [1; 32]],
+                last_eb_announcement,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(state(None)[0], 0x82);
+        let none = of(None);
+        assert_eq!((none[0], none.last()), (0x83, Some(&0x80)));
+
+        let mut d = minicbor::Decoder::new(&none);
+        d.array().unwrap();
+        assert_eq!(d.array().unwrap(), Some(3), "CertState");
+        d.skip().unwrap(); // VState
+        assert_eq!(d.array().unwrap(), Some(5), "PState");
+        for _ in 0..4 {
+            d.skip().unwrap();
+        }
+        let start = d.position();
+        d.skip().unwrap();
+        let hashes = format!("d90102825820{}5820{}", "01".repeat(32), "02".repeat(32));
+        assert_eq!(hex::encode(&none[start..d.position()]), hashes);
+
+        // [[hash, size], slot, header, applied]
+        let (hash, header) = ("eb".repeat(32), "4e".repeat(32));
+        let eb = format!("8184825820{hash}14075820{header}f5");
+        let with = hex::encode(of(Some(announcement())));
+        let same = hex::encode(&none[..none.len() - 1]);
+        assert_eq!(with, format!("{same}{eb}"));
+    }
+
+    #[test]
+    fn the_chain_dep_state_has_nine_fields_and_no_version() {
+        let state = |origin, leios: Option<&Option<EbAnnouncement>>| {
+            bytes(|enc| {
+                let n = [0u8; 32];
+                encode_debug_chain_dep_state(enc, 7, origin, &[], &n, &n, &n, &n, &n, &n, leios)
+            })
+        };
+        let eb = Some(announcement());
+        let conway = state(false, None);
+        assert!(conway.starts_with("8200888201"), "{conway}");
+        // The counters and the six nonces are the same.
+        let rest = conway.strip_prefix("820088820107").unwrap();
+        assert_eq!(state(false, Some(&None)), format!("898107{rest}8100"));
+        assert_eq!(state(true, Some(&None)), format!("8980{rest}8100"));
+        let (issuer, hash) = ("15".repeat(28), "eb".repeat(32));
+        assert_eq!(
+            state(false, Some(&eb)),
+            format!("898107{rest}820283581c{issuer}5820{hash}14")
+        );
     }
 }
