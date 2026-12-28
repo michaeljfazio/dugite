@@ -3442,7 +3442,10 @@ mod tests {
                 retirement_epoch: 1,
                 current_epoch: 5,
             },
-            VE::InvalidMetadata { labels: vec![7] },
+            VE::InvalidMetadata {
+                labels: vec![7],
+                malformed_scripts: vec![],
+            },
             VE::ExtraneousScriptWitness {
                 hashes: vec!["33".repeat(28)],
             },

@@ -1986,9 +1986,15 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
-    // Rule 1c.iii: Allegra+ metadata 64-byte size limit (InvalidMetadata)
+    // Rule 1c.iii: InvalidMetadata, for a metadata leaf over 64 bytes (Allegra on) and for a
+    // malformed Plutus script (Alonzo on)
     //
-    // Per Haskell `decodeMetadatum` in
+    // The scripts are what the predicate is about (`validateMetadata`, `Shelley/Rules/Utxow.hs`
+    // L438-453 of cardano-ledger 11.2.4, for both values of `isValid`): see
+    // `malformed_auxiliary_scripts`. Shelley's `validateTxAuxData` is `True`, Allegra's and Mary's
+    // only forces the native scripts, which are decoded here.
+    //
+    // The leaves are refused by Haskell's decoder. Per Haskell `decodeMetadatum` in
     // `libs/cardano-ledger-core/src/Cardano/Ledger/Metadata.hs`, the
     // decoder enforces a 64-byte cap on every `Bytes` and `Text` leaf
     // when `dv > natVersion @2` (Allegra and later — Conway included):
@@ -2000,25 +2006,27 @@ pub(super) fn run_phase1_rules(
     //   decodeError "text .size (0..64): text exceeds 64 bytes"
     // ```
     //
-    // Haskell enforces this at CBOR-decode time and the corresponding
-    // `InvalidMetadata` UTXOW predicate is essentially dead code
-    // (`validateTxAuxData _ _ = True` in Shelley). dugite's decoder
-    // currently accepts any size, so we mirror the enforcement at
-    // validation time. PV >= 3 means Allegra+ (decoder version > 2).
+    // Kept here as well, for a transaction that did not come through dugite's decoder.
+    // PV >= 3 means Allegra+ (decoder version > 2).
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 3 {
-        if let Some(ref aux) = tx.auxiliary_data {
-            let mut bad_labels: Vec<u64> = Vec::new();
-            for (label, datum) in aux.metadata.iter() {
-                if metadatum_has_oversize_leaf(datum, 64) {
-                    bad_labels.push(*label);
-                }
-            }
-            if !bad_labels.is_empty() {
-                bad_labels.sort();
-                bad_labels.dedup();
-                errors.push(ValidationError::InvalidMetadata { labels: bad_labels });
-            }
+    if let Some(aux) = &tx.auxiliary_data {
+        let pv = params.protocol_version_major;
+        let mut labels: Vec<u64> = Vec::new();
+        if pv >= 3 {
+            let oversize = |datum: &_| metadatum_has_oversize_leaf(datum, 64);
+            let bad = aux.metadata.iter().filter(|(_, datum)| oversize(datum));
+            labels.extend(bad.map(|(label, _)| *label));
+        }
+        // Without a hash in the body that is the only failure (L446-447).
+        let malformed_scripts = match body.auxiliary_data_hash {
+            Some(_) => super::scripts::malformed_auxiliary_scripts(aux, pv),
+            None => Vec::new(),
+        };
+        if !(labels.is_empty() && malformed_scripts.is_empty()) {
+            errors.push(ValidationError::InvalidMetadata {
+                labels,
+                malformed_scripts,
+            });
         }
     }
 

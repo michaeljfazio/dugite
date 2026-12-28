@@ -15,7 +15,8 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
-    Certificate, GovAction, NativeScript, Rational, ScriptRef, Transaction, TransactionInput, Voter,
+    AuxiliaryData, Certificate, GovAction, NativeScript, Rational, ScriptRef, Transaction,
+    TransactionInput, Voter,
 };
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
@@ -1324,33 +1325,57 @@ pub(crate) fn check_malformed_script_witnesses(
     if pv < 7 {
         return;
     }
-    let mut malformed: Vec<String> = Vec::new();
-
-    // Plutus V1 → PV5+
-    for s in &tx.witness_set.plutus_v1_scripts {
-        if pv < 5 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV1, pv) {
-            malformed.push(dugite_primitives::hash::blake2b_224_tagged(1, s).to_hex());
-        }
-    }
-    // Plutus V2 → PV7+
-    for s in &tx.witness_set.plutus_v2_scripts {
-        if pv < 7 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV2, pv) {
-            malformed.push(dugite_primitives::hash::blake2b_224_tagged(2, s).to_hex());
-        }
-    }
-    // Plutus V3 → PV9+
-    for s in &tx.witness_set.plutus_v3_scripts {
-        if pv < 9 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV3, pv) {
-            malformed.push(dugite_primitives::hash::blake2b_224_tagged(3, s).to_hex());
-        }
-    }
+    let witnesses = &tx.witness_set;
+    let malformed = malformed_plutus_scripts(
+        [
+            &witnesses.plutus_v1_scripts,
+            &witnesses.plutus_v2_scripts,
+            &witnesses.plutus_v3_scripts,
+        ],
+        pv,
+    );
     // Native scripts: decoded successfully into our Rust enum — no thunks
     // to force, so they trivially pass `deepseq`. Nothing to check here.
 
     if !malformed.is_empty() {
-        malformed.sort();
         errors.push(ValidationError::MalformedScriptWitnesses { hashes: malformed });
     }
+}
+
+/// The Plutus scripts in `aux` that are not well-formed at `pv`, as sorted hashes: what
+/// `validateAlonzoTxAuxData` finds (cardano-ledger 11.2.4 `Alonzo/TxAuxData.hs` L363-373), the
+/// `isValidScript` of every script. A native script has passed once it is decoded.
+///
+/// Alonzo and every later era ask this (`validateTxAuxData`), Alonzo of scripts that it does not
+/// ask it of in the witness set. Up to Mary there is no Plutus script to ask about.
+pub(super) fn malformed_auxiliary_scripts(aux: &AuxiliaryData, pv: u64) -> Vec<String> {
+    let scripts = [
+        &aux.plutus_v1_scripts[..],
+        &aux.plutus_v2_scripts,
+        &aux.plutus_v3_scripts,
+    ];
+    malformed_plutus_scripts(scripts, pv)
+}
+
+/// The scripts of PlutusV1, V2 and V3 that `isValidScript` refuses at `pv`, as sorted hashes. A
+/// language is there from the version of its `ledgerLanguageIntroducedIn` on: 5, 7 and 9.
+fn malformed_plutus_scripts(by_language: [&[Vec<u8>]; 3], pv: u64) -> Vec<String> {
+    let languages = [
+        (1, ScriptLanguage::PlutusV1, 5),
+        (2, ScriptLanguage::PlutusV2, 7),
+        (3, ScriptLanguage::PlutusV3, 9),
+    ];
+    let mut malformed = Vec::new();
+    for ((tag, language, introduced), scripts) in languages.into_iter().zip(by_language) {
+        for script in scripts {
+            if pv < introduced || !plutus_script_well_formed(script, language, pv) {
+                let hash = dugite_primitives::hash::blake2b_224_tagged(tag, script);
+                malformed.push(hash.to_hex());
+            }
+        }
+    }
+    malformed.sort();
+    malformed
 }
 
 /// Check that every reference script attached to an output PRODUCED by this
