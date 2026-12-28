@@ -36,6 +36,7 @@ use crate::redeemer_resolve::{ResolvedRedeemer, ScriptLanguage};
 use crate::script_context::{
     ScriptContextV1, ScriptContextV2, ScriptContextV3, ScriptInfo, ScriptPurpose, TxOutRef,
 };
+use crate::shared::Text;
 use crate::term::{Constant, Term};
 use crate::tx_info_populate::plutus_data_to_data;
 use crate::UplcError;
@@ -391,7 +392,7 @@ pub(crate) fn eval_resolved_redeemer(
     // "Trace logs: ..." error output.  We populate `RedeemerEvalOutcome.logs`
     // so callers (dugite-ledger Phase-2 error path and the CLI EvalTx
     // response) can mirror that behaviour.
-    let mut trace_log: Vec<String> = Vec::new();
+    let mut trace_log: Vec<Text> = Vec::new();
     let (eval_result, consumed) = run_cek(
         applied_term,
         &version,
@@ -426,7 +427,7 @@ pub(crate) fn eval_resolved_redeemer(
         } else {
             PhaseTwoError::ScriptEvaluationFailedWithLogs {
                 error,
-                logs: trace_log.clone(),
+                logs: log_lines(&trace_log),
             }
         }
     })?;
@@ -475,8 +476,32 @@ pub(crate) fn eval_resolved_redeemer(
     Ok(RedeemerEvalOutcome {
         consumed,
         returned_unit: matches!(&result_term, Term::Const(Constant::Unit)),
-        logs: trace_log,
+        logs: log_lines(&trace_log),
     })
+}
+
+/// How much of a script's trace output is written out, in bytes.
+const MAX_LOG_BYTES: usize = 1024 * 1024;
+
+/// The messages a script traced, written out. `trace` costs a constant and the
+/// machine only refers to the message, so a script can trace one long text
+/// many times: beyond [`MAX_LOG_BYTES`] a last line says how many messages are
+/// left out. No verdict depends on them.
+fn log_lines(log: &[Text]) -> Vec<String> {
+    let mut left = MAX_LOG_BYTES;
+    let fits = log
+        .iter()
+        .take_while(|text| {
+            let fits = text.len() <= left;
+            left = left.saturating_sub(text.len());
+            fits
+        })
+        .count();
+    let mut lines: Vec<String> = log[..fits].iter().map(|text| text.to_string()).collect();
+    if fits < log.len() {
+        lines.push(format!("({} more trace messages)", log.len() - fits));
+    }
+    lines
 }
 
 /// Run the CEK machine on a fully prepared term under the already-resolved
@@ -498,7 +523,7 @@ fn run_cek(
     major_pv: u32,
     applied: Option<crate::cost_apply::AppliedCosts>,
     initial_budget: ExBudget,
-    trace_log: &mut Vec<String>,
+    trace_log: &mut Vec<Text>,
 ) -> (Result<crate::machine::Value, UplcError>, ExBudget) {
     let mut tracker = match applied {
         Some(applied) => BudgetTracker::with_applied(initial_budget, applied),
@@ -686,7 +711,7 @@ impl PreparedScript {
             Ok(value) => Ok(ProgramEvalOutcome {
                 value,
                 consumed,
-                logs,
+                logs: log_lines(&logs),
             }),
             Err(error) => Err(ProgramEvalError::Eval { error, consumed }),
         }
@@ -1431,6 +1456,18 @@ mod tests {
 
     /// Test-only ergonomic constructor for a `Program` version triple
     /// (`BigUint`-typed since #842's residual arbitrary-precision fix).
+    /// What a script traced is written out up to a limit, and then counted.
+    #[test]
+    fn the_log_is_written_out_up_to_a_limit() {
+        let text = Text::from("a".repeat(MAX_LOG_BYTES / 4));
+        let of = |n: usize| log_lines(&vec![text.clone(); n]);
+        assert_eq!(of(0), Vec::<String>::new());
+        assert_eq!(of(4), vec![text.to_string(); 4]);
+        let long = of(100_000);
+        assert_eq!(long.len(), 5);
+        assert_eq!(long[4], "(99996 more trace messages)");
+    }
+
     fn ver(major: u64, minor: u64, patch: u64) -> (BigUint, BigUint, BigUint) {
         (
             BigUint::from(major),
@@ -1450,7 +1487,7 @@ mod tests {
 
     #[test]
     fn data_const_term_wraps_correctly() {
-        let d = Data::I(BigInt::from(7));
+        let d = Data::I(7.into());
         let t = data_const_term(d.clone());
         assert!(matches!(t, Term::Const(Constant::Data(_))));
     }
@@ -2548,7 +2585,7 @@ mod tests {
         let trace_call = Term::App(
             Rc::new(Term::App(
                 Rc::new(Term::Force(Rc::new(Term::Builtin(BuiltinId::Trace)))),
-                Rc::new(Term::Const(Constant::String(msg.to_string()))),
+                Rc::new(Term::Const(Constant::String(msg.to_string().into()))),
             )),
             Rc::new(Term::Const(Constant::Unit)),
         );
@@ -2590,7 +2627,7 @@ mod tests {
             Term::App(
                 Rc::new(Term::App(
                     Rc::new(Term::Force(Rc::new(Term::Builtin(BuiltinId::Trace)))),
-                    Rc::new(Term::Const(Constant::String(msg.to_string()))),
+                    Rc::new(Term::Const(Constant::String(msg.to_string().into()))),
                 )),
                 Rc::new(Term::Const(Constant::Unit)),
             )
@@ -2634,7 +2671,7 @@ mod tests {
         let trace_call = Term::App(
             Rc::new(Term::App(
                 Rc::new(Term::Force(Rc::new(Term::Builtin(BuiltinId::Trace)))),
-                Rc::new(Term::Const(Constant::String(msg.to_string()))),
+                Rc::new(Term::Const(Constant::String(msg.to_string().into()))),
             )),
             Rc::new(Term::Const(Constant::Unit)),
         );
@@ -3055,7 +3092,7 @@ mod tests {
         // `lam x. (con integer 7)` — a V4 script returning a non-Unit value.
         let program = Program {
             version: ver(1, 0, 0),
-            term: Term::Lam(Rc::new(Term::Const(Constant::Integer(BigInt::from(7))))),
+            term: Term::Lam(Rc::new(Term::Const(Constant::Integer(7.into())))),
         };
         let script_cbor = program.to_cbor().unwrap();
         let (tx, resolved, r) = minimal_v4_ref_script_setup(script_cbor);
@@ -3293,9 +3330,9 @@ mod tests {
             term: Term::App(
                 Rc::new(Term::App(
                     Rc::new(Term::Builtin(crate::term::BuiltinId::ConsByteString)),
-                    Rc::new(Term::Const(Constant::Integer(BigInt::from(256)))),
+                    Rc::new(Term::Const(Constant::Integer(256.into()))),
                 )),
-                Rc::new(Term::Const(Constant::ByteString(vec![]))),
+                Rc::new(Term::Const(Constant::ByteString(vec![].into()))),
             ),
         };
         let bytes = cons.to_cbor().unwrap();
@@ -3317,7 +3354,7 @@ mod tests {
         .expect("PlutusV2 consByteString wraps 256 to 0");
         assert!(matches!(
             lenient.value,
-            crate::machine::Value::Const(Constant::ByteString(ref b)) if b == &[0u8]
+            crate::machine::Value::Const(Constant::ByteString(ref b)) if **b == [0u8]
         ));
         let strict = eval_script_bytes_gated(
             &bytes,

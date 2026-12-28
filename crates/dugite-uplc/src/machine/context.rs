@@ -68,10 +68,9 @@ impl Kont {
 mod tests {
     use super::*;
     use crate::term::Constant;
-    use num_bigint::BigInt;
 
     fn int_val(n: i64) -> Value {
-        Value::Const(Constant::Integer(BigInt::from(n)))
+        Value::Const(Constant::Integer(n.into()))
     }
 
     #[test]

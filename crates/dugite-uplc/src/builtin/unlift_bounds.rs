@@ -172,10 +172,10 @@ mod tests {
     use num_bigint::BigInt;
 
     fn int(n: BigInt) -> Value {
-        Value::Const(Constant::Integer(n))
+        Value::Const(Constant::Integer(n.into()))
     }
     fn bs(len: usize) -> Value {
-        Value::Const(Constant::ByteString(vec![0u8; len]))
+        Value::Const(Constant::ByteString(vec![0u8; len].into()))
     }
     fn pow2(e: u64) -> BigInt {
         BigInt::from(1) << e

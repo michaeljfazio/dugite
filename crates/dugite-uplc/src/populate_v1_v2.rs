@@ -939,14 +939,11 @@ mod tests {
         //   Constr 1 [Constr 0 [Constr 1 [B h]]]  — exactly 1 field.
         assert_eq!(
             tx_cert.0,
-            Data::Constr(
-                BigInt::from(1),
-                vec![Data::Constr(
-                    BigInt::from(0),
-                    vec![Data::Constr(
-                        BigInt::from(1),
-                        vec![Data::B(cert_hash.to_vec())]
-                    )]
+            Data::constr(
+                1,
+                vec![Data::constr(
+                    0,
+                    vec![Data::constr(1, vec![Data::B(cert_hash.to_vec().into())])]
                 )]
             ),
             "Certifying cert Data must use the V1/V2 DCert schema (1 field), \

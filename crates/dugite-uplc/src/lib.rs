@@ -59,9 +59,11 @@ pub mod redeemer_resolve;
 pub mod retained;
 pub mod scope_check;
 pub mod script_context;
+pub mod shared;
 pub mod term;
 pub mod tx_info;
 pub mod tx_info_populate;
+pub mod value_map;
 
 // Textual UPLC parser — feature-gated. Excluded from the default
 // build so the production graph stays free of textual-parser code.
@@ -75,4 +77,5 @@ mod error;
 pub use crate::data::Data;
 pub use crate::error::UplcError;
 pub use crate::program::Program;
+pub use crate::shared::{ByteString, Integer, List, Text};
 pub use crate::term::{Constant, Term};

@@ -4,6 +4,7 @@ use crate::builtin::semantics::{CaserBuiltin, SemanticsVariant};
 use crate::machine::context::{Frame, Kont};
 use crate::machine::env::Env;
 use crate::machine::value::{Args, Value};
+use crate::shared::Text;
 use crate::term::Term;
 use crate::UplcError;
 use std::rc::Rc;
@@ -75,7 +76,7 @@ pub fn evaluate(term: Term) -> Result<Value, UplcError> {
 pub fn evaluate_with_budget(
     term: Term,
     tracker: &mut crate::machine::cost::BudgetTracker,
-    mut trace_log: Option<&mut Vec<String>>,
+    mut trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
     caser: CaserBuiltin,
 ) -> Result<Value, UplcError> {
@@ -105,7 +106,7 @@ pub fn evaluate_with_budget(
 fn step(
     state: State,
     tracker: Option<&mut crate::machine::cost::BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
     caser: CaserBuiltin,
 ) -> Result<State, UplcError> {
@@ -229,7 +230,7 @@ fn return_compute(
     value: Value,
     mut kont: Kont,
     tracker: Option<&mut crate::machine::cost::BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
     caser: CaserBuiltin,
 ) -> Result<State, UplcError> {
@@ -345,28 +346,20 @@ fn return_compute(
                         Constant::ProtoList {
                             elem_type,
                             elements,
-                        } => {
-                            if elements.is_empty() {
-                                (1, Args::default(), Some(2))
-                            } else {
-                                let mut iter = elements.into_iter();
-                                let head = iter.next().ok_or_else(|| {
-                                    UplcError::Internal("list empty after non-empty check".into())
-                                })?;
-                                let tail: Vec<Constant> = iter.collect();
-                                (
-                                    0,
-                                    Args::from(vec![
-                                        crate::machine::value::Value::Const(head),
-                                        crate::machine::value::Value::Const(Constant::ProtoList {
-                                            elem_type,
-                                            elements: tail.into(),
-                                        }),
-                                    ]),
-                                    Some(2),
-                                )
-                            }
-                        }
+                        } => match elements.uncons() {
+                            None => (1, Args::default(), Some(2)),
+                            Some((head, tail)) => (
+                                0,
+                                Args::from(vec![
+                                    Value::Const(head),
+                                    Value::Const(Constant::ProtoList {
+                                        elem_type,
+                                        elements: tail,
+                                    }),
+                                ]),
+                                Some(2),
+                            ),
+                        },
                         // Pair: single branch with `(a, b)` payload.
                         Constant::ProtoPair { a, b, .. } => (
                             0,
@@ -418,16 +411,12 @@ fn return_compute(
                                     .to_u64()
                                     .filter(|i| usize::try_from(*i).is_ok_and(|i| i < branch_count))
                                     .ok_or(UplcError::ScriptError)?;
-                                let fields: crate::term::ConstList = fields
-                                    .iter()
-                                    .map(|f| Constant::Data(Rc::new(f.clone())))
-                                    .collect();
                                 (
                                     idx,
                                     Args::from(vec![crate::machine::value::Value::Const(
                                         Constant::ProtoList {
                                             elem_type: crate::term::TypeTag::Data,
-                                            elements: fields,
+                                            elements: fields.clone().into(),
                                         },
                                     )]),
                                     None,
@@ -493,7 +482,7 @@ fn apply(
     argument: Value,
     kont: Kont,
     tracker: Option<&mut crate::machine::cost::BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
 ) -> Result<State, UplcError> {
     match function {
@@ -525,7 +514,7 @@ fn force_value(
     value: Value,
     kont: Kont,
     tracker: Option<&mut crate::machine::cost::BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
 ) -> Result<State, UplcError> {
     match value {
@@ -561,13 +550,12 @@ fn force_value(
 mod tests {
     use super::*;
     use crate::term::Constant;
-    use num_bigint::BigInt;
 
     fn int_term(n: i64) -> Term {
-        Term::Const(Constant::Integer(BigInt::from(n)))
+        Term::Const(Constant::Integer(n.into()))
     }
     fn int_val(n: i64) -> Value {
-        Value::Const(Constant::Integer(BigInt::from(n)))
+        Value::Const(Constant::Integer(n.into()))
     }
 
     #[test]
@@ -870,7 +858,7 @@ mod tests {
         // MachineError, not Internal (#840).
         use crate::term::Constant;
         let case = Term::Case {
-            scrutinee: Rc::new(Term::Const(Constant::ByteString(vec![1, 2]))),
+            scrutinee: Rc::new(Term::Const(Constant::ByteString(vec![1, 2].into()))),
             branches: vec![Rc::new(int_term(99))],
         };
         assert!(matches!(evaluate(case), Err(UplcError::MachineError(_))));
@@ -997,13 +985,12 @@ mod tests {
     fn case_on_data_gated_by_pv12_and_program_version_120() {
         use crate::data::Data;
         use crate::term::{Constant, TypeTag};
-        use num_bigint::BigInt;
 
         // (case (con data (Constr 1 [I 42, B #abcd])) (lam f 0) (lam f f))
         let scrutinee = || {
-            Data::Constr(
-                BigInt::from(1),
-                vec![Data::I(BigInt::from(42)), Data::B(vec![0xab, 0xcd])],
+            Data::constr(
+                1,
+                vec![Data::I(42.into()), Data::B(vec![0xab, 0xcd].into())],
             )
         };
         let branches = || {
@@ -1015,8 +1002,8 @@ mod tests {
         let expected = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Data,
             elements: vec![
-                Constant::Data(Rc::new(Data::I(BigInt::from(42)))),
-                Constant::Data(Rc::new(Data::B(vec![0xab, 0xcd]))),
+                Constant::Data(Rc::new(Data::I(42.into()))),
+                Constant::Data(Rc::new(Data::B(vec![0xab, 0xcd].into()))),
             ]
             .into(),
         });
@@ -1064,7 +1051,7 @@ mod tests {
         let id_branches = |n: usize| (0..n).map(|_| Term::Lam(Rc::new(Term::Var(1)))).collect();
 
         // Tag 0, no fields: the handler sees an empty `list data`.
-        let r = run_data_case(Data::Constr(BigInt::from(0), vec![]), id_branches(3), full)
+        let r = run_data_case(Data::constr(0, vec![]), id_branches(3), full)
             .expect("Constr 0 [] must select branch 0");
         assert_eq!(
             r,
@@ -1075,43 +1062,34 @@ mod tests {
         );
 
         // Tag == branch count: out of bounds.
-        assert!(
-            run_data_case(Data::Constr(BigInt::from(2), vec![]), id_branches(2), full).is_err()
-        );
+        assert!(run_data_case(Data::constr(2, vec![]), id_branches(2), full).is_err());
         // Negative and huge tags: out of bounds.
-        assert!(
-            run_data_case(Data::Constr(BigInt::from(-1), vec![]), id_branches(2), full).is_err()
-        );
+        assert!(run_data_case(Data::constr(-1, vec![]), id_branches(2), full).is_err());
         assert!(run_data_case(
-            Data::Constr(BigInt::from(u64::MAX) * 4, vec![]),
+            Data::constr(BigInt::from(u64::MAX) * 4, vec![]),
             id_branches(2),
             full
         )
         .is_err());
         // 2^64 and 2^64 + 1: their low 64 bits are 0 and 1, both branches here.
         for low in [0u8, 1] {
-            let tag = (BigInt::from(1) << 64) + low;
+            let tag = crate::Integer::from((BigInt::from(1) << 64) + low);
             assert!(
-                run_data_case(Data::Constr(tag, vec![]), id_branches(2), full).is_err(),
+                run_data_case(Data::Constr(tag, vec![].into()), id_branches(2), full).is_err(),
                 "tag 2^64 + {low}"
             );
         }
         // Non-Constr scrutinees are never caseable.
         for d in [
-            Data::I(BigInt::from(42)),
-            Data::B(vec![1]),
-            Data::List(vec![]),
-            Data::Map(vec![]),
+            Data::I(42.into()),
+            Data::B(vec![1].into()),
+            Data::List(vec![].into()),
+            Data::Map(vec![].into()),
         ] {
             assert!(run_data_case(d, id_branches(1), full).is_err());
         }
         // A branch that does not take the fields argument fails when applied.
-        assert!(run_data_case(
-            Data::Constr(BigInt::from(0), vec![]),
-            vec![int_term(42)],
-            full
-        )
-        .is_err());
+        assert!(run_data_case(Data::constr(0, vec![]), vec![int_term(42)], full).is_err());
     }
 
     /// The verdict a pinned table expects for one `case` term.
@@ -1184,7 +1162,7 @@ mod tests {
         use crate::term::{ConstBox, Constant, TypeTag};
 
         let c = |k: Constant| Rc::new(Term::Const(k));
-        let int = |n: i64| Constant::Integer(BigInt::from(n));
+        let int = |n: i64| Constant::Integer(n.into());
         let case = |s: Rc<Term>, bs: Vec<Term>| Term::Case {
             scrutinee: s,
             branches: bs.into_iter().map(Rc::new).collect(),
@@ -1297,10 +1275,7 @@ mod tests {
             ),
             (
                 "data Constr 0 []",
-                case(
-                    c(data(Data::Constr(BigInt::from(0), vec![]))),
-                    vec![lam(int_term(42))],
-                ),
+                case(c(data(Data::constr(0, vec![]))), vec![lam(int_term(42))]),
                 Verdict::Machine(non_enum),
                 (32100, 300),
                 (32100, 300),
@@ -1308,10 +1283,7 @@ mod tests {
             (
                 "data Constr 1 [I 42]",
                 case(
-                    c(data(Data::Constr(
-                        BigInt::from(1),
-                        vec![Data::I(BigInt::from(42))],
-                    ))),
+                    c(data(Data::constr(1, vec![Data::I(42.into())]))),
                     vec![lam(int_term(0)), lam(Term::Var(1))],
                 ),
                 Verdict::Machine(non_enum),
@@ -1320,14 +1292,17 @@ mod tests {
             ),
             (
                 "data I 42",
-                case(c(data(Data::I(BigInt::from(42)))), vec![lam(Term::Var(1))]),
+                case(c(data(Data::I(42.into()))), vec![lam(Term::Var(1))]),
                 Verdict::Machine(non_enum),
                 (32100, 300),
                 (32100, 300),
             ),
             (
                 "bytestring",
-                case(c(Constant::ByteString(vec![0xab])), vec![int_term(1)]),
+                case(
+                    c(Constant::ByteString(vec![0xab].into())),
+                    vec![int_term(1)],
+                ),
                 Verdict::Machine(non_enum),
                 (32100, 300),
                 (32100, 300),
@@ -1336,10 +1311,7 @@ mod tests {
                 "data scrutinee reached through an application",
                 Term::App(
                     Rc::new(lam(case(Rc::new(Term::Var(1)), vec![lam(Term::Var(1))]))),
-                    c(data(Data::Constr(
-                        BigInt::from(0),
-                        vec![Data::I(BigInt::from(1))],
-                    ))),
+                    c(data(Data::constr(0, vec![Data::I(1.into())]))),
                 ),
                 Verdict::Machine(non_enum),
                 (80100, 600),
@@ -1434,9 +1406,9 @@ mod tests {
             branches: bs.into_iter().map(Rc::new).collect(),
         };
         let fields = vec![
-            Data::I(BigInt::from(42)),
-            Data::B(vec![0xab, 0xcd]),
-            Data::List(vec![Data::I(BigInt::from(7))]),
+            Data::I(42.into()),
+            Data::B(vec![0xab, 0xcd].into()),
+            Data::List(vec![Data::I(7.into())].into()),
         ];
         let fields_value = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Data,
@@ -1451,17 +1423,14 @@ mod tests {
         let vectors: Vec<PinnedVector> = vec![
             (
                 "data-01",
-                data_case(
-                    Data::Constr(BigInt::from(0), vec![]),
-                    vec![lam(int_term(42))],
-                ),
+                data_case(Data::constr(0, vec![]), vec![lam(int_term(42))]),
                 Verdict::Ok(int_val(42)),
                 Some((64100, 500)),
             ),
             (
                 "data-02",
                 data_case(
-                    Data::Constr(BigInt::from(1), fields.clone()),
+                    Data::constr(1, fields.clone()),
                     vec![lam(int_term(0)), lam(Term::Var(1))],
                 ),
                 Verdict::Ok(fields_value),
@@ -1470,7 +1439,7 @@ mod tests {
             (
                 "data-03",
                 data_case(
-                    Data::Constr(BigInt::from(2), vec![]),
+                    Data::constr(2, vec![]),
                     vec![lam(Term::Var(1)), lam(Term::Var(1))],
                 ),
                 Verdict::Script,
@@ -1478,13 +1447,13 @@ mod tests {
             ),
             (
                 "data-04",
-                data_case(Data::Constr(BigInt::from(0), vec![]), vec![int_term(42)]),
+                data_case(Data::constr(0, vec![]), vec![int_term(42)]),
                 Verdict::Machine("applied non-function value"),
                 None,
             ),
             (
                 "data-05",
-                data_case(Data::I(BigInt::from(42)), vec![lam(Term::Var(1))]),
+                data_case(Data::I(42.into()), vec![lam(Term::Var(1))]),
                 Verdict::Script,
                 None,
             ),

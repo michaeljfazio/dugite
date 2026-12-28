@@ -1307,18 +1307,18 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             // arbitrary-precision integers (e.g., large nonces or amounts),
             // so we use the arbitrary-precision path.
             let v = read_integer_bigint(r)?;
-            Ok(Constant::Integer(v))
+            Ok(Constant::Integer(v.into()))
         }
         TypeTag::ByteString => {
             let bs = r.read_bytestring()?;
-            Ok(Constant::ByteString(bs))
+            Ok(Constant::ByteString(bs.into()))
         }
         TypeTag::String => {
             let bs = r.read_bytestring()?;
             let s = String::from_utf8(bs).map_err(|e| {
                 UplcError::FlatDecode(format!("String constant not valid UTF-8: {e}"))
             })?;
-            Ok(Constant::String(s))
+            Ok(Constant::String(s.into()))
         }
         TypeTag::Unit => Ok(Constant::Unit),
         TypeTag::Bool => {
@@ -1407,9 +1407,9 @@ fn encode_constant_value(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
             elements,
         } => {
             // Cons-list: each element preceded by 1-bit, terminated by 0-bit.
-            for elem in elements {
+            for elem in elements.iter() {
                 w.write_bit(true);
-                encode_constant_value(w, elem)?;
+                encode_constant_value(w, &elem)?;
             }
             w.write_bit(false);
             let _ = elem_type; // used in type tag, not value encoding
@@ -1430,9 +1430,9 @@ fn encode_constant_value(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
         }
         Constant::Array { elements, .. } => {
             // Orphan `Flat (Strict.Vector a)`: `encode = encode . Strict.toList`.
-            for elem in elements {
+            for elem in elements.iter() {
                 w.write_bit(true);
-                encode_constant_value(w, elem)?;
+                encode_constant_value(w, &elem)?;
             }
             w.write_bit(false);
         }
@@ -1441,7 +1441,7 @@ fn encode_constant_value(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
             // `Map K (Map K Quantity)`, i.e. an ascending-key list of
             // `(currency, list (token, quantity))`. `BTreeMap` iterates in
             // ascending byte order, matching strict `ByteString` `Ord`.
-            for (currency, inner) in outer {
+            for (currency, inner) in outer.iter() {
                 w.write_bit(true);
                 w.write_bytestring(currency)?;
                 for (token, qty) in inner {
@@ -1531,7 +1531,7 @@ fn decode_value_payload(r: &mut BitReader<'_>) -> FlatResult<Constant> {
         prev_currency = Some(currency.clone());
         outer.insert(currency, inner);
     }
-    Ok(Constant::Value(outer))
+    Ok(Constant::Value(outer.into()))
 }
 
 /// Read one `value` key (`Flat K`): a flat bytestring of at most
@@ -2019,7 +2019,7 @@ mod tests {
     #[test]
     fn const_int_roundtrip() {
         for n in [0i64, 1, -1, 1_000_000, -1_000_000, i64::MAX, i64::MIN] {
-            let t = Term::Const(Constant::Integer(BigInt::from(n)));
+            let t = Term::Const(Constant::Integer(n.into()));
             assert_eq!(rt_term(t.clone()), t, "int {n}");
         }
     }
@@ -2032,7 +2032,7 @@ mod tests {
             (0..255u8).collect::<Vec<_>>(),
             (0..512u32).map(|i| (i & 0xff) as u8).collect(),
         ] {
-            let t = Term::Const(Constant::ByteString(bs.clone()));
+            let t = Term::Const(Constant::ByteString(bs.clone().into()));
             assert_eq!(rt_term(t.clone()), t, "len={}", bs.len());
         }
     }
@@ -2540,12 +2540,12 @@ mod tests {
         use crate::data::Data;
         use ScriptLanguage::*;
         let term = Term::Case {
-            scrutinee: Rc::new(Term::Const(Constant::Data(Rc::new(Data::Constr(
-                num_bigint::BigInt::from(0),
+            scrutinee: Rc::new(Term::Const(Constant::Data(Rc::new(Data::constr(
+                0,
                 vec![],
             ))))),
             branches: vec![Rc::new(Term::Lam(Rc::new(Term::Const(Constant::Integer(
-                num_bigint::BigInt::from(42),
+                42.into(),
             )))))],
         };
         for lang in [PlutusV1, PlutusV2, PlutusV3] {
@@ -2662,9 +2662,9 @@ mod tests {
     fn arb_term() -> impl proptest::strategy::Strategy<Value = Term> {
         use proptest::prelude::*;
         let const_leaf = prop_oneof![
-            any::<i64>().prop_map(|n| Term::Const(Constant::Integer(BigInt::from(n)))),
+            any::<i64>().prop_map(|n| Term::Const(Constant::Integer(n.into()))),
             prop::collection::vec(any::<u8>(), 0..16)
-                .prop_map(|b| Term::Const(Constant::ByteString(b))),
+                .prop_map(|b| Term::Const(Constant::ByteString(b.into()))),
             any::<bool>().prop_map(|b| Term::Const(Constant::Bool(b))),
             Just(Term::Const(Constant::Unit)),
         ];
@@ -2773,7 +2773,7 @@ mod tests {
         let mut expected = BTreeMap::new();
         expected.insert(vec![0xaa], BTreeMap::from([(vec![0xaa], 1i128)]));
         expected.insert(vec![0xbb], BTreeMap::from([(vec![0xbb], 2i128)]));
-        assert_eq!(**arg, Term::Const(C::Value(expected)));
+        assert_eq!(**arg, Term::Const(C::Value(expected.into())));
     }
 
     /// Encode `(con value …)` from a RAW entry list, preserving whatever
@@ -2871,7 +2871,7 @@ mod tests {
     fn value_constant_accepts_canonical_boundaries() {
         assert_eq!(
             decode_raw(&raw_value_constant(&[])).unwrap(),
-            C::Value(BTreeMap::new())
+            C::Value(BTreeMap::new().into())
         );
         let entries = vec![
             entry(b"", &[(b"", i128::MIN)]),
@@ -2882,8 +2882,8 @@ mod tests {
             panic!("expected a value constant")
         };
         assert_eq!(v.len(), 3);
-        assert_eq!(v[&b"a".to_vec()][&vec![0xff; 32]], i128::MAX);
-        assert_eq!(v[&Vec::new()][&Vec::new()], i128::MIN);
+        assert_eq!(v.amount(b"a", &[0xff; 32]), i128::MAX);
+        assert_eq!(v.amount(&[], &[]), i128::MIN);
         // And our own encoder emits exactly the canonical bytes back.
         let mut w = BitWriter::new();
         encode_constant(&mut w, &C::Value(v)).unwrap();
@@ -2934,10 +2934,10 @@ mod tests {
     #[test]
     fn array_and_value_constants_are_not_language_or_pv_gated() {
         let consts = [
-            Term::Const(C::Value(BTreeMap::new())),
+            Term::Const(C::Value(BTreeMap::new().into())),
             Term::Const(C::Array {
                 elem_type: TT::Integer,
-                elements: vec![C::Integer(BigInt::from(1))].into(),
+                elements: vec![C::Integer(1.into())].into(),
             }),
         ];
         for t in &consts {

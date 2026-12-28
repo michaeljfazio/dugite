@@ -210,7 +210,7 @@ fn constant_text(c: &Constant, top: bool, out: &mut String) -> Result<(), String
                 if i > 0 {
                     out.push_str(", ");
                 }
-                constant_text(e, false, out)?;
+                constant_text(&e, false, out)?;
             }
             out.push(']');
         }
@@ -341,7 +341,6 @@ pub fn string_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use num_bigint::BigInt;
 
     fn show(term: &Term) -> String {
         let mut s = String::new();
@@ -380,17 +379,16 @@ mod tests {
 
     #[test]
     fn data_is_parenthesised_only_directly_under_con() {
-        let d = Constant::Data(Rc::new(Data::List(vec![
-            Data::I(BigInt::from(-1)),
-            Data::B(vec![0xab]),
-        ])));
+        let d = Constant::Data(Rc::new(Data::List(
+            vec![Data::I((-1).into()), Data::B(vec![0xab].into())].into(),
+        )));
         assert_eq!(
             show(&Term::Const(d)),
             "(con data (List [I -1, B #ab]))".to_string()
         );
         let list = Constant::ProtoList {
             elem_type: TypeTag::Data,
-            elements: vec![Constant::Data(Rc::new(Data::I(BigInt::from(0))))].into(),
+            elements: vec![Constant::Data(Rc::new(Data::I(0.into())))].into(),
         };
         assert_eq!(show(&Term::Const(list)), "(con (list data) [I 0])");
     }
@@ -403,7 +401,7 @@ mod tests {
                 std::rc::Rc::new(TypeTag::Unit),
                 std::rc::Rc::new(TypeTag::Bool),
             ),
-            a: dugite_uplc::term::ConstBox::new(Constant::Integer(BigInt::from(12345))),
+            a: dugite_uplc::term::ConstBox::new(Constant::Integer(12345.into())),
             b: dugite_uplc::term::ConstBox::new(Constant::ProtoPair {
                 a_type: TypeTag::Unit,
                 b_type: TypeTag::Bool,

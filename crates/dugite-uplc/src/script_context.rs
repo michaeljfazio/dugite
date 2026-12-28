@@ -319,29 +319,29 @@ pub struct ScriptContextV3 {
 
 /// Encode a 28-byte hash as a `Data::B`.
 fn data_bs28(b: &[u8; 28]) -> Data {
-    Data::B(b.to_vec())
+    Data::B(b.to_vec().into())
 }
 
 /// Encode a 32-byte hash as a `Data::B`.
 fn data_bs32(b: &[u8; 32]) -> Data {
-    Data::B(b.to_vec())
+    Data::B(b.to_vec().into())
 }
 
 /// Encode a BigInt as `Data::I`.
 fn data_i(n: BigInt) -> Data {
-    Data::I(n)
+    Data::I(n.into())
 }
 
 fn data_list(items: Vec<Data>) -> Data {
-    Data::List(items)
+    Data::List(items.into())
 }
 
 fn data_map(entries: Vec<(Data, Data)>) -> Data {
-    Data::Map(entries)
+    Data::Map(entries.into())
 }
 
 fn data_constr(tag: u64, fields: Vec<Data>) -> Data {
-    Data::Constr(BigInt::from(tag), fields)
+    Data::constr(tag, fields)
 }
 
 /// Encode a 32-byte hash as `TxId = Constr 0 [B bytes32]`.
@@ -359,8 +359,8 @@ fn data_txid(b: &[u8; 32]) -> Data {
 /// Empty bytestring = adaSymbol; empty bytestring = adaToken.
 fn data_ada_value(lovelace: BigInt) -> Data {
     data_map(vec![(
-        Data::B(Vec::new()),
-        data_map(vec![(Data::B(Vec::new()), data_i(lovelace))]),
+        Data::B(Vec::new().into()),
+        data_map(vec![(Data::B(Vec::new().into()), data_i(lovelace))]),
     )])
 }
 
@@ -417,13 +417,13 @@ impl PlutusValue {
                 .map(|(policy, assets)| {
                     let entries: Vec<(Data, Data)> = assets
                         .iter()
-                        .map(|(name, amt)| (Data::B(name.clone()), data_i(amt.clone())))
+                        .map(|(name, amt)| (Data::B(name.clone().into()), data_i(amt.clone())))
                         .collect();
                     // ADA policy ([0u8;28]) is a sentinel value in `value_to_plutus`.
                     // Emit it as the EMPTY bytestring (b"") to match the Haskell
                     // `adaSymbol = CurrencySymbol mempty` convention.
                     let key = if policy == &[0u8; 28] {
-                        Data::B(Vec::new())
+                        Data::B(Vec::new().into())
                     } else {
                         data_bs28(policy)
                     };
@@ -450,18 +450,18 @@ impl PlutusValue {
     /// [`to_data`](Self::to_data) there.
     pub fn to_mint_data_v1v2(&self) -> Data {
         let ada_entry = (
-            Data::B(Vec::new()),
-            data_map(vec![(Data::B(Vec::new()), data_i(BigInt::from(0)))]),
+            Data::B(Vec::new().into()),
+            data_map(vec![(Data::B(Vec::new().into()), data_i(BigInt::from(0)))]),
         );
         let mut entries: Vec<(Data, Data)> = Vec::with_capacity(self.policies.len() + 1);
         entries.push(ada_entry);
         for (policy, assets) in &self.policies {
             let token_entries: Vec<(Data, Data)> = assets
                 .iter()
-                .map(|(name, amt)| (Data::B(name.clone()), data_i(amt.clone())))
+                .map(|(name, amt)| (Data::B(name.clone().into()), data_i(amt.clone())))
                 .collect();
             let key = if policy == &[0u8; 28] {
-                Data::B(Vec::new())
+                Data::B(Vec::new().into())
             } else {
                 data_bs28(policy)
             };
@@ -1098,7 +1098,7 @@ mod tests {
             let Data::Constr(t, _) = &parts[1] else {
                 panic!("closure is not a Constr")
             };
-            u64::try_from(t).expect("closure tag must fit u64")
+            u64::try_from(&**t).expect("closure tag must fit u64")
         };
         (tag(&bounds[0]), tag(&bounds[1]))
     }
@@ -1313,8 +1313,11 @@ mod tests {
         );
         // ADA-only value for the resolved output
         let val_data = data_map(vec![(
-            Data::B(vec![]),
-            data_map(vec![(Data::B(vec![]), data_i(BigInt::from(2_000_000u64)))]),
+            Data::B(vec![].into()),
+            data_map(vec![(
+                Data::B(vec![].into()),
+                data_i(BigInt::from(2_000_000u64)),
+            )]),
         )]);
         let txout_data = data_constr(
             0,
@@ -1328,8 +1331,8 @@ mod tests {
         let _input_data = data_constr(0, vec![txout_ref_data, txout_data]);
 
         // Cert: TxCertUnRegStaking(PubKey([0x22;28]), None) = Constr 1 [Constr 0 [B28], Constr 1 []]
-        let cert_data = Data::Constr(
-            BigInt::from(1),
+        let cert_data = Data::constr(
+            1,
             vec![
                 data_constr(0, vec![data_bs28(&[0x22; 28])]),
                 data_constr(1, vec![]),
@@ -1343,7 +1346,10 @@ mod tests {
         // Mint: policy [0x44;28] -> token name "A" -> qty 10
         let mint_data = data_map(vec![(
             data_bs28(&[0x44; 28]),
-            data_map(vec![(Data::B(b"A".to_vec()), data_i(BigInt::from(10i64)))]),
+            data_map(vec![(
+                Data::B(b"A".to_vec().into()),
+                data_i(BigInt::from(10i64)),
+            )]),
         )]);
 
         // ValidRange: Finite(1_000_000) closed lower, PosInf open upper
@@ -1394,8 +1400,8 @@ mod tests {
             mint: PlutusValue {
                 policies: vec![([0x44; 28], vec![(b"A".to_vec(), BigInt::from(10i64))])],
             },
-            certs: vec![TxCert(Data::Constr(
-                BigInt::from(1),
+            certs: vec![TxCert(Data::constr(
+                1,
                 vec![
                     data_constr(0, vec![data_bs28(&[0x22; 28])]),
                     data_constr(1, vec![]),
@@ -1611,8 +1617,8 @@ mod tests {
     #[test]
     fn tx_cert_unreg_staking_encodes_as_constr_1_with_cred_and_maybe() {
         // TxCertUnRegStaking(PubKey([0xcc;28]), None) at V3 (PV<10 semantics = Nothing)
-        let cert_data = Data::Constr(
-            BigInt::from(1),
+        let cert_data = Data::constr(
+            1,
             vec![
                 data_constr(0, vec![data_bs28(&[0xcc; 28])]), // Credential::PubKey
                 data_constr(1, vec![]),                       // None
@@ -1705,8 +1711,8 @@ mod tests {
             outputs: vec![],
             fee: BigInt::from(170_000u64),
             mint: PlutusValue::default(),
-            certs: vec![TxCert(Data::Constr(
-                BigInt::from(1),
+            certs: vec![TxCert(Data::constr(
+                1,
                 vec![
                     data_constr(0, vec![data_bs28(&[0x22; 28])]),
                     data_constr(1, vec![]),
@@ -1892,7 +1898,7 @@ mod tests {
                 tx_id: [0u8; 32],
                 idx: 0,
             },
-            datum: Some(Data::I(BigInt::from(42))),
+            datum: Some(Data::I(42.into())),
         };
         if let Ok((tag, fields)) = si.to_data().into_constr() {
             assert_eq!(tag, BigInt::from(1));

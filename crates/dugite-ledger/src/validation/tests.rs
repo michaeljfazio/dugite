@@ -2934,7 +2934,7 @@ mod tests {
             let p = dugite_uplc::program::Program {
                 version: dugite_uplc::program::Program::version_triple(1, 0, 0),
                 term: dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Integer(
-                    num_bigint::BigInt::from(0),
+                    0.into(),
                 )),
             };
             p.to_cbor().expect("cbor-encode minimal Plutus program")

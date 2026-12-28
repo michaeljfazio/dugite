@@ -2786,13 +2786,13 @@ pub(crate) mod tests {
         let result = app(
             app(
                 Term::Builtin(builtin),
-                Term::Const(Constant::ByteString(input.to_vec())),
+                Term::Const(Constant::ByteString(input.to_vec().into())),
             ),
-            Term::Const(Constant::Integer(amount)),
+            Term::Const(Constant::Integer(amount.into())),
         );
         let equal = app(
             app(Term::Builtin(BuiltinId::EqualsByteString), result),
-            Term::Const(Constant::ByteString(expected.to_vec())),
+            Term::Const(Constant::ByteString(expected.to_vec().into())),
         );
         let choose = app(
             app(
@@ -4358,11 +4358,11 @@ pub(crate) mod tests {
     }
 
     fn bs_const(len: usize) -> dugite_uplc::term::Constant {
-        dugite_uplc::term::Constant::ByteString(vec![0x41; len])
+        dugite_uplc::term::Constant::ByteString(vec![0x41; len].into())
     }
 
     fn int_const(n: num_bigint::BigInt) -> dugite_uplc::term::Constant {
-        dugite_uplc::term::Constant::Integer(n)
+        dugite_uplc::term::Constant::Integer(n.into())
     }
 
     fn pow2_big(e: u64) -> num_bigint::BigInt {

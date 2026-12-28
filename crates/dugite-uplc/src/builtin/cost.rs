@@ -35,6 +35,7 @@ use crate::data::Data;
 use crate::machine::value::Value;
 use crate::machine::ExBudget;
 use crate::term::{BuiltinId, Constant};
+use crate::value_map::ValueMap;
 
 // ─── Sizing ──────────────────────────────────────────────────────────────────
 
@@ -57,7 +58,7 @@ pub fn size_of_constant(c: &Constant) -> i64 {
         // (maxBound dominates any budget) where a finite placeholder here
         // would let it run cheaply.
         Constant::ProtoPair { .. } => i64::MAX,
-        Constant::Data(d) => size_of_data(d),
+        Constant::Data(d) => d.totals().size,
         // BLS elements have fixed ExMemory sizes per the Haskell reference.
         Constant::Bls12_381G1Element(_) => 18,
         Constant::Bls12_381G2Element(_) => 36,
@@ -66,7 +67,7 @@ pub fn size_of_constant(c: &Constant) -> i64 {
         // (mirrors ProtoList); Value is sized by total entry count
         // (sum of inner-map sizes) per Plutus `memoryUsage Value`.
         Constant::Array { elements, .. } => elements.len() as i64,
-        Constant::Value(map) => map.values().map(|inner| inner.len() as i64).sum::<i64>(),
+        Constant::Value(map) => value_total_size(map),
     }
 }
 
@@ -83,7 +84,7 @@ pub fn size_of_value(v: &Value) -> i64 {
 }
 
 /// `memoryUsageInteger`: 1 for zero, else floor(log2(|n|) / 64) + 1.
-fn size_of_integer(n: &num_bigint::BigInt) -> i64 {
+pub(crate) fn size_of_integer(n: &num_bigint::BigInt) -> i64 {
     use num_bigint::Sign;
     if n.sign() == Sign::NoSign {
         return 1;
@@ -99,7 +100,7 @@ fn size_of_integer(n: &num_bigint::BigInt) -> i64 {
 /// `memoryUsage` for `ByteString`: `((len - 1) quot 8) + 1`.
 /// The empty string gives `((-1) quot 8) + 1 = 0 + 1 = 1`.
 /// Haskell uses truncating integer division (`quot`).
-fn size_of_bytestring(bs: &[u8]) -> i64 {
+pub(crate) fn size_of_bytestring(bs: &[u8]) -> i64 {
     let len = bs.len() as i64;
     // `.max(1)` is redundant (#844): the formula already yields exactly 1
     // for the empty-string case via Rust's truncating (toward-zero) `/`:
@@ -140,16 +141,13 @@ pub fn integer_costed_literally(n: &num_bigint::BigInt) -> i64 {
     n.magnitude().to_i64().unwrap_or(i64::MAX).abs()
 }
 
-/// Convenience alias for the nested-map type used by `Constant::Value`.
-type ValueMap = std::collections::BTreeMap<Vec<u8>, std::collections::BTreeMap<Vec<u8>, i128>>;
-
 /// `ValueTotalSize` ExMemory — count of distinct `(policy, token)` pairs.
 ///
 /// Mirrors `memoryUsage (ValueTotalSize v) = singletonRose (totalSize v)`.
 /// Used for builtins that take a `ValueTotalSize`-wrapped argument
 /// (`unionValue`, `valueContains`, `valueData`).
 pub fn value_total_size(map: &ValueMap) -> i64 {
-    map.values().map(|inner| inner.len() as i64).sum::<i64>()
+    map.total() as i64
 }
 
 /// `ValueMaxDepth` ExMemory — `logOuter + logInner`.
@@ -164,7 +162,7 @@ pub fn value_total_size(map: &ValueMap) -> i64 {
 /// (`insertCoin`, `lookupCoin`).
 pub fn value_max_depth(map: &ValueMap) -> i64 {
     let outer_size = map.len();
-    let max_inner = map.values().map(|inner| inner.len()).max().unwrap_or(0);
+    let max_inner = map.max_inner();
     let log_outer = if outer_size > 0 {
         (outer_size as u64).ilog2() as i64 + 1
     } else {
@@ -185,88 +183,7 @@ pub fn value_max_depth(map: &ValueMap) -> i64 {
 /// — unlike the standard `ExMemoryUsage Data` which adds 4 per node
 /// plus the content size.  Used by `unValueData`.
 pub fn data_node_count(d: &Data) -> i64 {
-    let mut total = 0i64;
-    let mut stack = vec![d];
-    while let Some(node) = stack.pop() {
-        total = total.saturating_add(1);
-        match node {
-            Data::Constr(_, fields) => {
-                for f in fields {
-                    stack.push(f);
-                }
-            }
-            Data::Map(entries) => {
-                for (k, v) in entries {
-                    stack.push(k);
-                    stack.push(v);
-                }
-            }
-            Data::List(elems) => {
-                for e in elems {
-                    stack.push(e);
-                }
-            }
-            Data::I(_) | Data::B(_) => {}
-        }
-    }
-    total
-}
-
-/// Recursive `Data` memory size mirroring the Haskell `sizeData`
-/// rose-tree fold (`ExMemoryUsage Data`):
-///
-/// * every node adds 4 (the `dataNodeRose` constant),
-/// * `I n` contributes an additional `memoryUsageInteger n` (= 1 for
-///   `n == 0`, else `ilog2(|n|).div(64) + 1`),
-/// * `B bs` contributes an additional `((len-1) quot 8) + 1`,
-/// * `Constr` / `Map` / `List` recurse into their children.
-fn size_of_data(d: &Data) -> i64 {
-    let mut total = 0i64;
-    let mut stack = vec![d];
-    while let Some(node) = stack.pop() {
-        total = total.saturating_add(4);
-        match node {
-            Data::Constr(_, fields) => {
-                for f in fields {
-                    stack.push(f);
-                }
-            }
-            Data::Map(entries) => {
-                for (k, v) in entries {
-                    stack.push(k);
-                    stack.push(v);
-                }
-            }
-            Data::List(elems) => {
-                for e in elems {
-                    stack.push(e);
-                }
-            }
-            Data::I(n) => {
-                total = total.saturating_add(memory_usage_integer(n));
-            }
-            Data::B(b) => {
-                total = total.saturating_add(size_of_bytestring(b));
-            }
-        }
-    }
-    total
-}
-
-/// `memoryUsageInteger` from PlutusCore.Evaluation.Machine.ExMemoryUsage:
-///   * `n == 0` → 1 (preserved special case from pre-GHC-9.2 `integerLog2`)
-///   * else → `ilog2(|n|).div(64) + 1`
-fn memory_usage_integer(n: &num_bigint::BigInt) -> i64 {
-    use num_bigint::Sign;
-    if n.sign() == Sign::NoSign {
-        return 1;
-    }
-    // bits() = ilog2(|n|) + 1; we need ilog2(|n|).div(64) + 1.
-    let bits = n.bits() as i64;
-    if bits == 0 {
-        return 1;
-    }
-    (bits - 1) / 64 + 1
+    d.totals().nodes
 }
 
 // ─── CostingFun ──────────────────────────────────────────────────────────────
@@ -756,6 +673,12 @@ impl BuiltinCosts {
         variant: SemanticsVariant,
     ) -> ExBudget {
         use BuiltinId::*;
+        // Haskell computes the sizes lazily, so a constant cost never looks at
+        // them. The size of a text is a walk, and `trace` costs a constant.
+        let pair = self.table[id as usize];
+        if let (CostingFun::Constant(_), CostingFun::Constant(_)) = (pair.cpu, pair.mem) {
+            return pair.eval(0, 0, 0);
+        }
         // Retrieve argument sizes using the correct costing wrapper for
         // each position. Most builtins use the default `size_of_value`
         // sizing; a few need special wrappers.
@@ -1627,8 +1550,8 @@ mod tests {
         let pair = Constant::ProtoPair {
             a_type: crate::term::TypeTag::Integer,
             b_type: crate::term::TypeTag::Integer,
-            a: crate::term::ConstBox::new(Constant::Integer(BigInt::from(1))),
-            b: crate::term::ConstBox::new(Constant::Integer(BigInt::from(2))),
+            a: crate::term::ConstBox::new(Constant::Integer(1.into())),
+            b: crate::term::ConstBox::new(Constant::Integer(2.into())),
         };
         assert_eq!(size_of_constant(&pair), i64::MAX);
     }
@@ -2076,19 +1999,19 @@ mod tests {
 
     #[test]
     fn memory_usage_integer_zero_and_small() {
-        assert_eq!(memory_usage_integer(&BigInt::from(0)), 1);
-        assert_eq!(memory_usage_integer(&BigInt::from(1)), 1);
-        assert_eq!(memory_usage_integer(&BigInt::from(-1)), 1);
+        assert_eq!(size_of_integer(&BigInt::from(0)), 1);
+        assert_eq!(size_of_integer(&BigInt::from(1)), 1);
+        assert_eq!(size_of_integer(&BigInt::from(-1)), 1);
     }
 
     #[test]
     fn memory_usage_integer_word_boundaries() {
         // 2^63 - 1 fits in 1 word (bits=63).
         let n = BigInt::from(i64::MAX);
-        assert_eq!(memory_usage_integer(&n), 1);
+        assert_eq!(size_of_integer(&n), 1);
         // 2^64 needs 2 words.
         let n2 = BigInt::from(u64::MAX) + BigInt::from(1);
-        assert_eq!(memory_usage_integer(&n2), 2);
+        assert_eq!(size_of_integer(&n2), 2);
     }
 
     // ─── #819 PV-matrix: Text arg sizing (char-count vs byte-length/4) ────
@@ -2103,8 +2026,8 @@ mod tests {
     /// branch, hence this dedicated matrix test.
     #[test]
     fn text_builtins_arg_sizing_is_pv_gated() {
-        let ascii = Value::Const(Constant::String("aaa".to_string()));
-        let multibyte = Value::Const(Constant::String("日本語".to_string()));
+        let ascii = Value::Const(Constant::String("aaa".to_string().into()));
+        let multibyte = Value::Const(Constant::String("日本語".to_string().into()));
 
         // Sanity on the two measures themselves.
         assert_eq!(size_of_string_by_char_count("aaa"), 3);

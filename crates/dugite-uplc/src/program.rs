@@ -185,7 +185,7 @@ mod tests {
     fn round_trips_through_flat_with_const_integer_body() {
         let p = Program {
             version: v(1, 0, 0),
-            term: Term::Const(Constant::Integer(num_bigint::BigInt::from(42))),
+            term: Term::Const(Constant::Integer(42.into())),
         };
         let flat = p.to_flat().unwrap();
         let back = Program::from_flat(&flat).unwrap();
@@ -198,7 +198,7 @@ mod tests {
             version: v(1, 1, 0),
             term: Term::App(
                 Rc::new(Term::Lam(Rc::new(Term::Var(0)))),
-                Rc::new(Term::Const(Constant::Integer(num_bigint::BigInt::from(7)))),
+                Rc::new(Term::Const(Constant::Integer(7.into()))),
             ),
         };
         let flat = p.to_flat().unwrap();
@@ -210,7 +210,7 @@ mod tests {
     fn round_trips_through_cbor_wrapped_form() {
         let p = Program {
             version: v(1, 1, 0),
-            term: Term::Const(Constant::Integer(num_bigint::BigInt::from(123))),
+            term: Term::Const(Constant::Integer(123.into())),
         };
         let cbor = p.to_cbor().unwrap();
         // CBOR-bytes wrapper: first byte's major type must be 2 (binary string).

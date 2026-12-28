@@ -536,7 +536,7 @@ mod tests {
         // deposit field = None (pre-Conway StakeDeregistration has no deposit) = Constr 1 []
         assert_eq!(
             fields[1],
-            crate::data::Data::Constr(BigInt::from(1), vec![]),
+            crate::data::Data::constr(1, vec![]),
             "pre-Conway StakeDeregistration deposit must be None (Constr 1 [])"
         );
     }
@@ -583,8 +583,8 @@ mod tests {
             .collect();
         let tx = build_tx(body, ws);
 
-        let just = Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(2_000_000))]);
-        let nothing = Data::Constr(BigInt::from(1), vec![]);
+        let just = Data::constr(0, vec![Data::I(2_000_000.into())]);
+        let nothing = Data::constr(1, vec![]);
         // The Maybe field (index 1) of a `TxCertRegStaking` / `TxCertUnRegStaking`.
         let maybe_of = |c: &TxCert| match &c.0 {
             Data::Constr(_, f) => f[1].clone(),
@@ -839,13 +839,13 @@ mod tests {
         // Spending redeemer data = PlutusData::Integer(7)
         assert_eq!(
             info.redeemers[0].1,
-            crate::data::Data::I(BigInt::from(7i64)),
+            crate::data::Data::I(7i64.into()),
             "Spending redeemer data must be I(7)"
         );
         // Minting redeemer data = PlutusData::Integer(42)
         assert_eq!(
             info.redeemers[1].1,
-            crate::data::Data::I(BigInt::from(42i64)),
+            crate::data::Data::I(42i64.into()),
             "Minting redeemer data must be I(42)"
         );
 
@@ -949,7 +949,7 @@ mod tests {
         // The redeemer Data value
         assert_eq!(
             info.redeemers[0].1,
-            Data::I(BigInt::from(99i64)),
+            Data::I(99i64.into()),
             "Voting redeemer data must be I(99)"
         );
     }

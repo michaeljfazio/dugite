@@ -55,7 +55,7 @@ fn assert_cross(input: &Data) {
 
 #[test]
 fn integer_zero() {
-    assert_cross(&Data::I(BigInt::from(0)));
+    assert_cross(&Data::I(0.into()));
 }
 
 #[test]
@@ -72,14 +72,14 @@ fn integer_small_positives() {
         1_000_000,
         i64::MAX,
     ] {
-        assert_cross(&Data::I(BigInt::from(n)));
+        assert_cross(&Data::I(n.into()));
     }
 }
 
 #[test]
 fn integer_small_negatives() {
     for n in [-1i64, -23, -24, -100, -256, -1_000_000, i64::MIN] {
-        assert_cross(&Data::I(BigInt::from(n)));
+        assert_cross(&Data::I(n.into()));
     }
 }
 
@@ -87,7 +87,7 @@ fn integer_small_negatives() {
 fn integer_positive_bignum() {
     // 2^65 — requires the positive bignum tag.
     let pos: BigInt = BigInt::from(1u64) << 65;
-    assert_cross(&Data::I(pos));
+    assert_cross(&Data::I(pos.into()));
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn integer_negative_bignum() {
     // -(2^65) — requires the negative bignum tag.
     let pos: BigInt = BigInt::from(1u64) << 65;
     let neg: BigInt = -pos;
-    assert_cross(&Data::I(neg));
+    assert_cross(&Data::I(neg.into()));
 }
 
 // ---------------------------------------------------------------------------
@@ -104,12 +104,12 @@ fn integer_negative_bignum() {
 
 #[test]
 fn bytestring_empty() {
-    assert_cross(&Data::B(vec![]));
+    assert_cross(&Data::B(vec![].into()));
 }
 
 #[test]
 fn bytestring_short() {
-    assert_cross(&Data::B(vec![0xde, 0xad, 0xbe, 0xef]));
+    assert_cross(&Data::B(vec![0xde, 0xad, 0xbe, 0xef].into()));
 }
 
 #[test]
@@ -139,40 +139,31 @@ fn bytestring_three_chunks() {
 #[test]
 fn constr_small_tags() {
     for tag in [0u64, 1, 6] {
-        assert_cross(&Data::Constr(BigInt::from(tag), vec![]));
-        assert_cross(&Data::Constr(
-            BigInt::from(tag),
-            vec![Data::I(BigInt::from(42))],
-        ));
+        assert_cross(&Data::constr(tag, vec![]));
+        assert_cross(&Data::constr(tag, vec![Data::I(42.into())]));
     }
 }
 
 #[test]
 fn constr_medium_tags() {
     for tag in [7u64, 50, 127] {
-        assert_cross(&Data::Constr(BigInt::from(tag), vec![]));
-        assert_cross(&Data::Constr(
-            BigInt::from(tag),
-            vec![Data::I(BigInt::from(42))],
-        ));
+        assert_cross(&Data::constr(tag, vec![]));
+        assert_cross(&Data::constr(tag, vec![Data::I(42.into())]));
     }
 }
 
 #[test]
 fn constr_large_tags() {
     for tag in [128u64, 1000, u32::MAX as u64, u64::MAX] {
-        assert_cross(&Data::Constr(BigInt::from(tag), vec![]));
-        assert_cross(&Data::Constr(
-            BigInt::from(tag),
-            vec![Data::I(BigInt::from(1))],
-        ));
+        assert_cross(&Data::constr(tag, vec![]));
+        assert_cross(&Data::constr(tag, vec![Data::I(1.into())]));
     }
 }
 
 #[test]
 fn constr_many_fields() {
-    let fields: Vec<Data> = (0..10).map(|i| Data::I(BigInt::from(i))).collect();
-    assert_cross(&Data::Constr(BigInt::from(0), fields));
+    let fields: Vec<Data> = (0..10).map(|i| Data::I(i.into())).collect();
+    assert_cross(&Data::constr(0, fields));
 }
 
 // ---------------------------------------------------------------------------
@@ -181,27 +172,26 @@ fn constr_many_fields() {
 
 #[test]
 fn list_empty() {
-    assert_cross(&Data::List(vec![]));
+    assert_cross(&Data::List(vec![].into()));
 }
 
 #[test]
 fn list_short() {
-    assert_cross(&Data::List(vec![
-        Data::I(BigInt::from(1)),
-        Data::I(BigInt::from(2)),
-    ]));
+    assert_cross(&Data::List(
+        vec![Data::I(1.into()), Data::I(2.into())].into(),
+    ));
 }
 
 #[test]
 fn list_at_chunk_boundary() {
-    let items: Vec<Data> = (0..64).map(|i| Data::I(BigInt::from(i))).collect();
-    assert_cross(&Data::List(items));
+    let items: Vec<Data> = (0..64).map(|i| Data::I(i.into())).collect();
+    assert_cross(&Data::List(items.into()));
 }
 
 #[test]
 fn list_indefinite_length() {
-    let items: Vec<Data> = (0..100).map(|i| Data::I(BigInt::from(i))).collect();
-    assert_cross(&Data::List(items));
+    let items: Vec<Data> = (0..100).map(|i| Data::I(i.into())).collect();
+    assert_cross(&Data::List(items.into()));
 }
 
 // ---------------------------------------------------------------------------
@@ -210,15 +200,18 @@ fn list_indefinite_length() {
 
 #[test]
 fn map_empty() {
-    assert_cross(&Data::Map(vec![]));
+    assert_cross(&Data::Map(vec![].into()));
 }
 
 #[test]
 fn map_short() {
-    assert_cross(&Data::Map(vec![
-        (Data::B(vec![0x01]), Data::I(BigInt::from(10))),
-        (Data::B(vec![0x02]), Data::I(BigInt::from(20))),
-    ]));
+    assert_cross(&Data::Map(
+        vec![
+            (Data::B(vec![0x01].into()), Data::I(10.into())),
+            (Data::B(vec![0x02].into()), Data::I(20.into())),
+        ]
+        .into(),
+    ));
 }
 
 // Note: pragma's decoder may treat duplicates differently; we only assert
@@ -230,28 +223,34 @@ fn map_short() {
 
 #[test]
 fn nested_constr_inside_list() {
-    assert_cross(&Data::List(vec![
-        Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(1))]),
-        Data::Constr(BigInt::from(1), vec![Data::I(BigInt::from(2))]),
-    ]));
+    assert_cross(&Data::List(
+        vec![
+            Data::constr(0, vec![Data::I(1.into())]),
+            Data::constr(1, vec![Data::I(2.into())]),
+        ]
+        .into(),
+    ));
 }
 
 #[test]
 fn nested_map_inside_constr() {
-    assert_cross(&Data::Constr(
-        BigInt::from(3),
-        vec![Data::Map(vec![(
-            Data::B(b"k".to_vec()),
-            Data::List(vec![Data::I(BigInt::from(7))]),
-        )])],
+    assert_cross(&Data::constr(
+        3,
+        vec![Data::Map(
+            vec![(
+                Data::B(b"k".to_vec().into()),
+                Data::List(vec![Data::I(7.into())].into()),
+            )]
+            .into(),
+        )],
     ));
 }
 
 #[test]
 fn deeply_nested() {
-    let mut inner = Data::I(BigInt::from(99));
+    let mut inner = Data::I(99.into());
     for i in 0..20 {
-        inner = Data::Constr(BigInt::from(i % 7), vec![inner]);
+        inner = Data::constr(i % 7, vec![inner]);
     }
     assert_cross(&inner);
 }

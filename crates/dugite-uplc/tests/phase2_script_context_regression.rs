@@ -99,7 +99,7 @@ fn ada_value_policy_key_is_empty_bytestring() {
     let (key, _) = &entries[0];
     assert_eq!(
         key,
-        &Data::B(Vec::new()),
+        &Data::B(Vec::new().into()),
         "Ada policy key must be b\"\" (empty bytes), not 28 zero bytes; \
          got {key:?}"
     );
@@ -118,7 +118,7 @@ fn ada_value_policy_key_is_not_28_zero_bytes() {
     let (key, _) = &entries[0];
     assert_ne!(
         key,
-        &Data::B(vec![0u8; 28]),
+        &Data::B(vec![0u8; 28].into()),
         "Ada policy key must NOT be 28 zero bytes"
     );
 }
@@ -158,12 +158,12 @@ fn posix_time_range_always_valid_has_correct_structure() {
     );
     assert_eq!(
         lb_fields[0],
-        Data::Constr(BigInt::from(0), vec![]),
+        Data::constr(0, vec![]),
         "LowerBound(None) extended must be NegInf = Constr 0 []"
     );
     assert_eq!(
         lb_fields[1],
-        Data::Constr(BigInt::from(1), vec![]),
+        Data::constr(1, vec![]),
         "LowerBound closed must be True = Constr 1 []"
     );
 
@@ -179,12 +179,12 @@ fn posix_time_range_always_valid_has_correct_structure() {
     );
     assert_eq!(
         ub_fields[0],
-        Data::Constr(BigInt::from(2), vec![]),
+        Data::constr(2, vec![]),
         "UpperBound(None) extended must be PosInf = Constr 2 []"
     );
     assert_eq!(
         ub_fields[1],
-        Data::Constr(BigInt::from(1), vec![]),
+        Data::constr(1, vec![]),
         "UpperBound PosInf closed must be True = Constr 1 []"
     );
 }
@@ -214,12 +214,12 @@ fn posix_time_range_finite_bounds_have_correct_structure() {
     assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
     assert_eq!(
         lb[0],
-        Data::Constr(BigInt::from(1), vec![Data::I(BigInt::from(vs_ms))]),
+        Data::constr(1, vec![Data::I(vs_ms.into())]),
         "lower extended must be Finite vs_ms = Constr 1 [I(vs_ms)]"
     );
     assert_eq!(
         lb[1],
-        Data::Constr(BigInt::from(1), vec![]),
+        Data::constr(1, vec![]),
         "lower closed must be True = Constr 1 []"
     );
 
@@ -230,12 +230,12 @@ fn posix_time_range_finite_bounds_have_correct_structure() {
     assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
     assert_eq!(
         ub[0],
-        Data::Constr(BigInt::from(1), vec![Data::I(BigInt::from(ttl_ms))]),
+        Data::constr(1, vec![Data::I(ttl_ms.into())]),
         "upper extended must be Finite ttl_ms = Constr 1 [I(ttl_ms)]"
     );
     assert_eq!(
         ub[1],
-        Data::Constr(BigInt::from(0), vec![]),
+        Data::constr(0, vec![]),
         "upper closed must be False = Constr 0 [] (half-open upper)"
     );
 }
@@ -266,13 +266,13 @@ fn posix_time_range_ttl_only_upper_closure_is_era_gated() {
     // Pre-Conway (Alonzo/Babbage): `PV1.to` → UpperBound (Finite t) True.
     assert_eq!(
         upper_closure(false),
-        Data::Constr(BigInt::from(1), vec![]),
+        Data::constr(1, vec![]),
         "pre-Conway ttl-only upper closure must be True (inclusive, PV1.to)"
     );
     // Conway+: `strictUpperBound` → UpperBound (Finite t) False.
     assert_eq!(
         upper_closure(true),
-        Data::Constr(BigInt::from(0), vec![]),
+        Data::constr(0, vec![]),
         "Conway+ ttl-only upper closure must be False (exclusive, strictUpperBound)"
     );
 }
@@ -317,7 +317,7 @@ fn flat_round_trips_data_constant() {
     use dugite_uplc::term::{Constant, Term};
     use dugite_uplc::Program;
 
-    let data_val = Data::I(BigInt::from(42i64));
+    let data_val = Data::I(42i64.into());
     let program = Program {
         version: ver(1, 0, 0),
         term: Term::Lam(Rc::new(Term::Const(Constant::Data(
@@ -345,9 +345,9 @@ fn flat_round_trips_list_integer_constant() {
     use dugite_uplc::Program;
 
     let elements = vec![
-        Constant::Integer(BigInt::from(1i64)),
-        Constant::Integer(BigInt::from(2i64)),
-        Constant::Integer(BigInt::from(3i64)),
+        Constant::Integer(1i64.into()),
+        Constant::Integer(2i64.into()),
+        Constant::Integer(3i64.into()),
     ];
     let program = Program {
         version: ver(1, 0, 0),
@@ -385,8 +385,10 @@ fn flat_round_trips_pair_constant() {
         term: Term::Const(Constant::ProtoPair {
             a_type: TypeTag::Integer,
             b_type: TypeTag::ByteString,
-            a: dugite_uplc::term::ConstBox::new(Constant::Integer(BigInt::from(99i64))),
-            b: dugite_uplc::term::ConstBox::new(Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef])),
+            a: dugite_uplc::term::ConstBox::new(Constant::Integer(99i64.into())),
+            b: dugite_uplc::term::ConstBox::new(Constant::ByteString(
+                vec![0xde, 0xad, 0xbe, 0xef].into(),
+            )),
         }),
     };
 
@@ -396,8 +398,11 @@ fn flat_round_trips_pair_constant() {
     let Term::Const(Constant::ProtoPair { a, b, .. }) = &decoded.term else {
         panic!("expected Const(ProtoPair)");
     };
-    assert_eq!(**a, Constant::Integer(BigInt::from(99i64)));
-    assert_eq!(**b, Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef]));
+    assert_eq!(**a, Constant::Integer(99i64.into()));
+    assert_eq!(
+        **b,
+        Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef].into())
+    );
 }
 
 /// A program containing a `List(Data)` constant must round-trip.
@@ -408,9 +413,9 @@ fn flat_round_trips_list_data_constant() {
     use dugite_uplc::Program;
 
     let items = vec![
-        Constant::Data(Data::I(BigInt::from(1i64)).into()),
-        Constant::Data(Data::B(vec![0xaa, 0xbb]).into()),
-        Constant::Data(Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(3i64))]).into()),
+        Constant::Data(Data::I(1i64.into()).into()),
+        Constant::Data(Data::B(vec![0xaa, 0xbb].into()).into()),
+        Constant::Data(Data::constr(0, vec![Data::I(3i64.into())]).into()),
     ];
     let program = Program {
         version: ver(1, 0, 0),
@@ -614,7 +619,7 @@ fn txinfo_v1_empty_wdrl_is_empty_list() {
     assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
     assert_eq!(
         fields[5],
-        Data::List(vec![]),
+        Data::List(vec![].into()),
         "V1 empty wdrl must be empty List (not Map); got {:?}",
         fields[5]
     );
@@ -631,7 +636,7 @@ fn txinfo_v2_empty_wdrl_is_empty_map() {
     assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
     assert_eq!(
         fields[6],
-        Data::Map(vec![]),
+        Data::Map(vec![].into()),
         "V2 empty wdrl must be empty Map; got {:?}",
         fields[6]
     );
@@ -652,7 +657,7 @@ fn flat_round_trips_large_integer_constant() {
     let large: BigInt = BigInt::from(i64::MAX) + 1i64;
     let program = Program {
         version: ver(1, 0, 0),
-        term: Term::Const(Constant::Integer(large.clone())),
+        term: Term::Const(Constant::Integer(large.clone().into())),
     };
     let flat = program.to_flat().expect("encode large integer");
     let decoded = Program::from_flat(&flat).expect("decode large integer");
@@ -671,7 +676,7 @@ fn flat_round_trips_negative_integer_constant() {
     for &n in &[-1i64, i64::MIN, -123456789i64] {
         let program = Program {
             version: ver(1, 0, 0),
-            term: Term::Const(Constant::Integer(BigInt::from(n))),
+            term: Term::Const(Constant::Integer(n.into())),
         };
         let flat = program.to_flat().expect("encode negative int");
         let decoded = Program::from_flat(&flat).expect("decode negative int");
@@ -881,7 +886,7 @@ fn txinfo_v1_fee_is_ada_value_map() {
     let (policy_key, inner_map) = &outer_entries[0];
     assert_eq!(
         policy_key,
-        &Data::B(Vec::new()),
+        &Data::B(Vec::new().into()),
         "ADA policy key must be b\"\" (empty bytes)"
     );
     let Data::Map(ref token_entries) = inner_map else {
@@ -891,12 +896,12 @@ fn txinfo_v1_fee_is_ada_value_map() {
     let (token_key, amt) = &token_entries[0];
     assert_eq!(
         token_key,
-        &Data::B(Vec::new()),
+        &Data::B(Vec::new().into()),
         "ADA token name must be b\"\" (empty bytes)"
     );
     assert_eq!(
         amt,
-        &Data::I(BigInt::from(lovelace)),
+        &Data::I(lovelace.into()),
         "fee amount must be I(lovelace)"
     );
 }
@@ -929,7 +934,7 @@ fn txinfo_v2_fee_is_ada_value_map() {
 #[test]
 fn txinfo_v1_data_is_list_of_constr_pairs() {
     let datum_hash = [0xdd; 32];
-    let datum_value = Data::I(BigInt::from(99u64));
+    let datum_value = Data::I(99u64.into());
     let mut info = minimal_txinfo_v1();
     info.data = vec![(datum_hash, datum_value.clone())];
     let d = info.to_data(false);
@@ -973,7 +978,7 @@ fn txinfo_v1_data_is_list_of_constr_pairs() {
 #[test]
 fn txinfo_v2_data_is_map() {
     let datum_hash = [0xee; 32];
-    let datum_value = Data::B(vec![0x01, 0x02]);
+    let datum_value = Data::B(vec![0x01, 0x02].into());
     let mut info = minimal_txinfo_v2();
     info.data = vec![(datum_hash, datum_value)];
     let d = info.to_data(false);
@@ -1120,7 +1125,7 @@ fn txout_v1_no_datum_is_nothing() {
     assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
     assert_eq!(
         fields[2],
-        Data::Constr(BigInt::from(1), vec![]),
+        Data::constr(1, vec![]),
         "V1 no-datum must be Nothing = Constr 1 []; got {:?}",
         fields[2]
     );

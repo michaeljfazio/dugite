@@ -50,7 +50,7 @@ pub fn force_builtin(
     forces: u8,
     args: Args,
     tracker: Option<&mut BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<crate::shared::Text>>,
     variant: SemanticsVariant,
 ) -> Result<ForceOutcome, UplcError> {
     let (required_forces, required_arity) = arity_of(id);
@@ -96,7 +96,7 @@ pub fn apply_builtin(
     mut args: Args,
     arg: Value,
     tracker: Option<&mut BudgetTracker>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<crate::shared::Text>>,
     variant: SemanticsVariant,
 ) -> Result<Value, UplcError> {
     let (required_forces, required_arity) = arity_of(id);
@@ -206,7 +206,7 @@ mod tests {
     use num_bigint::BigInt;
 
     fn int_val(n: i64) -> Value {
-        Value::Const(Constant::Integer(BigInt::from(n)))
+        Value::Const(Constant::Integer(n.into()))
     }
 
     #[test]
@@ -306,7 +306,7 @@ mod tests {
     }
 
     fn bs_val(len: usize) -> Value {
-        Value::Const(Constant::ByteString(vec![0u8; len]))
+        Value::Const(Constant::ByteString(vec![0u8; len].into()))
     }
 
     /// Saturate `id` with `args` against a fresh tracker; return the result
@@ -390,7 +390,7 @@ mod tests {
                 "{v:?}: no mem charged on an unlift failure"
             );
         }
-        let huge = Value::Const(Constant::Integer(BigInt::from(1) << 262_143u64));
+        let huge = Value::Const(Constant::Integer((BigInt::from(1) << 262_143u64).into()));
         for v in [D, E] {
             let (bad, cost) = saturate(BuiltinId::AddInteger, vec![huge.clone(), int_val(0)], v);
             assert!(bad.is_err(), "{v:?}");

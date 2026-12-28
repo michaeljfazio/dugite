@@ -54,6 +54,9 @@ blst = "0.3"
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 
+# Persistent maps for the `value` constant: an insertion shares the rest.
+imbl = { workspace = true }
+
 # CBOR for the outer Program envelope and the `Data` type. We use minicbor
 # (not pallas-codec) to keep dugite-uplc free of the pallas dependency chain.
 minicbor = { workspace = true }
