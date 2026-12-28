@@ -30,6 +30,8 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::ByronRuleViolation { .. }
         | LedgerError::ByronPbftInvalidSlot { .. }
         | LedgerError::ByronPbftExceededSignThreshold { .. } => true,
+        // Only an upgrade of the node changes this one, and peers have the block.
+        LedgerError::UnsupportedCertificate { .. } => true,
         // The ledger was on another block, the stored copy is not the block its hash
         // names, or this node's own state is at fault.
         LedgerError::BlockDoesNotConnect { .. }
