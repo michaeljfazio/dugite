@@ -3396,6 +3396,13 @@ pub fn validate_transaction_with_context(
     let original = PreBatchState {
         registered_pools: registered::view(&pre_batch.registered_pools),
         reward_accounts: pre_batch.reward_accounts.as_ref(),
+        pools: pre_batch
+            .registered_vrf_keys
+            .as_ref()
+            .map(|registry| dijkstra::RegisteredPools {
+                current: &registry.pools,
+                future: &registry.future_pools,
+            }),
     };
     let context: &ValidationContext = post_sub.as_ref().unwrap_or(&pre_batch);
     let pools_result = validate_transaction_with_pools_impl(
@@ -4518,6 +4525,7 @@ pub fn validate_transaction_with_pools(
 pub(crate) struct PreBatchState<'a> {
     pub registered_pools: Option<&'a dyn Contains<Hash28>>,
     pub reward_accounts: Option<&'a ImblMap<Hash32, Lovelace>>,
+    pub pools: Option<dijkstra::RegisteredPools<'a>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4570,6 +4578,7 @@ fn validate_transaction_with_pools_impl(
         current_epoch,
         node_network,
         stake_key_deposits,
+        pre_batch.and_then(|p| p.pools),
         &mut errors,
     );
 

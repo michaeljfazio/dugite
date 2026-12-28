@@ -137,7 +137,8 @@ fn to_hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn cert_required_witnesses(cert: &Certificate) -> Vec<Hash28> {
+/// `owners`: whether the owners of a registered pool have to sign as well as its operator.
+fn cert_required_witnesses(cert: &Certificate, owners: bool) -> Vec<Hash28> {
     // Helper: extract the key hash from a credential, returning None for scripts.
     let key_hash = |c: &Credential| -> Option<Hash28> {
         match c {
@@ -172,7 +173,7 @@ fn cert_required_witnesses(cert: &Certificate) -> Vec<Hash28> {
         // needed set is a `Set`).
         Certificate::PoolRegistration(params) => {
             let mut needed = vec![params.operator];
-            for owner in &params.pool_owners {
+            for owner in params.pool_owners.iter().filter(|_| owners) {
                 if !needed.contains(owner) {
                     needed.push(*owner);
                 }
@@ -1755,6 +1756,7 @@ pub(super) fn run_phase1_rules(
     current_epoch: Option<u64>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
+    pools: Option<super::dijkstra::RegisteredPools<'_>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -3169,7 +3171,14 @@ pub(super) fn run_phase1_rules(
         // Mirrors Haskell's conwayWitsVKeyNeeded which unions certificate witness
         // requirements with input/withdrawal witness requirements.
         for cert in &body.certificates {
-            for required_keyhash in cert_required_witnesses(cert) {
+            let owners = tx.era < Era::Dijkstra
+                || match cert {
+                    Certificate::PoolRegistration(new) => {
+                        super::dijkstra::owners_must_sign(tx.is_valid, new, pools)
+                    }
+                    _ => true,
+                };
+            for required_keyhash in cert_required_witnesses(cert, owners) {
                 if !vkey_witness_hashes.contains(&required_keyhash) {
                     errors.push(ValidationError::MissingCertificateWitness(
                         required_keyhash.to_hex(),
