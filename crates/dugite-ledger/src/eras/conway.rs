@@ -287,64 +287,7 @@ impl EraRules for ConwayRules {
         gov: &mut GovSubState,
         epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // Step 1: validateTreasuryValue.
-        //
-        // Per Haskell `Cardano.Ledger.Conway.Rules.Ledger.validateTreasuryValue`
-        // (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs:364), the
-        // tx body's optional `currentTreasuryValue` (CBOR key 21) is compared
-        // against the actual `ChainAccountState.casTreasury` via
-        // `failureUnless`, producing the `ConwayTreasuryValueMismatch`
-        // predicate failure on mismatch.
-        //
-        // Critically, this failure is gated by the STS `ValidationPolicy`:
-        //   - `ValidateAll`  (live `tickThenApply`)   — check fires, block rejected on mismatch.
-        //   - `ValidateNone` (replay `tickThenReapply`/`reapplySTS`)
-        //                                              — check is SKIPPED entirely.
-        //
-        // The consensus layer uses `reapplySTS` (ValidateNone) for any block
-        // that is already in the ImmutableDB: ChainDB replay, Mithril import,
-        // rollback replay, self-forged blocks. Those blocks are trusted by
-        // construction — they were validated when first received. dugite's
-        // equivalent is `BlockValidationMode::ApplyOnly`.
-        //
-        // Issue #678: previously this check ran unconditionally, which broke
-        // from-genesis preview replay at slot 76172461 (a TreasuryDonation tx
-        // declaring `currentTreasuryValue = 5216453806026839`). Even with a
-        // hypothetical per-epoch accounting drift in dugite, Haskell would
-        // not reject the replay. The check is now correctly gated on
-        // `ValidateAll`; in `ApplyOnly` mode we WARN so any underlying drift
-        // is still surfaced for follow-up investigation without halting sync.
-        if let Some(declared_treasury) = tx.body.treasury_value {
-            if declared_treasury != epochs.treasury {
-                match mode {
-                    BlockValidationMode::ValidateAll => {
-                        return Err(LedgerError::BlockTxValidationFailed {
-                            slot: ctx.current_slot,
-                            tx_hash: tx.hash.to_hex(),
-                            errors: format!(
-                                "MismatchedTreasuryValue: declared {} != actual {}",
-                                declared_treasury.0, epochs.treasury.0
-                            ),
-                        });
-                    }
-                    BlockValidationMode::ApplyOnly => {
-                        let declared = declared_treasury.0 as i128;
-                        let actual = epochs.treasury.0 as i128;
-                        warn!(
-                            tx_hash = %tx.hash.to_hex(),
-                            slot = ctx.current_slot,
-                            declared = declared_treasury.0,
-                            actual = epochs.treasury.0,
-                            delta_lovelace = actual - declared,
-                            "TreasuryValueMismatch in ApplyOnly mode (issue #678) — \
-                             Haskell skips this check under ValidateNone, so replay \
-                             continues. A non-zero delta indicates a real per-epoch \
-                             treasury accounting divergence to investigate."
-                        );
-                    }
-                }
-            }
-        }
+        check_treasury_value(tx, mode, ctx, epochs)?;
 
         // Step 2: validateRefScriptSize (stub).
         // Reference script size validation is performed during Phase-1 validation,
@@ -412,56 +355,10 @@ impl EraRules for ConwayRules {
             }
         }
 
-        // Step 5: Update DRep activity for voting DReps in this transaction.
-        update_drep_expiries_for_tx(tx, ctx.current_epoch, gov, epochs);
-
-        // Step 5b: updateDormantDRepExpiry — a tx carrying governance proposals
-        // "refunds" accumulated dormant epochs to every DRep and resets the
-        // dormant counter (Haskell `Cardano.Ledger.Conway.Rules.Certs`).
-        update_dormant_drep_expiry_for_tx(tx, ctx.current_epoch, gov);
-
         // Step 6: Drain withdrawal accounts.
         common::drain_withdrawal_accounts(tx, certs);
 
-        // Step 7: Process certificates (Shelley + Conway governance certs).
-        //
-        // Haskell processes certs in a single ordered pass per tx. Dugite
-        // previously split this into two passes (Shelley then Conway) which
-        // broke tx cert sequences that interleave the two cert families, for
-        // example `[ConwayStakeDeregistration, ConwayStakeRegistration,
-        // StakeDelegation]`: the Shelley pass inserted the delegation first,
-        // then the Conway pass's DEREG wiped it. Now we walk certs in order
-        // and dispatch each one to both handlers (non-matching cert variants
-        // are no-ops), preserving Haskell's sequential semantics.
-        for (cert_index, cert) in tx.body.certificates.iter().enumerate() {
-            if let (Era::Dijkstra, Certificate::PoolRegistration(pool)) = (ctx.era, cert) {
-                super::dijkstra_pool::apply_registration(pool, ctx.current_epoch, certs, epochs);
-                continue;
-            }
-            common::apply_shelley_cert(
-                cert,
-                cert_index,
-                ctx.current_slot,
-                ctx.tx_index,
-                certs,
-                epochs,
-                gov,
-            );
-            apply_conway_cert(cert, ctx.current_epoch, certs, gov, epochs);
-        }
-
-        // Step 8: Apply GOV rule (votes + proposals).
-        process_governance_votes_and_proposals(tx, ctx, gov, epochs)?;
-
-        // Step 9: Apply UTxO changes and accumulate donation.
-        let diff = common::apply_utxo_changes(tx, utxo, certs, epochs);
-
-        // Conway-specific: accumulate treasury donations from this transaction.
-        if let Some(donation) = tx.body.donation {
-            utxo.pending_donations += donation;
-        }
-
-        Ok(diff)
+        apply_after_withdrawals(tx, ctx, utxo, certs, gov, epochs)
     }
 
     /// Apply an invalid Conway transaction (IsValid=false, collateral consumption).
@@ -1587,6 +1484,135 @@ pub(crate) fn apply_conway_cert(
         // apply_shelley_cert or not relevant.
         _ => {}
     }
+}
+
+/// Step 1 of LEDGER, `validateTreasuryValue`: the treasury the transaction names is the ledger's.
+pub(super) fn check_treasury_value(
+    tx: &Transaction,
+    mode: BlockValidationMode,
+    ctx: &RuleContext,
+    epochs: &EpochSubState,
+) -> Result<(), LedgerError> {
+    // Step 1: validateTreasuryValue.
+    //
+    // Per Haskell `Cardano.Ledger.Conway.Rules.Ledger.validateTreasuryValue`
+    // (eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs:364), the
+    // tx body's optional `currentTreasuryValue` (CBOR key 21) is compared
+    // against the actual `ChainAccountState.casTreasury` via
+    // `failureUnless`, producing the `ConwayTreasuryValueMismatch`
+    // predicate failure on mismatch.
+    //
+    // Critically, this failure is gated by the STS `ValidationPolicy`:
+    //   - `ValidateAll`  (live `tickThenApply`)   — check fires, block rejected on mismatch.
+    //   - `ValidateNone` (replay `tickThenReapply`/`reapplySTS`)
+    //                                              — check is SKIPPED entirely.
+    //
+    // The consensus layer uses `reapplySTS` (ValidateNone) for any block
+    // that is already in the ImmutableDB: ChainDB replay, Mithril import,
+    // rollback replay, self-forged blocks. Those blocks are trusted by
+    // construction — they were validated when first received. dugite's
+    // equivalent is `BlockValidationMode::ApplyOnly`.
+    //
+    // Issue #678: previously this check ran unconditionally, which broke
+    // from-genesis preview replay at slot 76172461 (a TreasuryDonation tx
+    // declaring `currentTreasuryValue = 5216453806026839`). Even with a
+    // hypothetical per-epoch accounting drift in dugite, Haskell would
+    // not reject the replay. The check is now correctly gated on
+    // `ValidateAll`; in `ApplyOnly` mode we WARN so any underlying drift
+    // is still surfaced for follow-up investigation without halting sync.
+    if let Some(declared_treasury) = tx.body.treasury_value {
+        if declared_treasury != epochs.treasury {
+            match mode {
+                BlockValidationMode::ValidateAll => {
+                    return Err(LedgerError::BlockTxValidationFailed {
+                        slot: ctx.current_slot,
+                        tx_hash: tx.hash.to_hex(),
+                        errors: format!(
+                            "MismatchedTreasuryValue: declared {} != actual {}",
+                            declared_treasury.0, epochs.treasury.0
+                        ),
+                    });
+                }
+                BlockValidationMode::ApplyOnly => {
+                    let declared = declared_treasury.0 as i128;
+                    let actual = epochs.treasury.0 as i128;
+                    warn!(
+                        tx_hash = %tx.hash.to_hex(),
+                        slot = ctx.current_slot,
+                        declared = declared_treasury.0,
+                        actual = epochs.treasury.0,
+                        delta_lovelace = actual - declared,
+                        "TreasuryValueMismatch in ApplyOnly mode (issue #678) — \
+                         Haskell skips this check under ValidateNone, so replay \
+                         continues. A non-zero delta indicates a real per-epoch \
+                         treasury accounting divergence to investigate."
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Steps 5 and 7 to 9 of LEDGER for a phase-2-valid transaction, whose withdrawals `certs` no
+/// longer holds: the expiry of the DReps, then CERTS, GOV and UTXO. Dijkstra has them in
+/// the same order (cardano-ledger 12.0.1 `Dijkstra/Rules/Entities.hs:305-313`,
+/// `Rules/Ledger.hs:453-492`), and of the certificates its registration of a pool is another.
+pub(super) fn apply_after_withdrawals(
+    tx: &Transaction,
+    ctx: &RuleContext,
+    utxo: &mut UtxoSubState,
+    certs: &mut CertSubState,
+    gov: &mut GovSubState,
+    epochs: &mut EpochSubState,
+) -> Result<UtxoDiff, LedgerError> {
+    // Step 5: Update DRep activity for voting DReps in this transaction.
+    update_drep_expiries_for_tx(tx, ctx.current_epoch, gov, epochs);
+
+    // Step 5b: updateDormantDRepExpiry — a tx carrying governance proposals
+    // "refunds" accumulated dormant epochs to every DRep and resets the
+    // dormant counter (Haskell `Cardano.Ledger.Conway.Rules.Certs`).
+    update_dormant_drep_expiry_for_tx(tx, ctx.current_epoch, gov);
+
+    // Step 7: Process certificates (Shelley + Conway governance certs).
+    //
+    // Haskell processes certs in a single ordered pass per tx. Dugite
+    // previously split this into two passes (Shelley then Conway) which
+    // broke tx cert sequences that interleave the two cert families, for
+    // example `[ConwayStakeDeregistration, ConwayStakeRegistration,
+    // StakeDelegation]`: the Shelley pass inserted the delegation first,
+    // then the Conway pass's DEREG wiped it. Now we walk certs in order
+    // and dispatch each one to both handlers (non-matching cert variants
+    // are no-ops), preserving Haskell's sequential semantics.
+    for (cert_index, cert) in tx.body.certificates.iter().enumerate() {
+        if let (Era::Dijkstra, Certificate::PoolRegistration(pool)) = (ctx.era, cert) {
+            super::dijkstra_pool::apply_registration(pool, ctx.current_epoch, certs, epochs);
+            continue;
+        }
+        common::apply_shelley_cert(
+            cert,
+            cert_index,
+            ctx.current_slot,
+            ctx.tx_index,
+            certs,
+            epochs,
+            gov,
+        );
+        apply_conway_cert(cert, ctx.current_epoch, certs, gov, epochs);
+    }
+
+    // Step 8: Apply GOV rule (votes + proposals).
+    process_governance_votes_and_proposals(tx, ctx, gov, epochs)?;
+
+    // Step 9: Apply UTxO changes and accumulate donation.
+    let diff = common::apply_utxo_changes(tx, utxo, certs, epochs);
+
+    // Conway-specific: accumulate treasury donations from this transaction.
+    if let Some(donation) = tx.body.donation {
+        utxo.pending_donations += donation;
+    }
+
+    Ok(diff)
 }
 
 /// Update DRep expiry for DReps that vote in this transaction.

@@ -629,7 +629,8 @@ fn phase1_with_state(tx: &Transaction) -> Result<(), String> {
 
 /// The same probe through Phase 1 alone (mempool admission), with the node's
 /// network and the account state: `SubWrongNetworkWithdrawal` naming the testnet
-/// address, and the per-credential batch cap.
+/// address. The batch cap is silent: an account on another network has no balance to exceed
+/// (`categorizeWithdrawals`, cardano-ledger-core 12.0.1 `State/Account.hs:219-252`).
 #[test]
 fn phase1_refuses_aliased_reward_addresses() {
     let err = phase1_with_state(&aliased_withdrawals()).expect_err("Phase 1 must refuse");
@@ -643,7 +644,7 @@ fn phase1_refuses_aliased_reward_addresses() {
         "got: {err}"
     );
     assert!(
-        err.contains("WithdrawalsExceedAccountBalance"),
+        !err.contains("WithdrawalsExceedAccountBalance"),
         "got: {err}"
     );
 }

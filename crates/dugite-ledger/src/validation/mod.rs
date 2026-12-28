@@ -4570,7 +4570,6 @@ fn validate_transaction_with_pools_impl(
         current_epoch,
         node_network,
         stake_key_deposits,
-        pre_batch.map_or(reward_accounts, |p| p.reward_accounts),
         &mut errors,
     );
 
@@ -4667,11 +4666,15 @@ fn validate_transaction_with_pools_impl(
                 // credentials with the same 28-byte hash do not collide
                 // (Haskell `Credential 'Staking`).
                 let key = credential.to_typed_hash32();
-                if withdrawn_in_tx.contains(&key) {
+                let partial = tx.era >= dugite_primitives::era::Era::Dijkstra;
+                if withdrawn_in_tx.contains(&key) && !partial {
                     // Same-tx withdrawal already drained this account to zero.
                     continue;
                 }
-                if let Some(balance) = accounts.get(&key) {
+                if let Some(mut balance) = accounts.get(&key).copied() {
+                    if partial {
+                        balance.0 = dijkstra::balance_after(&tx.body.withdrawals, &key, balance);
+                    }
                     if balance.0 > 0 {
                         errors.push(ValidationError::StakeKeyHasNonZeroBalance {
                             credential_hash: key.to_hex(),
@@ -5433,7 +5436,14 @@ fn validate_transaction_with_pools_impl(
     // Only enforced when both `node_network` and `reward_accounts` are
     // available (block-application context).
     // ------------------------------------------------------------------
-    if let (Some(net), Some(accounts)) = (node_network, reward_accounts) {
+    // Dijkstra replaced it: a transaction may leave a part (`dijkstra::check_withdrawals`), and the
+    // demand for a DRep below is gone (cardano-ledger 12.0.1 `Dijkstra/Rules/Ledger.hs:553`).
+    let is_dijkstra = tx.era >= dugite_primitives::era::Era::Dijkstra;
+    if let Some(accounts) = reward_accounts.filter(|_| is_dijkstra) {
+        let original = pre_batch.and_then(|p| p.reward_accounts);
+        let original = original.unwrap_or(accounts);
+        dijkstra::check_withdrawals(tx, utxo_set, node_network, original, accounts, &mut errors);
+    } else if let (Some(net), Some(accounts)) = (node_network, reward_accounts) {
         if let Some(split) = withdrawals::withdrawals_that_do_not_drain_accounts(
             &tx.body.withdrawals,
             net.to_u8(),
@@ -5468,7 +5478,7 @@ fn validate_transaction_with_pools_impl(
     // Reference: Haskell `validateWithdrawalsDelegated` in
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.Ledger`.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 10 {
+    if params.protocol_version_major >= 10 && !is_dijkstra {
         if let Some(delegations) = vote_delegations {
             for reward_addr in tx.body.withdrawals.keys() {
                 if reward_addr.len() < 29 {
