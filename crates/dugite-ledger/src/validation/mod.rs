@@ -2673,6 +2673,10 @@ pub enum ValidationError {
         /// is reported as [`COLLATERAL_RETURN_OUTPUT_INDEX`].
         oversized_outputs: Vec<usize>,
     },
+    /// The address of the collateral return names its stake by a pointer. Dijkstra only
+    /// (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs:249-260`).
+    #[error("PtrPresentInCollateralReturn")]
+    PtrPresentInCollateralReturn,
     // ---------------------------------------------------------------------
     // MIR (Move Instantaneous Rewards) predicate failures.
     //
@@ -3063,6 +3067,7 @@ impl ValidationError {
             | Self::AuxiliaryDataHashMismatch { .. }
             | Self::WrongNetworkInOutput { .. }
             | Self::OutputBootAddrAttrsTooBig { .. }
+            | Self::PtrPresentInCollateralReturn
             | Self::MIRInsufficientGenesisSigs { .. } => false,
         }
     }
