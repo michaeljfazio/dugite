@@ -923,6 +923,33 @@ fn reward_entry_amount(amount: i128) -> i64 {
     )
 }
 
+/// The cost and the margin that a pool takes from its rewards. From protocol version 12 on they
+/// are at least `minPoolCost` and `minPoolMargin`, whatever the pool registered (cardano-ledger
+/// 12.0.1, the `clamp` in `Shelley/Rewards.hs` `rewardOnePoolMember` and `mkPoolRewardInfo` and
+/// in `Shelley/PoolRank.hs` `calcNonMyopicMemberReward`).
+///
+/// `min_margin` is `None` for parameters without it, whose `ppMinPoolMarginG` is 0. The parameters
+/// are those the reward is computed with, not the current ones.
+pub fn effective_cost_and_margin(
+    protocol_version_major: u64,
+    min_cost: u64,
+    min_margin: Option<(u64, u64)>,
+    cost: u64,
+    margin: (u64, u64),
+) -> (u64, (u64, u64)) {
+    if protocol_version_major < 12 {
+        return (cost, margin);
+    }
+    let less = |a: (u64, u64), b: (u64, u64)| {
+        u128::from(a.0) * u128::from(b.1.max(1)) < u128::from(b.0) * u128::from(a.1.max(1))
+    };
+    let margin = match min_margin {
+        Some(min) if less(margin, min) => min,
+        _ => margin,
+    };
+    (cost.max(min_cost), margin)
+}
+
 /// Haskell `mkPoolRewardInfo` over every pool in the GO snapshot.
 ///
 /// Split out of `compute_reward_update` so it can run at the 4k/f MARK
@@ -1020,7 +1047,18 @@ fn build_pool_reward_table(
         // normalises a negative denominator exactly as Haskell's `%` does.
         let sigma_raw = Rat::from_i128(pool_active_stake.0 as i128, total_stake);
         let p_raw = Rat::from_i128(pool_reg.pledge.0 as i128, total_stake);
-        let sigma = sigma_raw.min_rat(&z0);
+        let mut sigma = sigma_raw.min_rat(&z0);
+        // `maxPledgeLeverage` (CIP-50; cardano-ledger-core 12.0.1 `State/SnapShots.hs` L156-160)
+        // caps the stake by the pledge as registered, not by `p'`. No protocol version decides
+        // this: parameters of an earlier era have no such cap.
+        if let Some(l) = pp
+            .dijkstra
+            .as_ref()
+            .and_then(|own| own.max_pledge_leverage.as_ref())
+        {
+            let l = Rat::from_i128(l.numerator.into(), l.denominator.max(1).into());
+            sigma = sigma.min_rat(&l.mul(&p_raw));
+        }
         let p = p_raw.min_rat(&z0);
 
         let f4 = z0.sub(&sigma).div(&z0);
@@ -1068,9 +1106,20 @@ fn build_pool_reward_table(
             continue;
         }
 
-        let cost = pool_reg.cost.0;
-        let margin_num = pool_reg.margin_numerator as i128;
-        let margin_den = pool_reg.margin_denominator.max(1) as i128;
+        let (cost, margin) = effective_cost_and_margin(
+            prev_protocol_version_major,
+            pp.min_pool_cost.0,
+            pp.dijkstra.as_ref().map(|own| {
+                (
+                    own.min_pool_margin.numerator,
+                    own.min_pool_margin.denominator,
+                )
+            }),
+            pool_reg.cost.0,
+            (pool_reg.margin_numerator, pool_reg.margin_denominator),
+        );
+        let margin_num = i128::from(margin.0);
+        let margin_den = i128::from(margin.1.max(1));
 
         // `calcStakePoolOperatorReward`: `f <= cost = f` — with a negative pool
         // pot this hands the (negative) pot to the operator unchanged.
@@ -3303,6 +3352,88 @@ mod tests {
              carrying the LeaderReward entry once the prefilter passes, \
              not None"
         );
+    }
+
+    /// The minimum cost and margin of the parameters count for a pool that registered less, from
+    /// protocol version 12 on (`Shelley/Rewards.hs` L347-349), and `maxPledgeLeverage` caps the
+    /// stake that earns by the pledge (`State/SnapShots.hs` L144-168).
+    #[test]
+    fn dijkstra_parameters_bound_what_a_pool_takes_and_earns() {
+        let (pool_id, member, op_key) = (h28(0x50), cred32(0x51), cred32(0xd0));
+        let own = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        // Half of the total stake is in the pool, a hundredth of that is the owner's pledge.
+        let reward = |pv,
+                      cost,
+                      margin,
+                      min_cost,
+                      min_margin: Option<dugite_primitives::transaction::Rational>,
+                      leverage| {
+            let owner = Hash28::from_bytes([0x52; 28]);
+            let stakes = [(member, 990_000), (owner.to_hash32_padded(), 10_000)];
+            let pool = pool_reg(pool_id, 10_000, cost, margin, vec![owner], 0xd0);
+            let go = StakeSnapshot {
+                delegations: Arc::new(stakes.map(|(c, _)| (c, pool_id)).into()),
+                pool_stake: [(pool_id, Lovelace(1_000_000))].into(),
+                pool_params: Arc::new([(pool_id, pool)].into()),
+                stake_distribution: Arc::new(stakes.map(|(c, s)| (c, Lovelace(s))).into()),
+                ..StakeSnapshot::empty(EpochNo(10))
+            };
+            let mut params =
+                dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            params.a0 = rat(0, 1);
+            params.n_opt = 2;
+            params.min_pool_cost = Lovelace(min_cost);
+            if let Some((min_margin, leverage)) = min_margin.zip(Some(leverage)) {
+                own.upgrade(&mut params);
+                let own = params.dijkstra.as_mut().unwrap();
+                own.min_pool_margin = min_margin;
+                own.max_pledge_leverage = leverage;
+            }
+            let table = super::build_pool_reward_table(
+                &go,
+                &[(pool_id, 10)].into(),
+                &params,
+                2,
+                2_000_000,
+                2_000_000,
+                1_000_000,
+                10,
+                true,
+                1,
+                1,
+                pv,
+                &|_| true,
+                false,
+            );
+            let info = &table[&pool_id];
+            let (key, leader) = info.leader.unwrap();
+            assert_eq!(key, op_key);
+            (info.pool_reward, leader, info.cost)
+        };
+        let none = None;
+        // The pool earns 1000000, half of the pot. Of what is left after its cost the operator
+        // has the margin and, of the rest, the hundredth that is the owner's.
+        assert_eq!(
+            reward(12, 100_000, (0, 1), 100_000, Some(rat(0, 1)), none.clone()),
+            (1_000_000, 100_000 + 9_000, 100_000)
+        );
+        // Cost 300000: 700000 are left, of which the operator has a hundredth.
+        let clamped = (1_000_000, 300_000 + 7_000, 300_000);
+        let too_low = |pv| reward(pv, 100_000, (0, 1), 300_000, Some(rat(0, 1)), None);
+        assert_eq!(too_low(12), clamped);
+        assert_eq!(too_low(11), (1_000_000, 100_000 + 9_000, 100_000));
+        // Margin 1/2: 450000 of 900000, and a hundredth of the other 450000.
+        let half = Some(rat(1, 2));
+        let of_margin = |pv, margin| reward(pv, 100_000, margin, 0, half.clone(), None).1;
+        assert_eq!(of_margin(12, (0, 1)), 100_000 + 450_000 + 4_500);
+        assert_eq!(of_margin(12, (1, 2)), 100_000 + 450_000 + 4_500);
+        assert_eq!(of_margin(11, (0, 1)), 100_000 + 9_000);
+        // More than the minimum stays.
+        assert_eq!(of_margin(12, (1, 1)), 1_000_000);
+        // The pledge is 1/200 of the total stake. Ten times that is 1/20, which earns 100000;
+        // 200 times that is more than the pool has.
+        let earned = |l| reward(12, 0, (0, 1), 0, Some(rat(0, 1)), Some(rat(l, 1))).0;
+        assert_eq!((earned(10), earned(200)), (100_000, 1_000_000));
     }
 
     /// Beside a pool that is paid, one that made blocks and misses its pledge adds its leader
