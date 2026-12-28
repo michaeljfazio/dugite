@@ -3,21 +3,31 @@
 use crate::builtin::semantics::{CaserBuiltin, SemanticsVariant};
 use crate::machine::context::{Frame, Kont};
 use crate::machine::env::Env;
-use crate::machine::value::{rc_into_term, Args, Value};
+use crate::machine::value::{Args, Value};
 use crate::term::Term;
 use crate::UplcError;
 use std::rc::Rc;
 
 #[derive(Debug)]
 pub enum State {
-    Compute { term: Term, env: Env, kont: Kont },
-    Return { value: Value, kont: Kont },
+    /// About to evaluate `term`. The machine only ever refers to terms: a
+    /// script's `constr` and `case` can be as wide as the script, and what a
+    /// frame keeps multiplies with the depth of the recursion.
+    Compute {
+        term: Rc<Term>,
+        env: Env,
+        kont: Kont,
+    },
+    Return {
+        value: Value,
+        kont: Kont,
+    },
     Done(Value),
 }
 
 pub fn evaluate(term: Term) -> Result<Value, UplcError> {
     let mut state = State::Compute {
-        term,
+        term: Rc::new(term),
         env: Env::new(),
         kont: Kont::new(),
     };
@@ -70,7 +80,7 @@ pub fn evaluate_with_budget(
     caser: CaserBuiltin,
 ) -> Result<Value, UplcError> {
     let mut state = State::Compute {
-        term,
+        term: Rc::new(term),
         env: Env::new(),
         kont: Kont::new(),
     };
@@ -108,57 +118,45 @@ fn step(
     }
 }
 
-fn compute(term: Term, env: Env, mut kont: Kont) -> Result<State, UplcError> {
-    match term {
+fn compute(term: Rc<Term>, env: Env, mut kont: Kont) -> Result<State, UplcError> {
+    match &*term {
         Term::Var(i) => {
-            let v = env.lookup(i)?.clone();
+            let v = env.lookup(*i)?.clone();
             Ok(State::Return { value: v, kont })
         }
         Term::Lam(body) => {
-            // body is already Rc<Term> (iter5: Term sub-terms are Rc-wrapped).
-            // Clone the Rc (O(1) refcount bump) to put the body into the
-            // Lambda value; no allocation or copy of the term tree.
             let v = Value::Lambda {
-                body: Rc::clone(&body),
+                body: Rc::clone(body),
                 env,
             };
             Ok(State::Return { value: v, kont })
         }
         Term::App(fun, arg) => {
-            // fun and arg are Rc<Term>; cloning each is O(1) (refcount bump).
-            // Frame::AwaitFunTerm holds Rc<Term>, and compute needs Term.
-            // rc_into_term on an Rc<Term> where the Term's sub-terms are ALSO Rc
-            // is O(1): the fallback clone copies only the discriminant + inner Rc
-            // pointers (no recursive heap allocation).
             kont.push(Frame::AwaitFunTerm {
-                argument: Rc::clone(&arg),
+                argument: Rc::clone(arg),
                 env: env.clone(),
             });
             Ok(State::Compute {
-                term: rc_into_term(fun),
+                term: Rc::clone(fun),
                 env,
                 kont,
             })
         }
         Term::Const(c) => Ok(State::Return {
-            value: Value::Const(c),
+            value: Value::Const(c.clone()),
             kont,
         }),
         Term::Delay(body) => Ok(State::Return {
-            // body is already Rc<Term>; clone is O(1).
             value: Value::Delay {
-                body: Rc::clone(&body),
+                body: Rc::clone(body),
                 env,
             },
             kont,
         }),
         Term::Force(body) => {
-            // rc_into_term: if sole owner (refcount=1), moves term out for free;
-            // otherwise clones the Term — but since sub-terms are Rc, the clone
-            // is O(1) (only enum discriminant + Rc pointer copies, no recursion).
             kont.push(Frame::Force);
             Ok(State::Compute {
-                term: rc_into_term(body),
+                term: Rc::clone(body),
                 env,
                 kont,
             })
@@ -171,6 +169,7 @@ fn compute(term: Term, env: Env, mut kont: Kont) -> Result<State, UplcError> {
             // builtin's arity is satisfied. A zero-force / zero-arity
             // builtin would fire immediately, but no such builtin
             // exists on the wire.
+            let id = *id;
             let (required_forces, required_arity) = crate::builtin::arity::arity_of(id);
             let v = Value::Builtin {
                 id,
@@ -191,53 +190,34 @@ fn compute(term: Term, env: Env, mut kont: Kont) -> Result<State, UplcError> {
             Ok(State::Return { value: v, kont })
         }
         Term::Constr { tag, args } => {
-            // No args: short-circuit to a fully-evaluated Constr value.
-            if args.is_empty() {
+            let Some(first) = args.first().cloned() else {
                 return Ok(State::Return {
                     value: Value::Constr {
-                        tag,
+                        tag: *tag,
                         args: Args::default(),
                     },
                     kont,
                 });
-            }
-            // Otherwise: push a Constr frame and evaluate the first arg.
-            // args is Vec<Rc<Term>>; rev().collect() is O(n) pointer copies.
-            let mut pending: Vec<Rc<Term>> = args.into_iter().rev().collect();
-            // SAFETY: just confirmed args.is_empty() == false, so pop
-            // is Some. Surfaced as Internal for the no-panic invariant.
-            let first_rc = pending.pop().ok_or_else(|| {
-                UplcError::Internal("Constr args empty after non-empty check".into())
-            })?;
+            };
             kont.push(Frame::Constr {
-                tag,
-                pending,
+                term,
                 evaluated: Vec::new(),
                 env: env.clone(),
             });
             Ok(State::Compute {
-                // rc_into_term: O(1) if sole owner; O(1) clone otherwise
-                // (sub-terms are Rc, so clone is shallow).
-                term: rc_into_term(first_rc),
+                term: first,
                 env,
                 kont,
             })
         }
-        Term::Case {
-            scrutinee,
-            branches,
-        } => {
-            // Evaluate the scrutinee; save the branches for the
-            // `Cases` frame to dispatch on once the scrutinee value
-            // (a `Constr`) lands.
-            // branches: Vec<Rc<Term>> — moved into frame for free (Rc pointers).
+        Term::Case { scrutinee, .. } => {
+            let scrutinee = Rc::clone(scrutinee);
             kont.push(Frame::Cases {
-                branches,
+                term,
                 env: env.clone(),
             });
             Ok(State::Compute {
-                // rc_into_term: O(1) if sole owner; O(1) clone otherwise.
-                term: rc_into_term(scrutinee),
+                term: scrutinee,
                 env,
                 kont,
             })
@@ -264,9 +244,7 @@ fn return_compute(
                 env: env.clone(),
             });
             Ok(State::Compute {
-                // argument is Rc<Term>; rc_into_term is O(1) since sub-terms
-                // are Rc (fallback clone is shallow even if refcount > 1).
-                term: rc_into_term(argument),
+                term: argument,
                 env,
                 kont,
             })
@@ -275,41 +253,55 @@ fn return_compute(
             apply(function, value, kont, tracker, trace_log, variant)
         }
         Frame::Force => force_value(value, kont, tracker, trace_log, variant),
-        Frame::ApplyValue { argument } => apply(value, argument, kont, tracker, trace_log, variant),
+        Frame::ApplyArgs { args, next } => {
+            let argument = args.get(next).cloned().ok_or_else(|| {
+                UplcError::Internal("no argument left to apply a case branch to".into())
+            })?;
+            if next + 1 < args.len() {
+                kont.push(Frame::ApplyArgs {
+                    args,
+                    next: next + 1,
+                });
+            }
+            apply(value, argument, kont, tracker, trace_log, variant)
+        }
         Frame::Constr {
-            tag,
-            mut pending,
+            term,
             mut evaluated,
             env,
         } => {
-            // We just got an evaluated arg. Append it; if more args
-            // remain, evaluate the next one; else emit the Constr
-            // value.
+            // We just got an evaluated field. Append it; if more fields
+            // remain, evaluate the next one; else emit the `constr` value.
+            let Term::Constr { tag, args } = &*term else {
+                return Err(UplcError::Internal("constr frame without constr".into()));
+            };
             evaluated.push(value);
-            if let Some(next_rc) = pending.pop() {
-                kont.push(Frame::Constr {
-                    tag,
-                    pending,
-                    evaluated,
-                    env: env.clone(),
-                });
-                Ok(State::Compute {
-                    // rc_into_term: O(1) since sub-terms are Rc.
-                    term: rc_into_term(next_rc),
-                    env,
-                    kont,
-                })
-            } else {
-                Ok(State::Return {
+            match args.get(evaluated.len()).cloned() {
+                Some(next) => {
+                    kont.push(Frame::Constr {
+                        term,
+                        evaluated,
+                        env: env.clone(),
+                    });
+                    Ok(State::Compute {
+                        term: next,
+                        env,
+                        kont,
+                    })
+                }
+                None => Ok(State::Return {
                     value: Value::Constr {
-                        tag,
+                        tag: *tag,
                         args: evaluated.into(),
                     },
                     kont,
-                })
+                }),
             }
         }
-        Frame::Cases { branches, env } => {
+        Frame::Cases { term, env } => {
+            let Term::Case { branches, .. } = &*term else {
+                return Err(UplcError::Internal("case frame without case".into()));
+            };
             // Plutus 1.1.0 `case` accepts a SOP `Constr` (CIP-0085) or
             // a small set of enumerable `Constant` scrutinees — see
             // the formal spec.  For constants, the scrutinee is
@@ -325,12 +317,8 @@ fn return_compute(
             // branch list length to the number of constructors in
             // the scrutinee's type — extra branches are a script
             // error.  `None` ⇒ no cap (Constr; Integer-indexed).
-            let (tag, payload, max_branches): (
-                u64,
-                Vec<crate::machine::value::Value>,
-                Option<usize>,
-            ) = match value {
-                crate::machine::value::Value::Constr { tag, args } => (tag, args.into_vec(), None),
+            let (tag, payload, max_branches): (u64, Args, Option<usize>) = match value {
+                crate::machine::value::Value::Constr { tag, args } => (tag, args, None),
                 crate::machine::value::Value::Const(c) => {
                     // PLC 1.1.0 `case`-on-Constant (the "caser builtin") is
                     // gated behind `vanRossemPV` (PV11): below PV11
@@ -348,10 +336,10 @@ fn return_compute(
                     use crate::term::Constant;
                     match c {
                         // Bool: False = 0, True = 1.  Exactly 2 branches.
-                        Constant::Bool(false) => (0, Vec::new(), Some(2)),
-                        Constant::Bool(true) => (1, Vec::new(), Some(2)),
+                        Constant::Bool(false) => (0, Args::default(), Some(2)),
+                        Constant::Bool(true) => (1, Args::default(), Some(2)),
                         // Unit: single branch.
-                        Constant::Unit => (0, Vec::new(), Some(1)),
+                        Constant::Unit => (0, Args::default(), Some(1)),
                         // List: branch 0 = Cons (head, tail), branch 1 = Nil.
                         // Exactly 2 branches.
                         Constant::ProtoList {
@@ -359,7 +347,7 @@ fn return_compute(
                             elements,
                         } => {
                             if elements.is_empty() {
-                                (1, Vec::new(), Some(2))
+                                (1, Args::default(), Some(2))
                             } else {
                                 let mut iter = elements.into_iter();
                                 let head = iter.next().ok_or_else(|| {
@@ -368,13 +356,13 @@ fn return_compute(
                                 let tail: Vec<Constant> = iter.collect();
                                 (
                                     0,
-                                    vec![
+                                    Args::from(vec![
                                         crate::machine::value::Value::Const(head),
                                         crate::machine::value::Value::Const(Constant::ProtoList {
                                             elem_type,
                                             elements: tail.into(),
                                         }),
-                                    ],
+                                    ]),
                                     Some(2),
                                 )
                             }
@@ -382,10 +370,10 @@ fn return_compute(
                         // Pair: single branch with `(a, b)` payload.
                         Constant::ProtoPair { a, b, .. } => (
                             0,
-                            vec![
+                            Args::from(vec![
                                 crate::machine::value::Value::Const(a.into_inner()),
                                 crate::machine::value::Value::Const(b.into_inner()),
-                            ],
+                            ]),
                             Some(1),
                         ),
                         // Integer: scrutinee value indexes into the
@@ -400,7 +388,7 @@ fn return_compute(
                             // No required-count constraint — any
                             // non-empty branch list whose length
                             // covers the index is fine.
-                            (idx, Vec::new(), None)
+                            (idx, Args::default(), None)
                         }
                         // Data: `caseBuiltinData` (plutus 1.71.0.0,
                         // `plutus-core/src/PlutusCore/Default/Universe.hs`
@@ -436,12 +424,12 @@ fn return_compute(
                                     .collect();
                                 (
                                     idx,
-                                    vec![crate::machine::value::Value::Const(
+                                    Args::from(vec![crate::machine::value::Value::Const(
                                         Constant::ProtoList {
                                             elem_type: crate::term::TypeTag::Data,
                                             elements: fields,
                                         },
-                                    )],
+                                    )]),
                                     None,
                                 )
                             }
@@ -478,23 +466,21 @@ fn return_compute(
             }
             // Pick the branch term by tag. Mismatched tag = script
             // error (Haskell `MissingCaseBranch`).
-            // Clone the selected branch Rc — O(1) refcount bump regardless
-            // of the branch term's size (sub-terms are Rc).
             // A term's tag is a Word64: never truncate it on a 32-bit target.
-            let branch_rc = usize::try_from(tag)
+            let branch = usize::try_from(tag)
                 .ok()
                 .and_then(|i| branches.get(i))
                 .ok_or(UplcError::ScriptError)?
                 .clone();
-            // Apply `branch` to each payload value in order. Push
-            // ApplyValue frames in REVERSE so the first arg ends up
-            // on top of the stack and is popped (applied) first.
-            for arg in payload.into_iter().rev() {
-                kont.push(Frame::ApplyValue { argument: arg });
+            // The branch is applied to the payload from left to right.
+            if !payload.is_empty() {
+                kont.push(Frame::ApplyArgs {
+                    args: payload,
+                    next: 0,
+                });
             }
             Ok(State::Compute {
-                // rc_into_term: O(1) move if sole owner, O(1) shallow clone otherwise.
-                term: rc_into_term(branch_rc),
+                term: branch,
                 env,
                 kont,
             })
@@ -512,14 +498,7 @@ fn apply(
 ) -> Result<State, UplcError> {
     match function {
         Value::Lambda { body, env } => Ok(State::Compute {
-            // rc_into_term: moves the body out if uniquely owned (O(1)),
-            // otherwise clones once. The env node still holds a reference
-            // when this lambda was looked up from the env, so for closures
-            // called more than once the clone happens at apply time
-            // (bounded: once per apply site) rather than at lookup time
-            // (once per call). Net savings: N-1 deep-clone cycles for N
-            // calls to the same lambda from the same env.
-            term: rc_into_term(body),
+            term: body,
             env: env.extend(argument),
             kont,
         }),
@@ -551,7 +530,7 @@ fn force_value(
 ) -> Result<State, UplcError> {
     match value {
         Value::Delay { body, env } => Ok(State::Compute {
-            term: rc_into_term(body),
+            term: body,
             env,
             kont,
         }),

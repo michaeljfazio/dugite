@@ -1959,13 +1959,13 @@ mod tests {
         encode_term(&mut w, &term).expect("encode");
         let bytes = w.finish();
         let mut r = BitReader::new(&bytes);
-        let Term::App(f, x) = decode_term(&mut r).expect("decode") else {
+        let Term::App(f, x) = &decode_term(&mut r).expect("decode") else {
             panic!("expected an application");
         };
         let (
             Term::Const(Constant::ProtoList { elem_type: a, .. }),
             Term::Const(Constant::ProtoList { elem_type: b, .. }),
-        ) = (&*f, &*x)
+        ) = (&**f, &**x)
         else {
             panic!("expected two list constants");
         };
@@ -1976,10 +1976,10 @@ mod tests {
         assert_eq!(a, b);
         // A separate decode of the same bytes does not share with the first.
         let mut r2 = BitReader::new(&bytes);
-        let Term::App(f2, _) = decode_term(&mut r2).expect("decode") else {
+        let Term::App(f2, _) = &decode_term(&mut r2).expect("decode") else {
             panic!("expected an application");
         };
-        let Term::Const(Constant::ProtoList { elem_type: c, .. }) = &*f2 else {
+        let Term::Const(Constant::ProtoList { elem_type: c, .. }) = &**f2 else {
             panic!("expected a list constant");
         };
         let TypeTag::List(rc) = c else { panic!() };
@@ -2767,13 +2767,13 @@ mod tests {
     #[test]
     fn corpus_value_constant_decodes_and_round_trips() {
         let t = decode_round_trip(&hex("01000037c49d4101aa008101aa00024101bb008101bb000401"));
-        let Term::App(_, arg) = t else {
+        let Term::App(_, arg) = &t else {
             panic!("expected an application, got {t:?}")
         };
         let mut expected = BTreeMap::new();
         expected.insert(vec![0xaa], BTreeMap::from([(vec![0xaa], 1i128)]));
         expected.insert(vec![0xbb], BTreeMap::from([(vec![0xbb], 2i128)]));
-        assert_eq!(*arg, Term::Const(C::Value(expected)));
+        assert_eq!(**arg, Term::Const(C::Value(expected)));
     }
 
     /// Encode `(con value …)` from a RAW entry list, preserving whatever

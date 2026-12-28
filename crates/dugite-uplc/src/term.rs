@@ -11,14 +11,8 @@
 //!    through the evaluator. This avoids the `NamedDeBruijn` /
 //!    `FakeNamedDeBruijn` shuffling that aiken-uplc has to do.
 //!
-//!  - Term recursion uses `Rc<Term>` for recursive sub-terms. Cloning a
-//!    `Term` is therefore O(1) (refcount bumps only), avoiding the
-//!    O(subtree-size) deep-copy that `Box<Term>` would require when the
-//!    CEK machine looks up a lambda closure stored in the shared
-//!    environment. The CEK machine evaluates by stepping through an
-//!    explicit context stack (heap-allocated) so the term tree is never
-//!    recursively walked. `Term` is NOT `Send + Sync` (Rc is not
-//!    thread-safe), but CEK evaluation is single-threaded by design.
+//!  - Sub-terms are `Rc<Term>`: the machine shares them. `Term` is NOT
+//!    `Send + Sync`, but CEK evaluation is single-threaded by design.
 //!
 //!  - The `Constant` enum carries discriminants in the order the Haskell
 //!    reference's `DefaultUni` enum uses, so flat-tag decoding is a
@@ -34,24 +28,14 @@ use std::rc::Rc;
 
 /// A UPLC term — a single AST node.
 ///
-/// Recursive sub-terms are wrapped in `Rc<Term>` rather than `Box<Term>`.
-/// This makes `Term::clone()` an O(1) operation (a series of reference-count
-/// bumps) instead of an O(size-of-subtree) deep copy. The CEK machine exploits
-/// this when it looks up a lambda closure from the environment: the body `Rc`
-/// has refcount >= 2 (env node + current usage), so `rc_into_term` previously
-/// fell back to a full deep clone of the body tree. With `Rc` sub-terms, that
-/// fallback clone copies only the discriminant + inner `Rc` pointers — O(1).
+/// Sub-terms are `Rc<Term>`, and the CEK machine refers to terms through `Rc`
+/// only: it never copies a node, because a `constr` or `case` node can be as
+/// wide as the script. `Term::clone()` copies one node.
 ///
-/// The semantic contract is unchanged: all `Term` values are immutable after
-/// construction, so sharing via `Rc` is equivalent to copying (no aliasing
-/// hazard). The CEK machine's ExUnit accounting is also unchanged: step counts
-/// and builtin costs depend only on the abstract machine's reduction sequence,
-/// not on the physical representation.
-///
-/// Stack overflow on deeply-nested terms is avoided by never recursing
-/// over the term tree directly: the CEK machine carries an explicit
-/// continuation stack instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A term nests as deep as a transaction allows, so nothing here recurses once
+/// per level: the machine has an explicit continuation stack, `Drop` and
+/// `PartialEq` use a work list and `Debug` is bounded.
+#[derive(Clone)]
 pub enum Term {
     /// `Var i` — a variable referring to the binder at De Bruijn index
     /// `i` (with `1` being the innermost binder, matching the Haskell
@@ -97,6 +81,154 @@ pub enum Term {
         scrutinee: Rc<Term>,
         branches: Vec<Rc<Term>>,
     },
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        thread_local! {
+            /// What a detached child is replaced with.
+            static LEAF: Rc<Term> = Rc::new(Term::Error);
+        }
+        /// Move the children this term is the last owner of to `out`. A shared
+        /// child is left to its last owner.
+        fn detach(t: &mut Term, out: &mut Vec<Term>) {
+            fn own(child: Rc<Term>, out: &mut Vec<Term>) {
+                if let Ok(owned) = Rc::try_unwrap(child) {
+                    if !owned.is_leaf() {
+                        out.push(owned);
+                    }
+                }
+            }
+            fn take(x: &mut Rc<Term>, out: &mut Vec<Term>) {
+                // `try_with`: a term can be dropped while the thread's locals
+                // are being destroyed, when the shared leaf is gone.
+                let leaf = LEAF
+                    .try_with(Rc::clone)
+                    .unwrap_or_else(|_| Rc::new(Term::Error));
+                own(std::mem::replace(x, leaf), out);
+            }
+            match t {
+                Term::Var(_) | Term::Const(_) | Term::Error | Term::Builtin(_) => {}
+                Term::Lam(x) | Term::Delay(x) | Term::Force(x) => take(x, out),
+                Term::App(x, y) => {
+                    take(x, out);
+                    take(y, out);
+                }
+                Term::Constr { args, .. } => {
+                    for x in std::mem::take(args) {
+                        own(x, out);
+                    }
+                }
+                Term::Case {
+                    scrutinee,
+                    branches,
+                } => {
+                    take(scrutinee, out);
+                    for x in std::mem::take(branches) {
+                        own(x, out);
+                    }
+                }
+            }
+        }
+        if self.is_leaf() {
+            return;
+        }
+        let mut pending: Vec<Term> = Vec::new();
+        detach(self, &mut pending);
+        while let Some(mut t) = pending.pop() {
+            detach(&mut t, &mut pending);
+        }
+    }
+}
+
+impl Term {
+    /// A term with no sub-terms.
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            Term::Var(_) | Term::Const(_) | Term::Error | Term::Builtin(_)
+        )
+    }
+}
+
+impl PartialEq for Term {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending: Vec<(&Term, &Term)> = vec![(self, other)];
+        while let Some((a, b)) = pending.pop() {
+            let mut child = |x, y| {
+                let (x, y): (&Rc<Term>, &Rc<Term>) = (x, y);
+                if !Rc::ptr_eq(x, y) {
+                    pending.push((&**x, &**y));
+                }
+            };
+            match (a, b) {
+                (Term::Var(x), Term::Var(y)) if x == y => {}
+                (Term::Const(x), Term::Const(y)) if x == y => {}
+                (Term::Builtin(x), Term::Builtin(y)) if x == y => {}
+                (Term::Error, Term::Error) => {}
+                (Term::Lam(x), Term::Lam(y))
+                | (Term::Delay(x), Term::Delay(y))
+                | (Term::Force(x), Term::Force(y)) => child(x, y),
+                (Term::App(f, x), Term::App(g, y)) => {
+                    child(f, g);
+                    child(x, y);
+                }
+                (Term::Constr { tag: s, args: x }, Term::Constr { tag: t, args: y })
+                    if s == t && x.len() == y.len() =>
+                {
+                    x.iter().zip(y).for_each(|(x, y)| child(x, y));
+                }
+                (
+                    Term::Case {
+                        scrutinee: s,
+                        branches: x,
+                    },
+                    Term::Case {
+                        scrutinee: t,
+                        branches: y,
+                    },
+                ) if x.len() == y.len() => {
+                    child(s, t);
+                    x.iter().zip(y).for_each(|(x, y)| child(x, y));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Term {}
+
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(_scope) = DebugScope::enter() else {
+            return f.write_str("…");
+        };
+        match self {
+            Term::Var(i) => f.debug_tuple("Var").field(i).finish(),
+            Term::Lam(x) => f.debug_tuple("Lam").field(x).finish(),
+            Term::App(x, y) => f.debug_tuple("App").field(x).field(y).finish(),
+            Term::Const(c) => f.debug_tuple("Const").field(c).finish(),
+            Term::Delay(x) => f.debug_tuple("Delay").field(x).finish(),
+            Term::Force(x) => f.debug_tuple("Force").field(x).finish(),
+            Term::Error => f.write_str("Error"),
+            Term::Builtin(id) => f.debug_tuple("Builtin").field(id).finish(),
+            Term::Constr { tag, args } => f
+                .debug_struct("Constr")
+                .field("tag", tag)
+                .field("args", args)
+                .finish(),
+            Term::Case {
+                scrutinee,
+                branches,
+            } => f
+                .debug_struct("Case")
+                .field("scrutinee", scrutinee)
+                .field("branches", branches)
+                .finish(),
+        }
+    }
 }
 
 /// Primitive constants, in the exact discriminant order used by the

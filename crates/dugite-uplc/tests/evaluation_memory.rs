@@ -102,14 +102,23 @@ fn holders(i: u64, n: usize) -> Vec<(&'static str, ScriptLanguage, u32, Term)> {
     let choose = Term::Force(Rc::new(Term::Builtin(BuiltinId::ChooseData)));
     let data = Term::Const(Constant::Data(Rc::new(Data::I(1.into()))));
     let partial = (0..n).fold(app(choose, data), |f, _| Term::App(Rc::new(f), var(i)));
-    let closure = |n: u64| (0..n).fold(lam(Term::Var(i + 1)), |t, _| t);
+    // `[(\a b. BODY) x x]`: what BODY makes captures the value n times.
+    let capturing = |body: Term| {
+        let binders = (0..n).fold(body, |t, _| lam(t));
+        (0..n).fold(binders, |f, _| Term::App(Rc::new(f), var(i)))
+    };
     vec![
         ("constr", PlutusV3, 9, constr.clone()),
         ("constr", PlutusV3, 11, constr),
         ("partial builtin", PlutusV1, 5, partial.clone()),
         ("partial builtin", PlutusV3, 11, partial),
-        ("closure", PlutusV1, 5, closure(n as u64)),
-        ("delay", PlutusV1, 5, Term::Delay(var(i))),
+        ("closure", PlutusV1, 5, capturing(lam(unit()))),
+        (
+            "delay",
+            PlutusV1,
+            5,
+            capturing(Term::Delay(Rc::new(unit()))),
+        ),
     ]
 }
 
@@ -152,5 +161,96 @@ fn a_value_nested_until_the_budget_ends_allocates_per_step() {
             bytes < steps as usize * 200,
             "{name} {pv}: {bytes} bytes for {steps} steps"
         );
+    }
+}
+
+/// A recursion that does not return keeps a frame per level. What a frame
+/// holds of a term or value as wide as the script is a reference to it.
+#[test]
+fn a_frame_does_not_copy_what_it_waits_on() {
+    let wide = |first: Term| {
+        let rest = std::iter::repeat_with(|| Rc::new(Term::Error)).take(9_000);
+        std::iter::once(Rc::new(first))
+            .chain(rest)
+            .collect::<Vec<_>>()
+    };
+    let again = |s: u64| Term::App(var(s), var(s));
+    let forever = |step: Term| app(lam(again(1)), lam(step));
+    let constr = |args| Term::Constr { tag: 0, args };
+    let case = |scrutinee: Term, branches| Term::Case {
+        scrutinee: Rc::new(scrutinee),
+        branches,
+    };
+    let units = Term::Constr {
+        tag: 0,
+        args: (0..9_000).map(|_| Rc::new(unit())).collect(),
+    };
+    // The branch recurses, so none of the 9,000 fields is ever applied.
+    let wide_value = app(
+        lam(forever(case(Term::Var(2), vec![Rc::new(again(1))]))),
+        units,
+    );
+    for (name, term) in [
+        ("fields of a constr term", forever(constr(wide(again(1))))),
+        (
+            "branches of a case term",
+            forever(case(again(1), wide(unit()))),
+        ),
+        ("fields of a constr value", wide_value),
+    ] {
+        let steps = 200_000; // tens of thousands of levels
+        let (ok, bytes) = run(PlutusV3, 9, steps, term);
+        assert!(!ok, "{name}: the budget must end it");
+        assert!(
+            bytes < steps as usize * 200,
+            "{name}: {bytes} bytes for {steps} steps"
+        );
+    }
+}
+
+/// A script as deep as a transaction can carry is decoded, run and freed on a
+/// worker's stack, also when its last part does not decode.
+#[test]
+fn a_deep_term_is_decoded_and_freed_without_recursion() {
+    for levels in [4_000, 32_000] {
+        for (name, close) in [("well formed", 0u8), ("malformed", 1)] {
+            let encode = move || {
+                let deep = (0..levels).fold(Term::Var(1), |t, i| {
+                    if i % 2 == 0 {
+                        Term::Delay(Rc::new(t))
+                    } else {
+                        Term::Force(Rc::new(t))
+                    }
+                });
+                let term = lam(app(lam(unit()), lam(deep)));
+                let program = Program {
+                    version: Program::version_triple(1, 0, 0),
+                    term,
+                };
+                let bytes = program.to_cbor().expect("encode");
+                std::mem::forget(program);
+                bytes
+            };
+            let big = std::thread::Builder::new().stack_size(1 << 30);
+            let mut bytes = big.spawn(encode).expect("spawn").join().expect("encode");
+            if close == 1 {
+                let last = bytes.len() - 1;
+                bytes[last] = 0;
+            }
+            let job = move || {
+                let models = CostModels {
+                    plutus_v1: Some(vec![1; 332]),
+                    ..Default::default()
+                };
+                let budget = ExBudget {
+                    cpu: 10_000,
+                    mem: 10_000,
+                };
+                eval_script_bytes_gated(&bytes, PlutusV1, 5, &models, budget).is_ok()
+            };
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            let ok = thread.spawn(job).expect("spawn").join().expect("no panic");
+            assert_eq!(ok, close == 0, "{levels} {name}");
+        }
     }
 }
