@@ -242,9 +242,9 @@ impl ChunkReplayHalt {
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
             ChunkReplayHalt::ApplyFailed { error, .. }
-                if super::refused::is_at_a_certificate(error) =>
+                if super::refused::is_at_an_unjudged_block(error) =>
             {
-                super::refused::UPGRADE_FOR_CERTIFICATES
+                super::refused::UPGRADE_TO_GO_ON
             }
             ChunkReplayHalt::ApplyFailed { .. } => {
                 "The state it stopped at was not saved. The ledger snapshot and the stored chain \
@@ -1041,7 +1041,7 @@ impl Node {
                                 &mut ls, &seq, next_slot, &next_hash,
                             );
                         }
-                        if self.halt_at_a_certificate(&error) {
+                        if self.halt_at_an_unjudged_block(&error) {
                             break;
                         }
                         if is_context_dependent_failure(&error) {
@@ -1191,7 +1191,7 @@ impl Node {
         slot: dugite_primitives::time::SlotNo,
         error: &dugite_ledger::state::LedgerError,
     ) {
-        if self.halt_at_a_certificate(error) {
+        if self.halt_at_an_unjudged_block(error) {
             return;
         }
         self.halt_ledger(
@@ -2552,7 +2552,7 @@ impl Node {
                                                 &mut ls, &seq, next_slot, &next_hash,
                                             );
                                         }
-                                        if self.halt_at_a_certificate(&e) {
+                                        if self.halt_at_an_unjudged_block(&e) {
                                             break;
                                         }
                                         let parent_point = ls.tip.point.clone();
