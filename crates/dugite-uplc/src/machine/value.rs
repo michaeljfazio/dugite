@@ -217,12 +217,11 @@ impl std::fmt::Debug for Args {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use num_bigint::BigInt;
 
     #[test]
     fn const_integer_inequality() {
-        let a = Value::Const(Constant::Integer(BigInt::from(1)));
-        let b = Value::Const(Constant::Integer(BigInt::from(2)));
+        let a = Value::Const(Constant::Integer(1.into()));
+        let b = Value::Const(Constant::Integer(2.into()));
         assert_ne!(a, b);
     }
 
@@ -241,7 +240,7 @@ mod tests {
     /// allocation (`Rc::ptr_eq`) rather than reallocating.
     #[test]
     fn const_data_clone_shares_rc_allocation_not_deep_clone() {
-        let data = Rc::new(crate::data::Data::I(BigInt::from(42)));
+        let data = Rc::new(crate::data::Data::I(42.into()));
         let v = Value::Const(Constant::Data(Rc::clone(&data)));
 
         // Simulate two separate CEK env lookups of the same bound value
@@ -369,7 +368,7 @@ mod tests {
 
     #[test]
     fn values_differ_in_any_held_part() {
-        let int = |n: i64| Value::Const(Constant::Integer(BigInt::from(n)));
+        let int = |n: i64| Value::Const(Constant::Integer(n.into()));
         for kind in 0..4 {
             assert_ne!(wrap(kind, &int(1), true), wrap(kind, &int(2), true));
             assert_ne!(wrap(kind, &int(1), true), wrap(kind, &int(1), false));

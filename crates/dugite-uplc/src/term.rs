@@ -24,6 +24,8 @@
 
 use crate::data::Data;
 use crate::redeemer_resolve::ScriptLanguage;
+use crate::shared::{ByteString, Garbage, Integer, List, Text};
+use crate::value_map::ValueMap;
 use std::rc::Rc;
 
 /// A UPLC term — a single AST node.
@@ -241,12 +243,11 @@ impl std::fmt::Debug for Term {
 #[allow(non_camel_case_types)]
 pub enum Constant {
     /// Arbitrary-precision integer.
-    Integer(num_bigint::BigInt),
-    /// Byte string (the underlying storage is a `Vec<u8>` so we own the
-    /// data; this matches Haskell's `ByteString`).
-    ByteString(Vec<u8>),
+    Integer(Integer),
+    /// Byte string, a range of a shared buffer like Haskell's `ByteString`.
+    ByteString(ByteString),
     /// UTF-8 string. Decoding rejects non-UTF-8 sequences.
-    String(String),
+    String(Text),
     /// The unit value `()`.
     Unit,
     /// Boolean.
@@ -271,19 +272,8 @@ pub enum Constant {
     },
     /// PlutusData — recursive sum type used by the script context.
     ///
-    /// `Rc`-wrapped (#838 Fix 2): the ScriptContext is a large recursive
-    /// `Data` tree bound once to the script's `ctx` parameter and then
-    /// referenced repeatedly (each `(var ctx)` occurrence in the
-    /// compiled term). Cloning a `Value`/`Constant` on every CEK env
-    /// lookup (`machine::step::compute`'s `Term::Var` arm) previously
-    /// deep-cloned the whole tree per reference — the `Rc` makes that a
-    /// refcount bump instead, matching Haskell's by-reference env. Only
-    /// the outer `Constant::Data` wrapper is `Rc`-shared; `Data`'s own
-    /// internal recursive fields (`Vec<Data>` / `Vec<(Data, Data)>`)
-    /// are unchanged, so a builtin that destructures a *shared* `Data`
-    /// (e.g. `unConstrData`) still deep-clones at that point (via
-    /// `Rc::try_unwrap`-or-clone, see `builtin::denotations::unwrap_data`)
-    /// — no worse than before, and free when the `Rc` is uniquely held.
+    /// Cloning it, taking it apart and putting it together copies nothing,
+    /// matching Haskell's by-reference values: see [`crate::shared`].
     Data(Rc<Data>),
     /// BLS12-381 G1 element. Stored compressed (48 bytes) for canonical
     /// equality — the decompressed point is NOT part of this value; it
@@ -291,14 +281,14 @@ pub enum Constant {
     /// cache keyed by these bytes (`builtin::bls::G1_DECOMPRESS_CACHE`,
     /// #839), so equality/`Clone`/hashing of this `Constant` variant are
     /// unaffected by whether a given point has been decompressed yet.
-    /// Boxed to keep the `Constant` enum compact.
-    Bls12_381G1Element(Box<[u8; 48]>),
-    /// BLS12-381 G2 element. Stored compressed (96 bytes). Boxed.
-    Bls12_381G2Element(Box<[u8; 96]>),
+    /// Shared, which also keeps the `Constant` enum compact.
+    Bls12_381G1Element(Rc<[u8; 48]>),
+    /// BLS12-381 G2 element. Stored compressed (96 bytes). Shared.
+    Bls12_381G2Element(Rc<[u8; 96]>),
     /// BLS12-381 GT (Miller-loop result). The on-chain representation
     /// is canonical-compressed (576 bytes after `final_exponentiation`).
-    /// Boxed — the variant would otherwise dominate the enum size.
-    Bls12_381MlResult(Box<[u8; 576]>),
+    /// Shared — the variant would otherwise dominate the enum size.
+    Bls12_381MlResult(Rc<[u8; 576]>),
     /// PV1.1.0 `(array T)` — an immutable indexed array.  Elements are
     /// all of the same type (recorded in `elem_type` for type-checking).
     Array {
@@ -317,7 +307,7 @@ pub enum Constant {
     ///   - Duplicate keys: amounts are summed; if the result is zero the
     ///     entry is removed.
     ///   - Policy IDs and token names must be ≤ 32 bytes.
-    Value(std::collections::BTreeMap<Vec<u8>, std::collections::BTreeMap<Vec<u8>, i128>>),
+    Value(ValueMap),
 }
 
 /// Structural equality. `check_types` is false for the elements of a list or
@@ -622,8 +612,8 @@ impl std::fmt::Debug for TypeTag {
 }
 
 /// Run `f` on a stack that is grown if the remaining one is nearly used up.
-/// The recursion of nested constants (`Clone` is shared, but `PartialEq` and
-/// `Drop` of the last owner walk the value) goes through this once per nested
+/// The recursion of nested constants (`Clone` is shared and freeing does not
+/// recurse, but `PartialEq` walks the value) goes through this once per nested
 /// container level, so a value as deep as a transaction allows cannot overflow
 /// the thread's stack. Same parameters as the flat decoder's term recursion.
 #[inline]
@@ -631,40 +621,198 @@ pub(crate) fn on_grown_stack<R>(f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(128 * 1024, 1024 * 1024, f)
 }
 
-/// The elements of a list or array constant.
+/// The elements of a list or array constant: an immutable [`List`], so that
+/// what costs a constant in Haskell (a clone, the tail, a new head) copies
+/// nothing here.
 ///
-/// A shared, immutable vector: cloning a `Constant` (the CEK machine does so
-/// on every variable lookup and builtin application) is a refcount bump
-/// instead of a walk of the whole nested value, and a nested value is
-/// materialised once. Read access is through `Deref<Target = Vec<Constant>>`;
-/// to build or modify, use [`ConstList::from`] and [`ConstList::into_vec`].
+/// The elements of a `list data` are held as `Data`, and those of a
+/// `list (pair data data)` as pairs of `Data`: `listData`, `unConstrData`,
+/// `mapData` and the like then refer to the list they are given, as Haskell's
+/// `List`, `Constr` and `Map` do.
 ///
-/// `PartialEq` and `Drop` recurse once per nested level and so run on a grown
-/// stack ([`on_grown_stack`]); `Debug` is bounded.
+/// `PartialEq` recurses once per nested level and so runs on a grown stack
+/// ([`on_grown_stack`]); `Debug` is bounded.
 #[derive(Clone)]
-pub struct ConstList(Rc<Vec<Constant>>);
+pub struct ConstList(Elements);
+
+/// The representation follows from the elements; the empty list has any.
+#[derive(Clone)]
+enum Elements {
+    Constants(List<Constant>),
+    Data(List<Data>),
+    Pairs(List<(Data, Data)>),
+}
+
+/// The two sides of a `pair data data`.
+fn data_pair(c: &Constant) -> Option<(Data, Data)> {
+    match c {
+        Constant::ProtoPair { a, b, .. } => match (&**a, &**b) {
+            (Constant::Data(a), Constant::Data(b)) => Some(((**a).clone(), (**b).clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn data_constant(d: &Data) -> Constant {
+    Constant::Data(Rc::new(d.clone()))
+}
+
+fn pair_constant((a, b): &(Data, Data)) -> Constant {
+    Constant::ProtoPair {
+        a_type: TypeTag::Data,
+        b_type: TypeTag::Data,
+        a: ConstBox::new(data_constant(a)),
+        b: ConstBox::new(data_constant(b)),
+    }
+}
 
 impl ConstList {
     pub fn new(v: Vec<Constant>) -> Self {
-        ConstList(Rc::new(v))
+        ConstList(match v.first() {
+            Some(Constant::Data(_)) => {
+                let data = v.iter().map(|c| match c {
+                    Constant::Data(d) => Some((**d).clone()),
+                    _ => None,
+                });
+                match data.collect::<Option<Vec<Data>>>() {
+                    Some(data) => Elements::Data(data.into()),
+                    None => Elements::Constants(v.into()),
+                }
+            }
+            Some(Constant::ProtoPair { .. }) => {
+                match v.iter().map(data_pair).collect::<Option<Vec<_>>>() {
+                    Some(pairs) => Elements::Pairs(pairs.into()),
+                    None => Elements::Constants(v.into()),
+                }
+            }
+            _ => Elements::Constants(v.into()),
+        })
     }
 
-    /// The shared vector, for measuring what it holds
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Elements::Constants(l) => l.len(),
+            Elements::Data(l) => l.len(),
+            Elements::Pairs(l) => l.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            Elements::Constants(l) => l.is_empty(),
+            Elements::Data(l) => l.is_empty(),
+            Elements::Pairs(l) => l.is_empty(),
+        }
+    }
+
+    pub fn get(&self, index: usize) -> Option<Constant> {
+        match &self.0 {
+            Elements::Constants(l) => l.get(index).cloned(),
+            Elements::Data(l) => l.get(index).map(data_constant),
+            Elements::Pairs(l) => l.get(index).map(pair_constant),
+        }
+    }
+
+    pub fn first(&self) -> Option<Constant> {
+        self.get(0)
+    }
+
+    /// The list without its first `n` elements.
+    pub fn skip(&self, n: usize) -> ConstList {
+        ConstList(match &self.0 {
+            Elements::Constants(l) => Elements::Constants(l.skip(n)),
+            Elements::Data(l) => Elements::Data(l.skip(n)),
+            Elements::Pairs(l) => Elements::Pairs(l.skip(n)),
+        })
+    }
+
+    /// The first element and the others.
+    pub fn uncons(&self) -> Option<(Constant, ConstList)> {
+        Some((self.first()?, self.skip(1)))
+    }
+
+    /// The list with `head` before it. The caller has checked that `head` has
+    /// the type of the elements.
+    pub fn cons(&self, head: Constant) -> ConstList {
+        if let Constant::Data(d) = &head {
+            if let Some(list) = self.data() {
+                return List::cons((**d).clone(), list).into();
+            }
+        }
+        if let Some(pair) = data_pair(&head) {
+            if let Some(list) = self.pairs() {
+                return List::cons(pair, list).into();
+            }
+        }
+        ConstList(Elements::Constants(match &self.0 {
+            Elements::Constants(l) => List::cons(head, l.clone()),
+            // Elements of another type than the head.
+            _ => std::iter::once(head).chain(self.iter()).collect(),
+        }))
+    }
+
+    /// The elements of a `list data`.
+    pub fn data(&self) -> Option<List<Data>> {
+        match &self.0 {
+            Elements::Data(l) => Some(l.clone()),
+            _ => self.is_empty().then(List::new),
+        }
+    }
+
+    /// The elements of a `list (pair data data)`.
+    pub fn pairs(&self) -> Option<List<(Data, Data)>> {
+        match &self.0 {
+            Elements::Pairs(l) => Some(l.clone()),
+            _ => self.is_empty().then(List::new),
+        }
+    }
+
+    /// The same elements where [`Self::get`] is constant time: an array.
+    pub fn contiguous(&self) -> ConstList {
+        ConstList(match &self.0 {
+            Elements::Constants(l) => Elements::Constants(l.contiguous()),
+            Elements::Data(l) => Elements::Data(l.contiguous()),
+            Elements::Pairs(l) => Elements::Pairs(l.contiguous()),
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Constant> + '_ {
+        let (constants, data, pairs) = match &self.0 {
+            Elements::Constants(l) => (Some(l), None, None),
+            Elements::Data(l) => (None, Some(l), None),
+            Elements::Pairs(l) => (None, None, Some(l)),
+        };
+        let constants = constants.into_iter().flatten().cloned();
+        let data = data.into_iter().flatten().map(data_constant);
+        let pairs = pairs.into_iter().flatten().map(pair_constant);
+        constants.chain(data).chain(pairs)
+    }
+
+    pub fn into_vec(self) -> Vec<Constant> {
+        self.iter().collect()
+    }
+
+    /// The representation, for measuring what it holds
     /// ([`crate::retained::retained_bytes`]).
-    pub(crate) fn as_rc(&self) -> &Rc<Vec<Constant>> {
-        &self.0
+    pub(crate) fn parts(&self) -> ListParts<'_> {
+        match &self.0 {
+            Elements::Constants(l) => ListParts::Constants(l),
+            Elements::Data(l) => ListParts::Data(l),
+            Elements::Pairs(l) => ListParts::Pairs(l),
+        }
     }
+}
 
-    /// The elements as an owned vector (a shallow copy if the list is shared).
-    pub fn into_vec(mut self) -> Vec<Constant> {
-        let rc = std::mem::replace(&mut self.0, Rc::new(Vec::new()));
-        Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone())
-    }
+pub(crate) enum ListParts<'a> {
+    Constants(&'a List<Constant>),
+    Data(&'a List<Data>),
+    Pairs(&'a List<(Data, Data)>),
 }
 
 impl Default for ConstList {
     fn default() -> Self {
-        ConstList::new(Vec::new())
+        ConstList(Elements::Constants(List::new()))
     }
 }
 
@@ -674,53 +822,44 @@ impl From<Vec<Constant>> for ConstList {
     }
 }
 
+impl From<List<Data>> for ConstList {
+    fn from(l: List<Data>) -> Self {
+        ConstList(Elements::Data(l))
+    }
+}
+
+impl From<List<(Data, Data)>> for ConstList {
+    fn from(l: List<(Data, Data)>) -> Self {
+        ConstList(Elements::Pairs(l))
+    }
+}
+
 impl FromIterator<Constant> for ConstList {
     fn from_iter<I: IntoIterator<Item = Constant>>(iter: I) -> Self {
         ConstList::new(iter.into_iter().collect())
     }
 }
 
-impl std::ops::Deref for ConstList {
-    type Target = Vec<Constant>;
-    fn deref(&self) -> &Vec<Constant> {
-        &self.0
-    }
-}
-
-impl IntoIterator for ConstList {
-    type Item = Constant;
-    type IntoIter = std::vec::IntoIter<Constant>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_vec().into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a ConstList {
-    type Item = &'a Constant;
-    type IntoIter = std::slice::Iter<'a, Constant>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
 impl PartialEq for ConstList {
     fn eq(&self, other: &Self) -> bool {
-        if Rc::ptr_eq(&self.0, &other.0) {
-            return true;
-        }
-        if self.0.len() != other.0.len() {
-            return false;
-        }
-        let compare = || {
-            self.0
-                .iter()
-                .zip(other.0.iter())
-                .all(|(a, b)| constant_eq(a, b, false))
-        };
-        if self.0.iter().any(Constant::is_container) {
-            on_grown_stack(compare)
-        } else {
-            compare()
+        match (&self.0, &other.0) {
+            (Elements::Constants(a), Elements::Constants(b)) => {
+                let compare = || {
+                    a.iter()
+                        .zip(b.iter())
+                        .all(|(a, b)| constant_eq(a, b, false))
+                };
+                a.same(b)
+                    || (a.len() == b.len()
+                        && if a.iter().any(Constant::is_container) {
+                            on_grown_stack(compare)
+                        } else {
+                            compare()
+                        })
+            }
+            (Elements::Data(a), Elements::Data(b)) => a == b,
+            (Elements::Pairs(a), Elements::Pairs(b)) => a == b,
+            _ => self.is_empty() && other.is_empty(),
         }
     }
 }
@@ -729,22 +868,10 @@ impl Eq for ConstList {}
 
 impl std::fmt::Debug for ConstList {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Some(_scope) = DebugScope::enter() else {
-            return f.write_str("…");
-        };
-        f.debug_list().entries(self.0.iter()).finish()
-    }
-}
-
-impl Drop for ConstList {
-    fn drop(&mut self) {
-        // Only the last owner frees the elements, and only a list that holds
-        // further containers can recurse.
-        if let Some(v) = Rc::get_mut(&mut self.0) {
-            if v.iter().any(Constant::is_container) {
-                let taken = std::mem::take(v);
-                on_grown_stack(move || drop(taken));
-            }
+        match &self.0 {
+            Elements::Constants(l) => l.fmt(f),
+            Elements::Data(l) => l.fmt(f),
+            Elements::Pairs(l) => l.fmt(f),
         }
     }
 }
@@ -813,8 +940,7 @@ impl Drop for ConstBox {
     fn drop(&mut self) {
         if let Some(c) = Rc::get_mut(&mut self.0) {
             if c.is_container() {
-                let taken = std::mem::replace(c, Constant::Unit);
-                on_grown_stack(move || drop(taken));
+                Garbage::constant(std::mem::replace(c, Constant::Unit)).free();
             }
         }
     }
@@ -1513,5 +1639,70 @@ mod tests {
         assert_eq!(BuiltinId::Keccak_256.name(), "keccak_256");
         assert_eq!(BuiltinId::Ripemd_160.name(), "ripemd_160");
         assert_eq!(BuiltinId::IntegerToByteString.name(), "integerToByteString");
+    }
+
+    /// A term is equal to itself built anew, and to no term that differs from
+    /// it in one place.
+    #[test]
+    fn terms_that_differ_in_one_place_are_not_equal() {
+        let int = |n: i32| Constant::Integer(n.into());
+        let list = |last: i32| Constant::ProtoList {
+            elem_type: TypeTag::Integer,
+            elements: vec![int(1), int(last)].into(),
+        };
+        let c = |n: i32| Rc::new(Term::Const(int(n)));
+        let constr = |tag, args: Vec<Rc<Term>>| Term::Constr { tag, args };
+        let case = |s, branches: Vec<Rc<Term>>| Term::Case {
+            scrutinee: c(s),
+            branches,
+        };
+        let all = || {
+            vec![
+                Term::Error,
+                Term::Var(1),
+                Term::Var(2),
+                Term::Const(int(1)),
+                Term::Const(int(2)),
+                Term::Const(list(2)),
+                Term::Const(list(3)),
+                Term::Builtin(BuiltinId::AddInteger),
+                Term::Builtin(BuiltinId::HeadList),
+                Term::Lam(c(1)),
+                Term::Lam(c(2)),
+                Term::Delay(c(1)),
+                Term::Force(c(1)),
+                Term::App(c(1), c(2)),
+                Term::App(c(2), c(2)),
+                Term::App(c(1), c(1)),
+                constr(0, vec![c(1), c(2)]),
+                constr(1, vec![c(1), c(2)]),
+                constr(0, vec![c(1), c(3)]),
+                constr(0, vec![c(1)]),
+                case(1, vec![c(1), c(2)]),
+                case(2, vec![c(1), c(2)]),
+                case(1, vec![c(1), c(3)]),
+                case(1, vec![c(1)]),
+            ]
+        };
+        for (i, a) in all().iter().enumerate() {
+            for (j, b) in all().iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_pairs_are_freed_without_recursion() {
+        let job = || {
+            let pair = |inner| Constant::ProtoPair {
+                a_type: TypeTag::Unit,
+                b_type: TypeTag::Unit,
+                a: ConstBox::new(inner),
+                b: ConstBox::new(Constant::Unit),
+            };
+            drop((0..1_000_000).fold(Constant::Unit, |inner, _| pair(inner)));
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        thread.spawn(job).unwrap().join().unwrap();
     }
 }

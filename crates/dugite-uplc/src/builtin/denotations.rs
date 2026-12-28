@@ -11,14 +11,14 @@
 //! string, list, pair, data, and crypto suites.
 
 use crate::builtin::semantics::SemanticsVariant;
+use crate::data::Data;
 use crate::machine::value::Value;
-use crate::term::{BuiltinId, Constant, TypeTag};
+use crate::shared::{ByteString, Integer, Text};
+use crate::term::{BuiltinId, ConstBox, ConstList, Constant, TypeTag};
+use crate::value_map::{Tokens, ValueMap};
 use crate::UplcError;
 use num_bigint::BigInt;
-use std::collections::BTreeMap;
-
-/// Inner map type for the `value` constant: policy → token → amount.
-type ValueMap = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>;
+use std::rc::Rc;
 
 /// Saturated-application denotation. The CEK dispatcher calls this
 /// once both the force count and the value-argument count match the
@@ -40,7 +40,7 @@ type ValueMap = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>;
 pub fn denote(
     id: BuiltinId,
     args: Vec<Value>,
-    trace_log: Option<&mut Vec<String>>,
+    trace_log: Option<&mut Vec<Text>>,
     variant: SemanticsVariant,
 ) -> Result<Value, UplcError> {
     use BuiltinId::*;
@@ -53,7 +53,7 @@ pub fn denote(
             if b.sign() == num_bigint::Sign::NoSign {
                 return Err(builtin_failure(id, "divide by zero"));
             }
-            Ok(divide_haskell_div(&a, &b))
+            Ok(divide_haskell_div(a, b))
         }),
         QuotientInteger => int_binop(args, id, |a, b| {
             if b.sign() == num_bigint::Sign::NoSign {
@@ -73,7 +73,7 @@ pub fn denote(
             if b.sign() == num_bigint::Sign::NoSign {
                 return Err(builtin_failure(id, "modulo by zero"));
             }
-            Ok(mod_haskell_mod(&a, &b))
+            Ok(mod_haskell_mod(a, b))
         }),
         EqualsInteger => int_cmp(args, id, |a, b| a == b),
         LessThanInteger => int_cmp(args, id, |a, b| a < b),
@@ -160,9 +160,8 @@ pub fn denote(
         // ── ByteString operations (V1) ──────────────────────────────
         AppendByteString => {
             let (a, b) = take_two_byte_strings(args, id)?;
-            let mut out = a;
-            out.extend_from_slice(&b);
-            Ok(Value::Const(Constant::ByteString(out)))
+            let out = [&*a, &*b].concat();
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
         ConsByteString => {
             // `consByteString : Integer -> ByteString -> ByteString`.
@@ -207,7 +206,7 @@ pub fn denote(
             let mut out = Vec::with_capacity(1 + bs.len());
             out.push(byte);
             out.extend_from_slice(&bs);
-            Ok(Value::Const(Constant::ByteString(out)))
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
         SliceByteString => {
             // sliceByteString : Int -> Int -> bs -> sliced
@@ -231,16 +230,12 @@ pub fn denote(
             let len = bigint_to_i64_or_failure(&len, id, "sliceByteString length")?;
             let start = i64_to_usize_clamped(start);
             let len = i64_to_usize_clamped(len);
-            let start_clamped = start.min(bs.len());
-            let end_clamped = start_clamped.saturating_add(len).min(bs.len());
-            Ok(Value::Const(Constant::ByteString(
-                bs[start_clamped..end_clamped].to_vec(),
-            )))
+            Ok(Value::Const(Constant::ByteString(bs.slice(start, len))))
         }
         LengthOfByteString => {
             let mut it = args.into_iter();
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            Ok(Value::Const(Constant::Integer(BigInt::from(bs.len()))))
+            Ok(Value::Const(Constant::Integer(bs.len().into())))
         }
         IndexByteString => {
             // Haskell: indexByteString bs i = BS.index bs (fromInteger i).
@@ -248,13 +243,13 @@ pub fn denote(
             let mut it = args.into_iter();
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let i = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let idx = match usize::try_from(&i) {
+            let idx = match usize::try_from(&*i) {
                 Ok(n) if n < bs.len() => n,
                 _ => {
                     return Err(builtin_failure(id, "indexByteString: index out of range"));
                 }
             };
-            Ok(Value::Const(Constant::Integer(BigInt::from(bs[idx]))))
+            Ok(Value::Const(Constant::Integer(bs[idx].into())))
         }
         EqualsByteString => {
             let (a, b) = take_two_byte_strings(args, id)?;
@@ -272,9 +267,7 @@ pub fn denote(
         // ── String operations (V1) ──────────────────────────────────
         AppendString => {
             let (a, b) = take_two_strings(args, id)?;
-            let mut out = a;
-            out.push_str(&b);
-            Ok(Value::Const(Constant::String(out)))
+            Ok(Value::Const(Constant::String([&*a, &*b].concat().into())))
         }
         EqualsString => {
             let (a, b) = take_two_strings(args, id)?;
@@ -283,14 +276,14 @@ pub fn denote(
         EncodeUtf8 => {
             let mut it = args.into_iter();
             let s = unwrap_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            Ok(Value::Const(Constant::ByteString(s.into_bytes())))
+            Ok(Value::Const(Constant::ByteString(s.as_bytes().into())))
         }
         DecodeUtf8 => {
             let mut it = args.into_iter();
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let s = String::from_utf8(bs)
+            let s = std::str::from_utf8(&bs)
                 .map_err(|e| builtin_failure(id, &format!("decodeUtf8: not valid UTF-8: {e}")))?;
-            Ok(Value::Const(Constant::String(s)))
+            Ok(Value::Const(Constant::String(s.into())))
         }
 
         // ── Hash functions (V1 + V2 + V3) ─────────────────────────────
@@ -338,10 +331,10 @@ pub fn denote(
                     &format!("ed25519 signature must be 64 bytes, got {}", sig.len()),
                 ));
             }
-            let pk_bytes: [u8; 32] = pk.try_into().map_err(|_| {
+            let pk_bytes: [u8; 32] = (*pk).try_into().map_err(|_| {
                 UplcError::Internal("ed25519 pk length check failed after success".into())
             })?;
-            let sig_bytes: [u8; 64] = sig.try_into().map_err(|_| {
+            let sig_bytes: [u8; 64] = (*sig).try_into().map_err(|_| {
                 UplcError::Internal("ed25519 sig length check failed after success".into())
             })?;
             if !pk_is_canonical(&pk_bytes) {
@@ -377,21 +370,18 @@ pub fn denote(
             let (_, elems) = unwrap_proto_list(v, id)?;
             elems
                 .first()
-                .cloned()
                 .map(Value::Const)
                 .ok_or_else(|| builtin_failure(id, "headList on empty list"))
         }
         TailList => {
             let v = take_one(args, id)?;
             let (elem_type, elems) = unwrap_proto_list(v, id)?;
-            let mut elems = elems.into_vec();
             if elems.is_empty() {
                 return Err(builtin_failure(id, "tailList on empty list"));
             }
-            elems.remove(0);
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems.into(),
+                elements: elems.skip(1),
             }))
         }
         NullList => {
@@ -418,7 +408,6 @@ pub fn denote(
             let head = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let (elem_type, elems) = unwrap_proto_list(list, id)?;
-            let mut elems = elems.into_vec();
             // The head must be a plain Const value.
             let head_const = match head {
                 Value::Const(c) => c,
@@ -441,10 +430,9 @@ pub fn denote(
                     ),
                 });
             }
-            elems.insert(0, head_const);
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems.into(),
+                elements: elems.cons(head_const),
             }))
         }
         MkNilData => {
@@ -452,8 +440,8 @@ pub fn denote(
             let v = take_one(args, id)?;
             match v {
                 Value::Const(Constant::Unit) => Ok(Value::Const(Constant::ProtoList {
-                    elem_type: crate::term::TypeTag::Data,
-                    elements: Vec::new().into(),
+                    elem_type: TypeTag::Data,
+                    elements: ConstList::default(),
                 })),
                 _ => Err(UplcError::BuiltinTypeError {
                     builtin: id.name(),
@@ -466,11 +454,8 @@ pub fn denote(
             let v = take_one(args, id)?;
             match v {
                 Value::Const(Constant::Unit) => Ok(Value::Const(Constant::ProtoList {
-                    elem_type: crate::term::TypeTag::Pair(
-                        std::rc::Rc::new(crate::term::TypeTag::Data),
-                        std::rc::Rc::new(crate::term::TypeTag::Data),
-                    ),
-                    elements: Vec::new().into(),
+                    elem_type: TypeTag::Pair(Rc::new(TypeTag::Data), Rc::new(TypeTag::Data)),
+                    elements: ConstList::default(),
                 })),
                 _ => Err(UplcError::BuiltinTypeError {
                     builtin: id.name(),
@@ -501,12 +486,12 @@ pub fn denote(
             let list_case = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let i_case = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let b_case = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
-            Ok(match d {
-                crate::data::Data::Constr(_, _) => constr_case,
-                crate::data::Data::Map(_) => map_case,
-                crate::data::Data::List(_) => list_case,
-                crate::data::Data::I(_) => i_case,
-                crate::data::Data::B(_) => b_case,
+            Ok(match &*d {
+                Data::Constr(_, _) => constr_case,
+                Data::Map(_) => map_case,
+                Data::List(_) => list_case,
+                Data::I(_) => i_case,
+                Data::B(_) => b_case,
             })
         }
         ConstrData => {
@@ -537,156 +522,83 @@ pub fn denote(
             let tag = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let elems = unwrap_list_of(list, TypeTag::Data, id)?;
-            if variant.constr_data_requires_word64() && u64::try_from(&tag).is_err() {
+            if variant.constr_data_requires_word64() && u64::try_from(&*tag).is_err() {
                 return Err(builtin_failure(id, "constrData tag out of u64 range"));
             }
-            let data_args: Result<Vec<crate::data::Data>, _> = elems
-                .into_iter()
-                .map(|c| match c {
-                    Constant::Data(d) => Ok(data_from_rc(d)),
-                    _ => Err(UplcError::BuiltinTypeError {
-                        builtin: id.name(),
-                        reason: "constrData args must be Data".into(),
-                    }),
-                })
-                .collect();
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(
-                crate::data::Data::Constr(tag, data_args?),
-            ))))
+            let fields = elems.data().ok_or_else(|| wrong_elements(id))?;
+            Ok(data_value(Data::Constr(tag, fields)))
         }
         MapData => {
             // (list : ProtoList (Pair Data Data)) -> Data
-            let pair = TypeTag::Pair(
-                std::rc::Rc::new(TypeTag::Data),
-                std::rc::Rc::new(TypeTag::Data),
-            );
+            let pair = TypeTag::Pair(Rc::new(TypeTag::Data), Rc::new(TypeTag::Data));
             let elems = unwrap_list_of(take_one(args, id)?, pair, id)?;
-            let pairs: Result<Vec<(crate::data::Data, crate::data::Data)>, _> = elems
-                .into_iter()
-                .map(|c| match c {
-                    Constant::ProtoPair { a, b, .. } => match (a.into_inner(), b.into_inner()) {
-                        (Constant::Data(k), Constant::Data(vv)) => {
-                            Ok((data_from_rc(k), data_from_rc(vv)))
-                        }
-                        _ => Err(UplcError::BuiltinTypeError {
-                            builtin: id.name(),
-                            reason: "mapData pair components must be Data".into(),
-                        }),
-                    },
-                    _ => Err(UplcError::BuiltinTypeError {
-                        builtin: id.name(),
-                        reason: "mapData expects ProtoList of ProtoPair".into(),
-                    }),
-                })
-                .collect();
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(
-                crate::data::Data::Map(pairs?),
-            ))))
+            let entries = elems.pairs().ok_or_else(|| wrong_elements(id))?;
+            Ok(data_value(Data::Map(entries)))
         }
         ListData => {
             // (list : ProtoList Data) -> Data
             let elems = unwrap_list_of(take_one(args, id)?, TypeTag::Data, id)?;
-            let datas: Result<Vec<crate::data::Data>, _> = elems
-                .into_iter()
-                .map(|c| match c {
-                    Constant::Data(d) => Ok(data_from_rc(d)),
-                    _ => Err(UplcError::BuiltinTypeError {
-                        builtin: id.name(),
-                        reason: "listData args must be Data".into(),
-                    }),
-                })
-                .collect();
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(
-                crate::data::Data::List(datas?),
-            ))))
+            let items = elems.data().ok_or_else(|| wrong_elements(id))?;
+            Ok(data_value(Data::List(items)))
         }
         IData => {
             let v = take_one(args, id)?;
             let i = unwrap_integer(v, id)?;
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(
-                crate::data::Data::I(i),
-            ))))
+            Ok(data_value(Data::I(i)))
         }
         BData => {
             let v = take_one(args, id)?;
             let b = unwrap_byte_string(v, id)?;
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(
-                crate::data::Data::B(b),
-            ))))
+            Ok(data_value(Data::B(b)))
         }
         UnConstrData => {
             // Data -> Pair Integer (ProtoList Data)
             let d = unwrap_data(take_one(args, id)?, id)?;
-            match d.into_constr() {
-                Ok((tag, fields)) => {
-                    let elements: Vec<Constant> = fields
-                        .into_iter()
-                        .map(|f| Constant::Data(std::rc::Rc::new(f)))
-                        .collect();
-                    Ok(Value::Const(Constant::ProtoPair {
-                        a_type: crate::term::TypeTag::Integer,
-                        b_type: crate::term::TypeTag::List(std::rc::Rc::new(
-                            crate::term::TypeTag::Data,
-                        )),
-                        a: crate::term::ConstBox::new(Constant::Integer(tag)),
-                        b: crate::term::ConstBox::new(Constant::ProtoList {
-                            elem_type: crate::term::TypeTag::Data,
-                            elements: elements.into(),
-                        }),
-                    }))
-                }
-                Err(_) => Err(builtin_failure(id, "unConstrData on non-Constr Data")),
+            match &*d {
+                Data::Constr(tag, fields) => Ok(Value::Const(Constant::ProtoPair {
+                    a_type: TypeTag::Integer,
+                    b_type: TypeTag::List(Rc::new(TypeTag::Data)),
+                    a: ConstBox::new(Constant::Integer(tag.clone())),
+                    b: ConstBox::new(Constant::ProtoList {
+                        elem_type: TypeTag::Data,
+                        elements: fields.clone().into(),
+                    }),
+                })),
+                _ => Err(builtin_failure(id, "unConstrData on non-Constr Data")),
             }
         }
         UnMapData => {
             let d = unwrap_data(take_one(args, id)?, id)?;
-            match d.into_map() {
-                Ok(entries) => {
-                    let elements: Vec<Constant> = entries
-                        .into_iter()
-                        .map(|(k, v)| Constant::ProtoPair {
-                            a_type: crate::term::TypeTag::Data,
-                            b_type: crate::term::TypeTag::Data,
-                            a: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(k))),
-                            b: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(v))),
-                        })
-                        .collect();
-                    Ok(Value::Const(Constant::ProtoList {
-                        elem_type: crate::term::TypeTag::Pair(
-                            std::rc::Rc::new(crate::term::TypeTag::Data),
-                            std::rc::Rc::new(crate::term::TypeTag::Data),
-                        ),
-                        elements: elements.into(),
-                    }))
-                }
-                Err(_) => Err(builtin_failure(id, "unMapData on non-Map Data")),
+            match &*d {
+                Data::Map(entries) => Ok(Value::Const(Constant::ProtoList {
+                    elem_type: TypeTag::Pair(Rc::new(TypeTag::Data), Rc::new(TypeTag::Data)),
+                    elements: entries.clone().into(),
+                })),
+                _ => Err(builtin_failure(id, "unMapData on non-Map Data")),
             }
         }
         UnListData => {
             let d = unwrap_data(take_one(args, id)?, id)?;
-            match d.into_list() {
-                Ok(items) => Ok(Value::Const(Constant::ProtoList {
-                    elem_type: crate::term::TypeTag::Data,
-                    elements: items
-                        .into_iter()
-                        .map(|d| Constant::Data(std::rc::Rc::new(d)))
-                        .collect(),
+            match &*d {
+                Data::List(items) => Ok(Value::Const(Constant::ProtoList {
+                    elem_type: TypeTag::Data,
+                    elements: items.clone().into(),
                 })),
-                Err(_) => Err(builtin_failure(id, "unListData on non-List Data")),
+                _ => Err(builtin_failure(id, "unListData on non-List Data")),
             }
         }
         UnIData => {
             let d = unwrap_data(take_one(args, id)?, id)?;
-            match d.into_integer() {
-                Ok(i) => Ok(Value::Const(Constant::Integer(i))),
-                Err(_) => Err(builtin_failure(id, "unIData on non-I Data")),
+            match &*d {
+                Data::I(i) => Ok(Value::Const(Constant::Integer(i.clone()))),
+                _ => Err(builtin_failure(id, "unIData on non-I Data")),
             }
         }
         UnBData => {
             let d = unwrap_data(take_one(args, id)?, id)?;
-            match d.into_bytes() {
-                Ok(b) => Ok(Value::Const(Constant::ByteString(b))),
-                Err(_) => Err(builtin_failure(id, "unBData on non-B Data")),
+            match &*d {
+                Data::B(b) => Ok(Value::Const(Constant::ByteString(b.clone()))),
+                _ => Err(builtin_failure(id, "unBData on non-B Data")),
             }
         }
         EqualsData => {
@@ -701,10 +613,10 @@ pub fn denote(
             let a = unwrap_data(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let b = unwrap_data(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             Ok(Value::Const(Constant::ProtoPair {
-                a_type: crate::term::TypeTag::Data,
-                b_type: crate::term::TypeTag::Data,
-                a: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(a))),
-                b: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(b))),
+                a_type: TypeTag::Data,
+                b_type: TypeTag::Data,
+                a: ConstBox::new(Constant::Data(a)),
+                b: ConstBox::new(Constant::Data(b)),
             }))
         }
         SerialiseData => {
@@ -713,7 +625,7 @@ pub fn denote(
             let bytes = d
                 .to_cbor()
                 .map_err(|e| builtin_failure(id, &format!("serialiseData: {e}")))?;
-            Ok(Value::Const(Constant::ByteString(bytes)))
+            Ok(Value::Const(Constant::ByteString(bytes.into())))
         }
 
         // ── CIP-0121 Integer ↔ ByteString conversions (V3) ────────────
@@ -751,7 +663,7 @@ pub fn denote(
             if be_bytes.len() == 1 && be_bytes[0] == 0 && width_u == 0 {
                 // n = 0 with auto-width → empty bytestring (matches
                 // Haskell's `integerToByteStringBE 0`).
-                return Ok(Value::Const(Constant::ByteString(Vec::new())));
+                return Ok(Value::Const(Constant::ByteString(Vec::new().into())));
             }
             if width_u == 0 {
                 // Auto-width: the minimal representation must itself
@@ -777,21 +689,20 @@ pub fn denote(
             if !endian {
                 be_bytes.reverse();
             }
-            Ok(Value::Const(Constant::ByteString(be_bytes)))
+            Ok(Value::Const(Constant::ByteString(be_bytes.into())))
         }
         ByteStringToInteger => {
             // (endianness: Bool) (bs: ByteString) -> Integer
             let mut it = args.into_iter();
             let endian = unwrap_bool(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let mut be_bytes = bs;
+            let mut be_bytes = bs.to_vec();
             if !endian {
                 be_bytes.reverse();
             }
-            Ok(Value::Const(Constant::Integer(BigInt::from_bytes_be(
-                num_bigint::Sign::Plus,
-                &be_bytes,
-            ))))
+            Ok(Value::Const(Constant::Integer(
+                BigInt::from_bytes_be(num_bigint::Sign::Plus, &be_bytes).into(),
+            )))
         }
 
         // ── CIP-0123 bitwise (V3) ─────────────────────────────────────
@@ -802,7 +713,7 @@ pub fn denote(
             let v = take_one(args, id)?;
             let bs = unwrap_byte_string(v, id)?;
             let out: Vec<u8> = bs.iter().map(|b| !*b).collect();
-            Ok(Value::Const(Constant::ByteString(out)))
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
         ReadBit => {
             // (bs: ByteString) (i: Integer) -> Bool
@@ -837,7 +748,7 @@ pub fn denote(
                 ));
             }
             let b = bigint_to_u8(&byte, id, "replicateByte byte must be 0..=255")?;
-            Ok(Value::Const(Constant::ByteString(vec![b; count_u])))
+            Ok(Value::Const(Constant::ByteString(vec![b; count_u].into())))
         }
         CountSetBits => {
             let v = take_one(args, id)?;
@@ -848,7 +759,7 @@ pub fn denote(
             // arbitrary-precision; `u64` is the widest cheap accumulator
             // that cannot overflow under any real memory budget.
             let count: u64 = bs.iter().map(|b| u64::from(b.count_ones())).sum();
-            Ok(Value::Const(Constant::Integer(BigInt::from(count))))
+            Ok(Value::Const(Constant::Integer(count.into())))
         }
         FindFirstSetBit => {
             // Returns the index of the lowest-position 1 bit, or -1 if
@@ -862,10 +773,10 @@ pub fn denote(
                 if byte != 0 {
                     let bit_in_byte = byte.trailing_zeros() as usize;
                     let global = offset * 8 + bit_in_byte;
-                    return Ok(Value::Const(Constant::Integer(BigInt::from(global))));
+                    return Ok(Value::Const(Constant::Integer(global.into())));
                 }
             }
-            Ok(Value::Const(Constant::Integer(BigInt::from(-1))))
+            Ok(Value::Const(Constant::Integer((-1).into())))
         }
 
         // ── ExpModInteger (V3) ────────────────────────────────────────
@@ -900,7 +811,7 @@ pub fn denote(
                 return Err(builtin_failure(id, "expModInteger: invalid modulus"));
             }
             if modulus == BigInt::from(1u32) {
-                return Ok(Value::Const(Constant::Integer(BigInt::from(0u32))));
+                return Ok(Value::Const(Constant::Integer(0u32.into())));
             }
             let neg_bound = -&bound;
             if base < neg_bound || base >= bound || exp < neg_bound || exp >= bound {
@@ -913,10 +824,10 @@ pub fn denote(
                 // For e < 0: compute modular inverse of base, then
                 // raise to |e|.  `BigInt::modinv` gives the inverse if
                 // gcd(base, m) == 1; else there is no inverse.
-                let abs_exp = -&exp;
+                let abs_exp = -&*exp;
                 match base.modinv(&modulus) {
                     Some(inv) => Ok(Value::Const(Constant::Integer(
-                        inv.modpow(&abs_exp, &modulus),
+                        inv.modpow(&abs_exp, &modulus).into(),
                     ))),
                     None => Err(builtin_failure(
                         id,
@@ -924,7 +835,9 @@ pub fn denote(
                     )),
                 }
             } else {
-                Ok(Value::Const(Constant::Integer(base.modpow(&exp, &modulus))))
+                Ok(Value::Const(Constant::Integer(
+                    base.modpow(&exp, &modulus).into(),
+                )))
             }
         }
 
@@ -952,7 +865,7 @@ pub fn denote(
             // unlifted, before `Bitwise.shiftByteString`'s `BS.null bs = bs`
             // guard, so `shiftByteString #"" (2^63)` fails at PV >= 11.
             let shift = if variant.bitwise_shift_amount_is_int() {
-                BigInt::from(bigint_to_i64_or_failure(&shift_int, id, "shift amount")?)
+                bigint_to_i64_or_failure(&shift_int, id, "shift amount")?.into()
             } else {
                 shift_int
             };
@@ -960,24 +873,22 @@ pub fn denote(
             if len_bits == 0 {
                 return Ok(Value::Const(Constant::ByteString(bs)));
             }
-            let abs_shift_int = if shift.sign() == num_bigint::Sign::Minus {
-                -shift.clone()
-            } else {
-                shift.clone()
-            };
             // The `>= len_bits` early-out (#844) MUST run on the wide
             // `BigInt`/`i64` value BEFORE narrowing to `usize`: on a
-            // 32-bit host, `abs_shift_int` can exceed `usize::MAX` (e.g. a
+            // 32-bit host, `the amount` can exceed `usize::MAX` (e.g. a
             // shift of 3_000_000_000, still a valid `i64`) even though
             // Haskell's `>= len_bits` comparison (done on the wider `Int`)
             // would simply return the all-zeros result here. Doing the
             // narrowing first would fail a shift Haskell accepts.
             // Irrelevant on the 64-bit targets dugite ships today, but
             // this keeps the code correct independent of `usize` width.
-            if abs_shift_int >= BigInt::from(len_bits) {
-                return Ok(Value::Const(Constant::ByteString(vec![0u8; bs.len()])));
+            if *shift.magnitude() >= len_bits.into() {
+                return Ok(Value::Const(Constant::ByteString(
+                    vec![0u8; bs.len()].into(),
+                )));
             }
-            let abs_shift_u = bigint_to_usize_or_failure(&abs_shift_int, id, "shift amount")?;
+            let abs_shift_u = usize::try_from(shift.magnitude())
+                .map_err(|_| builtin_failure(id, "shift amount: value exceeds usize"))?;
             let mut out = vec![0u8; bs.len()];
             for target_idx in 0..len_bits {
                 // For a left-shift of N: target bit T comes from source bit (T - N).
@@ -1002,7 +913,7 @@ pub fn denote(
                     out[dst_byte] |= 1u8 << (target_idx % 8);
                 }
             }
-            Ok(Value::Const(Constant::ByteString(out)))
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
         RotateByteString => {
             // (bs: ByteString) (rotate: Integer) -> ByteString
@@ -1017,7 +928,7 @@ pub fn denote(
             // ShiftByteString above (#603, #1129). As there, the range
             // check precedes the empty-string early return (#1490).
             let rot = if variant.bitwise_shift_amount_is_int() {
-                BigInt::from(bigint_to_i64_or_failure(&rot_int, id, "rotate amount")?)
+                bigint_to_i64_or_failure(&rot_int, id, "rotate amount")?.into()
             } else {
                 rot_int
             };
@@ -1028,7 +939,7 @@ pub fn denote(
             // Normalise rotate amount mod len_bits (Haskell `mod`: the
             // result is non-negative).
             let len_bi = BigInt::from(len_bits);
-            let r = ((rot % &len_bi) + &len_bi) % &len_bi;
+            let r = ((&*rot % &len_bi) + &len_bi) % &len_bi;
             let r_u = bigint_to_usize_or_failure(&r, id, "rotate amount")?;
             let mut out = vec![0u8; bs.len()];
             for target_idx in 0..len_bits {
@@ -1041,7 +952,7 @@ pub fn denote(
                     out[dst_byte] |= 1u8 << (target_idx % 8);
                 }
             }
-            Ok(Value::Const(Constant::ByteString(out)))
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
         WriteBits => {
             // (bs: ByteString) (indices: ProtoList Integer) (value: Bool) -> ByteString
@@ -1066,8 +977,8 @@ pub fn denote(
                 ));
             }
             let len_bits = bs.len().saturating_mul(8);
-            let mut out = bs;
-            for c in idx_elems {
+            let mut out = bs.to_vec();
+            for c in idx_elems.iter() {
                 let i = match c {
                     Constant::Integer(i) => i,
                     _ => {
@@ -1091,7 +1002,7 @@ pub fn denote(
                     out[byte_idx] &= !mask;
                 }
             }
-            Ok(Value::Const(Constant::ByteString(out)))
+            Ok(Value::Const(Constant::ByteString(out.into())))
         }
 
         // ── secp256k1 sig verify (V2; CIP-49) ─────────────────────────
@@ -1139,7 +1050,7 @@ pub fn denote(
             // the Haskell reference — NOT a `False` result (#603).
             let vk = VerifyingKey::from_sec1_bytes(&pk)
                 .map_err(|e| builtin_failure(id, &format!("ECDSA public key parse failed: {e}")))?;
-            let sig_arr: [u8; 64] = match sig.as_slice().try_into() {
+            let sig_arr: [u8; 64] = match (*sig).try_into() {
                 Ok(a) => a,
                 Err(_) => {
                     return Err(UplcError::Internal(
@@ -1204,7 +1115,7 @@ pub fn denote(
                 ));
             }
             use k256::schnorr::{Signature, VerifyingKey};
-            let pk_arr: [u8; 32] = match pk.as_slice().try_into() {
+            let pk_arr: [u8; 32] = match (*pk).try_into() {
                 Ok(a) => a,
                 Err(_) => {
                     return Err(UplcError::Internal(
@@ -1219,7 +1130,7 @@ pub fn denote(
             let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|e| {
                 builtin_failure(id, &format!("Schnorr public key parse failed: {e}"))
             })?;
-            let sig_arr: [u8; 64] = match sig.as_slice().try_into() {
+            let sig_arr: [u8; 64] = match (*sig).try_into() {
                 Ok(a) => a,
                 Err(_) => {
                     return Err(UplcError::Internal(
@@ -1279,22 +1190,14 @@ pub fn denote(
             // clamped to 0, so the list is returned UNCHANGED (dropping
             // zero elements) — NOT emptied; `count >= len` -> the empty
             // list. `bigint_to_usize_clamped` performs the negative ->
-            // 0 clamp; the `n >= elems.len()` branch below performs the
-            // upper clamp.
+            // 0 clamp; `skip` performs the upper clamp.
             let mut it = args.into_iter();
             let count = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let (elem_type, elems) = unwrap_proto_list(list, id)?;
-            let mut elems = elems.into_vec();
-            let n = bigint_to_usize_clamped(&count);
-            if n >= elems.len() {
-                elems.clear();
-            } else {
-                elems.drain(..n);
-            }
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems.into(),
+                elements: elems.skip(bigint_to_usize_clamped(&count)),
             }))
         }
 
@@ -1307,11 +1210,11 @@ pub fn denote(
             let i_val = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let (_, elems) = unwrap_array(arr_val, id)?;
             let i = unwrap_integer(i_val, id)?;
-            let idx = match usize::try_from(&i) {
+            let idx = match usize::try_from(&*i) {
                 Ok(n) if n < elems.len() => n,
                 _ => return Err(builtin_failure(id, "indexArray: index out of range")),
             };
-            Ok(Value::Const(elems.get(idx).cloned().ok_or_else(|| {
+            Ok(Value::Const(elems.get(idx).ok_or_else(|| {
                 builtin_failure(id, "indexArray: index out of range (internal)")
             })?))
         }
@@ -1319,7 +1222,7 @@ pub fn denote(
             // (arr: Array T) -> Integer
             let v = take_one(args, id)?;
             let (_, elems) = unwrap_array(v, id)?;
-            Ok(Value::Const(Constant::Integer(BigInt::from(elems.len()))))
+            Ok(Value::Const(Constant::Integer(elems.len().into())))
         }
         ListToArray => {
             // (list: ProtoList T) -> Array T
@@ -1327,7 +1230,7 @@ pub fn denote(
             let (elem_type, elements) = unwrap_proto_list(v, id)?;
             Ok(Value::Const(Constant::Array {
                 elem_type,
-                elements,
+                elements: elements.contiguous(),
             }))
         }
 
@@ -1354,12 +1257,7 @@ pub fn denote(
             // amount == 0 → deleteCoin: remove entry if present; bypass key checks.
             use num_traits::{ToPrimitive, Zero};
             if amount_bi.is_zero() {
-                if let Some(inner) = val.get_mut(&policy) {
-                    inner.remove(&token);
-                    if inner.is_empty() {
-                        val.remove(&policy);
-                    }
-                }
+                val.set(&policy, &token, 0);
                 return Ok(Value::Const(Constant::Value(val)));
             }
 
@@ -1384,7 +1282,7 @@ pub fn denote(
                 .ok_or_else(|| builtin_failure(id, "insertCoin: amount out of i128 range"))?;
 
             // SET semantics: insert or overwrite the (policy, token) entry.
-            val.entry(policy.clone()).or_default().insert(token, amount);
+            val.set(&policy, &token, amount);
             Ok(Value::Const(Constant::Value(val)))
         }
 
@@ -1397,12 +1295,8 @@ pub fn denote(
             let token =
                 unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let val = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let amt = val
-                .get(&policy)
-                .and_then(|inner| inner.get(&token))
-                .copied()
-                .unwrap_or(0);
-            Ok(Value::Const(Constant::Integer(BigInt::from(amt))))
+            let amt = val.amount(&policy, &token);
+            Ok(Value::Const(Constant::Integer(amt.into())))
         }
 
         ScaleValue => {
@@ -1412,15 +1306,21 @@ pub fn denote(
             // factor itself is not bounded (`scaleQuantity`: `quantity (x * y)`).
             let mut it = args.into_iter();
             let factor = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let mut out = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
+            let val = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             use num_traits::{ToPrimitive, Zero};
+            let mut out = ValueMap::new();
             if factor.is_zero() {
-                return Ok(Value::Const(Constant::Value(BTreeMap::new())));
+                return Ok(Value::Const(Constant::Value(out)));
             }
-            for amt in out.values_mut().flat_map(|inner| inner.values_mut()) {
-                *amt = (&factor * *amt)
-                    .to_i128()
-                    .ok_or_else(|| builtin_failure(id, "scaleValue: quantity out of bounds"))?;
+            for (policy, inner) in val.iter() {
+                let mut tokens = Tokens::new();
+                for (token, amt) in inner {
+                    let amt = (&*factor * *amt)
+                        .to_i128()
+                        .ok_or_else(|| builtin_failure(id, "scaleValue: quantity out of bounds"))?;
+                    tokens.insert(token.clone(), amt);
+                }
+                out.add_policy(policy.clone(), tokens);
             }
             Ok(Value::Const(Constant::Value(out)))
         }
@@ -1444,18 +1344,18 @@ pub fn denote(
             // All of these are failure conditions — unValueData does NOT merge
             // duplicates or normalise zeros.
             let d = unwrap_data(take_one(args, id)?, id)?;
-            let outer_pairs = match d.into_map() {
-                Ok(pairs) => pairs,
-                Err(_) => return Err(builtin_failure(id, "unValueData: expected outer Map")),
+            let outer_pairs = match &*d {
+                Data::Map(pairs) => pairs,
+                _ => return Err(builtin_failure(id, "unValueData: expected outer Map")),
             };
             const MAX_KEY: usize = 32;
             use num_traits::ToPrimitive;
-            let mut result: ValueMap = BTreeMap::new();
-            let mut prev_policy: Option<Vec<u8>> = None;
+            let mut result = ValueMap::new();
+            let mut prev_policy: Option<ByteString> = None;
             for (k, v) in outer_pairs {
-                let policy = match k.into_bytes() {
-                    Ok(b) => b,
-                    Err(_) => return Err(builtin_failure(id, "unValueData: policy key must be B")),
+                let policy = match k {
+                    Data::B(b) => b.clone(),
+                    _ => return Err(builtin_failure(id, "unValueData: policy key must be B")),
                 };
                 if policy.len() > MAX_KEY {
                     return Err(builtin_failure(
@@ -1474,9 +1374,9 @@ pub fn denote(
                 }
                 prev_policy = Some(policy.clone());
 
-                let inner_pairs = match v.into_map() {
-                    Ok(pairs) => pairs,
-                    Err(_) => {
+                let inner_pairs = match v {
+                    Data::Map(pairs) => pairs,
+                    _ => {
                         return Err(builtin_failure(id, "unValueData: expected inner Map"));
                     }
                 };
@@ -1484,14 +1384,12 @@ pub fn denote(
                 if inner_pairs.is_empty() {
                     return Err(builtin_failure(id, "unValueData: empty inner map"));
                 }
-                let inner_map = result.entry(policy).or_default();
-                let mut prev_token: Option<Vec<u8>> = None;
+                let mut inner_map = Tokens::new();
+                let mut prev_token: Option<ByteString> = None;
                 for (tk, tv) in inner_pairs {
-                    let token = match tk.into_bytes() {
-                        Ok(b) => b,
-                        Err(_) => {
-                            return Err(builtin_failure(id, "unValueData: token key must be B"))
-                        }
+                    let token = match tk {
+                        Data::B(b) => b.clone(),
+                        _ => return Err(builtin_failure(id, "unValueData: token key must be B")),
                     };
                     if token.len() > MAX_KEY {
                         return Err(builtin_failure(
@@ -1510,9 +1408,9 @@ pub fn denote(
                     }
                     prev_token = Some(token.clone());
 
-                    let amount_bi = match tv.into_integer() {
-                        Ok(i) => i,
-                        Err(_) => {
+                    let amount_bi = match tv {
+                        Data::I(i) => i,
+                        _ => {
                             return Err(builtin_failure(id, "unValueData: token amount must be I"))
                         }
                     };
@@ -1525,6 +1423,7 @@ pub fn denote(
                     }
                     inner_map.insert(token, amount);
                 }
+                result.add_policy(policy, inner_map);
             }
             Ok(Value::Const(Constant::Value(result)))
         }
@@ -1535,23 +1434,16 @@ pub fn denote(
             // `valueDataMaxSize` tokens at most, at every protocol version.
             const VALUE_DATA_MAX_SIZE: usize = 40_000;
             let val = unwrap_value(take_one(args, id)?, id)?;
-            if val.values().map(BTreeMap::len).sum::<usize>() > VALUE_DATA_MAX_SIZE {
+            if val.total() > VALUE_DATA_MAX_SIZE {
                 return Err(builtin_failure(id, "valueData: more than 40000 tokens"));
             }
-            use crate::data::Data;
-            let outer: Vec<(Data, Data)> = val
-                .into_iter()
-                .map(|(policy, inner)| {
-                    let inner_data: Vec<(Data, Data)> = inner
-                        .into_iter()
-                        .map(|(token, amt)| (Data::B(token), Data::I(BigInt::from(amt))))
-                        .collect();
-                    (Data::B(policy), Data::Map(inner_data))
-                })
-                .collect();
-            Ok(Value::Const(Constant::Data(std::rc::Rc::new(Data::Map(
-                outer,
-            )))))
+            let outer = val.iter().map(|(policy, inner)| {
+                let tokens = inner
+                    .iter()
+                    .map(|(token, amt)| (Data::B(token.clone()), Data::I((*amt).into())));
+                (Data::B(policy.clone()), Data::Map(tokens.collect()))
+            });
+            Ok(data_value(Data::Map(outer.collect())))
         }
 
         ValueContains => {
@@ -1564,18 +1456,13 @@ pub fn denote(
             let sup = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let sub = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             // Check for negative amounts in either value.
-            let has_negative = |map: &BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>| {
-                map.values()
-                    .flat_map(|inner| inner.values())
-                    .any(|&amt| amt < 0)
-            };
-            if has_negative(&sup) {
+            if sup.negative() > 0 {
                 return Err(builtin_failure(
                     id,
                     "valueContains: first value contains negative amounts",
                 ));
             }
-            if has_negative(&sub) {
+            if sub.negative() > 0 {
                 return Err(builtin_failure(
                     id,
                     "valueContains: second value contains negative amounts",
@@ -1583,7 +1470,7 @@ pub fn denote(
             }
             // sub must be a sub-map-by-≤ of sup.
             let mut ok = true;
-            'outer: for (policy, inner_sub) in &sub {
+            'outer: for (policy, inner_sub) in sub.iter() {
                 let inner_sup = match sup.get(policy) {
                     Some(m) => m,
                     None => {
@@ -1591,9 +1478,9 @@ pub fn denote(
                         break 'outer;
                     }
                 };
-                for (token, &sub_amt) in inner_sub {
+                for (token, sub_amt) in inner_sub {
                     let sup_amt = inner_sup.get(token).copied().unwrap_or(0);
-                    if sup_amt < sub_amt {
+                    if sup_amt < *sub_amt {
                         ok = false;
                         break 'outer;
                     }
@@ -1609,23 +1496,18 @@ pub fn denote(
             let mut it = args.into_iter();
             let mut a = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let b = unwrap_value(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            for (policy, inner_b) in b {
-                let inner_a = a.entry(policy).or_default();
+            for (policy, inner_b) in b.iter() {
                 for (token, amt_b) in inner_b {
-                    let slot = inner_a.entry(token).or_insert(0);
-                    *slot = slot.checked_add(amt_b).ok_or_else(|| {
+                    let sum = a.amount(policy, token).checked_add(*amt_b);
+                    let sum = sum.ok_or_else(|| {
                         builtin_failure(
                             id,
                             "unionValue: quantity is out of the signed 128-bit integer bounds",
                         )
                     })?;
+                    a.set(policy, token, sum);
                 }
             }
-            // Remove zeros and empty inner maps.
-            for inner in a.values_mut() {
-                inner.retain(|_, v| *v != 0);
-            }
-            a.retain(|_, inner| !inner.is_empty());
             Ok(Value::Const(Constant::Value(a)))
         }
 
@@ -1643,7 +1525,7 @@ where
 {
     let mut it = args.into_iter();
     let input = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-    Ok(Value::Const(Constant::ByteString(hash(&input))))
+    Ok(Value::Const(Constant::ByteString(hash(&input).into())))
 }
 
 /// Mirrors libsodium's `ge25519_is_canonical` (called unconditionally on
@@ -1687,10 +1569,7 @@ fn take_one(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     it.next().ok_or_else(|| builtin_arity_mismatch(id))
 }
 
-fn unwrap_proto_list(
-    v: Value,
-    id: BuiltinId,
-) -> Result<(crate::term::TypeTag, crate::term::ConstList), UplcError> {
+fn unwrap_proto_list(v: Value, id: BuiltinId) -> Result<(TypeTag, ConstList), UplcError> {
     match v {
         Value::Const(Constant::ProtoList {
             elem_type,
@@ -1710,11 +1589,7 @@ fn unwrap_proto_list(
 /// (`[Integer]`, `[Data]`). The declared element type must match even when the
 /// list is empty: Haskell unlifts the constant by its type
 /// (`readKnownConstant`).
-fn unwrap_list_of(
-    v: Value,
-    expected: TypeTag,
-    id: BuiltinId,
-) -> Result<crate::term::ConstList, UplcError> {
+fn unwrap_list_of(v: Value, expected: TypeTag, id: BuiltinId) -> Result<ConstList, UplcError> {
     let (elem_type, elements) = unwrap_proto_list(v, id)?;
     if elem_type != expected {
         return Err(UplcError::BuiltinTypeError {
@@ -1725,10 +1600,7 @@ fn unwrap_list_of(
     Ok(elements)
 }
 
-fn unwrap_proto_pair(
-    v: Value,
-    id: BuiltinId,
-) -> Result<(crate::term::ConstBox, crate::term::ConstBox), UplcError> {
+fn unwrap_proto_pair(v: Value, id: BuiltinId) -> Result<(ConstBox, ConstBox), UplcError> {
     match v {
         Value::Const(Constant::ProtoPair { a, b, .. }) => Ok((a, b)),
         other => Err(UplcError::BuiltinTypeError {
@@ -1756,15 +1628,7 @@ fn bigint_to_usize_or_failure(i: &BigInt, id: BuiltinId, what: &str) -> Result<u
     if i.sign() == Sign::Minus {
         return Err(builtin_failure(id, &format!("{what}: negative")));
     }
-    let digits = i.iter_u64_digits().collect::<Vec<_>>();
-    if digits.is_empty() {
-        return Ok(0);
-    }
-    if digits.len() > 1 {
-        return Err(builtin_failure(id, &format!("{what}: value exceeds usize")));
-    }
-    usize::try_from(digits[0])
-        .map_err(|_| builtin_failure(id, &format!("{what}: value exceeds usize on this platform")))
+    usize::try_from(i).map_err(|_| builtin_failure(id, &format!("{what}: value exceeds usize")))
 }
 
 /// Decode a `BigInt` into Haskell's `Int` (`i64`).  Used for builtin
@@ -1810,23 +1674,16 @@ where
         (&b, &a)
     };
     let traverse_len = shorter.len();
-    let mut out: Vec<u8> = if padded {
-        longer.clone()
-    } else {
-        shorter.clone()
-    };
+    let mut out = if padded { longer } else { shorter }.to_vec();
     for i in 0..traverse_len {
         let x = shorter[i];
         let y = longer[i];
         out[i] = op(x, y);
     }
-    Ok(Value::Const(Constant::ByteString(out)))
+    Ok(Value::Const(Constant::ByteString(out.into())))
 }
 
-fn unwrap_array(
-    v: Value,
-    id: BuiltinId,
-) -> Result<(crate::term::TypeTag, crate::term::ConstList), UplcError> {
+fn unwrap_array(v: Value, id: BuiltinId) -> Result<(TypeTag, ConstList), UplcError> {
     match v {
         Value::Const(Constant::Array {
             elem_type,
@@ -1849,19 +1706,22 @@ fn unwrap_value(v: Value, id: BuiltinId) -> Result<ValueMap, UplcError> {
     }
 }
 
-/// Take ownership of an `Rc<Data>`, sharing the allocation when we hold
-/// the only reference (the common case once a builtin argument has been
-/// moved out of its `Value`/env slot) and falling back to a deep clone
-/// only when the `Data` is still referenced elsewhere (e.g. the same
-/// ScriptContext bound to the script's `ctx` parameter and looked up
-/// again later). See the `#838 Fix 2` doc comment on `Constant::Data`.
-fn data_from_rc(d: std::rc::Rc<crate::data::Data>) -> crate::data::Data {
-    std::rc::Rc::try_unwrap(d).unwrap_or_else(|rc| (*rc).clone())
+fn data_value(d: Data) -> Value {
+    Value::Const(Constant::Data(Rc::new(d)))
 }
 
-fn unwrap_data(v: Value, id: BuiltinId) -> Result<crate::data::Data, UplcError> {
+/// The elements of a list are not of the type the list says. Not reachable
+/// from a script: every list is built from its type.
+fn wrong_elements(id: BuiltinId) -> UplcError {
+    UplcError::BuiltinTypeError {
+        builtin: id.name(),
+        reason: "the list holds elements of another type than its own".into(),
+    }
+}
+
+fn unwrap_data(v: Value, id: BuiltinId) -> Result<Rc<Data>, UplcError> {
     match v {
-        Value::Const(Constant::Data(d)) => Ok(data_from_rc(d)),
+        Value::Const(Constant::Data(d)) => Ok(d),
         other => Err(UplcError::BuiltinTypeError {
             builtin: id.name(),
             reason: format!("expected Data, got {:?}", std::mem::discriminant(&other)),
@@ -1869,21 +1729,24 @@ fn unwrap_data(v: Value, id: BuiltinId) -> Result<crate::data::Data, UplcError> 
     }
 }
 
-fn take_two_byte_strings(args: Vec<Value>, id: BuiltinId) -> Result<(Vec<u8>, Vec<u8>), UplcError> {
+fn take_two_byte_strings(
+    args: Vec<Value>,
+    id: BuiltinId,
+) -> Result<(ByteString, ByteString), UplcError> {
     let mut it = args.into_iter();
     let a = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     let b = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     Ok((a, b))
 }
 
-fn take_two_strings(args: Vec<Value>, id: BuiltinId) -> Result<(String, String), UplcError> {
+fn take_two_strings(args: Vec<Value>, id: BuiltinId) -> Result<(Text, Text), UplcError> {
     let mut it = args.into_iter();
     let a = unwrap_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     let b = unwrap_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     Ok((a, b))
 }
 
-fn unwrap_byte_string(v: Value, id: BuiltinId) -> Result<Vec<u8>, UplcError> {
+fn unwrap_byte_string(v: Value, id: BuiltinId) -> Result<ByteString, UplcError> {
     match v {
         Value::Const(Constant::ByteString(b)) => Ok(b),
         other => Err(UplcError::BuiltinTypeError {
@@ -1896,7 +1759,7 @@ fn unwrap_byte_string(v: Value, id: BuiltinId) -> Result<Vec<u8>, UplcError> {
     }
 }
 
-fn unwrap_string(v: Value, id: BuiltinId) -> Result<String, UplcError> {
+fn unwrap_string(v: Value, id: BuiltinId) -> Result<Text, UplcError> {
     match v {
         Value::Const(Constant::String(s)) => Ok(s),
         other => Err(UplcError::BuiltinTypeError {
@@ -1907,18 +1770,7 @@ fn unwrap_string(v: Value, id: BuiltinId) -> Result<String, UplcError> {
 }
 
 fn bigint_to_u8(i: &BigInt, id: BuiltinId, why: &str) -> Result<u8, UplcError> {
-    use num_bigint::Sign;
-    if i.sign() == Sign::Minus {
-        return Err(builtin_failure(id, why));
-    }
-    let digits = i.iter_u64_digits().collect::<Vec<_>>();
-    if digits.is_empty() {
-        return Ok(0);
-    }
-    if digits.len() > 1 || digits[0] > 255 {
-        return Err(builtin_failure(id, why));
-    }
-    Ok(digits[0] as u8)
+    u8::try_from(i).map_err(|_| builtin_failure(id, why))
 }
 
 fn bigint_to_usize_clamped(i: &BigInt) -> usize {
@@ -1926,14 +1778,7 @@ fn bigint_to_usize_clamped(i: &BigInt) -> usize {
     if i.sign() == Sign::Minus {
         return 0;
     }
-    let digits = i.iter_u64_digits().collect::<Vec<_>>();
-    if digits.is_empty() {
-        return 0;
-    }
-    if digits.len() > 1 {
-        return usize::MAX;
-    }
-    usize::try_from(digits[0]).unwrap_or(usize::MAX)
+    usize::try_from(i).unwrap_or(usize::MAX)
 }
 
 /// Clamp an ALREADY-Int64-validated value to `usize` for `take`/`drop`-style
@@ -1950,29 +1795,29 @@ fn i64_to_usize_clamped(n: i64) -> usize {
 
 fn int_binop<F>(args: Vec<Value>, id: BuiltinId, op: F) -> Result<Value, UplcError>
 where
-    F: FnOnce(BigInt, BigInt) -> Result<BigInt, UplcError>,
+    F: FnOnce(&BigInt, &BigInt) -> Result<BigInt, UplcError>,
 {
     let (a, b) = take_two_integers(args, id)?;
-    let result = op(a, b)?;
-    Ok(Value::Const(Constant::Integer(result)))
+    let result = op(&a, &b)?;
+    Ok(Value::Const(Constant::Integer(result.into())))
 }
 
 fn int_cmp<F>(args: Vec<Value>, id: BuiltinId, op: F) -> Result<Value, UplcError>
 where
-    F: FnOnce(BigInt, BigInt) -> bool,
+    F: FnOnce(&BigInt, &BigInt) -> bool,
 {
     let (a, b) = take_two_integers(args, id)?;
-    Ok(Value::Const(Constant::Bool(op(a, b))))
+    Ok(Value::Const(Constant::Bool(op(&a, &b))))
 }
 
-fn take_two_integers(args: Vec<Value>, id: BuiltinId) -> Result<(BigInt, BigInt), UplcError> {
+fn take_two_integers(args: Vec<Value>, id: BuiltinId) -> Result<(Integer, Integer), UplcError> {
     let mut it = args.into_iter();
     let a = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     let b = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
     Ok((a, b))
 }
 
-fn unwrap_integer(v: Value, id: BuiltinId) -> Result<BigInt, UplcError> {
+fn unwrap_integer(v: Value, id: BuiltinId) -> Result<Integer, UplcError> {
     match v {
         Value::Const(Constant::Integer(i)) => Ok(i),
         other => Err(UplcError::BuiltinTypeError {
@@ -2027,7 +1872,7 @@ mod tests {
     use super::*;
 
     fn int(n: i64) -> Value {
-        Value::Const(Constant::Integer(BigInt::from(n)))
+        Value::Const(Constant::Integer(n.into()))
     }
     fn b(v: bool) -> Value {
         Value::Const(Constant::Bool(v))
@@ -2052,7 +1897,7 @@ mod tests {
     fn run_with_log(
         id: BuiltinId,
         args: Vec<Value>,
-        log: &mut Vec<String>,
+        log: &mut Vec<Text>,
     ) -> Result<Value, UplcError> {
         denote(id, args, Some(log), SemanticsVariant::LATEST)
     }
@@ -2268,7 +2113,7 @@ mod tests {
 
     #[test]
     fn trace_appends_string_to_log() {
-        let mut log: Vec<String> = Vec::new();
+        let mut log: Vec<Text> = Vec::new();
         let result = run_with_log(
             BuiltinId::Trace,
             vec![
@@ -2289,7 +2134,7 @@ mod tests {
     #[test]
     fn trace_multiple_calls_ordered_fifo() {
         // Simulate two sequential trace calls — logs must be in emission order.
-        let mut log: Vec<String> = Vec::new();
+        let mut log: Vec<Text> = Vec::new();
         run_with_log(
             BuiltinId::Trace,
             vec![Value::Const(Constant::String("first".into())), int(1)],
@@ -2329,7 +2174,7 @@ mod tests {
         // saturation; a non-Text constant raises
         // `BuiltinUnliftingEvaluationError` — a genuine evaluation FAILURE.
         // It must NOT silently fall through and return the second arg.
-        let mut log: Vec<String> = Vec::new();
+        let mut log: Vec<Text> = Vec::new();
         let err = run_with_log(BuiltinId::Trace, vec![int(999), int(42)], &mut log).unwrap_err();
         assert!(
             matches!(err, UplcError::BuiltinTypeError { .. }),
@@ -2431,7 +2276,7 @@ mod tests {
         );
 
         // m > 2^8191 - 1 → fail (the missing upper-bound check, #828.4a).
-        let modulus_too_big = Value::Const(Constant::Integer(bound()));
+        let modulus_too_big = Value::Const(Constant::Integer(bound().into()));
         assert!(
             matches!(
                 run(
@@ -2445,7 +2290,7 @@ mod tests {
 
         // base/exp == -2^8191 (minBoundI) is VALID (asymmetric inclusive
         // range), #828.4b — must NOT fail.
-        let min_bound_base = Value::Const(Constant::Integer(-bound()));
+        let min_bound_base = Value::Const(Constant::Integer((-bound()).into()));
         assert!(
             run(
                 BuiltinId::ExpModInteger,
@@ -2456,7 +2301,7 @@ mod tests {
         );
 
         // base/exp == +2^8191 is INVALID (max is 2^8191 - 1) — must fail.
-        let plus_bound_base = Value::Const(Constant::Integer(bound()));
+        let plus_bound_base = Value::Const(Constant::Integer(bound().into()));
         assert!(matches!(
             run(
                 BuiltinId::ExpModInteger,
@@ -2466,7 +2311,7 @@ mod tests {
         ));
 
         // base/exp == +(2^8191 - 1) (maxBoundI) is VALID.
-        let max_bound_base = Value::Const(Constant::Integer(bound() - 1));
+        let max_bound_base = Value::Const(Constant::Integer(Integer::from(bound() - 1)));
         assert!(
             run(
                 BuiltinId::ExpModInteger,
@@ -2489,7 +2334,7 @@ mod tests {
     use crate::term::TypeTag;
 
     fn data_i(n: i64) -> Constant {
-        Constant::Data(std::rc::Rc::new(Data::I(BigInt::from(n))))
+        Constant::Data(std::rc::Rc::new(Data::I(n.into())))
     }
     fn list_of_data(items: Vec<Data>) -> Value {
         Value::Const(Constant::ProtoList {
@@ -2506,7 +2351,7 @@ mod tests {
 
     #[test]
     fn head_list_returns_first() {
-        let l = list_of_data(vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))]);
+        let l = list_of_data(vec![Data::I(1.into()), Data::I(2.into())]);
         assert_eq!(
             run(BuiltinId::HeadList, vec![l]).unwrap(),
             Value::Const(data_i(1))
@@ -2524,9 +2369,9 @@ mod tests {
 
     #[test]
     fn tail_list_drops_first() {
-        let l = list_of_data(vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))]);
+        let l = list_of_data(vec![Data::I(1.into()), Data::I(2.into())]);
         let v = run(BuiltinId::TailList, vec![l]).unwrap();
-        assert_eq!(v, list_of_data(vec![Data::I(BigInt::from(2))]));
+        assert_eq!(v, list_of_data(vec![Data::I(2.into())]));
     }
 
     #[test]
@@ -2538,7 +2383,7 @@ mod tests {
         assert_eq!(
             run(
                 BuiltinId::NullList,
-                vec![list_of_data(vec![Data::I(BigInt::from(1))])]
+                vec![list_of_data(vec![Data::I(1.into())])]
             )
             .unwrap(),
             b(false)
@@ -2552,7 +2397,7 @@ mod tests {
             run(BuiltinId::ChooseList, vec![nil_l.clone(), int(0), int(1)]).unwrap(),
             int(0)
         );
-        let cons_l = list_of_data(vec![Data::I(BigInt::from(7))]);
+        let cons_l = list_of_data(vec![Data::I(7.into())]);
         assert_eq!(
             run(BuiltinId::ChooseList, vec![cons_l, int(0), int(1)]).unwrap(),
             int(1)
@@ -2561,13 +2406,10 @@ mod tests {
 
     #[test]
     fn mk_cons_prepends() {
-        let l = list_of_data(vec![Data::I(BigInt::from(2))]);
+        let l = list_of_data(vec![Data::I(2.into())]);
         let head = Value::Const(data_i(1));
         let v = run(BuiltinId::MkCons, vec![head, l]).unwrap();
-        assert_eq!(
-            v,
-            list_of_data(vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))])
-        );
+        assert_eq!(v, list_of_data(vec![Data::I(1.into()), Data::I(2.into())]));
     }
 
     #[test]
@@ -2581,8 +2423,8 @@ mod tests {
         let p = Value::Const(Constant::ProtoPair {
             a_type: TypeTag::Integer,
             b_type: TypeTag::ByteString,
-            a: crate::term::ConstBox::new(Constant::Integer(BigInt::from(7))),
-            b: crate::term::ConstBox::new(Constant::ByteString(vec![0xab])),
+            a: crate::term::ConstBox::new(Constant::Integer(7.into())),
+            b: crate::term::ConstBox::new(Constant::ByteString(vec![0xab].into())),
         });
         assert_eq!(run(BuiltinId::FstPair, vec![p.clone()]).unwrap(), int(7));
         assert_eq!(run(BuiltinId::SndPair, vec![p]).unwrap(), bs(&[0xab]));
@@ -2592,27 +2434,24 @@ mod tests {
     fn data_constructors_and_destructors_round_trip() {
         // IData / UnIData
         let v = run(BuiltinId::IData, vec![int(42)]).unwrap();
-        assert_eq!(v, data_val(Data::I(BigInt::from(42))));
+        assert_eq!(v, data_val(Data::I(42.into())));
         let v2 = run(BuiltinId::UnIData, vec![v]).unwrap();
         assert_eq!(v2, int(42));
 
         // BData / UnBData
         let v = run(BuiltinId::BData, vec![bs(b"abc")]).unwrap();
-        assert_eq!(v, data_val(Data::B(b"abc".to_vec())));
+        assert_eq!(v, data_val(Data::B(b"abc".to_vec().into())));
         let v2 = run(BuiltinId::UnBData, vec![v]).unwrap();
         assert_eq!(v2, bs(b"abc"));
     }
 
     #[test]
     fn constr_data_packs_fields() {
-        let fields = list_of_data(vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))]);
+        let fields = list_of_data(vec![Data::I(1.into()), Data::I(2.into())]);
         let v = run(BuiltinId::ConstrData, vec![int(3), fields]).unwrap();
         assert_eq!(
             v,
-            data_val(Data::Constr(
-                BigInt::from(3),
-                vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))]
-            ))
+            data_val(Data::constr(3, vec![Data::I(1.into()), Data::I(2.into())]))
         );
     }
 
@@ -2640,13 +2479,13 @@ mod tests {
             SemanticsVariant::E,
         ] {
             let v = run_variant(BuiltinId::ConstrData, vec![int(7), fields()], variant).unwrap();
-            assert_eq!(v, data_val(Data::Constr(BigInt::from(7), vec![])));
+            assert_eq!(v, data_val(Data::constr(7, vec![])));
         }
 
         // (b) Out-of-u64-range tag (negative): D/E reject as a genuine
         // BuiltinFailure (Word64 unlifting failure) — NOT Internal, NOT a
         // silent clamp.
-        let neg_tag = Value::Const(Constant::Integer(BigInt::from(-1)));
+        let neg_tag = Value::Const(Constant::Integer((-1).into()));
         for variant in [SemanticsVariant::D, SemanticsVariant::E] {
             assert!(
                 matches!(
@@ -2667,7 +2506,7 @@ mod tests {
         // represents this exactly — no error, no clamp, no representational
         // gap — and the tag round-trips through `unConstrData` unchanged.
         let huge_tag_value: BigInt = BigInt::from(1u64) << 80;
-        let huge_tag = Value::Const(Constant::Integer(huge_tag_value.clone()));
+        let huge_tag = Value::Const(Constant::Integer(huge_tag_value.clone().into()));
         for variant in [
             SemanticsVariant::A,
             SemanticsVariant::B,
@@ -2679,7 +2518,7 @@ mod tests {
                 variant,
             )
             .unwrap_or_else(|e| panic!("variant {variant:?} must accept a negative tag: {e:?}"));
-            assert_eq!(neg, data_val(Data::Constr(BigInt::from(-1), vec![])));
+            assert_eq!(neg, data_val(Data::constr(-1, vec![])));
 
             let huge = run_variant(
                 BuiltinId::ConstrData,
@@ -2687,13 +2526,13 @@ mod tests {
                 variant,
             )
             .unwrap_or_else(|e| panic!("variant {variant:?} must accept an oversized tag: {e:?}"));
-            assert_eq!(huge, data_val(Data::Constr(huge_tag_value.clone(), vec![])));
+            assert_eq!(huge, data_val(Data::constr(huge_tag_value.clone(), vec![])));
 
             // The wide tag round-trips through unConstrData as a wide
             // Integer (not truncated/clamped to u64).
             let unpacked = run(BuiltinId::UnConstrData, vec![huge]).unwrap();
             if let Value::Const(Constant::ProtoPair { a, .. }) = unpacked {
-                assert_eq!(*a, Constant::Integer(huge_tag_value.clone()));
+                assert_eq!(*a, Constant::Integer(huge_tag_value.clone().into()));
             } else {
                 panic!("expected ProtoPair from unConstrData");
             }
@@ -2702,19 +2541,16 @@ mod tests {
 
     #[test]
     fn un_constr_data_unpacks() {
-        let d = data_val(Data::Constr(
-            BigInt::from(3),
-            vec![Data::I(BigInt::from(1))],
-        ));
+        let d = data_val(Data::constr(3, vec![Data::I(1.into())]));
         let v = run(BuiltinId::UnConstrData, vec![d]).unwrap();
         // result is Pair(Integer, List Data)
         if let Value::Const(Constant::ProtoPair { a, b, .. }) = v {
-            assert_eq!(*a, Constant::Integer(BigInt::from(3)));
+            assert_eq!(*a, Constant::Integer(3.into()));
             if let Constant::ProtoList { elements, .. } = b.into_inner() {
                 assert_eq!(elements.len(), 1);
                 assert_eq!(
-                    elements[0],
-                    Constant::Data(std::rc::Rc::new(Data::I(BigInt::from(1))))
+                    elements.first().unwrap(),
+                    Constant::Data(std::rc::Rc::new(Data::I(1.into())))
                 );
             } else {
                 panic!("expected ProtoList for second pair element");
@@ -2726,7 +2562,7 @@ mod tests {
 
     #[test]
     fn choose_data_picks_by_constructor() {
-        let d_constr = data_val(Data::Constr(BigInt::from(0), vec![]));
+        let d_constr = data_val(Data::constr(0, vec![]));
         assert_eq!(
             run(
                 BuiltinId::ChooseData,
@@ -2735,7 +2571,7 @@ mod tests {
             .unwrap(),
             int(1)
         );
-        let d_i = data_val(Data::I(BigInt::from(0)));
+        let d_i = data_val(Data::I(0.into()));
         assert_eq!(
             run(
                 BuiltinId::ChooseData,
@@ -2748,9 +2584,9 @@ mod tests {
 
     #[test]
     fn equals_data() {
-        let a = data_val(Data::I(BigInt::from(5)));
-        let b1 = data_val(Data::I(BigInt::from(5)));
-        let b2 = data_val(Data::I(BigInt::from(6)));
+        let a = data_val(Data::I(5.into()));
+        let b1 = data_val(Data::I(5.into()));
+        let b2 = data_val(Data::I(6.into()));
         assert_eq!(
             run(BuiltinId::EqualsData, vec![a.clone(), b1]).unwrap(),
             b(true)
@@ -2760,10 +2596,7 @@ mod tests {
 
     #[test]
     fn serialise_data_round_trips_via_cbor() {
-        let d = data_val(Data::Constr(
-            BigInt::from(0),
-            vec![Data::I(BigInt::from(42))],
-        ));
+        let d = data_val(Data::constr(0, vec![Data::I(42.into())]));
         let v = run(BuiltinId::SerialiseData, vec![d]).unwrap();
         // The result is the CBOR encoding of Constr 0 [I 42]
         if let Value::Const(Constant::ByteString(bytes)) = v {
@@ -2788,11 +2621,11 @@ mod tests {
     #[test]
     fn serialise_data_uses_indefinite_arrays_for_nonempty_constr() {
         // Constr 1 [ Constr 0 [ B 0xab, I 7 ] ]
-        let d = data_val(Data::Constr(
-            BigInt::from(1),
-            vec![Data::Constr(
-                BigInt::from(0),
-                vec![Data::B(vec![0xab]), Data::I(BigInt::from(7))],
+        let d = data_val(Data::constr(
+            1,
+            vec![Data::constr(
+                0,
+                vec![Data::B(vec![0xab].into()), Data::I(7.into())],
             )],
         ));
         let v = run(BuiltinId::SerialiseData, vec![d]).unwrap();
@@ -3101,7 +2934,7 @@ mod tests {
     // ── ByteString operations ─────────────────────────────────────
 
     fn bs(b: &[u8]) -> Value {
-        Value::Const(Constant::ByteString(b.to_vec()))
+        Value::Const(Constant::ByteString(b.to_vec().into()))
     }
     fn s(v: &str) -> Value {
         Value::Const(Constant::String(v.into()))
@@ -3259,7 +3092,7 @@ mod tests {
             elem_type: crate::term::TypeTag::Integer,
             elements: indices
                 .iter()
-                .map(|&i| Constant::Integer(BigInt::from(i)))
+                .map(|&i| Constant::Integer(i.into()))
                 .collect(),
         })
     }
@@ -3411,8 +3244,8 @@ mod tests {
         // `Integer` — a value outside `[-2^63, 2^63-1]` is an evaluation
         // FAILURE at unlifting, never a silent clamp to 0 / usize::MAX.
         let bs7 = bs(b"abcdefg");
-        let too_big = Value::Const(Constant::Integer(BigInt::from(i64::MAX) + 1));
-        let too_small = Value::Const(Constant::Integer(BigInt::from(i64::MIN) - 1));
+        let too_big = Value::Const(Constant::Integer(Integer::from(BigInt::from(i64::MAX) + 1)));
+        let too_small = Value::Const(Constant::Integer(Integer::from(BigInt::from(i64::MIN) - 1)));
 
         assert!(
             matches!(
@@ -3611,7 +3444,11 @@ mod tests {
 
     fn beyond_int64(negative: bool) -> Value {
         let n = (BigInt::from(1u8) << 128u32) + 1u8;
-        Value::Const(Constant::Integer(if negative { -n } else { n }))
+        Value::Const(Constant::Integer(if negative {
+            (-n).into()
+        } else {
+            n.into()
+        }))
     }
 
     #[test]
@@ -3662,7 +3499,7 @@ mod tests {
     // (`Bitwise.hs` L596-630). So the empty byte string fails too.
 
     fn int128(v: i128) -> Value {
-        Value::Const(Constant::Integer(BigInt::from(v)))
+        Value::Const(Constant::Integer(v.into()))
     }
 
     #[test]

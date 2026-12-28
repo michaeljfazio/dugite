@@ -356,9 +356,9 @@ impl<'a> Parser<'a> {
 
     fn parse_constant_for_type(&mut self, ty: &TypeTag) -> Result<Constant, ParseError> {
         match ty {
-            TypeTag::Integer => Ok(Constant::Integer(self.parse_signed_int()?)),
-            TypeTag::ByteString => Ok(Constant::ByteString(self.parse_hash_bytes()?)),
-            TypeTag::String => Ok(Constant::String(self.parse_string_literal()?)),
+            TypeTag::Integer => Ok(Constant::Integer(self.parse_signed_int()?.into())),
+            TypeTag::ByteString => Ok(Constant::ByteString(self.parse_hash_bytes()?.into())),
+            TypeTag::String => Ok(Constant::String(self.parse_string_literal()?.into())),
             TypeTag::Unit => {
                 self.expect_char('(')?;
                 self.skip_trivia();
@@ -414,7 +414,7 @@ impl<'a> Parser<'a> {
                     .map_err(|reason| ParseError::at(here, reason))?;
                 let mut arr = [0u8; 48];
                 arr.copy_from_slice(&bytes);
-                Ok(Constant::Bls12_381G1Element(Box::new(arr)))
+                Ok(Constant::Bls12_381G1Element(Box::new(arr).into()))
             }
             TypeTag::Bls12_381G2Element => {
                 let here = self.pos;
@@ -423,7 +423,7 @@ impl<'a> Parser<'a> {
                     .map_err(|reason| ParseError::at(here, reason))?;
                 let mut arr = [0u8; 96];
                 arr.copy_from_slice(&bytes);
-                Ok(Constant::Bls12_381G2Element(Box::new(arr)))
+                Ok(Constant::Bls12_381G2Element(Box::new(arr).into()))
             }
             TypeTag::Bls12_381MlResult => {
                 // The Haskell reference has no textual literal syntax for
@@ -533,7 +533,7 @@ impl<'a> Parser<'a> {
         self.skip_trivia();
         if matches!(self.peek_char(), Some(']')) {
             self.pos += 1;
-            return Ok(Constant::Value(outer));
+            return Ok(Constant::Value(outer.into()));
         }
         loop {
             self.skip_trivia();
@@ -680,7 +680,7 @@ impl<'a> Parser<'a> {
             }
         }
         // No normalisation: a non-canonical literal was already rejected above.
-        Ok(Constant::Value(outer))
+        Ok(Constant::Value(outer.into()))
     }
 
     /// Parse a signed integer into an `i128` (used for `value` amounts
@@ -980,10 +980,10 @@ impl<'a> Parser<'a> {
         let head = self.parse_ident()?;
         self.skip_trivia();
         match head {
-            "I" => Ok(Data::I(self.parse_signed_int()?)),
-            "B" => Ok(Data::B(self.parse_hash_bytes()?)),
-            "List" => Ok(Data::List(self.parse_data_list()?)),
-            "Map" => Ok(Data::Map(self.parse_data_map()?)),
+            "I" => Ok(Data::I(self.parse_signed_int()?.into())),
+            "B" => Ok(Data::B(self.parse_hash_bytes()?.into())),
+            "List" => Ok(Data::List(self.parse_data_list()?.into())),
+            "Map" => Ok(Data::Map(self.parse_data_map()?.into())),
             "Constr" => {
                 // The tag is an arbitrary-precision signed `Integer` in
                 // Haskell (`Data = Constr Integer [Data] | ...`), matching
@@ -995,7 +995,7 @@ impl<'a> Parser<'a> {
                 let tag = self.parse_signed_int()?;
                 self.skip_trivia();
                 let args = self.parse_data_list()?;
-                Ok(Data::Constr(tag, args))
+                Ok(Data::constr(tag, args))
             }
             other => Err(ParseError::at(
                 head_start,

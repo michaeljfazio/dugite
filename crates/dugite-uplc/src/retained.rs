@@ -12,12 +12,14 @@
 //! capacity times `size_of::<T>()`. An `Rc` reached more than once (types are
 //! interned, the value of an all-unit type is shared) counts once.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::rc::Rc;
 
 use crate::data::Data;
-use crate::term::{Constant, Term, TypeTag};
+use crate::shared::{ByteString, Integer, List};
+use crate::term::{Constant, ListParts, Term, TypeTag};
+use crate::value_map::Tokens;
 
 /// The heap a decoded program holds, split by what holds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,28 +58,42 @@ fn bigint_bytes(n: &num_bigint::BigInt) -> usize {
     }
 }
 
-/// An upper bound on the heap of a std `BTreeMap<K, V>` holding `len`
-/// entries. The map allocates whole nodes: a leaf node is a parent pointer,
-/// two `u16`s and room for `CAPACITY = 11` keys and 11 values; an internal
-/// node adds 12 child pointers. Every node but the root holds at least
-/// `B - 1 = 5` entries, so there are at most `1 + (len - 1) / 5` nodes, and
-/// every internal node but the root has at least 6 children. A map of one
-/// entry is a whole leaf (464 bytes for `<Vec<u8>, i128>`).
-fn btree_bytes<K, V>(len: usize) -> usize {
-    const CAPACITY: usize = 11;
+/// Heap bytes of a shared integer, if this is the first reference to it.
+fn integer_bytes(n: &Integer, first: &mut impl FnMut(usize, usize) -> bool) -> usize {
+    let rc = n.as_rc();
+    if first(Rc::as_ptr(rc) as usize, Rc::strong_count(rc)) {
+        rc_bytes::<num_bigint::BigInt>() + bigint_bytes(n)
+    } else {
+        0
+    }
+}
+
+/// Heap bytes of the buffer of a byte string, if this is the first reference
+/// to it.
+fn byte_string_bytes(b: &ByteString, first: &mut impl FnMut(usize, usize) -> bool) -> usize {
+    let rc = b.as_rc();
+    if first(Rc::as_ptr(rc) as usize, Rc::strong_count(rc)) {
+        rc_bytes::<Vec<u8>>() + rc.capacity()
+    } else {
+        0
+    }
+}
+
+/// An upper bound on the heap of an `imbl::OrdMap<K, V>` holding `len`
+/// entries: a B-tree of shared nodes. A leaf has room for 16 entries, a branch
+/// for 16 keys and 17 children, and either has a header of at most 6 words.
+/// Every leaf but a root holds at least 5 entries, and a branch at least 5
+/// children.
+fn ord_map_bytes<K, V>(len: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    let align = std::mem::align_of::<K>()
-        .max(std::mem::align_of::<V>())
-        .max(std::mem::align_of::<usize>());
-    let keys_end = 2 * size_of::<usize>() + CAPACITY * size_of::<K>();
-    let vals_start = keys_end.next_multiple_of(std::mem::align_of::<V>());
-    let leaf = (vals_start + CAPACITY * size_of::<V>()).next_multiple_of(align);
-    let internal = leaf + (CAPACITY + 1) * size_of::<usize>();
-    let nodes = 1 + (len - 1) / 5;
-    let internals = if nodes > 1 { 1 + nodes / 6 } else { 0 };
-    nodes * leaf + internals * (internal - leaf)
+    let header = 6 * size_of::<usize>();
+    let leaf = header + 16 * size_of::<(K, V)>();
+    let branch = header + 16 * size_of::<K>() + 17 * size_of::<usize>();
+    let leaves = 1 + (len - 1) / 5;
+    let branches = if leaves > 1 { 1 + leaves / 4 } else { 0 };
+    leaves * leaf + branches * branch
 }
 
 /// Heap bytes of an unsigned big integer's digits, as [`bigint_bytes`].
@@ -107,6 +123,8 @@ enum Item<'a> {
     Constant(&'a Constant),
     Type(&'a TypeTag),
     Data(&'a Data),
+    Datas(&'a List<Data>),
+    Pairs(&'a List<(Data, Data)>),
 }
 
 /// The heap held by a decoded term: its own `Term` nodes (and the argument
@@ -165,9 +183,18 @@ pub fn retained_bytes(root: &Term) -> DecodeWeight {
             },
             Item::Constant(c) => match c {
                 Constant::Unit | Constant::Bool(_) => {}
-                Constant::Integer(n) => w.constant_bytes += bigint_bytes(n),
-                Constant::ByteString(b) => w.constant_bytes += b.capacity(),
-                Constant::String(s) => w.constant_bytes += s.capacity(),
+                Constant::Integer(n) => {
+                    w.constant_bytes += integer_bytes(n, &mut first);
+                }
+                Constant::ByteString(b) => {
+                    w.constant_bytes += byte_string_bytes(b, &mut first);
+                }
+                Constant::String(s) => {
+                    let rc = s.as_rc();
+                    if first(Rc::as_ptr(rc) as *const u8 as usize, Rc::strong_count(rc)) {
+                        w.constant_bytes += 2 * size_of::<usize>() + s.len();
+                    }
+                }
                 Constant::ProtoList {
                     elem_type,
                     elements,
@@ -177,11 +204,17 @@ pub fn retained_bytes(root: &Term) -> DecodeWeight {
                     elements,
                 } => {
                     stack.push(Item::Type(elem_type));
-                    let rc = elements.as_rc();
-                    if first(Rc::as_ptr(rc) as usize, Rc::strong_count(rc)) {
-                        w.constant_bytes += rc_bytes::<Vec<Constant>>()
-                            + elements.capacity() * size_of::<Constant>();
-                        stack.extend(elements.iter().map(Item::Constant));
+                    match elements.parts() {
+                        ListParts::Constants(l) => {
+                            for (ptr, strong, bytes, items) in l.nodes() {
+                                if first(ptr, strong) {
+                                    w.constant_bytes += bytes;
+                                    stack.extend(items.iter().map(Item::Constant));
+                                }
+                            }
+                        }
+                        ListParts::Data(l) => stack.push(Item::Datas(l)),
+                        ListParts::Pairs(l) => stack.push(Item::Pairs(l)),
                     }
                 }
                 Constant::ProtoPair {
@@ -206,15 +239,20 @@ pub fn retained_bytes(root: &Term) -> DecodeWeight {
                         stack.push(Item::Data(d));
                     }
                 }
-                Constant::Bls12_381G1Element(_) => w.constant_bytes += 48,
-                Constant::Bls12_381G2Element(_) => w.constant_bytes += 96,
-                Constant::Bls12_381MlResult(_) => w.constant_bytes += 576,
+                // Only a builtin makes one, so no decoded program holds any.
+                Constant::Bls12_381G1Element(_) => w.constant_bytes += rc_bytes::<[u8; 48]>(),
+                Constant::Bls12_381G2Element(_) => w.constant_bytes += rc_bytes::<[u8; 96]>(),
+                Constant::Bls12_381MlResult(_) => w.constant_bytes += rc_bytes::<[u8; 576]>(),
                 Constant::Value(m) => {
-                    w.constant_bytes += btree_bytes::<Vec<u8>, BTreeMap<Vec<u8>, i128>>(m.len());
-                    for (policy, tokens) in m {
-                        w.constant_bytes +=
-                            policy.capacity() + btree_bytes::<Vec<u8>, i128>(tokens.len());
-                        w.constant_bytes += tokens.keys().map(Vec::capacity).sum::<usize>();
+                    w.constant_bytes += ord_map_bytes::<ByteString, Tokens>(m.len());
+                    // The counts of tokens a policy has: at most one each.
+                    w.constant_bytes += ord_map_bytes::<usize, usize>(m.len());
+                    for (policy, tokens) in m.iter() {
+                        w.constant_bytes += byte_string_bytes(policy, &mut first)
+                            + ord_map_bytes::<ByteString, i128>(tokens.len());
+                        for token in tokens.keys() {
+                            w.constant_bytes += byte_string_bytes(token, &mut first);
+                        }
                     }
                 }
             },
@@ -244,24 +282,35 @@ pub fn retained_bytes(root: &Term) -> DecodeWeight {
                     }
                 }
             },
-            Item::Data(d) => match d {
-                Data::Constr(tag, fields) => {
-                    w.constant_bytes += bigint_bytes(tag) + fields.capacity() * size_of::<Data>();
-                    stack.extend(fields.iter().map(Item::Data));
-                }
-                Data::Map(entries) => {
-                    w.constant_bytes += entries.capacity() * size_of::<(Data, Data)>();
-                    for (k, v) in entries {
-                        stack.push(Item::Data(k));
-                        stack.push(Item::Data(v));
+            Item::Datas(l) => {
+                for (ptr, strong, bytes, items) in l.nodes() {
+                    if first(ptr, strong) {
+                        w.constant_bytes += bytes;
+                        stack.extend(items.iter().map(Item::Data));
                     }
                 }
-                Data::List(items) => {
-                    w.constant_bytes += items.capacity() * size_of::<Data>();
-                    stack.extend(items.iter().map(Item::Data));
+            }
+            Item::Pairs(l) => {
+                for (ptr, strong, bytes, items) in l.nodes() {
+                    if first(ptr, strong) {
+                        w.constant_bytes += bytes;
+                        stack.extend(
+                            items
+                                .iter()
+                                .flat_map(|(k, v)| [Item::Data(k), Item::Data(v)]),
+                        );
+                    }
                 }
-                Data::I(n) => w.constant_bytes += bigint_bytes(n),
-                Data::B(b) => w.constant_bytes += b.capacity(),
+            }
+            Item::Data(d) => match d {
+                Data::Constr(tag, fields) => {
+                    w.constant_bytes += integer_bytes(tag, &mut first);
+                    stack.push(Item::Datas(fields));
+                }
+                Data::Map(entries) => stack.push(Item::Pairs(entries)),
+                Data::List(items) => stack.push(Item::Datas(items)),
+                Data::I(n) => w.constant_bytes += integer_bytes(n, &mut first),
+                Data::B(b) => w.constant_bytes += byte_string_bytes(b, &mut first),
             },
         }
     }

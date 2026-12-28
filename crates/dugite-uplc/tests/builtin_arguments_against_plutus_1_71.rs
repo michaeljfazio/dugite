@@ -50,7 +50,7 @@ fn call(id: BuiltinId, args: impl IntoIterator<Item = Constant>) -> Term {
 }
 
 fn int(i: BigInt) -> Constant {
-    Constant::Integer(i)
+    Constant::Integer(i.into())
 }
 
 fn empty_list(elem_type: TypeTag) -> Constant {
@@ -64,7 +64,12 @@ fn empty_list(elem_type: TypeTag) -> Constant {
 fn value(count: u32, amount: i128) -> Constant {
     let tokens = (0..count).map(|t| (t.to_be_bytes().to_vec(), amount));
     let policies = (count > 0).then(|| (vec![1], tokens.collect()));
-    Constant::Value(policies.into_iter().collect())
+    Constant::Value(
+        policies
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
+    )
 }
 
 /// Value.hs `scaleQuantity`: `quantity (x * y)`, so the product is bounded and
@@ -109,7 +114,7 @@ fn an_empty_list_of_the_wrong_type_is_no_argument() {
     use BuiltinId::{ConstrData, ListData, MapData, WriteBits};
     let data_pair = || TypeTag::Pair(Rc::new(TypeTag::Data), Rc::new(TypeTag::Data));
     let bits = |t| {
-        let bytes = Constant::ByteString(vec![1]);
+        let bytes = Constant::ByteString(vec![1].into());
         call(WriteBits, [bytes, empty_list(t), Constant::Bool(true)])
     };
     let constr = |t| call(ConstrData, [int(0.into()), empty_list(t)]);

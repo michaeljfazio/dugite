@@ -83,7 +83,7 @@ mod tests {
     use std::rc::Rc;
 
     fn int_term(n: i64) -> Term {
-        Term::Const(Constant::Integer(num_bigint::BigInt::from(n)))
+        Term::Const(Constant::Integer(n.into()))
     }
 
     #[test]

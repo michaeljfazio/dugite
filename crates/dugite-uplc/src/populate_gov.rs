@@ -68,7 +68,7 @@ use dugite_primitives::transaction::{
     GovActionId as PrimGovActionId, ProposalProcedure as PrimProposal, ProtocolParamUpdate,
     Rational, Vote as PrimVote, Voter as PrimVoter, VotingProcedure as PrimVotingProcedure,
 };
-use num_bigint::BigInt;
+
 use std::collections::BTreeMap;
 
 // ────────────────────────────────────────────────────────────────────
@@ -170,10 +170,10 @@ pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, Phase
         }
     };
     let return_addr_data = return_stake_cred.to_data();
-    let deposit_data = Data::I(BigInt::from(p.deposit.0));
+    let deposit_data = Data::I(p.deposit.0.into());
     let gov_action_data = gov_action_to_data(&p.gov_action)?;
-    Ok(PlProposalProcedure(Data::Constr(
-        BigInt::from(0),
+    Ok(PlProposalProcedure(Data::constr(
+        0,
         vec![deposit_data, return_addr_data, gov_action_data],
     )))
 }
@@ -218,8 +218,8 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             prev_action_id,
             protocol_param_update,
             policy_hash,
-        } => Data::Constr(
-            BigInt::from(0),
+        } => Data::constr(
+            0,
             vec![
                 maybe_gov_action_id(prev_action_id.as_ref()),
                 // ChangedParameters (#761): the Conway guardrails scripts that
@@ -238,15 +238,12 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
         PrimGovAction::HardForkInitiation {
             prev_action_id,
             protocol_version: (major, minor),
-        } => Data::Constr(
-            BigInt::from(1),
+        } => Data::constr(
+            1,
             vec![
                 maybe_gov_action_id(prev_action_id.as_ref()),
                 // ProtocolVersion: makeIsDataSchemaIndexed [('ProtocolVersion, 0)]
-                Data::Constr(
-                    BigInt::from(0),
-                    vec![Data::I(BigInt::from(*major)), Data::I(BigInt::from(*minor))],
-                ),
+                Data::constr(0, vec![Data::I((*major).into()), Data::I((*minor).into())]),
             ],
         ),
         // Constr 2 [Map Credential Lovelace, Maybe ScriptHash]
@@ -272,20 +269,22 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
                 .map(|(stake, amount)| {
                     (
                         credential_to_plutus(&stake).to_data(),
-                        Data::I(BigInt::from(amount.0)),
+                        Data::I(amount.0.into()),
                     )
                 })
                 .collect();
-            Data::Constr(
-                BigInt::from(2),
-                vec![Data::Map(entries), maybe_script_hash(policy_hash.as_ref())],
+            Data::constr(
+                2,
+                vec![
+                    Data::Map(entries.into()),
+                    maybe_script_hash(policy_hash.as_ref()),
+                ],
             )
         }
         // Constr 3 [Maybe GovActionId]
-        PrimGovAction::NoConfidence { prev_action_id } => Data::Constr(
-            BigInt::from(3),
-            vec![maybe_gov_action_id(prev_action_id.as_ref())],
-        ),
+        PrimGovAction::NoConfidence { prev_action_id } => {
+            Data::constr(3, vec![maybe_gov_action_id(prev_action_id.as_ref())])
+        }
         // Constr 4 [Maybe GovActionId, [ColdCredential], Map ColdCredential Epoch, Rational]
         // ColdCommitteeCredential: newtype deriving ToData from V2.Credential → bare Credential
         // Rational: makeIsDataSchemaIndexed [('Rational, 0)] → Constr 0 [I num, I den]
@@ -320,30 +319,22 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             add_sorted.sort_by(|a, b| a.0.cmp_ledger(b.0));
             let add_map: Vec<(Data, Data)> = add_sorted
                 .into_iter()
-                .map(|(c, epoch)| {
-                    (
-                        credential_to_plutus(c).to_data(),
-                        Data::I(BigInt::from(*epoch)),
-                    )
-                })
+                .map(|(c, epoch)| (credential_to_plutus(c).to_data(), Data::I((*epoch).into())))
                 .collect();
             // Rational: makeIsDataSchemaIndexed [('Rational, 0)] → Constr 0 [I num, I den].
             // #837 item 2: reduced to lowest terms — see `reduce_rational`.
             let (threshold_num, threshold_den) =
                 reduce_rational(threshold.numerator, threshold.denominator);
-            let rational_data = Data::Constr(
-                BigInt::from(0),
-                vec![
-                    Data::I(BigInt::from(threshold_num)),
-                    Data::I(BigInt::from(threshold_den)),
-                ],
+            let rational_data = Data::constr(
+                0,
+                vec![Data::I(threshold_num.into()), Data::I(threshold_den.into())],
             );
-            Data::Constr(
-                BigInt::from(4),
+            Data::constr(
+                4,
                 vec![
                     maybe_gov_action_id(prev_action_id.as_ref()),
-                    Data::List(remove_list),
-                    Data::Map(add_map),
+                    Data::List(remove_list.into()),
+                    Data::Map(add_map.into()),
                     rational_data,
                 ],
             )
@@ -354,12 +345,12 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             prev_action_id,
             constitution,
         } => {
-            let constitution_data = Data::Constr(
-                BigInt::from(0),
+            let constitution_data = Data::constr(
+                0,
                 vec![maybe_script_hash(constitution.script_hash.as_ref())],
             );
-            Data::Constr(
-                BigInt::from(5),
+            Data::constr(
+                5,
                 vec![
                     maybe_gov_action_id(prev_action_id.as_ref()),
                     constitution_data,
@@ -367,7 +358,7 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             )
         }
         // Constr 6 []
-        PrimGovAction::InfoAction => Data::Constr(BigInt::from(6), vec![]),
+        PrimGovAction::InfoAction => Data::constr(6, vec![]),
     };
     Ok(d)
 }
@@ -420,8 +411,8 @@ fn cost_models_to_data(cm: &CostModels) -> Data {
     let mut push_lang = |lang: i64, costs: &Option<Vec<i64>>| {
         if let Some(c) = costs {
             entries.push((
-                Data::I(BigInt::from(lang)),
-                Data::List(c.iter().map(|x| Data::I(BigInt::from(*x))).collect()),
+                Data::I(lang.into()),
+                Data::List(c.iter().map(|x| Data::I((*x).into())).collect()),
             ));
         }
     };
@@ -434,11 +425,11 @@ fn cost_models_to_data(cm: &CostModels) -> Data {
     // that reads the cost-models field of a ParameterChange sees them too.
     for (key, costs) in &cm.unknown_cost_models {
         entries.push((
-            Data::I(BigInt::from(i64::from(*key))),
-            Data::List(costs.iter().map(|x| Data::I(BigInt::from(*x))).collect()),
+            Data::I(i64::from(*key).into()),
+            Data::List(costs.iter().map(|x| Data::I((*x).into())).collect()),
         ));
     }
-    Data::Map(entries)
+    Data::Map(entries.into())
 }
 
 /// Build the Plutus V3 `ChangedParameters` Data for a Conway `ParameterChange`
@@ -469,7 +460,7 @@ fn cost_models_to_data(cm: &CostModels) -> Data {
 /// `extraEntropy` are NOT updatable Conway PParams and have no ppuTag.
 fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
     fn int(v: u64) -> Data {
-        Data::I(BigInt::from(v))
+        Data::I(v.into())
     }
     // UnitInterval / NonNegativeInterval → List [I num, I den] (hand-written
     // `ToPlutusData Rational` in plutus-ledger-api — List, not Constr).
@@ -478,7 +469,7 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
     // `reduce_rational` doc comment for why this must match Haskell exactly.
     fn rat(r: &Rational) -> Data {
         let (num, den) = reduce_rational(r.numerator, r.denominator);
-        Data::List(vec![Data::I(BigInt::from(num)), Data::I(BigInt::from(den))])
+        Data::List(vec![Data::I(num.into()), Data::I(den.into())].into())
     }
     let mut e: Vec<(Data, Data)> = Vec::new();
     // 0–11: classic Shelley parameters.
@@ -531,14 +522,14 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
     if let Some(ref p) = ppu.execution_costs {
         e.push((
             int(19),
-            Data::List(vec![rat(&p.mem_price), rat(&p.step_price)]),
+            Data::List(vec![rat(&p.mem_price), rat(&p.step_price)].into()),
         ));
     }
     if let Some(ref u) = ppu.max_tx_ex_units {
-        e.push((int(20), Data::List(vec![int(u.mem), int(u.steps)])));
+        e.push((int(20), Data::List(vec![int(u.mem), int(u.steps)].into())));
     }
     if let Some(ref u) = ppu.max_block_ex_units {
-        e.push((int(21), Data::List(vec![int(u.mem), int(u.steps)])));
+        e.push((int(21), Data::List(vec![int(u.mem), int(u.steps)].into())));
     }
     if let Some(v) = ppu.max_val_size {
         e.push((int(22), int(v)));
@@ -561,7 +552,7 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
     ) {
         e.push((
             int(25),
-            Data::List(vec![rat(a), rat(b), rat(c), rat(d), rat(f)]),
+            Data::List(vec![rat(a), rat(b), rat(c), rat(d), rat(f)].into()),
         ));
     }
     // 26: dRepVotingThresholds — 10 rationals, set together. Order:
@@ -622,7 +613,7 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
         // (key 33). Emit the full rational, mirroring a0/rho/tau via `rat()`.
         e.push((int(33), rat(v)));
     }
-    Data::Map(e)
+    Data::Map(e.into())
 }
 
 /// Encode `Maybe GovernanceActionId` as Plutus Data.
@@ -633,19 +624,19 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
 /// `script_context.rs`, which already encodes bare bytes for V3).
 fn maybe_gov_action_id(id: Option<&PrimGovActionId>) -> Data {
     match id {
-        None => Data::Constr(BigInt::from(1), vec![]),
+        None => Data::constr(1, vec![]),
         Some(gid) => {
             // GovernanceActionId = Constr 0 [B txid32, I action_idx]
             // V3 TxId = bare BuiltinByteString (deriving newtype ToData).
             // This matches GovActionId::to_data() in script_context.rs.
-            let id_data = Data::Constr(
-                BigInt::from(0),
+            let id_data = Data::constr(
+                0,
                 vec![
-                    Data::B(gid.transaction_id.0.to_vec()),
-                    Data::I(BigInt::from(gid.action_index)),
+                    Data::B(gid.transaction_id.0.to_vec().into()),
+                    Data::I(gid.action_index.into()),
                 ],
             );
-            Data::Constr(BigInt::from(0), vec![id_data])
+            Data::constr(0, vec![id_data])
         }
     }
 }
@@ -655,8 +646,8 @@ fn maybe_gov_action_id(id: Option<&PrimGovActionId>) -> Data {
 /// `Nothing = Constr 1 []`, `Just h = Constr 0 [B28]`.
 fn maybe_script_hash(h: Option<&dugite_primitives::hash::Hash28>) -> Data {
     match h {
-        None => Data::Constr(BigInt::from(1), vec![]),
-        Some(sh) => Data::Constr(BigInt::from(0), vec![Data::B(sh.0.to_vec())]),
+        None => Data::constr(1, vec![]),
+        Some(sh) => Data::constr(0, vec![Data::B(sh.0.to_vec().into())]),
     }
 }
 
@@ -716,23 +707,23 @@ pub fn certificate_to_plutus(c: &PrimCert, major_pv: u32) -> Result<TxCert, Phas
     let bootstrap_phase = major_pv == 9;
     let data = match c {
         PrimCert::StakeRegistration(cred) => {
-            Data::Constr(BigInt::from(0), vec![cred_data(cred), option_int(None)])
+            Data::constr(0, vec![cred_data(cred), option_int(None)])
         }
         PrimCert::StakeDeregistration(cred) => {
-            Data::Constr(BigInt::from(1), vec![cred_data(cred), option_int(None)])
+            Data::constr(1, vec![cred_data(cred), option_int(None)])
         }
         PrimCert::ConwayStakeRegistration {
             credential,
             deposit,
-        } => Data::Constr(
-            BigInt::from(0),
+        } => Data::constr(
+            0,
             vec![
                 cred_data(credential),
                 option_int((!bootstrap_phase).then_some(deposit.0)),
             ],
         ),
-        PrimCert::ConwayStakeDeregistration { credential, refund } => Data::Constr(
-            BigInt::from(1),
+        PrimCert::ConwayStakeDeregistration { credential, refund } => Data::constr(
+            1,
             vec![
                 cred_data(credential),
                 option_int((!bootstrap_phase).then_some(refund.0)),
@@ -741,70 +732,66 @@ pub fn certificate_to_plutus(c: &PrimCert, major_pv: u32) -> Result<TxCert, Phas
         PrimCert::StakeDelegation {
             credential,
             pool_hash,
-        } => Data::Constr(
-            BigInt::from(2),
+        } => Data::constr(
+            2,
             vec![cred_data(credential), delegatee_to_pool(&pool_hash.0)],
         ),
         PrimCert::RegStakeDeleg {
             credential,
             pool_hash,
             deposit,
-        } => Data::Constr(
-            BigInt::from(3),
+        } => Data::constr(
+            3,
             vec![
                 cred_data(credential),
                 delegatee_to_pool(&pool_hash.0),
-                Data::I(BigInt::from(deposit.0)),
+                Data::I(deposit.0.into()),
             ],
         ),
         PrimCert::RegDRep {
             credential,
             deposit,
             ..
-        } => Data::Constr(
-            BigInt::from(4),
-            vec![cred_data(credential), Data::I(BigInt::from(deposit.0))],
-        ),
-        PrimCert::UpdateDRep { credential, .. } => {
-            Data::Constr(BigInt::from(5), vec![cred_data(credential)])
+        } => Data::constr(4, vec![cred_data(credential), Data::I(deposit.0.into())]),
+        PrimCert::UpdateDRep { credential, .. } => Data::constr(5, vec![cred_data(credential)]),
+        PrimCert::UnregDRep { credential, refund } => {
+            Data::constr(6, vec![cred_data(credential), Data::I(refund.0.into())])
         }
-        PrimCert::UnregDRep { credential, refund } => Data::Constr(
-            BigInt::from(6),
-            vec![cred_data(credential), Data::I(BigInt::from(refund.0))],
-        ),
-        PrimCert::PoolRegistration(params) => Data::Constr(
-            BigInt::from(7),
+        PrimCert::PoolRegistration(params) => Data::constr(
+            7,
             vec![
-                Data::B(params.operator.0.to_vec()),
-                Data::B(params.vrf_keyhash.0.to_vec()),
+                Data::B(params.operator.0.to_vec().into()),
+                Data::B(params.vrf_keyhash.0.to_vec().into()),
             ],
         ),
-        PrimCert::PoolRetirement { pool_hash, epoch } => Data::Constr(
-            BigInt::from(8),
-            vec![Data::B(pool_hash.0.to_vec()), Data::I(BigInt::from(*epoch))],
+        PrimCert::PoolRetirement { pool_hash, epoch } => Data::constr(
+            8,
+            vec![
+                Data::B(pool_hash.0.to_vec().into()),
+                Data::I((*epoch).into()),
+            ],
         ),
         PrimCert::CommitteeHotAuth {
             cold_credential,
             hot_credential,
-        } => Data::Constr(
-            BigInt::from(9),
+        } => Data::constr(
+            9,
             vec![cred_data(cold_credential), cred_data(hot_credential)],
         ),
         PrimCert::CommitteeColdResign {
             cold_credential, ..
-        } => Data::Constr(BigInt::from(10), vec![cred_data(cold_credential)]),
+        } => Data::constr(10, vec![cred_data(cold_credential)]),
         // Combined certs: emit as TxCertRegDeleg / TxCertDelegStaking shapes,
         // with the DRep threaded through the `Delegatee` payload (#815).
-        PrimCert::VoteDelegation { credential, drep } => Data::Constr(
-            BigInt::from(2),
-            vec![cred_data(credential), delegatee_vote(drep)],
-        ),
+        PrimCert::VoteDelegation { credential, drep } => {
+            Data::constr(2, vec![cred_data(credential), delegatee_vote(drep)])
+        }
         PrimCert::StakeVoteDelegation {
             credential,
             pool_hash,
             drep,
-        } => Data::Constr(
-            BigInt::from(2),
+        } => Data::constr(
+            2,
             vec![
                 cred_data(credential),
                 delegatee_stake_vote(&pool_hash.0, drep),
@@ -815,24 +802,24 @@ pub fn certificate_to_plutus(c: &PrimCert, major_pv: u32) -> Result<TxCert, Phas
             pool_hash,
             deposit,
             drep,
-        } => Data::Constr(
-            BigInt::from(3),
+        } => Data::constr(
+            3,
             vec![
                 cred_data(credential),
                 delegatee_stake_vote(&pool_hash.0, drep),
-                Data::I(BigInt::from(deposit.0)),
+                Data::I(deposit.0.into()),
             ],
         ),
         PrimCert::VoteRegDeleg {
             credential,
             deposit,
             drep,
-        } => Data::Constr(
-            BigInt::from(3),
+        } => Data::constr(
+            3,
             vec![
                 cred_data(credential),
                 delegatee_vote(drep),
-                Data::I(BigInt::from(deposit.0)),
+                Data::I(deposit.0.into()),
             ],
         ),
         PrimCert::GenesisKeyDelegation { .. } => {
@@ -861,7 +848,7 @@ fn cred_data(c: &PrimCred) -> Data {
 /// type uses `StakingCredential` everywhere a credential appears, NOT the
 /// bare `Credential` (and NOT the Conway V3 `TxCert` shapes).
 fn staking_hash_data(c: &PrimCred) -> Data {
-    Data::Constr(BigInt::from(0), vec![cred_data(c)])
+    Data::constr(0, vec![cred_data(c)])
 }
 
 /// Translate a ledger certificate into the **PlutusV1/V2** `DCert` Data,
@@ -895,32 +882,34 @@ pub fn certificate_to_plutus_v1v2(c: &PrimCert) -> Result<TxCert, PhaseTwoError>
         )))
     };
     let data = match c {
-        PrimCert::StakeRegistration(cred) => {
-            Data::Constr(BigInt::from(0), vec![staking_hash_data(cred)])
-        }
-        PrimCert::StakeDeregistration(cred) => {
-            Data::Constr(BigInt::from(1), vec![staking_hash_data(cred)])
-        }
+        PrimCert::StakeRegistration(cred) => Data::constr(0, vec![staking_hash_data(cred)]),
+        PrimCert::StakeDeregistration(cred) => Data::constr(1, vec![staking_hash_data(cred)]),
         PrimCert::StakeDelegation {
             credential,
             pool_hash,
-        } => Data::Constr(
-            BigInt::from(2),
-            vec![staking_hash_data(credential), Data::B(pool_hash.0.to_vec())],
-        ),
-        PrimCert::PoolRegistration(params) => Data::Constr(
-            BigInt::from(3),
+        } => Data::constr(
+            2,
             vec![
-                Data::B(params.operator.0.to_vec()),
-                Data::B(params.vrf_keyhash.0.to_vec()),
+                staking_hash_data(credential),
+                Data::B(pool_hash.0.to_vec().into()),
             ],
         ),
-        PrimCert::PoolRetirement { pool_hash, epoch } => Data::Constr(
-            BigInt::from(4),
-            vec![Data::B(pool_hash.0.to_vec()), Data::I(BigInt::from(*epoch))],
+        PrimCert::PoolRegistration(params) => Data::constr(
+            3,
+            vec![
+                Data::B(params.operator.0.to_vec().into()),
+                Data::B(params.vrf_keyhash.0.to_vec().into()),
+            ],
         ),
-        PrimCert::GenesisKeyDelegation { .. } => Data::Constr(BigInt::from(5), vec![]),
-        PrimCert::MoveInstantaneousRewards { .. } => Data::Constr(BigInt::from(6), vec![]),
+        PrimCert::PoolRetirement { pool_hash, epoch } => Data::constr(
+            4,
+            vec![
+                Data::B(pool_hash.0.to_vec().into()),
+                Data::I((*epoch).into()),
+            ],
+        ),
+        PrimCert::GenesisKeyDelegation { .. } => Data::constr(5, vec![]),
+        PrimCert::MoveInstantaneousRewards { .. } => Data::constr(6, vec![]),
         // Conway registration / deregistration (with an explicit deposit /
         // refund) translate to the SAME legacy V1/V2 `DCert` as the no-deposit
         // Shelley form — the deposit / refund is silently DROPPED (the
@@ -934,10 +923,10 @@ pub fn certificate_to_plutus_v1v2(c: &PrimCert) -> Result<TxCert, PhaseTwoError>
         // V1/V2 script). The remaining Conway-only certs below have NO legacy
         // `DCert` form, so they correctly stay `CertificateNotSupported`.
         PrimCert::ConwayStakeRegistration { credential, .. } => {
-            Data::Constr(BigInt::from(0), vec![staking_hash_data(credential)])
+            Data::constr(0, vec![staking_hash_data(credential)])
         }
         PrimCert::ConwayStakeDeregistration { credential, .. } => {
-            Data::Constr(BigInt::from(1), vec![staking_hash_data(credential)])
+            Data::constr(1, vec![staking_hash_data(credential)])
         }
         PrimCert::RegStakeDeleg { .. } => return conway_only("RegStakeDeleg"),
         PrimCert::VoteDelegation { .. } => return conway_only("VoteDelegation"),
@@ -963,15 +952,15 @@ pub fn certificates_to_plutus_v1v2(certs: &[PrimCert]) -> Result<Vec<TxCert>, Ph
 /// (Some n). Matches Plutus' canonical Option encoding.
 fn option_int(v: Option<u64>) -> Data {
     match v {
-        None => Data::Constr(BigInt::from(1), vec![]),
-        Some(n) => Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(n))]),
+        None => Data::constr(1, vec![]),
+        Some(n) => Data::constr(0, vec![Data::I(n.into())]),
     }
 }
 
 /// Encode a Plutus `Delegatee::DelegStake(PubKeyHash)` — `Constr 0
 /// [B pool_hash]`. Used by the stake-delegation cert variants.
 fn delegatee_to_pool(pool_hash: &[u8; 28]) -> Data {
-    Data::Constr(BigInt::from(0), vec![Data::B(pool_hash.to_vec())])
+    Data::constr(0, vec![Data::B(pool_hash.to_vec().into())])
 }
 
 /// Encode a [`PrimDRep`] as the Plutus V3 `DRep` Data shape (#815).
@@ -995,33 +984,33 @@ fn delegatee_to_pool(pool_hash: &[u8; 28]) -> Data {
 /// produces.
 fn drep_to_data(drep: &PrimDRep) -> Data {
     match drep {
-        PrimDRep::KeyHash(h32) => Data::Constr(
-            BigInt::from(0),
-            vec![Data::Constr(
-                BigInt::from(0),
-                vec![Data::B(h32.as_bytes()[..28].to_vec())],
+        PrimDRep::KeyHash(h32) => Data::constr(
+            0,
+            vec![Data::constr(
+                0,
+                vec![Data::B(h32.as_bytes()[..28].to_vec().into())],
             )],
         ),
-        PrimDRep::ScriptHash(h28) => Data::Constr(
-            BigInt::from(0),
-            vec![Data::Constr(BigInt::from(1), vec![Data::B(h28.0.to_vec())])],
+        PrimDRep::ScriptHash(h28) => Data::constr(
+            0,
+            vec![Data::constr(1, vec![Data::B(h28.0.to_vec().into())])],
         ),
-        PrimDRep::Abstain => Data::Constr(BigInt::from(1), vec![]),
-        PrimDRep::NoConfidence => Data::Constr(BigInt::from(2), vec![]),
+        PrimDRep::Abstain => Data::constr(1, vec![]),
+        PrimDRep::NoConfidence => Data::constr(2, vec![]),
     }
 }
 
 /// Encode a Plutus `Delegatee::DelegVote(DRep)` — `Constr 1 [drep]`.
 fn delegatee_vote(drep: &PrimDRep) -> Data {
-    Data::Constr(BigInt::from(1), vec![drep_to_data(drep)])
+    Data::constr(1, vec![drep_to_data(drep)])
 }
 
 /// Encode a Plutus `Delegatee::DelegStakeVote(PubKeyHash, DRep)` —
 /// `Constr 2 [B pool_hash, drep]`.
 fn delegatee_stake_vote(pool_hash: &[u8; 28], drep: &PrimDRep) -> Data {
-    Data::Constr(
-        BigInt::from(2),
-        vec![Data::B(pool_hash.to_vec()), drep_to_data(drep)],
+    Data::constr(
+        2,
+        vec![Data::B(pool_hash.to_vec().into()), drep_to_data(drep)],
     )
 }
 
@@ -1044,6 +1033,7 @@ mod tests {
     use dugite_primitives::hash::Hash;
     use dugite_primitives::transaction::{Anchor, GovActionId};
     use dugite_primitives::value::Lovelace;
+    use num_bigint::BigInt;
 
     /// #770: `cost_models_to_data` (the `ChangedParameters` guardrail `Data` a
     /// governance script sees) must include unknown-language entries (keys ≥ 4)
@@ -1061,11 +1051,11 @@ mod tests {
             Data::Map(entries) => {
                 assert_eq!(entries.len(), 2, "V3 + one unknown lang");
                 // Entry 0: (I 2, List [I 100]) — PlutusV3.
-                assert_eq!(entries[0].0, Data::I(BigInt::from(2)));
-                assert_eq!(entries[0].1, Data::List(vec![Data::I(BigInt::from(100))]));
+                assert_eq!(entries[0].0, Data::I(2.into()));
+                assert_eq!(entries[0].1, Data::List(vec![Data::I(100.into())].into()));
                 // Entry 1: (I 4, List [I 200]) — the unknown language.
-                assert_eq!(entries[1].0, Data::I(BigInt::from(4)));
-                assert_eq!(entries[1].1, Data::List(vec![Data::I(BigInt::from(200))]));
+                assert_eq!(entries[1].0, Data::I(4.into()));
+                assert_eq!(entries[1].1, Data::List(vec![Data::I(200.into())].into()));
             }
             other => panic!("expected Data::Map, got {other:?}"),
         }
@@ -1102,14 +1092,14 @@ mod tests {
         let d = certificate_to_plutus_v1v2(&cert).unwrap().0;
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
-                    Data::Constr(
-                        BigInt::from(0),
-                        vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0xaa; 28])])]
+                    Data::constr(
+                        0,
+                        vec![Data::constr(1, vec![Data::B(vec![0xaa; 28].into())])]
                     ),
-                    Data::B(vec![0xbb; 28]),
+                    Data::B(vec![0xbb; 28].into()),
                 ]
             )
         );
@@ -1123,11 +1113,11 @@ mod tests {
         let d = certificate_to_plutus_v1v2(&cert).unwrap().0;
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::Constr(
-                    BigInt::from(0),
-                    vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0x11; 28])])]
+            Data::constr(
+                0,
+                vec![Data::constr(
+                    0,
+                    vec![Data::constr(0, vec![Data::B(vec![0x11; 28].into())])]
                 )]
             )
         );
@@ -1147,11 +1137,11 @@ mod tests {
         };
         assert_eq!(
             certificate_to_plutus_v1v2(&reg).unwrap().0,
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::Constr(
-                    BigInt::from(0),
-                    vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0x11; 28])])]
+            Data::constr(
+                0,
+                vec![Data::constr(
+                    0,
+                    vec![Data::constr(0, vec![Data::B(vec![0x11; 28].into())])]
                 )]
             ),
         );
@@ -1162,11 +1152,11 @@ mod tests {
         };
         assert_eq!(
             certificate_to_plutus_v1v2(&dereg).unwrap().0,
-            Data::Constr(
-                BigInt::from(1),
-                vec![Data::Constr(
-                    BigInt::from(0),
-                    vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0x22; 28])])]
+            Data::constr(
+                1,
+                vec![Data::constr(
+                    0,
+                    vec![Data::constr(1, vec![Data::B(vec![0x22; 28].into())])]
                 )]
             ),
         );
@@ -1190,11 +1180,11 @@ mod tests {
                 // The single field is the DCertDelegDeRegKey shape.
                 assert_eq!(
                     fields[0],
-                    Data::Constr(
-                        BigInt::from(1),
-                        vec![Data::Constr(
-                            BigInt::from(0),
-                            vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0x22; 28])])]
+                    Data::constr(
+                        1,
+                        vec![Data::constr(
+                            0,
+                            vec![Data::constr(1, vec![Data::B(vec![0x22; 28].into())])]
                         )]
                     )
                 );
@@ -1328,16 +1318,16 @@ mod tests {
         assert_eq!(tag, BigInt::from(0));
         assert_eq!(fields.len(), 3);
         // deposit
-        assert_eq!(fields[0], Data::I(BigInt::from(100_000)));
+        assert_eq!(fields[0], Data::I(100_000.into()));
         // return_addr (Plutus Credential::PubKey([0x42; 28]) → Constr 0 [B ...])
         assert!(matches!(
             &fields[1],
             Data::Constr(tag, inner)
-                if tag == &BigInt::from(0) && inner == &vec![Data::B(vec![0x42; 28])]
+                if tag == &BigInt::from(0) && inner == &vec![Data::B(vec![0x42; 28].into())]
         ));
         // gov_action: InfoAction = Constr 6 []
         // Haskell: makeIsDataSchemaIndexed ''GovernanceAction [('InfoAction, 6)]
-        assert_eq!(fields[2], Data::Constr(BigInt::from(6), vec![]));
+        assert_eq!(fields[2], Data::constr(6, vec![]));
     }
 
     #[test]
@@ -1366,7 +1356,7 @@ mod tests {
         };
         assert_eq!(tag, BigInt::from(0));
         assert_eq!(fields.len(), 2);
-        assert_eq!(fields[1], Data::Constr(BigInt::from(1), vec![])); // None
+        assert_eq!(fields[1], Data::constr(1, vec![])); // None
     }
 
     #[test]
@@ -1380,18 +1370,15 @@ mod tests {
             panic!("expected Constr");
         };
         assert_eq!(tag, BigInt::from(0));
-        assert_eq!(
-            fields[1],
-            Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(2_000_000))])
-        );
+        assert_eq!(fields[1], Data::constr(0, vec![Data::I(2_000_000.into())]));
     }
 
     /// `Just n` / `Nothing` as the Plutus `Maybe Integer` field of a V3 `TxCert`.
     fn just(n: i64) -> Data {
-        Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(n))])
+        Data::constr(0, vec![Data::I(n.into())])
     }
     fn nothing() -> Data {
-        Data::Constr(BigInt::from(1), vec![])
+        Data::constr(1, vec![])
     }
 
     #[test]
@@ -1411,16 +1398,13 @@ mod tests {
             let TxCert(d) = certificate_to_plutus(&reg, pv).unwrap();
             assert_eq!(
                 d,
-                Data::Constr(
-                    BigInt::from(0),
-                    vec![cred_data(&key_cred(1)), expected.clone()]
-                ),
+                Data::constr(0, vec![cred_data(&key_cred(1)), expected.clone()]),
                 "registration at pv {pv}"
             );
             let TxCert(d) = certificate_to_plutus(&dereg, pv).unwrap();
             assert_eq!(
                 d,
-                Data::Constr(BigInt::from(1), vec![cred_data(&script_cred(2)), expected]),
+                Data::constr(1, vec![cred_data(&script_cred(2)), expected]),
                 "deregistration at pv {pv}"
             );
         }
@@ -1499,8 +1483,8 @@ mod tests {
             panic!("expected Constr");
         };
         assert_eq!(tag, BigInt::from(7));
-        assert_eq!(fields[0], Data::B(vec![0xaa; 28]));
-        assert_eq!(fields[1], Data::B(vec![0xbb; 32]));
+        assert_eq!(fields[0], Data::B(vec![0xaa; 28].into()));
+        assert_eq!(fields[1], Data::B(vec![0xbb; 32].into()));
     }
 
     #[test]
@@ -1514,7 +1498,7 @@ mod tests {
             panic!("expected Constr");
         };
         assert_eq!(tag, BigInt::from(8));
-        assert_eq!(fields[1], Data::I(BigInt::from(500)));
+        assert_eq!(fields[1], Data::I(500.into()));
     }
 
     #[test]
@@ -1587,9 +1571,9 @@ mod tests {
         let d = drep_to_data(&drep_key(0x11));
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0x11; 28])])]
+            Data::constr(
+                0,
+                vec![Data::constr(0, vec![Data::B(vec![0x11; 28].into())])]
             )
         );
     }
@@ -1599,9 +1583,9 @@ mod tests {
         let d = drep_to_data(&drep_script(0x22));
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0x22; 28])])]
+            Data::constr(
+                0,
+                vec![Data::constr(1, vec![Data::B(vec![0x22; 28].into())])]
             )
         );
     }
@@ -1610,11 +1594,11 @@ mod tests {
     fn drep_to_data_abstain_and_no_confidence() {
         assert_eq!(
             drep_to_data(&dugite_primitives::transaction::DRep::Abstain),
-            Data::Constr(BigInt::from(1), vec![])
+            Data::constr(1, vec![])
         );
         assert_eq!(
             drep_to_data(&dugite_primitives::transaction::DRep::NoConfidence),
-            Data::Constr(BigInt::from(2), vec![])
+            Data::constr(2, vec![])
         );
     }
 
@@ -1628,15 +1612,15 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
                     cred_data(&key_cred(1)),
-                    Data::Constr(
-                        BigInt::from(1),
-                        vec![Data::Constr(
-                            BigInt::from(0),
-                            vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0x33; 28])])]
+                    Data::constr(
+                        1,
+                        vec![Data::constr(
+                            0,
+                            vec![Data::constr(0, vec![Data::B(vec![0x33; 28].into())])]
                         )]
                     ),
                 ]
@@ -1653,15 +1637,15 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
                     cred_data(&script_cred(1)),
-                    Data::Constr(
-                        BigInt::from(1),
-                        vec![Data::Constr(
-                            BigInt::from(0),
-                            vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0x44; 28])])]
+                    Data::constr(
+                        1,
+                        vec![Data::constr(
+                            0,
+                            vec![Data::constr(1, vec![Data::B(vec![0x44; 28].into())])]
                         )]
                     ),
                 ]
@@ -1678,11 +1662,11 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
                     cred_data(&key_cred(1)),
-                    Data::Constr(BigInt::from(1), vec![Data::Constr(BigInt::from(1), vec![])]),
+                    Data::constr(1, vec![Data::constr(1, vec![])]),
                 ]
             )
         );
@@ -1697,11 +1681,11 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
                     cred_data(&key_cred(1)),
-                    Data::Constr(BigInt::from(1), vec![Data::Constr(BigInt::from(2), vec![])]),
+                    Data::constr(1, vec![Data::constr(2, vec![])]),
                 ]
             )
         );
@@ -1719,17 +1703,17 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(2),
+            Data::constr(
+                2,
                 vec![
                     cred_data(&key_cred(1)),
-                    Data::Constr(
-                        BigInt::from(2),
+                    Data::constr(
+                        2,
                         vec![
-                            Data::B(vec![0x55; 28]),
-                            Data::Constr(
-                                BigInt::from(0),
-                                vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0x66; 28])])]
+                            Data::B(vec![0x55; 28].into()),
+                            Data::constr(
+                                0,
+                                vec![Data::constr(0, vec![Data::B(vec![0x66; 28].into())])]
                             ),
                         ]
                     ),
@@ -1751,21 +1735,21 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(3),
+            Data::constr(
+                3,
                 vec![
                     cred_data(&script_cred(1)),
-                    Data::Constr(
-                        BigInt::from(2),
+                    Data::constr(
+                        2,
                         vec![
-                            Data::B(vec![0x77; 28]),
-                            Data::Constr(
-                                BigInt::from(0),
-                                vec![Data::Constr(BigInt::from(1), vec![Data::B(vec![0x88; 28])])]
+                            Data::B(vec![0x77; 28].into()),
+                            Data::constr(
+                                0,
+                                vec![Data::constr(1, vec![Data::B(vec![0x88; 28].into())])]
                             ),
                         ]
                     ),
-                    Data::I(BigInt::from(2_000_000)),
+                    Data::I(2_000_000.into()),
                 ]
             )
         );
@@ -1783,12 +1767,12 @@ mod tests {
         let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(3),
+            Data::constr(
+                3,
                 vec![
                     cred_data(&key_cred(1)),
-                    Data::Constr(BigInt::from(1), vec![Data::Constr(BigInt::from(1), vec![])]),
-                    Data::I(BigInt::from(2_000_000)),
+                    Data::constr(1, vec![Data::constr(1, vec![])]),
+                    Data::I(2_000_000.into()),
                 ]
             )
         );
@@ -1810,7 +1794,7 @@ mod tests {
         // Haskell: makeIsDataSchemaIndexed ''GovernanceAction [('InfoAction, 6)]
         use dugite_primitives::transaction::GovAction;
         let d = gov_action_to_data(&GovAction::InfoAction).unwrap();
-        assert_eq!(d, Data::Constr(BigInt::from(6), vec![]));
+        assert_eq!(d, Data::constr(6, vec![]));
     }
 
     #[test]
@@ -1823,10 +1807,7 @@ mod tests {
             prev_action_id: None,
         })
         .unwrap();
-        assert_eq!(
-            d,
-            Data::Constr(BigInt::from(3), vec![Data::Constr(BigInt::from(1), vec![])])
-        );
+        assert_eq!(d, Data::constr(3, vec![Data::constr(1, vec![])]));
     }
 
     #[test]
@@ -1866,7 +1847,7 @@ mod tests {
             "txid must be bare B(32); got {:?}",
             gaid_fields[0]
         );
-        assert_eq!(gaid_fields[1], Data::I(BigInt::from(3u64)));
+        assert_eq!(gaid_fields[1], Data::I(3u64.into()));
     }
 
     #[test]
@@ -1886,14 +1867,11 @@ mod tests {
         assert_eq!(__tag, &BigInt::from(1), "unexpected Constr tag");
         assert_eq!(fields.len(), 2);
         // fields[0]: Maybe GovActionId = Nothing = Constr 1 []
-        assert_eq!(fields[0], Data::Constr(BigInt::from(1), vec![]));
+        assert_eq!(fields[0], Data::constr(1, vec![]));
         // fields[1]: ProtocolVersion = Constr 0 [I 10, I 0]
         assert_eq!(
             fields[1],
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::I(BigInt::from(10u64)), Data::I(BigInt::from(0u64))]
-            )
+            Data::constr(0, vec![Data::I(10u64.into()), Data::I(0u64.into())])
         );
     }
 
@@ -1927,23 +1905,15 @@ mod tests {
         };
         assert_eq!(__tag, &BigInt::from(0), "unexpected Constr tag");
         assert_eq!(fields.len(), 3);
-        assert_eq!(
-            fields[0],
-            Data::Constr(BigInt::from(1), vec![]),
-            "Nothing prev_action_id"
-        );
-        let expected_v3 = Data::List(v3.iter().map(|x| Data::I(BigInt::from(*x))).collect());
-        let expected_cm = Data::Map(vec![(Data::I(BigInt::from(2u64)), expected_v3)]);
-        let expected_changed = Data::Map(vec![(Data::I(BigInt::from(18u64)), expected_cm)]);
+        assert_eq!(fields[0], Data::constr(1, vec![]), "Nothing prev_action_id");
+        let expected_v3 = Data::List(v3.iter().map(|x| Data::I((*x).into())).collect());
+        let expected_cm = Data::Map(vec![(Data::I(2u64.into()), expected_v3)].into());
+        let expected_changed = Data::Map(vec![(Data::I(18u64.into()), expected_cm)].into());
         assert_eq!(
             fields[1], expected_changed,
             "ChangedParameters must be a Data::Map keyed by ppuTag (18 = costModels, lang 2 = V3)"
         );
-        assert_eq!(
-            fields[2],
-            Data::Constr(BigInt::from(1), vec![]),
-            "Nothing policy_hash"
-        );
+        assert_eq!(fields[2], Data::constr(1, vec![]), "Nothing policy_hash");
     }
 
     #[test]
@@ -1976,19 +1946,16 @@ mod tests {
         };
         assert_eq!(entries.len(), 3, "only the 3 set fields appear");
         // Ascending ppuTag order: 0, 9, 30.
-        assert_eq!(entries[0].0, Data::I(BigInt::from(0u64)));
-        assert_eq!(entries[0].1, Data::I(BigInt::from(44u64)));
-        assert_eq!(entries[1].0, Data::I(BigInt::from(9u64)));
+        assert_eq!(entries[0].0, Data::I(0u64.into()));
+        assert_eq!(entries[0].1, Data::I(44u64.into()));
+        assert_eq!(entries[1].0, Data::I(9u64.into()));
         assert_eq!(
             entries[1].1,
-            Data::List(vec![
-                Data::I(BigInt::from(3u64)),
-                Data::I(BigInt::from(10u64))
-            ]),
+            Data::List(vec![Data::I(3u64.into()), Data::I(10u64.into())].into()),
             "a0 rational must be List[num,den], not Constr"
         );
-        assert_eq!(entries[2].0, Data::I(BigInt::from(30u64)));
-        assert_eq!(entries[2].1, Data::I(BigInt::from(100_000_000_000u64)));
+        assert_eq!(entries[2].0, Data::I(30u64.into()));
+        assert_eq!(entries[2].1, Data::I(100_000_000_000u64.into()));
     }
 
     #[test]
@@ -2018,13 +1985,10 @@ mod tests {
             panic!("ChangedParameters must be Map");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, Data::I(BigInt::from(33u64)), "ppuTag 33");
+        assert_eq!(entries[0].0, Data::I(33u64.into()), "ppuTag 33");
         assert_eq!(
             entries[0].1,
-            Data::List(vec![
-                Data::I(BigInt::from(44u64)),
-                Data::I(BigInt::from(3u64))
-            ]),
+            Data::List(vec![Data::I(44u64.into()), Data::I(3u64.into())].into()),
             "min_fee_ref rational must be List[num,den] (full 44/3, not truncated)"
         );
     }
@@ -2054,9 +2018,9 @@ mod tests {
         // Constitution = Constr 0 [Just(B28)]
         assert_eq!(
             fields[1],
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::Constr(BigInt::from(0), vec![Data::B(vec![0xcc; 28])])]
+            Data::constr(
+                0,
+                vec![Data::constr(0, vec![Data::B(vec![0xcc; 28].into())])]
             )
         );
     }
@@ -2092,9 +2056,9 @@ mod tests {
             "map key must be PubKeyCredential (Constr 0 [B28]); got {:?}",
             entries[0].0
         );
-        assert_eq!(entries[0].1, Data::I(BigInt::from(500_000u64)));
+        assert_eq!(entries[0].1, Data::I(500_000u64.into()));
         // Maybe ScriptHash = Nothing
-        assert_eq!(fields[1], Data::Constr(BigInt::from(1), vec![]));
+        assert_eq!(fields[1], Data::constr(1, vec![]));
     }
 
     #[test]
@@ -2142,15 +2106,12 @@ mod tests {
             "ScriptCredential must be Constr 1; got {:?}",
             add_map[0].0
         );
-        assert_eq!(add_map[0].1, Data::I(BigInt::from(500u64)));
+        assert_eq!(add_map[0].1, Data::I(500u64.into()));
         // fields[3]: Rational = Constr 0 [I 2, I 3]
         // Haskell: makeIsDataSchemaIndexed ''Rational [('Rational, 0)] in plutus-tx
         assert_eq!(
             fields[3],
-            Data::Constr(
-                BigInt::from(0),
-                vec![Data::I(BigInt::from(2u64)), Data::I(BigInt::from(3u64))]
-            ),
+            Data::constr(0, vec![Data::I(2u64.into()), Data::I(3u64.into())]),
             "Rational must be Constr 0 [I num, I den]"
         );
     }
@@ -2217,19 +2178,19 @@ mod tests {
         // entries[0] = Script credential (Constr 1 [B28]) + amount 20.
         assert_eq!(
             entries[0].0,
-            Data::Constr(BigInt::from(1), vec![Data::B(vec![0x02u8; 28])]),
+            Data::constr(1, vec![Data::B(vec![0x02u8; 28].into())]),
             "entries[0] must be the SCRIPT credential (ledger Script < Key); got {:?}",
             entries[0].0
         );
-        assert_eq!(entries[0].1, Data::I(BigInt::from(20u64)));
+        assert_eq!(entries[0].1, Data::I(20u64.into()));
         // entries[1] = Key credential (Constr 0 [B28]) + amount 10.
         assert_eq!(
             entries[1].0,
-            Data::Constr(BigInt::from(0), vec![Data::B(vec![0x01u8; 28])]),
+            Data::constr(0, vec![Data::B(vec![0x01u8; 28].into())]),
             "entries[1] must be the KEY credential; got {:?}",
             entries[1].0
         );
-        assert_eq!(entries[1].1, Data::I(BigInt::from(10u64)));
+        assert_eq!(entries[1].1, Data::I(10u64.into()));
     }
 
     #[test]
@@ -2254,9 +2215,9 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0].0,
-            Data::Constr(BigInt::from(1), vec![Data::B(vec![0x55u8; 28])])
+            Data::constr(1, vec![Data::B(vec![0x55u8; 28].into())])
         );
-        assert_eq!(entries[0].1, Data::I(BigInt::from(7u64)));
+        assert_eq!(entries[0].1, Data::I(7u64.into()));
     }
 
     #[test]
@@ -2296,19 +2257,19 @@ mod tests {
         // add[0] = Script credential (Constr 1) + epoch 200.
         assert_eq!(
             add_map[0].0,
-            Data::Constr(BigInt::from(1), vec![Data::B(vec![0x02u8; 28])]),
+            Data::constr(1, vec![Data::B(vec![0x02u8; 28].into())]),
             "add[0] must be the SCRIPT credential (ledger Script < Key); got {:?}",
             add_map[0].0
         );
-        assert_eq!(add_map[0].1, Data::I(BigInt::from(200u64)));
+        assert_eq!(add_map[0].1, Data::I(200u64.into()));
         // add[1] = Key credential (Constr 0) + epoch 100.
         assert_eq!(
             add_map[1].0,
-            Data::Constr(BigInt::from(0), vec![Data::B(vec![0x01u8; 28])]),
+            Data::constr(0, vec![Data::B(vec![0x01u8; 28].into())]),
             "add[1] must be the KEY credential; got {:?}",
             add_map[1].0
         );
-        assert_eq!(add_map[1].1, Data::I(BigInt::from(100u64)));
+        assert_eq!(add_map[1].1, Data::I(100u64.into()));
     }
 
     #[test]
@@ -2337,9 +2298,9 @@ mod tests {
         assert_eq!(add_map.len(), 1);
         assert_eq!(
             add_map[0].0,
-            Data::Constr(BigInt::from(1), vec![Data::B(vec![0x66u8; 28])])
+            Data::constr(1, vec![Data::B(vec![0x66u8; 28].into())])
         );
-        assert_eq!(add_map[0].1, Data::I(BigInt::from(300u64)));
+        assert_eq!(add_map[0].1, Data::I(300u64.into()));
     }
 
     #[test]
@@ -2369,14 +2330,14 @@ mod tests {
         // remove[0] = Script credential (Constr 1).
         assert_eq!(
             remove_list[0],
-            Data::Constr(BigInt::from(1), vec![Data::B(vec![0x02u8; 28])]),
+            Data::constr(1, vec![Data::B(vec![0x02u8; 28].into())]),
             "remove[0] must be the SCRIPT credential (ledger Script < Key); got {:?}",
             remove_list[0]
         );
         // remove[1] = Key credential (Constr 0).
         assert_eq!(
             remove_list[1],
-            Data::Constr(BigInt::from(0), vec![Data::B(vec![0x01u8; 28])]),
+            Data::constr(0, vec![Data::B(vec![0x01u8; 28].into())]),
             "remove[1] must be the KEY credential; got {:?}",
             remove_list[1]
         );
@@ -2406,7 +2367,7 @@ mod tests {
         assert_eq!(remove_list.len(), 1);
         assert_eq!(
             remove_list[0],
-            Data::Constr(BigInt::from(0), vec![Data::B(vec![0x77u8; 28])])
+            Data::constr(0, vec![Data::B(vec![0x77u8; 28].into())])
         );
     }
 

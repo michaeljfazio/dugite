@@ -47,6 +47,8 @@
 //!   remaining buffer size (the same `safe_alloc_capacity` pattern as
 //!   `dugite-serialization::decode::reader`).
 
+use crate::builtin::cost::{size_of_bytestring, size_of_integer};
+use crate::shared::{ByteString, DataTotals, Integer, List};
 use crate::UplcError;
 use minicbor::data::{Tag, Type};
 use minicbor::{Decoder, Encoder};
@@ -59,15 +61,17 @@ const DATA_CHUNK_LIMIT: usize = 64;
 /// Recursive PlutusData value. Maps 1:1 onto the Haskell
 /// `Plutus.V1.Data` definition.
 ///
-/// `Constr` and `Map` payloads are `Vec` rather than `BTreeMap` because
+/// Every part is shared, as in Haskell: a clone is one reference count, and
+/// the builtins that take `Data` apart or put it together refer to the parts.
+///
+/// `Constr` and `Map` payloads are lists rather than maps because
 /// the on-chain encoding preserves insertion order — sorting on encode
 /// would change the body hash for txs that gossip in non-sorted form,
 /// breaking byte-exact round-trip.
 ///
-/// `Clone`, `PartialEq`/`Eq`, `Hash`, and `Drop` are all hand-written
-/// (not derived) as explicit-stack iterative traversals — see the impls
-/// below (#832).
-#[derive(Debug)]
+/// `PartialEq`/`Eq` and `Hash` are hand-written as explicit-stack iterative
+/// traversals (see the impls below, #832); [`List`] is freed without recursion.
+#[derive(Clone)]
 pub enum Data {
     /// `Constr` — tagged sum: `Constr tag args`.
     ///
@@ -82,16 +86,16 @@ pub enum Data {
     /// transiently inside a running script, never as a deserialised
     /// datum/redeemer/script literal) — see `encode_constr`/
     /// `decode_tagged` below.
-    Constr(BigInt, Vec<Data>),
+    Constr(Integer, List<Data>),
     /// `Map` — list of key-value pairs. Insertion order preserved;
     /// duplicates permitted.
-    Map(Vec<(Data, Data)>),
+    Map(List<(Data, Data)>),
     /// `List` — list of values.
-    List(Vec<Data>),
+    List(List<Data>),
     /// `I` — arbitrary-precision integer.
-    I(BigInt),
+    I(Integer),
     /// `B` — byte string.
-    B(Vec<u8>),
+    B(ByteString),
 }
 
 /// Explicit-stack iterative structural equality.
@@ -105,18 +109,26 @@ pub enum Data {
 /// exact same result as the derived structural comparison (same
 /// variant, same fields, elementwise, in order) for every input; only
 /// the stack behavior changes. See #832.
+///
+/// Lists that are the same in memory are equal without a walk.
 impl PartialEq for Data {
     fn eq(&self, other: &Self) -> bool {
         let mut stack: Vec<(&Data, &Data)> = vec![(self, other)];
         while let Some((a, b)) = stack.pop() {
             match (a, b) {
                 (Data::Constr(ta, fa), Data::Constr(tb, fb)) => {
+                    if ta == tb && fa.same(fb) {
+                        continue;
+                    }
                     if ta != tb || fa.len() != fb.len() {
                         return false;
                     }
                     stack.extend(fa.iter().zip(fb.iter()));
                 }
                 (Data::Map(ea), Data::Map(eb)) => {
+                    if ea.same(eb) {
+                        continue;
+                    }
                     if ea.len() != eb.len() {
                         return false;
                     }
@@ -126,6 +138,9 @@ impl PartialEq for Data {
                     }
                 }
                 (Data::List(la), Data::List(lb)) => {
+                    if la.same(lb) {
+                        continue;
+                    }
                     if la.len() != lb.len() {
                         return false;
                     }
@@ -150,112 +165,13 @@ impl PartialEq for Data {
 
 impl Eq for Data {}
 
-/// Explicit-stack iterative deep clone.
-///
-/// `Data` holds its recursive children by value (`Vec<Data>` /
-/// `Vec<(Data, Data)>`), so `#[derive(Clone)]` recurses one native stack
-/// frame per nesting level — the identical latent stack-overflow class
-/// that `PartialEq`, `Hash`, and `Drop` were hand-written to avoid
-/// (#832), and it was the one impl left derived. A deep clone is still
-/// reachable on the CEK hot path even after `Constant::Data` became
-/// `Rc`-shared (#838 Fix 2): a `Var` lookup (`machine::step`) now clones
-/// only the `Rc` pointer for the *common* case, but a builtin that
-/// destructures a *shared* `Data` (`Rc::strong_count > 1` — e.g.
-/// `unConstrData` on a ScriptContext still referenced elsewhere in the
-/// env) falls back to exactly this deep clone
-/// (`builtin::denotations::data_from_rc`). A nesting depth an adversary
-/// drove to ~10^5–10^6 (repeated `constrData`/`listData`/`mapData`, each
-/// a separately-charged builtin) would overflow the phase-2 evaluation
-/// stack (unguarded, a 2 MiB rayon worker) = process abort = remote DoS
-/// on that fallback path just as much as on the old always-clone path.
-///
-/// This produces the exact same value as the derived clone; only the
-/// stack behavior changes. The clone is assembled bottom-up: a work-stack
-/// of `Task`s drives a post-order traversal, each finished child is
-/// pushed onto `out`, and a `Build*` task pops its children back off
-/// `out` to reassemble the parent. Children are pushed in reverse so they
-/// pop — and therefore land in `out` — in source order (a reordered
-/// `Map`/`Constr` clone would change the body hash: byte-exactness is not
-/// optional here).
-impl Clone for Data {
-    fn clone(&self) -> Self {
-        enum Task<'a> {
-            Descend(&'a Data),
-            BuildConstr(BigInt, usize),
-            BuildList(usize),
-            BuildMap(usize),
-        }
-        let mut tasks: Vec<Task<'_>> = vec![Task::Descend(self)];
-        let mut out: Vec<Data> = Vec::new();
-        while let Some(task) = tasks.pop() {
-            match task {
-                Task::Descend(d) => match d {
-                    Data::Constr(tag, args) => {
-                        tasks.push(Task::BuildConstr(tag.clone(), args.len()));
-                        for child in args.iter().rev() {
-                            tasks.push(Task::Descend(child));
-                        }
-                    }
-                    Data::List(items) => {
-                        tasks.push(Task::BuildList(items.len()));
-                        for child in items.iter().rev() {
-                            tasks.push(Task::Descend(child));
-                        }
-                    }
-                    Data::Map(entries) => {
-                        tasks.push(Task::BuildMap(entries.len()));
-                        // Push value-then-key within each pair, over the
-                        // entries in reverse, so keys and values pop back in
-                        // source order (k0, v0, k1, v1, …).
-                        for (k, v) in entries.iter().rev() {
-                            tasks.push(Task::Descend(v));
-                            tasks.push(Task::Descend(k));
-                        }
-                    }
-                    // Leaves clone directly — bounded, non-recursive.
-                    Data::I(n) => out.push(Data::I(n.clone())),
-                    Data::B(b) => out.push(Data::B(b.clone())),
-                },
-                Task::BuildConstr(tag, n) => {
-                    let start = out.len() - n;
-                    let args = out.split_off(start);
-                    out.push(Data::Constr(tag, args));
-                }
-                Task::BuildList(n) => {
-                    let start = out.len() - n;
-                    let items = out.split_off(start);
-                    out.push(Data::List(items));
-                }
-                Task::BuildMap(n) => {
-                    let start = out.len() - 2 * n;
-                    let flat = out.split_off(start);
-                    let mut entries = Vec::with_capacity(n);
-                    let mut it = flat.into_iter();
-                    while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                        entries.push((k, v));
-                    }
-                    out.push(Data::Map(entries));
-                }
-            }
-        }
-        match out.pop() {
-            Some(root) => root,
-            // Unreachable: every completed subtree pushes exactly one node
-            // onto `out`, and `self` is one subtree, so `out` ends with
-            // exactly one root.
-            None => unreachable!("clone traversal always reduces to exactly one root node"),
-        }
-    }
-}
-
 /// Explicit-stack iterative `Hash`, matching the iterative `PartialEq`
 /// above (clippy's `derived_hash_with_manual_eq` correctly flags a
 /// derived `Hash` alongside a hand-written `PartialEq` as a
 /// consistency risk otherwise). Not currently load-bearing — `Data` is
 /// never used as a hash-map/set key anywhere in this crate — but kept
 /// consistent and non-recursive rather than suppressing the lint,
-/// closing the same latent-recursion class of issue as `PartialEq` and
-/// `Drop` (#832).
+/// closing the same latent-recursion class of issue as `PartialEq` (#832).
 ///
 /// Push/pop order need not match a left-to-right recursive traversal —
 /// it only needs to be deterministic for a given value, which the
@@ -298,117 +214,61 @@ impl std::hash::Hash for Data {
     }
 }
 
-impl Drop for Data {
-    /// Explicit-stack iterative teardown.
-    ///
-    /// `Data` is directly self-recursive (`Vec<Data>`/`Vec<(Data, Data)>`
-    /// fields holding `Data` by value) — unlike the CEK env's cons-list
-    /// (`machine::env::Env`), which is `Rc`-indirected through a
-    /// *separate*, non-`Drop` `Node` type. That distinction matters: a
-    /// naive port of "take children into a worklist, let each emptied
-    /// shell drop normally" does NOT terminate here, because letting a
-    /// popped, already-emptied `Data` value fall out of scope at the end
-    /// of a loop iteration re-enters `Data`'s own `Drop::drop` — forever,
-    /// for every value, since there is no separate non-`Drop` type to
-    /// bottom out into.
-    ///
-    /// Instead, for every popped node this: (1) moves any `Data`
-    /// children onto the explicit work-stack via `mem::take` on the
-    /// container field — sound even though `Data: Drop`, since
-    /// `mem::take` always leaves a fully-initialized replacement value
-    /// behind rather than partially moving out of a live place; (2)
-    /// explicitly drops any genuinely-owned non-`Data` leaf payload
-    /// (`BigInt`/`Vec<u8>`) — including a `Constr` node's own `BigInt`
-    /// tag, which is heap-backed and MUST be taken-and-dropped here
-    /// too, not left for the final `mem::forget` — via the same
-    /// `mem::take`-then-drop technique; and (3) `mem::forget`s the
-    /// now-inert shell so its own `Drop::drop` is never invoked again.
-    /// Step (3) is leak-free: by that point the shell owns only
-    /// default/zero-capacity containers (`Vec::new()`, `BigInt::ZERO` —
-    /// both non-heap-allocating).
-    fn drop(&mut self) {
-        let taken = std::mem::replace(self, Data::B(Vec::new()));
-        let mut stack = vec![taken];
-        while let Some(mut node) = stack.pop() {
-            match &mut node {
-                Data::Constr(tag, args) => {
-                    std::mem::drop(std::mem::take(tag));
-                    stack.extend(std::mem::take(args));
-                }
-                Data::List(items) => stack.extend(std::mem::take(items)),
-                Data::Map(entries) => {
-                    for (k, v) in std::mem::take(entries) {
-                        stack.push(k);
-                        stack.push(v);
-                    }
-                }
-                Data::I(n) => std::mem::drop(std::mem::take(n)),
-                Data::B(b) => std::mem::drop(std::mem::take(b)),
-            }
-            std::mem::forget(node);
+/// Bounded, as the `Debug` of a type is: a tree can be deep, and with shared
+/// parts it prints as large as it is without them.
+impl std::fmt::Debug for Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(_scope) = crate::term::DebugScope::enter() else {
+            return f.write_str("…");
+        };
+        match self {
+            Data::Constr(tag, args) => f.debug_tuple("Constr").field(tag).field(args).finish(),
+            Data::Map(entries) => f.debug_tuple("Map").field(entries).finish(),
+            Data::List(items) => f.debug_tuple("List").field(items).finish(),
+            Data::I(n) => f.debug_tuple("I").field(n).finish(),
+            Data::B(b) => f.debug_tuple("B").field(b).finish(),
         }
     }
 }
 
 impl Data {
-    /// Ergonomic `Constr` constructor: accepts anything `Into<BigInt>`
-    /// (small integer literals included) so call sites that only ever
-    /// build small, in-range tags don't need to spell out
-    /// `BigInt::from(..)` themselves. Semantically identical to
-    /// `Data::Constr(tag.into(), args)`.
-    pub fn constr(tag: impl Into<BigInt>, args: Vec<Data>) -> Data {
-        Data::Constr(tag.into(), args)
+    /// `Constr` with any integer as the tag and any collection as the fields.
+    pub fn constr(tag: impl Into<Integer>, args: impl Into<List<Data>>) -> Data {
+        Data::Constr(tag.into(), args.into())
     }
 
-    /// Consume `self`, extracting the `Constr` tag/args if that's the
-    /// variant, or handing `self` back unchanged (`Err`) otherwise.
-    ///
-    /// Once `Data` implements `Drop` (#832), a plain
-    /// `match self { Data::Constr(tag, args) => .., }` on an *owned*
-    /// `Data` value no longer compiles (E0509: partial moves out of a
-    /// type that implements `Drop` are disallowed). This extracts the
-    /// payload via `mem::take` through a `&mut self` borrow instead —
-    /// sound because `mem::take` always leaves a fully-initialized
-    /// replacement in the field, and the shallow leftover (`self`'s
-    /// `Vec` is now empty) drops in O(1) with no recursion when this
-    /// function returns.
-    pub fn into_constr(mut self) -> Result<(BigInt, Vec<Data>), Data> {
-        match &mut self {
-            Data::Constr(tag, args) => Ok((std::mem::take(tag), std::mem::take(args))),
-            _ => Err(self),
+    /// The tag and fields of a `Constr`, or the value itself.
+    pub fn into_constr(self) -> Result<(Integer, List<Data>), Data> {
+        match self {
+            Data::Constr(tag, args) => Ok((tag, args)),
+            other => Err(other),
         }
     }
 
-    /// See [`Data::into_constr`]; extracts the `Map` entries.
-    pub fn into_map(mut self) -> Result<Vec<(Data, Data)>, Data> {
-        match &mut self {
-            Data::Map(entries) => Ok(std::mem::take(entries)),
-            _ => Err(self),
+    /// The entries of a `Map`, or the value itself.
+    pub fn into_map(self) -> Result<List<(Data, Data)>, Data> {
+        match self {
+            Data::Map(entries) => Ok(entries),
+            other => Err(other),
         }
     }
 
-    /// See [`Data::into_constr`]; extracts the `List` items.
-    pub fn into_list(mut self) -> Result<Vec<Data>, Data> {
-        match &mut self {
-            Data::List(items) => Ok(std::mem::take(items)),
-            _ => Err(self),
-        }
-    }
-
-    /// See [`Data::into_constr`]; extracts the `I` integer.
-    pub fn into_integer(mut self) -> Result<BigInt, Data> {
-        match &mut self {
-            Data::I(n) => Ok(std::mem::take(n)),
-            _ => Err(self),
-        }
-    }
-
-    /// See [`Data::into_constr`]; extracts the `B` byte string.
-    pub fn into_bytes(mut self) -> Result<Vec<u8>, Data> {
-        match &mut self {
-            Data::B(b) => Ok(std::mem::take(b)),
-            _ => Err(self),
-        }
+    /// The memory size and node count that costing uses, in constant time:
+    /// every list keeps those of its elements.
+    pub fn totals(&self) -> DataTotals {
+        let (content, children) = match self {
+            Data::Constr(_, args) => (0, args.totals()),
+            Data::Map(entries) => (0, entries.totals()),
+            Data::List(items) => (0, items.totals()),
+            Data::I(n) => (size_of_integer(n), DataTotals::default()),
+            Data::B(b) => (size_of_bytestring(b), DataTotals::default()),
+        };
+        // `dataNodeRose`: 4 a node.
+        let node = DataTotals {
+            size: 4 + content,
+            nodes: 1,
+        };
+        node.plus(children)
     }
 
     /// Encode the `Data` value to its canonical-on-chain CBOR bytes.
@@ -486,7 +346,7 @@ fn encode_data_inner<W: minicbor::encode::Write>(
 fn encode_constr<W: minicbor::encode::Write>(
     e: &mut Encoder<W>,
     tag: &BigInt,
-    args: &[Data],
+    args: &List<Data>,
 ) -> Result<(), minicbor::encode::Error<W::Error>> {
     // The compact tag-121..127 / tag-1280..1400 forms only apply to a
     // tag in `[0, 127]`; anything else (including any negative or
@@ -539,7 +399,7 @@ fn encode_constr_tag<W: minicbor::encode::Write>(
 
 fn encode_args<W: minicbor::encode::Write>(
     e: &mut Encoder<W>,
-    args: &[Data],
+    args: &List<Data>,
 ) -> Result<(), minicbor::encode::Error<W::Error>> {
     // `Constr i ds` is encoded in Haskell as
     //   `encodeTag t <> encode ds`
@@ -585,7 +445,7 @@ fn encode_args<W: minicbor::encode::Write>(
 /// `blake2b256(serialiseData d)` equal to cardano-node's.
 fn encode_list<W: minicbor::encode::Write>(
     e: &mut Encoder<W>,
-    items: &[Data],
+    items: &List<Data>,
 ) -> Result<(), minicbor::encode::Error<W::Error>> {
     if items.is_empty() {
         e.array(0)?;
@@ -735,20 +595,20 @@ fn decode_data_inner(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcErro
         .map_err(|e| UplcError::CborDecode(format!("datatype: {e}")))?;
     match ty {
         Type::Tag => decode_tagged(d, depth),
-        Type::Array | Type::ArrayIndef => Ok(Data::List(decode_array(d, depth)?)),
-        Type::Map | Type::MapIndef => Ok(Data::Map(decode_map(d, depth)?)),
-        Type::Bytes | Type::BytesIndef => Ok(Data::B(decode_bytes(d)?)),
+        Type::Array | Type::ArrayIndef => Ok(Data::List(decode_array(d, depth)?.into())),
+        Type::Map | Type::MapIndef => Ok(Data::Map(decode_map(d, depth)?.into())),
+        Type::Bytes | Type::BytesIndef => Ok(Data::B(decode_bytes(d)?.into())),
         Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
             let v = d
                 .u64()
                 .map_err(|e| UplcError::CborDecode(format!("uint: {e}")))?;
-            Ok(Data::I(BigInt::from(v)))
+            Ok(Data::I(v.into()))
         }
         Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
             let v = d
                 .i64()
                 .map_err(|e| UplcError::CborDecode(format!("int: {e}")))?;
-            Ok(Data::I(BigInt::from(v)))
+            Ok(Data::I(v.into()))
         }
         Type::Int => {
             // Wide negative outside i64 range — read as `Int` and
@@ -763,7 +623,7 @@ fn decode_data_inner(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcErro
             let parsed = s
                 .parse::<BigInt>()
                 .map_err(|e| UplcError::CborDecode(format!("bigint parse: {e}")))?;
-            Ok(Data::I(parsed))
+            Ok(Data::I(parsed.into()))
         }
         other => Err(UplcError::CborDecode(format!(
             "unexpected CBOR major for Data: {other:?}"
@@ -793,24 +653,24 @@ fn decode_tagged(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcError> {
         (true, 2) => {
             // Positive bignum.
             let bytes = decode_bytes(d)?;
-            Ok(Data::I(BigInt::from_bytes_be(Sign::Plus, &bytes)))
+            Ok(Data::I(BigInt::from_bytes_be(Sign::Plus, &bytes).into()))
         }
         (true, 3) => {
             // Negative bignum: stored as `-1 - n`, so the result is
             // `-1 - magnitude`.
             let bytes = decode_bytes(d)?;
             let magnitude = BigInt::from_bytes_be(Sign::Plus, &bytes);
-            Ok(Data::I(-BigInt::from(1) - magnitude))
+            Ok(Data::I((-BigInt::from(1) - magnitude).into()))
         }
         (_, tag @ 121..=127) => {
             let constr_tag = tag - 121;
             let args = decode_array(d, depth)?;
-            Ok(Data::Constr(BigInt::from(constr_tag), args))
+            Ok(Data::constr(constr_tag, args))
         }
         (_, tag @ 1280..=1400) => {
             let constr_tag = tag - 1280 + 7;
             let args = decode_array(d, depth)?;
-            Ok(Data::Constr(BigInt::from(constr_tag), args))
+            Ok(Data::constr(constr_tag, args))
         }
         (_, 102) => {
             // #831 finding 1: Haskell's `decodeConstrExtended` uses
@@ -828,7 +688,7 @@ fn decode_tagged(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcError> {
                         .u64()
                         .map_err(|e| UplcError::CborDecode(format!("constr-102 tag: {e}")))?;
                     let args = decode_array(d, depth)?;
-                    Ok(Data::Constr(BigInt::from(constr_tag), args))
+                    Ok(Data::constr(constr_tag, args))
                 }
                 Some(n) => Err(UplcError::CborDecode(format!(
                     "tag 102: expected array(2), got Some({n})"
@@ -839,7 +699,7 @@ fn decode_tagged(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcError> {
                         .map_err(|e| UplcError::CborDecode(format!("constr-102 tag: {e}")))?;
                     let args = decode_array(d, depth)?;
                     expect_break(d)?;
-                    Ok(Data::Constr(BigInt::from(constr_tag), args))
+                    Ok(Data::constr(constr_tag, args))
                 }
             }
         }
@@ -1011,7 +871,7 @@ mod tests {
     #[test]
     fn roundtrip_small_int() {
         for n in [-1000i64, -1, 0, 1, 100, 1_000_000] {
-            let d = Data::I(BigInt::from(n));
+            let d = Data::I(n.into());
             assert_eq!(rt(&d), d, "n={n}");
         }
     }
@@ -1019,7 +879,7 @@ mod tests {
     #[test]
     fn roundtrip_bignum_positive() {
         // 2^65 — needs the positive bignum tag.
-        let n = BigInt::from(1u64) << 65;
+        let n = Integer::from(BigInt::from(1u64) << 65);
         let d = Data::I(n);
         assert_eq!(rt(&d), d);
     }
@@ -1029,13 +889,13 @@ mod tests {
         // -(2^65)
         let pos: BigInt = BigInt::from(1u64) << 65;
         let n = -pos;
-        let d = Data::I(n);
+        let d = Data::I(n.into());
         assert_eq!(rt(&d), d);
     }
 
     #[test]
     fn roundtrip_empty_bytes() {
-        let d = Data::B(vec![]);
+        let d = Data::B(vec![].into());
         assert_eq!(rt(&d), d);
     }
 
@@ -1070,10 +930,13 @@ mod tests {
     #[test]
     fn empty_constr_args_are_definite_0x80() {
         // Constr 0 [] → tag 121 (0xd879) + empty list (0x80).
-        let d = Data::Constr(BigInt::from(0), vec![]);
+        let d = Data::constr(0, vec![]);
         assert_eq!(hex::encode(d.to_cbor().unwrap()), "d87980");
         // Bare empty List → 0x80.
-        assert_eq!(hex::encode(Data::List(vec![]).to_cbor().unwrap()), "80");
+        assert_eq!(
+            hex::encode(Data::List(vec![].into()).to_cbor().unwrap()),
+            "80"
+        );
     }
 
     #[test]
@@ -1082,16 +945,16 @@ mod tests {
         //   → d87a 9f ( d879 9f 41ab 07 ff ) ff
         // This is the on-chain shape `d87a9fd8799f…` of the failing-tx
         // datum: the args arrays are INDEFINITE-length.
-        let d = Data::Constr(
-            BigInt::from(1),
-            vec![Data::Constr(
-                BigInt::from(0),
-                vec![Data::B(vec![0xab]), Data::I(BigInt::from(7))],
+        let d = Data::constr(
+            1,
+            vec![Data::constr(
+                0,
+                vec![Data::B(vec![0xab].into()), Data::I(7.into())],
             )],
         );
         assert_eq!(hex::encode(d.to_cbor().unwrap()), "d87a9fd8799f41ab07ffff");
         // Bare non-empty List uses the same indefinite framing.
-        let l = Data::List(vec![Data::I(BigInt::from(1)), Data::I(BigInt::from(2))]);
+        let l = Data::List(vec![Data::I(1.into()), Data::I(2.into())].into());
         assert_eq!(hex::encode(l.to_cbor().unwrap()), "9f0102ff");
     }
 
@@ -1152,7 +1015,7 @@ mod tests {
     #[test]
     fn roundtrip_constr_small_tag() {
         for tag in [0u64, 3, 6] {
-            let d = Data::Constr(BigInt::from(tag), vec![Data::I(BigInt::from(42))]);
+            let d = Data::constr(tag, vec![Data::I(42.into())]);
             assert_eq!(rt(&d), d, "tag={tag}");
         }
     }
@@ -1160,7 +1023,7 @@ mod tests {
     #[test]
     fn roundtrip_constr_medium_tag() {
         for tag in [7u64, 50, 127] {
-            let d = Data::Constr(BigInt::from(tag), vec![Data::I(BigInt::from(42))]);
+            let d = Data::constr(tag, vec![Data::I(42.into())]);
             assert_eq!(rt(&d), d, "tag={tag}");
         }
     }
@@ -1169,7 +1032,7 @@ mod tests {
     fn roundtrip_constr_large_tag() {
         // 128 and above use tag 102 wrapping [tag, args].
         for tag in [128u64, 1000, u64::MAX] {
-            let d = Data::Constr(BigInt::from(tag), vec![]);
+            let d = Data::constr(tag, vec![]);
             assert_eq!(rt(&d), d, "tag={tag}");
         }
     }
@@ -1186,7 +1049,7 @@ mod tests {
     #[test]
     fn out_of_word64_range_constr_tag_encodes_without_panicking_and_does_not_round_trip() {
         // Negative tag: general tag-102 form with a CBOR negint payload.
-        let neg = Data::Constr(BigInt::from(-1), vec![]);
+        let neg = Data::constr(-1, vec![]);
         let neg_bytes = neg
             .to_cbor()
             .expect("negative tag must encode without panicking");
@@ -1202,7 +1065,7 @@ mod tests {
 
         // Oversized (> u64::MAX) tag: general tag-102 form with a bignum payload.
         let huge_tag_value: BigInt = BigInt::from(1u64) << 80;
-        let huge = Data::Constr(huge_tag_value, vec![]);
+        let huge = Data::constr(huge_tag_value, vec![]);
         let huge_bytes = huge
             .to_cbor()
             .expect("oversized tag must encode without panicking");
@@ -1238,7 +1101,7 @@ mod tests {
             (-&two_512 - 1, format!("c35841{one_00_64}")),
         ] {
             assert_eq!(
-                cbor(Data::Constr(tag.clone(), vec![])),
+                cbor(Data::constr(tag.clone(), vec![])),
                 format!("d86682{want}80"),
                 "tag {tag}"
             );
@@ -1252,31 +1115,34 @@ mod tests {
             (-&two_64 - 1, "c349010000000000000000"),
         ] {
             assert_eq!(
-                cbor(Data::Constr(tag.clone(), vec![])),
+                cbor(Data::constr(tag.clone(), vec![])),
                 format!("d86682{want}80"),
                 "tag {tag}"
             );
         }
         assert_eq!(
-            cbor(Data::I(two_512)),
+            cbor(Data::I(two_512.into())),
             format!("c25f5840{}4100ff", &one_00_64[..128])
         );
     }
 
     #[test]
     fn roundtrip_list() {
-        let d = Data::List(vec![
-            Data::I(BigInt::from(1)),
-            Data::I(BigInt::from(2)),
-            Data::B(vec![0xde, 0xad]),
-        ]);
+        let d = Data::List(
+            vec![
+                Data::I(1.into()),
+                Data::I(2.into()),
+                Data::B(vec![0xde, 0xad].into()),
+            ]
+            .into(),
+        );
         assert_eq!(rt(&d), d);
     }
 
     #[test]
     fn roundtrip_large_list_indefinite() {
-        let items: Vec<Data> = (0..100).map(|i| Data::I(BigInt::from(i))).collect();
-        let d = Data::List(items);
+        let items: Vec<Data> = (0..100).map(|i| Data::I(i.into())).collect();
+        let d = Data::List(items.into());
         let bytes = d.to_cbor().unwrap();
         // First byte must be 0x9f (indefinite-length array).
         assert_eq!(bytes[0], 0x9f, "expected indefinite-length array");
@@ -1285,20 +1151,26 @@ mod tests {
 
     #[test]
     fn roundtrip_map() {
-        let d = Data::Map(vec![
-            (Data::B(vec![0x01]), Data::I(BigInt::from(10))),
-            (Data::B(vec![0x02]), Data::I(BigInt::from(20))),
-        ]);
+        let d = Data::Map(
+            vec![
+                (Data::B(vec![0x01].into()), Data::I(10.into())),
+                (Data::B(vec![0x02].into()), Data::I(20.into())),
+            ]
+            .into(),
+        );
         assert_eq!(rt(&d), d);
     }
 
     #[test]
     fn roundtrip_map_preserves_duplicates() {
         // Critical: the encoder must not deduplicate.
-        let d = Data::Map(vec![
-            (Data::B(vec![0x01]), Data::I(BigInt::from(10))),
-            (Data::B(vec![0x01]), Data::I(BigInt::from(20))),
-        ]);
+        let d = Data::Map(
+            vec![
+                (Data::B(vec![0x01].into()), Data::I(10.into())),
+                (Data::B(vec![0x01].into()), Data::I(20.into())),
+            ]
+            .into(),
+        );
         let decoded = rt(&d);
         if let Data::Map(es) = &decoded {
             assert_eq!(es.len(), 2);
@@ -1309,14 +1181,17 @@ mod tests {
 
     #[test]
     fn roundtrip_nested() {
-        let d = Data::Constr(
-            BigInt::from(0),
+        let d = Data::constr(
+            0,
             vec![
-                Data::Map(vec![(
-                    Data::B(b"key".to_vec()),
-                    Data::List(vec![Data::I(BigInt::from(7))]),
-                )]),
-                Data::Constr(BigInt::from(127), vec![Data::I(BigInt::from(-1))]),
+                Data::Map(
+                    vec![(
+                        Data::B(b"key".to_vec().into()),
+                        Data::List(vec![Data::I(7.into())].into()),
+                    )]
+                    .into(),
+                ),
+                Data::constr(127, vec![Data::I((-1).into())]),
             ],
         );
         assert_eq!(rt(&d), d);
@@ -1331,7 +1206,7 @@ mod tests {
         // decoder required `Some(2)` and rejected this.
         let bytes = [0xd8, 0x66, 0x9f, 0x00, 0x80, 0xff];
         let d = Data::from_cbor(&bytes).expect("must accept indefinite tag-102 array");
-        assert_eq!(d, Data::Constr(BigInt::from(0), vec![]));
+        assert_eq!(d, Data::constr(0, vec![]));
     }
 
     #[test]
@@ -1341,16 +1216,13 @@ mod tests {
         // tag 102, indefinite `[1, [42]]`.
         let mut bytes = vec![0xd8, 0x66, 0x9f, 0x01];
         bytes.extend(
-            Data::List(vec![Data::I(BigInt::from(42))])
+            Data::List(vec![Data::I(42.into())].into())
                 .to_cbor()
                 .unwrap(),
         );
         bytes.push(0xff);
         let d = Data::from_cbor(&bytes).expect("must accept indefinite tag-102 array");
-        assert_eq!(
-            d,
-            Data::Constr(BigInt::from(1), vec![Data::I(BigInt::from(42))])
-        );
+        assert_eq!(d, Data::constr(1, vec![Data::I(42.into())]));
     }
 
     #[test]
@@ -1403,10 +1275,10 @@ mod tests {
         // (`0xc2`/`0xc3`) must still decode via the bignum path exactly
         // as before.
         let pos = [0xc2, 0x41, 0x05];
-        assert_eq!(Data::from_cbor(&pos).unwrap(), Data::I(BigInt::from(5)));
+        assert_eq!(Data::from_cbor(&pos).unwrap(), Data::I(5.into()));
         let neg = [0xc3, 0x41, 0x05];
         // tag 3 payload `n` decodes to `-1 - n` = `-6`.
-        assert_eq!(Data::from_cbor(&neg).unwrap(), Data::I(BigInt::from(-6)));
+        assert_eq!(Data::from_cbor(&neg).unwrap(), Data::I((-6).into()));
     }
 
     #[test]
@@ -1463,9 +1335,9 @@ mod tests {
     #[test]
     fn deeply_nested_data_compares_clones_serialises_and_drops_without_overflow() {
         const DEPTH: usize = 200_000;
-        let mut d = Data::I(BigInt::from(0));
+        let mut d = Data::I(0.into());
         for _ in 0..DEPTH {
-            d = Data::List(vec![d]);
+            d = Data::List(vec![d].into());
         }
         // Deep `Clone` — the CEK `Var`-lookup path. Must not overflow and
         // must reproduce the value exactly.
@@ -1492,21 +1364,27 @@ mod tests {
     /// — a silent consensus divergence.
     #[test]
     fn iterative_clone_preserves_structure_and_order() {
-        let d = Data::Constr(
-            BigInt::from(7),
+        let d = Data::constr(
+            7,
             vec![
-                Data::Map(vec![
-                    (Data::I(BigInt::from(1)), Data::B(vec![0xAA])),
-                    (
-                        Data::I(BigInt::from(2)),
-                        Data::List(vec![Data::I(BigInt::from(3))]),
-                    ),
-                ]),
-                Data::List(vec![
-                    Data::I(BigInt::from(-9)),
-                    Data::Constr(BigInt::from(0), vec![Data::B(vec![])]),
-                ]),
-                Data::B(vec![1, 2, 3, 4]),
+                Data::Map(
+                    vec![
+                        (Data::I(1.into()), Data::B(vec![0xAA].into())),
+                        (
+                            Data::I(2.into()),
+                            Data::List(vec![Data::I(3.into())].into()),
+                        ),
+                    ]
+                    .into(),
+                ),
+                Data::List(
+                    vec![
+                        Data::I((-9).into()),
+                        Data::constr(0, vec![Data::B(vec![].into())]),
+                    ]
+                    .into(),
+                ),
+                Data::B(vec![1, 2, 3, 4].into()),
             ],
         );
         let cloned = d.clone();
@@ -1520,7 +1398,7 @@ mod tests {
 
     #[test]
     fn rejects_trailing_bytes() {
-        let d = Data::I(BigInt::from(1));
+        let d = Data::I(1.into());
         let mut bytes = d.to_cbor().unwrap();
         bytes.push(0x00);
         let err = Data::from_cbor(&bytes).expect_err("must reject trailing");
@@ -1560,15 +1438,16 @@ mod tests {
     fn arb_data() -> impl proptest::strategy::Strategy<Value = Data> {
         use proptest::prelude::*;
         let leaf = prop_oneof![
-            any::<i64>().prop_map(|n| Data::I(BigInt::from(n))),
-            prop::collection::vec(any::<u8>(), 0..32).prop_map(Data::B),
+            any::<i64>().prop_map(|n| Data::I(n.into())),
+            prop::collection::vec(any::<u8>(), 0..32).prop_map(|b| Data::B(b.into())),
         ];
         leaf.prop_recursive(4, 64, 4, |inner| {
             prop_oneof![
                 (0u64..200, prop::collection::vec(inner.clone(), 0..4))
-                    .prop_map(|(tag, args)| Data::Constr(BigInt::from(tag), args)),
-                prop::collection::vec(inner.clone(), 0..4).prop_map(Data::List),
-                prop::collection::vec((inner.clone(), inner.clone()), 0..4).prop_map(Data::Map),
+                    .prop_map(|(tag, args)| Data::Constr(tag.into(), args.into())),
+                prop::collection::vec(inner.clone(), 0..4).prop_map(|l| Data::List(l.into())),
+                prop::collection::vec((inner.clone(), inner.clone()), 0..4)
+                    .prop_map(|l| Data::Map(l.into())),
             ]
         })
     }

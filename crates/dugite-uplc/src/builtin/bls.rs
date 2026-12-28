@@ -24,9 +24,12 @@
 #![allow(unsafe_code)]
 
 use crate::machine::value::Value;
+use crate::shared::{ByteString, Integer};
 use crate::term::{BuiltinId, Constant, TypeTag};
 use crate::UplcError;
 use num_bigint::BigInt;
+
+use std::rc::Rc;
 
 use blst::{
     blst_fp12, blst_fp12_finalverify, blst_fp12_mul, blst_hash_to_g1, blst_hash_to_g2,
@@ -279,7 +282,9 @@ fn g1_hash_to_group(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError>
 
 fn g1_compress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     let p = take_one_g1(args, id)?;
-    Ok(Value::Const(Constant::ByteString(compress_g1(&p).to_vec())))
+    Ok(Value::Const(Constant::ByteString(
+        compress_g1(&p).as_slice().into(),
+    )))
 }
 
 fn g1_uncompress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
@@ -301,7 +306,7 @@ fn g1_uncompress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     uncompress_g1(&bs, id)?;
     let mut arr = [0u8; G1_COMPRESSED_BYTES];
     arr.copy_from_slice(&bs);
-    Ok(Value::Const(Constant::Bls12_381G1Element(Box::new(arr))))
+    Ok(Value::Const(Constant::Bls12_381G1Element(Rc::new(arr))))
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +393,9 @@ fn g2_hash_to_group(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError>
 
 fn g2_compress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     let p = take_one_g2(args, id)?;
-    Ok(Value::Const(Constant::ByteString(compress_g2(&p).to_vec())))
+    Ok(Value::Const(Constant::ByteString(
+        compress_g2(&p).as_slice().into(),
+    )))
 }
 
 fn g2_uncompress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
@@ -408,7 +415,7 @@ fn g2_uncompress(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     uncompress_g2(&bs, id)?;
     let mut arr = [0u8; G2_COMPRESSED_BYTES];
     arr.copy_from_slice(&bs);
-    Ok(Value::Const(Constant::Bls12_381G2Element(Box::new(arr))))
+    Ok(Value::Const(Constant::Bls12_381G2Element(Rc::new(arr))))
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +436,7 @@ fn miller_loop(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     }
     let mut out = blst_fp12::default();
     unsafe { blst_miller_loop(&mut out, &g2_aff, &g1_aff) };
-    Ok(Value::Const(Constant::Bls12_381MlResult(Box::new(
+    Ok(Value::Const(Constant::Bls12_381MlResult(Rc::new(
         fp12_to_bytes(&out),
     ))))
 }
@@ -442,7 +449,7 @@ fn mul_ml(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
     let b_fp = fp12_from_bytes(&b)?;
     let mut out = blst_fp12::default();
     unsafe { blst_fp12_mul(&mut out, &a_fp, &b_fp) };
-    Ok(Value::Const(Constant::Bls12_381MlResult(Box::new(
+    Ok(Value::Const(Constant::Bls12_381MlResult(Rc::new(
         fp12_to_bytes(&out),
     ))))
 }
@@ -670,11 +677,11 @@ fn compress_g2(p: &blst_p2) -> [u8; G2_COMPRESSED_BYTES] {
 }
 
 fn g1_to_value(p: &blst_p1) -> Value {
-    Value::Const(Constant::Bls12_381G1Element(Box::new(compress_g1(p))))
+    Value::Const(Constant::Bls12_381G1Element(Rc::new(compress_g1(p))))
 }
 
 fn g2_to_value(p: &blst_p2) -> Value {
-    Value::Const(Constant::Bls12_381G2Element(Box::new(compress_g2(p))))
+    Value::Const(Constant::Bls12_381G2Element(Rc::new(compress_g2(p))))
 }
 
 fn fp12_to_bytes(fp: &blst_fp12) -> [u8; FP12_BYTES] {
@@ -839,7 +846,7 @@ fn unwrap_g2_bytes(v: Option<Value>, id: BuiltinId) -> Result<Vec<u8>, UplcError
 
 fn unwrap_ml_bytes(v: Option<Value>, id: BuiltinId) -> Result<[u8; FP12_BYTES], UplcError> {
     match v {
-        Some(Value::Const(Constant::Bls12_381MlResult(boxed))) => Ok(*boxed),
+        Some(Value::Const(Constant::Bls12_381MlResult(bytes))) => Ok(*bytes),
         Some(other) => Err(UplcError::BuiltinTypeError {
             builtin: id.name(),
             reason: format!(
@@ -854,7 +861,7 @@ fn unwrap_ml_bytes(v: Option<Value>, id: BuiltinId) -> Result<[u8; FP12_BYTES], 
     }
 }
 
-fn unwrap_bytes(v: Option<Value>, id: BuiltinId) -> Result<Vec<u8>, UplcError> {
+fn unwrap_bytes(v: Option<Value>, id: BuiltinId) -> Result<ByteString, UplcError> {
     match v {
         Some(Value::Const(Constant::ByteString(b))) => Ok(b),
         Some(other) => Err(UplcError::BuiltinTypeError {
@@ -903,7 +910,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
     // contents, and independent of whether it is empty (#827). A list
     // declared `(list bool) []` must fail here exactly like a non-empty
     // wrongly-typed list would, rather than unlifting as `[]`.
-    let scalars: Vec<BigInt> = match scalars_val {
+    let scalars: Vec<Integer> = match scalars_val {
         Value::Const(Constant::ProtoList {
             elem_type,
             elements,
@@ -917,7 +924,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
                 });
             }
             elements
-                .into_iter()
+                .iter()
                 .map(|c| match c {
                     Constant::Integer(i) => Ok(i),
                     other => Err(UplcError::BuiltinTypeError {
@@ -945,7 +952,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
         Bls12_381_G1_MultiScalarMul => {
             // Unwrap the G1 point list. Same declared-elem_type check as
             // the scalar list above (#827) — including for an empty list.
-            let points_bytes: Vec<Vec<u8>> = match points_val {
+            let points_bytes: Vec<Rc<[u8; 48]>> = match points_val {
                 Value::Const(Constant::ProtoList {
                     elem_type,
                     elements,
@@ -959,9 +966,9 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
                         });
                     }
                     elements
-                        .into_iter()
+                        .iter()
                         .map(|c| match c {
-                            Constant::Bls12_381G1Element(boxed) => Ok(boxed.to_vec()),
+                            Constant::Bls12_381G1Element(point) => Ok(point),
                             other => Err(UplcError::BuiltinTypeError {
                                 builtin: id.name(),
                                 reason: format!(
@@ -996,7 +1003,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
                         reason: "scalar is out of range (|s| >= r)".to_string(),
                     });
                 }
-                let p = decompress_g1_trusted(&p_bytes, id)?;
+                let p = decompress_g1_trusted(&p_bytes[..], id)?;
                 let scalar = bigint_to_blst_scalar(&s);
                 let mut term = blst_p1::default();
                 // SAFETY: `term`, `p` are valid blst_p1; scalar is 32
@@ -1008,7 +1015,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
         }
         Bls12_381_G2_MultiScalarMul => {
             // Same declared-elem_type check as G1 above (#827).
-            let points_bytes: Vec<Vec<u8>> = match points_val {
+            let points_bytes: Vec<Rc<[u8; 96]>> = match points_val {
                 Value::Const(Constant::ProtoList {
                     elem_type,
                     elements,
@@ -1022,9 +1029,9 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
                         });
                     }
                     elements
-                        .into_iter()
+                        .iter()
                         .map(|c| match c {
-                            Constant::Bls12_381G2Element(boxed) => Ok(boxed.to_vec()),
+                            Constant::Bls12_381G2Element(point) => Ok(point),
                             other => Err(UplcError::BuiltinTypeError {
                                 builtin: id.name(),
                                 reason: format!(
@@ -1054,7 +1061,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
                         reason: "scalar is out of range (|s| >= r)".to_string(),
                     });
                 }
-                let p = decompress_g2_trusted(&p_bytes, id)?;
+                let p = decompress_g2_trusted(&p_bytes[..], id)?;
                 let scalar = bigint_to_blst_scalar(&s);
                 let mut term = blst_p2::default();
                 unsafe { blst_p2_mult(&mut term, &p, scalar.as_ptr(), scalar.len() * 8) };
@@ -1069,7 +1076,7 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
     }
 }
 
-fn unwrap_integer_for_bls(v: Option<Value>, id: BuiltinId) -> Result<BigInt, UplcError> {
+fn unwrap_integer_for_bls(v: Option<Value>, id: BuiltinId) -> Result<Integer, UplcError> {
     match v {
         Some(Value::Const(Constant::Integer(i))) => Ok(i),
         Some(other) => Err(UplcError::BuiltinTypeError {
@@ -1088,7 +1095,7 @@ mod tests {
     use super::*;
 
     fn bs(b: &[u8]) -> Value {
-        Value::Const(Constant::ByteString(b.to_vec()))
+        Value::Const(Constant::ByteString(b.to_vec().into()))
     }
 
     #[test]
@@ -1218,7 +1225,7 @@ mod tests {
             vec![bs(b"repeated-base"), bs(b"dst")],
         )
         .unwrap();
-        let scalar = Value::Const(Constant::Integer(BigInt::from(7)));
+        let scalar = Value::Const(Constant::Integer(7.into()));
         let r1 = denote_bls(
             BuiltinId::Bls12_381_G1_ScalarMul,
             vec![scalar.clone(), base.clone()],
@@ -1402,7 +1409,7 @@ mod tests {
         assert_type_error(denote_bls(BuiltinId::Bls12_381_G1_Neg, vec![as_bs()]));
         assert_type_error(denote_bls(
             BuiltinId::Bls12_381_G1_ScalarMul,
-            vec![Value::Const(Constant::Integer(BigInt::from(3))), as_bs()],
+            vec![Value::Const(Constant::Integer(3.into())), as_bs()],
         ));
         assert_type_error(denote_bls(
             BuiltinId::Bls12_381_G1_Equal,
@@ -1433,7 +1440,7 @@ mod tests {
         assert_type_error(denote_bls(BuiltinId::Bls12_381_G2_Neg, vec![as_bs()]));
         assert_type_error(denote_bls(
             BuiltinId::Bls12_381_G2_ScalarMul,
-            vec![Value::Const(Constant::Integer(BigInt::from(3))), as_bs()],
+            vec![Value::Const(Constant::Integer(3.into())), as_bs()],
         ));
         assert_type_error(denote_bls(
             BuiltinId::Bls12_381_G2_Equal,
@@ -1561,16 +1568,16 @@ mod tests {
         let scalars = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Integer,
             elements: vec![
-                Constant::Integer(BigInt::from(7)),
+                Constant::Integer(7.into()),
                 // No matching point for this second scalar — must be
                 // ignored, not cause a BuiltinFailure.
-                Constant::Integer(BigInt::from(99)),
+                Constant::Integer(99.into()),
             ]
             .into(),
         });
         let points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G1Element,
-            elements: vec![Constant::Bls12_381G1Element(Box::new(p0_bytes))].into(),
+            elements: vec![Constant::Bls12_381G1Element(Box::new(p0_bytes).into())].into(),
         });
         let msm_result = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G1_MultiScalarMul,
@@ -1580,7 +1587,7 @@ mod tests {
 
         let expected = denote_bls(
             BuiltinId::Bls12_381_G1_ScalarMul,
-            vec![Value::Const(Constant::Integer(BigInt::from(7))), p0],
+            vec![Value::Const(Constant::Integer(7.into())), p0],
         )
         .unwrap();
 

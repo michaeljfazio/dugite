@@ -1043,6 +1043,7 @@ dependencies = [
  "dugite-serialization",
  "ed25519-dalek",
  "hex",
+ "imbl",
  "k256",
  "minicbor 0.26.5",
  "num-bigint",

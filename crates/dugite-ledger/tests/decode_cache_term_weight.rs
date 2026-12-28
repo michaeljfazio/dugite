@@ -309,10 +309,9 @@ fn wide_data_map_script(n: usize) -> Vec<u8> {
 fn big_int_script(n: usize) -> Vec<u8> {
     Program {
         version: Program::version_triple(1, 0, 0),
-        term: Term::Const(Constant::Integer(num_bigint::BigInt::from_bytes_be(
-            num_bigint::Sign::Plus,
-            &vec![0xa5; n],
-        ))),
+        term: Term::Const(Constant::Integer(
+            num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &vec![0xa5; n]).into(),
+        )),
     }
     .to_cbor()
     .expect("encode")
@@ -329,10 +328,10 @@ fn value_script(n: usize) -> Vec<u8> {
                 std::collections::BTreeMap::from([(Vec::new(), 1i128)]),
             )
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     Program {
         version: Program::version_triple(1, 0, 0),
-        term: Term::Const(Constant::Value(outer)),
+        term: Term::Const(Constant::Value(outer.into())),
     }
     .to_cbor()
     .expect("encode")
@@ -346,10 +345,9 @@ fn value_tokens_script(n: usize) -> Vec<u8> {
         .collect();
     Program {
         version: Program::version_triple(1, 0, 0),
-        term: Term::Const(Constant::Value(std::collections::BTreeMap::from([(
-            b"p".to_vec(),
-            tokens,
-        )]))),
+        term: Term::Const(Constant::Value(
+            std::collections::BTreeMap::from([(b"p".to_vec(), tokens)]).into(),
+        )),
     }
     .to_cbor()
     .expect("encode")

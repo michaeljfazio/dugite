@@ -327,16 +327,16 @@ pub fn plutus_data_to_data(p: &PrimPlutusData) -> Data {
                         tasks.push(Task::Descend(k));
                     }
                 }
-                PrimPlutusData::Integer(n) => out.push(Data::I(n.clone())),
-                PrimPlutusData::Bytes(b) => out.push(Data::B(b.clone())),
+                PrimPlutusData::Integer(n) => out.push(Data::I(n.clone().into())),
+                PrimPlutusData::Bytes(b) => out.push(Data::B(b.clone().into())),
             },
             Task::BuildConstr(tag, n) => {
                 let args = out.split_off(out.len() - n);
-                out.push(Data::Constr(num_bigint::BigInt::from(tag), args));
+                out.push(Data::constr(tag, args));
             }
             Task::BuildList(n) => {
                 let items = out.split_off(out.len() - n);
-                out.push(Data::List(items));
+                out.push(Data::List(items.into()));
             }
             Task::BuildMap(n) => {
                 let flat = out.split_off(out.len() - 2 * n);
@@ -345,7 +345,7 @@ pub fn plutus_data_to_data(p: &PrimPlutusData) -> Data {
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
                     entries.push((k, v));
                 }
-                out.push(Data::Map(entries));
+                out.push(Data::Map(entries.into()));
             }
         }
     }
@@ -1701,10 +1701,10 @@ mod tests {
     #[test]
     fn plutus_data_to_data_translates_primitive_leaves() {
         let i = PrimPlutusData::Integer(BigInt::from(-42));
-        assert_eq!(plutus_data_to_data(&i), Data::I(BigInt::from(-42)));
+        assert_eq!(plutus_data_to_data(&i), Data::I((-42).into()));
 
         let b = PrimPlutusData::Bytes(b"hello".to_vec());
-        assert_eq!(plutus_data_to_data(&b), Data::B(b"hello".to_vec()));
+        assert_eq!(plutus_data_to_data(&b), Data::B(b"hello".to_vec().into()));
     }
 
     #[test]
@@ -1720,12 +1720,12 @@ mod tests {
         let d = plutus_data_to_data(&p);
         assert_eq!(
             d,
-            Data::Constr(
-                BigInt::from(3),
+            Data::constr(
+                3,
                 vec![
-                    Data::I(BigInt::from(1)),
-                    Data::B(vec![0xff, 0xee]),
-                    Data::List(vec![Data::I(BigInt::from(2))]),
+                    Data::I(1.into()),
+                    Data::B(vec![0xff, 0xee].into()),
+                    Data::List(vec![Data::I(2.into())].into()),
                 ]
             )
         );
@@ -1747,8 +1747,8 @@ mod tests {
         match &d {
             Data::Map(entries) => {
                 assert_eq!(entries.len(), 2);
-                assert_eq!(entries[0].0, Data::I(BigInt::from(2))); // input order preserved
-                assert_eq!(entries[1].0, Data::I(BigInt::from(1)));
+                assert_eq!(entries[0].0, Data::I(2.into())); // input order preserved
+                assert_eq!(entries[1].0, Data::I(1.into()));
             }
             other => panic!("expected Map, got {other:?}"),
         }
@@ -1804,7 +1804,7 @@ mod tests {
         };
         assert_eq!(
             output_datum_to_plutus(&inline),
-            PlOutputDatum::Inline(Data::I(BigInt::from(7)))
+            PlOutputDatum::Inline(Data::I(7.into()))
         );
     }
 

@@ -1147,7 +1147,7 @@ pub(super) mod tests {
         use dugite_uplc::term::{Constant, Term};
         let script = dugite_uplc::Program {
             version: dugite_uplc::Program::version_triple(1, 0, 0),
-            term: Term::Const(Constant::ByteString(vec![0x4d; 200_000])),
+            term: Term::Const(Constant::ByteString(vec![0x4d; 200_000].into())),
         }
         .to_cbor()
         .expect("encode script");

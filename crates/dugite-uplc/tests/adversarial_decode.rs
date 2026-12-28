@@ -78,7 +78,7 @@ fn data_from_cbor_rejects_malformed_input() {
         );
     }
     // Positive control: a small Constr round-trips.
-    let d = Data::constr(0, vec![Data::I(42.into()), Data::B(vec![1, 2, 3])]);
+    let d = Data::constr(0, vec![Data::I(42.into()), Data::B(vec![1, 2, 3].into())]);
     let bytes = d.to_cbor().expect("encode");
     assert_eq!(Data::from_cbor(&bytes).expect("decode"), d);
 }

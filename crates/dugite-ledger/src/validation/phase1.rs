@@ -8356,9 +8356,7 @@ mod tests {
     fn minimal_plutus_program_flat() -> Vec<u8> {
         let p = dugite_uplc::program::Program {
             version: dugite_uplc::program::Program::version_triple(1, 0, 0),
-            term: dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Integer(
-                num_bigint::BigInt::from(0),
-            )),
+            term: dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Integer(0.into())),
         };
         p.to_flat().expect("flat-encode minimal Plutus program")
     }
@@ -8375,9 +8373,7 @@ mod tests {
     fn minimal_plutus_program_cbor() -> Vec<u8> {
         let p = dugite_uplc::program::Program {
             version: dugite_uplc::program::Program::version_triple(1, 0, 0),
-            term: dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Integer(
-                num_bigint::BigInt::from(0),
-            )),
+            term: dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Integer(0.into())),
         };
         p.to_cbor().expect("cbor-encode minimal Plutus program")
     }

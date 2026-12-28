@@ -42,7 +42,7 @@ fn main() {
     );
 
     let mut tracker = BudgetTracker::new_counting();
-    let mut logs: Vec<String> = Vec::new();
+    let mut logs: Vec<dugite_uplc::Text> = Vec::new();
     // By default the protocol version that matches the variant, so the caser
     // is the one Haskell would select there.
     let pv = match std::env::args().nth(3) {

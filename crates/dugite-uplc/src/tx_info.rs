@@ -240,7 +240,7 @@ mod tests {
         });
         let ctx = ScriptContextV3 {
             tx_info: std::rc::Rc::new(info),
-            redeemer: Data::I(BigInt::from(0)),
+            redeemer: Data::I(0.into()),
             script_info: ScriptInfo::Rewarding(Credential::PubKey([1u8; 28])),
         };
         let d = ctx.to_data();

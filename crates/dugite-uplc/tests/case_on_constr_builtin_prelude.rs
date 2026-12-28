@@ -37,7 +37,6 @@
 //! rather than a shape sample, in `upstream_plutus_examples.rs`.
 
 use dugite_uplc::{Constant, Data, Program, Term};
-use num_bigint::BigInt;
 use std::rc::Rc;
 
 /// Inner flat bytes (post-CBOR-unwrap) of the program described above.
@@ -91,10 +90,7 @@ fn decode_succeeds() {
 fn cek_reaches_body_no_var_lookup_failure() {
     let p = Program::from_cbor(CASE_ON_CONSTR_PRELUDE_CBOR)
         .expect("decode canonical Aiken V3 always-true");
-    let stub_ctx = Data::Constr(
-        BigInt::from(0),
-        vec![Data::Constr(BigInt::from(0), vec![]); 4],
-    );
+    let stub_ctx = Data::constr(0, vec![Data::constr(0, vec![]); 4]);
     let applied = Term::App(
         Rc::new(p.term),
         Rc::new(Term::Const(Constant::Data(stub_ctx.into()))),
