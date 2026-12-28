@@ -9,10 +9,9 @@
 mod dijkstra_world;
 
 use dijkstra_world::*;
-use dugite_ledger::eras::dijkstra_unjudged::runs_unjudged_script;
-use dugite_ledger::state::{BlockValidationMode, DRepRegistration, LedgerError};
+use dugite_ledger::state::{BlockValidationMode, DRepRegistration};
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::{blake2b_224, blake2b_224_tagged, Hash32};
+use dugite_primitives::hash::{blake2b_224, Hash32};
 use dugite_primitives::transaction::*;
 use dugite_primitives::value::Lovelace;
 use std::sync::Arc;
@@ -505,36 +504,6 @@ fn a_transaction_runs_the_scripts_it_creates() {
 // ---------------------------------------------------------------------------
 // What stays refused
 // ---------------------------------------------------------------------------
-
-#[test]
-fn a_v4_script_from_the_utxo_stops_the_node_only_where_it_runs() {
-    let v4 = vec![1, 2, 3];
-    let world = |runs: bool| {
-        let mut world = World::new(Era::Dijkstra);
-        world.read(ScriptRef::PlutusV4(v4.clone()));
-        if runs {
-            world.mint(blake2b_224_tagged(4, &v4));
-            world.redeem(RedeemerTag::Mint);
-        }
-        world.finish();
-        world
-    };
-    let mut idle = world(false);
-    assert_eq!(
-        runs_unjudged_script(&idle.tx, &idle.ledger.utxo.utxo_set),
-        None
-    );
-    idle.block().unwrap();
-    let mut running = world(true);
-    let form = runs_unjudged_script(&running.tx, &running.ledger.utxo.utxo_set);
-    assert_eq!(form, Some("a PlutusV4 script"));
-    match running.block() {
-        Err(LedgerError::UnjudgedTransaction { form, .. }) => {
-            assert_eq!(form, "a PlutusV4 script")
-        }
-        other => panic!("{other:?}"),
-    }
-}
 
 /// A key that guards a transaction signs it, as a required signer does.
 #[test]

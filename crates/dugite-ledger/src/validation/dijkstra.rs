@@ -3,7 +3,7 @@
 //!
 //! Source: cardano-ledger 12.0.1 (the ledger of cardano-node 12.0.1), paths below
 //! `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra` unless they name another era; "Conway" is
-//! 11.2.4. What Dijkstra adds to a transaction and has no rule here is refused before, see
+//! 11.2.4. A transaction that does what has no rule here is refused before, see
 //! `crate::eras::dijkstra_unjudged`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -125,8 +125,8 @@ pub(super) fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> 
     needed.iter().any(is_old)
 }
 
-/// Whether a level of `tx` needs a PlutusV4 script that it finds on an output of the UTxO. dugite
-/// does not create such an output (`unjudged_form`), but a ledger state it imported can hold one.
+/// Whether a level of `tx` that has redeemers needs a PlutusV4 script, and some level or an output
+/// provides it. Without a redeemer it would not run: that is a missing one.
 pub(crate) fn runs_a_v4_script(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
     let has_redeemers = |level: TxLevel<'_>| !level.witness_set.redeemers.is_empty();
     if tx.era < Era::Dijkstra || !tx.levels().any(has_redeemers) {

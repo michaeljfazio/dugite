@@ -222,6 +222,34 @@ pub fn compute_script_data_hash(
     raw_datums_cbor: Option<&[u8]>,
     redeemers_map_form: bool,
 ) -> Hash32 {
+    compute_script_integrity_hash(
+        redeemers,
+        plutus_data,
+        cost_models,
+        &up_to_v3(has_v1, has_v2, has_v3),
+        raw_redeemers_cbor,
+        raw_datums_cbor,
+        redeemers_map_form,
+    )
+}
+
+/// The languages that the flags stand for.
+fn up_to_v3(has_v1: bool, has_v2: bool, has_v3: bool) -> Vec<u8> {
+    let used = [(1, has_v1), (2, has_v2), (3, has_v3)];
+    let used = used.into_iter().filter(|(_, used)| *used);
+    used.map(|(language, _)| language).collect()
+}
+
+/// [`compute_script_data_hash`] for any `languages`, 1 to 4 (PlutusV1 to PlutusV4).
+pub fn compute_script_integrity_hash(
+    redeemers: &[Redeemer],
+    plutus_data: &[PlutusData],
+    cost_models: &CostModels,
+    languages: &[u8],
+    raw_redeemers_cbor: Option<&[u8]>,
+    raw_datums_cbor: Option<&[u8]>,
+    redeemers_map_form: bool,
+) -> Hash32 {
     let mut preimage = Vec::new();
 
     // 1. Redeemers: use raw CBOR when available, otherwise re-encode.
@@ -268,7 +296,7 @@ pub fn compute_script_data_hash(
     }
 
     // 3. Encode language views (cost models for languages used in the transaction)
-    preimage.extend(encode_language_views(cost_models, has_v1, has_v2, has_v3));
+    preimage.extend(encode_language_views(cost_models, languages));
 
     dugite_primitives::hash::blake2b_256(&preimage)
 }
@@ -333,7 +361,10 @@ pub fn compute_script_data_hash_from_cbor(
     }
 
     // 3. Language views derived from the supplied cost models.
-    preimage.extend(encode_language_views(cost_models, has_v1, has_v2, has_v3));
+    preimage.extend(encode_language_views(
+        cost_models,
+        &up_to_v3(has_v1, has_v2, has_v3),
+    ));
 
     Some(dugite_primitives::hash::blake2b_256(&preimage))
 }
@@ -344,11 +375,12 @@ pub fn compute_script_data_hash_from_cbor(
 /// - PlutusV1: key = bstr(0x00) "double-bagged", value = bstr(indef_array(...))
 /// - PlutusV2: key = uint(1), value = array(...)
 /// - PlutusV3: key = uint(2), value = array(...)
+/// - PlutusV4: key = uint(3), value = array(...) (`Alonzo/PParams.hs` L567 of 12.0.1)
 ///
 /// Entries are sorted by short-lex order on key bytes:
-/// V2 (0x01, 1 byte) < V3 (0x02, 1 byte) < V1 (0x41 0x00, 2 bytes)
+/// V2 (0x01, 1 byte) < V3 (0x02) < V4 (0x03) < V1 (0x41 0x00, 2 bytes)
 ///
-/// Only includes views for languages actually used in the transaction. A used
+/// Only includes views for `languages`, 1 to 4, those used in the transaction. A used
 /// language WITHOUT a cost model is still present, with a NULL cost model
 /// (#1518: it used to be skipped, so the hash differed from Haskell's).
 ///
@@ -364,19 +396,14 @@ pub fn compute_script_data_hash_from_cbor(
 /// - `Alonzo/Tx.hs` L473 (`mkScriptIntegrity`): `Set.map (getLanguageView pp) langs`
 ///   is built for EVERY used language, and L575-583 `encodeLangViews` writes
 ///   every one of them. The view is never skipped.
-pub(crate) fn encode_language_views(
-    cost_models: &CostModels,
-    has_v1: bool,
-    has_v2: bool,
-    has_v3: bool,
-) -> Vec<u8> {
+pub(crate) fn encode_language_views(cost_models: &CostModels, languages: &[u8]) -> Vec<u8> {
     // Collect (key_bytes, value_bytes) pairs
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     /// `serialize' version encodeNull`.
     const NULL_VIEW: u8 = 0xf6;
 
-    if has_v1 {
+    if languages.contains(&1) {
         // PlutusV1 key: "double-bagged" — serialize(serialize(0)) = bstr(0x00) = [0x41, 0x00]
         let key = encode_bytes(&encode_uint(0));
         let value = match &cost_models.plutus_v1 {
@@ -394,35 +421,26 @@ pub(crate) fn encode_language_views(
         };
         entries.push((key, value));
     }
-    if has_v2 {
-        // PlutusV2 key: raw CBOR uint 1
-        let key = encode_uint(1);
-        let value = match &cost_models.plutus_v2 {
-            Some(v2) => {
-                // PlutusV2 value: definite-length CBOR array (raw, not byte-wrapped)
-                let mut value = encode_array_header(v2.len());
-                for cost in v2 {
+    for (language, model) in [
+        (2, &cost_models.plutus_v2),
+        (3, &cost_models.plutus_v3),
+        (4, &cost_models.plutus_v4),
+    ] {
+        if !languages.contains(&language) {
+            continue;
+        }
+        // The key is the raw CBOR uint of the language, which counts from 0.
+        let key = encode_uint(u64::from(language) - 1);
+        let value = match model {
+            Some(model) => {
+                // A definite-length CBOR array (raw, not byte-wrapped)
+                let mut value = encode_array_header(model.len());
+                for cost in model {
                     value.extend(encode_int(*cost as i128));
                 }
                 value
             }
             // Missing model: the bare null, not byte-wrapped.
-            None => vec![NULL_VIEW],
-        };
-        entries.push((key, value));
-    }
-    if has_v3 {
-        // PlutusV3 key: raw CBOR uint 2
-        let key = encode_uint(2);
-        let value = match &cost_models.plutus_v3 {
-            Some(v3) => {
-                // PlutusV3 value: definite-length CBOR array (raw, not byte-wrapped)
-                let mut value = encode_array_header(v3.len());
-                for cost in v3 {
-                    value.extend(encode_int(*cost as i128));
-                }
-                value
-            }
             None => vec![NULL_VIEW],
         };
         entries.push((key, value));
@@ -973,7 +991,7 @@ mod tests {
             ..Default::default()
         };
         // No `has_*` flags set → empty map.
-        let cbor = encode_language_views(&cm, false, false, false);
+        let cbor = encode_language_views(&cm, &[]);
         assert_eq!(cbor, vec![0xa0]);
     }
 
@@ -986,7 +1004,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let cbor = encode_language_views(&cm, true, false, false);
+        let cbor = encode_language_views(&cm, &[1]);
         // Map(1), then key = bstr(0x00) = [0x41, 0x00] ("double-bagged"),
         // then value = bstr-wrapped indef-array.
         assert_eq!(cbor[0], 0xa1);
@@ -1002,7 +1020,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let cbor = encode_language_views(&cm, false, true, false);
+        let cbor = encode_language_views(&cm, &[2]);
         // Map(1), key = uint(1), value = array(2)[uint(10), uint(20)].
         assert_eq!(cbor[0], 0xa1);
         assert_eq!(cbor[1], 0x01); // key = uint(1)
@@ -1018,7 +1036,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let cbor = encode_language_views(&cm, false, false, true);
+        let cbor = encode_language_views(&cm, &[3]);
         assert_eq!(cbor[1], 0x02); // key = uint(2)
     }
 
@@ -1031,7 +1049,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let cbor = encode_language_views(&cm, true, true, true);
+        let cbor = encode_language_views(&cm, &[1, 2, 3]);
         // map(3); first key uint(1)=V2 (1 byte), second uint(2)=V3 (1 byte),
         // third bstr(0x00)=V1 (2 bytes). Verify the key order on the wire.
         assert_eq!(cbor[0], 0xa3);
@@ -1051,21 +1069,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            encode_language_views(&cm, true, false, false),
+            encode_language_views(&cm, &[1]),
             vec![0xa1, 0x41, 0x00, 0x41, 0xf6]
         );
-        assert_eq!(
-            encode_language_views(&cm, false, true, false),
-            vec![0xa1, 0x01, 0xf6]
-        );
-        assert_eq!(
-            encode_language_views(&cm, false, false, true),
-            vec![0xa1, 0x02, 0xf6]
-        );
+        assert_eq!(encode_language_views(&cm, &[2]), vec![0xa1, 0x01, 0xf6]);
+        assert_eq!(encode_language_views(&cm, &[3]), vec![0xa1, 0x02, 0xf6]);
         // All three, short-lex ordered: V2 < V3 < V1.
         assert_eq!(
-            encode_language_views(&cm, true, true, true),
+            encode_language_views(&cm, &[1, 2, 3]),
             vec![0xa3, 0x01, 0xf6, 0x02, 0xf6, 0x41, 0x00, 0x41, 0xf6]
+        );
+        assert_eq!(
+            encode_language_views(&cm, &[1, 2, 3, 4]),
+            vec![0xa4, 0x01, 0xf6, 0x02, 0xf6, 0x03, 0xf6, 0x41, 0x00, 0x41, 0xf6]
+        );
+        let cm = CostModels {
+            plutus_v3: Some(vec![1]),
+            plutus_v4: Some(vec![7, 8]),
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_language_views(&cm, &[4]),
+            vec![0xa1, 0x03, 0x82, 0x07, 0x08]
         );
     }
 
@@ -1081,7 +1106,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            encode_language_views(&cm, true, true, false),
+            encode_language_views(&cm, &[1, 2]),
             vec![0xa2, 0x01, 0x81, 0x0a, 0x41, 0x00, 0x41, 0xf6]
         );
     }
@@ -1142,7 +1167,7 @@ mod tests {
         );
         let mut preimage = raw_red.to_vec();
         preimage.extend_from_slice(&raw_dat);
-        preimage.extend(encode_language_views(&cm, false, false, false));
+        preimage.extend(encode_language_views(&cm, &[]));
         assert_eq!(h1, dugite_primitives::hash::blake2b_256(&preimage));
 
         // Empty datums set: the raw `0x80` empty-array blob is OMITTED, even
@@ -1160,7 +1185,7 @@ mod tests {
             true,
         );
         let mut preimage2 = raw_red.to_vec();
-        preimage2.extend(encode_language_views(&cm, false, false, false));
+        preimage2.extend(encode_language_views(&cm, &[]));
         assert_eq!(h2, dugite_primitives::hash::blake2b_256(&preimage2));
     }
 

@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use dugite_primitives::credentials::Credential;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::SlotNo;
@@ -417,6 +418,7 @@ pub(crate) fn plutus_witnesses(tx: &Transaction) -> impl Iterator<Item = (u8, Ha
             of(1, &witnesses.plutus_v1_scripts),
             of(2, &witnesses.plutus_v2_scripts),
             of(3, &witnesses.plutus_v3_scripts),
+            of(4, &witnesses.plutus_v4_scripts),
         ]
         .into_iter()
         .flatten()
@@ -886,6 +888,7 @@ pub(super) fn check_script_data_hash(
             let mut has_v1 = !tx.witness_set.plutus_v1_scripts.is_empty();
             let mut has_v2 = !tx.witness_set.plutus_v2_scripts.is_empty();
             let mut has_v3 = !tx.witness_set.plutus_v3_scripts.is_empty();
+            let mut has_v4 = !tx.witness_set.plutus_v4_scripts.is_empty();
 
             // 1. Collect needed script hashes (spending inputs, minting, withdrawals, certs, votes)
             let mut scripts_needed: HashSet<Hash28> = HashSet::new();
@@ -983,6 +986,7 @@ pub(super) fn check_script_data_hash(
                         1 => has_v1 = true,
                         2 => has_v2 = true,
                         3 => has_v3 = true,
+                        4 => has_v4 = true,
                         _ => {}
                     }
                 }
@@ -997,7 +1001,13 @@ pub(super) fn check_script_data_hash(
             // `script_ref` tag.  Surface the empty-intersection case so a
             // CBOR encoding bug elsewhere doesn't silently degrade to a
             // wrong cost-model integrity hash.
-            if !has_v1 && !has_v2 && !has_v3 && has_redeemers && !scripts_needed.is_empty() {
+            if !has_v1
+                && !has_v2
+                && !has_v3
+                && !has_v4
+                && has_redeemers
+                && !scripts_needed.is_empty()
+            {
                 debug!(
                     needed_count = scripts_needed.len(),
                     provided_count = scripts_provided.len(),
@@ -1019,7 +1029,23 @@ pub(super) fn check_script_data_hash(
             // blocks — the ScriptDataHashMismatch class seen during from-genesis
             // replay of Babbage-era preview/preprod history.
             let redeemers_map_form = params.protocol_version_major >= 9;
-            let computed = if let Some(raw) = tx.raw_cbor.as_ref() {
+            let from_fields = || {
+                let used = [(1, has_v1), (2, has_v2), (3, has_v3), (4, has_v4)];
+                let used = used.into_iter().filter(|(_, used)| *used);
+                let languages: Vec<u8> = used.map(|(language, _)| language).collect();
+                dugite_serialization::compute_script_integrity_hash(
+                    &tx.witness_set.redeemers,
+                    &tx.witness_set.plutus_data,
+                    &params.cost_models,
+                    &languages,
+                    tx.witness_set.raw_redeemers_cbor.as_deref(),
+                    tx.witness_set.raw_plutus_data_cbor.as_deref(),
+                    redeemers_map_form,
+                )
+            };
+            // That one reads a Conway transaction, which has no PlutusV4.
+            let raw = tx.raw_cbor.as_ref().filter(|_| tx.era < Era::Dijkstra);
+            let of_the_bytes = raw.and_then(|raw| {
                 dugite_serialization::compute_script_data_hash_from_cbor(
                     raw,
                     &params.cost_models,
@@ -1028,32 +1054,8 @@ pub(super) fn check_script_data_hash(
                     has_v3,
                     redeemers_map_form,
                 )
-                .unwrap_or_else(|| {
-                    dugite_serialization::compute_script_data_hash(
-                        &tx.witness_set.redeemers,
-                        &tx.witness_set.plutus_data,
-                        &params.cost_models,
-                        has_v1,
-                        has_v2,
-                        has_v3,
-                        tx.witness_set.raw_redeemers_cbor.as_deref(),
-                        tx.witness_set.raw_plutus_data_cbor.as_deref(),
-                        redeemers_map_form,
-                    )
-                })
-            } else {
-                dugite_serialization::compute_script_data_hash(
-                    &tx.witness_set.redeemers,
-                    &tx.witness_set.plutus_data,
-                    &params.cost_models,
-                    has_v1,
-                    has_v2,
-                    has_v3,
-                    tx.witness_set.raw_redeemers_cbor.as_deref(),
-                    tx.witness_set.raw_plutus_data_cbor.as_deref(),
-                    redeemers_map_form,
-                )
-            };
+            });
+            let computed = of_the_bytes.unwrap_or_else(from_fields);
 
             if *declared_hash != computed {
                 errors.push(ValidationError::ScriptDataHashMismatch {
@@ -1068,6 +1070,7 @@ pub(super) fn check_script_data_hash(
         && tx.witness_set.plutus_v1_scripts.is_empty()
         && tx.witness_set.plutus_v2_scripts.is_empty()
         && tx.witness_set.plutus_v3_scripts.is_empty()
+        && tx.witness_set.plutus_v4_scripts.is_empty()
     {
         // Issue #790: a declared `script_data_hash` with EMPTY redeemers,
         // langViews, AND datums must ALWAYS be `UnexpectedScriptDataHash` —
@@ -1107,6 +1110,7 @@ pub(super) fn check_extraneous_script_witnesses(
     let has_witness_scripts = !tx.witness_set.plutus_v1_scripts.is_empty()
         || !tx.witness_set.plutus_v2_scripts.is_empty()
         || !tx.witness_set.plutus_v3_scripts.is_empty()
+        || !tx.witness_set.plutus_v4_scripts.is_empty()
         || !tx.witness_set.native_scripts.is_empty()
         || !sub_witness_hashes.is_empty();
     if !has_witness_scripts {
@@ -1131,6 +1135,9 @@ pub(super) fn check_extraneous_script_witnesses(
     }
     for s in &tx.witness_set.plutus_v3_scripts {
         witness_hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
+    }
+    for s in &tx.witness_set.plutus_v4_scripts {
+        witness_hashes.insert(dugite_primitives::hash::blake2b_224_tagged(4, s));
     }
 
     // 2. Scripts needed (same logic as check_script_data_hash).
@@ -1298,6 +1305,7 @@ pub(super) fn check_extraneous_script_witnesses(
 /// - PlutusV1: PV >= 5 (Alonzo)
 /// - PlutusV2: PV >= 7 (Babbage)
 /// - PlutusV3: PV >= 9 (Conway)
+/// - PlutusV4: PV >= 12 (Dijkstra)
 pub(crate) fn check_malformed_script_witnesses(
     tx: &Transaction,
     params: &ProtocolParameters,
@@ -1321,6 +1329,7 @@ pub(crate) fn check_malformed_script_witnesses(
             &witnesses.plutus_v1_scripts,
             &witnesses.plutus_v2_scripts,
             &witnesses.plutus_v3_scripts,
+            &witnesses.plutus_v4_scripts,
         ],
         pv,
     );
@@ -1343,17 +1352,19 @@ pub(super) fn malformed_auxiliary_scripts(aux: &AuxiliaryData, pv: u64) -> Vec<S
         &aux.plutus_v1_scripts[..],
         &aux.plutus_v2_scripts,
         &aux.plutus_v3_scripts,
+        &aux.plutus_v4_scripts,
     ];
     malformed_plutus_scripts(scripts, pv)
 }
 
-/// The scripts of PlutusV1, V2 and V3 that `isValidScript` refuses at `pv`, as sorted hashes. A
-/// language is there from the version of its `ledgerLanguageIntroducedIn` on: 5, 7 and 9.
-fn malformed_plutus_scripts(by_language: [&[Vec<u8>]; 3], pv: u64) -> Vec<String> {
+/// The scripts of PlutusV1 to V4 that `isValidScript` refuses at `pv`, as sorted hashes. A
+/// language is there from the version of its `ledgerLanguageIntroducedIn` on: 5, 7, 9 and 12.
+fn malformed_plutus_scripts(by_language: [&[Vec<u8>]; 4], pv: u64) -> Vec<String> {
     let languages = [
         (1, ScriptLanguage::PlutusV1, 5),
         (2, ScriptLanguage::PlutusV2, 7),
         (3, ScriptLanguage::PlutusV3, 9),
+        (4, ScriptLanguage::PlutusV4, 12),
     ];
     let mut malformed = Vec::new();
     for ((tag, language, introduced), scripts) in languages.into_iter().zip(by_language) {
@@ -1440,10 +1451,7 @@ pub(super) fn check_malformed_reference_scripts(
                 }
             }
             ScriptRef::PlutusV4(bytes) => {
-                // Dijkstra era. KNOWN GAP (#1253): Haskell introduces PlutusV4 at
-                // dijkstraPV = 12 and Conway refuses it, while this gate is
-                // pv >= 11. Not changed by the well-formedness fix.
-                if pv < 11 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV4, pv) {
+                if pv < 12 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV4, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
@@ -1507,6 +1515,7 @@ pub(super) fn has_plutus_scripts(tx: &Transaction) -> bool {
     !tx.witness_set.plutus_v1_scripts.is_empty()
         || !tx.witness_set.plutus_v2_scripts.is_empty()
         || !tx.witness_set.plutus_v3_scripts.is_empty()
+        || !tx.witness_set.plutus_v4_scripts.is_empty()
         || !tx.witness_set.redeemers.is_empty()
 }
 

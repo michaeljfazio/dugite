@@ -40,8 +40,8 @@ pub use protocol_params::{
     encode_protocol_param_update, encode_update_proposal,
 };
 pub use script::{
-    compute_script_data_hash, compute_script_data_hash_from_cbor, encode_native_script,
-    encode_script_ref,
+    compute_script_data_hash, compute_script_data_hash_from_cbor, compute_script_integrity_hash,
+    encode_native_script, encode_script_ref,
 };
 pub use transaction::{
     compute_transaction_hash, compute_transaction_hash_from_tx, encode_auxiliary_data,
@@ -567,7 +567,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, true, false, false);
+        let encoded = encode_language_views(&cost_models, &[1]);
         // map(1), key = bstr(0x00) = [0x41, 0x00]
         assert_eq!(encoded[0], 0xA1); // map(1)
         assert_eq!(encoded[1], 0x41); // bstr(1)
@@ -590,7 +590,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, true, false, false);
+        let encoded = encode_language_views(&cost_models, &[1]);
         // The value should be a bstr containing [0x9F, <ints>, 0xFF]
         // Skip map header (1 byte) and key (2 bytes) to get the value
         let value_start = 3;
@@ -621,7 +621,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, false, true, false);
+        let encoded = encode_language_views(&cost_models, &[2]);
         // map(1), key = uint(1) = [0x01]
         assert_eq!(encoded[0], 0xA1); // map(1)
         assert_eq!(encoded[1], 0x01); // uint 1
@@ -640,7 +640,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, true, true, false);
+        let encoded = encode_language_views(&cost_models, &[1, 2]);
         assert_eq!(encoded[0], 0xA2); // map(2)
                                       // First entry should be V2 (key = 0x01, 1 byte)
         assert_eq!(encoded[1], 0x01); // V2 key
@@ -658,7 +658,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, true, true, true);
+        let encoded = encode_language_views(&cost_models, &[1, 2, 3]);
         assert_eq!(encoded[0], 0xA3); // map(3)
                                       // Order: V2 (0x01), V3 (0x02), V1 (0x41 0x00)
         assert_eq!(encoded[1], 0x01); // V2 key first
@@ -679,7 +679,7 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let encoded = encode_language_views(&cost_models, false, false, false);
+        let encoded = encode_language_views(&cost_models, &[]);
         assert_eq!(encoded, encode_map_header(0));
     }
 
