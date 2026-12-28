@@ -471,6 +471,23 @@ pub(super) fn start_step_member_terms(
             });
         }
     }
+    let unrewarded = unrewarded_leaders(
+        go,
+        &epochs.snapshots.bprev_blocks_by_pool,
+        &table,
+        prev_protocol_version_major,
+        &|c| {
+            let addrs = epochs.rupd_addrs_rew.as_ref();
+            addrs.is_none_or(|set| set.contains(c))
+        },
+    );
+    for (op_key, pool_id) in unrewarded {
+        leaders.entry(op_key).or_default().push(RewardEntry {
+            is_member: false,
+            pool_id,
+            amount: 0,
+        });
+    }
     // A credential earning leader rewards from more than one pool is rare
     // but possible, and `table.values()` iterates a `HashMap` — sort each
     // credential's entries so the persisted bytes do not depend on
@@ -479,6 +496,31 @@ pub(super) fn start_step_member_terms(
         entries.sort_unstable_by_key(|e| e.pool_id);
     }
     (table, likelihoods, leaders)
+}
+
+/// The accounts of the pools that made a block and earn nothing, which
+/// [`build_pool_reward_table`] leaves out of the table that the rewards come from. The state has
+/// a leader reward of 0 for them: `startStep` asks only for a block, not for a met pledge
+/// (cardano-ledger 11.2.4 `Shelley/LedgerState/PulsingReward.hs` L177-184 and L195, and
+/// `Shelley/Rewards.hs` L359-381; the same in 12.0.1).
+fn unrewarded_leaders(
+    go: &StakeSnapshot,
+    bprev_blocks_by_pool: &HashMap<Hash28, u64>,
+    table: &HashMap<Hash28, PoolRewardInfo>,
+    prev_protocol_version_major: u64,
+    registered_at_startstep: &dyn Fn(&Hash32) -> bool,
+) -> Vec<(Hash32, Hash28)> {
+    go.pool_params
+        .iter()
+        .filter(|(id, _)| {
+            !table.contains_key(*id) && bprev_blocks_by_pool.get(*id).is_some_and(|n| *n > 0)
+        })
+        .map(|(id, pool)| {
+            let account = LedgerState::reward_account_to_hash(&pool.reward_account);
+            (account, *id)
+        })
+        .filter(|(account, _)| prev_protocol_version_major >= 7 || registered_at_startstep(account))
+        .collect()
 }
 
 /// The per-pool table the member fold reads, built from the frozen terms.
@@ -1590,6 +1632,20 @@ pub fn compute_reward_update(
                     .push((false, info.pool_id, amount));
             }
         }
+    }
+
+    // Wire-only too: the pools that the table does not have.
+    for (op_key, pool_id) in unrewarded_leaders(
+        go,
+        bprev_blocks_by_pool,
+        &pool_reward_table,
+        prev_protocol_version_major,
+        &registered_at_startstep,
+    ) {
+        raw_reward_entries
+            .entry(op_key)
+            .or_default()
+            .push((false, pool_id, 0));
     }
 
     // #1071: `rs` — the UNAGGREGATED per-source entries, matching Haskell's
@@ -3244,6 +3300,84 @@ mod tests {
         );
     }
 
+    /// Beside a pool that is paid, one that made blocks and misses its pledge adds its leader
+    /// reward of 0 to `rs` and nothing else: the other values are those that the update had
+    /// without that entry. A reply has the entry in `nesRu` alone, the one reader of `rs`.
+    #[test]
+    fn a_leader_reward_of_zero_changes_the_rs_of_the_update_alone() {
+        let (paid, unpaid, member, other) = (h28(0x54), h28(0x55), cred32(0x56), cred32(0x57));
+        let (paid_op, unpaid_op) = (cred32(0xd4), cred32(0xd5));
+        let stake = Lovelace(1_000_000_000_000);
+        let pools = [
+            (paid, pool_reg(paid, 0, 0, (1, 2), vec![], 0xd4)),
+            (unpaid, pool_reg(unpaid, 1, 0, (0, 1), vec![], 0xd5)),
+        ];
+        let go = StakeSnapshot {
+            delegations: Arc::new([(member, paid), (other, unpaid)].into()),
+            pool_stake: [(paid, stake), (unpaid, stake)].into(),
+            pool_params: Arc::new(pools.into()),
+            stake_distribution: Arc::new([(member, stake), (other, stake)].into()),
+            ..StakeSnapshot::empty(EpochNo(10))
+        };
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.rho = rat(1, 1);
+        let crate::state::PendingRewardUpdate {
+            rewards,
+            negative_rewards,
+            negative_entries,
+            delta_treasury,
+            delta_reserves,
+            non_myopic,
+            raw_rewards,
+        } = super::compute_reward_update(
+            &params,
+            &rat(0, 1),
+            10,
+            Some(&go),
+            &[(paid, 10), (unpaid, 10)].into(),
+            Lovelace(0),
+            Lovelace(1_000_000_000_000_000),
+            Lovelace(0),
+            &HashMap::new(),
+            None,
+            86_400,
+            0,
+            super::super::MAX_LOVELACE_SUPPLY,
+            &Default::default(),
+            None,
+            None,
+        );
+        assert_eq!(
+            rewards,
+            [
+                (paid_op, Lovelace(32_375_032)),
+                (member, Lovelace(32_375_032))
+            ]
+            .into()
+        );
+        assert_eq!(
+            (delta_treasury, delta_reserves),
+            (925_925_925_925, 925_990_675_989)
+        );
+
+        assert!(negative_rewards.is_empty() && negative_entries.is_empty());
+        assert_eq!(non_myopic.reward_pot, Lovelace(3_703_703_703_704));
+        let pools: std::collections::BTreeSet<_> = non_myopic.likelihoods.keys().collect();
+        assert_eq!(pools, [&paid, &unpaid].into());
+
+        let of = |op: &Hash32| {
+            raw_rewards[op]
+                .iter()
+                .map(|e| (e.is_member, e.pool_id, e.amount))
+        };
+        assert_eq!(of(&unpaid_op).collect::<Vec<_>>(), [(false, unpaid, 0)]);
+        assert_eq!(
+            of(&paid_op).collect::<Vec<_>>(),
+            [(false, paid, 32_375_032)]
+        );
+        assert_eq!(raw_rewards.len(), 3);
+    }
+
     /// End to end: the zero-amount leader entry from the test above must
     /// reach `raw_rewards` (the WIRE `rs` field's source) while being
     /// EXCLUDED from `rewards` (the credited-amount map) — a 0 lovelace
@@ -3335,6 +3469,74 @@ mod tests {
              rewards map — this is the aggregation-logic boundary this fix \
              deliberately does not cross"
         );
+    }
+
+    /// A pool that made blocks and whose pledge is not met: nobody is paid, and the state has
+    /// its leader reward of 0. So has preview's at slot 131759954 for pool 29a82d5f51b0.., whose
+    /// pledge is 150000 ada and whose owner has 136580.
+    #[test]
+    fn a_pool_with_an_unmet_pledge_has_a_leader_reward_of_zero_in_the_state() {
+        use crate::state::reward_pulser::RewardEntry;
+        use std::collections::HashSet;
+        let (pool_id, member, op_key) = (h28(0x52), cred32(0x53), cred32(0xd3));
+        let stake = Lovelace(1_000_000_000_000);
+        let go = StakeSnapshot {
+            delegations: Arc::new([(member, pool_id)].into()),
+            pool_stake: [(pool_id, stake)].into(),
+            pool_params: Arc::new(
+                [(pool_id, pool_reg(pool_id, 1, 0, (0, 1), vec![], 0xd3))].into(),
+            ),
+            stake_distribution: Arc::new([(member, stake)].into()),
+            ..StakeSnapshot::empty(EpochNo(10))
+        };
+        let bprev: HashMap<Hash28, u64> = [(pool_id, 10)].into();
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.rho = rat(1, 1);
+        let monetary = crate::state::reward_pulser::MonetaryStep {
+            delta_r1: 1_000,
+            delta_t1: 0,
+            r: 1_000_000_000,
+            expected_blocks: 0,
+            total_stake: 2_000_000_000_000,
+        };
+        let update = |pv, registered: &HashSet<Hash32>| {
+            super::compute_reward_update(
+                &params,
+                &rat(1, 1),
+                pv,
+                Some(&go),
+                &bprev,
+                Lovelace(0),
+                Lovelace(1_000),
+                Lovelace(0),
+                &HashMap::new(),
+                Some(registered),
+                86_400,
+                0,
+                super::super::MAX_LOVELACE_SUPPLY,
+                &Default::default(),
+                Some(monetary),
+                None,
+            )
+        };
+        let entry = RewardEntry {
+            is_member: false,
+            pool_id,
+            amount: 0,
+        };
+        for (pv, registered) in [(11, HashSet::new()), (6, HashSet::from([op_key]))] {
+            let update = update(pv, &registered);
+            assert_eq!(update.raw_rewards, [(op_key, vec![entry.clone()])].into());
+            assert!(update.rewards.is_empty());
+        }
+        // Up to protocol version 6 an account that is not registered has none.
+        assert!(update(6, &HashSet::new()).raw_rewards.is_empty());
+
+        let mut epochs = crate::state::LedgerState::new(params.clone()).epochs;
+        epochs.snapshots.bprev_blocks_by_pool = Arc::new(bprev.clone());
+        let (_, _, leaders) =
+            super::start_step_member_terms(&epochs, &go, &monetary, &rat(1, 1), 11, 86_400);
+        assert_eq!(leaders, [(op_key, vec![entry])].into());
     }
 
     // ─── #1071 follow-up (defect 2): pulse/completion TIMING ───────────────
