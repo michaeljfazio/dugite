@@ -803,6 +803,7 @@ dependencies = [
 name = "dugite-crypto"
 version = "2.8.0"
 dependencies = [
+ "blst",
  "curve25519-dalek",
  "dashu-base",
  "dashu-int",

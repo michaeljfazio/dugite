@@ -4,6 +4,7 @@ pub mod byron;
 mod ecvrf;
 pub mod kes;
 pub mod keys;
+pub mod leios;
 pub mod ocert;
 pub mod signing;
 pub mod vrf;
