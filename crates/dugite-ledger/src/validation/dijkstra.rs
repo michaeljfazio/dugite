@@ -27,8 +27,10 @@ use crate::state::PoolRegistration;
 use crate::utxo::UtxoLookup;
 
 mod accounts;
+mod guards;
 
 pub(crate) use accounts::{apply_direct_deposits, check_direct_deposits, check_intervals, CURRENT};
+pub(super) use guards::check_guards;
 
 type Accounts = imbl::HashMap<Hash32, Lovelace>;
 type Withdrawals = BTreeMap<Vec<u8>, Lovelace>;

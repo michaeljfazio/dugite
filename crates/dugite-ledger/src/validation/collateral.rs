@@ -25,7 +25,7 @@ use dugite_primitives::redeemer_order::{
     ledger_ordered_voters, ledger_ordered_withdrawal_accounts,
 };
 use dugite_primitives::transaction::{
-    Certificate, GovAction, RedeemerTag, ScriptRef, Transaction, Voter,
+    Certificate, GovAction, Redeemer, RedeemerTag, ScriptRef, Transaction, TransactionBody, Voter,
 };
 use dugite_primitives::value::AssetName;
 
@@ -851,6 +851,34 @@ pub(crate) fn check_script_redeemers(
             }
         }
     }
+
+    // --------------------------------------------------------------- Guarding
+    // Dijkstra's: every guard that is a Plutus script.
+    for (idx, script) in plutus_guards(body, script_versions) {
+        let is_its = |r: &Redeemer| r.tag == RedeemerTag::Guarding && r.index == idx;
+        if !tx.witness_set.redeemers.iter().any(is_its) {
+            errors.push(ValidationError::MissingRedeemer {
+                tag: "Guarding".to_string(),
+                index: idx,
+                script_hash: script.to_hex(),
+            });
+        }
+    }
+}
+
+/// The guards that are provided Plutus scripts, with their index among all guards
+/// (`guardingScriptsNeeded`, `Dijkstra/UTxO.hs:241-245`). None before Dijkstra.
+fn plutus_guards<'a>(
+    body: &'a TransactionBody,
+    script_versions: &'a HashMap<Hash28, u8>,
+) -> impl Iterator<Item = (u32, &'a Hash28)> {
+    let indexed = body.guards.iter().enumerate();
+    indexed.filter_map(|(idx, guard)| match guard {
+        Credential::Script(hash) if script_versions.get(hash).is_some_and(|v| *v > 0) => {
+            Some((idx as u32, hash))
+        }
+        _ => None,
+    })
 }
 
 /// Check for extra redeemers (Haskell `hasExactSetOfRedeemers`).
@@ -1050,14 +1078,12 @@ pub(crate) fn check_extra_redeemers(
     }
 
     // Guarding: script-credential guards (TxBody key 14, Dijkstra+).
-    // Only Script-typed guards admit a Plutus Guarding redeemer; key-hash
-    // guards are satisfied by vkey signatures (no redeemer). Tag byte 6
+    // Only guards that are Plutus scripts have a redeemer; the index counts
+    // the others too. Tag byte 6
     // matches `Cardano.Ledger.Dijkstra.Scripts.DijkstraPlutusPurpose`
     // (`DijkstraGuarding`, `Sum 6`). Issue #475 Phase 3.5.
-    for (idx, cred) in body.guards.iter().enumerate() {
-        if matches!(cred, Credential::Script(_)) {
-            valid_purposes.insert((6, idx as u32));
-        }
+    for (idx, _) in plutus_guards(body, script_versions) {
+        valid_purposes.insert((6, idx));
     }
 
     // Check each redeemer against valid purposes.

@@ -41,19 +41,9 @@ fn v4_output(tx: &mut Transaction) -> dugite_primitives::transaction::Transactio
     output
 }
 
-const UNJUDGED: [(&str, Change); 7] = [
+const UNJUDGED: [(&str, Change); 5] = [
     ("sub-transactions", |tx| {
         tx.body.sub_transactions = vec![SubTransaction::default()];
-    }),
-    ("required top-level guards", |tx| {
-        let guard = Credential::VerificationKey(Hash28::from_bytes([1; 28]));
-        tx.body.required_top_level_guards = vec![(guard, None)];
-    }),
-    ("a script as a guard", |tx| {
-        tx.body.guards = vec![
-            Credential::VerificationKey(Hash28::from_bytes([1; 28])),
-            Credential::Script(Hash28::from_bytes([2; 28])),
-        ];
     }),
     ("a PlutusV4 script", |tx| {
         tx.witness_set.plutus_v4_scripts = vec![vec![1]];

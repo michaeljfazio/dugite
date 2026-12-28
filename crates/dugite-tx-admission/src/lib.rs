@@ -506,7 +506,9 @@ pub fn enrich_validation_errors(
                 // Dijkstra's own have no encoding here; the text says them.
                 K::DirectDepositsNotSupported
                 | K::AccountBalanceIntervalsNotSupported
-                | K::StartingAccountBalanceIntervalsNotSupported => continue,
+                | K::StartingAccountBalanceIntervalsNotSupported
+                | K::RequiredTopLevelGuardsNotSupported
+                | K::GuardScriptHashesNotSupported => continue,
                 K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
                     format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),
                 ),
@@ -1334,6 +1336,9 @@ pub fn convert_validation_error(
         VE::DijkstraAccounts { rule, accounts } => TxValidationError::ScriptFailed {
             reason: format!("{rule}: {}", accounts.join(", ")),
         },
+        VE::DijkstraGuards { rule, guards } => TxValidationError::ScriptFailed {
+            reason: format!("{rule}: {}", guards.join(", ")),
+        },
         VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalKeyNotAnAccount: {key}"),
         },
@@ -2146,6 +2151,11 @@ mod tests {
                 "DijkstraAccounts",
                 "Dijkstra ENTITIES / SUBENTITIES balance intervals and direct deposits; \
                  Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "DijkstraGuards",
+                "Dijkstra UTXOW / SUBUTXOW required top-level guards; Dijkstra-only, no \
+                 TxValidationError arm yet",
             ),
             (
                 "WithdrawalKeyNotAnAccount",

@@ -118,7 +118,11 @@ pub fn native(holds: bool) -> NativeScript {
 }
 
 pub fn native_hash(holds: bool) -> Hash28 {
-    let bytes = dugite_serialization::encode_native_script(&native(holds));
+    hash_of(&native(holds))
+}
+
+pub fn hash_of(script: &NativeScript) -> Hash28 {
+    let bytes = dugite_serialization::encode_native_script(script);
     blake2b_224(&[&[0u8][..], &bytes].concat())
 }
 
