@@ -437,10 +437,10 @@ thread_local! {
 }
 
 /// Entered by one nested `Debug` call; `None` means "print an ellipsis".
-struct DebugScope;
+pub(crate) struct DebugScope;
 
 impl DebugScope {
-    fn enter() -> Option<DebugScope> {
+    pub(crate) fn enter() -> Option<DebugScope> {
         DEBUG_STATE.with(|c| {
             let (mut depth, mut budget) = c.get();
             if depth == 0 {
