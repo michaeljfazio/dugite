@@ -120,7 +120,7 @@ crates/dugite-uplc/
 │   │   └── encode.rs    // Term → bit-stream
 │   ├── machine/
 │   │   ├── mod.rs       // ExBudget, EvalResult
-│   │   ├── env.rs       // De Bruijn env (cons-list)
+│   │   ├── env.rs       // De Bruijn env (shared cells with skips)
 │   │   ├── context.rs   // continuation frames
 │   │   ├── value.rs     // CEK values
 │   │   ├── step.rs      // step / compute / return_compute
@@ -225,9 +225,9 @@ enum MachineState {
   Haskell's `Context` exactly; see #817). Frame variants follow the
   spec: `AwaitArg`, `AwaitFunTerm`, `AwaitFunValue`, `Force`, `Constr`,
   `Cases`.
-- `Env` = persistent cons-list of `Value`s. De Bruijn lookup is O(index)
-  linear (matches Haskell exactly; mainnet scripts don't have
-  pathologically deep envs).
+- `Env` = shared cells of `Value`s, each with a reference to its parent and
+  to a cell further out. A binder adds one cell; a De Bruijn lookup takes
+  O(log depth) steps, as in Haskell's skew binary random access list.
 - `Value` = `Con(Constant) | Lambda { body, env } | Builtin(Runtime) | Delay { term, env } | Constr { tag, args }`.
 - Budget accounting uses the **slippage** scheme:
   `unbudgeted_steps: [u8; 10]`, `slippage = 200`. Every step bumps the
@@ -309,7 +309,7 @@ From pragma-org/uplc:
 
 - **Unbounded recursive `decode_term`** — stack-overflow DoS. We thread an explicit depth budget instead.
 - **`Constr.tag: usize`** — truncates on 32-bit hosts. We use `u64`.
-- **`Runtime::push` cloning the entire args vec on each apply** — quadratic in arity. We use a persistent cons-list for accumulated args, mirroring `Env`.
+- **`Runtime::push` cloning the entire args vec on each apply** — quadratic in arity. A partly applied builtin shares the arguments it has.
 - **String-keyed `HashMap` cost map** — slow + lossy on missing keys. We use `[i64; N]` keyed by an enum, with length-checked loading.
 - **`expect`/`unreachable!` in `runtime.rs`** — ~30 sites currently. Every one is replaced with `Result`-typed errors.
 - **Two near-identical decode functions** (`decode_constant` vs `decode_constant_with_type`). Single parameterised function instead.
