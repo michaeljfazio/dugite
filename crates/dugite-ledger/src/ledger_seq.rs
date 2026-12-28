@@ -154,6 +154,8 @@ pub struct LedgerDelta {
     /// rollback that left it behind would make this node refuse or take a pool certificate that
     /// no other node does. An O(1) clone, like the maps above.
     pub vrf_key_hashes_snapshot: Option<imbl::HashMap<Hash32, u64>>,
+    /// `CertSubState::bls_key_hashes` after the block, for the same reason.
+    pub bls_key_hashes_snapshot: Option<imbl::HashSet<Hash32>>,
 
     /// Post-block snapshot of pool-related cert state (`pool_params`,
     /// `future_pool_params`, `pending_retirements`, `pool_deposits`).
@@ -174,7 +176,7 @@ pub struct LedgerDelta {
     /// the fields untouched.
     pub pool_params_snapshot: Option<Arc<HashMap<Hash28, PoolRegistration>>>,
     /// See [`Self::pool_params_snapshot`].
-    pub future_pool_params_snapshot: Option<HashMap<Hash28, PoolRegistration>>,
+    pub future_pool_params_snapshot: Option<imbl::HashMap<Hash28, PoolRegistration>>,
     /// See [`Self::pool_params_snapshot`].
     pub pending_retirements_snapshot: Option<HashMap<Hash28, EpochNo>>,
     /// See [`Self::pool_params_snapshot`].
@@ -379,6 +381,7 @@ impl LedgerDelta {
             delegations_snapshot: None,
             stake_key_deposits_snapshot: None,
             vrf_key_hashes_snapshot: None,
+            bls_key_hashes_snapshot: None,
             pool_params_snapshot: None,
             future_pool_params_snapshot: None,
             pending_retirements_snapshot: None,
@@ -705,6 +708,8 @@ pub struct BlockFieldsDelta {
     pub ptr_stake_excluded: bool,
     /// `LedgerState::blocks_after_voting` after this block (absolute, as `era`).
     pub blocks_after_voting: Option<u32>,
+    /// `LedgerState::last_eb_announcement` after this block (absolute).
+    pub last_eb_announcement: Option<crate::state::EbAnnouncement>,
     /// Per-block absolute update to `consensus.opcert_counters[pool_id]`
     /// (max operational-cert sequence number observed for that pool), if
     /// this block's header carried a non-empty `issuer_vkey`. `None` for
@@ -736,6 +741,7 @@ impl Default for BlockFieldsDelta {
             era_start: None,
             ptr_stake_excluded: false,
             blocks_after_voting: None,
+            last_eb_announcement: None,
             opcert_counter_update: None,
         }
     }
@@ -1406,6 +1412,9 @@ pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
     if let Some(vrf) = &delta.vrf_key_hashes_snapshot {
         state.certs.vrf_key_hashes = vrf.clone();
     }
+    if let Some(bls) = &delta.bls_key_hashes_snapshot {
+        state.certs.bls_key_hashes = bls.clone();
+    }
     // Pool state snapshots: pool_params (Arc clone = O(1)), and the small
     // plain-HashMap pool fields that change on pool cert blocks.
     if let Some(pp) = &delta.pool_params_snapshot {
@@ -1922,6 +1931,7 @@ fn apply_block_fields(state: &mut LedgerState, fields: &BlockFieldsDelta) {
     state.utxo.pending_donations = fields.pending_donations;
     state.era = fields.era;
     state.blocks_after_voting = fields.blocks_after_voting;
+    state.last_eb_announcement = fields.last_eb_announcement;
     state.epochs.pending_avvm_return = fields.pending_avvm_return;
     // #1323: the era start this block recorded, if any (see the field doc).
     if let Some((era, epoch)) = fields.era_start {
@@ -1974,6 +1984,7 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 future_pool_params: _,
                 pending_retirements: _,
                 vrf_key_hashes: _,
+                bls_key_hashes: _,
                 reward_accounts: _,
                 stake_key_deposits: _,
                 pool_deposits: _,
@@ -2056,6 +2067,8 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         era_starts: _era_starts_via_block_fields_era_start,
         // Captured as `BlockFieldsDelta::blocks_after_voting`.
         blocks_after_voting: _,
+        // Captured as `BlockFieldsDelta::last_eb_announcement`.
+        last_eb_announcement: _,
         epoch: _,
         epoch_length: _,
         shelley_transition_epoch: _,
@@ -2079,6 +2092,7 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         randomness_stabilisation_window: _,
         stability_window_3kf: _,
         security_param: _,
+        kes_key_lifetime: _,
         conway_genesis_init: _,
         dijkstra_genesis: _,
         max_lovelace_supply: _,
@@ -2158,6 +2172,7 @@ mod tests {
             era_start: None,
             ptr_stake_excluded: false,
             blocks_after_voting: None,
+            last_eb_announcement: None,
             opcert_counter_update: None,
         };
         delta
@@ -3275,6 +3290,7 @@ mod tests {
                 relays: Vec::new(),
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }
         }
 
@@ -3284,7 +3300,7 @@ mod tests {
             let mut pp = HashMap::new();
             pp.insert(pool_id, make_pool_reg(pool_id));
             d.pool_params_snapshot = Some(Arc::new(pp));
-            d.future_pool_params_snapshot = Some(HashMap::new());
+            d.future_pool_params_snapshot = Some(Default::default());
             d.pending_retirements_snapshot = Some(HashMap::new());
             d.pool_deposits_snapshot = Some(HashMap::new());
             seq.push(d);
@@ -3295,7 +3311,7 @@ mod tests {
             let mut pp = HashMap::new();
             pp.insert(pool_id, make_pool_reg(pool_id));
             d.pool_params_snapshot = Some(Arc::new(pp));
-            d.future_pool_params_snapshot = Some(HashMap::new());
+            d.future_pool_params_snapshot = Some(Default::default());
             let mut pr = HashMap::new();
             pr.insert(pool_id, EpochNo(99));
             d.pending_retirements_snapshot = Some(pr);

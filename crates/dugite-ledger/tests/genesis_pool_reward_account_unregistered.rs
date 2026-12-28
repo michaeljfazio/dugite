@@ -143,6 +143,7 @@ fn genesis_ledger() -> (LedgerState, UtxoSet) {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     });
     ledger.seed_genesis_delegation(delegator().key(), op.hash(), None);
 

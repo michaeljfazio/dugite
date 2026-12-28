@@ -638,19 +638,7 @@ pub(crate) fn apply_shelley_cert(
             debug!("Stake delegated to pool: {}", pool_hash.to_hex());
         }
         Certificate::PoolRegistration(params) => {
-            let pool_reg = PoolRegistration {
-                pool_id: params.operator,
-                vrf_keyhash: params.vrf_keyhash,
-                pledge: params.pledge,
-                cost: params.cost,
-                margin_numerator: params.margin.numerator,
-                margin_denominator: params.margin.denominator,
-                reward_account: params.reward_account.clone(),
-                owners: params.pool_owners.clone(),
-                relays: params.relays.clone(),
-                metadata_url: params.pool_metadata.as_ref().map(|m| m.url.clone()),
-                metadata_hash: params.pool_metadata.as_ref().map(|m| m.hash.clone()),
-            };
+            let pool_reg = PoolRegistration::from_certificate(params);
             // `psVRFKeyHashes` maintenance (#1085), from PV11 only —
             // `hardforkConwayDisallowDuplicatedVRFKeys`. Below it the map is
             // unused and upstream's `updateVRFKeyHash` is `id`, so leaving it
@@ -1320,7 +1308,7 @@ mod tests {
         CertSubState {
             delegations: imbl::HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
-            future_pool_params: HashMap::new(),
+            future_pool_params: Default::default(),
             pending_retirements: HashMap::new(),
             vrf_key_hashes: Default::default(),
             reward_accounts: imbl::HashMap::new(),
@@ -1336,6 +1324,7 @@ mod tests {
             pending_mir_treasury: std::collections::HashMap::new(),
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
+            bls_key_hashes: Default::default(),
         }
     }
 
@@ -2759,6 +2748,7 @@ mod tests {
             conway_genesis: None,
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         };
 
         let mut tx = make_tx(Hash32::from_bytes([7u8; 32]), vec![], vec![], 0);

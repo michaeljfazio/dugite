@@ -45,13 +45,14 @@ use std::sync::Arc;
 
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::time::EpochNo;
+use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::transaction::{
     Anchor, Constitution, DRep, GovActionId, Voter, VotingProcedure,
 };
 
 use super::{
     DRepRegistration, LedgerState, Lovelace, PEdges, PendingRewardUpdate, PoolRegistration,
+    RegisteredBlsKey,
 };
 
 fn h28(b: u8) -> Hash28 {
@@ -104,6 +105,16 @@ pub fn populated_ledger_state() -> LedgerState {
         (dugite_primitives::era::Era::Conway, EpochNo(290)),
     ];
     state.blocks_after_voting = Some(1_234);
+    state.last_eb_announcement = Some(super::EbAnnouncement {
+        announcement: dugite_primitives::block::EbReferencesAnnouncement {
+            hash: Hash32::from_bytes([0xEB; 32]),
+            size: 77_001,
+        },
+        issuer: h28(0xEA),
+        slot: SlotNo(77_002),
+        header_hash: Hash32::from_bytes([0xEC; 32]),
+        is_applied: true,
+    });
     state.epoch_length = 432_000;
     state.shelley_transition_epoch = 208;
     state.byron_epoch_length = 21_600;
@@ -189,6 +200,10 @@ pub fn populated_ledger_state() -> LedgerState {
         relays: Vec::new(),
         metadata_url: Some("https://example.invalid/pool.json".to_string()),
         metadata_hash: Some(vec![0x14; 32]),
+        bls_key: Some(RegisteredBlsKey::Active {
+            public_key: vec![0x16; 192],
+            registered_in: EpochNo(311),
+        }),
     };
     let pool2 = PoolRegistration {
         pool_id: h28(0x1c),
@@ -202,6 +217,12 @@ pub fn populated_ledger_state() -> LedgerState {
         relays: Vec::new(),
         metadata_url: None,
         metadata_hash: None,
+        bls_key: Some(RegisteredBlsKey::Future(
+            dugite_primitives::transaction::PoolBlsKey {
+                public_key: vec![0x17; 192],
+                possession_proof: vec![0x18; 96],
+            },
+        )),
     };
     Arc::make_mut(&mut state.certs.pool_params).insert(h28(0x11), pool.clone());
     Arc::make_mut(&mut state.certs.pool_params).insert(h28(0x1c), pool2.clone());
@@ -226,6 +247,8 @@ pub fn populated_ledger_state() -> LedgerState {
     // would not exercise the field's width.
     state.certs.vrf_key_hashes.insert(h32(0x72), 2);
     state.certs.vrf_key_hashes.insert(h32(0x73), 1);
+    state.certs.bls_key_hashes.insert(h32(0x74));
+    state.certs.bls_key_hashes.insert(h32(0x75));
     state
         .certs
         .reward_accounts
@@ -484,6 +507,8 @@ pub fn populated_ledger_state() -> LedgerState {
             m.insert(h28(0x1c), vec![h28(0x1d)]);
             m
         },
+        leios_committee_size: 600,
+        leios_max_key_age: 95,
     };
     state.epochs.snapshots.mark = Some(snap.clone());
     state.epochs.snapshots.set = Some(snap.clone());

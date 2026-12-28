@@ -402,7 +402,6 @@ pub(super) fn post_subledgers_context(
     let mut resigned = ctx.committee_resigned.clone();
     let mut hot_by_cold = ctx.committee_hot_key_by_cold.as_deref().cloned();
     let mut authorized = ctx.committee_authorized_hot_keys.clone();
-    let track_vrf = params.protocol_version_major >= 11;
 
     for sub in &body.sub_transactions {
         // SUBENTITIES (`Rules/SubEntities.hs:264-278`): `applyWithdrawals`
@@ -474,15 +473,7 @@ pub(super) fn post_subledgers_context(
                 }
                 Certificate::PoolRegistration(p) => {
                     if let Some(vrf) = vrf.as_mut() {
-                        if track_vrf {
-                            let reg = std::sync::Arc::make_mut(vrf);
-                            // A re-registration claims the new key and keeps the
-                            // pool's CURRENT one; a first registration sets it.
-                            reg.occurrences.insert(p.vrf_keyhash, 1);
-                            if reg.current_vrf(&p.operator).is_none() {
-                                reg.pool_current_vrf.insert(p.operator, p.vrf_keyhash);
-                            }
-                        }
+                        std::sync::Arc::make_mut(vrf).register(p);
                     }
                     if let Some(pools) = pools.as_mut() {
                         pools.insert(p.operator);

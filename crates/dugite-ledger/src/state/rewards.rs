@@ -2221,6 +2221,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
         let mut bprev = HashMap::new();
         bprev.insert(pool, 21_000u64);
@@ -3198,6 +3200,7 @@ mod tests {
             relays: Vec::new(),
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         }
     }
 
@@ -3250,6 +3253,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(pool_id, 10);
@@ -3414,6 +3419,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(pool_id, 10);
@@ -3591,6 +3598,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
@@ -3748,6 +3757,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
@@ -4190,6 +4201,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
 
         // ---- bprev: 2 blocks for our pool, 3557 elsewhere (total 3559) ------
@@ -4349,6 +4362,8 @@ mod tests {
                 epoch_blocks_by_pool: Arc::new(HashMap::new()),
                 pool_num_delegators: Default::default(),
                 pool_self_delegated_owners: Default::default(),
+                leios_committee_size: 0,
+                leios_max_key_age: 0,
             };
 
             let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -4449,6 +4464,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(h28(POOL), 21_600);

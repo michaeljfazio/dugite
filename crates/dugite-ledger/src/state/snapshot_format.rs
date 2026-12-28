@@ -101,6 +101,8 @@ pub struct LedgerStateSnapshot {
     /// `LedgerState::blocks_after_voting` (added in SNAPSHOT_VERSION 52). It has no
     /// serde default on purpose: a missing count must never be read as 0.
     pub blocks_after_voting: Option<u32>,
+    /// `LedgerState::last_eb_announcement` (added in SNAPSHOT_VERSION 56).
+    pub last_eb_announcement: Option<super::EbAnnouncement>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -165,6 +167,8 @@ pub struct LedgerStateSnapshot {
     /// a `HashMap` reserialised after a round trip can order differently — the
     /// snapshot round-trip determinism guard catches exactly that.
     pub vrf_key_hashes: BTreeMap<Hash32, u64>,
+    /// `psBlsKeyHashes`, `CertSubState::bls_key_hashes`.
+    pub bls_key_hashes: BTreeSet<Hash32>,
     /// Stake snapshots for the Cardano "mark/set/go" snapshot model
     pub snapshots: EpochSnapshotsWire,
     /// Reward accounts: stake credential hash -> accumulated rewards.
@@ -393,6 +397,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
                 .iter()
                 .map(|(h, c)| (*h, *c))
                 .collect(),
+            bls_key_hashes: s.certs.bls_key_hashes.iter().copied().collect(),
             reward_accounts: s
                 .certs
                 .reward_accounts
@@ -480,6 +485,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
             pending_era_transition: s.pending_era_transition,
             era_starts: s.era_starts.clone(),
             blocks_after_voting: s.blocks_after_voting,
+            last_eb_announcement: s.last_eb_announcement,
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -548,6 +554,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
                 pending_mir_treasury: s.pending_mir_treasury.into_iter().collect(),
                 pending_mir_delta_reserves: s.pending_mir_delta_reserves,
                 pending_mir_delta_treasury: s.pending_mir_delta_treasury,
+                bls_key_hashes: s.bls_key_hashes.into_iter().collect::<ImblHashSet<_>>(),
             },
             gov: GovSubState {
                 governance: Arc::new(s.governance.into()),
@@ -609,6 +616,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             pending_era_transition: s.pending_era_transition,
             era_starts: s.era_starts,
             blocks_after_voting: s.blocks_after_voting,
+            last_eb_announcement: s.last_eb_announcement,
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -632,6 +640,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             network_magic: dugite_primitives::network::NetworkId::Mainnet.magic(),
             randomness_stabilisation_window: s.randomness_stabilisation_window,
             stability_window_3kf: s.stability_window_3kf,
+            kes_key_lifetime: 62 * 129_600, // As `security_param`
             security_param: 0, // Set from genesis config at startup via set_epoch_length()
             conway_genesis_init: None, // Set from genesis config at startup
             dijkstra_genesis: None, // Set from genesis config at startup
@@ -877,6 +886,8 @@ pub struct StakeSnapshotWire {
     pub epoch_blocks_by_pool: BTreeMap<Hash28, u64>,
     pub pool_num_delegators: BTreeMap<Hash28, u64>,
     pub pool_self_delegated_owners: BTreeMap<Hash28, Vec<Hash28>>,
+    pub leios_committee_size: u16,
+    pub leios_max_key_age: u32,
 }
 
 impl From<&StakeSnapshot> for StakeSnapshotWire {
@@ -904,6 +915,8 @@ impl From<&StakeSnapshot> for StakeSnapshotWire {
                 .iter()
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
+            leios_committee_size: s.leios_committee_size,
+            leios_max_key_age: s.leios_max_key_age,
         }
     }
 }
@@ -921,6 +934,8 @@ impl From<StakeSnapshotWire> for StakeSnapshot {
             epoch_blocks_by_pool: Arc::new(s.epoch_blocks_by_pool.into_iter().collect()),
             pool_num_delegators: s.pool_num_delegators.into_iter().collect(),
             pool_self_delegated_owners: s.pool_self_delegated_owners.into_iter().collect(),
+            leios_committee_size: s.leios_committee_size,
+            leios_max_key_age: s.leios_max_key_age,
         }
     }
 }
@@ -1445,6 +1460,7 @@ mod tests {
             pending_era_transition,
             era_starts,
             blocks_after_voting,
+            last_eb_announcement,
             epoch,
             epoch_length,
             shelley_transition_epoch,
@@ -1462,6 +1478,7 @@ mod tests {
             future_pool_params,
             pending_retirements,
             vrf_key_hashes,
+            bls_key_hashes,
             snapshots,
             reward_accounts,
             pointer_map,
@@ -1526,6 +1543,7 @@ mod tests {
         // for every new snapshot. It still occupies bytes, so it is under the
         // hash; there is simply no non-zero value to give it.
         assert!(blocks_after_voting.is_some_and(|n| n > 0));
+        assert!(last_eb_announcement.is_some());
         assert_eq!(*stability_window, 0, "legacy field is always written as 0");
 
         macro_rules! at_least_two {
@@ -1541,6 +1559,7 @@ mod tests {
             future_pool_params, "future_pool_params";
             pending_retirements, "pending_retirements";
             vrf_key_hashes, "vrf_key_hashes";
+            bls_key_hashes, "bls_key_hashes";
             reward_accounts, "reward_accounts";
             pointer_map, "pointer_map";
             genesis_delegates, "genesis_delegates";
@@ -2112,6 +2131,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(std::collections::HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         };
         state.epochs.snapshots.go = Some(go_snap.clone());
 

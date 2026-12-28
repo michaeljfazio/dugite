@@ -84,8 +84,10 @@ impl TxContexts {
             // early and cannot hold a pre-PV11 duplicate.
             .with_vrf_key_registry(VrfKeyRegistry {
                 occurrences: certs.vrf_key_hashes.clone(),
-                pool_current_vrf: Default::default(),
                 pools: Arc::clone(&certs.pool_params),
+                future_pools: certs.future_pool_params.clone(),
+                bls_keys: certs.bls_key_hashes.clone(),
+                registered_since: Default::default(),
             });
         ctx.registered_pools = Some(Registered::keys_of(Arc::clone(&certs.pool_params)));
         ctx.registered_dreps = Some(Registered::keys_of(gov.dreps.clone()));
@@ -256,6 +258,9 @@ mod tests {
             let current = ls.certs.pool_params.get(&h28).map(|p| p.vrf_keyhash);
             assert_eq!(registry.current_vrf(&h28), current, "VRF key of pool {i}");
         }
+        assert!(registry.future_pools == ls.certs.future_pool_params);
+        assert!(registry.bls_keys == ls.certs.bls_key_hashes);
+        assert!(registry.registered_since.is_empty());
         assert!(ctx.reward_accounts.as_ref() == Some(&ls.certs.reward_accounts));
         assert!(ctx.stake_key_deposits.as_ref() == Some(&ls.certs.stake_key_deposits));
         assert!(ctx.drep_registry.as_ref() == Some(&gov.dreps));
@@ -346,6 +351,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         ls.certs.vrf_key_hashes.insert(registration.vrf_keyhash, 1);
         Arc::make_mut(&mut ls.certs.pool_params).insert(registration.pool_id, registration);
@@ -590,6 +596,7 @@ mod tests {
             conway_genesis: ls.conway_genesis_init.as_ref(),
             dijkstra_genesis: ls.dijkstra_genesis.as_deref(),
             max_lovelace_supply: ls.max_lovelace_supply,
+            leios_max_key_age: ls.leios_max_key_age(),
         };
         EraRulesImpl::for_era(ls.era)
             .apply_valid_tx(

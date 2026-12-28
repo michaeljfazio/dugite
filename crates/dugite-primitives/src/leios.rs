@@ -68,9 +68,6 @@ pub enum Certifiable {
         /// `None` at genesis.
         predecessor: Option<SlotNo>,
     },
-    /// This node does not know what the predecessor announces. cardano-node has it in its
-    /// chain-dependent state.
-    Unknown,
 }
 
 #[cfg(test)]

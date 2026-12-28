@@ -1664,18 +1664,30 @@ fn an_announcement_is_the_last_headers_alone() {
     assert_eq!(at(&h, 41), Certifiable::AnnouncedAt(SlotNo(10)));
 }
 
-/// A ledger in Dijkstra that no block was applied to since its start does not know what its tip
-/// announces. In an earlier era there is nothing to know.
+/// A ledger that no block was applied to since its start has the announcement of its tip in its
+/// own state.
 #[test]
-fn a_restarted_ledger_does_not_know_the_announcement() {
+fn a_restarted_ledger_knows_the_announcement() {
+    use crate::state::EbAnnouncement;
+    use dugite_primitives::block::EbReferencesAnnouncement;
     use dugite_primitives::leios::Certifiable;
     let mut c = Chain::new();
     c.apply(5);
     let mut ledger = c.ledger.clone();
+    ledger.era = Era::Dijkstra;
     ledger.header_history = None;
     let at = |l: &LedgerState| l.certifiable_at(SlotNo(6));
     assert!(matches!(at(&ledger), Certifiable::Nothing { .. }));
-    ledger.era = Era::Dijkstra;
+    ledger.last_eb_announcement = Some(EbAnnouncement {
+        announcement: EbReferencesAnnouncement {
+            hash: Hash32::ZERO,
+            size: 1,
+        },
+        issuer: Hash28::ZERO,
+        slot: SlotNo(5),
+        header_hash: Hash32::ZERO,
+        is_applied: false,
+    });
     ledger.header_history = None;
-    assert_eq!(at(&ledger), Certifiable::Unknown);
+    assert_eq!(at(&ledger), Certifiable::AnnouncedAt(SlotNo(5)));
 }

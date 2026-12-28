@@ -239,7 +239,11 @@ fn snapshot_format_hash_stability() {
     //
     // SNAPSHOT_VERSION 55 -> 56. `ProtocolParameters` and `ProtocolParamUpdate` hold the
     // Dijkstra parameters of cardano-node 12.0.1 in one `dijkstra` field.
-    const EXPECTED_HASH: &str = "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112";
+    //
+    // SNAPSHOT_VERSION 56 -> 57. `LedgerStateSnapshot` gains `last_eb_announcement` (after
+    // `blocks_after_voting`) and `bls_key_hashes` (after `vrf_key_hashes`), `PoolRegistration`
+    // gains `bls_key`, and `StakeSnapshot` the committee size and the age limit.
+    const EXPECTED_HASH: &str = "cdce870a807f9ee029eefa256d8fff6a5c66511a732f4ef3f49a56bc36e2ea4b";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -290,7 +294,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 56;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 57;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -408,6 +412,12 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         56,
         "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112",
+    ),
+    // `PoolRegistration.bls_key`, `LedgerStateSnapshot.{bls_key_hashes,last_eb_announcement}` and
+    // the Leios terms of a stake snapshot.
+    (
+        57,
+        "cdce870a807f9ee029eefa256d8fff6a5c66511a732f4ef3f49a56bc36e2ea4b",
     ),
 ];
 
@@ -544,7 +554,7 @@ fn pool_metadata_hashes_of_any_length_survive_a_snapshot() {
         (pools[i], reg)
     };
     state.certs.pool_params = Arc::new([with_hash(0, 0), with_hash(1, 20)].into());
-    state.certs.future_pool_params = [with_hash(0, 31), with_hash(1, 64)].into();
+    state.certs.future_pool_params = [with_hash(0, 31), with_hash(1, 64)].into_iter().collect();
     let mark = state.epochs.snapshots.mark.as_mut().expect("a mark");
     mark.pool_params = Arc::new([with_hash(0, 33)].into());
 

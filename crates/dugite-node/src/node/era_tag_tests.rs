@@ -510,6 +510,7 @@ impl Harness {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             };
             let mut snap = StakeSnapshot::empty(EpochNo(0));
             snap.pool_stake.insert(creds.pool_id, Lovelace(1_000_000));
@@ -1574,6 +1575,7 @@ fn registration(h: &Harness, vrf_keyhash: Hash32) -> PoolRegistration {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 

@@ -17,7 +17,7 @@
 //! - Dispatching nonce evolution and block production tracking (`evolve_nonce`)
 
 use super::tx_context::TxContexts;
-use super::{BlockValidationMode, LedgerError, LedgerState};
+use super::{BlockValidationMode, EbAnnouncement, LedgerError, LedgerState};
 use crate::eras::byron::{apply_byron_block, ByronApplyMode, ByronTxEnv};
 use crate::eras::{EraRules, EraRulesImpl, RuleContext};
 use crate::ledger_seq::{BlockFieldsDelta, LedgerDelta};
@@ -662,6 +662,7 @@ impl LedgerState {
             conway_genesis: self.conway_genesis_init.as_ref(),
             dijkstra_genesis: self.dijkstra_genesis.as_deref(),
             max_lovelace_supply: self.max_lovelace_supply,
+            leios_max_key_age: self.leios_max_key_age(),
         }
     }
 
@@ -933,6 +934,7 @@ impl LedgerState {
                 conway_genesis: self.conway_genesis_init.as_ref(),
                 dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
+                leios_max_key_age: self.leios_max_key_age(),
             };
             transition_rules.on_era_transition(
                 self.era,
@@ -1010,6 +1012,7 @@ impl LedgerState {
                     dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                     max_lovelace_supply: self.max_lovelace_supply,
                     tx_index: 0,
+                    leios_max_key_age: self.leios_max_key_age(),
                 };
                 // #615f: per-epoch-boundary full-state dump fires BEFORE
                 // process_epoch_transition so it captures the END of the
@@ -1533,6 +1536,7 @@ impl LedgerState {
                 conway_genesis: self.conway_genesis_init.as_ref(),
                 dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
+                leios_max_key_age: self.leios_max_key_age(),
             };
             rules.validate_block_body(block, &body_ctx, &self.utxo)?;
         }
@@ -1930,6 +1934,7 @@ impl LedgerState {
                 conway_genesis: self.conway_genesis_init.as_ref(),
                 dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
+                leios_max_key_age: self.leios_max_key_age(),
             };
 
             let apply_start = if timing_enabled {
@@ -2111,12 +2116,14 @@ impl LedgerState {
                 conway_genesis: self.conway_genesis_init.as_ref(),
                 dijkstra_genesis: self.dijkstra_genesis.as_deref(),
                 max_lovelace_supply: self.max_lovelace_supply,
+                leios_max_key_age: self.leios_max_key_age(),
             };
             rules.evolve_nonce(&block.header, &nonce_ctx, &mut self.consensus);
         }
 
         // ── Step 10: Update tip and era ──────────────────────────────────
         self.count_after_voting(block);
+        self.last_eb_announcement = EbAnnouncement::of(block);
         self.tip = block.tip();
         self.era = block.era;
         self.record_header_state(Some(&block.header));
@@ -2328,6 +2335,7 @@ impl LedgerState {
         delta.delegations_snapshot = Some(self.certs.delegations.clone());
         delta.stake_key_deposits_snapshot = Some(self.certs.stake_key_deposits.clone());
         delta.vrf_key_hashes_snapshot = Some(self.certs.vrf_key_hashes.clone());
+        delta.bls_key_hashes_snapshot = Some(self.certs.bls_key_hashes.clone());
 
         // Snapshot pool state when this block mutated it (pool_params Arc pointer
         // changed = first-time registration; or plain-map sizes changed = retirement
@@ -2601,6 +2609,7 @@ impl LedgerState {
             },
             ptr_stake_excluded: self.epochs.ptr_stake_excluded,
             blocks_after_voting: self.blocks_after_voting,
+            last_eb_announcement: self.last_eb_announcement,
             opcert_counter_update,
         };
 

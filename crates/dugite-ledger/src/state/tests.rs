@@ -143,6 +143,7 @@ fn setup_spos_with_stake(state: &mut LedgerState, count: usize, stake_per_spo: u
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         // Add delegation and stake
@@ -3215,6 +3216,7 @@ fn test_arc_cow_snapshot_shares_data() {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
     state
@@ -3372,6 +3374,7 @@ fn test_arc_cow_serialization_roundtrip() {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
     state
@@ -3426,6 +3429,7 @@ fn test_arc_cow_epoch_snapshot_shares_arcs() {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
     state
@@ -7229,6 +7233,8 @@ fn test_reward_expansion_no_i128_overflow() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
 
     // This should NOT panic from i128 overflow
@@ -7278,6 +7284,8 @@ fn test_reward_expansion_large_rho_numerator() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
 
     // Should not panic
@@ -7332,6 +7340,8 @@ fn test_treasury_cut_no_overflow() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
 
     // Should not panic
@@ -7699,6 +7709,8 @@ fn test_reward_zero_reserves_no_expansion() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7732,6 +7744,8 @@ fn test_reward_rho_zero_no_expansion() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7759,6 +7773,8 @@ fn test_reward_tau_zero_no_treasury_cut() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7792,6 +7808,8 @@ fn test_reward_tau_one_all_to_treasury() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7830,6 +7848,8 @@ fn test_reward_reserves_decrease_treasury_increase() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7879,6 +7899,8 @@ fn test_reward_max_reserves_no_overflow() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
 
     // Should not panic or overflow
@@ -7910,6 +7932,8 @@ fn test_reward_treasury_tax_correct_amount() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -8755,6 +8779,7 @@ fn test_pool_retirement_at_scheduled_epoch() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
     Arc::make_mut(&mut state.certs.pool_params).insert(pool_id, pool_reg);
     // The deposit the pool paid at registration; POOLREAP refunds this stored
@@ -8808,6 +8833,7 @@ fn test_pool_reregistration_cancels_retirement() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
     Arc::make_mut(&mut state.certs.pool_params).insert(pool_id, pool_reg.clone());
 
@@ -8982,6 +9008,7 @@ pub(super) fn governance_test_state() -> LedgerState {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         // Create a synthetic delegator for each pool so the epoch-transition
@@ -9023,6 +9050,8 @@ pub(super) fn governance_test_state() -> LedgerState {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     state
@@ -10686,6 +10715,8 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
     // `mark` snapshot has DIFFERENT values — the test verifies we read
     // `set`, not `mark`, when the slot is in the current epoch.
@@ -10702,6 +10733,8 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // Slot squarely inside epoch 10.
@@ -10749,6 +10782,8 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
     // `mark` snapshot — the value that becomes `nesPd` for epoch 11
     // after NEWEPOCH runs. The forecast must read this.
@@ -10765,6 +10800,8 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // Slot in epoch 11 (first slot after the boundary).
@@ -11691,6 +11728,8 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // Set set snapshot with 200 ADA stake (should NOT be used)
@@ -11707,6 +11746,8 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -11737,6 +11778,8 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // Set snapshot has 200 ADA for this pool (should NOT be used)
@@ -11753,6 +11796,8 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -12798,6 +12843,8 @@ fn synthesize_pool_stake_snapshot(
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     }
 }
 
@@ -14481,6 +14528,8 @@ fn test_reward_cross_validation_epoch_1239() {
         epoch_blocks_by_pool: Arc::new(blocks_by_pool),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
 
     // ---- Step 1: verify eta and expansion ----
@@ -17157,6 +17206,7 @@ fn test_genesis_pool_records_the_genesis_pool_deposit_and_refunds_it() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     });
     assert_eq!(
         state.certs.pool_deposits.get(&pool_id),
@@ -17254,6 +17304,7 @@ fn test_state_epoch_transition_pool_reap_uses_the_stored_deposit_only() {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
         if let Some(d) = stored {
@@ -17304,6 +17355,7 @@ fn test_pool_registration(pool_id: Hash28, reward_byte: u8) -> PoolRegistration 
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 
@@ -17396,6 +17448,7 @@ fn finalize_genesis_state_populates_mark_and_set_snapshots() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     });
     state.seed_genesis_delegation(stake_cred, pool_id, None);
 
@@ -17484,6 +17537,8 @@ fn finalize_genesis_state_no_op_on_mithril_restored_state() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     };
     state.epochs.snapshots.set = Some(sentinel_snap);
 
@@ -17525,6 +17580,7 @@ fn finalize_genesis_state_keeps_a_pool_without_delegated_stake() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     });
     assert!(state.certs.delegations.is_empty());
 
@@ -17554,6 +17610,62 @@ fn finalize_genesis_state_keeps_a_pool_without_delegated_stake() {
         assert!(snap.delegations.is_empty(), "{name}");
         assert!(snap.pool_stake.is_empty(), "{name}");
         assert!(snap.pool_num_delegators.is_empty(), "{name}");
+    }
+}
+
+/// `seatInitialLeiosCommittee` (cardano-ledger 12.0.1, `Dijkstra/Transition.hs` L74-108). Three
+/// voting cardano-node 12.0.1 pools certified endorser blocks in the first epoch of such a chain.
+#[test]
+fn a_chain_that_starts_in_dijkstra_has_a_committee_at_once() {
+    use dugite_primitives::genesis::DijkstraGenesis;
+    for dijkstra in [true, false] {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let own = DijkstraGenesis::shipped_for_tests().pparams;
+        let size = own.leios_committee_size;
+        state.epochs.protocol_params.dijkstra = dijkstra.then_some(own);
+        let pool_id = Hash28::from_bytes([0xAA; 28]);
+        state.seed_genesis_pool(PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::from_bytes([0x11; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: vec![0xe0; 29],
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+            bls_key: Some(RegisteredBlsKey::Active {
+                public_key: vec![7; 192],
+                registered_in: EpochNo(0),
+            }),
+        });
+        state.finalize_genesis_state();
+        state.seed_initial_stake_snapshots();
+        let keys_in_use = (
+            state.certs.vrf_key_hashes.len(),
+            state.certs.bls_key_hashes.len(),
+        );
+        assert_eq!(keys_in_use, (usize::from(dijkstra), usize::from(dijkstra)));
+        let mut snapshots = state.epochs.snapshots.clone();
+        for snapshot in [&mut snapshots.mark, &mut snapshots.set] {
+            let snapshot = snapshot.as_mut().unwrap();
+            let age = if dijkstra {
+                state.leios_max_key_age()
+            } else {
+                0
+            };
+            let expected = (if dijkstra { size } else { 0 }, age);
+            let found = (snapshot.leios_committee_size, snapshot.leios_max_key_age);
+            assert_eq!(found, expected);
+            snapshot.pool_stake.insert(pool_id, Lovelace(1));
+            let keys = snapshot.leios_committee();
+            let keys: Vec<_> = keys.iter().map(|seat| seat.public_key.is_some()).collect();
+            assert_eq!(keys, vec![true; usize::from(dijkstra)]);
+        }
+        let go = snapshots.go.unwrap();
+        assert_eq!((go.leios_committee_size, go.leios_max_key_age), (0, 0));
     }
 }
 
@@ -19073,8 +19185,9 @@ fn an_imported_pool_has_a_reward_address_of_the_network_of_the_node() {
         assert_eq!(of(pools, by_script), address(script, 0x22), "{network:?}");
         assert_eq!(of(pools, retiring), address(key, 0x33), "{network:?}");
         let future = &state.certs.future_pool_params;
-        assert_eq!(of(future, by_key), address(0xe0, 0x44), "{network:?}");
-        assert_eq!(of(future, by_script), address(0xe1, 0x44), "{network:?}");
+        let of_future = |id| future[&id].reward_account.clone();
+        assert_eq!(of_future(by_key), address(0xe0, 0x44), "{network:?}");
+        assert_eq!(of_future(by_script), address(0xe1, 0x44), "{network:?}");
         let snapshots = &state.epochs.snapshots;
         for (name, snapshot, byte) in [
             ("mark", &snapshots.mark, 0x55),
@@ -20046,6 +20159,7 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
 
@@ -20060,6 +20174,8 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -20254,6 +20370,7 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
 
@@ -20268,6 +20385,8 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // eta = blocks / expected, expected = floor((1-d) * asc * epochLength) = 50.
@@ -21048,6 +21167,7 @@ fn apply_pool_reregistration(
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
 
@@ -21345,6 +21465,7 @@ fn ledger_with_a_pulser_to_run() -> LedgerState {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
     let go = StakeSnapshot {
         delegations: Arc::new(delegations),
@@ -21917,6 +22038,7 @@ fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
             slot_config: SlotConfig::default(),
             update_quorum: 5,
             genesis_delegates: Vec::new(),
+            kes_key_lifetime: 62 * 129_600,
         }),
         genesis_hash: None,
         shelley_transition_epoch: 0,
@@ -22672,6 +22794,7 @@ fn zero_stake_mark_state(pre_conway: bool) -> ZeroStakeMark {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
     }
@@ -23435,6 +23558,7 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         )])),
         stake_distribution: Arc::new(HashMap::new()),
@@ -23443,6 +23567,8 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
 
     // A block past the 4k/f mark starts the pulser (and freezes the monetary
@@ -24271,6 +24397,7 @@ fn signed_circulation_boundary(
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         },
     );
     state.epochs.snapshots.go = Some(StakeSnapshot {
@@ -24284,6 +24411,8 @@ fn signed_circulation_boundary(
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
+        leios_committee_size: 0,
+        leios_max_key_age: 0,
     });
     // The pool minted every block of the previous epoch: 50 = floor((1-d) *
     // asc * epochLength) expected blocks, so eta = 1.
@@ -24974,6 +25103,7 @@ pub(super) mod gov_import {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
             let delegator = Hash32::from_bytes([0xEE; 32]);

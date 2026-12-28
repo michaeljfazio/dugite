@@ -146,6 +146,7 @@ pub fn arb_pool_registration(pool_id: Hash28) -> impl Strategy<Value = PoolRegis
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             }
         })
 }
@@ -539,6 +540,7 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                         relays: vec![],
                         metadata_url: None,
                         metadata_hash: None,
+                        bls_key: None,
                     };
                     pool_map.insert(*pool_id, reg);
                     pool_deposits_map.insert(*pool_id, pool_deposit);
@@ -653,6 +655,8 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                     epoch_blocks_by_pool: Arc::new(HashMap::new()),
                     pool_num_delegators: Default::default(),
                     pool_self_delegated_owners: Default::default(),
+                    leios_committee_size: 0,
+                    leios_max_key_age: 0,
                 };
                 state.epochs.snapshots = EpochSnapshots {
                     mark: Some(snapshot.clone()),

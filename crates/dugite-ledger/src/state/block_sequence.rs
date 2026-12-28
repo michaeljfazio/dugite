@@ -83,6 +83,7 @@ impl Threaded {
             future_pool_params: ledger.certs.future_pool_params.clone(),
             pending_retirements: ledger.certs.pending_retirements.clone(),
             vrf_key_hashes: ledger.certs.vrf_key_hashes.clone(),
+            bls_key_hashes: ledger.certs.bls_key_hashes.clone(),
             reward_accounts: ledger.certs.reward_accounts.clone(),
             stake_key_deposits: ledger.certs.stake_key_deposits.clone(),
             total_stake_key_deposits: ledger.certs.total_stake_key_deposits,
@@ -119,6 +120,8 @@ impl Threaded {
             governance: Arc::clone(&self.gov.governance),
             delegations: c.delegations.clone(),
             vrf_key_hashes: c.vrf_key_hashes.clone(),
+            bls_key_hashes: c.bls_key_hashes.clone(),
+            future_pool_params: c.future_pool_params.clone(),
             reward_accounts: c.reward_accounts.clone(),
             stake_key_deposits: c.stake_key_deposits.clone(),
             total_stake_key_deposits: c.total_stake_key_deposits,
@@ -127,7 +130,6 @@ impl Threaded {
                 .map(|id| PoolEntries {
                     id: *id,
                     current: c.pool_params.get(id).cloned(),
-                    future: c.future_pool_params.get(id).cloned(),
                     retiring: c.pending_retirements.get(id).copied(),
                 })
                 .collect(),
@@ -139,6 +141,8 @@ impl Threaded {
         self.gov.governance = undo.governance;
         c.delegations = undo.delegations;
         c.vrf_key_hashes = undo.vrf_key_hashes;
+        c.bls_key_hashes = undo.bls_key_hashes;
+        c.future_pool_params = undo.future_pool_params;
         c.reward_accounts = undo.reward_accounts;
         c.stake_key_deposits = undo.stake_key_deposits;
         c.total_stake_key_deposits = undo.total_stake_key_deposits;
@@ -147,7 +151,6 @@ impl Threaded {
             if pool.current.is_some() || c.pool_params.contains_key(&pool.id) {
                 put(Arc::make_mut(&mut c.pool_params), pool.id, pool.current);
             }
-            put(&mut c.future_pool_params, pool.id, pool.future);
             put(&mut c.pending_retirements, pool.id, pool.retiring);
         }
     }
@@ -157,6 +160,8 @@ struct Undo {
     governance: Arc<GovernanceState>,
     delegations: imbl::HashMap<Hash32, Hash28>,
     vrf_key_hashes: imbl::HashMap<Hash32, u64>,
+    bls_key_hashes: imbl::HashSet<Hash32>,
+    future_pool_params: imbl::HashMap<Hash28, PoolRegistration>,
     reward_accounts: imbl::HashMap<Hash32, Lovelace>,
     stake_key_deposits: imbl::HashMap<Hash32, u64>,
     total_stake_key_deposits: u64,
@@ -166,7 +171,6 @@ struct Undo {
 struct PoolEntries {
     id: Hash28,
     current: Option<PoolRegistration>,
-    future: Option<PoolRegistration>,
     retiring: Option<EpochNo>,
 }
 
@@ -392,6 +396,7 @@ impl SequenceState {
             conway_genesis: ls.conway_genesis_init.as_ref(),
             dijkstra_genesis: ls.dijkstra_genesis.as_deref(),
             max_lovelace_supply: ls.max_lovelace_supply,
+            leios_max_key_age: ls.leios_max_key_age(),
         };
         EraRulesImpl::for_era(base.era)
             .apply_valid_tx(
@@ -528,6 +533,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         Arc::make_mut(&mut ls.certs.pool_params).insert(id, registration(8));
         ls.certs.future_pool_params.insert(id, registration(9));

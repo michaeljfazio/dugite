@@ -1029,6 +1029,7 @@ fn minimal_pool(pool_id: Hash28, reward_account: Vec<u8>) -> PoolRegistration {
         relays: Vec::new(),
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 

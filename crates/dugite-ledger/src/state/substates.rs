@@ -19,6 +19,7 @@ use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{ProtocolParamUpdate, Rational};
 use dugite_primitives::value::Lovelace;
 use imbl::HashMap as ImblHashMap;
+use imbl::HashSet as ImblHashSet;
 
 use crate::utxo::UtxoSet;
 use crate::utxo_diff::DiffSeq;
@@ -50,7 +51,8 @@ pub struct CertSubState {
     /// #1 apply hotspot at Alonzo/Mary era scales (see perf issue #698).
     pub delegations: ImblHashMap<Hash32, Hash28>,
     pub pool_params: Arc<HashMap<Hash28, PoolRegistration>>,
-    pub future_pool_params: HashMap<Hash28, PoolRegistration>,
+    /// Persistent, so that the context each transaction is judged in can hold it.
+    pub future_pool_params: ImblHashMap<Hash28, PoolRegistration>,
     pub pending_retirements: HashMap<Hash28, EpochNo>,
     /// `psVRFKeyHashes` — how many pools hold each VRF key hash (#1085).
     ///
@@ -102,6 +104,13 @@ pub struct CertSubState {
     /// would say 1 and reject C. Same input, opposite verdicts, on a consensus
     /// path.
     pub vrf_key_hashes: ImblHashMap<Hash32, u64>,
+    /// `psBlsKeyHashes`: the hash of every BLS public key that a pool holds, through its active
+    /// or its future parameters (cardano-ledger 12.0.1 `Dijkstra/Rules/Pool.hs` L180-198).
+    ///
+    /// Empty before Dijkstra. From there on this and `vrf_key_hashes` are what
+    /// `dijkstra_pool::PoolKeys::recount` finds in the pools; both are stored because the rules
+    /// read them for every registration.
+    pub bls_key_hashes: ImblHashSet<Hash32>,
     /// Reward account balances: stake credential hash → accumulated rewards.
     ///
     /// Uses `imbl::HashMap` for O(1) clone semantics — see `delegations`

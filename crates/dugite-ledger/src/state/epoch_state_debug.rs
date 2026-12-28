@@ -961,6 +961,7 @@ mod tests {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         let mut pmap = HashMap::new();
         pmap.insert(pool_id, pool_reg);
@@ -1044,6 +1045,7 @@ mod tests {
                     relays: vec![],
                     metadata_url: None,
                     metadata_hash: None,
+                    bls_key: None,
                 },
             );
         }
@@ -1082,6 +1084,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
         let mut rewards = HashMap::new();
         rewards.insert(cred_a, Lovelace(42));
@@ -1146,6 +1150,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         });
         let mut rewards = HashMap::new();
         rewards.insert(cred_a, Lovelace(100));
@@ -1183,6 +1189,8 @@ mod tests {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
+            leios_committee_size: 0,
+            leios_max_key_age: 0,
         }
     }
 

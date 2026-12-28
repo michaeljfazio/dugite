@@ -1578,6 +1578,18 @@ pub enum TxValidationError {
         /// Hex-encoded 32-byte VRF verification key hash.
         vrf_key_hash: String,
     },
+    /// `BlsKeyInvalidProofOfPossession` — `array(3)[7, pool_id, bls_key]` (Dijkstra).
+    BlsKeyInvalidProofOfPossessionPOOL {
+        /// Hex-encoded 28-byte pool key hash.
+        pool_id: String,
+        bls_key: Box<dugite_primitives::transaction::PoolBlsKey>,
+    },
+    /// `BlsKeyAlreadyRegistered` — `array(3)[8, pool_id, bls_key]` (Dijkstra).
+    BlsKeyAlreadyRegisteredPOOL {
+        /// Hex-encoded 28-byte pool key hash.
+        pool_id: String,
+        bls_key: Box<dugite_primitives::transaction::PoolBlsKey>,
+    },
     /// `StakePoolRetirementWrongEpochPOOL` —
     /// `array(4)[1, gt_expected, lt_supplied, lt_expected]`.
     ///

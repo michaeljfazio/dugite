@@ -569,6 +569,7 @@ proptest! {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             };
             state.certs.future_pool_params.insert(pool_id, dummy_future_reg);
 

@@ -185,6 +185,7 @@ fn mainnet_sized_ledger() -> LedgerState {
             }],
             metadata_url: Some("https://example.com/pool.json".into()),
             metadata_hash: Some(vec![0; 32]),
+            bls_key: None,
         };
         pools.insert(reg.pool_id, reg);
     }

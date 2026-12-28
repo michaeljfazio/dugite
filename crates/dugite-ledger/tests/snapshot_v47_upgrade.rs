@@ -30,6 +30,9 @@
 //!
 //! And for version 54 -> 55 (the Dijkstra parameters of cardano-node 12.0.1 in place of the four
 //! of an old draft).
+//!
+//! And for version 55 -> 56 (the BLS keys of the pools, the terms of the Leios committee and the
+//! last EB announcement).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -165,6 +168,11 @@ fn swap_params(payload: &[u8], to_old: bool) -> Vec<u8> {
             }
         })
         .collect();
+    each_replaced(payload, &pairs)
+}
+
+/// `payload` with every occurrence of the first of a pair replaced by the second.
+fn each_replaced(payload: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < payload.len() {
@@ -182,14 +190,61 @@ fn swap_params(payload: &[u8], to_old: bool) -> Vec<u8> {
     out
 }
 
-/// The canonical fixture as versions 52 to 54 wrote it.
-fn v54_payload() -> Vec<u8> {
+/// What version 56 added, in pairs of the bytes it writes and those version 55 wrote.
+fn added_in_56() -> Vec<(Vec<u8>, Vec<u8>)> {
+    use dugite_ledger::state::snapshot_format::StakeSnapshotWire;
+    use std::collections::{BTreeMap, BTreeSet};
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let mut pairs = Vec::new();
+    // The key is the last field of a pool.
+    for pool in state.certs.pool_params.values() {
+        assert!(pool.bls_key.is_some());
+        let now = bincode::serialize(pool).unwrap();
+        let key = bincode::serialize(&pool.bls_key).unwrap();
+        let then = now.strip_suffix(&key[..]).unwrap().to_vec();
+        pairs.push((now, then));
+    }
+    // The committee size and the age limit are the last two of a stake snapshot, after the
+    // owners. The three snapshots are the same.
+    let mark = StakeSnapshotWire::from(state.epochs.snapshots.mark.as_ref().unwrap());
+    let owners = bincode::serialize(&mark.pool_self_delegated_owners).unwrap();
+    let terms = (mark.leios_committee_size, mark.leios_max_key_age);
+    assert!(terms.0 > 0 && terms.1 > 0);
+    let now = [&owners[..], &bincode::serialize(&terms).unwrap()].concat();
+    pairs.push((now, owners));
+    let vrf: BTreeMap<_, _> = state.certs.vrf_key_hashes.iter().collect();
+    let bls: BTreeSet<_> = state.certs.bls_key_hashes.iter().collect();
+    assert!(bls.len() >= 2);
+    let vrf = bincode::serialize(&vrf).unwrap();
+    let now = [&vrf[..], &bincode::serialize(&bls).unwrap()].concat();
+    pairs.push((now, vrf));
+    let before = (&state.era_starts, state.blocks_after_voting);
+    let now = (before.0, before.1, &state.last_eb_announcement);
+    assert!(now.2.is_some());
+    let bytes = (
+        bincode::serialize(&now).unwrap(),
+        bincode::serialize(&before).unwrap(),
+    );
+    pairs.push(bytes);
+    pairs
+}
+
+/// The canonical fixture as version 55 wrote it.
+fn v55_payload() -> Vec<u8> {
     use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
-    let old = swap_params(
-        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
-        true,
+    let now = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
+    let old = each_replaced(&now, &added_in_56());
+    assert_published(
+        &old,
+        "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112",
     );
+    old
+}
+
+/// As versions 52 to 54 wrote it.
+fn v54_payload() -> Vec<u8> {
+    let old = swap_params(&v55_payload(), true);
     assert_published(
         &old,
         "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
@@ -210,8 +265,8 @@ fn v51_payload() -> Vec<u8> {
     )
 }
 
-/// As version 50 wrote it: every pool metadata hash as a `Hash32`.
-fn v50_payload() -> Vec<u8> {
+/// `payload` with every pool metadata hash as the `Hash32` it was up to version 50.
+fn metadata_as_hash32(payload: &[u8]) -> Vec<u8> {
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let hash = state
         .certs
@@ -222,18 +277,12 @@ fn v50_payload() -> Vec<u8> {
     let then = dugite_primitives::hash::Hash32::from_bytes(hash[..].try_into().unwrap());
     let now = bincode::serialize(&hash).unwrap();
     let then = bincode::serialize(&then).unwrap();
-    let payload = v51_payload();
-    let mut old = Vec::new();
-    let mut at = 0;
-    while at < payload.len() {
-        if payload[at..].starts_with(&now) {
-            old.extend_from_slice(&then);
-            at += now.len();
-        } else {
-            old.push(payload[at]);
-            at += 1;
-        }
-    }
+    each_replaced(payload, &[(now, then)])
+}
+
+/// As version 50 wrote it: every pool metadata hash as a `Hash32`.
+fn v50_payload() -> Vec<u8> {
+    let old = metadata_as_hash32(&v51_payload());
     assert_published(
         &old,
         "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331",
@@ -290,15 +339,19 @@ fn a_version_50_snapshot_is_refused_and_quarantined() {
     assert!(load_as_current(&v50_payload()).is_err());
 
     // Its hashes alone would not refuse it. A `Hash32` is written as 64 hex characters, which a
-    // byte string takes too, so with the count of version 52 and the
-    // parameters of version 55 it loads with a wrong hash.
+    // byte string takes too, so with the count of version 52, the parameters of version 55 and
+    // what version 56 added it loads with a wrong hash.
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let with_count = replaced(
         &v50_payload(),
         &bincode::serialize(&state.era_starts).unwrap(),
         &bincode::serialize(&(&state.era_starts, state.blocks_after_voting)).unwrap(),
     );
-    let misread = load_as_current(&swap_params(&with_count, false))
+    let back: Vec<_> = added_in_56()
+        .into_iter()
+        .map(|(now, then)| (metadata_as_hash32(&then), metadata_as_hash32(&now)))
+        .collect();
+    let misread = load_as_current(&each_replaced(&swap_params(&with_count, false), &back))
         .expect("nothing but the version byte refuses");
     let hashes: Vec<_> = misread
         .certs
@@ -321,6 +374,12 @@ fn snapshots_of_versions_52_to_54_are_refused_and_quarantined() {
         refused_quarantined_and_replayed(version, v54_payload());
     }
     assert!(load_as_current(&v54_payload()).is_err());
+}
+
+#[test]
+fn a_version_55_snapshot_is_refused_and_quarantined() {
+    refused_quarantined_and_replayed(55, v55_payload());
+    assert!(load_as_current(&v55_payload()).is_err());
 }
 
 /// Loads `payload` with the version byte forged to the current version.

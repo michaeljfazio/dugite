@@ -62,6 +62,7 @@ fn make_pool_registration(pool_id: Hash28, pledge: u64, cost: u64) -> PoolRegist
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     }
 }
 

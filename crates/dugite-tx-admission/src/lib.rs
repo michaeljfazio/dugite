@@ -1477,6 +1477,18 @@ pub fn convert_validation_error(
             pool_id: existing_pool_id,
             vrf_key_hash: vrf_keyhash,
         },
+        VE::BlsKeyInvalidProofOfPossession { pool, key } => {
+            TxValidationError::BlsKeyInvalidProofOfPossessionPOOL {
+                pool_id: pool,
+                bls_key: key,
+            }
+        }
+        VE::BlsKeyAlreadyRegistered { pool, key } => {
+            TxValidationError::BlsKeyAlreadyRegisteredPOOL {
+                pool_id: pool,
+                bls_key: key,
+            }
+        }
         VE::StakePoolCostTooLow { actual, minimum } => {
             TxValidationError::StakePoolCostTooLowPOOL {
                 supplied: actual,
@@ -3385,6 +3397,10 @@ mod tests {
     #[test]
     fn predicates_with_a_haskell_counterpart_are_typed() {
         use dugite_ledger::validation::ValidationError as VE;
+        let bls_key = Box::new(dugite_primitives::transaction::PoolBlsKey {
+            public_key: vec![0x66; 192],
+            possession_proof: vec![0x77; 96],
+        });
 
         let cases: Vec<VE> = vec![
             VE::StakeKeyAlreadyRegistered {
@@ -3443,6 +3459,14 @@ mod tests {
             VE::VrfKeyHashAlreadyRegistered {
                 vrf_keyhash: "22".repeat(32),
                 existing_pool_id: "11".repeat(28),
+            },
+            VE::BlsKeyInvalidProofOfPossession {
+                pool: "11".repeat(28),
+                key: bls_key.clone(),
+            },
+            VE::BlsKeyAlreadyRegistered {
+                pool: "11".repeat(28),
+                key: bls_key,
             },
             VE::PoolRetirementTooLate {
                 retirement_epoch: 99,

@@ -116,6 +116,7 @@ fn ledger(n: u32, params: &ProtocolParameters) -> LedgerState {
             relays: vec![],
             metadata_url: None,
             metadata_hash: None,
+            bls_key: None,
         };
         ls.certs.vrf_key_hashes.insert(key, 1);
         ls.certs.pending_retirements.insert(id(i), EpochNo(9));

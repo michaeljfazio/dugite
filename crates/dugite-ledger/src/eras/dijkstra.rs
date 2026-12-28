@@ -8,7 +8,10 @@
 //!   `GovState` are all pure type aliases of the Conway types.
 //! - Governance (DReps, SPO voting, CC, ratification) is identical to Conway.
 //! - The Conway → Dijkstra translation extends the protocol parameters from the
-//!   Dijkstra genesis and carries the rest over (see `on_era_transition`).
+//!   Dijkstra genesis, counts the keys of the pools anew and carries the rest over
+//!   (see `on_era_transition`).
+//! - The epoch boundary has an order of its own (see `process_epoch_transition`), and the pools
+//!   have BLS keys and rules of their own ([`dijkstra_pool`]).
 //!
 //! Dijkstra **does** add new tx-level / block-level features layered on top
 //! of the unchanged state machine. Most of those landed under #462 / #475;
@@ -16,8 +19,8 @@
 //!
 //! ## What's implemented now
 //!
-//! Every method but `on_era_transition` either delegates to [`ConwayRules`] or
-//! layers a Dijkstra-only step on top of it.
+//! Every method but those two either delegates to [`ConwayRules`] or layers a
+//! Dijkstra-only step on top of it.
 //!
 //! Landed and verified in-tree:
 //!
@@ -56,7 +59,7 @@
 //!   validated AND applied (#1011) — see the doc comment on
 //!   [`apply_sub_transactions`] and [`validate_sub_certificate`] for the
 //!   full oracle-pinned predicate semantics and what remains unmodelled
-//!   within each of those families (e.g. `WrongNetworkPOOL`,
+//!   within each of those families (e.g.
 //!   `SubWrongNetworkIn{Withdrawals,DirectDeposits}`, the 15 SUBUTXOW
 //!   redeemer/datum/script constructors — a sub-tx has no Plutus fields at
 //!   all yet).
@@ -119,7 +122,10 @@ use dugite_primitives::value::Lovelace;
 
 use super::common;
 use super::conway::ConwayRules;
+use super::dijkstra_pool;
+use super::epoch_steps::{self, ClosedEpoch};
 use super::{EraRules, RuleContext};
+use crate::state::governance::epoch_boundary_governance_step;
 use crate::state::substates::*;
 use crate::state::{BlockValidationMode, FuturePParams, LedgerError};
 use crate::utxo_diff::UtxoDiff;
@@ -413,11 +419,47 @@ impl EraRules for DijkstraRules {
         epochs: &mut EpochSubState,
         consensus: &mut ConsensusSubState,
     ) -> Result<(), LedgerError> {
-        // Per `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/NewEpoch.hs`
-        // and `Rules/Epoch.hs`, NEWEPOCH/EPOCH/TICKF are inherited unchanged
-        // from Conway. SUB-rules apply per-tx, not at the epoch boundary.
-        self.conway()
-            .process_epoch_transition(new_epoch, ctx, utxo, certs, gov, epochs, consensus)
+        // NEWEPOCH is Conway's: the reward update, then EPOCH (`Conway/Rules/NewEpoch.hs`
+        // L153-185). EPOCH has an order of its own (`Dijkstra/Rules/Epoch.hs` L252-257), in
+        // which the pools that retire are gone before the mark snapshot and new parameters of
+        // the others arrive after it.
+        let closed = ClosedEpoch::of(epochs);
+        epoch_steps::apply_reward_update(new_epoch, ctx, utxo, certs, epochs);
+
+        // `reapPools`
+        dijkstra_pool::reap(new_epoch, certs, gov, epochs);
+
+        // `applyRatifyState`
+        epoch_steps::flush_donations(new_epoch, utxo, epochs);
+        epoch_steps::enact_ratified(ctx, new_epoch, certs, gov, epochs);
+        epoch_steps::recalculate_total_obligation(new_epoch, certs, gov);
+
+        // HARDFORK changes nothing (`Dijkstra/Rules/HardFork.hs`): it only makes an event.
+
+        // `rotateSnapshots`: with the protocol parameters of the new epoch.
+        epoch_steps::rotate_snapshots(new_epoch, utxo, certs, epochs, consensus);
+        let committee_size = epochs
+            .protocol_params
+            .dijkstra
+            .as_ref()
+            .map_or(0, |own| own.leios_committee_size);
+        if let Some(mark) = &mut epochs.snapshots.mark {
+            mark.leios_committee_size = committee_size;
+            mark.leios_max_key_age = ctx.leios_max_key_age;
+        }
+        if let Some(go) = &mut epochs.snapshots.go {
+            // `GoSnapShot` is the stake alone: the epoch of its committee is over.
+            go.leios_committee_size = 0;
+            go.leios_max_key_age = 0;
+        }
+        epoch_boundary_governance_step(new_epoch, epochs, certs, gov);
+
+        // `updatePools`
+        dijkstra_pool::adopt_future_params(new_epoch, certs);
+
+        epoch_steps::rotate_nonces(ctx, consensus);
+        closed.finish(epochs, consensus);
+        Ok(())
     }
 
     fn evolve_nonce(
@@ -456,8 +498,8 @@ impl EraRules for DijkstraRules {
     /// complete here already, as `DRComplete` is there. Conway's parameters keep their values,
     /// the protocol version included: the epoch boundary that follows adopts the future ones.
     ///
-    /// Of the rest the VRF and BLS key hash bookkeeping of the pools changes (`PState`), which
-    /// is not done here; everything else is carried over.
+    /// Of the rest only the VRF and BLS key hashes of the pools change (`PState`): they are
+    /// counted anew.
     ///
     /// Without a Dijkstra genesis the block is refused: its parameters are known from nowhere
     /// else.
@@ -473,7 +515,7 @@ impl EraRules for DijkstraRules {
         from_era: Era,
         ctx: &RuleContext,
         _utxo: &mut UtxoSubState,
-        _certs: &mut CertSubState,
+        certs: &mut CertSubState,
         gov: &mut GovSubState,
         _consensus: &mut ConsensusSubState,
         epochs: &mut EpochSubState,
@@ -502,6 +544,7 @@ impl EraRules for DijkstraRules {
         if let Some(pulser) = &mut governance.drep_pulsing_state {
             genesis.upgrade(&mut pulser.ratify_state.cur_pparams);
         }
+        dijkstra_pool::recount_keys(certs);
         tracing::info!(
             "Conway -> Dijkstra: protocol parameters extended from the Dijkstra genesis"
         );
@@ -1305,8 +1348,17 @@ fn apply_sub_transactions(
                 &working_certs,
                 &working_gov,
                 epochs,
-                ctx.current_epoch,
+                ctx,
             )?;
+            if let Certificate::PoolRegistration(pool) = cert {
+                dijkstra_pool::apply_registration(
+                    pool,
+                    ctx.current_epoch,
+                    &mut working_certs,
+                    epochs,
+                );
+                continue;
+            }
             common::apply_shelley_cert(
                 cert,
                 cert_index,
@@ -1531,24 +1583,13 @@ fn apply_sub_transactions(
 ///     is a plain `Coin`, never optional here) -> `checkStakeKeyNotRegistered`
 ///     -> `checkStakeDelegateeRegistered`. All three independent checks.
 ///
-/// **SUBPOOL** (`ShelleyPoolPredFailure`, reused verbatim by Conway+
-/// POOL too — CBOR encoding is stable across eras):
-///   - `PoolRegistration`: `StakePoolCostTooLowPOOL` (unconditional,
-///     `cost >= minPoolCost`). `VRFKeyHashAlreadyRegistered` (PV>=11 —
-///     `hardforkConwayDisallowDuplicatedVRFKeys`): registry is the GLOBAL
-///     set of every CURRENTLY-registered pool's VRF key
-///     (`certs.pool_params.values()`), with a self-reuse exemption — a
-///     pool re-registering with its OWN already-held key is exempt from
-///     the global-uniqueness check.
+/// **SUBPOOL** (`Dijkstra/Rules/Pool.hs`):
+///   - `PoolRegistration`: see [`super::dijkstra_pool`]. There is no `StakePoolCostTooLowPOOL`:
+///     a cost under the minimum counts as the minimum.
 ///   - `PoolRetirement`: `StakePoolNotRegisteredOnKeyPOOL` (pool must
 ///     already be registered). `StakePoolRetirementWrongEpochPOOL` — exact
 ///     range `currentEpoch < retirementEpoch <= currentEpoch + eMax`
 ///     (strict lower bound, inclusive upper bound).
-///   - NOT modelled: `WrongNetworkPOOL` (PV>=5 — dugite has no equivalent
-///     check for the PARENT tx's own pool registrations either; adding one
-///     ONLY for sub-tx would be a new, asymmetric, under-tested check —
-///     left as a documented gap alongside the parent-tx one).
-///     `PoolMedataHashTooBig` is modelled.
 ///
 /// **SUBGOVCERT** (`ConwayGovCertPredFailure` relabelled
 /// `DijkstraGovCertPredFailure`, CBOR tags 0-5):
@@ -1603,12 +1644,13 @@ fn validate_sub_certificate(
     certs: &CertSubState,
     gov: &GovSubState,
     epochs: &EpochSubState,
-    current_epoch: EpochNo,
+    ctx: &RuleContext,
 ) -> Result<(), LedgerError> {
     use dugite_primitives::transaction::Certificate as C;
     use dugite_primitives::transaction::DRep;
 
     let params = &epochs.protocol_params;
+    let current_epoch = ctx.current_epoch;
     let governance = &gov.governance;
 
     let err = |rule: &str, predicate: &str, detail: String| -> LedgerError {
@@ -1879,54 +1921,41 @@ fn validate_sub_certificate(
         }
 
         // ---- SUBPOOL ------------------------------------------------------
-        C::PoolRegistration(pool_params) => {
-            if let Some(meta) = &pool_params.pool_metadata {
-                let pv = (params.protocol_version_major, params.protocol_version_minor);
-                if crate::validation::is_pool_metadata_hash_too_big(&meta.hash, pv) {
-                    return Err(err(
-                        "SubPool",
-                        "PoolMedataHashTooBig",
-                        format!("metadata hash of {} bytes exceeds 32", meta.hash.len()),
-                    ));
-                }
+        C::PoolRegistration(pool) => {
+            let pv = (params.protocol_version_major, params.protocol_version_minor);
+            let held = dijkstra_pool::held(
+                &certs.pool_params,
+                &certs.future_pool_params,
+                &pool.operator,
+            );
+            let clash = dijkstra_pool::KeysInUse {
+                vrf: certs.vrf_key_hashes.clone(),
+                bls: certs.bls_key_hashes.clone(),
             }
-            if pool_params.cost.0 < params.min_pool_cost.0 {
-                return Err(err(
-                    "SubPool",
-                    "StakePoolCostTooLowPOOL",
-                    format!(
-                        "cost {} < min_pool_cost {}",
-                        pool_params.cost.0, params.min_pool_cost.0
-                    ),
-                ));
+            .clash(held.as_ref(), &dijkstra_pool::OwnKeys::of_certificate(pool));
+            let wrong_network = ctx.node_network.is_some_and(|network| {
+                pool.reward_account
+                    .first()
+                    .is_some_and(|header| header & 1 != network.to_u8())
+            });
+            let hash_too_big = pool
+                .pool_metadata
+                .as_ref()
+                .is_some_and(|m| crate::validation::is_pool_metadata_hash_too_big(&m.hash, pv));
+            let failures = [
+                (wrong_network, "WrongNetworkPOOL"),
+                (hash_too_big, "PoolMedataHashTooBig"),
+                (
+                    !dijkstra_pool::proves_possession(pool),
+                    "BlsKeyInvalidProofOfPossession",
+                ),
+                (clash.vrf, "VRFKeyHashAlreadyRegistered"),
+                (clash.bls, "BlsKeyAlreadyRegistered"),
+            ];
+            if let Some((_, predicate)) = failures.into_iter().find(|(failed, _)| *failed) {
+                let detail = format!("registration of pool {}", pool.operator.to_hex());
+                return Err(err("SubPool", predicate, detail));
             }
-            if params.protocol_version_major >= 11 {
-                let self_reuse = certs
-                    .pool_params
-                    .get(&pool_params.operator)
-                    .map(|reg| reg.vrf_keyhash)
-                    == Some(pool_params.vrf_keyhash);
-                if !self_reuse {
-                    if let Some((existing_id, _)) = certs
-                        .pool_params
-                        .iter()
-                        .find(|(_, reg)| reg.vrf_keyhash == pool_params.vrf_keyhash)
-                    {
-                        if *existing_id != pool_params.operator {
-                            return Err(err(
-                                "SubPool",
-                                "VRFKeyHashAlreadyRegistered",
-                                format!(
-                                    "vrf_keyhash {} already held by pool {}",
-                                    pool_params.vrf_keyhash.to_hex(),
-                                    existing_id.to_hex()
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            // `WrongNetworkPOOL` is not modelled — see the doc comment.
         }
         C::PoolRetirement { pool_hash, epoch } => {
             if !certs.pool_params.contains_key(pool_hash) {
@@ -2553,7 +2582,7 @@ mod tests {
         CertSubState {
             delegations: imbl::HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
-            future_pool_params: HashMap::new(),
+            future_pool_params: Default::default(),
             pending_retirements: HashMap::new(),
             vrf_key_hashes: Default::default(),
             reward_accounts: imbl::HashMap::new(),
@@ -2569,6 +2598,7 @@ mod tests {
             pending_mir_treasury: std::collections::HashMap::new(),
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
+            bls_key_hashes: Default::default(),
         }
     }
     fn make_gov_sub() -> GovSubState {
@@ -2646,6 +2676,7 @@ mod tests {
             conway_genesis: genesis,
             dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+            leios_max_key_age: 0,
         }
     }
 
@@ -2843,6 +2874,320 @@ mod tests {
             let pulser = g.drep_pulsing_state.as_ref().unwrap();
             assert_eq!(pulser.ratify_state.cur_pparams, cur);
         }
+    }
+
+    /// `populateBlsKeyHashes . populateVRFKeyHashes`: what Conway counted does not matter. Here
+    /// two pools have a VRF key that Conway forgot, one of them registered another for the next
+    /// epoch, and Conway still has a key of nobody.
+    #[test]
+    fn the_fork_counts_the_vrf_keys_anew() {
+        let key = |n: u8| Hash32::from_bytes([n; 32]);
+        let pool = |n: u8, vrf| crate::state::PoolRegistration {
+            pool_id: Hash28::from_bytes([n; 28]),
+            vrf_keyhash: key(vrf),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: vec![0xe0; 29],
+            owners: Vec::new(),
+            relays: Vec::new(),
+            metadata_url: None,
+            metadata_hash: None,
+            bls_key: None,
+        };
+        let mut certs = make_cert_sub();
+        certs.pool_params = Arc::new([pool(1, 1), pool(2, 1)].map(|p| (p.pool_id, p)).into());
+        let again = pool(2, 3);
+        certs.future_pool_params.insert(again.pool_id, again);
+        certs.vrf_key_hashes = [(key(3), 1), (key(9), 1)].into_iter().collect();
+
+        let (params, delegates) = (ProtocolParameters::mainnet_defaults(), HashMap::new());
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let mut ctx = make_ctx(&params, &delegates, None);
+        ctx.dijkstra_genesis = Some(&genesis);
+        DijkstraRules::new()
+            .on_era_transition(
+                Era::Conway,
+                &ctx,
+                &mut make_utxo_sub(),
+                &mut certs,
+                &mut make_gov_sub(),
+                &mut make_consensus_sub(),
+                &mut make_epoch_sub(),
+            )
+            .unwrap();
+        let counted: BTreeMap<_, _> = certs.vrf_key_hashes.into_iter().collect();
+        assert_eq!(counted, [(key(1), 2), (key(3), 1)].into());
+        assert!(certs.bls_key_hashes.is_empty());
+    }
+
+    /// One boundary with everything whose order Dijkstra changed (`Dijkstra/Rules/Epoch.hs`
+    /// L252-257): a pool that retires, one that registered again, one whose reward account is
+    /// credited its deposit, and new protocol parameters.
+    #[test]
+    fn the_boundary_reaps_then_enacts_then_takes_the_snapshot_then_updates_the_pools() {
+        use crate::state::{PoolRegistration, ProposalState, RegisteredBlsKey, StakeSnapshot};
+        use dugite_primitives::transaction::{
+            GovAction, GovActionId, PoolBlsKey, ProposalProcedure, ProtocolParamUpdate, Voter,
+        };
+
+        let (stays, goes) = (Hash28::from_bytes([1; 28]), Hash28::from_bytes([2; 28]));
+        let credential = |n: u8| Hash28::from_bytes([n; 28]).to_hash32_padded();
+        let (of_stays, of_goes, operator) = (credential(11), credential(12), credential(22));
+        let bls = |n: u8| PoolBlsKey {
+            public_key: vec![n; PoolBlsKey::PUBLIC_KEY_SIZE],
+            possession_proof: vec![0; PoolBlsKey::POSSESSION_PROOF_SIZE],
+        };
+        let pool = |id: Hash28, vrf: u8, bls_key| PoolRegistration {
+            pool_id: id,
+            vrf_keyhash: Hash32::from_bytes([vrf; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(u64::from(vrf)),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: [&[0xe0][..], &[22; 28]].concat(),
+            owners: Vec::new(),
+            relays: Vec::new(),
+            metadata_url: None,
+            metadata_hash: None,
+            bls_key,
+        };
+        let active = |n: u8, epoch| {
+            Some(RegisteredBlsKey::Active {
+                public_key: vec![n; PoolBlsKey::PUBLIC_KEY_SIZE],
+                registered_in: EpochNo(epoch),
+            })
+        };
+
+        let mut certs = make_cert_sub();
+        certs.pool_params = Arc::new(HashMap::from([
+            (stays, pool(stays, 1, active(1, 690))),
+            (goes, pool(goes, 2, active(2, 690))),
+        ]));
+        let again = Some(RegisteredBlsKey::Future(bls(3)));
+        certs
+            .future_pool_params
+            .insert(stays, pool(stays, 3, again));
+        certs.pending_retirements.insert(goes, EpochNo(701));
+        certs.pool_deposits = HashMap::from([(stays, 500), (goes, 700)]);
+        for (delegator, id, stake) in [(of_stays, stays, 1_000), (of_goes, goes, 2_000)] {
+            certs.delegations.insert(delegator, id);
+            certs.reward_accounts.insert(delegator, Lovelace(0));
+            let stakes = &mut certs.stake_distribution.stake_map;
+            stakes.insert(delegator, Lovelace(stake));
+        }
+        // The operator of the pool that goes delegates to the one that stays.
+        certs.reward_accounts.insert(operator, Lovelace(0));
+        certs.delegations.insert(operator, stays);
+        dijkstra_pool::recount_keys(&mut certs);
+
+        let (mut gov, mut epochs) = (make_gov_sub(), make_epoch_sub());
+        epochs.protocol_params = oracle_pparams("epoch1525-cur");
+        let size = |params: &mut ProtocolParameters, size| {
+            params.dijkstra.as_mut().unwrap().leios_committee_size = size;
+        };
+        size(&mut epochs.protocol_params, 5);
+        let action = |action_index| GovActionId {
+            transaction_id: Hash32::from_bytes([0xaa; 32]),
+            action_index,
+        };
+        // Both the deposits of the proposals and the withdrawal go to one who delegates to the
+        // pool that stays.
+        let account = [&[0xe0][..], &[11; 28]].concat();
+        let proposal = |deposit, gov_action| ProposalState {
+            procedure: ProposalProcedure {
+                deposit: Lovelace(deposit),
+                return_addr: account.clone(),
+                gov_action,
+                anchor: Anchor {
+                    url: String::new(),
+                    data_hash: Hash32::ZERO,
+                },
+            },
+            proposed_epoch: EpochNo(699),
+            expires_epoch: EpochNo(720),
+            yes_votes: 0,
+            no_votes: 0,
+            abstain_votes: 0,
+            submission_index: deposit,
+        };
+        let mut update = ProtocolParamUpdate::default();
+        update.dijkstra.leios_committee_size = Some(7);
+        let change = GovAction::ParameterChange {
+            prev_action_id: None,
+            protocol_param_update: Box::new(update),
+            policy_hash: None,
+        };
+        let withdrawal = GovAction::TreasuryWithdrawals {
+            withdrawals: [(account.clone(), Lovelace(4_000))].into(),
+            policy_hash: None,
+        };
+        epochs.treasury = Lovelace(10_000);
+        let proposals = &mut Arc::make_mut(&mut gov.governance).proposals;
+        proposals.insert(action(0), proposal(30, change));
+        proposals.insert(action(1), proposal(40, withdrawal));
+        // Both pools voted on a proposal that stays.
+        proposals.insert(action(2), proposal(50, GovAction::InfoAction));
+        let of_pool = |id: Hash28| Voter::StakePool(id.to_hash32_padded());
+        let yes = dugite_primitives::transaction::VotingProcedure {
+            vote: dugite_primitives::transaction::Vote::Yes,
+            anchor: None,
+        };
+        Arc::make_mut(&mut gov.governance).votes_by_action.insert(
+            action(2),
+            [(of_pool(stays), yes.clone()), (of_pool(goes), yes)]
+                .into_iter()
+                .collect(),
+        );
+        crate::state::governance::epoch_boundary_governance_step(
+            EpochNo(700),
+            &epochs,
+            &certs,
+            &mut gov,
+        );
+        // What the boundary enacts.
+        {
+            let mut next = epochs.protocol_params.clone();
+            size(&mut next, 7);
+            let g = Arc::make_mut(&mut gov.governance);
+            g.future_pparams = FuturePParams::DefinitePParamsUpdate(next.clone().into());
+            let ratified = &mut g.drep_pulsing_state.as_mut().unwrap().ratify_state;
+            ratified.cur_pparams = next;
+            ratified.has_pparams_changes = true;
+            ratified.enacted = vec![action(0), action(1)];
+        }
+        let old_set = StakeSnapshot {
+            leios_committee_size: 4,
+            leios_max_key_age: 9,
+            ..StakeSnapshot::empty(EpochNo(699))
+        };
+        epochs.snapshots.set = Some(old_set);
+        let mut consensus = make_consensus_sub();
+        consensus.epoch_nonce = Hash32::from_bytes([0xe0; 32]);
+        consensus.previous_epoch_nonce = Hash32::from_bytes([0xef; 32]);
+
+        let params = epochs.protocol_params.clone();
+        let delegates = HashMap::new();
+        let mut ctx = make_ctx(&params, &delegates, None);
+        ctx.leios_max_key_age = 95;
+        DijkstraRules::new()
+            .process_epoch_transition(
+                EpochNo(701),
+                &ctx,
+                &mut make_utxo_sub(),
+                &mut certs,
+                &mut gov,
+                &mut epochs,
+                &mut consensus,
+            )
+            .unwrap();
+
+        let mark = epochs.snapshots.mark.as_ref().unwrap();
+        // POOLREAP comes before SNAP: no trace of the pool that is gone, and its deposit is
+        // stake of the operator. Nor does what is enacted wait an epoch: the withdrawal and the
+        // deposits of the proposals are stake too.
+        assert_eq!(mark.pool_params.keys().collect::<Vec<_>>(), [&stays]);
+        assert_eq!(epochs.treasury, Lovelace(6_000));
+        assert_eq!(
+            mark.pool_stake,
+            [(stays, Lovelace(1_000 + 700 + 30 + 40 + 4_000))].into()
+        );
+        // The new parameters come before it.
+        assert_eq!((mark.leios_committee_size, mark.leios_max_key_age), (7, 95));
+        // POOLUPDATE comes after it: the snapshot has the old parameters, the state the new.
+        assert_eq!(mark.pool_params[&stays], pool(stays, 1, active(1, 690)));
+        assert_eq!(certs.pool_params[&stays], pool(stays, 3, active(3, 702)));
+        assert!(certs.future_pool_params.is_empty() && certs.pending_retirements.is_empty());
+        assert_eq!(certs.pool_params.len(), 1);
+        let votes = &gov.governance.votes_by_action[&action(2)];
+        assert_eq!(votes.keys().collect::<Vec<_>>(), [&of_pool(stays)]);
+
+        let vrf: Vec<_> = certs.vrf_key_hashes.iter().collect();
+        assert_eq!(vrf, [(&Hash32::from_bytes([3; 32]), &1)]);
+        let hash = dugite_crypto::leios::hash_public_key(&bls(3).public_key);
+        assert_eq!(certs.bls_key_hashes.iter().collect::<Vec<_>>(), [&hash]);
+
+        // The committee of an epoch that is over is not kept.
+        let go = epochs.snapshots.go.as_ref().unwrap();
+        assert_eq!((go.leios_committee_size, go.leios_max_key_age), (0, 0));
+
+        assert_eq!(
+            consensus.previous_epoch_nonce,
+            Hash32::from_bytes([0xe0; 32])
+        );
+    }
+
+    /// `leiosMaxKeyAge` (`Dijkstra/Rules/Snap.hs` L177-179): the epochs a KES key lasts, rounded
+    /// up, and two more. On preview, 62 periods of 129600 slots are 93 epochs of a day.
+    #[test]
+    fn a_bls_key_counts_two_epochs_longer_than_a_kes_key_lasts() {
+        let mut ledger = crate::state::LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger.epoch_length = 86_400;
+        ledger.kes_key_lifetime = 62 * 129_600;
+        assert_eq!(ledger.leios_max_key_age(), 95);
+        ledger.kes_key_lifetime += 1;
+        assert_eq!(ledger.leios_max_key_age(), 96);
+    }
+
+    /// `selectLeiosCommittee` (cardano-ledger-core 12.0.1 `State/Leios.hs` L85-120): the most
+    /// stake first, equal stakes by pool id. A pool without a key has its seat, and so has one
+    /// whose key is too old in the epoch of the committee, the one after the snapshot's.
+    #[test]
+    fn the_committee_is_the_pools_with_the_most_stake() {
+        use crate::state::{PoolRegistration, RegisteredBlsKey, StakeSnapshot};
+        let id = |n: u8| Hash28::from_bytes([n; 28]);
+        // Pool, stake, and the epoch its key counts from.
+        let pools = [
+            (4, 50, Some(609)),
+            (3, 70, None),
+            (2, 50, Some(608)),
+            (5, 0, Some(700)),
+            (1, 10, Some(700)),
+        ];
+        let registration = |(n, _, key): (u8, u64, Option<u64>)| PoolRegistration {
+            pool_id: id(n),
+            vrf_keyhash: Hash32::from_bytes([n; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: vec![0xe0; 29],
+            owners: Vec::new(),
+            relays: Vec::new(),
+            metadata_url: None,
+            metadata_hash: None,
+            bls_key: key.map(|epoch| RegisteredBlsKey::Active {
+                public_key: vec![n; 192],
+                registered_in: EpochNo(epoch),
+            }),
+        };
+        let snapshot = |size| StakeSnapshot {
+            pool_stake: pools.map(|(n, stake, _)| (id(n), Lovelace(stake))).into(),
+            pool_params: Arc::new(pools.map(|p| (id(p.0), registration(p))).into()),
+            leios_committee_size: size,
+            leios_max_key_age: 95,
+            ..StakeSnapshot::empty(EpochNo(702))
+        };
+        let seats = |size| {
+            let seat = |seat: crate::state::LeiosSeat| {
+                assert_eq!(seat.total_active_stake, Lovelace(180));
+                (seat.pool, seat.stake.0, seat.public_key.map(|key| key[0]))
+            };
+            let committee = snapshot(size).leios_committee();
+            committee.into_iter().map(seat).collect::<Vec<_>>()
+        };
+        // 703 < 609 + 95, but not 703 < 608 + 95.
+        let all = [
+            (id(3), 70, None),
+            (id(2), 50, None),
+            (id(4), 50, Some(4)),
+            (id(1), 10, Some(1)),
+            (id(5), 0, Some(5)),
+        ];
+        assert_eq!(seats(600), all);
+        assert_eq!(seats(2), all[..2]);
+        assert!(seats(0).is_empty());
     }
 
     #[test]
@@ -3332,7 +3677,7 @@ mod tests {
             let mut certs = CertSubState {
                 delegations: imbl::HashMap::new(),
                 pool_params: Arc::new(HashMap::new()),
-                future_pool_params: HashMap::new(),
+                future_pool_params: Default::default(),
                 pending_retirements: HashMap::new(),
                 vrf_key_hashes: Default::default(),
                 reward_accounts: imbl::HashMap::new(),
@@ -3348,6 +3693,7 @@ mod tests {
                 pending_mir_treasury: std::collections::HashMap::new(),
                 pending_mir_delta_reserves: 0,
                 pending_mir_delta_treasury: 0,
+                bls_key_hashes: Default::default(),
             };
             // Reach back into the parent `tests` module for fixture helpers.
             let mut gov = super::make_gov_sub();
@@ -3398,6 +3744,7 @@ mod tests {
                 conway_genesis: None,
                 dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                leios_max_key_age: 0,
             };
 
             // ---- apply ------------------------------------------------
@@ -3749,7 +4096,7 @@ mod tests {
                     let mut certs = CertSubState {
                         delegations: imbl::HashMap::new(),
                         pool_params: Arc::new(HashMap::new()),
-                        future_pool_params: HashMap::new(),
+                        future_pool_params: Default::default(),
                         pending_retirements: HashMap::new(),
                         vrf_key_hashes: Default::default(),
                         reward_accounts: imbl::HashMap::new(),
@@ -3765,6 +4112,7 @@ mod tests {
                         pending_mir_treasury: std::collections::HashMap::new(),
                         pending_mir_delta_reserves: 0,
                         pending_mir_delta_treasury: 0,
+                        bls_key_hashes: Default::default(),
                     };
                     let mut gov = super::make_gov_sub();
                     let mut epochs = EpochSubState {
@@ -3814,6 +4162,7 @@ mod tests {
                         conway_genesis: None,
                         dijkstra_genesis: None,
                         max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                        leios_max_key_age: 0,
                     };
                     let mut parent_tx = Transaction {
                         era: Era::Dijkstra,
@@ -4712,6 +5061,7 @@ mod tests {
                         relays: vec![],
                         metadata_url: None,
                         metadata_hash: None,
+                        bls_key: None,
                     },
                 );
                 certs.reward_accounts.insert(stake_key_typed, Lovelace(0));
@@ -4727,7 +5077,7 @@ mod tests {
             );
 
             // ================================================================
-            // B) SUBPOOL — StakePoolCostTooLowPOOL
+            // B) SUBPOOL: the POOL rule of Dijkstra, which takes any cost
             // ================================================================
             let pool_signing_key = dugite_crypto::keys::PaymentSigningKey::generate();
             let pool_op = pool_signing_key.verification_key().hash();
@@ -4762,13 +5112,9 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let (result, _, _) = run(pool_sub_cheap, &|_, _| {});
-            let err = result
-                .expect_err("PoolRegistration with cost below min_pool_cost must be rejected");
-            assert!(
-                format!("{err:?}").contains("StakePoolCostTooLowPOOL"),
-                "error must name StakePoolCostTooLowPOOL, got: {err:?}"
-            );
+            let (result, certs_after, _) = run(pool_sub_cheap, &|_, _| {});
+            result.expect("a cost below minPoolCost is no failure");
+            assert_eq!(certs_after.pool_params[&pool_op].cost, Lovelace(0));
 
             let mut ok_pool = cheap_pool;
             ok_pool.cost = params.min_pool_cost;
@@ -5274,7 +5620,7 @@ mod tests {
             let mut certs = CertSubState {
                 delegations: imbl::HashMap::new(),
                 pool_params: Arc::new(HashMap::new()),
-                future_pool_params: HashMap::new(),
+                future_pool_params: Default::default(),
                 pending_retirements: HashMap::new(),
                 vrf_key_hashes: Default::default(),
                 reward_accounts: imbl::HashMap::new(),
@@ -5290,6 +5636,7 @@ mod tests {
                 pending_mir_treasury: std::collections::HashMap::new(),
                 pending_mir_delta_reserves: 0,
                 pending_mir_delta_treasury: 0,
+                bls_key_hashes: Default::default(),
             };
             let mut epochs = EpochSubState {
                 snapshots: crate::state::EpochSnapshots::default(),
@@ -5338,6 +5685,7 @@ mod tests {
                 conway_genesis: None,
                 dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                leios_max_key_age: 0,
             };
 
             // Use the decoded tx (era=Dijkstra, raw_body_cbor populated).
@@ -5502,7 +5850,7 @@ mod tests {
                 let certs = CertSubState {
                     delegations: imbl::HashMap::new(),
                     pool_params: Arc::new(HashMap::new()),
-                    future_pool_params: HashMap::new(),
+                    future_pool_params: Default::default(),
                     pending_retirements: HashMap::new(),
                     vrf_key_hashes: Default::default(),
                     reward_accounts: reward_accounts.into_iter().collect::<imbl::HashMap<_, _>>(),
@@ -5518,6 +5866,7 @@ mod tests {
                     pending_mir_treasury: std::collections::HashMap::new(),
                     pending_mir_delta_reserves: 0,
                     pending_mir_delta_treasury: 0,
+                    bls_key_hashes: Default::default(),
                 };
                 let gov = super::make_gov_sub();
                 let epochs = EpochSubState {
@@ -5637,6 +5986,7 @@ mod tests {
                 conway_genesis: None,
                 dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                leios_max_key_age: 0,
             };
 
             let rules = DijkstraRules::new();
@@ -6135,7 +6485,7 @@ mod tests {
                 let certs = CertSubState {
                     delegations: imbl::HashMap::new(),
                     pool_params: Arc::new(HashMap::new()),
-                    future_pool_params: HashMap::new(),
+                    future_pool_params: Default::default(),
                     pending_retirements: HashMap::new(),
                     vrf_key_hashes: Default::default(),
                     reward_accounts: reward_accounts.into_iter().collect::<imbl::HashMap<_, _>>(),
@@ -6151,6 +6501,7 @@ mod tests {
                     pending_mir_treasury: std::collections::HashMap::new(),
                     pending_mir_delta_reserves: 0,
                     pending_mir_delta_treasury: 0,
+                    bls_key_hashes: Default::default(),
                 };
                 let gov = super::make_gov_sub();
                 let epochs = EpochSubState {
@@ -6256,6 +6607,7 @@ mod tests {
                 conway_genesis: None,
                 dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                leios_max_key_age: 0,
             };
 
             let rules = DijkstraRules::new();
@@ -6517,6 +6869,7 @@ mod tests {
                 conway_genesis: None,
                 dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
+                leios_max_key_age: 0,
             };
 
             // Fresh shell state.
@@ -6533,7 +6886,7 @@ mod tests {
                     CertSubState {
                         delegations: imbl::HashMap::new(),
                         pool_params: Arc::new(HashMap::new()),
-                        future_pool_params: HashMap::new(),
+                        future_pool_params: Default::default(),
                         pending_retirements: HashMap::new(),
                         vrf_key_hashes: Default::default(),
                         reward_accounts: imbl::HashMap::new(),
@@ -6549,6 +6902,7 @@ mod tests {
                         pending_mir_treasury: std::collections::HashMap::new(),
                         pending_mir_delta_reserves: 0,
                         pending_mir_delta_treasury: 0,
+                        bls_key_hashes: Default::default(),
                     },
                     GovSubState {
                         governance: Arc::new(crate::state::GovernanceState::default()),

@@ -81,12 +81,13 @@ use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{
-    GovAction, GovActionId, ProposalProcedure, Transaction, Voter,
+    GovAction, GovActionId, PoolBlsKey, ProposalProcedure, Transaction, Voter,
 };
 use dugite_primitives::value::Lovelace;
 use std::cell::Cell;
 use tracing::{debug, trace, warn};
 
+use crate::eras::dijkstra_pool::{self, Clash, Held, KeysInUse, OwnKeys};
 use crate::plutus::{evaluate_plutus_scripts, SlotConfig};
 use crate::state::header_state::HeaderClock;
 use crate::state::{PoolRegistration, ProposalState};
@@ -476,17 +477,43 @@ pub struct VrfKeyRegistry {
     /// the count, decides the predicate; the count decides when POOLREAP
     /// finally releases a key.
     pub occurrences: ImblMap<Hash32, u64>,
-    /// Pool → its CURRENT VRF key, for the exemption above: pools that are not in `pools`.
-    pub pool_current_vrf: HashMap<Hash28, Hash32>,
     /// `psStakePools`, the ledger's own map.
     pub pools: Arc<HashMap<Hash28, PoolRegistration>>,
+    /// `psFutureStakePoolParams`, the ledger's own map.
+    pub future_pools: ImblMap<Hash28, PoolRegistration>,
+    /// `psBlsKeyHashes`. Empty before Dijkstra.
+    pub bls_keys: imbl::HashSet<Hash32>,
+    /// What the pools hold that a transaction has registered since `pools`. Dijkstra judges a
+    /// registration by the state the certificates before it left.
+    pub registered_since: HashMap<Hash28, Held>,
 }
 
 impl VrfKeyRegistry {
+    fn held(&self, pool: &Hash28) -> Option<Held> {
+        let since = self.registered_since.get(pool).copied();
+        since.or_else(|| dijkstra_pool::held(&self.pools, &self.future_pools, pool))
+    }
+
     /// The CURRENT VRF key of `pool`; `None` if it is registering for the first time.
     pub fn current_vrf(&self, pool: &Hash28) -> Option<Hash32> {
-        let registered = self.pools.get(pool).map(|p| p.vrf_keyhash);
-        registered.or_else(|| self.pool_current_vrf.get(pool).copied())
+        self.held(pool).map(|held| held.active.vrf)
+    }
+
+    /// Dijkstra's POOL rule about the keys of one registration, and the claim it makes.
+    pub fn register(&mut self, params: &dugite_primitives::transaction::PoolParams) -> Clash {
+        let held = self.held(&params.operator);
+        let new = OwnKeys::of_certificate(params);
+        let mut keys = KeysInUse {
+            vrf: std::mem::take(&mut self.occurrences),
+            bls: std::mem::take(&mut self.bls_keys),
+        };
+        let clash = keys.clash(held.as_ref(), &new);
+        keys.claim(held.as_ref(), &new);
+        self.occurrences = keys.vrf;
+        self.bls_keys = keys.bls;
+        self.registered_since
+            .insert(params.operator, Held::after_registration(held, new));
+        clash
     }
 }
 
@@ -2413,6 +2440,21 @@ pub enum ValidationError {
         /// Hex-encoded pool ID that currently holds the VRF key.
         existing_pool_id: String,
     },
+    /// Dijkstra's POOL rule: the proof of possession of a pool's BLS key does not hold, or the
+    /// key or the proof is outside its subgroup.
+    #[error("BlsKeyInvalidProofOfPossession: pool={pool}")]
+    BlsKeyInvalidProofOfPossession {
+        /// Hex-encoded 28-byte pool operator key hash.
+        pool: String,
+        key: Box<PoolBlsKey>,
+    },
+    /// Dijkstra's POOL rule: another pool has the BLS key.
+    #[error("BlsKeyAlreadyRegistered: pool={pool}")]
+    BlsKeyAlreadyRegistered {
+        /// Hex-encoded 28-byte key hash of the pool that registers.
+        pool: String,
+        key: Box<PoolBlsKey>,
+    },
     /// Shelley+ POOL rule: pool registration cost is below the minimum pool cost
     /// (`minPoolCost` / `min_pool_cost`) from the protocol parameters.
     ///
@@ -2929,6 +2971,8 @@ impl ValidationError {
             | Self::DRepIncorrectRefund { .. }
             | Self::ProposalDepositIncorrect { .. }
             | Self::VrfKeyHashAlreadyRegistered { .. }
+            | Self::BlsKeyInvalidProofOfPossession { .. }
+            | Self::BlsKeyAlreadyRegistered { .. }
             | Self::StakePoolCostTooLow { .. }
             | Self::InvalidGuardrailsScriptHash { .. }
             | Self::PoolMedataHashTooBig { .. }
@@ -5268,7 +5312,39 @@ fn validate_transaction_with_pools_impl(
     // names its own absence), and the POOLREAP interaction — a consensus wave
     // with its own validation, not a widening of this loop.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 11 {
+    // From Dijkstra on the rule is another one, see `eras::dijkstra_pool`.
+    if params.protocol_version_major >= 12 {
+        let mut registry = registered_vrf_keys.cloned();
+        for cert in tx.body.certificates.iter().filter(|_| cert_gov_rules_run) {
+            let dugite_primitives::transaction::Certificate::PoolRegistration(pool) = cert else {
+                continue;
+            };
+            let pool_id = || pool.operator.to_hex();
+            let keyed = |error: fn(String, Box<PoolBlsKey>) -> ValidationError| {
+                let key = pool.bls_key.clone();
+                key.map(|key| error(pool_id(), Box::new(key)))
+            };
+            if !dijkstra_pool::proves_possession(pool) {
+                errors.extend(keyed(|pool, key| {
+                    ValidationError::BlsKeyInvalidProofOfPossession { pool, key }
+                }));
+            }
+            let clash = registry
+                .as_mut()
+                .map_or_else(Clash::default, |registry| registry.register(pool));
+            if clash.vrf {
+                errors.push(ValidationError::VrfKeyHashAlreadyRegistered {
+                    vrf_keyhash: pool.vrf_keyhash.to_hex(),
+                    existing_pool_id: pool_id(),
+                });
+            }
+            if clash.bls {
+                errors.extend(keyed(|pool, key| {
+                    ValidationError::BlsKeyAlreadyRegistered { pool, key }
+                }));
+            }
+        }
+    } else if params.protocol_version_major >= 11 {
         if let Some(registry) = registered_vrf_keys {
             for cert in &tx.body.certificates {
                 if let dugite_primitives::transaction::Certificate::PoolRegistration(pool_params) =

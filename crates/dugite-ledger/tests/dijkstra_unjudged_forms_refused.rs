@@ -30,11 +30,9 @@ fn pool_of(tx: &mut Transaction) -> &mut dugite_primitives::transaction::PoolPar
     }
 }
 
-/// The real transaction without the key, which leaves nothing that has no rule.
+/// The real transaction, in which everything has a rule.
 fn judged() -> Transaction {
-    let mut tx = block().transactions.remove(0);
-    pool_of(&mut tx).bls_key = None;
-    tx
+    block().transactions.remove(0)
 }
 
 type Change = fn(&mut Transaction);
@@ -51,10 +49,7 @@ const INTERVAL: AccountBalanceInterval = AccountBalanceInterval {
     exact: Some(Lovelace(1)),
 };
 
-const UNJUDGED: [(&str, Change); 11] = [
-    ("a pool registration with a BLS key", |tx| {
-        pool_of(tx).bls_key = pool_of(&mut block().transactions[0]).bls_key.clone();
-    }),
+const UNJUDGED: [(&str, Change); 10] = [
     ("sub-transactions", |tx| {
         tx.body.sub_transactions = vec![SubTransaction::default()];
     }),
@@ -154,17 +149,13 @@ fn what_has_a_rule_is_not_held_back() {
     }
 }
 
-/// The real registration, as the chain has it.
+/// The registration on the chain: cardano-node made the proof and took it.
 #[test]
-fn the_real_bls_pool_registration_is_refused() {
-    let mut params = ProtocolParameters::mainnet_defaults();
-    params.protocol_version_major = 12;
-    let error = LedgerState::new(params)
-        .apply_block(&block(), BlockValidationMode::ApplyOnly)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("a pool registration with a BLS key") && error.contains("cannot judge"),
-        "{error}"
-    );
+fn the_real_bls_pool_registration_proves_its_key() {
+    use dugite_crypto::leios::proves_possession;
+    let mut tx = judged();
+    let mut key = pool_of(&mut tx).bls_key.clone().expect("a key");
+    assert!(proves_possession(&key.public_key, &key.possession_proof));
+    key.possession_proof[95] ^= 1;
+    assert!(!proves_possession(&key.public_key, &key.possession_proof));
 }

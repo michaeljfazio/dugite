@@ -206,6 +206,7 @@ fn ledger_at(pv: u64, script: &[u8]) -> (LedgerState, UtxoSet) {
                 relays: vec![],
                 metadata_url: None,
                 metadata_hash: None,
+                bls_key: None,
             },
         );
     }

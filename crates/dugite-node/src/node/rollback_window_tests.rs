@@ -586,6 +586,7 @@ async fn adopt_paired_snapshot_repairs_missing_pool_deposits() {
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
+        bls_key: None,
     };
     {
         let mut ls = h.node.ledger_state.write().await;
