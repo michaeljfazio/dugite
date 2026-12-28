@@ -2268,6 +2268,7 @@ impl LedgerState {
         delta.reward_accounts_snapshot = Some(self.certs.reward_accounts.clone());
         delta.delegations_snapshot = Some(self.certs.delegations.clone());
         delta.stake_key_deposits_snapshot = Some(self.certs.stake_key_deposits.clone());
+        delta.vrf_key_hashes_snapshot = Some(self.certs.vrf_key_hashes.clone());
 
         // Snapshot pool state when this block mutated it (pool_params Arc pointer
         // changed = first-time registration; or plain-map sizes changed = retirement
