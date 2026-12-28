@@ -5,24 +5,18 @@
 //! index 1; index 0 is the sentinel for free variables and yields an
 //! error per the Haskell reference's `checkScope` rule).
 //!
-//! ## Representation: shared persistent cons-list
+//! ## Representation
 //!
-//! The environment is an `Rc`-linked cons-list — the same shape as the
-//! Haskell CEK machine's `Env` (a chain of value cells). `extend` is
-//! **O(1)**: it allocates a single node pointing at the existing tail
-//! (an `Rc` pointer bump), so the parent environment is *shared*, never
-//! copied. This is critical for deeply-recursive Plutus scripts: a naive
-//! `Vec<Value>` that clones the whole vector on every binder push costs
-//! O(depth) per extend and O(depth²·value_size) overall, which let a
-//! single recursive Alonzo script balloon the heap to tens of GB
-//! (issue #26). The CEK machine's only memory bound is the `ExBudget`
-//! memory dimension, which charges *abstract* `ExMemory` units — it does
-//! not account for an implementation that physically copies the
-//! environment, so the representation itself must be allocation-frugal
-//! and share structure the way the reference machine does.
+//! A chain of shared cells, one for each binder, as the environments of the
+//! Haskell machine share their parts (`CekValEnv`, a skew binary random access
+//! list). A binder adds one cell to the chain it extends and copies nothing.
+//! Each cell also refers to one further out (`skip`), so that a lookup takes
+//! steps in proportion to the logarithm of the depth, as in Haskell: every
+//! lookup costs a script the same, however far out the binder is.
 //!
-//! Lookup walks the parent chain (`O(index)`), matching the reference
-//! machine's cons-list lookup.
+//! The skips are those of Myers, "An applicative random-access stack" (1983).
+//! They follow the skew binary numbers too: a cell whose two next skips are of
+//! equal length spans both, and any other refers to its parent.
 
 use crate::machine::value::{equal, release, Value};
 use crate::UplcError;
@@ -33,16 +27,24 @@ use std::rc::Rc;
 /// enclosing environment.
 struct Node {
     value: Value,
+    /// The number of cells from here outwards, with this one.
+    depth: usize,
     parent: Option<Rc<Node>>,
+    /// The parent or a cell further out. Whoever holds this cell reaches the
+    /// same one through the parents, so this is never the last reference.
+    skip: Option<Rc<Node>>,
 }
 
-/// CEK environment — a shared persistent cons-list of bound values.
+/// CEK environment: the values bound around a term, shared and persistent.
 #[derive(Clone, Default)]
 pub struct Env {
     /// Innermost binder (De Bruijn index 1). `None` is the empty env.
     head: Option<Rc<Node>>,
-    /// Cached depth so `lookup` bounds-checks and `depth()` stay O(1).
-    depth: usize,
+}
+
+/// The number of cells from this one outwards.
+fn depth(node: &Option<Rc<Node>>) -> usize {
+    node.as_ref().map_or(0, |n| n.depth)
 }
 
 impl Env {
@@ -63,38 +65,60 @@ impl Env {
                 "CEK env: De Bruijn index 0 is the free-variable sentinel".into(),
             ));
         }
-        let out_of_range = || {
-            UplcError::MachineError(format!(
-                "CEK env: De Bruijn index {index} out of range (env depth {})",
-                self.depth
-            ))
-        };
-        if index > self.depth as u64 {
-            return Err(out_of_range());
-        }
-        // index 1 → head; index i → walk i-1 parents. The bound check above
-        // guarantees the chain is long enough, but we resolve fallibly rather
-        // than panic if a future change ever desyncs `depth` from the chain.
-        let mut node: &Node = self.head.as_deref().ok_or_else(out_of_range)?;
-        for _ in 1..index {
-            node = node.parent.as_deref().ok_or_else(out_of_range)?;
-        }
-        Ok(&node.value)
+        self.path(index)
+            .and_then(Iterator::last)
+            .map(|node| &node.value)
+            .ok_or_else(|| {
+                UplcError::MachineError(format!(
+                    "CEK env: De Bruijn index {index} out of range (env depth {})",
+                    self.depth()
+                ))
+            })
+    }
+
+    /// The cells from the innermost to the one of a De Bruijn index, which is
+    /// last. None if there is no such cell.
+    fn path(&self, index: u64) -> Option<impl Iterator<Item = &Node>> {
+        let outer = usize::try_from(index).ok()?.checked_sub(1)?;
+        let target = self.depth().checked_sub(outer).filter(|t| *t > 0)?;
+        Some(std::iter::successors(self.head.as_deref(), move |node| {
+            if node.depth == target {
+                None
+            } else if depth(&node.skip) >= target {
+                node.skip.as_deref()
+            } else {
+                node.parent.as_deref()
+            }
+        }))
     }
 
     /// Push a binder. O(1): the parent environment is shared, not copied.
     pub fn extend(&self, v: Value) -> Self {
+        let parent = &self.head;
+        let next = parent.as_ref().and_then(|p| p.skip.as_ref());
+        let after = next.and_then(|n| n.skip.as_ref());
+        let length = |from: usize, to: Option<&Rc<Node>>| from - to.map_or(0, |n| n.depth);
+        let (first, second) = (
+            length(self.depth(), next),
+            length(next.map_or(0, |n| n.depth), after),
+        );
+        let skip = if next.is_some() && first == second {
+            after.cloned()
+        } else {
+            parent.clone()
+        };
         Env {
             head: Some(Rc::new(Node {
                 value: v,
-                parent: self.head.clone(),
+                depth: self.depth() + 1,
+                parent: parent.clone(),
+                skip,
             })),
-            depth: self.depth + 1,
         }
     }
 
     pub fn depth(&self) -> usize {
-        self.depth
+        depth(&self.head)
     }
 
     /// Take the cells only this environment holds and append their values to
@@ -133,7 +157,7 @@ impl Env {
             values.push((&x.value, &y.value));
             (a, b) = (&x.parent, &y.parent);
         }
-        self.depth == other.depth
+        self.depth() == other.depth()
     }
 }
 
@@ -149,7 +173,7 @@ impl Eq for Env {}
 impl std::fmt::Debug for Env {
     /// The depth only: an environment can hold any amount of shared values.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Env(depth {})", self.depth)
+        write!(f, "Env(depth {})", self.depth())
     }
 }
 
@@ -208,6 +232,59 @@ mod tests {
         assert_eq!(env2.lookup(2).unwrap(), &int_val(1));
         // env1 still valid and unchanged after env2 extended from it.
         assert_eq!(env1.lookup(1).unwrap(), &int_val(1));
+    }
+
+    /// Every index finds its value, in environments that share a part and grow
+    /// apart, and none is far: at most a few steps for each doubling of the
+    /// depth.
+    #[test]
+    fn every_index_is_found_in_a_few_steps() {
+        let grow = |from: &Env, first: i64, n: i64| {
+            (first..first + n).fold(from.clone(), |env, i| env.extend(int_val(i)))
+        };
+        let trunk = grow(&Env::new(), 0, 1000);
+        let left = grow(&trunk, 1000, 77);
+        let right = grow(&trunk, 5000, 2100);
+        let values = |tail: std::ops::Range<i64>| (0..1000).chain(tail).collect::<Vec<_>>();
+        for (env, values) in [
+            (&trunk, values(0..0)),
+            (&left, values(1000..1077)),
+            (&right, values(5000..7100)),
+        ] {
+            for (i, value) in values.iter().rev().enumerate() {
+                let index = i as u64 + 1;
+                assert_eq!(env.lookup(index).unwrap(), &int_val(*value), "{index}");
+                let steps = env.path(index).unwrap().count();
+                assert!(steps <= 3 * 13, "{steps} steps to {index}");
+            }
+            assert!(env.lookup(values.len() as u64 + 1).is_err());
+        }
+        let deep = grow(&Env::new(), 0, 1 << 20);
+        for index in [1, 2, 3, 1 << 10, (1 << 19) + 1, (1 << 20) - 1, 1 << 20] {
+            let steps = deep.path(index).unwrap().count();
+            assert!(steps <= 3 * 21, "{steps} steps to {index}");
+        }
+    }
+
+    /// Of two environments that share a part either can be freed first.
+    #[test]
+    fn freeing_one_environment_leaves_the_other() {
+        for left_first in [true, false] {
+            let grow = |from: &Env, n| (0..n).fold(from.clone(), |e, i| e.extend(int_val(i)));
+            let trunk = grow(&Env::new(), 100_000);
+            let (left, right) = (grow(&trunk, 50_001), grow(&trunk, 70_003));
+            drop(trunk);
+            let (first, second) = if left_first {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            drop(first);
+            for back in [0, 1, 777, 99_999] {
+                let index = second.depth() as u64 - back;
+                assert_eq!(second.lookup(index).unwrap(), &int_val(back as i64));
+            }
+        }
     }
 
     /// A deep chain must extend in O(1) per step and drop without
