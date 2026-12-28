@@ -690,6 +690,7 @@ pub fn guard_dijkstra_features_for_v1_to_v3(
     tx: &dugite_primitives::transaction::Transaction,
 ) -> Result<(), PhaseTwoError> {
     use super::phase_two::ContextError as E;
+    use dugite_primitives::credentials::Credential::Script;
     let body = &tx.body;
     let unsupported = [
         (
@@ -703,6 +704,14 @@ pub fn guard_dijkstra_features_for_v1_to_v3(
         (
             !body.starting_account_balance_intervals.is_empty(),
             E::StartingAccountBalanceIntervalsNotSupported,
+        ),
+        (
+            !body.required_top_level_guards.is_empty(),
+            E::RequiredTopLevelGuardsNotSupported,
+        ),
+        (
+            body.guards.iter().any(|guard| matches!(guard, Script(_))),
+            E::GuardScriptHashesNotSupported,
         ),
     ];
     let first = unsupported.into_iter().find(|(present, _)| *present);

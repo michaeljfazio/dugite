@@ -166,6 +166,10 @@ pub enum ContextError {
     AccountBalanceIntervalsNotSupported,
     /// `StartingAccountBalanceIntervalsNotSupported`: nor starting ones.
     StartingAccountBalanceIntervalsNotSupported,
+    /// `RequiredTopLevelGuardsNotSupported`: nor required top-level guards.
+    RequiredTopLevelGuardsNotSupported,
+    /// `GuardScriptHashesNotSupported`: nor a guard that is a script.
+    GuardScriptHashesNotSupported,
     /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
     /// ends past the era's safe-zone horizon.
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
@@ -209,6 +213,16 @@ impl std::fmt::Display for ContextError {
                 "V1/V2/V3 ScriptContext: tx body carries starting account balance intervals, \
                  which a TxInfo of these versions cannot represent \
                  (StartingAccountBalanceIntervalsNotSupported)"
+            ),
+            ContextError::RequiredTopLevelGuardsNotSupported => write!(
+                f,
+                "V1/V2/V3 ScriptContext: tx body carries required top-level guards, which a \
+                 TxInfo of these versions cannot represent (RequiredTopLevelGuardsNotSupported)"
+            ),
+            ContextError::GuardScriptHashesNotSupported => write!(
+                f,
+                "V1/V2/V3 ScriptContext: a guard of the tx is a script, which a TxInfo of these \
+                 versions cannot represent (GuardScriptHashesNotSupported)"
             ),
             ContextError::TimeTranslationPastHorizon { slot, horizon } => write!(
                 f,

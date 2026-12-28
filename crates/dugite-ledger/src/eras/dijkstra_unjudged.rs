@@ -7,7 +7,6 @@
 //!
 //! Take a form off the list in the change that adds its rule.
 
-use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::transaction::{ScriptRef, Transaction, TransactionOutput};
 
@@ -28,16 +27,6 @@ pub fn unjudged_form(tx: &Transaction) -> Option<&'static str> {
         |output: &TransactionOutput| matches!(output.script_ref, Some(ScriptRef::PlutusV4(_)));
     [
         (!body.sub_transactions.is_empty(), "sub-transactions"),
-        (
-            !body.required_top_level_guards.is_empty(),
-            "required top-level guards",
-        ),
-        (
-            body.guards
-                .iter()
-                .any(|guard| matches!(guard, Credential::Script(_))),
-            "a script as a guard",
-        ),
         (
             !tx.witness_set.plutus_v4_scripts.is_empty()
                 || tx

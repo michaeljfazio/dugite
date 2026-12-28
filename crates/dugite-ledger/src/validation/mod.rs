@@ -37,7 +37,6 @@ pub use scripts::evaluate_native_script;
 // Phase 3.5 guard-witness check in `eras::dijkstra`. Issue #475.
 #[cfg(test)]
 pub(crate) use scripts::compute_script_ref_hash;
-pub(crate) use scripts::evaluate_native_script_with_guards;
 // Native-script evaluation over the provided-and-needed set, shared with the
 // Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
 pub(crate) use phase1::dijkstra_account_key;
@@ -2127,6 +2126,15 @@ pub enum ValidationError {
         /// The account addresses, hex, each with what is wrong if the rule does not say it.
         accounts: Vec<String>,
     },
+    /// A failure of Dijkstra's UTXOW or SUBUTXOW about the guards that a level requires of the top
+    /// level: `rule` is the constructor (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxow.hs:322-333`).
+    #[error("{rule}: {}", .guards.join(", "))]
+    DijkstraGuards {
+        /// The constructor.
+        rule: &'static str,
+        /// The credentials, with their kind.
+        guards: Vec<String>,
+    },
     /// A Dijkstra withdrawal key (at any level) that is not an account
     /// address: not 29 bytes with header E0/E1/F0/F1. Haskell fails such a key
     /// when it decodes the transaction (`AccountAddress` accepts only those).
@@ -3045,6 +3053,7 @@ impl ValidationError {
             | Self::MissingInputWitness(..)
             | Self::MissingGenesisDelegateWitness(..)
             | Self::MissingScriptWitness(..)
+            | Self::DijkstraGuards { .. }
             | Self::MissingWithdrawalWitness(..)
             | Self::MissingWithdrawalScriptWitness(..)
             | Self::MissingCertificateWitness(..)
@@ -5611,6 +5620,7 @@ fn validate_transaction_with_pools_impl(
     // witness script (no Plutus content at all) must still be checked.
     // The function self-gates on "has any witness script" internally.
     scripts::check_extraneous_script_witnesses(tx, utxo_set, &mut errors);
+    dijkstra::check_guards(tx, utxo_set, &mut errors);
 
     // Rule 11 (max collateral inputs count): Haskell's `TooManyCollateralInputs`
     // is checked UNCONDITIONALLY (`Babbage/Utxo.hs:412`, a plain `runTest`, not

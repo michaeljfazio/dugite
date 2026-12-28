@@ -1028,6 +1028,9 @@ mod tests {
             &|b| b.account_balance_intervals = vec![(account.clone(), interval.clone())];
         let starting: Edit =
             &|b| b.starting_account_balance_intervals = vec![(account.clone(), interval.clone())];
+        let guard = PrimCred::Script(h28(2));
+        let requires: Edit = &|b| b.required_top_level_guards = vec![(guard.clone(), None)];
+        let guarded: Edit = &|b| b.guards = vec![PrimCred::VerificationKey(h28(1)), guard.clone()];
         for (edits, error) in [
             (vec![deposits], E::DirectDepositsNotSupported),
             (vec![intervals], E::AccountBalanceIntervalsNotSupported),
@@ -1040,6 +1043,16 @@ mod tests {
                 E::AccountBalanceIntervalsNotSupported,
             ),
             (vec![starting, deposits], E::DirectDepositsNotSupported),
+            (vec![requires], E::RequiredTopLevelGuardsNotSupported),
+            (vec![guarded], E::GuardScriptHashesNotSupported),
+            (
+                vec![guarded, requires],
+                E::RequiredTopLevelGuardsNotSupported,
+            ),
+            (
+                vec![requires, starting],
+                E::StartingAccountBalanceIntervalsNotSupported,
+            ),
         ] {
             let mut tx = Transaction::empty_with_hash(h32(1));
             tx.era = Era::Dijkstra;

@@ -3283,6 +3283,15 @@ pub(super) fn run_phase1_rules(
             }
         }
 
+        // The Guarding purpose (`getDijkstraScriptsNeeded`, `Dijkstra/UTxO.hs:235-245`).
+        for guard in &body.guards {
+            if let Credential::Script(h) = guard {
+                if !available_script_hashes.contains(h) {
+                    errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
+                }
+            }
+        }
+
         // The SUB-TRANSACTIONS' needed scripts (#1286). Dijkstra's UTXOW checks
         // missing scripts ONCE, over every level (`dijkstraUtxowTransition`,
         // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:241-266`,
