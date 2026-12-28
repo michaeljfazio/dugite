@@ -607,6 +607,8 @@ fn proposal_script_hash(p: &dugite_primitives::transaction::ProposalProcedure) -
 /// 3. `tx.witness_set.plutus_v3_scripts`
 /// 4. `tx.witness_set.plutus_v4_scripts` (Dijkstra, witness key 8)
 /// 5. Each `resolved` UTxO's `script_ref` (V1/V2/V3/V4 Plutus scripts).
+/// 6. From Dijkstra on, the `script_ref` of the transaction's own outputs and collateral return
+///    (CIP-0172, `getRefScriptsFromCreatedTxOuts`, cardano-ledger 12.0.1 `Dijkstra/UTxO.hs:221-233`).
 ///
 /// With the bytes goes the language version. A native script has neither: a
 /// redeemer for one is an `Internal` error, because phase-2 only runs Plutus.
@@ -649,8 +651,11 @@ fn find_script_bytes<'a>(
                 .or_insert(Some((raw.as_slice(), language)));
         }
     }
-    // 5. Reference scripts on the resolved UTxOs.
-    for (_, out, _) in resolved {
+    // 5-6. Reference scripts on the resolved UTxOs, then on what the transaction creates.
+    let created = (tx.era >= dugite_primitives::era::Era::Dijkstra)
+        .then(|| tx.body.outputs.iter().chain(&tx.body.collateral_return));
+    let spent_or_read = resolved.iter().map(|(_, out, _)| out);
+    for out in spent_or_read.chain(created.into_iter().flatten()) {
         if let Some(sref) = &out.script_ref {
             let script = match sref {
                 PrimScriptRef::PlutusV1(b) => Some((b.as_slice(), ScriptLanguage::PlutusV1)),

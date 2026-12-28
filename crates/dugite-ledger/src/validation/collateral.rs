@@ -1152,6 +1152,9 @@ fn collect_plutus_script_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> 
             }
         }
     }
+    let created = super::dijkstra::created_reference_scripts(tx);
+    let plutus = created.filter(|s| !matches!(s, ScriptRef::NativeScript { .. }));
+    hashes.extend(plutus.map(compute_script_ref_hash));
 
     hashes
 }
@@ -1175,21 +1178,23 @@ pub(crate) fn plutus_script_version_map(
     for s in &tx.witness_set.plutus_v3_scripts {
         map.insert(dugite_primitives::hash::blake2b_224_tagged(3, s), 3);
     }
+    let mut add = |script_ref: &ScriptRef| {
+        let tag = match script_ref {
+            ScriptRef::PlutusV1(_) => 1u8,
+            ScriptRef::PlutusV2(_) => 2,
+            ScriptRef::PlutusV3(_) => 3,
+            // Dijkstra V4 language tag (issue #475 Phase 5).
+            ScriptRef::PlutusV4(_) => 4,
+            ScriptRef::NativeScript { .. } => return,
+        };
+        map.insert(compute_script_ref_hash(script_ref), tag);
+    };
     for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
         if let Some(utxo) = utxo_set.lookup(inp) {
-            if let Some(script_ref) = &utxo.script_ref {
-                let tag = match script_ref {
-                    ScriptRef::PlutusV1(_) => 1u8,
-                    ScriptRef::PlutusV2(_) => 2,
-                    ScriptRef::PlutusV3(_) => 3,
-                    // Dijkstra V4 language tag (issue #475 Phase 5).
-                    ScriptRef::PlutusV4(_) => 4,
-                    ScriptRef::NativeScript { .. } => continue,
-                };
-                map.insert(compute_script_ref_hash(script_ref), tag);
-            }
+            utxo.script_ref.iter().for_each(&mut add);
         }
     }
+    super::dijkstra::created_reference_scripts(tx).for_each(&mut add);
     map
 }
 

@@ -13,7 +13,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{PoolParams, Rational, Transaction};
+use dugite_primitives::transaction::{PoolParams, Rational, ScriptRef, Transaction};
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -83,6 +83,19 @@ pub(super) fn ref_script_fee(
 // ---------------------------------------------------------------------------
 // Scripts
 // ---------------------------------------------------------------------------
+
+/// The reference scripts on the outputs that `tx` itself creates, its collateral return included
+/// whatever `isValid` says. A Dijkstra transaction may run them (CIP-0172,
+/// `getRefScriptsFromCreatedTxOuts`, `UTxO.hs:221-233`): they are among the scripts it provides
+/// (`getDijkstraScriptsProvided`, L207-219) and among the reference scripts of the witness checks
+/// (`Rules/Utxow.hs:285-288`), so a copy in the witness set is one too many. They do not count for
+/// the size and the price of the reference scripts. Empty before Dijkstra.
+pub(crate) fn created_reference_scripts(tx: &Transaction) -> impl Iterator<Item = &ScriptRef> {
+    let body = (tx.era >= Era::Dijkstra).then_some(&tx.body);
+    body.into_iter()
+        .flat_map(|body| body.outputs.iter().chain(&body.collateral_return))
+        .filter_map(|output| output.script_ref.as_ref())
+}
 
 /// `plutusLegacyModeStAnnTxG` (`Dijkstra.hs:206-215`): the transaction needs a script of PlutusV1
 /// to V3 and provides it. Such a script takes a withdrawal for the whole balance of the account.
