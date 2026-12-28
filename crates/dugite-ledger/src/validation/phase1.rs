@@ -2441,14 +2441,16 @@ pub(super) fn run_phase1_rules(
     // `outputs` is produced minus the fee, so `outputs + fee` is produced.
     //
     // Before it, in Haskell's order: the sub-transactions' input tests
-    // (SUBLEDGERS), the top level's double-spend test, then
-    // `validateBatchWithdrawals` (`Utxo.hs:396, 404`).
+    // (SUBLEDGERS) and the top level's double-spend test.
+    //
+    // A phase-2-invalid Dijkstra transaction only pays its collateral, and nothing asks whether
+    // the rest of it balances (cardano-ledger 12.0.1 `Rules/Utxo.hs:386-401`; Conway checks both).
     if tx.era >= Era::Dijkstra {
         dijkstra_batch_input_checks(tx, utxo_set, node_network, errors);
         dijkstra_batch_withdrawals(tx, reward_accounts, errors);
     }
     let dijkstra_balance =
-        if tx.era >= Era::Dijkstra && inputs_resolved(errors, spend_input_missing) {
+        if tx.era >= Era::Dijkstra && tx.is_valid && inputs_resolved(errors, spend_input_missing) {
             Some(dijkstra_batch_balance(
                 tx,
                 utxo_set,
@@ -2921,8 +2923,12 @@ pub(super) fn run_phase1_rules(
     //
     // Reference: Haskell `WrongNetworkWithdrawal` in
     // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Utxow`.
+    //
+    // Dijkstra asks it in ENTITIES (cardano-ledger 12.0.1 `Rules/Entities.hs:284`), which does not
+    // run for a phase-2-invalid transaction.
     // ------------------------------------------------------------------
-    if let Some(expected_net) = node_network {
+    let withdraws = tx.is_valid || tx.era < Era::Dijkstra;
+    if let Some(expected_net) = node_network.filter(|_| withdraws) {
         // As above: `WrongNetworkWithdrawal Network (Set RewardAccount)`
         // reports the whole set, not the first offender (#979).
         let mut wrong_accounts: Vec<String> = Vec::new();
@@ -3150,16 +3156,19 @@ pub(super) fn run_phase1_rules(
     // The gate must SKIP the check, not suppress its failure: an is_valid=false
     // tx legitimately carries oversized reference scripts as far as the LEDGER
     // rule is concerned.
-    if params.protocol_version_major >= 9 && tx.is_valid {
-        const MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024;
+    //
+    // Dijkstra checks both before it looks at the tag, and takes the limit from its parameters
+    // (cardano-ledger 12.0.1 `Dijkstra/Rules/Ledger.hs:350-360, 429-430`).
+    if super::dijkstra::treasury_and_ref_scripts_are_checked(tx, params) {
+        let maximum = super::dijkstra::max_ref_script_size_per_tx(params);
         let total_ref_script_size = super::scripts::calculate_ref_script_size(
             &body.inputs,
             &body.reference_inputs,
             utxo_set,
         );
-        if total_ref_script_size > MAX_REF_SCRIPT_SIZE_PER_TX {
+        if total_ref_script_size > maximum {
             errors.push(ValidationError::RefScriptsSizeTooBig {
-                maximum: MAX_REF_SCRIPT_SIZE_PER_TX,
+                maximum,
                 actual: total_ref_script_size,
             });
         }
@@ -6070,7 +6079,7 @@ mod tests {
             expected: NetworkId::Testnet,
             supplied: NetworkId::Mainnet,
         };
-        assert!(!e.runs_only_for_valid_tx());
+        assert!(!e.runs_only_for_valid_tx(dugite_primitives::era::Era::Conway));
     }
 
     // -----------------------------------------------------------------------

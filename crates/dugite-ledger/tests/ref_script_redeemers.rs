@@ -1472,7 +1472,7 @@ fn invalid_tx_raises_no_certificate_or_governance_failure() {
         let valid_errors = run_with(true);
         let valid_only = valid_errors
             .iter()
-            .filter(|e| e.runs_only_for_valid_tx())
+            .filter(|e| e.runs_only_for_valid_tx(row.era))
             .count();
         let expected_min = if row.era == Era::Conway { 8 } else { 3 };
         assert!(
@@ -1482,7 +1482,9 @@ fn invalid_tx_raises_no_certificate_or_governance_failure() {
         );
         let invalid_errors = run_with(false);
         assert!(
-            !invalid_errors.iter().any(|e| e.runs_only_for_valid_tx()),
+            !invalid_errors
+                .iter()
+                .any(|e| e.runs_only_for_valid_tx(row.era)),
             "{row:?}: an invalid tx raises none of them: {invalid_errors:?}"
         );
     }

@@ -176,16 +176,8 @@ impl EraRules for DijkstraRules {
         utxo: &UtxoSubState,
     ) -> Result<(), LedgerError> {
         check_header_version(block, ctx.params.protocol_version_major)?;
-        // Block-body validation is unchanged at the state-machine level.
-        // The Dijkstra-only `peras_certificate` (third array element) and
-        // the four new PParams (keys 34-37 — re-parameterising ref-script
-        // tiering) are not yet exposed in our `Block` / `ProtocolParameters`
-        // types (issue #462 Phase 1.4 / Phase 4). Until then Conway's
-        // hardcoded 1 MiB / 25 KiB / 1.2× tier is a correct conservative
-        // floor for Dijkstra blocks decoded under the Conway shim.
-        //
-        // Conway's `HeaderProtVerTooHigh` is not part of it: it is a rule of the Conway era
-        // alone.
+        // The ExUnits and the reference scripts of a block: Conway's sums, Dijkstra's limits.
+        // Conway's `HeaderProtVerTooHigh` is a rule of the Conway era alone.
         self.conway().validate_body_limits(block, ctx, utxo)
     }
 

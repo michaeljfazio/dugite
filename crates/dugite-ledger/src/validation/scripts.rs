@@ -1530,10 +1530,18 @@ pub(super) fn ref_script_fee(
     inputs: &[TransactionInput],
     reference_inputs: &[TransactionInput],
     utxo_set: &dyn UtxoLookup,
-    min_fee_ref_script_cost_per_byte: &Rational,
+    params: &ProtocolParameters,
 ) -> u64 {
     let size = calculate_ref_script_size(inputs, reference_inputs, utxo_set);
-    if size > 0 {
+    let min_fee_ref_script_cost_per_byte = &params.min_fee_ref_script_cost_per_byte;
+    if let Some(d) = &params.dijkstra {
+        super::dijkstra::ref_script_fee(
+            min_fee_ref_script_cost_per_byte,
+            d.ref_script_cost_stride.get(),
+            &d.ref_script_cost_multiplier,
+            size,
+        )
+    } else if size > 0 {
         calculate_ref_script_tiered_fee_rational(
             min_fee_ref_script_cost_per_byte.numerator,
             min_fee_ref_script_cost_per_byte.denominator,
@@ -1673,12 +1681,7 @@ pub(super) fn compute_min_fee(
         // Pass both spending inputs and reference inputs so that scripts embedded in
         // spending-input UTxOs are counted in the tiered fee — matching Haskell's
         // `txNonDistinctRefScriptsSize` which uses `inputs txb <> referenceInputs txb`.
-        ref_script_fee(
-            &tx.body.inputs,
-            &tx.body.reference_inputs,
-            utxo_set,
-            &params.min_fee_ref_script_cost_per_byte,
-        )
+        ref_script_fee(&tx.body.inputs, &tx.body.reference_inputs, utxo_set, params)
     } else {
         0
     };
@@ -2615,7 +2618,7 @@ mod tests {
 
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 7; // Babbage
-        params.min_fee_ref_script_cost_per_byte = Rational {
+        params.min_fee_ref_script_cost_per_byte = dugite_primitives::transaction::Rational {
             numerator: 15,
             denominator: 1,
         };
@@ -2651,7 +2654,7 @@ mod tests {
 
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 9; // Conway
-        params.min_fee_ref_script_cost_per_byte = Rational {
+        params.min_fee_ref_script_cost_per_byte = dugite_primitives::transaction::Rational {
             numerator: 15,
             denominator: 1,
         };
@@ -2716,17 +2719,18 @@ mod tests {
         output.script_ref = Some(ScriptRef::PlutusV2(vec![0x01u8; 30_000]));
         let mut utxo_set = UtxoSet::new();
         utxo_set.insert(shared_input.clone(), output);
-        let base = dugite_primitives::transaction::Rational {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.min_fee_ref_script_cost_per_byte = dugite_primitives::transaction::Rational {
             numerator: 15,
             denominator: 1,
         };
 
-        let once = ref_script_fee(std::slice::from_ref(&shared_input), &[], &utxo_set, &base);
+        let once = ref_script_fee(std::slice::from_ref(&shared_input), &[], &utxo_set, &params);
         let overlapped = ref_script_fee(
             std::slice::from_ref(&shared_input),
             std::slice::from_ref(&shared_input),
             &utxo_set,
-            &base,
+            &params,
         );
         assert_eq!(
             once, 463_200,
@@ -2815,7 +2819,7 @@ mod tests {
         params.min_fee_a = 44;
         params.min_fee_b = 155_381;
         params.protocol_version_major = 7;
-        params.min_fee_ref_script_cost_per_byte = Rational {
+        params.min_fee_ref_script_cost_per_byte = dugite_primitives::transaction::Rational {
             numerator: 15,
             denominator: 1,
         };
