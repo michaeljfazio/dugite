@@ -150,6 +150,10 @@ pub struct LedgerDelta {
     pub delegations_snapshot: Option<imbl::HashMap<Hash32, Hash28>>,
     /// See [`Self::reward_accounts_snapshot`].
     pub stake_key_deposits_snapshot: Option<imbl::HashMap<Hash32, u64>>,
+    /// `CertSubState::vrf_key_hashes` after the block. A registration is judged by it, so a
+    /// rollback that left it behind would make this node refuse or take a pool certificate that
+    /// no other node does. An O(1) clone, like the maps above.
+    pub vrf_key_hashes_snapshot: Option<imbl::HashMap<Hash32, u64>>,
 
     /// Post-block snapshot of pool-related cert state (`pool_params`,
     /// `future_pool_params`, `pending_retirements`, `pool_deposits`).
@@ -374,6 +378,7 @@ impl LedgerDelta {
             reward_accounts_snapshot: None,
             delegations_snapshot: None,
             stake_key_deposits_snapshot: None,
+            vrf_key_hashes_snapshot: None,
             pool_params_snapshot: None,
             future_pool_params_snapshot: None,
             pending_retirements_snapshot: None,
@@ -1397,6 +1402,9 @@ pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
     }
     if let Some(sk) = &delta.stake_key_deposits_snapshot {
         state.certs.stake_key_deposits = sk.clone();
+    }
+    if let Some(vrf) = &delta.vrf_key_hashes_snapshot {
+        state.certs.vrf_key_hashes = vrf.clone();
     }
     // Pool state snapshots: pool_params (Arc clone = O(1)), and the small
     // plain-HashMap pool fields that change on pool cert blocks.
