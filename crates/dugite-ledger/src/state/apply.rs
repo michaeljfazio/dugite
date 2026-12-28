@@ -578,6 +578,25 @@ fn apply_phase2_outcomes_with(
     Ok(())
 }
 
+/// Refuse a block with a certificate, in every mode: its effect on the ledger is not known.
+fn check_certificates(block: &Block) -> Result<(), LedgerError> {
+    let flagged = |h: &dugite_primitives::block::LeiosHeaderFields| h.contains_leios_cert;
+    let certs = block.dijkstra.as_deref();
+    let certificate = if certs.is_some_and(|c| c.leios.is_some())
+        || block.header.leios.as_deref().is_some_and(flagged)
+    {
+        "Leios"
+    } else if certs.is_some_and(|c| c.peras.is_some()) {
+        "Peras"
+    } else {
+        return Ok(());
+    };
+    Err(LedgerError::UnsupportedCertificate {
+        slot: block.slot().0,
+        certificate,
+    })
+}
+
 impl LedgerState {
     /// Build a read-only rule context for era rule dispatch.
     ///
@@ -721,6 +740,7 @@ impl LedgerState {
         // structurally non-fatal there, so the horizon only arms for
         // Babbage+ blocks.
         let phase2_horizon = self.phase2_apply_horizon.take();
+        check_certificates(block)?;
         self.sync_header_history();
         let phase2_slot_config = {
             let mut sc = self.slot_config;

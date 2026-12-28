@@ -377,6 +377,12 @@ pub fn forge_block(
     epoch_nonce: &Hash32,
     transactions: Vec<Transaction>,
 ) -> Result<(Block, Vec<u8>)> {
+    // A Dijkstra block has another header, body and hash than what is built below. Signing one
+    // in the Conway form would use up the slot on a block that every node refuses.
+    if config.era == Era::Dijkstra {
+        anyhow::bail!("forging a Dijkstra block is not supported yet: not signed");
+    }
+
     // Generate VRF proof for this slot
     let vrf_seed = dugite_consensus::slot_leader::vrf_input(epoch_nonce, slot);
     let (vrf_proof, vrf_output) =
@@ -984,6 +990,25 @@ mod tests {
             err.contains("48"),
             "error message must include the actual length (got: {err})"
         );
+    }
+
+    #[test]
+    fn a_dijkstra_block_is_not_signed() {
+        let config = BlockProducerConfig {
+            era: Era::Dijkstra,
+            ..Default::default()
+        };
+        let refused = forge_block(
+            &make_test_credentials(),
+            &config,
+            SlotNo(1000),
+            BlockNo(100),
+            Hash32::ZERO,
+            &Hash32::from_bytes([42u8; 32]),
+            vec![],
+        );
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("Dijkstra"), "{error}");
     }
 
     #[test]
