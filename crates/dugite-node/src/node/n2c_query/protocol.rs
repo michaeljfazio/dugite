@@ -7,7 +7,8 @@ use super::encoding::cmp_non_myopic_key;
 use super::filter::{err, FilterArgError, OnEmptySet};
 use crate::node::n2c_query::types::{
     GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, PoolRewardInfo,
-    QueryResult, RewardParamsSnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot,
+    ProtocolParamsSnapshot, QueryResult, RewardParamsSnapshot, ShelleyBasedEra,
+    ShelleyPParamsSnapshot,
 };
 
 // ---------------------------------------------------------------------------
@@ -136,11 +137,25 @@ impl Rat {
 //   sigma — pool stake / total stake (rational)
 //   p     — pledge / total stake (rational, capped at z0)
 // ---------------------------------------------------------------------------
-fn max_pool_prime(a0_num: u64, a0_den: u64, n_opt: u64, r: u64, sigma: &Rat, p_raw: &Rat) -> u64 {
+//
+// From Dijkstra on a set `maxPledgeLeverage` l caps sigma' at l * p as well, p being the pledge's
+// share as registered (cardano-ledger-core 12.0.1 `State/SnapShots.hs` L156-160).
+fn max_pool_prime(
+    a0_num: u64,
+    a0_den: u64,
+    n_opt: u64,
+    r: u64,
+    sigma: &Rat,
+    p_raw: &Rat,
+    max_pledge_leverage: Option<&Rat>,
+) -> u64 {
     let n_opt = n_opt.max(1);
     let a0 = Rat::from_u64(a0_num, a0_den.max(1));
     let z0 = Rat::from_u64(1, n_opt);
-    let sigma_c = sigma.min_rat(&z0);
+    let mut sigma_c = sigma.min_rat(&z0);
+    if let Some(l) = max_pledge_leverage {
+        sigma_c = sigma_c.min_rat(&l.mul(p_raw));
+    }
     let p = p_raw.min_rat(&z0);
 
     // factor4 = (z0 - sigma') / z0
@@ -240,6 +255,7 @@ fn top_ranked_pools(
 /// `floor ((fHat - cost) * (1 - margin) * t / nm)`, and 0 when `fHat <= cost`. The product with
 /// `p` is `Double`, all else exact.
 fn non_myopic_member_reward(
+    pp: &ProtocolParamsSnapshot,
     params: &RewardParamsSnapshot,
     pool: &PoolRewardInfo,
     is_top: bool,
@@ -254,13 +270,37 @@ fn non_myopic_member_reward(
     } else {
         s.add(t)
     };
-    let f = max_pool_prime(params.a0.0, params.a0.1, n_opt, params.r_pot, &nm, &s);
+    let leverage = pp
+        .dijkstra
+        .as_ref()
+        .and_then(|own| own.max_pledge_leverage.as_ref())
+        .map(|l| Rat::from_u64(l.numerator, l.denominator));
+    let f = max_pool_prime(
+        params.a0.0,
+        params.a0.1,
+        n_opt,
+        params.r_pot,
+        &nm,
+        &s,
+        leverage.as_ref(),
+    );
     let f_hat = (pool.performance * f as f64).floor() as u64;
-    if f_hat <= pool.cost {
+    let (cost, (margin_num, margin_den)) = dugite_ledger::state::effective_cost_and_margin(
+        pp.protocol_version_major,
+        pp.min_pool_cost,
+        pp.dijkstra.as_ref().map(|own| {
+            (
+                own.min_pool_margin.numerator,
+                own.min_pool_margin.denominator,
+            )
+        }),
+        pool.cost,
+        pool.margin,
+    );
+    if f_hat <= cost {
         return 0;
     }
-    let (margin_num, margin_den) = pool.margin;
-    Rat::from_u64(f_hat - pool.cost, 1)
+    Rat::from_u64(f_hat - cost, 1)
         .mul(&Rat::from_u64(
             margin_den.saturating_sub(margin_num),
             margin_den,
@@ -363,7 +403,13 @@ pub fn handle_non_myopic_rewards_unless(
             .enumerate()
             .map(|(place, pool)| {
                 let reward = if pool.owner_pledge <= pool.owner_stake {
-                    non_myopic_member_reward(&params, pool, top_pools.contains(&place), &t)
+                    non_myopic_member_reward(
+                        &state.protocol_params,
+                        &params,
+                        pool,
+                        top_pools.contains(&place),
+                        &t,
+                    )
                 } else {
                     0
                 };

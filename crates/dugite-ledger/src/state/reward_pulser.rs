@@ -1169,7 +1169,8 @@ pub struct PoolRewardInfo {
     /// `poolPot` — the pool's whole reward before the operator's cut. A
     /// `Coin`, so SIGNED (negative when `totalStake` is).
     pub pool_reward: i128,
-    /// `ppCost`, and the margin as an exact fraction.
+    /// The cost, and the margin as an exact fraction, both as the pool takes them
+    /// (`rewards::effective_cost_and_margin`).
     pub cost: u64,
     pub margin_num: i128,
     pub margin_den: i128,
