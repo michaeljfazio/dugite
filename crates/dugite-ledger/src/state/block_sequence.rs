@@ -28,6 +28,7 @@ use crate::eras::{EraRules, EraRulesImpl, RuleContext};
 use crate::state::{BlockValidationMode, LedgerError};
 use crate::utxo::{UtxoLookup, UtxoSet};
 use crate::validation::ValidationContext;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
@@ -37,9 +38,24 @@ use std::sync::Arc;
 
 /// The state after the txs accepted so far, and the context to judge the next one in.
 pub struct BlockSequence<'a> {
-    ledger: &'a LedgerState,
-    params: &'a ProtocolParameters,
-    slot: u64,
+    base: Base<'a>,
+    state: SequenceState,
+}
+
+/// What a [`SequenceState`] is threaded over: always the same, from its first tx to its last.
+#[derive(Clone, Copy)]
+pub struct Base<'a> {
+    pub ledger: &'a LedgerState,
+    pub params: &'a ProtocolParameters,
+    pub slot: u64,
+    /// The era whose rules apply a tx.
+    pub era: Era,
+}
+
+/// A [`BlockSequence`] without what it is threaded over, for a caller that keeps it while others
+/// use the ledger (the mempool). It shares persistent maps with the ledger, so while it lives a
+/// change of the ledger copies what it changes.
+pub struct SequenceState {
     contexts: TxContexts,
     /// `None` until an accepted tx touches something other than the UTxO.
     state: Option<Threaded>,
@@ -222,9 +238,31 @@ impl<'a> BlockSequence<'a> {
     /// are the parameters of the ledger ticked to `slot`.
     pub fn new(ledger: &'a LedgerState, params: &'a ProtocolParameters, slot: u64) -> Self {
         BlockSequence {
-            ledger,
-            params,
-            slot,
+            base: Base {
+                ledger,
+                params,
+                slot,
+                era: ledger.era_at_slot_after_tick(slot),
+            },
+            state: SequenceState::new(ledger),
+        }
+    }
+
+    /// See [`SequenceState::context`].
+    pub fn context(&mut self, tx: &Transaction) -> ValidationContext {
+        self.state.context(self.base.ledger, tx)
+    }
+
+    /// See [`SequenceState::accept`].
+    pub fn accept(&mut self, tx: &Transaction, utxo: &impl UtxoLookup) -> Result<(), LedgerError> {
+        self.state.accept(self.base, tx, utxo)
+    }
+}
+
+impl SequenceState {
+    /// Before the first tx.
+    pub fn new(ledger: &LedgerState) -> Self {
+        SequenceState {
             contexts: TxContexts::new(ledger),
             state: None,
             unsettled: Vec::new(),
@@ -232,12 +270,11 @@ impl<'a> BlockSequence<'a> {
         }
     }
 
-    /// The context to judge `tx` in, as the next one of the block. For `tx` only: the DRep
+    /// The context to judge `tx` in, as the next one. For `tx` only: the DRep
     /// delegation of an account it does not name may be one that has been cleared. Drop it
     /// before [`Self::accept`], which would otherwise copy what the two share.
-    pub fn context(&mut self, tx: &Transaction) -> ValidationContext {
+    pub fn context(&mut self, ls: &LedgerState, tx: &Transaction) -> ValidationContext {
         self.settle_accounts(&Named::by(tx));
-        let ls = self.ledger;
         let (certs, gov, epochs) = match &self.state {
             Some(state) => (&state.certs, &state.gov, &state.epochs),
             None => (&ls.certs, &ls.gov, &ls.epochs),
@@ -267,22 +304,27 @@ impl<'a> BlockSequence<'a> {
         }
     }
 
-    /// Record that `tx` enters the block. `utxo` resolves its inputs. On an error (the era rules
+    /// Record that `tx` is the next one. `utxo` resolves its inputs. On an error (the era rules
     /// refuse it, as block application would) nothing is recorded and the tx must be left out.
     ///
     /// A phase-2-invalid tx changes the UTxO only. The pre-Conway effects that are not in these
     /// sub-states (`GenesisKeyDelegation`, update proposals) are not threaded.
-    pub fn accept(&mut self, tx: &Transaction, utxo: &impl UtxoLookup) -> Result<(), LedgerError> {
+    pub fn accept(
+        &mut self,
+        base: Base<'_>,
+        tx: &Transaction,
+        utxo: &impl UtxoLookup,
+    ) -> Result<(), LedgerError> {
         if tx.is_valid && touches_more_than_utxo(tx) {
             let named = Named::by(tx);
             self.settle_accounts(&named);
             let mut state = match self.state.take() {
                 Some(state) => state,
-                None => Threaded::of(self.ledger, self.params),
+                None => Threaded::of(base.ledger, base.params),
             };
             let undo = state.save(&named.pools);
             let delegators = set_aside_delegators(&mut state, &named);
-            let applied = self.apply(tx, utxo, &mut state);
+            let applied = self.apply(base, tx, utxo, &mut state);
             if let Err(refused) = applied {
                 state.restore(undo);
                 self.state = Some(state);
@@ -298,11 +340,12 @@ impl<'a> BlockSequence<'a> {
 
     fn apply(
         &self,
+        base: Base<'_>,
         tx: &Transaction,
         view: &impl UtxoLookup,
         state: &mut Threaded,
     ) -> Result<(), LedgerError> {
-        let ls = self.ledger;
+        let ls = base.ledger;
         let mut utxo = UtxoSubState {
             utxo_set: UtxoSet::new(),
             diff_seq: DiffSeq::new(),
@@ -321,13 +364,12 @@ impl<'a> BlockSequence<'a> {
                 utxo.utxo_set.insert(input.clone(), output);
             }
         }
-        let era = ls.era_at_slot_after_tick(self.slot);
         let ctx = RuleContext {
-            params: self.params,
-            current_slot: self.slot,
+            params: base.params,
+            current_slot: base.slot,
             // The epoch `mempool_validation_context` judges in.
             current_epoch: ls.epoch,
-            era,
+            era: base.era,
             slot_config: Some(&ls.slot_config),
             node_network: ls.node_network,
             genesis_delegates: &ls.genesis_delegates,
@@ -342,7 +384,7 @@ impl<'a> BlockSequence<'a> {
             conway_genesis: ls.conway_genesis_init.as_ref(),
             max_lovelace_supply: ls.max_lovelace_supply,
         };
-        EraRulesImpl::for_era(era)
+        EraRulesImpl::for_era(base.era)
             .apply_valid_tx(
                 tx,
                 BlockValidationMode::ValidateAll,
@@ -399,7 +441,6 @@ mod tests {
     use crate::state::{DRepRegistration, ProposalState};
     use crate::validation::Contains;
     use dugite_primitives::credentials::Credential;
-    use dugite_primitives::era::Era;
     use dugite_primitives::transaction::*;
     use std::collections::BTreeMap;
 
@@ -547,7 +588,7 @@ mod tests {
                 "DRep delegation of account {i} after {after}"
             );
         }
-        if let Some(state) = &seq.state {
+        if let Some(state) = &seq.state.state {
             assert_eq!(
                 fingerprint(&state.certs, &state.gov),
                 fingerprint(&eager.certs, &eager.gov),
@@ -830,7 +871,7 @@ mod tests {
         let eager = block_applied(&ls, std::slice::from_ref(&first));
         seq.accept(&first, &UtxoSet::new()).unwrap();
         let state = |seq: &BlockSequence| {
-            let state = seq.state.as_ref().unwrap();
+            let state = seq.state.state.as_ref().unwrap();
             fingerprint(&state.certs, &state.gov)
         };
         let before = state(&seq);
@@ -863,6 +904,6 @@ mod tests {
         );
         assert_eq!(state(&seq), before);
         assert_state_is(&mut seq, &eager, "a refused tx");
-        assert_eq!(seq.accepted, 1);
+        assert_eq!(seq.state.accepted, 1);
     }
 }
