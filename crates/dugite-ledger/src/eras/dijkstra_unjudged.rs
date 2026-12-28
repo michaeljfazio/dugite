@@ -11,6 +11,8 @@ use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::transaction::{ScriptRef, Transaction, TransactionOutput};
 
+use crate::utxo::UtxoLookup;
+
 /// The first form in `tx` that has no rule, in words for the refusal. `None` for every
 /// transaction of an earlier era.
 pub fn unjudged_form(tx: &Transaction) -> Option<&'static str> {
@@ -58,6 +60,24 @@ pub fn unjudged_form(tx: &Transaction) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(present, form)| present.then_some(form))
+}
+
+/// Whether `tx` runs a PlutusV4 script it finds on an output of the UTxO. [`unjudged_form`] lets
+/// dugite create none, but a ledger state it was started from can hold one.
+///
+/// Asked where scripts are judged. A block that is applied without that (one that cardano-node
+/// accepted) needs no answer: what a script returns does not change the ledger state. For the
+/// same reason it does no harm that such a block is decoded without its witnesses, among which
+/// [`unjudged_form`] then finds no script.
+pub fn runs_unjudged_script(tx: &Transaction, utxo: &dyn UtxoLookup) -> Option<&'static str> {
+    if tx.era != Era::Dijkstra {
+        return None;
+    }
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if drafts::allowed() {
+        return None;
+    }
+    crate::validation::dijkstra::runs_a_v4_script(tx, utxo).then_some("a PlutusV4 script")
 }
 
 /// For the tests of the rules written from drafts, which production code does not reach.

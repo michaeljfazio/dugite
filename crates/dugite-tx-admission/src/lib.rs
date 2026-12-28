@@ -168,7 +168,9 @@ pub fn mempool_only_refusal(
     pv_major: u64,
     utxo_view: &impl dugite_ledger::utxo::UtxoLookup,
 ) -> Option<MempoolRefusal> {
-    if let Some(form) = dugite_ledger::eras::dijkstra_unjudged::unjudged_form(tx) {
+    use dugite_ledger::eras::dijkstra_unjudged::{runs_unjudged_script, unjudged_form};
+    let form = unjudged_form(tx).or_else(|| runs_unjudged_script(tx, utxo_view));
+    if let Some(form) = form {
         return Some(MempoolRefusal::Unjudged(form));
     }
     // The first protocol version of Conway.
