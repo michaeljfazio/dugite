@@ -13,9 +13,11 @@ use tracing::{debug, info, trace, warn};
 pub mod capacity;
 #[cfg(test)]
 mod chain_admission_tests;
+mod pooled_state;
 mod probe;
 pub use capacity::TxMeasure;
 pub use dugite_primitives::mempool::MempoolTimeoutConfig;
+pub use pooled_state::PoolPass;
 
 /// A monotonic clock, read as the time since an arbitrary origin.
 ///
@@ -298,6 +300,8 @@ struct MempoolEntry {
     /// `mmDiffTime` (`Mempool/Impl/Common.hs` L392-395). Kept for as long as the tx is pooled,
     /// a revalidation included, and `0` for a tx whose validation was not timed.
     validation_nanos: u64,
+    /// Its place among all the txs ever added, from 1 (`TicketNo`).
+    ticket: u64,
 }
 
 /// The transaction mempool
@@ -556,6 +560,14 @@ pub struct Mempool {
     /// keeping the protocol version with every validated tx (`vtProtocolVersion`) and by
     /// serialising `doAddTx` with the sync commit on one TMVar.
     phase2_generation: AtomicU64,
+    /// The ticket of the tx added last ([`MempoolEntry::ticket`]).
+    last_ticket: AtomicU64,
+    /// How many txs have left the pool.
+    removals: AtomicU64,
+    /// See [`pooled_state`].
+    pooled_state: Mutex<Option<pooled_state::PooledState>>,
+    #[cfg(any(test, feature = "test-support"))]
+    applied_to_pooled_state: AtomicU64,
 }
 
 /// A dimension of the mempool's capacity.
@@ -667,6 +679,11 @@ impl Mempool {
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
             phase2_generation: AtomicU64::new(0),
+            last_ticket: AtomicU64::new(0),
+            removals: AtomicU64::new(0),
+            pooled_state: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            applied_to_pooled_state: AtomicU64::new(0),
         }
     }
 
@@ -861,6 +878,8 @@ impl Mempool {
 
     /// What a removal gives back to the pool.
     fn release_totals(&self, released: Released) {
+        self.removals
+            .fetch_add(released.count as u64, Ordering::SeqCst);
         self.tx_count.fetch_sub(released.count, Ordering::Relaxed);
         *self.total_bytes.write() -= released.bytes;
         self.total_measure_bytes
@@ -885,6 +904,7 @@ impl Mempool {
     /// that still holds txs and claimed inputs.
     fn reset_totals(&self) -> (usize, bool) {
         let count = self.tx_count.swap(0, Ordering::Relaxed);
+        self.removals.fetch_add(count as u64, Ordering::SeqCst);
         *self.total_bytes.write() = 0;
         let measure_bytes = self.total_measure_bytes.swap(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
@@ -1605,6 +1625,7 @@ impl Mempool {
             ex_units_steps,
             ref_scripts_bytes,
             validation_nanos,
+            ticket: self.last_ticket.fetch_add(1, Ordering::SeqCst) + 1,
         };
 
         // Insert into fee-density sorted index

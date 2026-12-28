@@ -109,6 +109,16 @@ mod counted {
         }
     }
 
+    impl<I: DoubleEndedIterator> DoubleEndedIterator for Counting<I> {
+        fn next_back(&mut self) -> Option<I::Item> {
+            let item = self.0.next_back();
+            if item.is_some() {
+                tick(1);
+            }
+            item
+        }
+    }
+
     /// `DashMap` with the calls the pool makes, each counted.
     pub(crate) struct PoolMap<K, V>(DashMap<K, V>);
 
