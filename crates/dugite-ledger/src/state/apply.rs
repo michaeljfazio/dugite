@@ -27,7 +27,7 @@ use crate::plutus::Phase2WorkItem;
 #[cfg(feature = "parallel-verification")]
 use crate::plutus::{capture_phase2_work_item, run_phase2_parallel};
 use crate::utxo_diff::UtxoDiff;
-use crate::validation::{calculate_ref_script_size, ValidationError};
+use crate::validation::{total_ref_script_size, ValidationError};
 use dugite_primitives::block::{Block, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::time::EpochNo;
@@ -1679,11 +1679,7 @@ impl LedgerState {
                 use crate::validation::dijkstra as limits;
                 if limits::treasury_and_ref_scripts_are_checked(tx, &self.epochs.protocol_params) {
                     let maximum = limits::max_ref_script_size_per_tx(&self.epochs.protocol_params);
-                    let tx_ref_script_size = calculate_ref_script_size(
-                        &tx.body.inputs,
-                        &tx.body.reference_inputs,
-                        &self.utxo.utxo_set,
-                    );
+                    let tx_ref_script_size = total_ref_script_size(tx, &self.utxo.utxo_set);
                     if tx_ref_script_size > maximum {
                         return Err(LedgerError::BlockTxValidationFailed {
                             slot: block.slot().0,
@@ -1883,9 +1879,7 @@ impl LedgerState {
                                 // never reaches script evaluation. UTxO-gap
                                 // carve-out: only fatal when every input
                                 // resolved.
-                                let attempted = tx.body.inputs.len()
-                                    + tx.body.reference_inputs.len()
-                                    + tx.body.collateral.len();
+                                let attempted = tx.all_inputs().count();
                                 let resolved = crate::plutus::resolve_phase2_utxo_pairs(
                                     tx,
                                     &self.utxo.utxo_set,

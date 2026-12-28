@@ -163,17 +163,11 @@ fn max_ref_scripts_per_tx(pp: &ProtocolParameters, era: Era) -> Option<u64> {
     }
 }
 
-/// The summed `ExUnits` the transaction's redeemers declare (`getTotalExUnits`).
+/// The summed `ExUnits` the transaction's redeemers declare (`getTotalExUnits`), as memory and
+/// steps.
 pub fn tx_total_ex_units(tx: &Transaction) -> (u64, u64) {
-    tx.witness_set
-        .redeemers
-        .iter()
-        .fold((0u64, 0u64), |(mem, steps), r| {
-            (
-                mem.saturating_add(r.ex_units.mem),
-                steps.saturating_add(r.ex_units.steps),
-            )
-        })
+    let total = dugite_ledger::validation::total_ex_units(tx);
+    (total.mem, total.steps)
 }
 
 /// Haskell's `sizeTxF` of a tx whose wire encoding is `wire_size` bytes: from Alonzo,
@@ -262,16 +256,13 @@ pub fn measure_ref_scripts(
 }
 
 /// The reference-script dimension of the tx's measure, without the per-tx limit: from Conway,
-/// `txNonDistinctRefScriptsSize` in `utxo`; `0` before.
+/// `txNonDistinctRefScriptsSize` in `utxo` (from Dijkstra `batchNonDistinctRefScriptsSize`, over
+/// every level); `0` before.
 pub fn ref_scripts_bytes(tx: &Transaction, utxo: &dyn UtxoLookup, era: Era) -> u64 {
     if era < Era::Conway {
         return 0;
     }
-    dugite_ledger::validation::calculate_ref_script_size(
-        &tx.body.inputs,
-        &tx.body.reference_inputs,
-        utxo,
-    )
+    dugite_ledger::validation::total_ref_script_size(tx, utxo)
 }
 
 #[cfg(test)]

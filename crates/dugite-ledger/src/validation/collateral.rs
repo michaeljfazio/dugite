@@ -337,23 +337,15 @@ pub(crate) fn check_max_collateral_inputs(
     }
 }
 
-/// Check that total execution units in the transaction do not exceed the
+/// Check that total execution units in the transaction, over all its levels, do not exceed the
 /// per-transaction limits.
 fn check_ex_units(
     tx: &Transaction,
     params: &ProtocolParameters,
     errors: &mut Vec<ValidationError>,
 ) {
-    let total_mem: u64 = tx
-        .witness_set
-        .redeemers
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.ex_units.mem));
-    let total_steps: u64 = tx
-        .witness_set
-        .redeemers
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.ex_units.steps));
+    let total = super::scripts::total_ex_units(tx);
+    let (total_mem, total_steps) = (total.mem, total.steps);
     if total_mem > params.max_tx_ex_units.mem || total_steps > params.max_tx_ex_units.steps {
         errors.push(ValidationError::ExUnitsExceeded {
             total_mem,
@@ -608,7 +600,9 @@ pub(crate) fn check_script_redeemers(
     // ------------------------------------------------------------------ Mint
     // Build the set of Plutus script hashes available to this transaction
     // (witness set V1/V2/V3 + reference input script_refs).
-    let plutus_script_hashes: HashSet<Hash28> = collect_plutus_script_hashes(tx, utxo_set);
+    let plutus_script_hashes: HashSet<Hash28> = plutus_script_version_map(tx, utxo_set)
+        .into_keys()
+        .collect();
 
     // Minting policies are sorted by policy ID (the BTreeMap key order) to
     // assign deterministic Mint redeemer indices, matching Haskell's
@@ -948,7 +942,9 @@ pub(crate) fn check_extra_redeemers(
     }
 
     // Mint: Plutus minting policies
-    let plutus_script_hashes: HashSet<Hash28> = collect_plutus_script_hashes(tx, utxo_set);
+    let plutus_script_hashes: HashSet<Hash28> = plutus_script_version_map(tx, utxo_set)
+        .into_keys()
+        .collect();
     for (idx, policy_id) in body.mint.keys().enumerate() {
         if plutus_script_hashes.contains(policy_id) {
             valid_purposes.insert((1, idx as u32));
@@ -1135,58 +1131,8 @@ pub(super) fn govaction_policy_hash(action: &GovAction) -> Option<&Hash28> {
     }
 }
 
-/// Build the set of Plutus script hashes (V1, V2, V3) that are available to
-/// this transaction: witness set scripts plus Plutus script_refs on spending
-/// and reference inputs.
-///
-/// This mirrors the Plutus subset of Haskell's `scriptsProvided`, limited to
-/// Plutus language scripts (native scripts do not use redeemers).
-fn collect_plutus_script_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> HashSet<Hash28> {
-    // Collect all Plutus scripts with their version tag for hashing.
-    // Map from hash → present (we only need membership).
-    let mut hashes: HashSet<Hash28> = HashSet::new();
-
-    // Witness set: V1 (tag 0x01), V2 (0x02), V3 (0x03)
-    for s in &tx.witness_set.plutus_v1_scripts {
-        hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
-    }
-    for s in &tx.witness_set.plutus_v2_scripts {
-        hashes.insert(dugite_primitives::hash::blake2b_224_tagged(2, s));
-    }
-    for s in &tx.witness_set.plutus_v3_scripts {
-        hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
-    }
-
-    // Reference scripts from spending inputs and reference inputs.
-    for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
-        if let Some(utxo) = utxo_set.lookup(inp) {
-            if let Some(script_ref) = &utxo.script_ref {
-                match script_ref {
-                    ScriptRef::PlutusV1(_)
-                    | ScriptRef::PlutusV2(_)
-                    | ScriptRef::PlutusV3(_)
-                    | ScriptRef::PlutusV4(_) => {
-                        // V4 (Dijkstra) requires a redeemer like V1/V2/V3.
-                        // Evaluator integration landed in issue #1000 (dugite-uplc's
-                        // `ScriptLanguage::PlutusV4`); this witness-completeness check
-                        // needed no change since it already treated V4 like V1/V2/V3.
-                        hashes.insert(compute_script_ref_hash(script_ref));
-                    }
-                    // Native scripts do not require redeemers.
-                    ScriptRef::NativeScript { .. } => {}
-                }
-            }
-        }
-    }
-    let created = super::dijkstra::created_reference_scripts(tx);
-    let plutus = created.filter(|s| !matches!(s, ScriptRef::NativeScript { .. }));
-    hashes.extend(plutus.map(compute_script_ref_hash));
-
-    hashes
-}
-
 /// Build a map from Plutus script hash → language version tag (1=V1, 2=V2,
-/// 3=V3) for all Plutus scripts available to this transaction.
+/// 3=V3, 4=V4) for all Plutus scripts available to this transaction, from any of its levels.
 ///
 /// Used by the V3 non-Unit return check in `plutus.rs` to determine which
 /// scripts executing in a given transaction are PlutusV3.
@@ -1194,16 +1140,8 @@ pub(crate) fn plutus_script_version_map(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> HashMap<Hash28, u8> {
-    let mut map: HashMap<Hash28, u8> = HashMap::new();
-    for s in &tx.witness_set.plutus_v1_scripts {
-        map.insert(dugite_primitives::hash::blake2b_224_tagged(1, s), 1);
-    }
-    for s in &tx.witness_set.plutus_v2_scripts {
-        map.insert(dugite_primitives::hash::blake2b_224_tagged(2, s), 2);
-    }
-    for s in &tx.witness_set.plutus_v3_scripts {
-        map.insert(dugite_primitives::hash::blake2b_224_tagged(3, s), 3);
-    }
+    let witnesses = super::scripts::plutus_witnesses(tx);
+    let mut map: HashMap<Hash28, u8> = witnesses.map(|(language, hash)| (hash, language)).collect();
     let mut add = |script_ref: &ScriptRef| {
         let tag = match script_ref {
             ScriptRef::PlutusV1(_) => 1u8,
@@ -1215,7 +1153,7 @@ pub(crate) fn plutus_script_version_map(
         };
         map.insert(compute_script_ref_hash(script_ref), tag);
     };
-    for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
+    for inp in super::scripts::inputs_with_scripts(tx) {
         if let Some(utxo) = utxo_set.lookup(inp) {
             utxo.script_ref.iter().for_each(&mut add);
         }

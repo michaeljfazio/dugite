@@ -32,23 +32,9 @@ mod tests;
 
 // For the wire form of `NotAllowedSupplementalDatums` (`dugite-tx-admission`).
 pub use datum::supplied_supplemental_datums;
-pub use scripts::evaluate_native_script;
-// Dijkstra-aware native script evaluator + script-hash helper used by the
-// Phase 3.5 guard-witness check in `eras::dijkstra`. Issue #475.
-#[cfg(test)]
-pub(crate) use scripts::compute_script_ref_hash;
-// Native-script evaluation over the provided-and-needed set, shared with the
-// Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
 pub(crate) use phase1::dijkstra_account_key;
-pub(crate) use phase1::is_pool_metadata_hash_too_big;
-pub(crate) use phase1::{
-    check_byron_input_witnesses, provided_witness_key_hashes, verify_bootstrap_witness_signatures,
-};
-pub(crate) use phase1::{
-    dijkstra_aggregate_plutus_script_hashes, dijkstra_sub_level_native_scripts_provided,
-    failing_native_scripts_among, native_scripts_provided, sub_tx_script_hashes_needed,
-};
-pub(crate) use scripts::collect_available_script_hashes;
+pub(crate) use phase1::{failing_native_scripts_among, native_scripts_provided};
+pub use scripts::evaluate_native_script;
 // Re-exported for use by the block-application layer (block-level ref script
 // size check in state/apply.rs — Haskell's `conwayBbodyTransition`).
 pub(crate) use scripts::script_ref_byte_size;
@@ -59,7 +45,9 @@ pub(crate) use scripts::MAX_REF_SCRIPT_SIZE_TIER_CAP;
 // Re-exported for use by the block-application layer (per-transaction 200 KiB
 // ref script size check — Haskell's `ppMaxRefScriptSizePerTxG` enforcement), and
 // by the mempool for its reference-script measure (`txMeasureRefScripts`).
-pub use scripts::calculate_ref_script_size;
+pub use scripts::{calculate_ref_script_size, total_ref_script_size};
+// What the redeemers of a transaction declare: the block limit and the mempool's measure.
+pub use scripts::total_ex_units;
 // Haskell's `sizeTxF` (`toCBORForSizeComputation` from Alonzo): the mempool measures a
 // tx's bytes with it (`txInBlockSize`).
 pub use scripts::fee_tx_size;
@@ -514,6 +502,20 @@ impl VrfKeyRegistry {
         self.registered_since
             .insert(params.operator, Held::after_registration(held, new));
         clash
+    }
+
+    /// The state after a registration that has been judged: a new pool is there at once, a
+    /// registered one gets its new parameters at the next epoch and holds their keys now.
+    pub(crate) fn apply(&mut self, params: &dugite_primitives::transaction::PoolParams) {
+        self.register(params);
+        // The two maps tell it from here on.
+        self.registered_since.remove(&params.operator);
+        let pool = PoolRegistration::from_certificate(params);
+        if self.pools.contains_key(&params.operator) {
+            self.future_pools.insert(params.operator, pool);
+        } else {
+            Arc::make_mut(&mut self.pools).insert(params.operator, pool);
+        }
     }
 }
 
@@ -2143,22 +2145,27 @@ pub enum ValidationError {
         /// The key, hex.
         key: String,
     },
-    /// Dijkstra SUBUTXO network failures (`SubWrongNetwork`,
-    /// `SubWrongNetworkWithdrawal`, `SubWrongNetworkInDirectDeposit`,
-    /// `SubWrongNetworkInTxBody`): the offending addresses, reward accounts or
-    /// body network id of one sub-transaction.
-    ///
-    /// Reference: cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:259-263`.
-    #[error("{rule} {expected:?} {items:?} (sub-tx {sub_tx})")]
-    DijkstraSubWrongNetwork {
-        /// The SUBUTXO constructor.
-        rule: &'static str,
+    /// A sub-transaction of a Dijkstra transaction fails, and the transaction with it (cardano-ledger
+    /// 12.0.1 `Dijkstra/Rules/SubLedger.hs`). `error` is the failure under the name it has at the
+    /// top level.
+    #[error("in sub-transaction {sub_tx}: {error}")]
+    InSubTransaction {
         /// The sub-transaction's id, hex.
         sub_tx: String,
-        /// The node's network.
-        expected: dugite_primitives::network::NetworkId,
-        /// Offending items, hex (or the body network id).
-        items: Vec<String>,
+        /// What fails.
+        error: Box<ValidationError>,
+    },
+    /// Dijkstra `ValueNotConservedInLegacyMode` (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs`):
+    /// the top level runs a script of PlutusV1 to V3 and does not balance without its
+    /// sub-transactions.
+    #[error("ValueNotConservedInLegacyMode: the top level alone consumes {consumed} and produces {produced} lovelace; tokens agree: {tokens_agree}")]
+    ValueNotConservedInLegacyMode {
+        /// Lovelace.
+        consumed: u128,
+        /// Lovelace.
+        produced: u128,
+        /// Whether the tokens balance.
+        tokens_agree: bool,
     },
     /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0) or `BadInputsUTxO` for an
     /// input another level of the same batch spent: `inputs` are not in the
@@ -2946,7 +2953,9 @@ impl ValidationError {
             Self::ValueNotConserved { .. }
             | Self::MultiAssetNotConserved { .. }
             | Self::WrongNetworkWithdrawal { .. } => is_dijkstra,
+            Self::InSubTransaction { error, .. } => error.runs_only_for_valid_tx(era),
             Self::WithdrawalsExceedAccountBalance { .. }
+            | Self::ValueNotConservedInLegacyMode { .. }
             | Self::UnelectedCommitteeMember { .. }
             | Self::CommitteeHasPreviouslyResigned { .. }
             | Self::WdrlNotDelegatedToDRep { .. }
@@ -3008,7 +3017,6 @@ impl ValidationError {
             Self::NoInputs
             | Self::BadInputsUTxO(..)
             | Self::DijkstraBatchBadInputs { .. }
-            | Self::DijkstraSubWrongNetwork { .. }
             | Self::WithdrawalKeyNotAnAccount { .. }
             | Self::FeeTooSmall { .. }
             | Self::OutputTooSmall { .. }
@@ -3389,27 +3397,72 @@ pub fn validate_transaction_with_context(
     slot_config: Option<&SlotConfig>,
     context: ValidationContext,
 ) -> Result<(), Vec<ValidationError>> {
-    // Dijkstra (#1523): the top level's certificate, withdrawal, vote and
-    // proposal rules run AFTER the sub-transactions (`dijkstraLedgerTransition`
-    // runs SUBLEDGERS, then ENTITIES and GOV on its result), so they read the
-    // registries the sub-transactions left, not the pre-batch ones. The pre-batch
-    // pool set and account balances stay available to the checks Haskell runs
-    // against the original state: the batch value check's `isRegPoolId` and the
-    // batch withdrawal cap. See [`conway::post_subledgers_context`].
-    let pre_batch = context;
-    let mut account_errors: Vec<ValidationError> = Vec::new();
-    let post_sub = if tx.era >= dugite_primitives::era::Era::Dijkstra
-        && tx.is_valid
-        && !tx.body.sub_transactions.is_empty()
-    {
-        conway::post_subledgers_context(&tx.body, &pre_batch, params, &mut account_errors)
+    let has_subs =
+        tx.era >= dugite_primitives::era::Era::Dijkstra && !tx.body.sub_transactions.is_empty();
+    let original = &context;
+    // The top level's certificate, withdrawal, vote and proposal rules read what the
+    // sub-transactions have left; what they read of the state before them is in `original`.
+    let (after_subs, mut failures) = if has_subs {
+        let (after, failures) =
+            dijkstra::judge_sub_transactions(tx, utxo_set, params, current_slot, original);
+        (Some(after), failures)
     } else {
-        None
+        (None, Vec::new())
     };
+    let level = Level {
+        original,
+        context: after_subs.as_ref().unwrap_or(original),
+        is_sub: false,
+        failing: !failures.is_empty(),
+    };
+    let of_the_top = validate_level(
+        tx,
+        utxo_set,
+        params,
+        current_slot,
+        tx_size,
+        slot_config,
+        level,
+    );
+    if failures.is_empty() {
+        return of_the_top;
+    }
+    failures.extend(of_the_top.err().into_iter().flatten());
+    Err(failures)
+}
+
+/// The state that one level of a transaction is judged against. Before Dijkstra a transaction is
+/// one level, and `context` is `original`.
+#[derive(Clone, Copy)]
+pub(crate) struct Level<'a> {
+    /// Before the transaction.
+    pub original: &'a ValidationContext,
+    /// When the level's turn comes: after the sub-transactions before it.
+    pub context: &'a ValidationContext,
+    /// Whether it is a sub-transaction, in the form of [`dijkstra::as_transaction`]. The rules for
+    /// the transaction as a whole are not asked of it.
+    pub is_sub: bool,
+    /// Whether a level before it has failed. What Haskell asks under `whenFailureFree` is not
+    /// asked then, and no script runs.
+    pub failing: bool,
+}
+
+pub(crate) fn validate_level(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    params: &ProtocolParameters,
+    current_slot: u64,
+    tx_size: u64,
+    slot_config: Option<&SlotConfig>,
+    level: Level<'_>,
+) -> Result<(), Vec<ValidationError>> {
+    let (pre_batch, context) = (level.original, level.context);
     let original = PreBatchState {
+        is_sub: level.is_sub,
+        failing: level.failing,
         registered_pools: registered::view(&pre_batch.registered_pools),
         reward_accounts: pre_batch.reward_accounts.as_ref(),
-        pools: pre_batch
+        pools: context
             .registered_vrf_keys
             .as_ref()
             .map(|registry| dijkstra::RegisteredPools {
@@ -3417,7 +3470,6 @@ pub fn validate_transaction_with_context(
                 future: &registry.future_pools,
             }),
     };
-    let context: &ValidationContext = post_sub.as_ref().unwrap_or(&pre_batch);
     let pools_result = validate_transaction_with_pools_impl(
         tx,
         utxo_set,
@@ -3493,6 +3545,7 @@ pub fn validate_transaction_with_context(
         };
     }
 
+    let mut account_errors: Vec<ValidationError> = Vec::new();
     // Skipped, like every rule that reads the accounts, for a caller without them.
     if let (Some(original), Some(after_subs)) =
         (&pre_batch.reward_accounts, &context.reward_accounts)
@@ -4528,8 +4581,14 @@ pub fn validate_transaction_with_pools(
 /// The registries as they stood BEFORE a Dijkstra batch's sub-transactions, for
 /// the checks Haskell runs against the original state (#1523).
 pub(crate) struct PreBatchState<'a> {
+    /// See [`Level::is_sub`].
+    pub is_sub: bool,
+    /// See [`Level::failing`].
+    pub failing: bool,
     pub registered_pools: Option<&'a dyn Contains<Hash28>>,
     pub reward_accounts: Option<&'a ImblMap<Hash32, Lovelace>>,
+    /// Not of the original state: UTXOW asks the pools the sub-transactions have left whether the
+    /// owners must sign (cardano-ledger 12.0.1 `Dijkstra/Rules/Ledger.hs:483-492`).
     pub pools: Option<dijkstra::RegisteredPools<'a>>,
 }
 
@@ -4567,6 +4626,8 @@ fn validate_transaction_with_pools_impl(
     );
 
     let mut errors = Vec::new();
+    let is_sub = pre_batch.is_some_and(|p| p.is_sub);
+    let failing = pre_batch.is_some_and(|p| p.failing);
 
     // ------------------------------------------------------------------
     // Phase-1 structural rules (Rules 1–10, 13–14)
@@ -4584,8 +4645,10 @@ fn validate_transaction_with_pools_impl(
         node_network,
         stake_key_deposits,
         pre_batch.and_then(|p| p.pools),
+        is_sub,
         &mut errors,
     );
+    dijkstra::check_legacy_balance(tx, utxo_set, params, registered_pools, &mut errors);
 
     // ------------------------------------------------------------------
     // Rules that do NOT run for an `is_valid = false` transaction.
@@ -5456,7 +5519,15 @@ fn validate_transaction_with_pools_impl(
     if let Some(accounts) = reward_accounts.filter(|_| is_dijkstra) {
         let original = pre_batch.and_then(|p| p.reward_accounts);
         let original = original.unwrap_or(accounts);
-        dijkstra::check_withdrawals(tx, utxo_set, node_network, original, accounts, &mut errors);
+        dijkstra::check_withdrawals(
+            tx,
+            (is_sub, failing),
+            utxo_set,
+            node_network,
+            original,
+            accounts,
+            &mut errors,
+        );
     } else if let (Some(net), Some(accounts)) = (node_network, reward_accounts) {
         if let Some(split) = withdrawals::withdrawals_that_do_not_drain_accounts(
             &tx.body.withdrawals,
@@ -5639,7 +5710,7 @@ fn validate_transaction_with_pools_impl(
     // Rule 11: collateral inputs, percentage, net-ADA check, total_collateral;
     // Rule 11b: redeemer index bounds. They run when there are redeemers, not when a
     // Plutus script is merely present; see `collateral::needs_collateral`.
-    if collateral::needs_collateral(tx) {
+    if collateral::needs_collateral(tx) && !is_sub {
         collateral::check_collateral(tx, utxo_set, params, &mut errors);
     }
 
@@ -5774,7 +5845,7 @@ fn validate_transaction_with_pools_impl(
         // `errors.is_empty()` gate that guards the evaluator.
         // Whether Phase-1 was clean BEFORE this check: the evaluator gate below
         // keeps its old meaning (the check used to sit inside it).
-        let phase1_clean = errors.is_empty();
+        let phase1_clean = errors.is_empty() && !failing;
         if has_redeemers {
             let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
             let executed =
@@ -5896,8 +5967,12 @@ fn validate_transaction_with_pools_impl(
     // Phase-1, e.g. `BadInputsUTxO` (`Babbage/Rules/Utxo.hs` L388-390), raises
     // only that failure. The UTXOW failure recorded outside this function is
     // handled by `validate_transaction_with_context`.
-    if errors.is_empty() && !tx.is_valid && tx.witness_set.redeemers.is_empty() {
+    if errors.is_empty() && !failing && !tx.is_valid && tx.witness_set.redeemers.is_empty() {
         errors.push(ValidationError::InvalidTxHasNothingToEvaluate);
+    }
+
+    if is_sub {
+        errors.retain(|e| !dijkstra::is_asked_of_the_batch(e));
     }
 
     debug_assert!(

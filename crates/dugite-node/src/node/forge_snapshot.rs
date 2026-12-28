@@ -58,11 +58,7 @@ pub(crate) fn pooled_tx_verdict(
     // rules cost far more. It asks only whether the outputs exist; the rules below read every
     // one of them, so no tx stays whose outputs were not decoded.
     let missing: std::collections::BTreeSet<_> = tx
-        .body
-        .inputs
-        .iter()
-        .chain(&tx.body.collateral)
-        .chain(&tx.body.reference_inputs)
+        .all_inputs()
         .filter(|input| !utxo_view.contains(input))
         .collect();
     if !missing.is_empty() {
@@ -654,9 +650,6 @@ fn select(
     // view was taken. So every input, reference input and collateral input of a candidate must
     // resolve against the ledger's UTxO or an output of an earlier accepted tx, and not be spent
     // by one; a tx that fails this is left out, and with it everything that spends its outputs.
-    //
-    // Stricter than the ledger only where it leaves a tx out: the outputs of a Dijkstra
-    // sub-transaction are not tracked, so a tx spending one is not selected (it stays in the pool).
     let mut block = UtxoDelta::default();
     let mut dropped = 0usize;
     let accept = |tx: &Transaction| {
@@ -1914,6 +1907,50 @@ pub(super) mod tests {
                     "protocol version {major}, ttl {ttl} at slot {slot}"
                 );
             }
+        }
+    }
+
+    /// The interval of a sub-transaction bounds the transaction too (`Rules/SubUtxo.hs`,
+    /// `validateOutsideValidityIntervalUTxO`): the sweep after a block, the pass after a rollback
+    /// and the choice of a block's transactions all leave it out from the slot it ends at.
+    #[test]
+    fn a_pooled_tx_expires_with_its_sub_transaction() {
+        let mut ls = ledger();
+        ls.era = Era::Dijkstra;
+        let params = &mut ls.epochs.protocol_params;
+        params.protocol_version_major = 12;
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        params.dijkstra = Some(genesis.pparams);
+        let slot = mempool_slot(&ls.tip.point).0;
+        for (ends, stays) in [(slot + 1, true), (slot, false)] {
+            let mut t = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+            t.era = Era::Dijkstra;
+            let mut sub = SubTransaction {
+                tx_id: Hash32::from_bytes([0xE0; 32]),
+                inputs: vec![outpoint(0xA2, 0)],
+                outputs: vec![output(10_000_000)],
+                ttl: Some(SlotNo(ends)),
+                ..Default::default()
+            };
+            let witness = byron_fixture::witness(&sub.tx_id);
+            sub.witness_set.vkey_witnesses = vec![witness];
+            t.body.sub_transactions = vec![sub];
+            let left = |pool: &dugite_mempool::Mempool| (pool.len() == 1, ends);
+
+            let swept = pool(vec![t.clone()]);
+            sweep_pool_after_block(&swept, &ls, slot, &slot_config(), false);
+            assert_eq!(left(&swept), (stays, ends));
+
+            let rolled_back = Arc::new(pool(vec![t.clone()]));
+            rollback_pass(&rolled_back, &ls, slot);
+            assert_eq!(left(&rolled_back), (stays, ends));
+
+            let forged = pool(vec![t]);
+            let of_block =
+                forged.get_txs_for_block_with_ex_units_at(9, 90_000, 9, 9, Some(SlotNo(slot)));
+            assert_eq!(of_block.len() == 1, stays);
+            forged.evict_expired(SlotNo(slot));
+            assert_eq!(left(&forged), (stays, ends));
         }
     }
 

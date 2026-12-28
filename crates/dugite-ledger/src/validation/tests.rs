@@ -20608,18 +20608,11 @@ mod tests {
             }
         }
 
-        /// A sub-tx's PLUTUS scripts are NOT counted as provided at the top
-        /// level. Haskell counts them, then requires a redeemer for each needed
-        /// one and runs it (`hasExactSetOfRedeemers`,
-        /// `Dijkstra/Rules/Utxow.hs:275`; `Alonzo/Rules/Utxow.hs:247-252`).
-        /// Dugite's Plutus pipeline (script versions, redeemer purposes, the
-        /// has-Plutus gate) reads top-level scripts only. Counting the
-        /// sub-tx's script would accept a Plutus-locked input with no redeemer
-        /// and no execution. This is a false rejection,
-        /// MissingScriptWitness, never a false accept. Both the witness-set
-        /// source and the reference-input source are covered.
+        /// A sub-transaction's Plutus script counts as provided at the top level, which then
+        /// needs a redeemer to run it (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxow.hs:241-338`):
+        /// with none, that is the failure, and not a missing script.
         #[test]
-        fn dijkstra_sub_transaction_plutus_script_is_not_top_level_provided() {
+        fn dijkstra_sub_transaction_plutus_script_wants_a_redeemer() {
             let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
             let hp = compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()));
             for via_reference in [false, true] {
@@ -20644,11 +20637,8 @@ mod tests {
                 tx.body.sub_transactions.push(sub);
                 let errors = validate(&tx, &utxo);
                 assert!(
-                    errors.iter().any(|e| matches!(
-                        e,
-                        ValidationError::MissingScriptWitness(h) if *h == hp.to_hex()
-                    )),
-                    "via_reference={via_reference}: must not be accepted: {errors:?}"
+                    matches!(errors[..], [ValidationError::MissingSpendRedeemer { .. }]),
+                    "via_reference={via_reference}: {errors:?}"
                 );
             }
         }

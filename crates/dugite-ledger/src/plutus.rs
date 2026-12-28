@@ -274,28 +274,16 @@ pub fn resolve_phase2_utxo_pairs(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut utxo_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-
-    let all_inputs = tx.body.inputs.iter().chain(tx.body.reference_inputs.iter());
-    for input in all_inputs {
-        if let Some(output) = utxo_set.lookup(input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => dugite_serialization::encode_transaction_output(&output),
-            };
-            utxo_pairs.push((encode_input_cbor(input), output_cbor));
-        }
-    }
-    for col_input in &tx.body.collateral {
-        if let Some(output) = utxo_set.lookup(col_input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => dugite_serialization::encode_transaction_output(&output),
-            };
-            utxo_pairs.push((encode_input_cbor(col_input), output_cbor));
-        }
-    }
-    utxo_pairs
+    // Those of the sub-transactions too: a script on one of their inputs may run at the top level.
+    let resolve = |input| {
+        let output = utxo_set.lookup(input)?;
+        let output_cbor = match &output.raw_cbor {
+            Some(cbor) => cbor.clone(),
+            None => dugite_serialization::encode_transaction_output(&output),
+        };
+        Some((encode_input_cbor(input), output_cbor))
+    };
+    tx.all_inputs().filter_map(resolve).collect()
 }
 
 /// Capture a [`Phase2WorkItem`] for a transaction during the sequential per-tx
@@ -321,9 +309,7 @@ pub fn capture_phase2_work_item(
     // #733 correction 4: record whether every input resolved. A shortfall
     // means a UTxO gap (best-effort partial replay) — collection errors
     // from such items must stay warn-only at apply.
-    let attempted =
-        tx.body.inputs.len() + tx.body.reference_inputs.len() + tx.body.collateral.len();
-    let utxo_complete = utxo_pairs.len() == attempted;
+    let utxo_complete = utxo_pairs.len() == tx.all_inputs().count();
     Phase2WorkItem {
         tx_idx,
         is_valid: tx.is_valid,
@@ -885,39 +871,7 @@ pub fn evaluate_plutus_scripts(
         }
     };
 
-    // Build resolved UTxO pairs (input CBOR, output CBOR)
-    let mut utxo_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-
-    // Collect all inputs that need resolution: regular inputs + reference inputs
-    let all_inputs = tx.body.inputs.iter().chain(tx.body.reference_inputs.iter());
-
-    for input in all_inputs {
-        if let Some(output) = utxo_set.lookup(input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => {
-                    // raw_cbor is None when the UTxO was round-tripped through
-                    // the LSM store (serde(skip) on raw_cbor). Re-encode the
-                    // output from its parsed fields.
-                    dugite_serialization::encode_transaction_output(&output)
-                }
-            };
-            let input_cbor = encode_input_cbor(input);
-            utxo_pairs.push((input_cbor, output_cbor));
-        }
-    }
-
-    // Also resolve collateral inputs
-    for col_input in &tx.body.collateral {
-        if let Some(output) = utxo_set.lookup(col_input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => dugite_serialization::encode_transaction_output(&output),
-            };
-            let input_cbor = encode_input_cbor(col_input);
-            utxo_pairs.push((input_cbor, output_cbor));
-        }
-    }
+    let utxo_pairs = resolve_phase2_utxo_pairs(tx, utxo_set);
 
     debug!(
         tx_hash = %tx.hash.to_hex(),
@@ -988,27 +942,7 @@ pub fn evaluate_plutus_scripts_with_reports(
         }
     };
 
-    let mut utxo_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let all_inputs = tx.body.inputs.iter().chain(tx.body.reference_inputs.iter());
-    for input in all_inputs {
-        if let Some(output) = utxo_set.lookup(input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => dugite_serialization::encode_transaction_output(&output),
-            };
-            utxo_pairs.push((encode_input_cbor(input), output_cbor));
-        }
-    }
-    for col_input in &tx.body.collateral {
-        if let Some(output) = utxo_set.lookup(col_input) {
-            let output_cbor = match &output.raw_cbor {
-                Some(cbor) => cbor.clone(),
-                None => dugite_serialization::encode_transaction_output(&output),
-            };
-            utxo_pairs.push((encode_input_cbor(col_input), output_cbor));
-        }
-    }
-
+    let utxo_pairs = resolve_phase2_utxo_pairs(tx, utxo_set);
     let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
         network_start_unix_seconds: slot_config.zero_time / 1_000,
         slot_zero_offset: slot_config.zero_slot,

@@ -170,6 +170,14 @@ pub enum ContextError {
     RequiredTopLevelGuardsNotSupported,
     /// `GuardScriptHashesNotSupported`: nor a guard that is a script.
     GuardScriptHashesNotSupported,
+    /// `UnsupportedScriptInSubTx`: a script of PlutusV1 to V3 in a sub-transaction (cardano-ledger
+    /// 12.0.1 `Dijkstra/TxInfo.hs:530-541`, `transFailUnsupportedScriptInSubTx`).
+    UnsupportedScriptInSubTx {
+        /// 1 to 3.
+        language: u8,
+        /// The sub-transaction's id, hex.
+        tx_id: String,
+    },
     /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
     /// ends past the era's safe-zone horizon.
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
@@ -218,6 +226,11 @@ impl std::fmt::Display for ContextError {
                 f,
                 "V1/V2/V3 ScriptContext: tx body carries required top-level guards, which a \
                  TxInfo of these versions cannot represent (RequiredTopLevelGuardsNotSupported)"
+            ),
+            ContextError::UnsupportedScriptInSubTx { language, tx_id } => write!(
+                f,
+                "sub-transaction {tx_id} needs a script of PlutusV{language}, which can run at the \
+                 top level only (UnsupportedScriptInSubTx)"
             ),
             ContextError::GuardScriptHashesNotSupported => write!(
                 f,

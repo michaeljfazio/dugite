@@ -41,23 +41,48 @@ fn v4_output(tx: &mut Transaction) -> dugite_primitives::transaction::Transactio
     output
 }
 
-const UNJUDGED: [(&str, Change); 5] = [
-    ("sub-transactions", |tx| {
-        tx.body.sub_transactions = vec![SubTransaction::default()];
+fn v4_data() -> AuxiliaryData {
+    AuxiliaryData {
+        metadata: Default::default(),
+        native_scripts: vec![],
+        plutus_v1_scripts: vec![],
+        plutus_v2_scripts: vec![],
+        plutus_v3_scripts: vec![],
+        plutus_v4_scripts: vec![vec![1]],
+        raw_cbor: None,
+    }
+}
+
+fn with_sub(tx: &mut Transaction, sub: SubTransaction) {
+    // Behind one that has nothing of the kind.
+    tx.body.sub_transactions = vec![SubTransaction::default(), sub];
+}
+
+const UNJUDGED: [(&str, Change); 7] = [
+    ("a PlutusV4 script", |tx| {
+        let mut sub = SubTransaction::default();
+        sub.witness_set.plutus_v4_scripts = vec![vec![1]];
+        with_sub(tx, sub);
+    }),
+    ("a PlutusV4 script", |tx| {
+        let sub = SubTransaction {
+            auxiliary_data: Some(v4_data()),
+            ..Default::default()
+        };
+        with_sub(tx, sub);
+    }),
+    ("a PlutusV4 script", |tx| {
+        let sub = SubTransaction {
+            outputs: vec![v4_output(tx)],
+            ..Default::default()
+        };
+        with_sub(tx, sub);
     }),
     ("a PlutusV4 script", |tx| {
         tx.witness_set.plutus_v4_scripts = vec![vec![1]];
     }),
     ("a PlutusV4 script", |tx| {
-        tx.auxiliary_data = Some(AuxiliaryData {
-            metadata: Default::default(),
-            native_scripts: vec![],
-            plutus_v1_scripts: vec![],
-            plutus_v2_scripts: vec![],
-            plutus_v3_scripts: vec![],
-            plutus_v4_scripts: vec![vec![1]],
-            raw_cbor: None,
-        });
+        tx.auxiliary_data = Some(v4_data());
     }),
     ("a PlutusV4 script", |tx| {
         let output = v4_output(tx);
@@ -111,6 +136,7 @@ fn what_has_a_rule_is_not_held_back() {
     tx.body.guards = vec![key.clone()];
     tx.witness_set.native_scripts = vec![NativeScript::RequireGuard(key)];
     tx.witness_set.plutus_v3_scripts = vec![vec![1]];
+    tx.body.sub_transactions = vec![SubTransaction::default()];
     assert_eq!(unjudged_form(&tx), None);
     // No other era has these forms, whatever the fields say.
     for (_, change) in UNJUDGED {

@@ -429,9 +429,7 @@ pub(crate) fn script_hashes_needed(tx: &Transaction, utxo_set: &dyn UtxoLookup) 
 ///
 /// so the reference scripts on spending AND reference inputs are provided
 /// exactly like witness scripts. A Dijkstra top-level transaction also takes
-/// the native reference scripts on its sub-transactions' inputs. See
-/// [`sub_tx_native_scripts_provided`] for what is deliberately left out
-/// (#1286, #1289).
+/// the native scripts of its sub-transactions, [`sub_tx_native_scripts_provided`].
 ///
 /// Hashes are taken over each script's ORIGINAL bytes where they were
 /// decoded: the witness set's raw CBOR, and for a reference script the memo
@@ -493,15 +491,6 @@ pub(crate) fn native_scripts_provided(
 /// carries (#1275); a witness script over the original span of the
 /// sub-transaction's raw witness-set CBOR (#1289). Empty before Dijkstra, even
 /// when a hand-built transaction carries sub-transactions.
-///
-/// Haskell's `getDijkstraScriptsProvided`
-/// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`) provides
-/// more than this. The rest is left out on purpose, failing closed:
-///
-/// - Sub-transaction PLUTUS scripts, for a TOP-level need. The top-level Plutus pipeline
-///   (script versions, redeemer purposes, the has-Plutus gate) reads only
-///   top-level scripts. Counting them would accept a Plutus-locked input with
-///   no redeemer and no execution.
 ///
 /// A witness script must be hashed over its ORIGINAL bytes because Haskell's
 /// `hashScript` is `hashWith (\x -> scriptPrefixTag x <> originalBytes x)`
@@ -606,27 +595,7 @@ pub(crate) fn sub_tx_script_hashes_needed(
     sub: &dugite_primitives::transaction::SubTransaction,
     utxo_set: &dyn UtxoLookup,
 ) -> HashSet<Hash28> {
-    let envelope = Transaction {
-        hash: sub.tx_id,
-        era: Era::Dijkstra,
-        body: dugite_primitives::transaction::TransactionBody {
-            inputs: sub.inputs.clone(),
-            withdrawals: sub.withdrawals.clone(),
-            certificates: sub.certificates.clone(),
-            mint: sub.mint.clone(),
-            voting_procedures: sub.voting_procedures.clone(),
-            proposal_procedures: sub.proposal_procedures.clone(),
-            guards: sub.guards.clone(),
-            ..Default::default()
-        },
-        witness_set: Default::default(),
-        is_valid: true,
-        auxiliary_data: None,
-        raw_cbor: None,
-        raw_body_cbor: None,
-        raw_witness_cbor: None,
-    };
-    script_hashes_needed(&envelope, utxo_set)
+    script_hashes_needed(&super::dijkstra::as_transaction(sub, true), utxo_set)
 }
 
 /// Every script hash needed by any of a Dijkstra transaction's
@@ -694,77 +663,6 @@ pub(crate) fn sub_txs_reference_script_hashes(
         for input in sub.reference_inputs.iter().chain(sub.inputs.iter()) {
             if let Some(utxo) = utxo_set.lookup(input) {
                 if let Some(script_ref) = &utxo.script_ref {
-                    hashes.insert(super::scripts::compute_script_ref_hash(script_ref));
-                }
-            }
-        }
-    }
-    hashes
-}
-
-/// The native scripts a Dijkstra SUB-transaction's own UTXOW evaluates from.
-///
-/// `mkDijkstraStAnnSubTx` is handed the TOP-level `scriptsProvided`
-/// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra.hs:123, 130, 174, 194`,
-/// cardano-ledger a88b60bd), which `getDijkstraScriptsProvided`
-/// (`Dijkstra/UTxO.hs:150-169`) aggregates over the parent and EVERY
-/// sub-transaction. `dijkstraSubUtxowTransition` runs
-/// `validateFailedBabbageScripts tx scriptsProvided scriptHashesNeeded` with it
-/// (`Dijkstra/Rules/SubUtxow.hs:230-234`). So a native script the PARENT (or a
-/// sibling) supplies for a sub-transaction's need is evaluated at the sub
-/// level, against the sub-transaction's own signers, interval and guards.
-///
-/// This is [`native_scripts_provided`]: the parent's witness set over its
-/// original bytes, its reference scripts, and every sub-transaction's native
-/// reference and witness scripts, the latter over their original bytes too
-/// (#1289).
-pub(crate) fn dijkstra_sub_level_native_scripts_provided(
-    tx: &Transaction,
-    utxo_set: &dyn UtxoLookup,
-) -> BTreeMap<Hash28, NativeScript> {
-    native_scripts_provided(tx, utxo_set)
-}
-
-/// The hashes of every PLUTUS script a Dijkstra transaction provides at any
-/// level: the parent's and every sub-transaction's witness Plutus scripts, and
-/// the Plutus reference scripts on the parent's and every sub-transaction's
-/// spending and reference inputs (the Plutus part of
-/// `getDijkstraScriptsProvided`, `Dijkstra/UTxO.hs:150-169`).
-pub(crate) fn dijkstra_aggregate_plutus_script_hashes(
-    tx: &Transaction,
-    utxo_set: &dyn UtxoLookup,
-) -> HashSet<Hash28> {
-    let mut hashes = HashSet::new();
-    let mut add_wits = |ws: &dugite_primitives::transaction::TransactionWitnessSet| {
-        for s in &ws.plutus_v1_scripts {
-            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
-        }
-        for s in &ws.plutus_v2_scripts {
-            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(2, s));
-        }
-        for s in &ws.plutus_v3_scripts {
-            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
-        }
-    };
-    add_wits(&tx.witness_set);
-    for sub in &tx.body.sub_transactions {
-        add_wits(&sub.witness_set);
-    }
-    let inputs = tx
-        .body
-        .inputs
-        .iter()
-        .chain(tx.body.reference_inputs.iter())
-        .chain(
-            tx.body
-                .sub_transactions
-                .iter()
-                .flat_map(|s| s.inputs.iter().chain(s.reference_inputs.iter())),
-        );
-    for input in inputs {
-        if let Some(utxo) = utxo_set.lookup(input) {
-            if let Some(script_ref) = &utxo.script_ref {
-                if !matches!(script_ref, ScriptRef::NativeScript { .. }) {
                     hashes.insert(super::scripts::compute_script_ref_hash(script_ref));
                 }
             }
@@ -935,9 +833,13 @@ pub(super) struct DijkstraBatchBalance {
 /// Every level's inputs are resolved in the original UTxO exactly as
 /// `txInsFilter` does: an input that is not there contributes nothing, and an
 /// input two levels spend counts at each. Such a batch is refused anyway
-/// (`dijkstra_batch_input_checks`), but the balance never depends on that.
+/// (`dijkstra::batch`), but the balance never depends on that.
+///
+/// `subs` are the sub-transactions that count: all of them, or none for the balance that a
+/// transaction in legacy mode must have on its own.
 pub(super) fn dijkstra_batch_balance(
-    tx: &Transaction,
+    body: &dugite_primitives::transaction::TransactionBody,
+    subs: &[dugite_primitives::transaction::SubTransaction],
     utxo_set: &dyn UtxoLookup,
     params: &ProtocolParameters,
     registered_pools: Option<&dyn super::Contains<Hash28>>,
@@ -956,7 +858,6 @@ pub(super) fn dijkstra_batch_balance(
         proposals: usize,
     }
 
-    let body = &tx.body;
     let mut levels = vec![Level {
         inputs: &body.inputs,
         outputs: &body.outputs,
@@ -967,7 +868,7 @@ pub(super) fn dijkstra_batch_balance(
         direct_deposits: &body.direct_deposits,
         proposals: body.proposal_procedures.len(),
     }];
-    for sub in &body.sub_transactions {
+    for sub in subs {
         levels.push(Level {
             inputs: &sub.inputs,
             outputs: &sub.outputs,
@@ -1043,8 +944,7 @@ pub(super) fn dijkstra_batch_balance(
     }
 
     // `batchTxCerts`: every sub-transaction's certificates, then the top level's.
-    let batch_certs: Vec<Certificate> = body
-        .sub_transactions
+    let batch_certs: Vec<Certificate> = subs
         .iter()
         .flat_map(|s| s.certificates.iter().cloned())
         .chain(body.certificates.iter().cloned())
@@ -1057,164 +957,6 @@ pub(super) fn dijkstra_batch_balance(
         consumed,
         produced,
         assets,
-    }
-}
-
-/// The batch's input tests that Haskell runs before the top-level value check
-/// (#1507): each sub-transaction's in SUBUTXO, then the top level's
-/// double-spend test in UTXO. cardano-ledger a88b60bdcf32:
-///
-/// ```haskell
-/// -- Rules/SubUtxo.hs:250-253, per sub-transaction, in order
-/// runTest $ Shelley.validateBadInputsUTxO originalUtxo (inputs `Set.union` refInputs)
-/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxoState) inputs
-/// -- Rules/Utxo.hs:395-396, the top level after SUBLEDGERS
-/// {- SpendInputsOf txTop ⊆ dom(utxo_s) — prevents double-spend with subtxs -}
-/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxos) inputs
-/// ```
-///
-/// `utxoState` is the SUBLEDGERS accumulator: the original UTxO minus what
-/// earlier sub-transactions spent, plus their outputs. The Dijkstra apply path
-/// runs the same tests; Phase 1 runs them too so that mempool admission, which
-/// is Phase 1 only, refuses such a batch. The top level's own "in the original
-/// UTxO" test (`Utxo.hs:393`) is Rule 2's `InputNotFound`.
-pub(super) fn dijkstra_batch_input_checks(
-    tx: &Transaction,
-    utxo_set: &dyn UtxoLookup,
-    node_network: Option<dugite_primitives::network::NetworkId>,
-    errors: &mut Vec<ValidationError>,
-) {
-    use dugite_primitives::transaction::TransactionInput;
-    use std::collections::BTreeSet;
-
-    let mut spent: HashSet<TransactionInput> = HashSet::new();
-    let mut created: HashSet<TransactionInput> = HashSet::new();
-    for sub in &tx.body.sub_transactions {
-        let not_original: BTreeSet<&TransactionInput> = sub
-            .inputs
-            .iter()
-            .chain(sub.reference_inputs.iter())
-            .filter(|input| utxo_set.lookup(input).is_none())
-            .collect();
-        let not_current: BTreeSet<&TransactionInput> = sub
-            .inputs
-            .iter()
-            .filter(|input| {
-                if created.contains(*input) {
-                    false
-                } else {
-                    spent.contains(*input) || utxo_set.lookup(input).is_none()
-                }
-            })
-            .collect();
-        for (set, against) in [
-            (&not_original, "the original UTxO"),
-            (&not_current, "the UTxO after earlier sub-transactions"),
-        ] {
-            if !set.is_empty() {
-                errors.push(ValidationError::DijkstraBatchBadInputs {
-                    rule: "SubBadInputsUTxO",
-                    inputs: set.iter().map(|i| i.to_string()).collect(),
-                    against,
-                });
-            }
-        }
-        if let Some(net) = node_network {
-            sub_tx_network_checks(sub, net, errors);
-        }
-        // SUBUTXO changes the accumulator only for an `is_valid = true`
-        // transaction (`Rules/SubUtxo.hs:266-279`: `if isValid then ...
-        // updateUTxOStateNoFees ... else pure utxoState`). Under `false` no
-        // level spends anything, so no level can double-spend.
-        if !tx.is_valid {
-            continue;
-        }
-        for input in &sub.inputs {
-            created.remove(input);
-            spent.insert(input.clone());
-        }
-        for index in 0..sub.outputs.len() {
-            created.insert(TransactionInput {
-                transaction_id: sub.tx_id,
-                index: index as u32,
-            });
-        }
-    }
-    let double_spent: BTreeSet<&TransactionInput> = tx
-        .body
-        .inputs
-        .iter()
-        .filter(|input| spent.contains(*input))
-        .collect();
-    if !double_spent.is_empty() {
-        errors.push(ValidationError::DijkstraBatchBadInputs {
-            rule: "BadInputsUTxO",
-            inputs: double_spent.iter().map(|i| i.to_string()).collect(),
-            against: "the UTxO after the sub-transactions",
-        });
-    }
-}
-
-/// A sub-transaction's network tests in SUBUTXO, in Haskell's order.
-/// cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:259-263`:
-///
-/// ```haskell
-/// netId <- liftSTS $ asks networkId
-/// runTestOnSignal $ Shelley.validateWrongNetwork netId allOutputs
-/// runTestOnSignal $ Shelley.validateWrongNetworkWithdrawal netId txBody
-/// runTestOnSignal $ validateWrongNetworkInDirectDeposit netId txBody
-/// runTestOnSignal $ Alonzo.validateWrongNetworkInTxBody netId txBody
-/// ```
-///
-/// The withdrawal test is what keeps two reward addresses of one credential
-/// (`f0‖h` and `f1‖h`) out of a batch: `validateBatchWithdrawals` keys by
-/// address. Each failure carries the offending set, as Haskell's do.
-fn sub_tx_network_checks(
-    sub: &dugite_primitives::transaction::SubTransaction,
-    net: dugite_primitives::network::NetworkId,
-    errors: &mut Vec<ValidationError>,
-) {
-    use dugite_primitives::network::NetworkId;
-    let expected_id: u8 = if net == NetworkId::Mainnet { 1 } else { 0 };
-    // The whole low nibble is the network; only 0 and 1 are networks.
-    let wrong_header = |bytes: &[u8]| bytes.first().is_some_and(|h| h & 0x0F != expected_id);
-    let wrong_outputs: Vec<String> = sub
-        .outputs
-        .iter()
-        .filter(|o| o.address.ledger_network().is_some_and(|n| n != net))
-        .map(|o| to_hex_bytes(&o.address.to_bytes()))
-        .collect();
-    let wrong_withdrawals: Vec<String> = sub
-        .withdrawals
-        .keys()
-        .filter(|a| wrong_header(a))
-        .map(|a| to_hex_bytes(a))
-        .collect();
-    let wrong_deposits: Vec<String> = sub
-        .direct_deposits
-        .keys()
-        .filter(|a| wrong_header(a))
-        .map(|a| to_hex_bytes(a))
-        .collect();
-    let wrong_body: Vec<String> = sub
-        .network_id
-        .filter(|id| *id != expected_id)
-        .map(|id| vec![id.to_string()])
-        .unwrap_or_default();
-    for (rule, items) in [
-        ("SubWrongNetwork", wrong_outputs),
-        ("SubWrongNetworkWithdrawal", wrong_withdrawals),
-        ("SubWrongNetworkInDirectDeposit", wrong_deposits),
-        ("SubWrongNetworkInTxBody", wrong_body),
-    ] {
-        if !items.is_empty() {
-            errors.push(ValidationError::DijkstraSubWrongNetwork {
-                rule,
-                sub_tx: sub.tx_id.to_hex(),
-                expected: net,
-                items,
-            });
-        }
     }
 }
 
@@ -1763,6 +1505,7 @@ pub(super) fn run_phase1_rules(
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
     pools: Option<super::dijkstra::RegisteredPools<'_>>,
+    is_sub: bool,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -2333,19 +2076,19 @@ pub(super) fn run_phase1_rules(
     // whole batch's, as `ValueNotConservedUTxO` carries them (`Utxo.hs:333-338`):
     // `outputs` is produced minus the fee, so `outputs + fee` is produced.
     //
-    // Before it, in Haskell's order: the sub-transactions' input tests
-    // (SUBLEDGERS) and the top level's double-spend test.
+    // Before it, in Haskell's order: the sub-transactions (SUBLEDGERS) and the top level's
+    // double-spend test, both in `dijkstra::batch`.
     //
     // A phase-2-invalid Dijkstra transaction only pays its collateral, and nothing asks whether
     // the rest of it balances (cardano-ledger 12.0.1 `Rules/Utxo.hs:386-401`; Conway checks both).
     if tx.era >= Era::Dijkstra {
-        dijkstra_batch_input_checks(tx, utxo_set, node_network, errors);
         super::dijkstra::check_withdrawal_addresses(tx, errors);
     }
     let dijkstra_balance =
         if tx.era >= Era::Dijkstra && tx.is_valid && inputs_resolved(errors, spend_input_missing) {
             Some(dijkstra_batch_balance(
-                tx,
+                body,
+                &body.sub_transactions,
                 utxo_set,
                 params,
                 registered_pools,
@@ -3056,11 +2799,7 @@ pub(super) fn run_phase1_rules(
     // (cardano-ledger 12.0.1 `Dijkstra/Rules/Ledger.hs:350-360, 429-430`).
     if super::dijkstra::treasury_and_ref_scripts_are_checked(tx, params) {
         let maximum = super::dijkstra::max_ref_script_size_per_tx(params);
-        let total_ref_script_size = super::scripts::calculate_ref_script_size(
-            &body.inputs,
-            &body.reference_inputs,
-            utxo_set,
-        );
+        let total_ref_script_size = super::scripts::total_ref_script_size(tx, utxo_set);
         if total_ref_script_size > maximum {
             errors.push(ValidationError::RefScriptsSizeTooBig {
                 maximum,
@@ -3313,19 +3052,11 @@ pub(super) fn run_phase1_rules(
         // script satisfies any level's need. The top-level needs are checked
         // per purpose above; this adds every hash only a sub-transaction needs.
         //
-        // Provided here is everything Haskell's `refScripts ∪ witnessScripts`
-        // holds, with a sub-transaction's witness NATIVE script hashed over its
-        // original bytes (#1289). A sub-transaction's PLUTUS script satisfies the
-        // need here as in Haskell; `apply_sub_transactions` then refuses the
-        // sub-transaction, because dugite does not run sub-transaction Plutus.
         if tx.era >= Era::Dijkstra && !body.sub_transactions.is_empty() {
             let top_needed = script_hashes_needed(tx, utxo_set);
-            let mut provided = available_script_hashes.clone();
-            provided.extend(sub_txs_reference_script_hashes(tx, utxo_set));
-            provided.extend(sub_txs_witness_script_hashes(tx));
             let mut missing: Vec<Hash28> = sub_txs_script_hashes_needed(tx, utxo_set)
                 .into_iter()
-                .filter(|h| !top_needed.contains(h) && !provided.contains(h))
+                .filter(|h| !top_needed.contains(h) && !available_script_hashes.contains(h))
                 .collect();
             // Ascending: the order of Haskell's `Set ScriptHash`.
             missing.sort();
@@ -3349,7 +3080,9 @@ pub(super) fn run_phase1_rules(
     //   - notAllowedSupplementalDatums:   witness datums not needed by any
     //     input or output → ExtraDatumWitness
     // ------------------------------------------------------------------
-    if errors.is_empty() {
+    //
+    // A sub-transaction always has failures here that are not its own (the fee it has none of).
+    if errors.is_empty() || is_sub {
         let script_versions = super::collateral::plutus_script_version_map(tx, utxo_set);
         super::datum::check_datum_witnesses(tx, utxo_set, &script_versions, errors);
     }

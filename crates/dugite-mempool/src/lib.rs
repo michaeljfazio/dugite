@@ -56,56 +56,14 @@ impl MempoolClock for MonotonicClock {
     }
 }
 
-/// The outputs `tx` creates: its regular ones, or for a phase-2-invalid tx only its collateral
-/// return, at index `|outputs|` (`collOuts`, `mkCollateralTxIn`).
-fn created_outputs(
-    tx: &Transaction,
-    id: TransactionHash,
-) -> impl Iterator<Item = (TransactionInput, &TransactionOutput)> {
-    let regular = if tx.is_valid {
-        &tx.body.outputs[..]
-    } else {
-        &[]
-    };
-    let returned = tx.body.collateral_return.iter().filter(|_| !tx.is_valid);
-    let indexed = (0..).zip(regular);
-    indexed
-        .chain((tx.body.outputs.len() as u32..).zip(returned))
-        .map(move |(index, output)| {
-            let transaction_id = id;
-            (
-                TransactionInput {
-                    transaction_id,
-                    index,
-                },
-                output,
-            )
-        })
-}
-
-/// Every input a tx needs to exist in the UTxO: its spending, collateral and
-/// reference inputs. From Babbage on the ledger requires all three to resolve
-/// (cardano-ledger `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs`
-/// L364 `allInputs = txBody ^. allInputsTxBodyF` and L388-390
-/// `(spendInputs txb ∪ collInputs txb ∪ refInputs txb) ⊆ dom utxo`; Conway
-/// runs the same check, `Conway/Rules/Utxo.hs` L253). So a tx depends on a
-/// pooled parent through any of them, and is invalid without that parent.
-fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
-    tx.body
-        .inputs
-        .iter()
-        .chain(&tx.body.collateral)
-        .chain(&tx.body.reference_inputs)
-}
-
-/// The inputs that are gone once `tx` is applied: its spending inputs, or for a phase-2-invalid
-/// tx only its collateral.
-fn spent_inputs(tx: &Transaction) -> &[TransactionInput] {
-    if tx.is_valid {
-        &tx.body.inputs
-    } else {
-        &tx.body.collateral
-    }
+/// The ids under which `tx` creates outputs: its own and those of its sub-transactions, or its own
+/// alone when it is phase-2-invalid. Another pooled tx may carry the same sub-transaction and
+/// create its outputs. The edges of the dependency graph and the outputs in the virtual UTxO are
+/// keyed by these ids.
+fn output_ids(tx: &Transaction) -> impl Iterator<Item = TransactionHash> + '_ {
+    tx.levels()
+        .map(|level| level.tx_id)
+        .filter(|id| tx.is_valid || *id == tx.hash)
 }
 
 type DependentsMap = PoolHashMap<TransactionHash, PoolSet<TransactionHash>>;
@@ -122,7 +80,7 @@ fn unlink_edge(dep_map: &mut DependentsMap, parent: &TransactionHash, child: &Tr
 
 /// Drop every edge from a parent of `tx` (through any input kind) to `tx`.
 fn unlink_from_parents(dep_map: &mut DependentsMap, tx_hash: &TransactionHash, tx: &Transaction) {
-    for input in all_inputs(tx) {
+    for input in tx.all_inputs() {
         unlink_edge(dep_map, &input.transaction_id, tx_hash);
     }
 }
@@ -430,7 +388,7 @@ pub struct Mempool {
     /// Fee-density sorted index: iterates highest fee density first
     fee_index: RwLock<PoolBTree<FeeDensityKey>>,
     /// Input-conflict index: maps each claimed TransactionInput to the hash of
-    /// the mempool tx that spends it ([`spent_inputs`]).  Allows O(1) conflict
+    /// the mempool tx that spends it ([`Transaction::spent_inputs`]).  Allows O(1) conflict
     /// detection at admission without scanning every existing tx's input set.
     claimed_inputs: PoolMap<TransactionInput, TransactionHash>,
     /// Virtual UTxO set: tracks unspent outputs of pending (unconfirmed) mempool
@@ -449,7 +407,7 @@ pub struct Mempool {
     /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
     /// When tx B needs an output of tx A (which is still unconfirmed) as a
-    /// spending, collateral or reference input ([`all_inputs`]), B is a
+    /// spending, collateral or reference input ([`Transaction::all_inputs`]), B is a
     /// "child" of A in this graph.  If A is evicted or expires, all its
     /// descendants are cascade-removed as well so that no tx can reference a
     /// no-longer-available virtual UTxO output.
@@ -633,16 +591,10 @@ pub enum MempoolAddResult {
     AlreadyExists,
 }
 
-/// Sum the execution units (memory + steps) declared by all redeemers in a transaction.
-/// Returns `(0, 0)` for transactions with no Plutus scripts.
-fn tx_ex_units(tx: &Transaction) -> (u64, u64) {
-    let mut mem: u64 = 0;
-    let mut steps: u64 = 0;
-    for r in &tx.witness_set.redeemers {
-        mem = mem.saturating_add(r.ex_units.mem);
-        steps = steps.saturating_add(r.ex_units.steps);
-    }
-    (mem, steps)
+/// The first slot `tx` is not valid in: the earliest end of an interval, over all its levels.
+fn expires_at(tx: &Transaction) -> Option<SlotNo> {
+    let subs = tx.body.sub_transactions.iter();
+    subs.map(|sub| sub.ttl).chain([tx.body.ttl]).flatten().min()
 }
 
 impl Mempool {
@@ -1465,9 +1417,9 @@ impl Mempool {
         // that state too, so this finds only a spender that got in after the
         // judgement.
         //
-        // Only what a tx SPENDS ([`spent_inputs`]) is claimed: any number of
+        // Only what a tx SPENDS ([`Transaction::spent_inputs`]) is claimed: any number of
         // pooled txs may name the same reference input or collateral.
-        for input in all_inputs(&tx) {
+        for input in tx.all_inputs() {
             if let Some(entry) = self.claimed_inputs.get(input) {
                 let claimed_by = *entry;
                 trace!(
@@ -1558,7 +1510,7 @@ impl Mempool {
         // Populate claimed-inputs index before inserting the entry so that any
         // concurrent admission attempt (from under the all_fifo lock) sees the
         // inputs as claimed immediately.
-        for input in spent_inputs(&tx) {
+        for input in tx.spent_inputs() {
             self.claimed_inputs.insert(input.clone(), tx_hash);
         }
 
@@ -1593,7 +1545,7 @@ impl Mempool {
         // virtual_utxo, the parent tx hash is `input.transaction_id`.
         {
             let mut dep_map = self.dependents.write();
-            for input in all_inputs(&tx) {
+            for input in tx.all_inputs() {
                 if self.virtual_utxo.contains_key(input) {
                     // This spending, collateral or reference input names an
                     // output of a pending mempool tx.  Record the dependency
@@ -1613,7 +1565,7 @@ impl Mempool {
         // Publish this tx's outputs into the virtual UTxO set so that
         // subsequent (chained) transactions can reference them during
         // Phase-1 validation.
-        for (outpoint, output) in created_outputs(&tx, tx_hash) {
+        for (outpoint, output) in tx.created_outputs() {
             self.virtual_utxo.insert(outpoint, output.clone());
         }
 
@@ -1834,7 +1786,7 @@ impl Mempool {
 
         // Release every input claimed by this tx so that replacement or
         // successor transactions can now be admitted.
-        for input in spent_inputs(&entry.tx) {
+        for input in entry.tx.spent_inputs() {
             self.claimed_inputs.remove(input);
         }
 
@@ -1842,7 +1794,7 @@ impl Mempool {
         // For Evicted/Manual removals the cascade below will evict dependent txs.
         // For Mined removals, dependent txs remain valid (their inputs now resolve
         // against the confirmed on-chain UTxO set); the cascade is skipped below.
-        for (outpoint, _) in created_outputs(&entry.tx, *tx_hash) {
+        for (outpoint, _) in entry.tx.created_outputs() {
             self.virtual_utxo.remove(&outpoint);
         }
 
@@ -1898,7 +1850,11 @@ impl Mempool {
                 // Clean up the dependents entry so future cascade walks do not
                 // follow a stale edge to this (already-confirmed) tx.  The
                 // children remain in the mempool with their virtual_utxo intact.
-                self.dependents.write().remove(tx_hash);
+                let mut dep_map = self.dependents.write();
+                for id in output_ids(&removed_tx) {
+                    dep_map.remove(&id);
+                }
+                drop(dep_map);
                 return Some(removed_tx);
             }
             // Each descendant is visited once: a tx with several parents in
@@ -1911,15 +1867,17 @@ impl Mempool {
                 let mut visited: PoolSet<TransactionHash> = PoolSet::new();
                 visited.insert(*tx_hash);
                 let mut bfs: PoolDeque<TransactionHash> = PoolDeque::new();
-                if let Some(children) = dep_map.remove(tx_hash) {
-                    bfs.extend(children);
+                for id in output_ids(&removed_tx) {
+                    bfs.extend(dep_map.remove(&id).into_iter().flatten());
                 }
                 while let Some(child_hash) = bfs.pop_front() {
                     if !visited.insert(child_hash) {
                         continue;
                     }
-                    if let Some(grandchildren) = dep_map.remove(&child_hash) {
-                        bfs.extend(grandchildren);
+                    if let Some(child) = self.txs.get(&child_hash) {
+                        for id in output_ids(&child.tx) {
+                            bfs.extend(dep_map.remove(&id).into_iter().flatten());
+                        }
                     }
                     all_children.push(child_hash);
                 }
@@ -1944,15 +1902,18 @@ impl Mempool {
                         left.push(*child_hash);
                         self.order_tombstones.write().insert(*child_hash);
 
-                        for input in spent_inputs(&child_entry.tx) {
+                        for input in child_entry.tx.spent_inputs() {
                             self.claimed_inputs.remove(input);
                         }
                         // A descendant may also hang off a parent OUTSIDE the
                         // cascade; that parent must not keep an edge to it.
                         child_links.extend(
-                            all_inputs(&child_entry.tx).map(|i| (i.transaction_id, *child_hash)),
+                            child_entry
+                                .tx
+                                .all_inputs()
+                                .map(|i| (i.transaction_id, *child_hash)),
                         );
-                        for (outpoint, _) in created_outputs(&child_entry.tx, *child_hash) {
+                        for (outpoint, _) in child_entry.tx.created_outputs() {
                             self.virtual_utxo.remove(&outpoint);
                         }
 
@@ -2064,11 +2025,11 @@ impl Mempool {
 
     /// Replace the stored object of a pooled tx by `tx`, the same transaction decoded again
     /// (a hard fork re-decodes the mempool in the new era's decoder). Refused, returning
-    /// `false`, unless `tx` has the same id and the same inputs, so the fee index, the claimed
+    /// `false`, unless `tx` has the same id and spends the same inputs, so the fee index, the claimed
     /// inputs and the virtual UTxO overlay stay valid.
     pub fn replace_tx_object(&self, tx: Transaction) -> bool {
         match self.txs.get_mut(&tx.hash) {
-            Some(mut entry) if entry.tx.body.inputs == tx.body.inputs => {
+            Some(mut entry) if entry.tx.spent_inputs().eq(tx.spent_inputs()) => {
                 entry.tx = Arc::new(tx);
                 true
             }
@@ -2156,7 +2117,7 @@ impl Mempool {
                 // block that fails Phase-1 with `OutsideValidityIntervalUTxO`.
                 // We do NOT stop at it: later txs in the FIFO may have larger
                 // TTLs (TTL is set client-side, not monotonic with arrival order).
-                match (forge_slot, tx.body.ttl) {
+                match (forge_slot, expires_at(tx)) {
                     (Some(slot), Some(tx_ttl)) if tx_ttl.0 <= slot.0 => {
                         // WARN: tx will be skipped from every block going
                         // forward until evicted by the TTL-sweep task, so
@@ -2224,7 +2185,7 @@ impl Mempool {
         let mut seen = std::collections::HashSet::new();
         // Txs left out below (refused by `accept`, e.g. TTL expired at the
         // forge slot). A tx needing one of their outputs as a spending,
-        // collateral or reference input ([`all_inputs`]) is left out too:
+        // collateral or reference input ([`Transaction::all_inputs`]) is left out too:
         // that input does not exist without its parent. Haskell's forge
         // snapshot reapplies the pool at the forge
         // slot in order (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551),
@@ -2245,12 +2206,16 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
-                if all_inputs(&entry.tx).any(|i| left_out.contains(&i.transaction_id)) {
-                    left_out.insert(*tx_hash);
+                if entry
+                    .tx
+                    .all_inputs()
+                    .any(|i| left_out.contains(&i.transaction_id))
+                {
+                    left_out.extend(output_ids(&entry.tx));
                     continue;
                 }
                 let Some(ref_scripts) = accept(&entry.tx) else {
-                    left_out.insert(*tx_hash);
+                    left_out.extend(output_ids(&entry.tx));
                     continue;
                 };
                 if total_size + entry.measure_bytes > max_size {
@@ -2267,7 +2232,7 @@ impl Mempool {
                 }
 
                 // Accumulate execution units from all redeemers in this transaction
-                let (tx_mem, tx_steps) = tx_ex_units(&entry.tx);
+                let (tx_mem, tx_steps) = capacity::tx_total_ex_units(&entry.tx);
 
                 if total_ex_mem.saturating_add(tx_mem) > max_block_ex_mem
                     || total_ex_steps.saturating_add(tx_steps) > max_block_ex_steps
@@ -2515,7 +2480,7 @@ impl Mempool {
             .txs
             .iter()
             .filter(|entry| {
-                if let Some(ttl) = entry.tx.body.ttl {
+                if let Some(ttl) = expires_at(&entry.tx) {
                     // Haskell uses half-open interval: tx is valid when slot < ttl.
                     // The invalid-hereafter slot is the FIRST invalid slot, so
                     // current_slot >= ttl means the tx has expired.
@@ -5698,6 +5663,192 @@ mod tests {
         assert_eq!(mempool.len(), 1);
         assert!(mempool.contains(&hash_a));
         assert!(!mempool.contains(&hash_b));
+    }
+
+    /// A sub-transaction claims its inputs, and the outputs it creates under its own id can be
+    /// spent by the next tx, which goes when the tx of the sub-transaction goes.
+    #[test]
+    fn a_sub_transaction_counts_for_conflicts_and_chains() {
+        use dugite_primitives::transaction::SubTransaction;
+        let at = |b| TransactionInput {
+            transaction_id: Hash32::from_bytes([b; 32]),
+            index: 0,
+        };
+        let pool = || {
+            let mempool = Mempool::new(default_config());
+            let (mut tx, hash) = make_tx_with_outputs(&[1_000_000]);
+            tx.era = dugite_primitives::era::Era::Dijkstra;
+            tx.body.sub_transactions = vec![SubTransaction {
+                tx_id: at(0xE0).transaction_id,
+                inputs: vec![at(0xE1)],
+                outputs: tx.body.outputs.clone(),
+                ..Default::default()
+            }];
+            mempool.add_tx(hash, tx, 200).unwrap();
+            let mut spends_the_same = make_dummy_tx();
+            spends_the_same.body.inputs = vec![at(0xE1)];
+            let refused = mempool.add_tx(at(0xBB).transaction_id, spends_the_same, 200);
+            assert!(matches!(
+                refused,
+                Err(MempoolError::InputConflict { claimed_by }) if claimed_by == hash
+            ));
+            let child = make_tx_spending_virtual(at(0xE0).transaction_id, 0);
+            let child_hash = child.hash;
+            mempool.add_tx(child_hash, child, 200).unwrap();
+            assert_eq!(mempool.virtual_utxo_count(), 3);
+            (mempool, hash, child_hash)
+        };
+        let (mempool, hash, child) = pool();
+        mempool.remove_tx_with_reason(&hash, MempoolRemoveReason::Mined);
+        assert!(mempool.contains(&child));
+        assert!(mempool.lookup_virtual_utxo(&at(0xE0)).is_none());
+        assert!(mempool.dependents.read().is_empty());
+
+        let (mempool, hash, _) = pool();
+        mempool.remove_tx(&hash);
+        assert!(mempool.is_empty());
+        assert_eq!(mempool.virtual_utxo_count(), 0);
+        assert!(mempool.claimed_inputs.is_empty());
+        assert!(mempool.dependents.read().is_empty());
+    }
+
+    /// Anyone can put the sub-transaction of another tx into their own. A phase-2-invalid tx
+    /// neither spends its inputs nor creates its outputs, so both stay in the pool, and whatever
+    /// happens to the invalid one leaves the other and its child alone.
+    #[test]
+    fn a_shared_sub_transaction_belongs_to_the_tx_that_applies_it() {
+        use dugite_primitives::transaction::SubTransaction;
+        let id = |b| Hash32::from_bytes([b; 32]);
+        let at = |transaction_id, index| TransactionInput {
+            transaction_id,
+            index,
+        };
+        let shared = id(0xE0);
+        // A tx with the shared sub-transaction, and collateral of its own.
+        let carrier = |hash: u8, is_valid: bool| {
+            let (mut tx, _) = make_tx_with_outputs(&[1_000_000]);
+            tx.hash = id(hash);
+            tx.era = dugite_primitives::era::Era::Dijkstra;
+            tx.is_valid = is_valid;
+            tx.body.collateral = vec![at(id(0xC0), hash as u32)];
+            tx.body.collateral_return = Some(tx.body.outputs[0].clone());
+            tx.body.sub_transactions = vec![SubTransaction {
+                tx_id: shared,
+                inputs: vec![at(id(0xE1), 0)],
+                outputs: tx.body.outputs.clone(),
+                ..Default::default()
+            }];
+            tx
+        };
+        let spender = |hash: u8, input| {
+            let mut tx = make_dummy_tx();
+            tx.hash = id(hash);
+            tx.body.inputs = vec![input];
+            tx
+        };
+        let (root, invalid, valid) = (id(0xC0), id(0x01), id(0x02));
+        let (child, of_return) = (id(0x03), id(0x04));
+        let pool = || {
+            let mempool = Mempool::new(default_config());
+            let (mut tx, _) = make_tx_with_outputs(&[1_000_000, 1_000_000]);
+            tx.hash = root;
+            for tx in [
+                tx,
+                carrier(0x01, false),
+                carrier(0x02, true),
+                spender(0x03, at(shared, 0)),
+                spender(0x04, at(invalid, 1)),
+            ] {
+                mempool.add_tx(tx.hash, tx, 200).unwrap();
+            }
+            mempool
+        };
+        // What the pool holds, and that every index holds what these txs spend and create.
+        let holds = |mempool: &Mempool, expected: &[TransactionHash], case: &str| {
+            let mut pooled: Vec<_> = mempool.txs.iter().map(|e| *e.key()).collect();
+            pooled.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(pooled, expected, "{case}");
+            let txs: Vec<_> = mempool.txs.iter().map(|e| e.tx.clone()).collect();
+            let mut created = 0;
+            let mut spent = 0;
+            for tx in &txs {
+                for input in tx.spent_inputs() {
+                    let by = mempool.claimed_inputs.get(input).map(|e| *e);
+                    assert_eq!(by, Some(tx.hash), "{case}");
+                    spent += 1;
+                }
+                for (output, _) in tx.created_outputs() {
+                    assert!(mempool.virtual_utxo.contains_key(&output), "{case}");
+                    created += 1;
+                }
+            }
+            assert_eq!(mempool.claimed_inputs.len(), spent, "{case}");
+            assert_eq!(mempool.virtual_utxo_count(), created, "{case}");
+        };
+        let edge = |mempool: &Mempool, parent: TransactionHash, child: TransactionHash| {
+            let edges = mempool.dependents.read();
+            edges.get(&parent).is_some_and(|c| c.contains(&child))
+        };
+
+        let mempool = pool();
+        holds(&mempool, &[root, invalid, valid, child, of_return], "all");
+        assert!(edge(&mempool, shared, child) && edge(&mempool, invalid, of_return));
+
+        // Once a tx in the pool applies it, no other may carry it, whatever its `isValid`.
+        for is_valid in [true, false] {
+            let refused = mempool.add_tx(id(0x05), carrier(0x05, is_valid), 200);
+            assert!(matches!(
+                refused,
+                Err(MempoolError::InputConflict { claimed_by }) if claimed_by == valid
+            ));
+            assert!(mempool.remove_tx(&id(0x05)).is_none());
+            holds(
+                &mempool,
+                &[root, invalid, valid, child, of_return],
+                "second",
+            );
+            assert!(edge(&mempool, shared, child));
+        }
+
+        let evicted = MempoolRemoveReason::Evicted;
+        let mined = MempoolRemoveReason::Mined;
+        let cases: [(&str, _, _, &[TransactionHash]); 5] = [
+            ("evict invalid", invalid, evicted, &[root, valid, child]),
+            (
+                "mine invalid",
+                invalid,
+                mined,
+                &[root, valid, child, of_return],
+            ),
+            ("evict valid", valid, evicted, &[root, invalid, of_return]),
+            (
+                "mine valid",
+                valid,
+                mined,
+                &[root, invalid, child, of_return],
+            ),
+            // The collateral of the invalid one is an output of the root.
+            ("evict the root", root, evicted, &[valid, child]),
+        ];
+        for (case, removed, reason, left) in cases {
+            let mempool = pool();
+            mempool.remove_tx_with_reason(&removed, reason);
+            holds(&mempool, left, case);
+            let child_hangs = left.contains(&valid) && left.contains(&child);
+            assert_eq!(edge(&mempool, shared, child), child_hangs, "{case}");
+        }
+
+        // A block that leaves one of them out.
+        let selected = |refused: TransactionHash| {
+            let accept = |tx: &Transaction| (tx.hash != refused).then_some(0);
+            let max = u64::MAX;
+            let txs = pool().get_txs_for_block_filtered(10, usize::MAX, max, max, max, accept);
+            txs.iter().map(|tx| tx.hash).collect::<Vec<_>>()
+        };
+        assert_eq!(selected(invalid), [root, valid, child]);
+        assert_eq!(selected(valid), [root, invalid, of_return]);
     }
 
     /// Regression: the soak test scenario — 50 txs all spending the same input.

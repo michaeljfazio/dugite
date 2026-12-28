@@ -465,7 +465,8 @@ proptest! {
             bytes[28..32].copy_from_slice(&n.to_be_bytes());
             Hash32::from_bytes(bytes)
         };
-        let tx_a = make_unique_tx(); // unique spending input, not conflicting with anything
+        let mut tx_a = make_unique_tx(); // unique spending input, not conflicting with anything
+        tx_a.hash = hash_a;
 
         // Admit Tx_A so its virtual outputs are published.
         let result_a = mempool.add_tx(hash_a, tx_a, 200);
@@ -494,6 +495,7 @@ proptest! {
         second_id[28..32].copy_from_slice(&second_input_n.to_be_bytes());
 
         let mut tx_b = make_unique_tx();
+        tx_b.hash = hash_b;
         // Override inputs: [virtual ref to Tx_A output 0, own unique input]
         tx_b.body.inputs = vec![
             TransactionInput {

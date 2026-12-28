@@ -508,7 +508,8 @@ pub fn enrich_validation_errors(
                 | K::AccountBalanceIntervalsNotSupported
                 | K::StartingAccountBalanceIntervalsNotSupported
                 | K::RequiredTopLevelGuardsNotSupported
-                | K::GuardScriptHashesNotSupported => continue,
+                | K::GuardScriptHashesNotSupported
+                | K::UnsupportedScriptInSubTx { .. } => continue,
                 K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
                     format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),
                 ),
@@ -1342,13 +1343,11 @@ pub fn convert_validation_error(
         VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalKeyNotAnAccount: {key}"),
         },
-        VE::DijkstraSubWrongNetwork {
-            rule,
-            sub_tx,
-            expected,
-            items,
-        } => TxValidationError::ScriptFailed {
-            reason: format!("{rule} {expected:?} {items:?} (sub-tx {sub_tx})"),
+        VE::InSubTransaction { .. } => TxValidationError::ScriptFailed {
+            reason: e.to_string(),
+        },
+        VE::ValueNotConservedInLegacyMode { .. } => TxValidationError::ScriptFailed {
+            reason: e.to_string(),
         },
         VE::DijkstraBatchBadInputs {
             rule,
@@ -2163,8 +2162,12 @@ mod tests {
                  fails it at decode, no typed predicate failure exists",
             ),
             (
-                "DijkstraSubWrongNetwork",
-                "Dijkstra SubWrongNetwork* (#1507); Dijkstra-only, no TxValidationError arm yet",
+                "InSubTransaction",
+                "a failure of Dijkstra SUBLEDGERS; Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "ValueNotConservedInLegacyMode",
+                "Dijkstra UTXO; Dijkstra-only, no TxValidationError arm yet",
             ),
             (
                 "DijkstraBatchBadInputs",
