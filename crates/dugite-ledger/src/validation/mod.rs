@@ -17,6 +17,7 @@ pub mod checks_run;
 mod collateral;
 mod conway;
 mod datum;
+pub(crate) mod dijkstra;
 mod input_set;
 pub mod mir;
 mod phase1;
@@ -2924,10 +2925,17 @@ impl ValidationError {
     /// `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Ledger.hs` L108),
     /// `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs` L360-440,
     /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxos.hs` L159-245.
-    pub fn runs_only_for_valid_tx(&self) -> bool {
+    ///
+    /// Dijkstra moved two checks out of that branch and two into it (cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/Ledger.hs:429-433`, `Rules/Utxo.hs:386-401`, `Rules/Entities.hs:284`).
+    pub fn runs_only_for_valid_tx(&self, era: dugite_primitives::era::Era) -> bool {
+        let is_dijkstra = era >= dugite_primitives::era::Era::Dijkstra;
         match self {
-            Self::RefScriptsSizeTooBig { .. }
-            | Self::TreasuryValueMismatch { .. }
+            Self::RefScriptsSizeTooBig { .. } | Self::TreasuryValueMismatch { .. } => !is_dijkstra,
+            Self::ValueNotConserved { .. }
+            | Self::MultiAssetNotConserved { .. }
+            | Self::WrongNetworkWithdrawal { .. } => is_dijkstra,
+            Self::WithdrawalsExceedAccountBalance { .. }
             | Self::UnelectedCommitteeMember { .. }
             | Self::CommitteeHasPreviouslyResigned { .. }
             | Self::WdrlNotDelegatedToDRep { .. }
@@ -2988,8 +2996,6 @@ impl ValidationError {
             | Self::PVCannotFollowPPUP { .. } => true,
             Self::NoInputs
             | Self::BadInputsUTxO(..)
-            | Self::ValueNotConserved { .. }
-            | Self::WithdrawalsExceedAccountBalance { .. }
             | Self::DijkstraBatchBadInputs { .. }
             | Self::DijkstraSubWrongNetwork { .. }
             | Self::WithdrawalKeyNotAnAccount { .. }
@@ -3009,7 +3015,6 @@ impl ValidationError {
             | Self::CollateralMismatch { .. }
             | Self::ReferenceInputOverlapsInput(..)
             | Self::ReferenceInputsNotDisjointFromInputs(..)
-            | Self::MultiAssetNotConserved { .. }
             | Self::ExUnitsExceeded { .. }
             | Self::ScriptDataHashMismatch { .. }
             | Self::UnexpectedScriptDataHash
@@ -3057,7 +3062,6 @@ impl ValidationError {
             | Self::InvalidRewardAccount(..)
             | Self::AuxiliaryDataHashMismatch { .. }
             | Self::WrongNetworkInOutput { .. }
-            | Self::WrongNetworkWithdrawal { .. }
             | Self::OutputBootAddrAttrsTooBig { .. }
             | Self::MIRInsufficientGenesisSigs { .. } => false,
         }
@@ -5500,9 +5504,10 @@ fn validate_transaction_with_pools_impl(
     // `validateRefScriptSize` (see the matching note in `phase1.rs`). Running it
     // unconditionally was a FALSE REJECT — cardano-node accepts a
     // phase-2-failing tx carrying a stale treasury assertion, and at block level
-    // dugite refusing such a block is the #985 symptom class.
+    // dugite refusing such a block is the #985 symptom class. Dijkstra moved the check before
+    // that branch, so there it applies to both tags.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 && tx.is_valid {
+    if dijkstra::treasury_and_ref_scripts_are_checked(tx, params) {
         if let (Some(declared), Some(actual)) = (tx.body.treasury_value.as_ref(), current_treasury)
         {
             if declared.0 != actual {
@@ -5871,7 +5876,7 @@ fn validate_transaction_with_pools_impl(
     }
 
     debug_assert!(
-        tx.is_valid || !errors.iter().any(ValidationError::runs_only_for_valid_tx),
+        tx.is_valid || !errors.iter().any(|e| e.runs_only_for_valid_tx(tx.era)),
         "an is_valid=false transaction raised a failure of a rule that only runs for \
          is_valid=true transactions: {errors:?}"
     );

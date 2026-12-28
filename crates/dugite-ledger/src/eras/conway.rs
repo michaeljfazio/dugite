@@ -207,16 +207,15 @@ impl ConwayRules {
             total
         };
 
-        // Conway block body limit: 1 MiB (hardcoded, not governance-updateable).
-        const MAX_REF_SCRIPT_SIZE_PER_BLOCK: u64 = 1024 * 1024;
-        if total_ref_script_size > MAX_REF_SCRIPT_SIZE_PER_BLOCK {
+        // 1 MiB in Conway, a protocol parameter from Dijkstra on.
+        let maximum = crate::validation::dijkstra::max_ref_script_size_per_block(ctx.params);
+        if total_ref_script_size > maximum {
             return Err(LedgerError::BlockTxValidationFailed {
                 slot: ctx.current_slot,
                 tx_hash: String::from("(block-level check)"),
                 errors: format!(
-                    "BodyRefScriptsSizeTooBig: totalRefScriptSize={} exceeds \
-                     maxRefScriptSizePerBlock={} (Conway Bbody rule)",
-                    total_ref_script_size, MAX_REF_SCRIPT_SIZE_PER_BLOCK
+                    "BodyRefScriptsSizeTooBig: totalRefScriptSize={total_ref_script_size} \
+                     exceeds maxRefScriptSizePerBlock={maximum} (Conway Bbody rule)"
                 ),
             });
         }

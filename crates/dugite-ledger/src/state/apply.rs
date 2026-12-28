@@ -35,16 +35,6 @@ use dugite_primitives::value::Lovelace;
 use std::sync::Arc;
 use tracing::{debug, error, trace, warn};
 
-/// Maximum total reference script size allowed in a single transaction.
-///
-/// Source: Haskell `ppMaxRefScriptSizePerTxG = L.to . const $ 200 * 1024`
-/// (Conway PParams). Also hardcoded, not a governance-updateable protocol parameter.
-///
-/// Enforced in `apply_block` for `ValidateAll` mode: any transaction whose
-/// combined spending-input + reference-input script_ref byte count exceeds this
-/// limit is rejected with [`LedgerError::BlockTxValidationFailed`].
-const MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024; // 200 KiB
-
 /// Whether a string-carried Phase-2 collection error (`Phase2CollectError`)
 /// refuses a block of `era`.
 ///
@@ -1675,22 +1665,23 @@ impl LedgerState {
 
             // ── Step 8a: Phase-1 + Phase-2 validation (ValidateAll only) ──
             if let Some(contexts) = &tx_contexts {
-                // Conway per-tx ref script size limit
-                if self.epochs.protocol_params.protocol_version_major >= 9 && tx.is_valid {
+                // Per-tx ref script size limit
+                use crate::validation::dijkstra as limits;
+                if limits::treasury_and_ref_scripts_are_checked(tx, &self.epochs.protocol_params) {
+                    let maximum = limits::max_ref_script_size_per_tx(&self.epochs.protocol_params);
                     let tx_ref_script_size = calculate_ref_script_size(
                         &tx.body.inputs,
                         &tx.body.reference_inputs,
                         &self.utxo.utxo_set,
                     );
-                    if tx_ref_script_size > MAX_REF_SCRIPT_SIZE_PER_TX {
+                    if tx_ref_script_size > maximum {
                         return Err(LedgerError::BlockTxValidationFailed {
                             slot: block.slot().0,
                             tx_hash: tx.hash.to_hex(),
                             errors: format!(
-                                "TxRefScriptSizeTooLarge: reference script size {} exceeds \
-                                 per-transaction limit {} bytes \
-                                 (Conway ppMaxRefScriptSizePerTxG)",
-                                tx_ref_script_size, MAX_REF_SCRIPT_SIZE_PER_TX
+                                "TxRefScriptSizeTooLarge: reference script size \
+                                 {tx_ref_script_size} exceeds per-transaction limit {maximum} \
+                                 bytes (Conway ppMaxRefScriptSizePerTxG)"
                             ),
                         });
                     }
