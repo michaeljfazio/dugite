@@ -22,6 +22,8 @@ pub struct ValueMap {
     sizes: OrdMap<usize, usize>,
     total: usize,
     negative: usize,
+    /// How many negative amounts a policy has, if any.
+    negative_of: OrdMap<ByteString, usize>,
 }
 
 impl ValueMap {
@@ -130,8 +132,51 @@ impl ValueMap {
             self.count_size(new_size, true);
         }
         self.total = self.total + new_size - old_size;
-        self.negative = self.negative + usize::from(amount < 0)
-            - usize::from(old.is_some_and(|amount| amount < 0));
+        let (was, is) = (old.is_some_and(|amount| amount < 0), amount < 0);
+        if was != is {
+            let count = self.negative_of.get(&**policy).copied().unwrap_or(0);
+            let count = if is { count + 1 } else { count - 1 };
+            self.count_negative(policy, count);
+        }
+    }
+
+    /// Set the number of negative amounts that a policy has.
+    fn count_negative(&mut self, policy: &ByteString, count: usize) {
+        let old = if count == 0 {
+            self.negative_of.remove(&**policy)
+        } else {
+            self.negative_of.insert(policy.clone(), count)
+        };
+        self.negative = self.negative + count - old.unwrap_or(0);
+    }
+
+    /// The value with only these policies. The tokens of a policy are shared
+    /// and not looked at.
+    pub(crate) fn keep(&self, policies: impl Iterator<Item = ByteString>) -> ValueMap {
+        let mut kept = ValueMap::new();
+        for policy in policies {
+            if kept.get(&policy).is_some() {
+                continue;
+            }
+            if let Some((policy, tokens)) = self.policies.get_key_value(&*policy) {
+                let negative = self.negative_of.get(&**policy).copied().unwrap_or(0);
+                kept.adopt(policy.clone(), tokens.clone(), negative);
+            }
+        }
+        kept
+    }
+
+    /// The value without these policies. The tokens of a policy are not looked
+    /// at.
+    pub(crate) fn without(mut self, policies: impl Iterator<Item = ByteString>) -> ValueMap {
+        for policy in policies {
+            if let Some(tokens) = self.policies.remove(&*policy) {
+                self.count_size(tokens.len(), false);
+                self.total -= tokens.len();
+                self.count_negative(&policy, 0);
+            }
+        }
+        self
     }
 
     fn count_size(&mut self, size: usize, more: bool) {
@@ -148,9 +193,15 @@ impl ValueMap {
     /// Add a policy with its tokens, all amounts of which are not zero. The
     /// value has no such policy yet.
     pub(crate) fn add_policy(&mut self, policy: ByteString, tokens: Tokens) {
+        let negative = tokens.values().filter(|amount| **amount < 0).count();
+        self.adopt(policy, tokens, negative);
+    }
+
+    /// Add a policy that is not there, `negative` of whose amounts are.
+    fn adopt(&mut self, policy: ByteString, tokens: Tokens, negative: usize) {
         self.count_size(tokens.len(), true);
         self.total += tokens.len();
-        self.negative += tokens.values().filter(|amount| **amount < 0).count();
+        self.count_negative(&policy, negative);
         if !tokens.is_empty() {
             self.policies.insert(policy, tokens);
         }
@@ -287,6 +338,26 @@ mod tests {
                 prop_assert_eq!(value.max_inner(), widest);
                 prop_assert_eq!(&value, &ValueMap::from(model.clone()));
             }
+        }
+
+        /// Keeping some policies and dropping them divide the value, and each
+        /// part is the value made of its entries, with all its counts.
+        #[test]
+        fn keeping_and_dropping_divide_a_value(
+            sets in prop::collection::vec((0u8..6, 0u8..4, -2i128..3), 0..40),
+            listed in prop::collection::vec(0u8..8, 0..8),
+        ) {
+            let mut value = ValueMap::new();
+            let (mut kept, mut dropped) = (ValueMap::new(), ValueMap::new());
+            for (policy, token, amount) in sets {
+                let part = if listed.contains(&policy) { &mut kept } else { &mut dropped };
+                for value in [&mut value, part] {
+                    value.set(&vec![policy].into(), &vec![token].into(), amount);
+                }
+            }
+            let ids = || listed.iter().map(|policy| vec![*policy].into());
+            prop_assert_eq!(value.keep(ids()), kept);
+            prop_assert_eq!(value.without(ids()), dropped);
         }
     }
 }

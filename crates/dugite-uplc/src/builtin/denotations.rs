@@ -1543,6 +1543,87 @@ pub fn denote(
             Ok(Value::Const(Constant::Value(sum)))
         }
 
+        // ── Protocol version 12 (plutus batch 7) ─────────────────────
+        MultiIndexArray => {
+            // (arr: Array T) (indices: list Integer) -> list T
+            //
+            // Haskell `PlutusCore.Arrays.multiIndexArray`: the elements at the
+            // given positions, in the order asked for, repeats included. Fails
+            // on a position outside the array and on more than 1024 of them.
+            const MAX_INDICES: usize = 1024;
+            let mut it = args.into_iter();
+            let arr = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
+            let indices = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
+            let (elem_type, elems) = unwrap_array(arr, id)?;
+            let indices = unwrap_list_of(indices, TypeTag::Integer, id)?;
+            if indices.len() > MAX_INDICES {
+                return Err(builtin_failure(id, "multiIndexArray: too many indices"));
+            }
+            let mut out = Vec::with_capacity(indices.len());
+            for index in indices.iter() {
+                let element = match index {
+                    Constant::Integer(i) => usize::try_from(&*i).ok().and_then(|i| elems.get(i)),
+                    _ => None,
+                };
+                out.push(
+                    element.ok_or_else(|| {
+                        builtin_failure(id, "multiIndexArray: index out of range")
+                    })?,
+                );
+            }
+            Ok(Value::Const(Constant::ProtoList {
+                elem_type,
+                elements: out.into(),
+            }))
+        }
+
+        Policies => {
+            // (value: Value) -> list ByteString: the policy ids, ascending.
+            let val = unwrap_value(take_one(args, id)?, id)?;
+            Ok(Value::Const(Constant::ProtoList {
+                elem_type: TypeTag::ByteString,
+                elements: val
+                    .iter()
+                    .map(|(policy, _)| Constant::ByteString(policy.clone()))
+                    .collect(),
+            }))
+        }
+
+        AssetCount => {
+            // (value: Value) -> Integer: the number of (policy, token) pairs.
+            let val = unwrap_value(take_one(args, id)?, id)?;
+            Ok(Value::Const(Constant::Integer(val.total().into())))
+        }
+
+        KeepPolicies | DropPolicies => {
+            // (policies: list ByteString) (value: Value) -> Value
+            //
+            // Haskell `PlutusCore.Value.keepPolicies` / `dropPolicies`: only,
+            // or all but, the listed policies. More than 256 list entries
+            // fail, counted as they stand (repeated, absent and over-long ids
+            // too). An id longer than 32 bytes is in no value, so it is simply
+            // never found.
+            const MAX_POLICIES: usize = 256;
+            let mut it = args.into_iter();
+            let listed = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
+            let val = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
+            let listed = unwrap_list_of(listed, TypeTag::ByteString, id)?;
+            let val = unwrap_value(val, id)?;
+            if listed.len() > MAX_POLICIES {
+                return Err(builtin_failure(id, "too many policy ids (maximum is 256)"));
+            }
+            let ids = listed.iter().filter_map(|policy| match policy {
+                Constant::ByteString(policy) => Some(policy),
+                _ => None,
+            });
+            let result = if id == KeepPolicies {
+                val.keep(ids)
+            } else {
+                val.without(ids)
+            };
+            Ok(Value::Const(Constant::Value(result)))
+        }
+
         // ── PV1.1.0 BLS multi-scalar multiplication ──────────────────
         Bls12_381_G1_MultiScalarMul | Bls12_381_G2_MultiScalarMul => {
             crate::builtin::bls::denote_multi_scalar_mul(id, args)
@@ -1618,8 +1699,8 @@ fn unwrap_proto_list(v: Value, id: BuiltinId) -> Result<(TypeTag, ConstList), Up
 }
 
 /// The elements of a list argument whose type is fixed by the builtin
-/// (`[Integer]`, `[Data]`). The declared element type must match even when the
-/// list is empty: Haskell unlifts the constant by its type
+/// (`[Integer]`, `[ByteString]`, `[Data]`). The declared element type must
+/// match even when the list is empty: Haskell unlifts the constant by its type
 /// (`readKnownConstant`).
 fn unwrap_list_of(v: Value, expected: TypeTag, id: BuiltinId) -> Result<ConstList, UplcError> {
     let (elem_type, elements) = unwrap_proto_list(v, id)?;

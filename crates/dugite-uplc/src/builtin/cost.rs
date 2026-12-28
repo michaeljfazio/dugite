@@ -176,6 +176,18 @@ pub fn value_max_depth(map: &ValueMap) -> i64 {
     log_outer + log_inner
 }
 
+/// `ValueOuterDepth` ExMemory: the depth of the map of policies.
+///
+/// Haskell `instance ExMemoryUsage ValueOuterDepth`: `integerLog2 size + 1`
+/// for a value with policies and 1, not 0, for the empty value, so that the
+/// length of the list still counts in the product `keepPolicies` and
+/// `dropPolicies` are charged by.
+pub fn value_outer_depth(map: &ValueMap) -> i64 {
+    map.len()
+        .checked_ilog2()
+        .map_or(1, |log| i64::from(log) + 1)
+}
+
 /// `DataNodeCount` ExMemory — count of nodes in the `Data` tree.
 ///
 /// Mirrors the Haskell `ExMemoryUsage DataNodeCount` instance, which
@@ -611,6 +623,9 @@ const DIVMOD_SUBSIZE: SubtractedSizesP = SubtractedSizesP {
     minimum: 1,
 };
 
+/// The number of builtins: the discriminants of [`BuiltinId`] are 0 to 105.
+const BUILTIN_COUNT: usize = 106;
+
 /// Builtin cost-model table for Plutus 1.65.0.0 (`builtinCostModelE.json`).
 ///
 /// The table is indexed by `BuiltinId` discriminant (which is `u8`).
@@ -618,7 +633,7 @@ const DIVMOD_SUBSIZE: SubtractedSizesP = SubtractedSizesP {
 /// corpus goldens are computed against.
 #[derive(Clone)]
 pub struct BuiltinCosts {
-    table: [CostPair; 101],
+    table: [CostPair; BUILTIN_COUNT],
 }
 
 impl std::fmt::Debug for BuiltinCosts {
@@ -822,6 +837,23 @@ impl BuiltinCosts {
                 });
                 (sx, sy, 0)
             }
+            // ── policies: 1 arg (ValueOuterSize)
+            Policies => {
+                let sx = args.first().map_or(0, |v| match v {
+                    Value::Const(Constant::Value(map)) => map.len() as i64,
+                    _ => 0,
+                });
+                (sx, 0, 0)
+            }
+            // ── keepPolicies / dropPolicies: 2 args (list, ValueOuterDepth)
+            KeepPolicies | DropPolicies => {
+                let sx = args.first().map_or(0, size_of_value);
+                let sy = args.get(1).map_or(0, |v| match v {
+                    Value::Const(Constant::Value(map)) => value_outer_depth(map),
+                    _ => 0,
+                });
+                (sx, sy, 0)
+            }
             // ── writeBits: arg1=BS, arg2=list of indices, arg3=Bool
             //    cpu: linear_in_y (list length), mem: linear_in_x (BS size)
             WriteBits => {
@@ -865,7 +897,8 @@ impl BuiltinCosts {
     }
 
     /// Plutus default builtin cost model (`builtinCostModelE.json`): 1.65.0.0, with
-    /// the Value builtins at 1.71.0.0 (see the table entries 94..=100).
+    /// the Value builtins at 1.71.0.0 (see the table entries 94..=100) and the
+    /// builtins of protocol version 12 at 1.73.0.0 (101..=105).
     pub const DEFAULT: Self = Self {
         table: builtin_cost_table(),
     };
@@ -889,11 +922,11 @@ fn string_costed_by_char_count(v: &Value) -> i64 {
 
 // ─── Cost table ──────────────────────────────────────────────────────────────
 
-/// Build the 88-entry cost table indexed by `BuiltinId` discriminant.
+/// Build the cost table indexed by `BuiltinId` discriminant.
 ///
-/// The entries are in discriminant order (0..=87). Each row is
+/// The entries are in discriminant order (0..=105). Each row is
 /// `(cpu_model, mem_model)` exactly as in `builtinCostModelE.json`.
-const fn builtin_cost_table() -> [CostPair; 101] {
+const fn builtin_cost_table() -> [CostPair; BUILTIN_COUNT] {
     use CostingFun::*;
     [
         // 0 AddInteger — max_size
@@ -1336,6 +1369,32 @@ const fn builtin_cost_table() -> [CostPair; 101] {
             cpu: LinearInY(lin1(1000, 383231)),
             mem: LinearInY(lin1(14, 29)),
         },
+        // 101..105: `builtinCostModelE.json` at plutus 1.73.0.0.
+        // 101 MultiIndexArray — quadratic_in_y / linear_in_y (y = indices)
+        CostPair {
+            cpu: QuadraticInY(quad1(326163, 12304, 2)),
+            mem: LinearInY(lin1(4, 3)),
+        },
+        // 102 Policies — linear_in_x / linear_in_x (x = policies)
+        CostPair {
+            cpu: LinearInX(lin1(930912, 13220)),
+            mem: LinearInX(lin1(4, 3)),
+        },
+        // 103 AssetCount — constant_cost / constant_cost
+        CostPair {
+            cpu: Constant(129043),
+            mem: Constant(10),
+        },
+        // 104 KeepPolicies — multiplied_sizes / multiplied_sizes
+        CostPair {
+            cpu: MultipliedSizes(lin1(335279, 57077)),
+            mem: MultipliedSizes(lin1(32, 32)),
+        },
+        // 105 DropPolicies — multiplied_sizes / multiplied_sizes
+        CostPair {
+            cpu: MultipliedSizes(lin1(345402, 57932)),
+            mem: MultipliedSizes(lin1(32, 36)),
+        },
     ]
 }
 
@@ -1624,9 +1683,8 @@ mod tests {
     }
 
     #[test]
-    fn table_has_88_entries() {
-        // Sanity check: every BuiltinId 0..=87 maps to a valid entry.
-        for raw in 0u8..=87 {
+    fn table_has_an_entry_for_every_builtin() {
+        for raw in 0..BUILTIN_COUNT as u8 {
             let id = BuiltinId::from_u8(raw).unwrap();
             let _ = BuiltinCosts::DEFAULT.cost_for(id, 1, 1, 1);
         }

@@ -1,5 +1,5 @@
 //! Which protocol versions bound a script's `constr` field count, and which
-//! check a script's scope, in the plutus that cardano-node 11.2.x ships.
+//! check a script's scope.
 //!
 //! Every assertion here goes through the two entry points the node uses on
 //! on-chain script bytes: [`validate_script_well_formed`] (the ledger's
@@ -9,10 +9,9 @@
 //!
 //! # The reference
 //!
-//! `IntersectMBO/plutus` @ `1.71.0.0` (the plutus-core that cardano-node
-//! 11.2.3 ships; cardano-ledger rev `95b369053fd3`).
-//!
-//! * `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs` L397-402:
+//! * `constr` field count: `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node
+//!   11.2.x), `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs`
+//!   L397-402:
 //!
 //!   ```haskell
 //!   maxBoundsByPV :: MajorProtocolVersion -> MaxBounds
@@ -24,22 +23,15 @@
 //!
 //!   `SerialisedScript.hs` L201-205 and L227-234 feed those into the flat
 //!   decoder (`checkConstr n | n <= maxBoundConstr = Nothing`), so the field
-//!   count is bounded from PV11 and from no earlier protocol version. In
-//!   plutus `1.72.0.0` the same two numbers are unconditional constants
-//!   (`maxHeaderSize`, `maxConstrFields`); that is NOT what cardano-node
-//!   11.2.x runs.
+//!   count is bounded from PV11 and from no earlier protocol version. From
+//!   plutus `1.72.0.0`, so also in cardano-node 12.0.1, the same two numbers
+//!   are unconditional constants (`maxHeaderSize`, `maxConstrFields`). These
+//!   tests still pin the 1.71 rule for versions below 11, where the two differ.
 //!
-//! * `plutus-core/untyped-plutus-core/src/UntypedPlutusCore/Check/Scope.hs`
-//!   L28-56: `checkScope` takes no protocol version and no mode. It recurses
-//!   through `Var`, `LamAbs`, `Apply`, `Force` and `Delay` and ends in
-//!   `_ -> pure ()`, so `Constr` and `Case` are not traversed. `Eval.hs`
-//!   L131 calls it with no gate: `through (liftEither . first DeBruijnError
-//!   . UPLC.checkScope) appliedT`. In `1.72.0.0` it gains a `ScopeCheckMode`
-//!   and traverses `Constr`/`Case` from `dijkstraPV` (12); again not what
-//!   11.2.x runs.
-//!
-//! A divergence in either direction is a consensus split, so these tests pin
-//! the 1.71.0.0 behaviour at every protocol version the node can see.
+//! * scope: `plutus-core/untyped-plutus-core/src/UntypedPlutusCore/Check/Scope.hs`
+//!   @ `1.73.0.0` (cardano-node 12.0.1). `checkScope` recurses through `Var`,
+//!   `LamAbs`, `Apply`, `Force` and `Delay`, and into `Constr` and `Case` only
+//!   in the `Full` mode, which `mkTermToEvaluate` picks from `dijkstraPV` (12).
 
 use dugite_uplc::cost_models::CostModels;
 use dugite_uplc::eval_redeemer::{
@@ -114,8 +106,7 @@ fn constr_field_count_is_unbounded_below_pv11() {
 }
 
 /// From PV11 more than 1024 fields is refused, in phase 1 and again in phase
-/// 2, at every protocol version at and above 11 (1.71.0.0 has no further
-/// change at 12).
+/// 2, at every protocol version at and above 11.
 #[test]
 fn constr_field_count_over_1024_is_refused_from_pv11() {
     let bytes = constr_with_fields(1025);
@@ -144,12 +135,11 @@ fn constr_field_count_of_exactly_1024_is_accepted_at_every_pv() {
 }
 
 /// A free variable that is reachable only through a `constr` or `case` is NOT
-/// found by `checkScope` in 1.71.0.0, at any protocol version: the script
-/// passes the eager scope check (and would fail only if the machine reached
-/// the variable). Traversing them is the 1.72 `Full` mode, which plutus
-/// applies only from PV12 and which cardano-node 11.2.x does not run.
+/// found by `checkScope` below protocol version 12: the script passes the eager
+/// scope check (and would fail only if the machine reached the variable). From
+/// 12 it is found (`plutus_at_protocol_version_12.rs` has the details).
 #[test]
-fn scope_check_does_not_traverse_constr_or_case_at_any_pv() {
+fn scope_check_traverses_constr_and_case_only_from_pv12() {
     let constr = script(Term::Constr {
         tag: 0,
         args: vec![Rc::new(Term::Var(7))],
@@ -158,7 +148,7 @@ fn scope_check_does_not_traverse_constr_or_case_at_any_pv() {
         scrutinee: Rc::new(Term::Var(7)),
         branches: vec![Rc::new(Term::Var(8))],
     });
-    for pv in [9, 10, 11, 12] {
+    for pv in [9, 10, 11] {
         for (what, bytes) in [("constr", &constr), ("case", &case)] {
             prepare_script_bytes_gated(bytes, ScriptLanguage::PlutusV3, pv, &v3_models())
                 .unwrap_or_else(|e| {
@@ -166,6 +156,12 @@ fn scope_check_does_not_traverse_constr_or_case_at_any_pv() {
                         "a free variable under {what} must pass the scope check at PV{pv}: {e:?}"
                     )
                 });
+        }
+    }
+    for (bytes, first_free) in [(&constr, 7), (&case, 7)] {
+        match prepare_script_bytes_gated(bytes, ScriptLanguage::PlutusV3, 12, &v3_models()) {
+            Err(ProgramEvalError::Scope(UplcError::FreeVariable(v))) => assert_eq!(v, first_free),
+            other => panic!("PV12: expected a scope failure, got {other:?}"),
         }
     }
 }

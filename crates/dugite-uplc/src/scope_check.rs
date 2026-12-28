@@ -12,46 +12,51 @@
 //! variable lazily, at `Env::lookup`, i.e. only if it is actually
 //! reached — silently accepting scripts cardano-node rejects.
 //!
-//! ## The Haskell "blind spot" — mirrored exactly
+//! ## `constr` and `case`: only from protocol version 12
 //!
-//! `checkScope` recurses through `Var`, `LamAbs`, `Apply`, `Force`,
-//! `Delay` — and NOTHING ELSE. `Constr` args and `Case` (scrutinee and
-//! branches) are *not* traversed; a free variable that only appears
-//! there is not statically rejected by Haskell, so this checker must
-//! not reject it either. This holds at EVERY protocol version in plutus
-//! `1.71.0.0` (cardano-node 11.2.x): `checkScope` takes no protocol version
-//! (`Eval.hs` L131). Only plutus `1.72.0.0` adds a `Full` mode that traverses
-//! `Constr`/`Case`, from `dijkstraPV` (12), which 11.2.x does not run;
-//! `tests/decoder_bounds_by_protocol_version.rs` pins this. A
-//! fully-recursive check would over-reject
-//! mainnet-valid scripts — see the `constr_arg_free_var_not_rejected` /
-//! `case_scrutinee_and_branch_free_vars_not_rejected` tests below.
+//! Haskell's `checkScope` takes a mode (plutus 1.73.0.0, `Check/Scope.hs`),
+//! chosen in `mkTermToEvaluate` (`Common/Eval.hs`):
+//!
+//! ```haskell
+//! scopeCheckMode
+//!   | pv >= dijkstraPV = Full
+//!   | otherwise = NoCaseConstr
+//! ```
+//!
+//! `NoCaseConstr` recurses through `Var`, `LamAbs`, `Apply`, `Force` and
+//! `Delay` and nothing else: a free variable that only appears in a `constr`
+//! argument or in a `case` is not found, and the script is on chain with that
+//! verdict, so it must not be rejected here either. `Full` looks into both.
 
 use crate::term::Term;
 use crate::UplcError;
 
-/// Check that every `Var` reachable via the `Var`/`Lam`/`App`/`Force`/
-/// `Delay` spine of `term` refers to an enclosing binder.
+/// The protocol version from which the check looks into `constr` and `case`
+/// (`dijkstraPV`).
+const FULL_SCOPE_CHECK_PV: u32 = 12;
+
+/// Check that every `Var` of `term` that the check of protocol version
+/// `major_pv` looks at refers to an enclosing binder (see the module docs).
 ///
 /// De Bruijn indices are 1-based (the innermost binder is index 1);
 /// index 0 is never valid (see `crate::machine::env`'s sentinel
 /// convention). `lvl` starts at 0 — no enclosing binders at the top of
 /// the fully-applied term.
-pub fn check_scope(term: &Term) -> Result<(), UplcError> {
-    go(term, 0)
+pub fn check_scope(term: &Term, major_pv: u32) -> Result<(), UplcError> {
+    go(term, 0, major_pv >= FULL_SCOPE_CHECK_PV)
 }
 
-fn go(term: &Term, lvl: u64) -> Result<(), UplcError> {
+fn go(term: &Term, lvl: u64, full: bool) -> Result<(), UplcError> {
     // Deeply right-nested terms (e.g. non-tail-recursive validators —
     // see #817) can nest thousands of `App`/`Force`/`Delay` levels.
     // `stacker::maybe_grow` extends the OS stack transparently rather
     // than imposing a depth cap Haskell has no analogue for, mirroring
     // the same pattern used by the flat decoder's term walks
     // (`crate::flat::term::validate_term_depth`).
-    stacker::maybe_grow(128 * 1024, 1024 * 1024, || go_inner(term, lvl))
+    stacker::maybe_grow(128 * 1024, 1024 * 1024, || go_inner(term, lvl, full))
 }
 
-fn go_inner(term: &Term, lvl: u64) -> Result<(), UplcError> {
+fn go_inner(term: &Term, lvl: u64, full: bool) -> Result<(), UplcError> {
     match term {
         Term::Var(i) => {
             if *i == 0 || *i > lvl {
@@ -59,15 +64,20 @@ fn go_inner(term: &Term, lvl: u64) -> Result<(), UplcError> {
             }
             Ok(())
         }
-        Term::Lam(body) => go(body, lvl + 1),
+        Term::Lam(body) => go(body, lvl + 1, full),
         Term::App(fun, arg) => {
-            go(fun, lvl)?;
-            go(arg, lvl)
+            go(fun, lvl, full)?;
+            go(arg, lvl, full)
         }
-        Term::Force(body) | Term::Delay(body) => go(body, lvl),
-        // Haskell's `checkScope` does NOT recurse into `Constr` args or
-        // `Case` (scrutinee or branches) — its `_ -> pure ()` catch-all
-        // arm. Matched here exactly; see the module doc's "blind spot".
+        Term::Force(body) | Term::Delay(body) => go(body, lvl, full),
+        Term::Constr { args, .. } if full => args.iter().try_for_each(|arg| go(arg, lvl, full)),
+        Term::Case {
+            scrutinee,
+            branches,
+        } if full => {
+            go(scrutinee, lvl, full)?;
+            branches.iter().try_for_each(|branch| go(branch, lvl, full))
+        }
         Term::Const(_)
         | Term::Builtin(_)
         | Term::Error
@@ -93,13 +103,13 @@ mod tests {
             Rc::new(Term::Lam(Rc::new(Term::Var(1)))),
             Rc::new(int_term(7)),
         );
-        assert!(check_scope(&t).is_ok());
+        assert!(check_scope(&t, 11).is_ok());
     }
 
     #[test]
     fn top_level_free_var_is_rejected() {
         assert!(matches!(
-            check_scope(&Term::Var(1)),
+            check_scope(&Term::Var(1), 11),
             Err(UplcError::FreeVariable(1))
         ));
     }
@@ -109,7 +119,10 @@ mod tests {
         // Index 0 is never a valid binder reference (sentinel), even
         // with enclosing binders.
         let t = Term::Lam(Rc::new(Term::Var(0)));
-        assert!(matches!(check_scope(&t), Err(UplcError::FreeVariable(0))));
+        assert!(matches!(
+            check_scope(&t, 11),
+            Err(UplcError::FreeVariable(0))
+        ));
     }
 
     #[test]
@@ -122,13 +135,19 @@ mod tests {
             Rc::new(Term::Lam(Rc::new(int_term(1)))),
             Rc::new(Term::Delay(Rc::new(Term::Var(3)))),
         );
-        assert!(matches!(check_scope(&t), Err(UplcError::FreeVariable(3))));
+        assert!(matches!(
+            check_scope(&t, 11),
+            Err(UplcError::FreeVariable(3))
+        ));
     }
 
     #[test]
     fn free_var_under_force_is_rejected() {
         let t = Term::Force(Rc::new(Term::Var(5)));
-        assert!(matches!(check_scope(&t), Err(UplcError::FreeVariable(5))));
+        assert!(matches!(
+            check_scope(&t, 11),
+            Err(UplcError::FreeVariable(5))
+        ));
     }
 
     #[test]
@@ -139,30 +158,33 @@ mod tests {
         // Top-level term never applies `unused_lambda` to anything —
         // wrap it in a `Delay` so it's a plain closed-over subterm.
         let t = Term::Delay(Rc::new(unused_lambda));
-        assert!(matches!(check_scope(&t), Err(UplcError::FreeVariable(9))));
+        assert!(matches!(
+            check_scope(&t, 11),
+            Err(UplcError::FreeVariable(9))
+        ));
     }
 
     #[test]
-    fn constr_arg_free_var_not_rejected() {
-        // Haskell's `checkScope` does not recurse into `Constr` args —
+    fn constr_arg_free_var_not_rejected_below_pv12() {
+        // Below version 12 `checkScope` does not recurse into `Constr` args —
         // a fully-recursive check would over-reject this mainnet-valid
         // shape. Must NOT be rejected here either.
         let t = Term::Constr {
             tag: 0,
             args: vec![Rc::new(Term::Var(99))],
         };
-        assert!(check_scope(&t).is_ok());
+        assert!(check_scope(&t, 11).is_ok());
     }
 
     #[test]
-    fn case_scrutinee_and_branch_free_vars_not_rejected() {
-        // Haskell's `checkScope` does not recurse into `Case` at all
+    fn case_scrutinee_and_branch_free_vars_not_rejected_below_pv12() {
+        // Below version 12 `checkScope` does not recurse into `Case` at all
         // (neither scrutinee nor branches) — mirrored exactly.
         let t = Term::Case {
             scrutinee: Rc::new(Term::Var(42)),
             branches: vec![Rc::new(Term::Var(7)), Rc::new(Term::Var(8))],
         };
-        assert!(check_scope(&t).is_ok());
+        assert!(check_scope(&t, 11).is_ok());
     }
 
     #[test]
@@ -181,6 +203,6 @@ mod tests {
                 Rc::new(term),
             );
         }
-        assert!(check_scope(&term).is_ok());
+        assert!(check_scope(&term, 11).is_ok());
     }
 }

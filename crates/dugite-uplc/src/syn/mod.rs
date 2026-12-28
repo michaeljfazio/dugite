@@ -312,6 +312,12 @@ const BUILTIN_NAME_TABLE: &[(&str, BuiltinId)] = &[
     ("valueData", BuiltinId::ValueData),
     ("valueContains", BuiltinId::ValueContains),
     ("unionValue", BuiltinId::UnionValue),
+    // Protocol version 12
+    ("multiIndexArray", BuiltinId::MultiIndexArray),
+    ("policies", BuiltinId::Policies),
+    ("assetCount", BuiltinId::AssetCount),
+    ("keepPolicies", BuiltinId::KeepPolicies),
+    ("dropPolicies", BuiltinId::DropPolicies),
     (
         "bls12_381_G1_multiScalarMul",
         BuiltinId::Bls12_381_G1_MultiScalarMul,
