@@ -138,31 +138,15 @@ impl UtxoDelta {
         tx: &'t Transaction,
         on_chain: &impl Fn(&TransactionInput) -> bool,
     ) -> Option<&'t TransactionInput> {
-        tx.body
-            .inputs
-            .iter()
-            .chain(tx.body.reference_inputs.iter())
-            .chain(tx.body.collateral.iter())
+        tx.all_inputs()
             .find(|i| self.consumed.contains(i) || !(self.produced.contains(i) || on_chain(i)))
     }
 
-    /// Record the UTxO effect of `tx`, the next one: a phase-2-valid tx spends its inputs
-    /// and produces its outputs; a phase-2-invalid one spends its collateral and produces only
-    /// the collateral return, at index `|outputs|`.
+    /// Record the UTxO effect of `tx`, the next one.
     pub fn record(&mut self, tx: &Transaction) {
-        let out = |index: usize| TransactionInput {
-            transaction_id: tx.hash,
-            index: index as u32,
-        };
-        if tx.is_valid {
-            self.consumed.extend(tx.body.inputs.iter().cloned());
-            self.produced.extend((0..tx.body.outputs.len()).map(out));
-        } else {
-            self.consumed.extend(tx.body.collateral.iter().cloned());
-            if tx.body.collateral_return.is_some() {
-                self.produced.insert(out(tx.body.outputs.len()));
-            }
-        }
+        self.consumed.extend(tx.spent_inputs().cloned());
+        self.produced
+            .extend(tx.created_outputs().map(|(input, _)| input));
     }
 
     /// The ledger's UTxO with this on top. `pool` holds the outputs of the txs recorded.

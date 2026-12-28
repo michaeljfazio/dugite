@@ -607,6 +607,10 @@ fn proposal_script_hash(p: &dugite_primitives::transaction::ProposalProcedure) -
 /// 3. `tx.witness_set.plutus_v3_scripts`
 /// 4. `tx.witness_set.plutus_v4_scripts` (Dijkstra, witness key 8)
 /// 5. Each `resolved` UTxO's `script_ref` (V1/V2/V3/V4 Plutus scripts).
+///
+/// The witness sets and the UTxOs are those of every level of a Dijkstra transaction: any of them
+/// provides scripts for the top level (`getDijkstraScriptsProvided`, L207-219).
+///
 /// 6. From Dijkstra on, the `script_ref` of the transaction's own outputs and collateral return
 ///    (CIP-0172, `getRefScriptsFromCreatedTxOuts`, cardano-ledger 12.0.1 `Dijkstra/UTxO.hs:221-233`).
 ///
@@ -620,28 +624,16 @@ fn find_script_bytes<'a>(
 
     let mut scripts = HashMap::new();
     // 1-4. Witness-set Plutus scripts, by language.
-    for (lang_tag, list, language) in [
-        (
-            1u8,
-            &tx.witness_set.plutus_v1_scripts,
-            ScriptLanguage::PlutusV1,
-        ),
-        (
-            2u8,
-            &tx.witness_set.plutus_v2_scripts,
-            ScriptLanguage::PlutusV2,
-        ),
-        (
-            3u8,
-            &tx.witness_set.plutus_v3_scripts,
-            ScriptLanguage::PlutusV3,
-        ),
-        (
-            4u8,
-            &tx.witness_set.plutus_v4_scripts,
-            ScriptLanguage::PlutusV4,
-        ),
-    ] {
+    let witnesses = tx.levels().flat_map(|level| {
+        let set = level.witness_set;
+        [
+            (1u8, &set.plutus_v1_scripts, ScriptLanguage::PlutusV1),
+            (2u8, &set.plutus_v2_scripts, ScriptLanguage::PlutusV2),
+            (3u8, &set.plutus_v3_scripts, ScriptLanguage::PlutusV3),
+            (4u8, &set.plutus_v4_scripts, ScriptLanguage::PlutusV4),
+        ]
+    });
+    for (lang_tag, list, language) in witnesses {
         for raw in list {
             let mut buf = Vec::with_capacity(1 + raw.len());
             buf.push(lang_tag);
@@ -653,7 +645,8 @@ fn find_script_bytes<'a>(
     }
     // 5-6. Reference scripts on the resolved UTxOs, then on what the transaction creates.
     let created = (tx.era >= dugite_primitives::era::Era::Dijkstra)
-        .then(|| tx.body.outputs.iter().chain(&tx.body.collateral_return));
+        .then(|| tx.levels().flat_map(|level| level.outputs))
+        .map(|outputs| outputs.chain(&tx.body.collateral_return));
     let spent_or_read = resolved.iter().map(|(_, out, _)| out);
     for out in spent_or_read.chain(created.into_iter().flatten()) {
         if let Some(sref) = &out.script_ref {

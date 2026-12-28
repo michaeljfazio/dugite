@@ -17,6 +17,7 @@ use dugite_primitives::transaction::*;
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use dugite_uplc::term::{Constant, Term};
 use dugite_uplc::Program;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -35,6 +36,9 @@ pub const FUND: u8 = 0x10;
 pub const COLLATERAL: u8 = 0x11;
 pub const LOCKED: u8 = 0x12;
 pub const READ: u8 = 0x13;
+/// The input of the first sub-transaction; those of the others follow.
+pub const OF_SUB: u8 = 0x50;
+pub const SUB_FUNDS: u64 = 50 * ADA;
 
 pub fn key(seed: u8) -> PaymentSigningKey {
     PaymentSigningKey::from_bytes(&[seed; 32]).unwrap()
@@ -135,6 +139,31 @@ pub struct World {
     /// Whether the last output takes what the transaction does not account for.
     pub balanced: bool,
     pub v3_runs: bool,
+    /// Who signs each sub-transaction, besides the payer.
+    pub sub_signers: Vec<Vec<u8>>,
+    /// What the first sub-transaction creates less and the top level more.
+    pub shifted: u64,
+}
+
+/// What moves value in a level besides its inputs and outputs.
+struct LevelBody<'a> {
+    withdrawals: &'a BTreeMap<Vec<u8>, Lovelace>,
+    direct_deposits: &'a BTreeMap<Vec<u8>, Lovelace>,
+    proposals: &'a [ProposalProcedure],
+    donation: Option<Lovelace>,
+    certificates: &'a [Certificate],
+}
+
+/// The witnesses of `signers` and the payer.
+fn sign(signers: &[u8], id: Hash32) -> Vec<VKeyWitness> {
+    let mut signers = [signers, &[PAYER]].concat();
+    signers.sort_unstable();
+    signers.dedup();
+    let sign = |seed: &u8| VKeyWitness {
+        vkey: key(*seed).verification_key().to_bytes().to_vec(),
+        signature: key(*seed).sign(id.as_bytes()),
+    };
+    signers.iter().map(sign).collect()
 }
 
 impl World {
@@ -185,6 +214,8 @@ impl World {
             signers: vec![],
             balanced: true,
             v3_runs: false,
+            sub_signers: vec![],
+            shifted: 0,
         }
     }
 
@@ -252,6 +283,29 @@ impl World {
         });
     }
 
+    /// Add a sub-transaction that spends an output of the payer and returns it to him, `edit`ed.
+    /// Its first output takes what the rest of it does not account for.
+    pub fn sub(&mut self, signers: &[u8], edit: impl FnOnce(&mut SubTransaction)) {
+        let i = self.tx.body.sub_transactions.len() as u8;
+        let input = txin(OF_SUB + i);
+        let funds = output(key_cred(PAYER), SUB_FUNDS);
+        self.ledger.utxo.utxo_set.insert(input.clone(), funds);
+        let mut sub = SubTransaction {
+            tx_id: Hash32::from_bytes([0xE0 + i; 32]),
+            inputs: vec![input],
+            outputs: vec![output(key_cred(PAYER), 0)],
+            ..Default::default()
+        };
+        edit(&mut sub);
+        self.tx.body.sub_transactions.push(sub);
+        self.sub_signers.push(signers.to_vec());
+    }
+
+    /// Run a script of PlutusV3 at the top level, which the ledger calls legacy mode.
+    pub fn legacy(&mut self) {
+        self.mint_with_v3(true);
+    }
+
     /// The transaction runs a script that fails, and says so.
     pub fn phase_2_invalid(&mut self) {
         self.mint_with_v3(false);
@@ -312,35 +366,75 @@ impl World {
 
     /// Balance, hash and sign.
     pub fn finish(&mut self) {
-        let body = &mut self.tx.body;
-        if self.balanced {
+        let left = |level: TxLevel<'_>, body: LevelBody<'_>, new_pools: &mut Vec<Hash28>| {
             let utxo = &self.ledger.utxo.utxo_set;
             let spent = |i| utxo.lookup(i).map_or(0, |o| o.value.coin.0);
-            let certs = body.certificates.iter();
-            let refunds =
-                certs.filter(|c| matches!(c, Certificate::ConwayStakeDeregistration { .. }));
-            let new_pool = |c: &&Certificate| matches!(c, Certificate::PoolRegistration(p) if !self.ledger.certs.pool_params.contains_key(&p.operator));
-            let pools = body.certificates.iter().filter(new_pool).count() as u64;
-            let of_accounts = |c: &Certificate| match c {
-                Certificate::ConwayStakeRegistration { deposit, .. } => deposit.0,
-                _ => 0,
+            let mut consumed: u64 = level.inputs.iter().map(spent).sum();
+            consumed += body.withdrawals.values().map(|w| w.0).sum::<u64>();
+            let outputs = level.outputs.iter().skip(1);
+            let mut produced: u64 = outputs.map(|o| o.value.coin.0).sum();
+            produced += body.direct_deposits.values().map(|d| d.0).sum::<u64>();
+            produced += body.proposals.iter().map(|p| p.deposit.0).sum::<u64>();
+            produced += body.donation.map_or(0, |d| d.0);
+            for certificate in body.certificates {
+                match certificate {
+                    Certificate::ConwayStakeDeregistration { refund, .. }
+                    | Certificate::UnregDRep { refund, .. } => consumed += refund.0,
+                    Certificate::ConwayStakeRegistration { deposit, .. }
+                    | Certificate::RegDRep { deposit, .. } => produced += deposit.0,
+                    Certificate::PoolRegistration(pool) => {
+                        let known = self.ledger.certs.pool_params.contains_key(&pool.operator);
+                        if !known && !new_pools.contains(&pool.operator) {
+                            new_pools.push(pool.operator);
+                            produced += self.ledger.epochs.protocol_params.pool_deposit.0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            consumed.checked_sub(produced).expect("enough funds")
+        };
+        let mut new_pools = vec![];
+        let body = &self.tx.body;
+        let levels: Vec<TxLevel<'_>> = self.tx.levels().collect();
+        let mut firsts = vec![];
+        for (i, level) in levels.into_iter().enumerate() {
+            let of_level = match body.sub_transactions.get(i) {
+                Some(sub) => LevelBody {
+                    withdrawals: &sub.withdrawals,
+                    direct_deposits: &sub.direct_deposits,
+                    proposals: &sub.proposal_procedures,
+                    donation: sub.donation,
+                    certificates: &sub.certificates,
+                },
+                None => LevelBody {
+                    withdrawals: &body.withdrawals,
+                    direct_deposits: &body.direct_deposits,
+                    proposals: &body.proposal_procedures,
+                    donation: body.donation,
+                    certificates: &body.certificates,
+                },
             };
-            let deposits = pools * self.ledger.epochs.protocol_params.pool_deposit.0
-                + body.certificates.iter().map(of_accounts).sum::<u64>();
-            let consumed = body.inputs.iter().map(spent).sum::<u64>()
-                + body.withdrawals.values().map(|w| w.0).sum::<u64>()
-                + refunds.count() as u64 * 2 * ADA;
-            let others: u64 = body.outputs[1..].iter().map(|o| o.value.coin.0).sum();
-            let deposited: u64 = body.direct_deposits.values().map(|d| d.0).sum();
-            let spent = others + deposits + deposited + body.fee.0;
-            body.outputs[0].value.coin = Lovelace(consumed - spent);
+            firsts.push(self.balanced.then(|| left(level, of_level, &mut new_pools)));
         }
+        let of_top = firsts.pop().unwrap();
+        let body = &mut self.tx.body;
+        if let Some(coin) = of_top {
+            body.outputs[0].value.coin = Lovelace(coin - body.fee.0 + self.shifted);
+        }
+        for (i, sub) in body.sub_transactions.iter_mut().enumerate() {
+            if let (Some(coin), Some(first)) = (firsts[i], sub.outputs.first_mut()) {
+                let less = if i == 0 { self.shifted } else { 0 };
+                first.value.coin = Lovelace(coin - less);
+            }
+        }
+
         let wits = &mut self.tx.witness_set;
         if self.v3_runs {
             let models = &self.ledger.epochs.protocol_params.cost_models;
             let hash = dugite_serialization::compute_script_data_hash(
                 &wits.redeemers,
-                &[],
+                &wits.plutus_data,
                 models,
                 false,
                 false,
@@ -351,14 +445,10 @@ impl World {
             );
             body.script_data_hash = Some(hash);
         }
-        self.signers.push(PAYER);
-        self.signers.sort_unstable();
-        self.signers.dedup();
-        let sign = |seed: &u8| VKeyWitness {
-            vkey: key(*seed).verification_key().to_bytes().to_vec(),
-            signature: key(*seed).sign(self.tx.hash.as_bytes()),
-        };
-        wits.vkey_witnesses = self.signers.iter().map(sign).collect();
+        wits.vkey_witnesses = sign(&self.signers, self.tx.hash);
+        for (sub, signers) in body.sub_transactions.iter_mut().zip(&self.sub_signers) {
+            sub.witness_set.vkey_witnesses = sign(signers, sub.tx_id);
+        }
     }
 
     pub fn mempool(&self) -> Result<(), String> {
@@ -367,7 +457,10 @@ impl World {
             &self.ledger.utxo.utxo_set,
             &self.ledger.epochs.protocol_params,
             1,
-            600,
+            self.tx
+                .raw_cbor
+                .as_ref()
+                .map_or(600, |cbor| cbor.len() as u64),
             Some(&self.ledger.slot_config),
             self.ledger.mempool_validation_context(),
         )

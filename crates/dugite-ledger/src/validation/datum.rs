@@ -140,7 +140,9 @@ fn required_datum_hashes(
 ///
 /// Alonzo takes them from the outputs (`Alonzo/UTxO.hs:216-225`). Babbage, Conway and Dijkstra add
 /// the collateral return and the reference inputs (`Babbage/UTxO.hs:74-84`); an Alonzo transaction
-/// has neither field, so one function serves all eras.
+/// has neither field, so one function serves all eras. Those of a Dijkstra transaction come from
+/// all its levels (`Dijkstra/UTxO.hs:265-282`, 12.0.1); in legacy mode its top level is judged as
+/// if it had no sub-transactions (`Rules/Utxow.hs:256-264`).
 fn allowed_supplemental_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> HashSet<DatumHash> {
     // Datum hashes from transaction outputs AND
     // reference inputs.  Cardano allows a transaction to supply datum
@@ -152,7 +154,15 @@ fn allowed_supplemental_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> H
     // DO count toward the allowed set for the ExtraDatumWitness check.
     let mut allowed_supplemental_hashes: HashSet<DatumHash> = HashSet::new();
 
-    for output in &tx.body.outputs {
+    let subs = tx.body.sub_transactions.len();
+    let left_out = match subs {
+        0 => 0,
+        _ if super::dijkstra::is_in_legacy_mode(tx, utxo_set) => subs,
+        _ => 0,
+    };
+    let levels = || tx.levels().skip(left_out);
+
+    for output in levels().flat_map(|level| level.outputs) {
         if let OutputDatum::DatumHash(hash) = &output.datum {
             allowed_supplemental_hashes.insert(*hash);
         }
@@ -169,7 +179,7 @@ fn allowed_supplemental_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> H
     }
 
     // Reference inputs: their UTxO datum hashes are also supplemental.
-    for ref_input in &tx.body.reference_inputs {
+    for ref_input in levels().flat_map(|level| level.reference_inputs) {
         if let Some(utxo) = utxo_set.lookup(ref_input) {
             if let OutputDatum::DatumHash(hash) = &utxo.datum {
                 allowed_supplemental_hashes.insert(*hash);

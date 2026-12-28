@@ -14,7 +14,7 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{
-    PoolParams, Rational, ScriptRef, Transaction, TransactionBody,
+    PoolParams, Rational, ScriptRef, Transaction, TransactionBody, TxLevel,
 };
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
@@ -27,9 +27,14 @@ use crate::state::PoolRegistration;
 use crate::utxo::UtxoLookup;
 
 mod accounts;
+mod batch;
 mod guards;
 
 pub(crate) use accounts::{apply_direct_deposits, check_direct_deposits, check_intervals, CURRENT};
+#[cfg(test)]
+pub(crate) use batch::after;
+pub(crate) use batch::{as_transaction, is_asked_of_the_batch};
+pub(super) use batch::{check_legacy_balance, judge_sub_transactions};
 pub(super) use guards::check_guards;
 
 type Accounts = imbl::HashMap<Hash32, Lovelace>;
@@ -92,22 +97,25 @@ pub(super) fn ref_script_fee(
 // Scripts
 // ---------------------------------------------------------------------------
 
-/// The reference scripts on the outputs that `tx` itself creates, its collateral return included
-/// whatever `isValid` says. A Dijkstra transaction may run them (CIP-0172,
+/// The reference scripts on the outputs that `tx` itself creates at any level, its collateral
+/// return included whatever `isValid` says. A Dijkstra transaction may run them (CIP-0172,
 /// `getRefScriptsFromCreatedTxOuts`, `UTxO.hs:221-233`): they are among the scripts it provides
 /// (`getDijkstraScriptsProvided`, L207-219) and among the reference scripts of the witness checks
 /// (`Rules/Utxow.hs:285-288`), so a copy in the witness set is one too many. They do not count for
 /// the size and the price of the reference scripts. Empty before Dijkstra.
 pub(crate) fn created_reference_scripts(tx: &Transaction) -> impl Iterator<Item = &ScriptRef> {
-    let body = (tx.era >= Era::Dijkstra).then_some(&tx.body);
-    body.into_iter()
-        .flat_map(|body| body.outputs.iter().chain(&body.collateral_return))
+    let tx = (tx.era >= Era::Dijkstra).then_some(tx);
+    tx.into_iter()
+        .flat_map(|tx| {
+            let of_levels = tx.levels().flat_map(|level| level.outputs);
+            of_levels.chain(&tx.body.collateral_return)
+        })
         .filter_map(|output| output.script_ref.as_ref())
 }
 
 /// `plutusLegacyModeStAnnTxG` (`Dijkstra.hs:206-215`): the transaction needs a script of PlutusV1
 /// to V3 and provides it. Such a script takes a withdrawal for the whole balance of the account.
-fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
+pub(super) fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
     let provided = super::plutus_script_version_map(tx, utxo_set);
     if !provided.values().any(|language| *language <= 3) {
         return false;
@@ -117,17 +125,20 @@ fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
     needed.iter().any(is_old)
 }
 
-/// Whether `tx` needs a PlutusV4 script that it finds on an output of the UTxO. dugite does not
-/// create such an output (`unjudged_form`), but a ledger state it imported can hold one.
+/// Whether a level of `tx` needs a PlutusV4 script that it finds on an output of the UTxO. dugite
+/// does not create such an output (`unjudged_form`), but a ledger state it imported can hold one.
 pub(crate) fn runs_a_v4_script(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
-    if tx.era < Era::Dijkstra || tx.witness_set.redeemers.is_empty() {
+    let has_redeemers = |level: TxLevel<'_>| !level.witness_set.redeemers.is_empty();
+    if tx.era < Era::Dijkstra || !tx.levels().any(has_redeemers) {
         return false;
     }
     let provided = super::plutus_script_version_map(tx, utxo_set);
-    provided.values().any(|language| *language == 4)
-        && super::phase1::script_hashes_needed(tx, utxo_set)
-            .iter()
-            .any(|hash| provided.get(hash) == Some(&4))
+    if !provided.values().any(|language| *language == 4) {
+        return false;
+    }
+    let mut needed = super::phase1::sub_txs_script_hashes_needed(tx, utxo_set);
+    needed.extend(super::phase1::script_hashes_needed(tx, utxo_set));
+    needed.iter().any(|hash| provided.get(hash) == Some(&4))
 }
 
 // ---------------------------------------------------------------------------
@@ -144,8 +155,13 @@ pub(crate) fn runs_a_v4_script(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> b
 ///
 /// An account on another network counts as missing (`categorizeWithdrawals`,
 /// `Cardano/Ledger/State/Account.hs:219-252` of cardano-ledger-core).
+///
+/// SUBENTITIES asks of a sub-transaction only that the accounts are there, before the transaction
+/// and when its turn comes (`Rules/SubEntities.hs:237-285`): the amounts are the top level's
+/// matter, over all levels together.
 pub(super) fn check_withdrawals(
     tx: &Transaction,
+    (is_sub, failing): (bool, bool),
     utxo_set: &dyn UtxoLookup,
     network: Option<NetworkId>,
     original: &Accounts,
@@ -171,6 +187,16 @@ pub(super) fn check_withdrawals(
             .map(|(a, amount)| (hex_encode(a), amount.0))
             .collect()
     };
+    if is_sub {
+        let mut gone = missing(original);
+        if gone.is_empty() {
+            gone = missing(current);
+        }
+        if !gone.is_empty() {
+            errors.push(ValidationError::ConwayWithdrawalsMissingAccounts { missing: gone });
+        }
+        return;
+    }
     let legacy = is_in_legacy_mode(tx, utxo_set);
 
     // `validateWithdrawalsAgainstOriginalAccounts`, L345-388.
@@ -194,7 +220,8 @@ pub(super) fn check_withdrawals(
         .collect();
     let gone = if legacy { vec![] } else { missing(original) };
     let elsewhere = |a: &Vec<u8>| network.is_some_and(|n| a[0] & 0x01 != n.to_u8());
-    let failed = !gone.is_empty()
+    let failed = failing
+        || !gone.is_empty()
         || !exceeded.is_empty()
         || top.keys().any(|a| !a.is_empty() && elsewhere(a));
     if !gone.is_empty() {

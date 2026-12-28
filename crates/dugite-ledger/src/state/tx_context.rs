@@ -98,15 +98,18 @@ impl TxContexts {
     /// `tx` has been applied and left `gov`.
     ///
     /// Within a block proposals are only added and the enacted committee does not change, so
-    /// only the transaction's own proposals and committee certificates matter. A Dijkstra
-    /// sub-transaction's certificates count too (#1523); one with proposals is refused.
+    /// only the transaction's own proposals and committee certificates matter, with those of its
+    /// sub-transactions.
     pub(crate) fn applied(&mut self, tx: &Transaction, gov: &GovernanceState) {
         if !tx.is_valid {
             return;
         }
-        for index in 0..tx.body.proposal_procedures.len() {
+        let subs = &tx.body.sub_transactions;
+        let proposals = subs.iter().map(|s| (s.tx_id, s.proposal_procedures.len()));
+        let proposals = proposals.chain([(tx.hash, tx.body.proposal_procedures.len())]);
+        for (transaction_id, index) in proposals.flat_map(|(id, n)| (0..n).map(move |i| (id, i))) {
             let id = GovActionId {
-                transaction_id: tx.hash,
+                transaction_id,
                 action_index: index as u32,
             };
             let Some(proposal) = gov.proposals.get(&id) else {
@@ -129,12 +132,11 @@ impl TxContexts {
                 }
             }
         }
-        let subs = tx.body.sub_transactions.iter();
         let mut certs = tx
             .body
             .certificates
             .iter()
-            .chain(subs.flat_map(|s| &s.certificates));
+            .chain(subs.iter().flat_map(|s| &s.certificates));
         if certs.any(|c| {
             matches!(
                 c,
@@ -234,10 +236,25 @@ mod tests {
     /// The registries of `ctx` hold what collecting them from scratch gives, for every key the
     /// tests use.
     fn assert_registries_are_the_rebuilt_ones(ctx: &ValidationContext, ls: &LedgerState) {
+        let delegates_in = ctx.vote_delegations.as_ref().unwrap();
+        for i in 0..=u8::MAX {
+            let delegators = &ls.gov.governance.vote_delegations;
+            let (got, want) = (
+                delegates_in.contains(&key(i)),
+                delegators.contains_key(&key(i)),
+            );
+            assert_eq!(got, want, "delegator {i}");
+        }
+        assert!(ctx.drep_registry.as_ref() == Some(&ls.gov.governance.dreps));
+        assert_what_dijkstra_reads(ctx, ls);
+    }
+
+    /// The same for what a rule of Dijkstra reads: not the delegations to DReps, and of a DRep only
+    /// its deposit.
+    fn assert_what_dijkstra_reads(ctx: &ValidationContext, ls: &LedgerState) {
         let gov = &ls.gov.governance;
         let pools: HashSet<Hash28> = ls.certs.pool_params.keys().copied().collect();
         let dreps: HashSet<Hash32> = gov.dreps.keys().copied().collect();
-        let delegators: HashSet<Hash32> = gov.vote_delegations.keys().copied().collect();
         let vrf: HashMap<Hash32, u64> = ls
             .certs
             .vrf_key_hashes
@@ -252,8 +269,10 @@ mod tests {
             assert_eq!(has_pool, pools.contains(&h28), "pool {i}");
             let has_drep = ctx.registered_dreps.as_ref().unwrap().contains(&k);
             assert_eq!(has_drep, dreps.contains(&k), "DRep {i}");
-            let delegates = ctx.vote_delegations.as_ref().unwrap().contains(&k);
-            assert_eq!(delegates, delegators.contains(&k), "delegator {i}");
+            let deposit = ctx.drep_registry.as_ref().unwrap().get(&k);
+            let deposit = deposit.map(|drep| drep.deposit);
+            let held = gov.dreps.get(&k).map(|drep| drep.deposit);
+            assert_eq!(deposit, held, "deposit of DRep {i}");
             assert_eq!(registry.occurrences.get(&h32), vrf.get(&h32), "VRF key {i}");
             let current = ls.certs.pool_params.get(&h28).map(|p| p.vrf_keyhash);
             assert_eq!(registry.current_vrf(&h28), current, "VRF key of pool {i}");
@@ -263,7 +282,6 @@ mod tests {
         assert!(registry.registered_since.is_empty());
         assert!(ctx.reward_accounts.as_ref() == Some(&ls.certs.reward_accounts));
         assert!(ctx.stake_key_deposits.as_ref() == Some(&ls.certs.stake_key_deposits));
-        assert!(ctx.drep_registry.as_ref() == Some(&gov.dreps));
         assert_same_derived(ctx, gov);
     }
 
@@ -624,12 +642,21 @@ mod tests {
         for (what, tx) in steps {
             println!("{what}");
             let before = (ls.certs.clone(), ls.gov.clone());
+            // What the levels after a sub-transaction are judged in, before any is applied.
+            let subs = tx.body.sub_transactions.iter();
+            let judged = subs.fold(next(&contexts, &ls), |ctx, sub| {
+                let level = crate::validation::dijkstra::as_transaction(sub, true);
+                crate::validation::dijkstra::after(ctx, &level, &[], &ls.epochs.protocol_params)
+            });
             apply(&mut ls, &tx);
             assert!(
                 format!("{before:?}") != format!("{:?}", (&ls.certs, &ls.gov)),
                 "{what} did something"
             );
             contexts.applied(&tx, &ls.gov.governance);
+            if !tx.body.sub_transactions.is_empty() {
+                assert_what_dijkstra_reads(&judged, &ls);
+            }
             assert_registries_are_the_rebuilt_ones(&next(&contexts, &ls), &ls);
         }
     }
@@ -651,8 +678,7 @@ mod tests {
         after_each_step_the_context_is_the_rebuilt_one(ledger(Era::Conway), txs.collect());
     }
 
-    /// The same certificates and withdrawals as sub-transactions of Dijkstra txs. (Votes and
-    /// proposals in a sub-transaction are refused: SUBGOV is not modelled.)
+    /// The same as sub-transactions of Dijkstra txs.
     #[test]
     fn the_context_is_the_rebuilt_one_after_every_kind_of_sub_transaction() {
         let mut ls = ledger(Era::Dijkstra);
@@ -670,36 +696,26 @@ mod tests {
         let txs = steps()
             .into_iter()
             .enumerate()
-            .filter_map(|(n, (what, edit))| {
+            .map(|(n, (what, edit))| {
                 let mut body = TransactionBody::default();
                 edit(&mut body);
-                if !(body.voting_procedures.is_empty() && body.proposal_procedures.is_empty()) {
-                    return None;
-                }
                 let mut tx = numbered(n, Era::Dijkstra);
                 let input = TransactionInput {
                     transaction_id: tx.hash,
                     index: 9,
                 };
                 let id = Hash32::from_bytes([n as u8 + 101; 32]);
-                let sign = |i: u8| VKeyWitness {
-                    vkey: signer(i).verification_key().to_bytes().to_vec(),
-                    signature: signer(i).sign(id.as_bytes()),
-                };
-                let mut sub_witnesses = TransactionWitnessSet::default();
-                let signers = [1, 2, 3, 4, 6, 7, 20, 21, 22, 23, 24, 30, 0x40, 0x61, 0x62];
-                sub_witnesses.vkey_witnesses = signers.map(sign).to_vec();
                 tx.body.sub_transactions = vec![SubTransaction {
                     inputs: vec![input.clone()],
                     tx_id: id,
-                    witness_set: sub_witnesses,
                     certificates: body.certificates,
+                    voting_procedures: body.voting_procedures,
+                    proposal_procedures: body.proposal_procedures,
                     withdrawals: body.withdrawals,
                     ..Default::default()
                 }];
-                // A sub-transaction must spend something.
                 ls.utxo.utxo_set.insert(input, funds.clone());
-                Some((what, tx))
+                (what, tx)
             })
             .collect();
         after_each_step_the_context_is_the_rebuilt_one(ls, txs);

@@ -913,7 +913,89 @@ pub struct Transaction {
     pub raw_witness_cbor: Option<Vec<u8>>,
 }
 
+/// One level of a transaction: a Dijkstra sub-transaction, or the top level.
+#[derive(Debug, Clone, Copy)]
+pub struct TxLevel<'a> {
+    /// The id its outputs are created under.
+    pub tx_id: Hash32,
+    pub inputs: &'a [TransactionInput],
+    pub reference_inputs: &'a [TransactionInput],
+    pub outputs: &'a [TransactionOutput],
+    pub witness_set: &'a TransactionWitnessSet,
+}
+
 impl Transaction {
+    /// The sub-transactions, in the order they are applied, then the top level. The top level
+    /// alone before Dijkstra.
+    pub fn levels(&self) -> impl Iterator<Item = TxLevel<'_>> {
+        let subs = if self.era >= Era::Dijkstra {
+            &self.body.sub_transactions[..]
+        } else {
+            &[]
+        };
+        let top = TxLevel {
+            tx_id: self.hash,
+            inputs: &self.body.inputs,
+            reference_inputs: &self.body.reference_inputs,
+            outputs: &self.body.outputs,
+            witness_set: &self.witness_set,
+        };
+        subs.iter()
+            .map(move |sub| TxLevel {
+                tx_id: sub.tx_id,
+                inputs: &sub.inputs,
+                reference_inputs: &sub.reference_inputs,
+                outputs: &sub.outputs,
+                witness_set: &sub.witness_set,
+            })
+            .chain(std::iter::once(top))
+    }
+
+    /// Every input that has to be in the UTxO before the transaction: the spending, reference and
+    /// collateral inputs of every level (`allInputsTxBodyF`, cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/Utxo.hs:362-370`; Babbage and Conway without the sub-transactions).
+    pub fn all_inputs(&self) -> impl Iterator<Item = &TransactionInput> {
+        let of_levels = self
+            .levels()
+            .flat_map(|level| level.inputs.iter().chain(level.reference_inputs));
+        of_levels.chain(&self.body.collateral)
+    }
+
+    /// The inputs that are gone once the transaction is applied: the spending inputs of every
+    /// level, or the collateral of a phase-2-invalid transaction.
+    pub fn spent_inputs(&self) -> impl Iterator<Item = &TransactionInput> {
+        let of_levels = self
+            .levels()
+            .filter(|_| self.is_valid)
+            .flat_map(|l| l.inputs);
+        let collateral = self.body.collateral.iter().filter(|_| !self.is_valid);
+        of_levels.chain(collateral)
+    }
+
+    /// The outputs the transaction creates: those of every level, each under the id of its level,
+    /// or for a phase-2-invalid transaction the collateral return, whose index is the number of
+    /// top-level outputs (`mkCollateralTxIn`).
+    pub fn created_outputs(&self) -> impl Iterator<Item = (TransactionInput, &TransactionOutput)> {
+        let at = |transaction_id, index: usize| TransactionInput {
+            transaction_id,
+            index: index as u32,
+        };
+        let of_levels = self
+            .levels()
+            .filter(|_| self.is_valid)
+            .flat_map(move |level| {
+                let outputs = level.outputs.iter().enumerate();
+                outputs.map(move |(index, output)| (at(level.tx_id, index), output))
+            });
+        let returned = self
+            .body
+            .collateral_return
+            .iter()
+            .filter(|_| !self.is_valid);
+        let index = self.body.outputs.len();
+        of_levels.chain(returned.map(move |output| (at(self.hash, index), output)))
+    }
+
     /// Create a minimal transaction with only a hash set, used for mempool tracking
     pub fn empty_with_hash(hash: crate::hash::TransactionHash) -> Self {
         Transaction {
@@ -2068,5 +2150,56 @@ mod tests {
         assert!(format!("{addr}:3001")
             .parse::<std::net::SocketAddr>()
             .is_err());
+    }
+
+    #[test]
+    fn a_transaction_of_dijkstra_is_its_sub_transactions_and_then_itself() {
+        let id = |b| Hash32::from_bytes([b; 32]);
+        let at = |b, index| TransactionInput {
+            transaction_id: id(b),
+            index,
+        };
+        let mut tx = Transaction::empty_with_hash(id(9));
+        tx.era = Era::Dijkstra;
+        let output = TransactionOutput {
+            address: crate::address::Address::Byron(crate::address::ByronAddress {
+                payload: vec![],
+            }),
+            value: Value::lovelace(1),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let sub = |n: u8| SubTransaction {
+            tx_id: id(n),
+            inputs: vec![at(n, 1)],
+            reference_inputs: vec![at(n, 2)],
+            outputs: vec![output.clone(), output.clone()],
+            ..Default::default()
+        };
+        tx.body.sub_transactions = vec![sub(1), sub(2)];
+        tx.body.inputs = vec![at(3, 1)];
+        tx.body.collateral = vec![at(3, 3)];
+        tx.body.outputs = vec![output.clone()];
+        tx.body.collateral_return = Some(output.clone());
+        let created = |tx: &Transaction| tx.created_outputs().map(|(at, _)| at).collect::<Vec<_>>();
+        let spent = |tx: &Transaction| tx.spent_inputs().cloned().collect::<Vec<_>>();
+
+        assert_eq!(spent(&tx), [at(1, 1), at(2, 1), at(3, 1)]);
+        let of_subs = [at(1, 0), at(1, 1), at(2, 0), at(2, 1)];
+        assert_eq!(created(&tx), [&of_subs[..], &[at(9, 0)]].concat());
+        let all: Vec<_> = tx.all_inputs().cloned().collect();
+        let of_subs = [at(1, 1), at(1, 2), at(2, 1), at(2, 2)];
+        assert_eq!(all, [&of_subs[..], &[at(3, 1), at(3, 3)]].concat());
+
+        tx.is_valid = false;
+        assert_eq!(spent(&tx), [at(3, 3)]);
+        assert_eq!(created(&tx), [at(9, 1)]);
+
+        tx.is_valid = true;
+        tx.era = Era::Conway;
+        assert_eq!(spent(&tx), [at(3, 1)]);
+        assert_eq!(created(&tx), [at(9, 0)]);
     }
 }

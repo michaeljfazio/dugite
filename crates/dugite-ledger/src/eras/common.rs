@@ -1174,10 +1174,9 @@ pub(crate) fn validate_block_ex_units(block: &Block, ctx: &RuleContext) -> Resul
     let mut mem: u64 = 0;
     let mut steps: u64 = 0;
     for tx in &block.transactions {
-        for r in &tx.witness_set.redeemers {
-            mem = mem.saturating_add(r.ex_units.mem);
-            steps = steps.saturating_add(r.ex_units.steps);
-        }
+        let of_tx = crate::validation::total_ex_units(tx);
+        mem = mem.saturating_add(of_tx.mem);
+        steps = steps.saturating_add(of_tx.steps);
     }
 
     if mem > ctx.params.max_block_ex_units.mem {

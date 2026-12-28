@@ -237,7 +237,7 @@ fn a_plutus_script_needs_its_datum() {
     }
 }
 
-/// `guardDijkstraFeaturesForPlutusV1toV3` (`TxInfo.hs:436-489`), and `hasExactSetOfRedeemers` for
+/// `guardDijkstraFeaturesForPlutusV1toV3` (`TxInfo.hs:488-528`), and `hasExactSetOfRedeemers` for
 /// the Guarding purpose, whose index counts every guard (`UTxO.hs:241-245`).
 #[test]
 fn no_script_before_plutus_v4_guards() {

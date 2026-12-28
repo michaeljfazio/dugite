@@ -8,15 +8,15 @@
 //! - `check_script_data_hash` — Rule 12: script integrity hash validation
 //! - Reference-script size/fee helpers used by the fee rule
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
-    AuxiliaryData, Certificate, GovAction, NativeScript, Rational, ScriptRef, Transaction,
-    TransactionInput, Voter,
+    AuxiliaryData, Certificate, GovAction, NativeScript, ScriptRef, Transaction, TransactionInput,
+    Voter,
 };
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
@@ -405,6 +405,31 @@ pub(crate) fn compute_script_ref_hash(script_ref: &ScriptRef) -> Hash28 {
     }
 }
 
+/// The Plutus scripts in the witness set of every level, as language and hash.
+pub(crate) fn plutus_witnesses(tx: &Transaction) -> impl Iterator<Item = (u8, Hash28)> + '_ {
+    tx.levels().flat_map(|level| {
+        let witnesses = level.witness_set;
+        let of = |language: u8, scripts: &'_ [Vec<u8>]| -> Vec<(u8, Hash28)> {
+            let hash = |s: &Vec<u8>| dugite_primitives::hash::blake2b_224_tagged(language, s);
+            scripts.iter().map(|s| (language, hash(s))).collect()
+        };
+        [
+            of(1, &witnesses.plutus_v1_scripts),
+            of(2, &witnesses.plutus_v2_scripts),
+            of(3, &witnesses.plutus_v3_scripts),
+        ]
+        .into_iter()
+        .flatten()
+    })
+}
+
+/// The inputs whose reference scripts a transaction may run: those that any of its levels spends
+/// or reads.
+pub(crate) fn inputs_with_scripts(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
+    tx.levels()
+        .flat_map(|level| level.inputs.iter().chain(level.reference_inputs))
+}
+
 /// Collect all available script hashes from the transaction's witness set and
 /// from UTxOs reachable by both spending inputs and reference inputs.
 ///
@@ -424,29 +449,8 @@ pub(crate) fn collect_available_script_hashes(
     // bytes (Haskell hashScript over MemoBytes). See issue #862.
     hashes.extend(witness_native_hashes(tx).into_iter().map(|(hash, _)| hash));
 
-    // Plutus V1: blake2b_224(0x01 || script_bytes)
-    for s in &tx.witness_set.plutus_v1_scripts {
-        let mut tagged = Vec::with_capacity(1 + s.len());
-        tagged.push(0x01);
-        tagged.extend_from_slice(s);
-        hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-    }
-
-    // Plutus V2: blake2b_224(0x02 || script_bytes)
-    for s in &tx.witness_set.plutus_v2_scripts {
-        let mut tagged = Vec::with_capacity(1 + s.len());
-        tagged.push(0x02);
-        tagged.extend_from_slice(s);
-        hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-    }
-
-    // Plutus V3: blake2b_224(0x03 || script_bytes)
-    for s in &tx.witness_set.plutus_v3_scripts {
-        let mut tagged = Vec::with_capacity(1 + s.len());
-        tagged.push(0x03);
-        tagged.extend_from_slice(s);
-        hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-    }
+    // Plutus: blake2b_224(language || script_bytes), from the witness set of every level.
+    hashes.extend(plutus_witnesses(tx).map(|(_, hash)| hash));
 
     // Reference scripts from spending inputs AND reference inputs.
     //
@@ -454,7 +458,7 @@ pub(crate) fn collect_available_script_hashes(
     // meaning a script_ref attached to a *spending* input UTxO is also available as a
     // witness for minting policies and script-locked inputs (Rule 9b). This matches the
     // Cardano ledger's `Cardano.Ledger.Alonzo.Tx.ScriptsProvided` definition.
-    for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
+    for inp in inputs_with_scripts(tx) {
         if let Some(utxo) = utxo_set.lookup(inp) {
             if let Some(script_ref) = &utxo.script_ref {
                 // A reference NATIVE script hashes over the original bytes it
@@ -464,22 +468,8 @@ pub(crate) fn collect_available_script_hashes(
         }
     }
     hashes.extend(super::dijkstra::created_reference_scripts(tx).map(compute_script_ref_hash));
-    // A Dijkstra top-level tx also counts scripts its sub-transactions provide,
-    // because the missing-scripts check is aggregated across levels
-    // (`witnessScripts` and `allRefScriptInputs`,
-    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
-    // cardano-ledger f649f975). The native REFERENCE scripts on sub-transaction
-    // inputs and the native WITNESS scripts of each sub-transaction are
-    // counted, each hashed over its original bytes. One kind of script is left
-    // out, so it fails closed:
-    // - Sub-tx Plutus scripts, for a top-level need. Haskell requires a redeemer for, and runs,
-    //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
-    //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
-    //   would let a Plutus-locked input through with no redeemer and no execution.
-    // Sub-tx witness NATIVE scripts count too (#1289), each hashed over the
-    // original bytes the decoder kept for the sub-tx's witness set, so a
-    // non-canonical script provides its own hash and not the canonical one.
-    // The helper is empty before Dijkstra.
+    // The native scripts of the sub-transactions, each hashed over its original bytes. In Dijkstra
+    // any level's script serves any level's need (cardano-ledger 12.0.1 `Dijkstra/UTxO.hs:207-219`).
     hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 
     hashes
@@ -531,6 +521,27 @@ pub fn calculate_ref_script_size(
         }
     }
     total_size
+}
+
+/// The size of the reference scripts of the whole transaction. A script counts once for each level
+/// that reaches it (cardano-ledger 12.0.1 `batchNonDistinctRefScriptsSize`,
+/// `Dijkstra/UTxO.hs:377-391`).
+pub fn total_ref_script_size(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> u64 {
+    let of = |level: dugite_primitives::transaction::TxLevel<'_>| {
+        calculate_ref_script_size(level.inputs, level.reference_inputs, utxo_set)
+    };
+    tx.levels().map(of).fold(0, u64::saturating_add)
+}
+
+/// `getTotalExUnits`: what the redeemers of every level declare (cardano-ledger 12.0.1
+/// `Dijkstra/Tx.hs:496-501`).
+pub fn total_ex_units(tx: &Transaction) -> dugite_primitives::transaction::ExUnits {
+    let mut total = dugite_primitives::transaction::ExUnits { mem: 0, steps: 0 };
+    for redeemer in tx.levels().flat_map(|level| &level.witness_set.redeemers) {
+        total.mem = total.mem.saturating_add(redeemer.ex_units.mem);
+        total.steps = total.steps.saturating_add(redeemer.ex_units.steps);
+    }
+    total
 }
 
 /// Return the byte size of a single reference script: Haskell's
@@ -963,35 +974,7 @@ pub(super) fn check_script_data_hash(
             }
 
             // 2. Collect provided scripts with their version tag
-            let mut scripts_provided: HashMap<Hash28, u8> = HashMap::new();
-            for s in &tx.witness_set.plutus_v1_scripts {
-                let h = dugite_primitives::hash::blake2b_224_tagged(1, s);
-                scripts_provided.insert(h, 1);
-            }
-            for s in &tx.witness_set.plutus_v2_scripts {
-                let h = dugite_primitives::hash::blake2b_224_tagged(2, s);
-                scripts_provided.insert(h, 2);
-            }
-            for s in &tx.witness_set.plutus_v3_scripts {
-                let h = dugite_primitives::hash::blake2b_224_tagged(3, s);
-                scripts_provided.insert(h, 3);
-            }
-            let mut provide = |script_ref: &ScriptRef| {
-                let (tag, bytes) = match script_ref {
-                    ScriptRef::PlutusV1(s) => (1u8, s.as_slice()),
-                    ScriptRef::PlutusV2(s) => (2, s.as_slice()),
-                    ScriptRef::PlutusV3(s) => (3, s.as_slice()),
-                    _ => return,
-                };
-                let h = dugite_primitives::hash::blake2b_224_tagged(tag, bytes);
-                scripts_provided.insert(h, tag);
-            };
-            for input in body.inputs.iter().chain(body.reference_inputs.iter()) {
-                if let Some(utxo) = utxo_set.lookup(input) {
-                    utxo.script_ref.iter().for_each(&mut provide);
-                }
-            }
-            super::dijkstra::created_reference_scripts(tx).for_each(&mut provide);
+            let scripts_provided = super::plutus_script_version_map(tx, utxo_set);
 
             // 3. Intersect: only USED scripts determine the language set
             for (hash, version) in &scripts_provided {
@@ -1527,19 +1510,13 @@ pub(super) fn has_plutus_scripts(tx: &Transaction) -> bool {
         || !tx.witness_set.redeemers.is_empty()
 }
 
-/// Return the tiered reference-script fee for a transaction.
-///
-/// Per Haskell's `txNonDistinctRefScriptsSize`, the fee is based on the total
-/// script bytes reachable from BOTH spending inputs and reference inputs.
-/// Passing an empty slice for either argument is valid when that class of inputs
-/// is absent from the transaction.
+/// The price of the reference scripts of the whole transaction, [`total_ref_script_size`].
 pub(super) fn ref_script_fee(
-    inputs: &[TransactionInput],
-    reference_inputs: &[TransactionInput],
+    tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     params: &ProtocolParameters,
 ) -> u64 {
-    let size = calculate_ref_script_size(inputs, reference_inputs, utxo_set);
+    let size = total_ref_script_size(tx, utxo_set);
     let min_fee_ref_script_cost_per_byte = &params.min_fee_ref_script_cost_per_byte;
     if let Some(d) = &params.dijkstra {
         super::dijkstra::ref_script_fee(
@@ -1569,17 +1546,7 @@ pub(super) fn ref_script_fee(
 /// NOT `ceil(price_mem * Σ mem) + ceil(price_step * Σ steps)` — per-component
 /// ceiling would be up to 1 lovelace too high when both have fractional parts.
 pub(super) fn ex_unit_fee(tx: &Transaction, params: &ProtocolParameters) -> u64 {
-    let total_mem: u64 = tx
-        .witness_set
-        .redeemers
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.ex_units.mem));
-    let total_steps: u64 = tx
-        .witness_set
-        .redeemers
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.ex_units.steps));
-
+    let total = total_ex_units(tx);
     let mem_price = &params.execution_costs.mem_price;
     let step_price = &params.execution_costs.step_price;
 
@@ -1594,8 +1561,8 @@ pub(super) fn ex_unit_fee(tx: &Transaction, params: &ProtocolParameters) -> u64 
     let mem_den = mem_price.denominator as u128;
     let step_num = step_price.numerator as u128;
     let step_den = step_price.denominator as u128;
-    let m = total_mem as u128;
-    let s = total_steps as u128;
+    let m = total.mem as u128;
+    let s = total.steps as u128;
 
     // Cross-multiply to a common denominator for exact addition.
     let numerator = mem_num * m * step_den + step_num * s * mem_den;
@@ -1685,10 +1652,7 @@ pub(super) fn compute_min_fee(
     // no such term.  Mirror the Haskell era dispatch by gating on
     // `protocol_version_major >= 9`.
     let rs_fee = if params.protocol_version_major >= 9 {
-        // Pass both spending inputs and reference inputs so that scripts embedded in
-        // spending-input UTxOs are counted in the tiered fee — matching Haskell's
-        // `txNonDistinctRefScriptsSize` which uses `inputs txb <> referenceInputs txb`.
-        ref_script_fee(&tx.body.inputs, &tx.body.reference_inputs, utxo_set, params)
+        ref_script_fee(tx, utxo_set, params)
     } else {
         0
     };
@@ -2732,13 +2696,11 @@ mod tests {
             denominator: 1,
         };
 
-        let once = ref_script_fee(std::slice::from_ref(&shared_input), &[], &utxo_set, &params);
-        let overlapped = ref_script_fee(
-            std::slice::from_ref(&shared_input),
-            std::slice::from_ref(&shared_input),
-            &utxo_set,
-            &params,
-        );
+        let mut tx = Transaction::empty_with_hash(TransactionHash::ZERO);
+        tx.body.inputs = vec![shared_input.clone()];
+        let once = ref_script_fee(&tx, &utxo_set, &params);
+        tx.body.reference_inputs = vec![shared_input];
+        let overlapped = ref_script_fee(&tx, &utxo_set, &params);
         assert_eq!(
             once, 463_200,
             "exact tiered fee for 30,000 bytes at base 15"

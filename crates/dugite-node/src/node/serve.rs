@@ -1604,11 +1604,7 @@ impl<'a> PrefetchedUtxoView<'a> {
         tx: &dugite_primitives::transaction::Transaction,
     ) -> Self {
         let read = tx
-            .body
-            .inputs
-            .iter()
-            .chain(&tx.body.collateral)
-            .chain(&tx.body.reference_inputs)
+            .all_inputs()
             .map(|input| (input.clone(), inner.lookup(input)))
             .collect();
         PrefetchedUtxoView { inner, read }
