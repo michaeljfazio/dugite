@@ -436,7 +436,7 @@ fn set_aside_delegators(state: &mut Threaded, named: &Named) -> Vec<imbl::HashSe
 }
 
 /// Whether the era rules read or write more than the UTxO for `tx`. Account balance intervals
-/// change nothing, but the rules hold them against the accounts and can refuse the tx.
+/// change nothing: they are judged in the context of the tx.
 fn touches_more_than_utxo(tx: &Transaction) -> bool {
     let b = &tx.body;
     !b.certificates.is_empty()
@@ -445,8 +445,6 @@ fn touches_more_than_utxo(tx: &Transaction) -> bool {
         || !b.proposal_procedures.is_empty()
         || !b.direct_deposits.is_empty()
         || !b.sub_transactions.is_empty()
-        || !b.account_balance_intervals.is_empty()
-        || !b.starting_account_balance_intervals.is_empty()
 }
 
 #[cfg(test)]
@@ -811,43 +809,30 @@ mod tests {
         }
     }
 
-    /// A tx whose only special content is an account balance interval is held against the
-    /// accounts the earlier txs of the block left: the first tx takes the 5 of account 1.
+    /// A tx that names an account is judged on what the earlier txs of the block left on it: a
+    /// withdrawal takes from it, a direct deposit adds to it.
     #[test]
-    fn a_balance_interval_is_held_against_the_state_the_earlier_txs_left() {
+    fn the_context_holds_the_accounts_the_earlier_txs_left() {
         let (mut ls, mut params) = ledger();
         ls.era = Era::Dijkstra;
         params.protocol_version_major = 12;
-        let dijkstra = |tag, edit: Edit| {
-            let mut tx = tx(tag, edit);
+        let mut seq = BlockSequence::new(&ls, &params, 10);
+        let steps: [(Edit, u64); 2] = [
+            (
+                Box::new(|b| b.withdrawals = [(account(1), Lovelace(5))].into()),
+                0,
+            ),
+            (
+                Box::new(|b| b.direct_deposits = [(account(1), Lovelace(7))].into()),
+                7,
+            ),
+        ];
+        for (n, (edit, left)) in steps.into_iter().enumerate() {
+            let mut tx = tx(n as u8, edit);
             tx.era = Era::Dijkstra;
-            tx
-        };
-        let exactly = |b| vec![(account(1), AccountBalanceInterval::exactly(Lovelace(b)))];
-        for starting in [false, true] {
-            let mut seq = BlockSequence::new(&ls, &params, 10);
-            let interval = |tag, balance| {
-                let intervals = exactly(balance);
-                dijkstra(
-                    tag,
-                    Box::new(move |b| match starting {
-                        true => b.starting_account_balance_intervals = intervals,
-                        false => b.account_balance_intervals = intervals,
-                    }),
-                )
-            };
-            let none = UtxoSet::new();
-            seq.accept(&interval(1, 5), &none).expect("holds at first");
-            let withdrawal = dijkstra(
-                2,
-                Box::new(|b| {
-                    b.withdrawals.insert(account(1), Lovelace(5));
-                }),
-            );
-            seq.accept(&withdrawal, &none).expect("the withdrawal");
-            let refused = seq.accept(&interval(3, 5), &none).unwrap_err().to_string();
-            assert!(refused.contains("AccountBalanceIntervals"), "{refused}");
-            seq.accept(&interval(4, 0), &none).expect("holds now");
+            seq.accept(&tx, &UtxoSet::new()).expect("it applies");
+            let accounts = seq.context(&tx).reward_accounts.expect("accounts");
+            assert_eq!(accounts[&key(1)], Lovelace(left));
         }
     }
 

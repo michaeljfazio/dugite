@@ -408,15 +408,12 @@ pub(super) fn post_subledgers_context(
         // (subtract), then SUBCERTS, then `applyDirectDeposits` on the post-certs
         // accounts (below the certificate loop).
         if let Some(accounts) = accounts.as_mut() {
-            if let Err(failures) = crate::eras::dijkstra::check_account_balance_intervals(
-                &sub.account_balance_intervals,
-                accounts,
-                ctx.node_network,
-                "Sub",
-                "",
-            ) {
-                errors.push(ValidationError::AccountBalanceIntervalsNotMet { failures });
-            }
+            use super::dijkstra::{check_direct_deposits, check_intervals, CURRENT};
+            let network = ctx.node_network;
+            let intervals = &sub.account_balance_intervals;
+            check_intervals(intervals, accounts, network, &CURRENT, errors);
+            let (deposits, certificates) = (&sub.direct_deposits, &sub.certificates);
+            check_direct_deposits(deposits, certificates, accounts, network, errors);
             for (addr, amount) in &sub.withdrawals {
                 if let Some(key) = super::phase1::dijkstra_account_key(addr) {
                     if let Some(balance) = accounts.get_mut(&key) {

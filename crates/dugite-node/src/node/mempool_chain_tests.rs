@@ -975,15 +975,7 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
             dugite_serialization::encode_transaction(&tx)
         };
 
-        // No rule of 12.0.1 for the intervals yet: kept out of the mempool as it is.
         let bytes = declaring(150);
-        let refused = validator
-            .validate_tx(dijkstra, &bytes)
-            .expect_err("a form without a rule");
-        let refused = format!("{refused:?}");
-        assert!(refused.contains("account balance intervals"), "{refused}");
-        let drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
-
         let refused = validator
             .validate_tx(dijkstra, &declaring(149))
             .expect_err("the account holds 150");
@@ -1008,9 +1000,6 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
                 .collect()
         };
         assert_eq!(forged(&ls), [id], "forged while the interval holds");
-        drop(drafts);
-        assert!(forged(&ls).is_empty(), "not forged without a rule");
-        let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
 
         ls.certs
             .reward_accounts

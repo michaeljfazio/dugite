@@ -160,6 +160,12 @@ pub enum ContextError {
     TreasuryDonationFieldNotSupported(u64),
     /// `CurrentTreasuryFieldNotSupported coin`.
     CurrentTreasuryFieldNotSupported(u64),
+    /// `DirectDepositsNotSupported`: a V1 to V3 context cannot hold direct deposits.
+    DirectDepositsNotSupported,
+    /// `AccountBalanceIntervalsNotSupported`: nor account balance intervals.
+    AccountBalanceIntervalsNotSupported,
+    /// `StartingAccountBalanceIntervalsNotSupported`: nor starting ones.
+    StartingAccountBalanceIntervalsNotSupported,
     /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
     /// ends past the era's safe-zone horizon.
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
@@ -187,6 +193,22 @@ impl std::fmt::Display for ContextError {
                 f,
                 "V1/V2 ScriptContext: tx body carries a non-zero treasury donation ({c}), which \
                  Conway's V1/V2 TxInfo cannot represent (TreasuryDonationFieldNotSupported)"
+            ),
+            ContextError::DirectDepositsNotSupported => write!(
+                f,
+                "V1/V2/V3 ScriptContext: tx body carries direct deposits, which a TxInfo of \
+                 these versions cannot represent (DirectDepositsNotSupported)"
+            ),
+            ContextError::AccountBalanceIntervalsNotSupported => write!(
+                f,
+                "V1/V2/V3 ScriptContext: tx body carries account balance intervals, which a \
+                 TxInfo of these versions cannot represent (AccountBalanceIntervalsNotSupported)"
+            ),
+            ContextError::StartingAccountBalanceIntervalsNotSupported => write!(
+                f,
+                "V1/V2/V3 ScriptContext: tx body carries starting account balance intervals, \
+                 which a TxInfo of these versions cannot represent \
+                 (StartingAccountBalanceIntervalsNotSupported)"
             ),
             ContextError::TimeTranslationPastHorizon { slot, horizon } => write!(
                 f,

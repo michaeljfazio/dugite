@@ -32,12 +32,6 @@ pub fn unjudged_form(tx: &Transaction) -> Option<&'static str> {
             !body.required_top_level_guards.is_empty(),
             "required top-level guards",
         ),
-        (!body.direct_deposits.is_empty(), "direct deposits"),
-        (
-            !body.account_balance_intervals.is_empty()
-                || !body.starting_account_balance_intervals.is_empty(),
-            "account balance intervals",
-        ),
         (
             body.guards
                 .iter()

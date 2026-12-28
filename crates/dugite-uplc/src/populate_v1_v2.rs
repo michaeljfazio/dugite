@@ -21,9 +21,10 @@ use crate::redeemer_resolve::resolve_redeemers;
 use crate::script_context::{ScriptPurpose, TxCert, TxInfoV1, TxInfoV2};
 use crate::tx_info_populate::{
     check_v1_output_restrictions, datums_to_plutus, guard_conway_features_for_v1v2,
-    inputs_to_txininfos, inputs_to_txininfos_v1, mint_to_plutus, output_to_plutus,
-    outputs_to_plutus_v1, plutus_data_to_data, required_signers_to_plutus_padded, sort_inputs,
-    tx_hash_to_array, valid_range_to_posix, withdrawals_to_plutus,
+    guard_dijkstra_features_for_v1_to_v3, inputs_to_txininfos, inputs_to_txininfos_v1,
+    mint_to_plutus, output_to_plutus, outputs_to_plutus_v1, plutus_data_to_data,
+    required_signers_to_plutus_padded, sort_inputs, tx_hash_to_array, valid_range_to_posix,
+    withdrawals_to_plutus,
 };
 use dugite_primitives::transaction::{
     Transaction as PrimTransaction, TransactionInput as PrimTxIn, TransactionOutput as PrimTxOut,
@@ -60,6 +61,7 @@ pub fn populate_tx_info_v1(
     // else is built, matching Haskell's `CollectErrors`-class hard
     // rejection of the whole tx.
     guard_conway_features_for_v1v2(tx)?;
+    guard_dijkstra_features_for_v1_to_v3(tx)?;
     check_v1_output_restrictions(tx, resolved)?;
     let sorted = sort_inputs(&tx.body.inputs);
     let inputs = inputs_to_txininfos_v1(&sorted, resolved, tx.era)?;
@@ -108,6 +110,7 @@ pub fn populate_tx_info_v2(
     // instances. V2 is fully exempt from the V1-only inline-datum /
     // reference-script / reference-input restrictions in every era.
     guard_conway_features_for_v1v2(tx)?;
+    guard_dijkstra_features_for_v1_to_v3(tx)?;
     // Both `inputsTxBodyL` and `refInputsTxBodyL` are `Set TxIn` in
     // cardano-ledger — presented in ascending `Ord TxIn` order.
     let sorted = sort_inputs(&tx.body.inputs);
@@ -1005,6 +1008,55 @@ mod tests {
             assert_eq!(inputs.len(), 2, "{name}: the duplicate must collapse");
             assert_eq!(inputs[0].out_ref.tx_id, [0x11; 32], "{name}: sorted order");
             assert_eq!(inputs[1].out_ref.tx_id, [0x38; 32], "{name}: sorted order");
+        }
+    }
+
+    /// `TxInfoSpec.hs` "PlutusV1-V3": each field that only a Dijkstra body has refuses the context
+    /// of every older language, and the first of them is the one reported.
+    #[test]
+    fn a_dijkstra_field_refuses_every_older_context() {
+        use crate::phase_two::ContextError as E;
+        use crate::populate_v3::populate_tx_info_v3;
+        use dugite_primitives::transaction::AccountBalanceInterval;
+
+        let account = [&[0xE0][..], &[1; 28]].concat();
+        let interval = AccountBalanceInterval::exactly(Lovelace(0));
+        type Edit<'a> = &'a dyn Fn(&mut TransactionBody);
+        let deposits: Edit =
+            &|b| b.direct_deposits = BTreeMap::from([(account.clone(), Lovelace(1))]);
+        let intervals: Edit =
+            &|b| b.account_balance_intervals = vec![(account.clone(), interval.clone())];
+        let starting: Edit =
+            &|b| b.starting_account_balance_intervals = vec![(account.clone(), interval.clone())];
+        for (edits, error) in [
+            (vec![deposits], E::DirectDepositsNotSupported),
+            (vec![intervals], E::AccountBalanceIntervalsNotSupported),
+            (
+                vec![starting],
+                E::StartingAccountBalanceIntervalsNotSupported,
+            ),
+            (
+                vec![starting, intervals],
+                E::AccountBalanceIntervalsNotSupported,
+            ),
+            (vec![starting, deposits], E::DirectDepositsNotSupported),
+        ] {
+            let mut tx = Transaction::empty_with_hash(h32(1));
+            tx.era = Era::Dijkstra;
+            for edit in edits {
+                edit(&mut tx.body);
+            }
+            let refusals = [
+                populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err(),
+                populate_tx_info_v2(&tx, &[], &slot_cfg(), 12).unwrap_err(),
+                populate_tx_info_v3(&tx, &[], &slot_cfg(), 12).unwrap_err(),
+            ];
+            for refusal in refusals {
+                assert!(
+                    matches!(&refusal, PhaseTwoError::Context(e) if *e == error),
+                    "{refusal:?}, not {error:?}"
+                );
+            }
         }
     }
 }

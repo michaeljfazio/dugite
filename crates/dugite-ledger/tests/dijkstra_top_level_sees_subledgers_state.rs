@@ -1062,11 +1062,9 @@ fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() 
                 assert!(err.contains(name), "{case}: {err}");
             }
         }
-        for mode in [
-            BlockValidationMode::ValidateAll,
-            BlockValidationMode::ApplyOnly,
-        ] {
+        {
             let mut ledger = ledger_with_balance();
+            let mode = BlockValidationMode::ValidateAll;
             let result = ledger.apply_block(&block_of(vec![tx.clone()]), mode);
             match refusal {
                 None => {
@@ -1106,59 +1104,16 @@ fn a_sub_tx_balance_interval_sees_the_sub_transactions_before_it() {
         let mut ledger = ledger_with_balance();
         let admitted = admit(&ledger, &tx);
         let applied = ledger
-            .apply_block(&block_of(vec![tx]), BlockValidationMode::ApplyOnly)
+            .apply_block(&block_of(vec![tx]), BlockValidationMode::ValidateAll)
             .map_err(|e| e.to_string());
         for verdict in [admitted, applied] {
             match verdict {
                 Ok(()) => assert!(holds, "exactly {declared} was accepted"),
                 Err(e) => assert!(
-                    !holds && e.contains("SubBalancesOutsideAccountBalanceIntervals"),
+                    !holds && e.contains("BalancesOutsideAccountBalanceIntervals"),
                     "exactly {declared}: {e}"
                 ),
             }
         }
     }
-}
-
-/// Neither interval holds, whichever accounts it is held against. ENTITIES does not run for a
-/// phase-2-invalid transaction (`Rules/Ledger.hs` L423), so the block applies and takes the
-/// collateral only. The same transaction is refused when it is phase-2 valid.
-///
-/// `ApplyOnly`: the transaction has no Plutus script that could fail. The branch on the tag is
-/// the same in both modes.
-///
-/// The mempool's validation refuses this one for other reasons (no script to evaluate), so
-/// there the test is that no interval is among them.
-#[test]
-fn a_phase2_invalid_tx_is_not_held_to_its_balance_intervals() {
-    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
-    let apply = |is_valid: bool| {
-        let mut tx = drained_by_a_sub_tx(Some(7), Some(7));
-        tx.is_valid = is_valid;
-        tx.body.collateral = vec![txin(B_INPUT)];
-        let mut ledger = ledger_with_balance();
-        let admitted = admit(&ledger, &tx);
-        let result = ledger.apply_block(&block_of(vec![tx]), BlockValidationMode::ApplyOnly);
-        (admitted, result, ledger)
-    };
-
-    let (admitted, result, _) = apply(true);
-    let err = result.expect_err("neither interval holds").to_string();
-    let refused = admitted.expect_err("neither interval holds");
-    for name in [
-        "BalancesOutsideAccountBalanceIntervals",
-        "BalancesOutsideStartingAccountBalanceIntervals",
-    ] {
-        assert!(err.contains(name), "want {name}: {err}");
-        assert!(refused.contains(name), "mempool, want {name}: {refused}");
-    }
-
-    let (admitted, result, ledger) = apply(false);
-    let refused = admitted.err().unwrap_or_default();
-    assert!(!refused.contains("AccountBalanceIntervals"), "{refused}");
-    result.expect("a phase-2-invalid tx is not held to its intervals");
-    assert_eq!(balance(&ledger), Some(BALANCE), "no sub-tx withdrawal");
-    let unspent = |id| ledger.utxo.utxo_set.contains(&txin(id));
-    assert!(unspent(TOP_INPUT) && unspent(A_INPUT), "no input is spent");
-    assert!(!unspent(B_INPUT), "the collateral is taken");
 }

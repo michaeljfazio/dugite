@@ -16,7 +16,6 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::Transaction;
-use dugite_primitives::value::Lovelace;
 use dugite_serialization::{encode_block, encode_dijkstra_block_body, into_dijkstra_header};
 
 use super::connection_lifecycle::PeerFailureKind;
@@ -40,15 +39,15 @@ struct Content {
     announces: Option<u32>,
     flag: bool,
     cert: bool,
-    /// A transaction with direct deposits.
-    deposits: bool,
+    /// A transaction that registers a pool with a BLS key.
+    bls_pool: bool,
 }
 
 const PLAIN: Content = Content {
     announces: None,
     flag: false,
     cert: false,
-    deposits: false,
+    bls_pool: false,
 };
 const ANNOUNCES: Content = Content {
     announces: Some(1_000),
@@ -60,14 +59,14 @@ const CERTIFIES: Content = Content {
     ..PLAIN
 };
 
-const DEPOSITS: Content = Content {
-    deposits: true,
+const BLS_POOL: Content = Content {
+    bls_pool: true,
     ..PLAIN
 };
 /// What dugite cannot judge, and the words the halt names it with.
 const UNJUDGED: [(Content, &str); 2] = [
     (CERTIFIES, "Leios certificate"),
-    (DEPOSITS, "has direct deposits"),
+    (BLS_POOL, "a pool registration with a BLS key"),
 ];
 
 fn point(p: At) -> Point {
@@ -97,18 +96,13 @@ async fn harness() -> (Harness, At) {
     (h, tip)
 }
 
-/// The transaction of a real block, with direct deposits in place of its BLS key.
-fn with_direct_deposits() -> Transaction {
+/// The transaction of a real block, which registers a pool with a BLS key.
+fn registers_a_bls_pool() -> Transaction {
     let block = dugite_serialization::decode_block(include_bytes!(
         "../../../dugite-serialization/tests/fixtures/dijkstra/dijkstra_131770082.cbor"
     ))
     .expect("a real block");
-    let mut tx = block.transactions.into_iter().next().expect("one");
-    tx.body.certificates.clear();
-    let account = [&[0xe0][..], &[1; 28]].concat();
-    tx.body.direct_deposits = [(account, Lovelace(1))].into_iter().collect();
-    tx.raw_body_cbor = None;
-    tx
+    block.transactions.into_iter().next().expect("one")
 }
 
 impl Harness {
@@ -137,8 +131,8 @@ impl Harness {
             peras: None,
         };
         let txs: Vec<Transaction> = content
-            .deposits
-            .then(with_direct_deposits)
+            .bls_pool
+            .then(registers_a_bls_pool)
             .into_iter()
             .collect();
         let body = encode_dijkstra_block_body(&txs, &certs);
