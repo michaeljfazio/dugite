@@ -34,7 +34,7 @@ use crate::populate_v3::populate_tx_info_v3;
 use crate::program::Program;
 use crate::redeemer_resolve::{ResolvedRedeemer, ScriptLanguage};
 use crate::script_context::{
-    ScriptContextV1, ScriptContextV2, ScriptContextV3, ScriptInfo, ScriptPurpose, TxOutRef,
+    script_context_v1, script_context_v2, script_context_v3, ScriptInfo, ScriptPurpose, TxOutRef,
 };
 use crate::shared::Text;
 use crate::term::{Constant, Term};
@@ -75,11 +75,9 @@ pub struct RedeemerEvalOutcome {
 /// Plutus-dense block's phase-2 evaluation effectively O(n²) in the
 /// redeemer count (#838).
 ///
-/// The cached value is `Rc`-shared, so handing it to
-/// [`crate::script_context::ScriptContextV1`] /
-/// [`crate::script_context::ScriptContextV2`] /
-/// [`crate::script_context::ScriptContextV3`] costs an O(1) refcount bump
-/// rather than a deep clone of the whole tx's inputs/outputs/certs/etc.
+/// The `Data` of the `TxInfo` is kept with it, and every script context refers
+/// to that one `Data`: a transaction has as many contexts as redeemers, and
+/// each holds all inputs, outputs and datums.
 ///
 /// A language's `TxInfo` is still built lazily, on the first redeemer of that
 /// language, but [`collect_redeemer_context`] now visits EVERY redeemer (in
@@ -87,15 +85,18 @@ pub struct RedeemerEvalOutcome {
 /// language the tx uses is built, and any translation failure surfaces,
 /// before the first script runs (`collectPlutusScriptsWithContext`,
 /// `Alonzo/Plutus/Evaluate.hs:142-184`). The evaluation pass then finds each
-/// `TxInfo` already cached, so the TxInfo build costs the same as before. The
-/// V3/V4 `ScriptInfo` is NOT cached: it is built once in the collection pass
-/// and again when the redeemer's context is assembled, i.e. twice per V3/V4
-/// redeemer (for a spend that includes the witness-datum lookup).
+/// `TxInfo` and its `Data` already made.
 #[derive(Default)]
 pub(crate) struct TxInfoCache {
-    v1: Option<Rc<crate::script_context::TxInfoV1>>,
-    v2: Option<Rc<crate::script_context::TxInfoV2>>,
-    v3: Option<Rc<crate::script_context::TxInfoV3>>,
+    v1: Option<Built<crate::script_context::TxInfoV1>>,
+    v2: Option<Built<crate::script_context::TxInfoV2>>,
+    v3: Option<Built<crate::script_context::TxInfoV3>>,
+}
+
+/// A `TxInfo` and its `Data`, to which every script context refers.
+struct Built<T> {
+    info: T,
+    data: crate::data::Data,
 }
 
 impl TxInfoCache {
@@ -108,13 +109,18 @@ impl TxInfoCache {
         tx: &Transaction,
         resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
         slot_config: &SlotConfig,
-    ) -> Result<Rc<crate::script_context::TxInfoV1>, PhaseTwoError> {
-        if let Some(cached) = &self.v1 {
-            return Ok(cached.clone());
+        major_pv: u32,
+    ) -> Result<&Built<crate::script_context::TxInfoV1>, PhaseTwoError> {
+        if self.v1.is_none() {
+            let info = populate_tx_info_v1(tx, resolved, slot_config)?;
+            self.v1 = Some(Built {
+                data: info.to_data(major_pv >= 9),
+                info,
+            });
         }
-        let built = Rc::new(populate_tx_info_v1(tx, resolved, slot_config)?);
-        self.v1 = Some(built.clone());
-        Ok(built)
+        self.v1
+            .as_ref()
+            .ok_or_else(|| PhaseTwoError::Internal("the TxInfo was just built".into()))
     }
 
     fn get_or_build_v2(
@@ -123,13 +129,17 @@ impl TxInfoCache {
         resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
         slot_config: &SlotConfig,
         major_pv: u32,
-    ) -> Result<Rc<crate::script_context::TxInfoV2>, PhaseTwoError> {
-        if let Some(cached) = &self.v2 {
-            return Ok(cached.clone());
+    ) -> Result<&Built<crate::script_context::TxInfoV2>, PhaseTwoError> {
+        if self.v2.is_none() {
+            let info = populate_tx_info_v2(tx, resolved, slot_config, major_pv)?;
+            self.v2 = Some(Built {
+                data: info.to_data(major_pv >= 9),
+                info,
+            });
         }
-        let built = Rc::new(populate_tx_info_v2(tx, resolved, slot_config, major_pv)?);
-        self.v2 = Some(built.clone());
-        Ok(built)
+        self.v2
+            .as_ref()
+            .ok_or_else(|| PhaseTwoError::Internal("the TxInfo was just built".into()))
     }
 
     fn get_or_build_v3(
@@ -138,13 +148,49 @@ impl TxInfoCache {
         resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
         slot_config: &SlotConfig,
         major_pv: u32,
-    ) -> Result<Rc<crate::script_context::TxInfoV3>, PhaseTwoError> {
-        if let Some(cached) = &self.v3 {
-            return Ok(cached.clone());
+    ) -> Result<&Built<crate::script_context::TxInfoV3>, PhaseTwoError> {
+        if self.v3.is_none() {
+            let info = populate_tx_info_v3(tx, resolved, slot_config, major_pv)?;
+            self.v3 = Some(Built {
+                data: info.to_data(),
+                info,
+            });
         }
-        let built = Rc::new(populate_tx_info_v3(tx, resolved, slot_config, major_pv)?);
-        self.v3 = Some(built.clone());
-        Ok(built)
+        self.v3
+            .as_ref()
+            .ok_or_else(|| PhaseTwoError::Internal("the TxInfo was just built".into()))
+    }
+}
+
+/// The datum of the output that `out_ref` refers to, which is spent: the
+/// inline datum, else the witness datum with the output's datum hash
+/// (`getBabbageSpendingDatum`). `None` if it has neither, which V3 allows.
+///
+/// ```haskell
+/// getBabbageSpendingDatum (UTxO utxo) tx sp = do
+///   AsItem txIn <- toSpendingPurpose sp
+///   txOut <- Map.lookup txIn utxo
+///   let txOutDataFromWits = do
+///         dataHash <- strictMaybeToMaybe (txOut ^. dataHashTxOutL)
+///         Map.lookup dataHash (tx ^. witsTxL . datsTxWitsL . unTxDatsL)
+///   strictMaybeToMaybe (txOut ^. dataTxOutL) <|> txOutDataFromWits
+/// ```
+///
+/// It is the `Data` the `TxInfo` already holds: `inputs` are its inputs and
+/// `datums` its datums, ascending by hash.
+pub(crate) fn spending_datum(
+    inputs: &[crate::script_context::TxInInfo],
+    datums: &[([u8; 32], crate::data::Data)],
+    out_ref: &TxOutRef,
+) -> Option<crate::data::Data> {
+    let input = inputs.iter().find(|input| input.out_ref == *out_ref)?;
+    match &input.resolved.datum {
+        crate::script_context::OutputDatum::Inline(d) => Some(d.clone()),
+        crate::script_context::OutputDatum::Hash(hash) => {
+            let found = datums.binary_search_by(|(h, _)| h.cmp(hash)).ok()?;
+            datums.get(found).map(|(_, d)| d.clone())
+        }
+        crate::script_context::OutputDatum::None => None,
     }
 }
 
@@ -154,11 +200,6 @@ impl TxInfoCache {
 /// every redeemer BEFORE evaluating any of them reproduces Haskell's
 /// `collectPlutusScriptsWithContext` (contexts first, scripts after). The built `TxInfo`
 /// lands in `tx_info_cache`, so the later evaluation pass reuses it for free.
-///
-/// The `ScriptInfo` build is included for fidelity with Haskell's `mkPlutusWithContext`,
-/// but no failure is reachable through it today (its only `Err` is an internal CBOR
-/// re-encode of an already-decoded datum), so it is the `TxInfo` build that does the
-/// collecting.
 ///
 /// Only translation is checked here. Script decoding and language availability stay in
 /// [`eval_resolved_redeemer`]: a script that will not decode is a script FAILURE in
@@ -173,14 +214,13 @@ pub(crate) fn collect_redeemer_context(
 ) -> Result<(), PhaseTwoError> {
     match r.language {
         ScriptLanguage::PlutusV1 => {
-            tx_info_cache.get_or_build_v1(tx, resolved, slot_config)?;
+            tx_info_cache.get_or_build_v1(tx, resolved, slot_config, major_pv)?;
         }
         ScriptLanguage::PlutusV2 => {
             tx_info_cache.get_or_build_v2(tx, resolved, slot_config, major_pv)?;
         }
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
             tx_info_cache.get_or_build_v3(tx, resolved, slot_config, major_pv)?;
-            purpose_to_script_info_v3(r, tx, resolved)?;
         }
     }
     Ok(())
@@ -236,7 +276,7 @@ pub(crate) fn eval_resolved_redeemer(
     // [`decode_script_bytes_uncached`]'s doc comment for the evidence;
     // there is no legitimate raw-flat (unwrapped) input this decoder
     // should ever accept.
-    let program = decode_script_bytes(&r.script_bytes, major_pv)?;
+    let program = decode_script_bytes(r.script_bytes, major_pv)?;
     // Availability / version validation (#821) runs unconditionally here,
     // regardless of whether `program` was a cache hit — see the module-level
     // note on `crate::flat::term::validate_program_availability` for why
@@ -252,7 +292,8 @@ pub(crate) fn eval_resolved_redeemer(
     let term = program.term;
 
     // 2. Build the per-version ScriptContext as Data.
-    let ctx_data = build_script_context(tx_info_cache, tx, resolved, r, slot_config, major_pv)?;
+    let (ctx_data, spending_datum) =
+        build_script_context(tx_info_cache, tx, resolved, r, slot_config, major_pv)?;
 
     if std::env::var("DUGITE_DUMP_CTX").is_ok() {
         eprintln!(
@@ -277,10 +318,10 @@ pub(crate) fn eval_resolved_redeemer(
                 Err(e) => eprintln!("DUGITE_DUMP_APPLIED_DIR: {name} to_cbor failed: {e}"),
             }
         };
-        if let Some(datum) = r.datum.as_ref() {
-            write_arg("datum", &plutus_data_to_data(datum));
+        if let Some(datum) = &spending_datum {
+            write_arg("datum", datum);
         }
-        write_arg("redeemer", &plutus_data_to_data(&r.redeemer_data));
+        write_arg("redeemer", &plutus_data_to_data(r.redeemer_data));
         write_arg("ctx", &ctx_data);
     }
 
@@ -293,17 +334,17 @@ pub(crate) fn eval_resolved_redeemer(
     let applied_term = match r.language {
         ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
             use dugite_primitives::transaction::RedeemerTag;
-            let redeemer_term = data_const_term(plutus_data_to_data(&r.redeemer_data));
+            let redeemer_term = data_const_term(plutus_data_to_data(r.redeemer_data));
             let ctx_term = data_const_term(ctx_data);
             match r.tag {
                 RedeemerTag::Spend => {
-                    let datum = r.datum.as_ref().ok_or_else(|| {
+                    let datum = spending_datum.ok_or_else(|| {
                         PhaseTwoError::Internal(
                             "eval_resolved_redeemer: V1/V2 spend redeemer missing datum"
                                 .to_string(),
                         )
                     })?;
-                    let datum_term = data_const_term(plutus_data_to_data(datum));
+                    let datum_term = data_const_term(datum);
                     // script(datum)(redeemer)(ctx)
                     Term::App(
                         Rc::new(Term::App(
@@ -1318,12 +1359,12 @@ fn debug_dump_data(d: &crate::data::Data, depth: usize) {
     }
 }
 
-/// Build the per-version `ScriptContext` as a `Data` value.
+/// Build the per-version `ScriptContext` as a `Data` value, and with it the
+/// datum of the output that a spending redeemer spends.
 ///
-/// `tx_info_cache` supplies the (lazily-built, `Rc`-shared) per-language
-/// `TxInfo` — see [`TxInfoCache`]'s doc comment (#838). This function no
-/// longer calls `populate_tx_info_v1/v2/v3` directly: doing so per redeemer
-/// re-ran a full `resolve_redeemers` pass over the whole tx on every call.
+/// `tx_info_cache` supplies the per-language `TxInfo` and its `Data` (see
+/// [`TxInfoCache`]): what is made here per redeemer is the purpose and the
+/// redeemer alone.
 fn build_script_context(
     tx_info_cache: &mut TxInfoCache,
     tx: &Transaction,
@@ -1331,111 +1372,65 @@ fn build_script_context(
     r: &ResolvedRedeemer,
     slot_config: &SlotConfig,
     major_pv: u32,
-) -> Result<crate::data::Data, PhaseTwoError> {
+) -> Result<(crate::data::Data, Option<crate::data::Data>), PhaseTwoError> {
     // The validity-range upper-bound closure in the V1/V2 ScriptContext is
-    // era-gated (#772): Conway+ (PV ≥ 9) makes a finite upper bound exclusive
+    // era-gated (#772): Conway+ (PV >= 9) makes a finite upper bound exclusive
     // (`strictUpperBound`), while Alonzo/Babbage keep a ttl-only finite upper
     // bound inclusive (`PV1.to`). See `PosixTimeRange::to_data`.
-    let conway_or_later = major_pv >= 9;
-    match r.language {
+    let datum = |inputs: &[_], datums: &[_]| match &r.purpose {
+        ScriptPurpose::Spending(out_ref) => spending_datum(inputs, datums, out_ref),
+        _ => None,
+    };
+    Ok(match r.language {
         ScriptLanguage::PlutusV1 => {
-            let tx_info = tx_info_cache.get_or_build_v1(tx, resolved, slot_config)?;
-            let ctx = ScriptContextV1 {
-                tx_info,
-                purpose: r.purpose.clone(),
-            };
-            Ok(ctx.to_data(conway_or_later))
+            let tx_info = tx_info_cache.get_or_build_v1(tx, resolved, slot_config, major_pv)?;
+            (
+                script_context_v1(tx_info.data.clone(), &r.purpose),
+                datum(&tx_info.info.inputs, &tx_info.info.data),
+            )
         }
         ScriptLanguage::PlutusV2 => {
             let tx_info = tx_info_cache.get_or_build_v2(tx, resolved, slot_config, major_pv)?;
-            let ctx = ScriptContextV2 {
-                tx_info,
-                purpose: r.purpose.clone(),
-            };
-            Ok(ctx.to_data(conway_or_later))
+            (
+                script_context_v2(tx_info.data.clone(), &r.purpose),
+                datum(&tx_info.info.inputs, &tx_info.info.data),
+            )
         }
-        // V4 reuses the V3 `TxInfo`/`ScriptContext`/`ScriptInfo` builder
-        // wholesale — oracle-verified: cardano-ledger's `PlutusArgs
-        // 'PlutusV4 = PlutusV4Args { unPlutusV4Args :: PV3.ScriptContext }`
-        // wraps the exact same V3-shaped `ScriptContext` Data value (see
-        // `ScriptLanguage`'s doc comment). Sharing `tx_info_cache`'s `v3`
-        // slot here is also correct, not just convenient: a tx mixing V3
-        // and V4 redeemers observes the identical `TxInfo`.
+        // V4 is given the V3 context. The transaction rules refuse to judge a
+        // transaction that runs one.
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
             let tx_info = tx_info_cache.get_or_build_v3(tx, resolved, slot_config, major_pv)?;
-            // V3 builds a `ScriptInfo` from the purpose + (for spend)
-            // the resolved inline/witness datum.
-            let script_info = purpose_to_script_info_v3(r, tx, resolved)?;
-            let redeemer_data = plutus_data_to_data(&r.redeemer_data);
-            let ctx = ScriptContextV3 {
-                tx_info,
-                redeemer: redeemer_data,
-                script_info,
-            };
-            Ok(ctx.to_data())
+            let datum = datum(&tx_info.info.inputs, &tx_info.info.datums);
+            let script_info = purpose_to_script_info_v3(r, datum.clone());
+            let redeemer = plutus_data_to_data(r.redeemer_data);
+            (
+                script_context_v3(tx_info.data.clone(), redeemer, &script_info),
+                datum,
+            )
         }
-    }
+    })
 }
 
 /// Lift a [`ScriptPurpose`] into a V3 [`ScriptInfo`]. The two enums
 /// share constructors for Minting / Rewarding / Certifying / Voting
-/// / Proposing — Spending differs (V3 inlines the datum reference).
-///
-/// For `Spending`, the inline `Option<Datum>` is resolved per
-/// `Cardano.Ledger.Conway.TxInfo.toPlutusV3Args` /
-/// `scriptPurposeToScriptInfo`:
-///
-/// ```haskell
-/// PV3.Spending txIn ->
-///   PV3.SpendingScript txIn maybeSpendingData
-///   where
-///     maybeSpendingData = transDatum <$> getBabbageSpendingDatum utxo tx sp
-///     transDatum = PV2.Datum . dataToBuiltinData . getPlutusData
-/// ```
-///
-/// `getPlutusData` strips the ledger `MemoBytes`, so the resulting
-/// `Data` is the **canonical structural** translation
-/// (`plutus_data_to_data`) — never the verbatim wire bytes.
-fn purpose_to_script_info_v3(
-    r: &ResolvedRedeemer,
-    tx: &Transaction,
-    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
-) -> Result<ScriptInfo, PhaseTwoError> {
-    Ok(match &r.purpose {
+/// / Proposing. `Spending` differs: V3 has the datum here, if there is one
+/// (`Cardano.Ledger.Conway.TxInfo.scriptPurposeToScriptInfo`), as the canonical
+/// structural `Data` (`transDatum = PV2.Datum . dataToBuiltinData .
+/// getPlutusData`), never the bytes on the wire.
+fn purpose_to_script_info_v3(r: &ResolvedRedeemer, datum: Option<crate::data::Data>) -> ScriptInfo {
+    match &r.purpose {
         ScriptPurpose::Minting(h) => ScriptInfo::Minting(*h),
-        ScriptPurpose::Spending(out_ref) => {
-            // Resolve the spent output and run `getBabbageSpendingDatum`
-            // (inline datum first, then datum-hash witness lookup, else
-            // `Nothing`). `Nothing` is a VALID state for V3 — only the
-            // V1/V2 path treats a missing spending datum as a hard error.
-            let datum = resolved
-                .iter()
-                .find(|(i, _, _)| {
-                    i.transaction_id.0 == out_ref.tx_id && i.index as u64 == out_ref.idx
-                })
-                .and_then(|(_, spent_out, _)| {
-                    crate::redeemer_resolve::resolve_spend_datum_v3(tx, spent_out).transpose()
-                })
-                .transpose()?
-                // `transDatum = PV2.Datum . dataToBuiltinData . getPlutusData`
-                // — canonical structural Data, MemoBytes stripped.
-                .map(|d| plutus_data_to_data(&d));
-            ScriptInfo::Spending {
-                out_ref: TxOutRef {
-                    tx_id: out_ref.tx_id,
-                    idx: out_ref.idx,
-                },
-                datum,
-            }
-        }
+        ScriptPurpose::Spending(out_ref) => ScriptInfo::Spending {
+            out_ref: out_ref.clone(),
+            datum,
+        },
         ScriptPurpose::Rewarding(c) => ScriptInfo::Rewarding(c.clone()),
         ScriptPurpose::Certifying(idx, c) => ScriptInfo::Certifying(*idx, c.clone()),
         ScriptPurpose::Voting(v) => ScriptInfo::Voting(v.clone()),
         ScriptPurpose::Proposing(idx, p) => ScriptInfo::Proposing(*idx, p.clone()),
-        // Dijkstra `DijkstraGuarding(ScriptHash)` — Sum 6.
-        // Issue #475 Phase 3.5.
+        // Dijkstra `DijkstraGuarding(ScriptHash)`, Sum 6.
         ScriptPurpose::Guarding(h) => ScriptInfo::Guarding(*h),
-    })
+    }
 }
 
 // The `UplcError` import keeps the script-eval-failure path's
@@ -2688,6 +2683,17 @@ mod tests {
         program.to_cbor().unwrap()
     }
 
+    /// The one redeemer of a transaction.
+    fn only_redeemer<'a>(
+        tx: &'a Transaction,
+        resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)],
+    ) -> ResolvedRedeemer<'a> {
+        let mut all = crate::redeemer_resolve::resolve_redeemers(tx, resolved, 10)
+            .expect("redeemer resolves");
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
     /// Build a minimal V3 `ResolvedRedeemer` using the supplied script bytes.
     /// Returns `(tx, resolved, resolved_redeemer)` ready for `eval_resolved_redeemer`.
     #[allow(clippy::type_complexity)]
@@ -2700,7 +2706,6 @@ mod tests {
             dugite_primitives::transaction::TransactionOutput,
             Vec<u8>,
         )>,
-        crate::redeemer_resolve::ResolvedRedeemer,
     ) {
         use dugite_primitives::address::{Address, EnterpriseAddress};
         use dugite_primitives::credentials::Credential as PrimCred;
@@ -2796,12 +2801,69 @@ mod tests {
             raw_witness_cbor: None,
         };
         let resolved = vec![(input, spent_out, vec![])];
-        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10)
-            .expect("redeemer resolves")
-            .into_iter()
-            .next()
-            .unwrap();
-        (tx, resolved, resolved_redeemer)
+        (tx, resolved)
+    }
+
+    /// The contexts of a transaction's redeemers hold one `TxInfo`, and a datum
+    /// that several spent outputs have is the one in the `TxInfo`.
+    #[test]
+    fn the_contexts_of_a_transaction_share_its_info_and_datums() {
+        use crate::data::Data;
+        use dugite_primitives::transaction::{OutputDatum, PlutusData};
+        let (mut tx, mut resolved) = minimal_v3_setup(trace_then_unit_v3_script("x"));
+        let datum = PlutusData::Constr(0, vec![PlutusData::Bytes(vec![7; 100])]);
+        let cbor = plutus_data_to_data(&datum).to_cbor().unwrap();
+        tx.witness_set.plutus_data = vec![datum];
+        resolved[0].1.datum = OutputDatum::DatumHash(dugite_primitives::hash::blake2b_256(&cbor));
+        let mut second = resolved[0].clone();
+        second.0.index = 1;
+        tx.body.inputs.push(second.0.clone());
+        resolved.push(second);
+        let mut third = resolved[0].clone();
+        third.0.index = 2;
+        third.1.datum = OutputDatum::InlineDatum {
+            data: PlutusData::Integer(5.into()),
+            raw_cbor: None,
+        };
+        tx.body.inputs.push(third.0.clone());
+        resolved.push(third);
+        for index in [1, 2] {
+            let mut redeemer = tx.witness_set.redeemers[0].clone();
+            redeemer.index = index;
+            tx.witness_set.redeemers.push(redeemer);
+        }
+
+        let mut cache = TxInfoCache::new();
+        let redeemers = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10).unwrap();
+        let fields = |d: &Data| match d {
+            Data::Constr(_, fields) => fields.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut contexts: Vec<_> = redeemers
+            .iter()
+            .map(|r| {
+                let built =
+                    build_script_context(&mut cache, &tx, &resolved, r, &slot_cfg(), 10).unwrap();
+                (
+                    fields(&built.0),
+                    built.1.expect("the spent output has a datum"),
+                )
+            })
+            .collect();
+        assert_eq!(contexts.len(), 3);
+        let other = contexts.pop().unwrap();
+        assert_eq!(other.1, plutus_data_to_data(&PlutusData::Integer(5.into())));
+        assert_ne!(contexts[0].0, contexts[1].0, "they differ in the purpose");
+        let info = fields(&contexts[0].0[0]);
+        assert!(info.same(&fields(&contexts[1].0[0])));
+        let Data::Map(datums) = &info[10] else {
+            panic!("the datums are a map");
+        };
+        for (context, datum) in &contexts {
+            let info = fields(&context[2]);
+            assert_eq!(info[1], Data::constr(0, vec![datum.clone()]));
+            assert!(fields(datum).same(&fields(&datums[0].1)));
+        }
     }
 
     /// The V3 arm of the collection pass builds the V3 `TxInfo` and reports its failure.
@@ -2809,7 +2871,8 @@ mod tests {
     #[test]
     fn collect_context_v3_arm_builds_txinfo_and_reports_a_translation_failure() {
         let script_cbor = trace_then_unit_v3_script("x");
-        let (tx, resolved, r) = minimal_v3_setup(script_cbor);
+        let (tx, resolved) = minimal_v3_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let sc = slot_cfg();
 
         let mut cache = TxInfoCache::new();
@@ -2834,7 +2897,8 @@ mod tests {
     #[test]
     fn trace_single_message_captured_in_logs() {
         let script_cbor = trace_then_unit_v3_script("hello from plutus");
-        let (tx, resolved, r) = minimal_v3_setup(script_cbor);
+        let (tx, resolved) = minimal_v3_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let budget = ExBudget {
             cpu: 100_000_000,
             mem: 1_000_000,
@@ -2860,7 +2924,8 @@ mod tests {
     #[test]
     fn trace_multiple_messages_captured_in_fifo_order() {
         let script_cbor = trace_triple_v3_script();
-        let (tx, resolved, r) = minimal_v3_setup(script_cbor);
+        let (tx, resolved) = minimal_v3_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let budget = ExBudget {
             cpu: 100_000_000,
             mem: 1_000_000,
@@ -2886,7 +2951,8 @@ mod tests {
     #[test]
     fn trace_before_error_surfaces_in_error_path() {
         let script_cbor = trace_then_error_v3_script("pre-error trace");
-        let (tx, resolved, r) = minimal_v3_setup(script_cbor);
+        let (tx, resolved) = minimal_v3_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let budget = ExBudget {
             cpu: 100_000_000,
             mem: 1_000_000,
@@ -2945,7 +3011,6 @@ mod tests {
             dugite_primitives::transaction::TransactionOutput,
             Vec<u8>,
         )>,
-        crate::redeemer_resolve::ResolvedRedeemer,
     ) {
         use dugite_primitives::address::{Address, EnterpriseAddress};
         use dugite_primitives::credentials::Credential as PrimCred;
@@ -3042,12 +3107,7 @@ mod tests {
             raw_witness_cbor: None,
         };
         let resolved = vec![(input, spent_out, vec![])];
-        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10)
-            .expect("V4 redeemer resolves via script_ref")
-            .into_iter()
-            .next()
-            .unwrap();
-        (tx, resolved, resolved_redeemer)
+        (tx, resolved)
     }
 
     /// Acceptance criterion 2: "A Dijkstra tx with a V4 REFERENCE script
@@ -3058,7 +3118,8 @@ mod tests {
     #[test]
     fn smoke_v4_ref_script_runs_and_returns_unit() {
         let script_cbor = unit_returning_v3_script(); // shape-identical for V4
-        let (tx, resolved, r) = minimal_v4_ref_script_setup(script_cbor);
+        let (tx, resolved) = minimal_v4_ref_script_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         assert_eq!(
             r.language,
             ScriptLanguage::PlutusV4,
@@ -3095,7 +3156,8 @@ mod tests {
             term: Term::Lam(Rc::new(Term::Const(Constant::Integer(7.into())))),
         };
         let script_cbor = program.to_cbor().unwrap();
-        let (tx, resolved, r) = minimal_v4_ref_script_setup(script_cbor);
+        let (tx, resolved) = minimal_v4_ref_script_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let budget = ExBudget {
             cpu: 100_000_000,
             mem: 1_000_000,
@@ -3125,7 +3187,8 @@ mod tests {
     #[test]
     fn v4_script_rejected_before_dijkstra_protocol_version() {
         let script_cbor = unit_returning_v3_script();
-        let (tx, resolved, r) = minimal_v4_ref_script_setup(script_cbor);
+        let (tx, resolved) = minimal_v4_ref_script_setup(script_cbor);
+        let r = only_redeemer(&tx, &resolved);
         let budget = ExBudget {
             cpu: 100_000_000,
             mem: 1_000_000,
@@ -3168,7 +3231,8 @@ mod tests {
         };
 
         // First pass: measure the exact consumed budget with headroom.
-        let (tx, resolved, r) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let (tx, resolved) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let r = only_redeemer(&tx, &resolved);
         let outcome = eval_resolved_redeemer(
             &tx,
             &resolved,
@@ -3196,7 +3260,8 @@ mod tests {
 
         // Second pass: budget == exactly the consumed cost → must PASS,
         // with zero cpu/mem remaining (this IS "exactly N").
-        let (tx2, resolved2, r2) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let (tx2, resolved2) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let r2 = only_redeemer(&tx2, &resolved2);
         let exact_budget = ExBudget {
             cpu: n_cpu,
             mem: n_mem,
@@ -3218,7 +3283,8 @@ mod tests {
         // Third pass: budget one cpu unit BELOW consumed cost → must FAIL
         // with BudgetExhausted (never silently accepted, never a different
         // error class).
-        let (tx3, resolved3, r3) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let (tx3, resolved3) = minimal_v4_ref_script_setup(unit_returning_v3_script());
+        let r3 = only_redeemer(&tx3, &resolved3);
         let short_budget = ExBudget {
             cpu: n_cpu - 1,
             mem: n_mem,

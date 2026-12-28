@@ -474,7 +474,7 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
         // tests that need byte-exact CBOR should hook
         // `tx.witness_set.raw_redeemers_cbor` instead.
         let redeemer_data_translated =
-            crate::tx_info_populate::plutus_data_to_data(&resolved_r.redeemer_data);
+            crate::tx_info_populate::plutus_data_to_data(resolved_r.redeemer_data);
         let redeemer_proxy_cbor = redeemer_data_translated.to_cbor().unwrap_or_default();
         observer.on_redeemer(&redeemer_proxy_cbor);
 
