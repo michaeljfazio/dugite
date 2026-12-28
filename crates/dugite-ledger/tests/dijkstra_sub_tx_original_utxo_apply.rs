@@ -205,6 +205,7 @@ fn block_of(tx: Transaction) -> Block {
 /// Apply `tx` as a one-tx block over the original UTxO. On refusal the UTxO must be
 /// untouched: every original entry still there, no sub-tx output created.
 fn apply(tx: Transaction) -> Result<LedgerState, String> {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = PV;
     let mut ledger = LedgerState::new(params.clone());

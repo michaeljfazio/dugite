@@ -111,6 +111,10 @@ pub enum MempoolRefusal {
     /// No spending input of the tx is in the UTxO. The rule stops there (`whenFailureFreeDefault`),
     /// so this is the ONLY failure: no LEDGER failure may be reported with it.
     AllInputsSpent,
+    /// The tx has this form, which dugite decodes and has no rule for
+    /// (`dugite_ledger::eras::dijkstra_unjudged`). Not a failure of cardano-node: a limit of this
+    /// version. No rule is run on such a tx, so this is the only failure too.
+    Unjudged(&'static str),
     /// Votes by unelected committee members, with the text that names them. LEDGER still runs
     /// and its failures follow this one.
     UnelectedCommitteeVoters(String),
@@ -121,6 +125,11 @@ impl From<MempoolRefusal> for TxValidationError {
         TxValidationError::ConwayMempoolFailure {
             text: match refusal {
                 MempoolRefusal::AllInputsSpent => ALL_INPUTS_SPENT_TEXT.to_string(),
+                MempoolRefusal::Unjudged(form) => {
+                    format!(
+                        "The transaction has {form}, which this version of the node cannot judge."
+                    )
+                }
                 MempoolRefusal::UnelectedCommitteeVoters(text) => text,
             },
         }
@@ -159,6 +168,9 @@ pub fn mempool_only_refusal(
     pv_major: u64,
     utxo_view: &impl dugite_ledger::utxo::UtxoLookup,
 ) -> Option<MempoolRefusal> {
+    if let Some(form) = dugite_ledger::eras::dijkstra_unjudged::unjudged_form(tx) {
+        return Some(MempoolRefusal::Unjudged(form));
+    }
     // The first protocol version of Conway.
     if pv_major < 9 {
         return None;
@@ -3681,6 +3693,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor,
         }
     }

@@ -3658,6 +3658,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: ::std::collections::BTreeMap::new(),
                 guards: Vec::new(),
@@ -3669,6 +3670,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -5841,6 +5843,7 @@ mod tests {
                 pool_owners: vec![],
                 relays: vec![],
                 pool_metadata: None,
+                bls_key: None,
             }));
 
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
@@ -5990,6 +5993,7 @@ mod tests {
                 pool_owners: vec![],
                 relays: vec![],
                 pool_metadata: None,
+                bls_key: None,
             }));
 
         let errors = errors_on_network(&tx, &utxo_set, &params, NetworkId::Mainnet);
@@ -6708,6 +6712,7 @@ mod tests {
             pool_owners: vec![],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         };
         tx.body
             .certificates
@@ -6862,6 +6867,7 @@ mod tests {
                     pool_owners: vec![],
                     relays: vec![],
                     pool_metadata: None,
+                    bls_key: None,
                 }));
 
             let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
@@ -6902,6 +6908,7 @@ mod tests {
                 pool_owners: vec![],
                 relays: vec![],
                 pool_metadata: None,
+                bls_key: None,
             }));
 
         // May succeed or fail for other reasons (e.g. pool not registered) —
@@ -6973,6 +6980,7 @@ mod tests {
             pool_owners: vec![],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         };
         tx.body
             .certificates
@@ -8281,6 +8289,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
         // Add the aux_data_hash so the hash-presence predicate doesn't

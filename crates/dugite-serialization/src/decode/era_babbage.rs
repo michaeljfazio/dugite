@@ -277,6 +277,7 @@ fn empty_witness_set() -> TransactionWitnessSet {
         plutus_v1_scripts: Vec::new(),
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data: Vec::new(),
         redeemers: Vec::new(),
         raw_redeemers_cbor: None,
@@ -477,6 +478,7 @@ fn decode_babbage_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
         donation: None,
         sub_transactions: Vec::new(),
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: Vec::new(),
         direct_deposits: BTreeMap::new(),
         guards: Vec::new(), // Dijkstra+
@@ -512,8 +514,8 @@ fn read_babbage_mint_map(
     // indefinite-length. Use read_map() which handles both transparently.
     let entries = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes_cow()?;
-            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -942,6 +944,7 @@ fn decode_babbage_witness_set(
         plutus_v1_scripts,
         plutus_v2_scripts,
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data,
         redeemers,
         raw_redeemers_cbor: raw_redeemers,

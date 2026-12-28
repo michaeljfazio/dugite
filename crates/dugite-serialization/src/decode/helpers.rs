@@ -29,8 +29,9 @@ use dugite_primitives::value::Lovelace;
 use minicbor::data::Type;
 use std::collections::BTreeMap;
 
-/// `isMultiAssetSmallEnough` (`Mary/Value.hs:735-745`), checked by `decodeMultiAsset` at EVERY
-/// decoder version, on the map as decoded (after the pre-Conway zero pruning):
+/// `isMultiAssetSmallEnough` (cardano-ledger 12.0.1 `Mary/Value.hs:570-575`), checked by
+/// `decodeMultiAsset` below decoder version 12 (`:397-409`; the caller asks), on the map as
+/// decoded (after the pre-Conway zero pruning):
 /// `44 * (number of assets) + 28 * (number of policies) <= 65535`, so a value or a mint the
 /// compact representation cannot hold fails the decode ("MultiAsset is too big to compact").
 pub(crate) fn check_multiasset_small_enough<A, Q>(
@@ -182,7 +183,7 @@ const URL_MAX_BYTES: usize = 128;
 const URL_MAX_BYTES_BEFORE_V9: usize = 64;
 
 /// Haskell's `Url` and `DnsName` decoder: TEXT only (`decodeString`, so a byte string is an
-/// error in every era, and a chunked text string only from decoder version 12), at most 128
+/// error in every era, and so is a chunked text string), at most 128
 /// UTF-8 bytes from decoder version 9 and 64 below it
 /// (`ifDecoderVersionAtLeast (natVersion @9) (textDecCBOR 128) (textDecCBOR 64)`,
 /// `BaseTypes.hs:679-697`; `textSizeN` counts `lengthWord8`, `:645-655`).
@@ -192,14 +193,14 @@ pub(crate) fn read_url_text(r: &mut Reader<'_>, what: &str) -> Result<String, Se
     } else {
         URL_MAX_BYTES_BEFORE_V9
     };
-    let text = r.read_str_cow()?;
+    let text = r.read_str()?;
     if text.len() > max {
         return Err(SerializationError::CborDecode(format!(
             "{what}: {} bytes exceed the {max}-byte limit (textSizeN)",
             text.len()
         )));
     }
-    Ok(text.into_owned())
+    Ok(text.to_owned())
 }
 
 /// Read a CBOR byte string and interpret it as a `Hash<N>`.
@@ -211,7 +212,7 @@ pub(crate) fn read_url_text(r: &mut Reader<'_>, what: &str) -> Result<String, Se
 /// `N` is the expected byte count, e.g. 28 or 32. Prefer the named aliases
 /// [`read_hash28`] and [`read_hash32`] for clarity.
 pub fn read_hash<'b, const N: usize>(r: &mut Reader<'b>) -> Result<Hash<N>, SerializationError> {
-    let bytes = r.read_bytes_cow()?;
+    let bytes = r.read_bytes()?;
     if bytes.len() != N {
         return Err(SerializationError::InvalidLength {
             expected: N,
@@ -570,17 +571,9 @@ pub(crate) fn collapse_address_witnesses(
 /// -(2^64) .. 2^64-1, but not big integers, not even big integer
 /// representation of values within range".
 ///
-/// Chunk strictness inside the indefinite forms is asymmetric upstream, and
-/// dugite currently implements the strict side of both:
-/// - **text** — `decodeStringIndefLen` calls plain `decodeString`, which is
-///   definite-only at every version, so a nested indefinite chunk always
-///   fails. dugite matches this unconditionally.
-/// - **bytes** — `decodeBytesIndefLen` calls `decCBOR @ByteArray`, i.e.
-///   `decodeByteArray`, which is `ifDecoderVersionAtLeast (natVersion @12)`
-///   and becomes *lenient* about a nested indefinite chunk at decoder version
-///   12 or above. Every live era through Conway is PV9-11, so the strict
-///   behaviour here is correct today; revisit alongside the other
-///   PV12/Dijkstra work (#1260) before that era goes live.
+/// The chunks of the indefinite forms must be definite strings themselves, at every version
+/// (`decodeStringIndefLen` and `decodeBytesIndefLen`, `Decoder.hs:1569-1597`, cardano-ledger
+/// 12.0.1).
 ///
 /// This is decode-acceptance only. The **encoder** stays always-definite
 /// (`encodeMetadatum` uses `encodeListLen`/`encodeMapLen`, never the indefinite

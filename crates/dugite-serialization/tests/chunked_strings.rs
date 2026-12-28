@@ -1,15 +1,12 @@
 //! Chunked (indefinite-length) byte and text strings in a transaction.
 //!
-//! Haskell's `decodeBytes` and `decodeString` accept `0x5f <chunk>* 0xff` / `0x7f <chunk>* 0xff`
-//! from decoder version 12, concatenating the chunks, and refuse them below it
-//! (`Cardano.Ledger.Binary.Decoding.Decoder`: `ifDecoderVersionAtLeast (natVersion @12)
-//! decodeBytesDefOrIndef decodeBytesDefinite`, the same shape for `decodeString`). Every hash,
-//! `Url`, `DnsName` and IP address decoder goes through them, and so does the `#6.24` payload of
-//! a script reference or an inline datum. These tests drive the public transaction decoder, the
+//! Haskell's `decodeBytes`, `decodeByteArray` and `decodeString` take a definite string and
+//! nothing else, at every version (cardano-ledger 12.0.1,
+//! `Cardano/Ledger/Binary/Decoding/Decoder.hs:354-359, 1380-1384, 1551-1556`). Every hash, `Url`,
+//! `DnsName` and IP address decoder goes through them, and so does the `#6.24` payload of a
+//! script reference or an inline datum. These tests drive the public transaction decoder, the
 //! consumer the block path uses, with ONE site at a time written chunked.
 
-use dugite_primitives::hash::blake2b_256;
-use dugite_primitives::transaction::{Certificate, OutputDatum, Relay, ScriptRef, Transaction};
 use dugite_serialization::decode_transaction;
 
 const DIJKSTRA: u16 = 7;
@@ -66,37 +63,15 @@ fn string(major: u8, content: &[u8], chunked: bool) -> Vec<u8> {
     v
 }
 
-/// What to write: which site is chunked, and sites replaced by exact wire bytes.
-#[derive(Default, Clone)]
-struct Spec {
-    chunk: &'static str,
-    over: Vec<(&'static str, Vec<u8>)>,
-}
+/// The one site to write chunked, or an empty name.
+struct Spec(&'static str);
 
 impl Spec {
-    fn chunked(site: &'static str) -> Self {
-        Spec {
-            chunk: site,
-            over: vec![],
-        }
-    }
-    fn with(site: &'static str, wire: Vec<u8>) -> Self {
-        Spec {
-            chunk: "",
-            over: vec![(site, wire)],
-        }
-    }
     fn bytes(&self, site: &str, content: &[u8]) -> Vec<u8> {
-        match self.over.iter().find(|(s, _)| *s == site) {
-            Some((_, wire)) => wire.clone(),
-            None => string(2, content, self.chunk == site),
-        }
+        string(2, content, self.0 == site)
     }
     fn text(&self, site: &str, content: &str) -> Vec<u8> {
-        match self.over.iter().find(|(s, _)| *s == site) {
-            Some((_, wire)) => wire.clone(),
-            None => string(3, content.as_bytes(), self.chunk == site),
-        }
+        string(3, content.as_bytes(), self.0 == site)
     }
 }
 
@@ -188,10 +163,9 @@ fn tx_for(era: u16, body: &[u8]) -> Vec<u8> {
     tx
 }
 
-fn decode(era: u16, spec: &Spec) -> Result<(Transaction, Vec<u8>), String> {
-    let body = body(spec, era != BABBAGE);
-    decode_transaction(era, &tx_for(era, &body))
-        .map(|t| (t, body))
+fn decode(era: u16, spec: &Spec) -> Result<(), String> {
+    decode_transaction(era, &tx_for(era, &body(spec, era != BABBAGE)))
+        .map(drop)
         .map_err(|e| e.to_string())
 }
 
@@ -202,197 +176,17 @@ fn sites_for(era: u16) -> Vec<&'static str> {
         .collect()
 }
 
+/// One site at a time, so a reader that takes chunks cannot hide behind an earlier site that
+/// fails first.
 #[test]
-fn dijkstra_every_chunked_site_decodes_to_the_definite_value() {
-    let (plain, plain_body) = decode(DIJKSTRA, &Spec::default()).expect("definite decodes");
-    for site in sites_for(DIJKSTRA) {
-        let (chunk, chunk_body) = decode(DIJKSTRA, &Spec::chunked(site))
-            .unwrap_or_else(|e| panic!("{site}: chunked form refused at Dijkstra: {e}"));
-        assert_ne!(chunk_body, plain_body, "{site}: the wire really differs");
-        assert_eq!(plain.body.inputs, chunk.body.inputs, "{site}");
-        assert_eq!(plain.body.certificates, chunk.body.certificates, "{site}");
-        assert_eq!(plain.body.mint, chunk.body.mint, "{site}");
-        assert_eq!(
-            plain.body.auxiliary_data_hash, chunk.body.auxiliary_data_hash,
-            "{site}"
-        );
-        assert_eq!(
-            plain.body.outputs[0].value, chunk.body.outputs[0].value,
-            "{site}"
-        );
-        assert_eq!(
-            plain.body.outputs[0].address, chunk.body.outputs[0].address,
-            "{site}"
-        );
-        // The transaction id is over the ORIGINAL body bytes, not a re-encode.
-        assert_eq!(chunk.hash, blake2b_256(&chunk_body), "{site}");
-        assert_eq!(plain.hash, blake2b_256(&plain_body), "{site}");
-        assert_ne!(chunk.hash, plain.hash, "{site}");
-    }
-}
-
-#[test]
-fn dijkstra_chunked_values_are_the_concatenated_chunks() {
-    let (tx, _) = decode(DIJKSTRA, &Spec::chunked("anchor_url")).unwrap();
-    let Certificate::RegDRep { anchor, .. } = &tx.body.certificates[0] else {
-        panic!("expected a DRep registration");
-    };
-    assert_eq!(
-        anchor.as_ref().unwrap().url,
-        "https://example.org/drep.json"
-    );
-    let (tx, _) = decode(DIJKSTRA, &Spec::chunked("relay_dns")).unwrap();
-    let Certificate::PoolRegistration(pool) = &tx.body.certificates[1] else {
-        panic!("expected a pool registration");
-    };
-    assert_eq!(
-        pool.relays[0],
-        Relay::MultiHostName {
-            dns_name: "relay.example.org".into()
-        }
-    );
-    let (tx, _) = decode(DIJKSTRA, &Spec::chunked("ipv4")).unwrap();
-    let Certificate::PoolRegistration(pool) = &tx.body.certificates[1] else {
-        panic!()
-    };
-    assert!(matches!(
-        pool.relays[1],
-        Relay::SingleHostAddr {
-            ipv4: Some([10, 0, 0, 1]),
-            ..
-        }
-    ));
-    let (tx, _) = decode(DIJKSTRA, &Spec::chunked("pool_md_url")).unwrap();
-    let Certificate::PoolRegistration(pool) = &tx.body.certificates[1] else {
-        panic!()
-    };
-    assert_eq!(
-        pool.pool_metadata.as_ref().unwrap().url,
-        "https://example.org/pool.json"
-    );
-}
-
-#[test]
-fn dijkstra_chunked_datum_and_script_reference_payloads() {
-    // Inline datum with a chunked `#6.24` payload: the datum is still `1`.
-    let (tx, _) = decode(DIJKSTRA, &Spec::chunked("datum_payload")).unwrap();
-    assert!(
-        matches!(tx.body.outputs[0].datum, OutputDatum::InlineDatum { .. }),
-        "{:?}",
-        tx.body.outputs[0].datum
-    );
-    // The script reference keeps the ORIGINAL bytes of the native script: those are hashed.
-    for site in ["scriptref_keyhash", "scriptref_payload"] {
-        let spec = Spec::chunked(site);
-        let (tx, _) = decode(DIJKSTRA, &spec).unwrap();
-        let Some(ScriptRef::NativeScript { raw_cbor, .. }) = &tx.body.outputs[0].script_ref else {
-            panic!("{site}: expected a native script reference");
-        };
-        // A chunked payload is concatenated first, so the script inside it is the definite one.
-        let want = if site == "scriptref_keyhash" {
-            native_script(&spec)
-        } else {
-            native_script(&Spec::default())
-        };
-        assert_eq!(raw_cbor.as_deref(), Some(want.as_slice()), "{site}");
-    }
-}
-
-/// Below version 12 `decodeBytes` / `decodeString` are the plain definite-only cborg decoders:
-/// a chunked string at ANY site is refused, in every pre-Dijkstra era, one site at a time (so a
-/// reader that gained chunk support cannot hide behind an earlier site that fails first).
-#[test]
-fn before_dijkstra_every_chunked_site_is_refused() {
-    for era in [CONWAY, BABBAGE] {
-        decode(era, &Spec::default()).expect("the definite twin decodes");
+fn every_chunked_site_is_refused_in_every_era() {
+    for era in [DIJKSTRA, CONWAY, BABBAGE] {
+        decode(era, &Spec("")).expect("the definite twin decodes");
         for site in sites_for(era) {
-            let err = decode(era, &Spec::chunked(site))
+            let err = decode(era, &Spec(site))
                 .err()
                 .unwrap_or_else(|| panic!("era {era}: chunked {site} was accepted"));
             assert!(err.contains("indefinite"), "era {era} {site}: {err}");
         }
     }
-}
-
-fn err_of(spec: Spec) -> String {
-    decode(DIJKSTRA, &spec).expect_err("must be refused")
-}
-
-#[test]
-fn dijkstra_refuses_a_chunk_of_the_wrong_kind_by_name() {
-    let thirty_two = [0x01u8; 32];
-    let mut nested = vec![0x5f, 0x5f, 0x58, 0x20];
-    nested.extend(thirty_two);
-    nested.extend([0xff, 0xff]);
-    let e = err_of(Spec::with("txid", nested));
-    assert!(
-        e.contains("read_indef_bytes") && e.contains("indefinite bytes"),
-        "{e}"
-    );
-
-    // A text chunk inside a byte string, 32 bytes in total.
-    let mut mixed = vec![0x5f, 0x78, 0x20];
-    mixed.extend([b'a'; 32]);
-    mixed.push(0xff);
-    let e = err_of(Spec::with("txid", mixed));
-    assert!(
-        e.contains("read_indef_bytes") && e.contains("string"),
-        "{e}"
-    );
-
-    // Text side: a nested indefinite text chunk, and a bytes chunk inside text.
-    let e = err_of(Spec::with(
-        "anchor_url",
-        vec![0x7f, 0x7f, 0x61, b'x', 0xff, 0xff],
-    ));
-    assert!(
-        e.contains("read_str_owned") && e.contains("indefinite string"),
-        "{e}"
-    );
-    let e = err_of(Spec::with("anchor_url", vec![0x7f, 0x41, b'x', 0xff]));
-    assert!(e.contains("read_str_owned") && e.contains("bytes"), "{e}");
-}
-
-#[test]
-fn dijkstra_checks_lengths_after_concatenation_and_allows_empty_chunks() {
-    // 27 bytes in chunks is not a 28-byte hash.
-    let mut short = vec![0x5f, 0x41, 0x22, 0x58, 26];
-    short.extend([0x22u8; 26]);
-    short.push(0xff);
-    let e = err_of(Spec::with("drep_keyhash", short));
-    assert!(e.contains("28") && e.contains("27"), "{e}");
-    // Wrong IPv4 total: 2 + 1 bytes.
-    let e = err_of(Spec::with("ipv4", vec![0x5f, 0x42, 1, 2, 0x41, 3, 0xff]));
-    assert!(e.contains("ipv4: expected 4 bytes, got 3"), "{e}");
-    let e = err_of(Spec::with("ipv6", vec![0x5f, 0x42, 1, 2, 0x41, 3, 0xff]));
-    assert!(e.contains("ipv6: expected 16 bytes, got 3"), "{e}");
-    // `5f ff` is the empty string: a hash of length 0.
-    let e = err_of(Spec::with("txid", vec![0x5f, 0xff]));
-    assert!(
-        e.contains("expected 32") || e.contains("InvalidLength"),
-        "{e}"
-    );
-
-    // 28 bytes in uneven chunks, with an empty chunk in front, is a key hash.
-    let mut ok = vec![0x5f, 0x40, 0x41, 0x22, 0x58, 27];
-    ok.extend([0x22u8; 27]);
-    ok.push(0xff);
-    let (tx, _) = decode(DIJKSTRA, &Spec::with("drep_keyhash", ok)).unwrap();
-    let (plain, _) = decode(DIJKSTRA, &Spec::default()).unwrap();
-    assert_eq!(tx.body.certificates, plain.body.certificates);
-    // An empty text chunk is allowed, and `7f ff` is the empty url.
-    let (tx, _) = decode(
-        DIJKSTRA,
-        &Spec::with("anchor_url", vec![0x7f, 0x60, 0x61, b'x', 0xff]),
-    )
-    .unwrap();
-    let Certificate::RegDRep { anchor, .. } = &tx.body.certificates[0] else {
-        panic!()
-    };
-    assert_eq!(anchor.as_ref().unwrap().url, "x");
-    let (tx, _) = decode(DIJKSTRA, &Spec::with("anchor_url", vec![0x7f, 0xff])).unwrap();
-    let Certificate::RegDRep { anchor, .. } = &tx.body.certificates[0] else {
-        panic!()
-    };
-    assert_eq!(anchor.as_ref().unwrap().url, "");
 }

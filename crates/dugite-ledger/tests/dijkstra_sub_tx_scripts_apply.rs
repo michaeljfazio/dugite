@@ -306,6 +306,7 @@ fn block_of(tx: Transaction) -> Block {
 
 /// Apply the case's transaction as a one-tx block; `Ok` or the error text.
 fn apply(case: &Case) -> Result<(), String> {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let (tx, utxos) = build(case);
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = PV;

@@ -877,6 +877,7 @@ impl<'a> Gen<'a> {
                 url: self.bounded_text(64),
                 hash: self.hash32().as_bytes().to_vec(),
             }),
+            bls_key: None,
         }
     }
 }
@@ -917,11 +918,14 @@ impl Gen<'_> {
     ///
     /// The variant indices below are this generator's own; the mapping to wire
     /// tags is in `encode_certificate`. Indices 0-16 are exactly the tags
-    /// still valid in Conway/Dijkstra (`choice(17)` excludes 17 and 18).
+    /// still valid in Conway (`choice(17)` excludes 17 and 18).
     pub fn certificate_for(&mut self, era: Era) -> Certificate {
         // Indices whose wire tag is <= 6, i.e. representable before Conway.
         const PRE_CONWAY_VARIANTS: [u8; 7] = [0, 1, 4, 5, 6, 17, 18];
-        let index = if era >= Era::Conway {
+        let index = if era >= Era::Dijkstra {
+            // Dijkstra has no registration without a deposit (0 and 1).
+            2 + self.choice(15)
+        } else if era == Era::Conway {
             self.choice(17)
         } else {
             PRE_CONWAY_VARIANTS[(self.byte() as usize) % PRE_CONWAY_VARIANTS.len()]
@@ -1538,6 +1542,7 @@ impl Gen<'_> {
     ///   Alonzo    + 3 (plutus_v1), 4 (plutus_data), 5 (redeemers)
     ///   Babbage   + 6 (plutus_v2)
     ///   Conway    + 7 (plutus_v3)
+    ///   Dijkstra  + 8 (plutus_v4)
     pub fn witness_set_for(&mut self, era: Era) -> TransactionWitnessSet {
         let has_plutus_v1 = era >= Era::Alonzo;
         let has_plutus_v2 = era >= Era::Babbage;
@@ -1631,6 +1636,11 @@ impl Gen<'_> {
             } else {
                 Vec::new()
             },
+            plutus_v4_scripts: if era >= Era::Dijkstra {
+                script_list(self, 4)
+            } else {
+                Vec::new()
+            },
             plutus_data: if has_plutus_v1 {
                 dedup_preserving_order((0..datums).map(|_| self.plutus_data(2)).collect())
             } else {
@@ -1645,6 +1655,18 @@ impl Gen<'_> {
             raw_plutus_data_cbor: None,
             original_script_data_hash: None,
         }
+    }
+
+    /// Body key 24: a credential to its data or null, each credential once.
+    fn required_top_level_guards(&mut self) -> Vec<(Credential, Option<PlutusData>)> {
+        let n = self.collection_len(4);
+        let guards = (0..n)
+            .map(|_| {
+                let credential = self.credential();
+                (credential, self.chance(128).then(|| self.plutus_data(2)))
+            })
+            .collect();
+        dedup_preserving_order_by_key(guards, |(credential, _)| credential.clone())
     }
 
     pub fn auxiliary_data(&mut self) -> AuxiliaryData {
@@ -1675,6 +1697,12 @@ impl Gen<'_> {
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: if era >= Era::Dijkstra {
+                let n = self.collection_len(4);
+                (0..n).map(|_| self.bytes(64)).collect()
+            } else {
+                Vec::new()
+            },
             raw_cbor: None,
         }
     }
@@ -1938,6 +1966,11 @@ impl Gen<'_> {
             donation: (has_conway_gov && self.chance(128)).then(|| self.positive_lovelace()),
             sub_transactions: if dijkstra { sub_txs } else { Vec::new() },
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: if dijkstra {
+                self.required_top_level_guards()
+            } else {
+                Vec::new()
+            },
             account_balance_intervals: if dijkstra {
                 balance_intervals
             } else {
@@ -2215,7 +2248,23 @@ fn canonicalise_set_order(tx: &mut Transaction) {
     // (`Data/OSet/Strict.hs` L112-113): it is left as generated, unique and unsorted, so a
     // reordering by the encoder stays visible.
 
+    // From Dijkstra the owners of a pool are written as the `Set` they are, and key 24 as the
+    // `Map` it is.
+    if tx.era >= Era::Dijkstra {
+        let subs = &mut tx.body.sub_transactions;
+        let sub_certs = subs.iter_mut().flat_map(|sub| &mut sub.certificates);
+        for cert in tx.body.certificates.iter_mut().chain(sub_certs) {
+            if let Certificate::PoolRegistration(pool) = cert {
+                pool.pool_owners.sort();
+            }
+        }
+        tx.body
+            .required_top_level_guards
+            .sort_by_key(|g| g.0.clone());
+    }
+
     for sub in &mut tx.body.sub_transactions {
+        sub.required_top_level_guards.sort_by_key(|g| g.0.clone());
         sub.inputs.sort();
         sub.reference_inputs.sort();
         // #1010: a sub-tx's own witness set goes through the SAME
@@ -2486,6 +2535,7 @@ impl Gen<'_> {
             donation: self.chance(128).then(|| self.positive_lovelace()),
             direct_deposits,
             account_balance_intervals: balance_intervals,
+            required_top_level_guards: self.required_top_level_guards(),
             auxiliary_data_hash: self.chance(160).then(|| self.hash32()),
             witness_set: self.witness_set_for(Era::Dijkstra),
             auxiliary_data: self

@@ -1733,6 +1733,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -1760,6 +1761,7 @@ mod tests {
             pool_owners: vec![],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         }
     }
 

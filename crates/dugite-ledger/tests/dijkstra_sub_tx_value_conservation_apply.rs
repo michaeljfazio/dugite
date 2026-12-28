@@ -237,6 +237,7 @@ fn block_of(era: Era, pv: u64, tx: Transaction) -> Block {
 /// registered as a stake account holding REWARD_BALANCE. A refused block must
 /// leave every original input unspent.
 fn apply(era: Era, tx: Transaction) -> Result<LedgerState, String> {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let pv = if era == Era::Dijkstra { 12 } else { 10 };
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = pv;

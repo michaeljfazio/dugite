@@ -58,6 +58,7 @@ pub mod rules;
 // M4c: Conway (7), Dijkstra (8).
 #[cfg(test)]
 mod aux_data_model;
+pub(crate) mod dijkstra_tx;
 pub(crate) mod era_allegra;
 pub(crate) mod era_alonzo;
 pub(crate) mod era_babbage;
@@ -360,12 +361,8 @@ pub fn decode_transaction(era_id: u16, tx_cbor: &[u8]) -> Result<Transaction, Se
         3 => era_alonzo::decode_alonzo_family_tx_standalone(tx_cbor, Era::Mary),
         4 => era_alonzo::decode_alonzo_family_tx_standalone(tx_cbor, Era::Alonzo),
         5 => era_babbage::decode_babbage_tx_standalone(tx_cbor),
-        6 => era_conway::decode_conway_tx_standalone(tx_cbor, Era::Conway),
-        // CIP-0167: Dijkstra removes the top-level `isValid` flag. The
-        // standalone tx wire shape is array(3) — body, witness_set, aux_data
-        // — instead of Conway's array(4). Route to the Dijkstra-specific
-        // decoder so the missing element does not cause a decode error.
-        7 => era_conway::decode_dijkstra_tx_standalone(tx_cbor),
+        6 => era_conway::decode_conway_tx_standalone(tx_cbor),
+        7 => dijkstra_tx::decode_dijkstra_tx_standalone(tx_cbor),
         n => Err(SerializationError::CborDecode(format!(
             "unknown era id: {n}"
         ))),
@@ -388,7 +385,8 @@ pub fn decode_transaction_for_era(
 ) -> Result<Transaction, SerializationError> {
     use dugite_primitives::era::Era;
     match era {
-        Era::Conway | Era::Dijkstra => era_conway::decode_conway_tx_standalone(tx_cbor, era),
+        Era::Dijkstra => dijkstra_tx::decode_dijkstra_tx_any_form(tx_cbor),
+        Era::Conway => era_conway::decode_conway_tx_standalone(tx_cbor),
         Era::Byron => decode_transaction(0, tx_cbor),
         Era::Shelley => decode_transaction(1, tx_cbor),
         Era::Allegra => decode_transaction(2, tx_cbor),

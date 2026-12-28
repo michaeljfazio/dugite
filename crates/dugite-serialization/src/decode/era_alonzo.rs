@@ -381,6 +381,7 @@ fn empty_witness_set() -> TransactionWitnessSet {
         plutus_v1_scripts: Vec::new(),
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data: Vec::new(),
         redeemers: Vec::new(),
         raw_redeemers_cbor: None,
@@ -563,6 +564,7 @@ pub(crate) fn decode_alonzo_tx_body(
         donation: None,
         sub_transactions: Vec::new(), // Dijkstra+
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: Vec::new(), // Dijkstra+
         direct_deposits: BTreeMap::new(),      // Dijkstra+
         guards: Vec::new(),                    // Dijkstra+
@@ -672,8 +674,8 @@ fn read_multiasset_map_u64(
     // indefinite-length. Use read_map() which handles both transparently.
     let entries = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes_cow()?;
-            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -745,8 +747,8 @@ fn read_mint_map(
     let entries = r.read_map(
         |r| {
             // key: policy_id bytes(28)
-            let policy_bytes = r.read_bytes_cow()?;
-            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -811,8 +813,8 @@ fn read_alonzo_certificate(r: &mut Reader<'_>) -> Result<Certificate, Serializat
 /// certificate path is `era_shelley::read_shelley_certificate`).
 #[cfg(test)]
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes_cow()?;
-    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes()?;
+    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
@@ -961,6 +963,7 @@ pub(crate) fn decode_alonzo_witness_set(
         plutus_v1_scripts,
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data,
         redeemers,
         raw_redeemers_cbor: raw_redeemers,
@@ -1323,10 +1326,6 @@ pub(crate) fn decode_alonzo_aux_data_map(
 /// (`metadata`) and 1 (`native_scripts`) carry no `guardPlutus` gate and are
 /// valid in every era that reaches this branch.
 ///
-/// `AuxiliaryData` has no `plutus_v4_scripts` field, so a Dijkstra key 5 (`guardPlutus
-/// PlutusV4`, decoder PV >= 12) is decoded as a list of byte strings and dropped; the
-/// aux-data hash covers `raw_cbor`, which keeps it. Below Dijkstra key 5 is rejected.
-///
 /// Byron/Shelley/Allegra/Mary cannot reach the tag-259 branch at all: their `TxAuxData`
 /// has no `Tag` arm, so [`decode_alonzo_auxiliary_data`] rejects the tag before any key.
 ///
@@ -1353,7 +1352,7 @@ fn max_aux_data_key(era: Era) -> u64 {
 
 /// The `Version` cardano-ledger decodes `era`'s blocks and transactions with
 /// (`eraProtVerLow`). Aux-data grammar branches on it through `ifDecoderVersionAtLeast`:
-/// the `RecD` / `decodeRecordNamed` split and indefinite Plutus bytes at 12, duplicate
+/// the `RecD` / `decodeRecordNamed` split at 12, duplicate
 /// metadata labels at 9, and `guardPlutus` (see [`max_aux_data_key`]).
 fn aux_decoder_version(era: Era) -> u8 {
     crate::decode::reader::decoder_version_for_era(era)
@@ -1396,19 +1395,11 @@ fn read_aux_native_script_list(
     Ok(scripts)
 }
 
-/// `decCBOR :: [PlutusBinary]`: a list of byte strings. `PlutusBinary` decodes through
-/// `decodeByteArray`, which accepts an indefinite byte string only from decoder version 12
-/// (`Decoder.hs:1429-1448`).
-fn read_aux_plutus_list(r: &mut Reader<'_>, era: Era) -> Result<Vec<Vec<u8>>, SerializationError> {
-    let indefinite_bytes = aux_decoder_version(era) >= 12;
+/// `decCBOR :: [PlutusBinary]`: a list of definite byte strings (`decodeByteArray`).
+fn read_aux_plutus_list(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, SerializationError> {
     let mut scripts = Vec::new();
     r.for_each_array_item(|r| {
-        if !indefinite_bytes && r.peek_major()? != Type::Bytes {
-            return Err(SerializationError::CborDecode(format!(
-                "{era:?} auxiliary_data: plutus script must be a definite byte string"
-            )));
-        }
-        scripts.push(r.read_bytes_owned()?);
+        scripts.push(r.read_bytes_vec()?);
         Ok(())
     })?;
     Ok(scripts)
@@ -1476,6 +1467,7 @@ pub(crate) fn decode_alonzo_auxiliary_data(
     let mut plutus_v1_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_v2_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_v3_scripts: Vec<Vec<u8>> = Vec::new();
+    let mut plutus_v4_scripts: Vec<Vec<u8>> = Vec::new();
 
     let has_array_form = !matches!(era, Era::Byron | Era::Shelley);
     let has_tag_form = !matches!(era, Era::Byron | Era::Shelley | Era::Allegra | Era::Mary);
@@ -1512,14 +1504,10 @@ pub(crate) fn decode_alonzo_auxiliary_data(
                     // Plutus script vectors, each gated on `max_key` (issue #1014 - the
                     // `guardPlutus`-derived per-era floor: key 2 needs Alonzo+, key 3
                     // Babbage+, key 4 Conway+, key 5 Dijkstra).
-                    2 if max_key >= 2 => plutus_v1_scripts = read_aux_plutus_list(r, era)?,
-                    3 if max_key >= 3 => plutus_v2_scripts = read_aux_plutus_list(r, era)?,
-                    4 if max_key >= 4 => plutus_v3_scripts = read_aux_plutus_list(r, era)?,
-                    // `plutus_v4_script`: `AuxiliaryData` has no field for it, so the list is
-                    // validated and dropped. The aux-data hash covers `raw_cbor`.
-                    5 if max_key >= 5 => {
-                        read_aux_plutus_list(r, era)?;
-                    }
+                    2 if max_key >= 2 => plutus_v1_scripts = read_aux_plutus_list(r)?,
+                    3 if max_key >= 3 => plutus_v2_scripts = read_aux_plutus_list(r)?,
+                    4 if max_key >= 4 => plutus_v3_scripts = read_aux_plutus_list(r)?,
+                    5 if max_key >= 5 => plutus_v4_scripts = read_aux_plutus_list(r)?,
                     // Unknown/out-of-era key: HARD REJECT (#1014), per upstream
                     // `decoderByKey` / `auxDataField` / `invalidField`.
                     _ => {
@@ -1550,6 +1538,7 @@ pub(crate) fn decode_alonzo_auxiliary_data(
         plutus_v1_scripts,
         plutus_v2_scripts,
         plutus_v3_scripts,
+        plutus_v4_scripts,
         raw_cbor: Some(raw_bytes),
     })
 }

@@ -597,6 +597,20 @@ fn check_certificates(block: &Block) -> Result<(), LedgerError> {
     })
 }
 
+/// Refuse a block with a transaction that dugite has no rule for, in every mode.
+fn check_transaction_forms(block: &Block) -> Result<(), LedgerError> {
+    for tx in &block.transactions {
+        if let Some(form) = crate::eras::dijkstra_unjudged::unjudged_form(tx) {
+            return Err(LedgerError::UnjudgedTransaction {
+                slot: block.slot().0,
+                tx_hash: tx.hash.to_hex(),
+                form,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl LedgerState {
     /// Build a read-only rule context for era rule dispatch.
     ///
@@ -741,6 +755,7 @@ impl LedgerState {
         // Babbage+ blocks.
         let phase2_horizon = self.phase2_apply_horizon.take();
         check_certificates(block)?;
+        check_transaction_forms(block)?;
         self.sync_header_history();
         let phase2_slot_config = {
             let mut sc = self.slot_config;

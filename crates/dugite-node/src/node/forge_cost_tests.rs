@@ -317,6 +317,7 @@ fn pool_registration(i: u32) -> (Transaction, usize) {
         pool_owners: vec![key(i).verification_key().hash()],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
     cert(i, -(DEPOSIT as i64), Certificate::PoolRegistration(pool))
 }

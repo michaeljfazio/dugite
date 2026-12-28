@@ -25,13 +25,13 @@
 //! * The era decodes at version 12, where every record is read field by field, so a
 //!   structural walk measures each item exactly. [`split_block`] relies on it.
 //!
-//! What is inside a transaction is read by the decoders shared with Conway
-//! (`super::era_conway`). A transaction they do not know in full is an error, never skipped.
+//! What is inside a transaction is read by `super::dijkstra_tx`.
 
+use crate::decode::dijkstra_tx::decode_dijkstra_tx_body;
 use crate::decode::era_alonzo::skip_witness_set_with;
 use crate::decode::era_conway::{
-    decode_auxiliary_data, decode_conway_tx_body, decode_conway_witness_set, empty_witness_set,
-    read_operational_cert, read_redeemers,
+    decode_auxiliary_data, decode_conway_witness_set, empty_witness_set, read_operational_cert,
+    read_redeemers,
 };
 use crate::decode::era_shelley::DecodeMode;
 use crate::decode::header_fields::{
@@ -352,7 +352,9 @@ fn decode_transaction_in_block(
     }
     let raw_body = &block[spans.body.clone()];
     let raw_witnesses = &block[spans.witness_set.clone()];
-    let body = whole(raw_body, "transaction body", decode_conway_tx_body)?;
+    let body = whole(raw_body, "transaction body", |r, _| {
+        decode_dijkstra_tx_body(r)
+    })?;
     let witness_set = match mode {
         DecodeMode::Full => whole(raw_witnesses, "witness set", decode_conway_witness_set)?,
         DecodeMode::Minimal => {

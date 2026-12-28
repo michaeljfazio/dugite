@@ -325,6 +325,7 @@ fn ledger(before: Before) -> LedgerState {
 /// Apply the transactions as one block through `apply_block(ValidateAll)`. A refused
 /// block must leave every original input unspent.
 fn apply_all(before: Before, txs: Vec<Transaction>) -> Result<LedgerState, String> {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let mut ledger = ledger(before);
     match ledger.apply_block(&block_of(txs), BlockValidationMode::ValidateAll) {
         Ok(_) => Ok(ledger),
@@ -1034,6 +1035,7 @@ fn admit(ledger: &LedgerState, tx: &Transaction) -> Result<(), String> {
 /// they were, before any caller restores the ledger.
 #[test]
 fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     for (current, starting, refusal) in [
         (Some(0), None, None),
         (
@@ -1088,6 +1090,7 @@ fn top_level_balance_intervals_see_the_sub_transactions_as_the_reference_does() 
 /// mempool and the block agree.
 #[test]
 fn a_sub_tx_balance_interval_sees_the_sub_transactions_before_it() {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     for (declared, holds) in [(0, true), (BALANCE, false)] {
         let mut first = sub(A_INPUT, vec![recipient(5 * ADA + BALANCE)], vec![]);
         first.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(BALANCE))]);
@@ -1126,6 +1129,7 @@ fn a_sub_tx_balance_interval_sees_the_sub_transactions_before_it() {
 /// there the test is that no interval is among them.
 #[test]
 fn a_phase2_invalid_tx_is_not_held_to_its_balance_intervals() {
+    let _drafts = dugite_ledger::eras::dijkstra_unjudged::drafts::JudgeWithDrafts::new();
     let apply = |is_valid: bool| {
         let mut tx = drained_by_a_sub_tx(Some(7), Some(7));
         tx.is_valid = is_valid;

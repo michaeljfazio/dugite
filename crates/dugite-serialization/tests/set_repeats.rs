@@ -27,12 +27,6 @@ fn wide(content: &[u8]) -> Vec<u8> {
     cat(&[&[0x59, 0x00, content.len() as u8], content])
 }
 
-/// The same byte string in one chunk, a form Haskell reads from decoder version 12 only
-/// (`decodeBytes`, `Binary/Decoding/Decoder.hs` L358-363).
-fn chunked(content: &[u8]) -> Vec<u8> {
-    cat(&[&[0x5f], &short(content), &[0xff]])
-}
-
 /// The bytes of a transaction with `body` entries and `wits` entries added.
 fn tx(era: u16, body: &[(u8, &[u8])], wits: &[(u8, &[u8])]) -> Vec<u8> {
     let entries = |fields: &[(u8, &[u8])]| -> Vec<u8> {
@@ -438,46 +432,6 @@ fn one_element_twice() -> Vec<Pair> {
         proposal(&[0x01], &parameter_change(&[0xa2, 0x00, 0x01, 0x01, 0x02])),
         proposal(&[0x01], &parameter_change(&[0xa2, 0x01, 0x02, 0x00, 0x01])),
     ));
-    // The chunked byte string, from decoder version 12.
-    for (name, read, key, a, b) in [
-        (
-            "guard key hash: chunked",
-            in_body as Read,
-            14,
-            short(&[6; 28]),
-            chunked(&[6; 28]),
-        ),
-        (
-            "guard credential: chunked",
-            in_body,
-            14,
-            key_cred(short),
-            key_cred(chunked),
-        ),
-        (
-            "Plutus script: chunked",
-            in_wits,
-            3,
-            short(&[0x2a; 30]),
-            chunked(&[0x2a; 30]),
-        ),
-        (
-            "Plutus script: chunked",
-            in_wits,
-            6,
-            short(&[0x2a; 30]),
-            chunked(&[0x2a; 30]),
-        ),
-        (
-            "Plutus script: chunked",
-            in_wits,
-            7,
-            short(&[0x2a; 30]),
-            chunked(&[0x2a; 30]),
-        ),
-    ] {
-        pairs.push(pair(name, DIJ, read, key, a, b));
-    }
     // Every one of them again inside a sub-transaction, which has no collateral.
     let nested: Vec<Pair> = pairs
         .iter()
@@ -878,7 +832,13 @@ fn one_map_key_in_two_encodings_is_a_repeat() {
             &[0x82, 0, 0x18, 0],
             &[0x82, 0x01, 0x82, 0, 0],
         );
-        in_wits(era, 5, &redeemers).expect("a repeated redeemer pointer is taken");
+        // `Map.fromList` below decoder version 12, no repeats from it on.
+        let taken = in_wits(era, 5, &redeemers).is_ok();
+        assert_eq!(
+            taken,
+            era != DIJKSTRA,
+            "era {era}: a repeated redeemer pointer"
+        );
     }
 }
 

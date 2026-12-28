@@ -31,7 +31,7 @@ pub use block::{
     encode_protocol_version, encode_tpraos_header_body, encode_tx_bodies_segment,
     encode_vrf_result, encode_witness_sets_segment, into_dijkstra_header,
 };
-pub use certificate::encode_certificate;
+pub use certificate::{encode_certificate, encode_dijkstra_certificate};
 pub use governance::{
     encode_gov_action, encode_proposal_procedure, encode_voter, encode_voting_procedures,
 };
@@ -204,6 +204,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -226,6 +227,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -275,6 +277,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -323,6 +326,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -377,6 +381,7 @@ mod tests {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: Vec::new(),
@@ -388,6 +393,7 @@ mod tests {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -493,6 +499,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         };
 
@@ -932,6 +939,7 @@ mod tests {
             pool_owners: vec![Hash28::from_bytes([0x03; 28])],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         };
         let cert = Certificate::PoolRegistration(params);
         let encoded = encode_certificate(&cert);

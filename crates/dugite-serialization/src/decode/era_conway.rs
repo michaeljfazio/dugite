@@ -72,9 +72,9 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::{
     Anchor, AuxiliaryData, BootstrapWitness, Certificate, Constitution, CostModels, DRep,
     ExUnitPrices, ExUnits, GovAction, GovActionId, NativeScript, OutputDatum, PlutusData,
-    PoolParams, ProposalProcedure, ProtocolParamUpdate, Rational, Redeemer, RedeemerTag,
-    Transaction, TransactionBody, TransactionInput, TransactionOutput, TransactionWitnessSet,
-    VKeyWitness, Vote, Voter, VotingProcedure,
+    ProposalProcedure, ProtocolParamUpdate, Rational, Redeemer, RedeemerTag, Transaction,
+    TransactionBody, TransactionInput, TransactionOutput, TransactionWitnessSet, VKeyWitness, Vote,
+    Voter, VotingProcedure,
 };
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use minicbor::data::Type;
@@ -178,7 +178,7 @@ pub(crate) fn decode_conway_block_spans(
     let mut parsed_bodies: Vec<TransactionBody> = Vec::new();
     let bodies_start = r.position();
     r.for_each_array_item(|r| {
-        let body = KeepRaw::parse_with(r, |r| decode_conway_tx_body(r, era))?;
+        let body = KeepRaw::parse_with(r, |r| decode_conway_tx_body(r))?;
         raw_bodies.push(body.raw.to_vec());
         parsed_bodies.push(body.value);
         Ok(())
@@ -323,6 +323,7 @@ pub(crate) fn empty_witness_set() -> TransactionWitnessSet {
         plutus_v1_scripts: Vec::new(),
         plutus_v2_scripts: Vec::new(),
         plutus_v3_scripts: Vec::new(),
+        plutus_v4_scripts: Vec::new(),
         plutus_data: Vec::new(),
         redeemers: Vec::new(),
         raw_redeemers_cbor: None,
@@ -486,7 +487,6 @@ pub(crate) fn read_protocol_version(
 
 pub(crate) fn decode_conway_tx_body(
     r: &mut Reader<'_>,
-    era: Era,
 ) -> Result<TransactionBody, SerializationError> {
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
@@ -502,18 +502,7 @@ pub(crate) fn decode_conway_tx_body(
     let mut script_data_hash: Option<Hash32> = None;
     let mut collateral: Vec<TransactionInput> = Vec::new();
     let mut required_signers: Vec<Hash32> = Vec::new();
-    // Dijkstra TxBody key 14 — guards (issue #475 Phase 3.5).
-    //
-    // Conway:  key 14 = required_signers : set<addr_keyhash>
-    // Dijkstra: key 14 = guards          : OSet (Credential Guard)
-    //
-    // Conway takes bare key hashes only. Dijkstra takes a set of key hashes or a set of
-    // credentials, see `read_guards`.
-    //
-    // `required_signers` is still populated with the key-hash subset so all
-    // Conway-era consumers (CLI tx builder, mempool, witness validator)
-    // keep working unchanged. The full credential list is surfaced through
-    // `TransactionBody.guards` for Dijkstra+ era validation.
+    // The same key hashes as credentials, the form that Dijkstra's key 14 has.
     let mut guards: Vec<Credential> = Vec::new();
     let mut network_id: Option<u8> = None;
     let mut collateral_return: Option<TransactionOutput> = None;
@@ -524,31 +513,6 @@ pub(crate) fn decode_conway_tx_body(
     let mut proposal_procedures: Vec<ProposalProcedure> = Vec::new();
     let mut treasury_value: Option<Lovelace> = None;
     let mut donation: Option<Lovelace> = None;
-    // Dijkstra TxBody key 23 — OMap TxId (Tx SubTx era). Populated only
-    // when a Dijkstra-shaped body carries the field. Conway bodies never
-    // emit key 23 so this stays empty for them.
-    let mut sub_transactions: Vec<dugite_primitives::transaction::SubTransaction> = Vec::new();
-    // Dijkstra TxBody key 26 — account_balance_intervals (issue #475 Phase 3.3).
-    // Map { reward_account_bytes => AccountBalanceInterval } (`Map AccountAddress`). Same nuance as
-    // sub_transactions: only Dijkstra bodies emit it, but the same decoder
-    // covers both eras so the field is parsed here and dispatched to the
-    // (currently empty for Conway) `account_balance_intervals` field.
-    let mut account_balance_intervals: Vec<(
-        Vec<u8>,
-        dugite_primitives::transaction::AccountBalanceInterval,
-    )> = Vec::new();
-    // Dijkstra TxBody key 27 — starting_account_balance_intervals: the same map as key 26.
-    let mut starting_account_balance_intervals: Vec<(
-        Vec<u8>,
-        dugite_primitives::transaction::AccountBalanceInterval,
-    )> = Vec::new();
-    // Dijkstra TxBody key 25 — direct_deposits (issue #475 Phase 3.4).
-    // Map { reward_account_bytes => coin }. Wire shape mirrors withdrawals
-    // (key 5) exactly: a CBOR map keyed by 29-byte reward_account bstr.
-    // Only Dijkstra+ bodies emit it; the shared Conway+Dijkstra decoder
-    // parses it here and surfaces it through TransactionBody.direct_deposits.
-    let mut direct_deposits: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
-
     let map_len = r.read_map_header()?;
     let n_entries = match map_len {
         Some(n) => n as i64,
@@ -570,14 +534,7 @@ pub(crate) fn decode_conway_tx_body(
         i += 1;
 
         let key = r.read_uint()?;
-        match era {
-            Era::Dijkstra => crate::decode::helpers::mark_sparse_keyed_body_key(
-                &mut seen_keys,
-                key,
-                "Annotator (DijkstraTxBodyRaw 'TopTx DijkstraEra)",
-            )?,
-            _ => crate::decode::helpers::mark_body_key(&mut seen_keys, key, "TxBodyRaw")?,
-        }
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key, "TxBodyRaw")?;
         match key {
             0 => {
                 // inputs: set<transaction_input>  (tag 258 in Conway)
@@ -585,7 +542,7 @@ pub(crate) fn decode_conway_tx_body(
             }
             1 => {
                 // outputs: [* transaction_output]
-                outputs = r.read_array(|r| read_babbage_tx_output_with_raw(r, era))?;
+                outputs = r.read_array(|r| read_transaction_output(r, Era::Conway))?;
             }
             2 => {
                 fee = read_lovelace(r)?;
@@ -629,37 +586,24 @@ pub(crate) fn decode_conway_tx_body(
                 )?;
             }
             14 => {
-                // Conway: `ctbrReqSignerHashes :: Set (KeyHash Guard)` (`Conway/TxBody.hs`
-                // L136, L229-234), non-empty when supplied. A credential is refused.
-                // Dijkstra: `decodeGuards`, a plain field (`Dijkstra/TxBody.hs` L401).
-                //
-                // `required_signers` holds the key hashes in both eras; the credentials
-                // of a Dijkstra body are in `guards`.
-                let parsed = if era == Era::Dijkstra {
-                    read_guards(r)?
-                } else {
-                    let hashes = r.read_set_strict(|r| {
-                        read_hash28(r).map_err(|e| {
-                            SerializationError::CborDecode(format!(
-                                "Required Signer Hashes: expected a key hash: {e}"
-                            ))
-                        })
-                    })?;
-                    crate::decode::helpers::require_non_empty(
-                        hashes.is_empty(),
-                        "Required Signer Hashes",
-                    )?;
-                    hashes
-                        .into_iter()
-                        .map(Credential::VerificationKey)
-                        .collect()
-                };
-                for cred in &parsed {
-                    if let Credential::VerificationKey(h28) = cred {
-                        required_signers.push(h28.to_hash32_padded());
-                    }
-                }
-                guards = parsed;
+                // `ctbrReqSignerHashes :: Set (KeyHash Guard)` (`Conway/TxBody.hs` L136,
+                // L229-234), non-empty when supplied. A credential is refused.
+                let hashes = r.read_set_strict(|r| {
+                    read_hash28(r).map_err(|e| {
+                        SerializationError::CborDecode(format!(
+                            "Required Signer Hashes: expected a key hash: {e}"
+                        ))
+                    })
+                })?;
+                crate::decode::helpers::require_non_empty(
+                    hashes.is_empty(),
+                    "Required Signer Hashes",
+                )?;
+                required_signers = hashes.iter().map(Hash28::to_hash32_padded).collect();
+                guards = hashes
+                    .into_iter()
+                    .map(Credential::VerificationKey)
+                    .collect();
             }
             15 => {
                 // network_id
@@ -672,7 +616,7 @@ pub(crate) fn decode_conway_tx_body(
             }
             16 => {
                 // collateral_return: transaction_output
-                collateral_return = Some(read_babbage_tx_output_with_raw(r, era)?);
+                collateral_return = Some(read_transaction_output(r, Era::Conway)?);
             }
             17 => {
                 // total_collateral
@@ -701,7 +645,8 @@ pub(crate) fn decode_conway_tx_body(
                 // count-check applies to any set/oset, and `read_set_strict`
                 // preserves wire order (it only rejects duplicates, never
                 // reorders), so the OSet ordering is unchanged.
-                proposal_procedures = r.read_set_strict(|r| read_proposal_procedure(r, era))?;
+                proposal_procedures =
+                    r.read_set_strict(|r| read_proposal_procedure(r, Era::Conway))?;
                 crate::decode::helpers::require_non_empty(
                     proposal_procedures.is_empty(),
                     "ProposalProcedures",
@@ -717,68 +662,11 @@ pub(crate) fn decode_conway_tx_body(
                 // L226-231). An absent donation is the zero default.
                 donation = Some(read_positive_coin(r, "Treasury Donation")?);
             }
-            23 if era == Era::Dijkstra => {
-                // Dijkstra sub_transactions:
-                //   OMap TxId (Tx SubTx era)  ==  CBOR map { tx_id => sub_tx_body }
-                // Each sub_tx_body is itself a Dijkstra-SubTx-shaped CBOR map.
-                // Conway bodyFields has NO key 23, so a Conway body carrying
-                // this key falls through to the rejecting default below. The
-                // Dijkstra-routed decoder reuses this function, so we parse
-                // it here. See issue #475 Phase 3.1 / cardano-ledger
-                // `eras/dijkstra/impl/.../TxBody.hs` (key 23 emitter).
-                sub_transactions = decode_sub_transactions(r)?;
-            }
-            25 if era == Era::Dijkstra => {
-                // Dijkstra direct_deposits (issue #475 Phase 3.4):
-                //   { reward_account => coin }
-                // Wire shape is identical to withdrawals (key 5) — a CBOR
-                // map keyed by the 29-byte reward_account bstr. Conway rejects
-                // key 25 (falls through to the default). See
-                // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxBody.hs`
-                // (key 25 emitter) and `Rules.hs` (UTXOS rule integration).
-                direct_deposits = read_withdrawals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    direct_deposits.is_empty(),
-                    "DirectDeposits",
-                )?;
-            }
-            26 if era == Era::Dijkstra => {
-                // Dijkstra account_balance_intervals (issue #475 Phase 3.3):
-                //   { reward_account (29-byte AccountAddress bytes) => AccountBalanceInterval }
-                // Wire shape per
-                // `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`:
-                // each value is a CBOR `array(2)` of two `coin / null`
-                // entries — `[lower, upper]` — with at least one non-null,
-                // or a bare `coin`, the exact balance.
-                // Conway rejects key 26 (falls through to the default).
-                account_balance_intervals = decode_account_balance_intervals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    account_balance_intervals.is_empty(),
-                    "AccountBalanceIntervals",
-                )?;
-            }
-            27 if era == Era::Dijkstra => {
-                // Dijkstra starting_account_balance_intervals, on a top-level body only
-                // (`Dijkstra/TxBody.hs` L462-470: `27 | STopTx <- sTxLevel`): the same
-                // `AccountBalanceIntervals` as key 26, refused when empty
-                // (`emptyNamedFailure "StartingAccountBalanceIntervals" "non-empty"`).
-                // Conway rejects key 27 (falls through to the default).
-                starting_account_balance_intervals = decode_account_balance_intervals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    starting_account_balance_intervals.is_empty(),
-                    "StartingAccountBalanceIntervals",
-                )?;
-            }
             _ => {
-                // Unknown/invalid tx-body key — HARD REJECT, per upstream
-                // SparseKeyed bodyFields catch-all (Conway: invalidField ->
-                // cborError; Dijkstra v12+: decoderByKey _ -> Nothing ->
-                // failMsg). Each era only knows its OWN keys. Key 6 (pre-Conway
-                // `update`) is NOT in Conway OR Dijkstra bodyFields and is hard-
-                // rejected here. The 23/25/26 arms above are Dijkstra-guarded,
-                // so for Conway those keys also reach this reject.
+                // `bodyFields n = invalidField n`: a key that the era does not have is refused,
+                // the keys of Dijkstra (23 to 27) and key 6 (`update`, before Conway) included.
                 return Err(SerializationError::CborDecode(format!(
-                    "{era:?} tx body: unknown/invalid key {key}"
+                    "Conway tx body: unknown/invalid key {key}"
                 )));
             }
         }
@@ -788,7 +676,7 @@ pub(crate) fn decode_conway_tx_body(
     // L552-559, `unusedRequiredKeys` L642-653): keys 0 (inputs), 1 (outputs) and 2
     // (fee) must be present, no decoder-version gate. See #1345.
     crate::decode::helpers::require_body_keys(
-        &format!("{era:?} tx body"),
+        "Conway tx body",
         seen_keys,
         &[(0, "inputs"), (1, "outputs"), (2, "fee")],
     )?;
@@ -815,414 +703,21 @@ pub(crate) fn decode_conway_tx_body(
         proposal_procedures,
         treasury_value,
         donation,
-        sub_transactions,          // Dijkstra+ only; empty for Conway-shaped bodies
-        account_balance_intervals, // Dijkstra+ only; empty for Conway-shaped bodies
-        starting_account_balance_intervals, // Dijkstra+ only; empty for Conway-shaped bodies
-        direct_deposits,           // Dijkstra+ only; empty for Conway-shaped bodies
-        guards,                    // Dijkstra+ guards; for Conway-shaped bodies this
-                                   // contains the key-hash-only subset (every entry
-                                   // is a Credential::VerificationKey) so callers
-                                   // can iterate uniformly.
-    })
-}
-
-/// Dijkstra `guards` (body key 14), Haskell `decodeGuards` (`Dijkstra/TxBody.hs` L1663-1679).
-///
-/// The form of the FIRST element holds for the whole set: an array means every element is a
-/// credential, anything else means every element is a bare key hash. A mix is refused.
-fn read_guards(r: &mut Reader<'_>) -> Result<Vec<Credential>, SerializationError> {
-    let mut credentials = None;
-    r.read_set_strict(|r| {
-        let as_credential = match credentials {
-            Some(known) => known,
-            None => {
-                let first = matches!(r.peek_major()?, Type::Array | Type::ArrayIndef);
-                *credentials.insert(first)
-            }
-        };
-        if as_credential {
-            read_stake_credential(r)
-        } else {
-            read_hash28(r).map(Credential::VerificationKey)
-        }
-        .map_err(|e| SerializationError::CborDecode(format!("guards: {e}")))
-    })
-}
-
-/// Decode the Dijkstra `sub_transactions` field (TxBody key 23).
-///
-/// Wire shape is the CBOR encoding of `OMap TxId (Tx SubTx era)` — a bare
-/// ARRAY of values (Haskell `OMap` never encodes its keys; they are
-/// reconstructed via `HasOKey.toOKey`, #936). Each VALUE is a
-/// `DijkstraSubTx` — a plain 3-element record `[body, wits, auxData]`
-/// (oracle-verified #1010, `Tx.hs` lines 88-115 + the general
-/// `DecCBOR (Annotator (Tx l DijkstraEra))` instance, `decodeRecordNamed
-/// "DijkstraSubTx" (const 3)`), **not** a bare body map — a sub-tx has its
-/// own independent witness set (`dstWits`) and auxiliary data
-/// (`dstAuxData`), just like a top-level `Tx`. This mirrors exactly how
-/// the standalone top-level `[body, witness_set, (is_valid,) aux_data]`
-/// array is decoded a few hundred lines above
-/// (`decode_dijkstra_transaction`/`decode_conway_transaction`) — same
-/// per-element shape (`KeepRaw` body, `decode_conway_witness_set`,
-/// null-or-value aux data), just without the `is_valid` slot (sub-txs
-/// never had one; CIP-0167 only affects the top-level envelope).
-///
-/// The sub-tx's TxId (`toOKey`) is the hash of its BODY bytes only —
-/// never the whole 3-element record — matching Cardano's universal
-/// TxId-is-body-hash-only convention (confirmed: sub-txs are "keyed in
-/// the OMap by its own TxId, derived the normal way, from its own body
-/// hash"). `libs/cardano-data/.../OMap/Strict.hs`'s
-/// `decodeListLikeEnforceNoDuplicates` rejects a repeated reconstructed
-/// key outright, mirrored here via `seen`.
-fn decode_sub_transactions(
-    r: &mut Reader<'_>,
-) -> Result<Vec<dugite_primitives::transaction::SubTransaction>, SerializationError> {
-    use dugite_primitives::transaction::SubTransaction;
-    use std::collections::HashSet;
-
-    let mut out: Vec<SubTransaction> = Vec::new();
-    let mut seen: HashSet<Hash32> = HashSet::new();
-
-    r.for_each_array_item(|r| {
-        // DijkstraSubTx = [body, wits, auxData] — array(3), verbatim shape
-        // of decodeRecordNamed "DijkstraSubTx" (const 3).
-        let sub_indef = r.read_record_header("Dijkstra sub-tx [body, wits, auxData]", 3)?;
-
-        // 1. Body — capture raw bytes for TxId computation. This span is
-        // exactly the body's own bytes (KeepRaw scopes to the inner
-        // parser's consumption), never the wits/auxData that follow.
-        let body_raw = KeepRaw::parse_with(r, decode_sub_tx_body)?;
-        let mut sub = body_raw.value;
-        sub.tx_id = blake2b_256(body_raw.raw);
-        sub.raw_body_cbor = Some(body_raw.raw.to_vec());
-
-        if !seen.insert(sub.tx_id) {
-            return Err(SerializationError::CborDecode(format!(
-                "sub_transactions: duplicate sub-transaction id {} (OMap forbids duplicates)",
-                sub.tx_id.to_hex()
-            )));
-        }
-
-        // 2. Witness set — the sub-tx's OWN, independent of the parent's.
-        // Keep the witness set's raw bytes: Haskell hashes a native script over
-        // its original bytes, which a re-encode need not reproduce.
-        let wits_raw = KeepRaw::parse_with(r, |r| decode_conway_witness_set(r, Era::Dijkstra))?;
-        sub.raw_witness_cbor = Some(wits_raw.raw.to_vec());
-        sub.witness_set = wits_raw.value;
-
-        // 3. Auxiliary data — StrictMaybe: null, or a value.
-        sub.auxiliary_data = {
-            let ty = r.peek_major()?;
-            if ty == Type::Null {
-                r.read_null()?;
-                None
-            } else {
-                Some(decode_auxiliary_data(r, Era::Dijkstra)?)
-            }
-        };
-        r.close_record(sub_indef)?;
-
-        out.push(sub);
-        Ok(())
-    })?;
-
-    // `decodeSubTransactions` (`Dijkstra/TxBody.hs:472-476`, cardano-ledger 8af7a3a915) is
-    // `decodeNonEmptySetLikeEnforceNoDuplicatesAnn`: `decodeNonEmptyList` refuses an empty one.
-    crate::decode::helpers::require_non_empty(out.is_empty(), "SubTransactions")?;
-
-    Ok(out)
-}
-
-/// Decode a Dijkstra SubTx body (`DijkstraSubTxBodyRaw`).
-///
-/// Oracle-verified key table against `IntersectMBO/cardano-ledger` pinned
-/// SHA `4849c13d6f70e5ab46add9af6e0ec5c537b61f69` (#1010) — see the doc
-/// comment on `dugite_primitives::transaction::SubTransaction` for the
-/// full table with upstream field names. Every key here reuses the EXACT
-/// same decode helper the top-level Dijkstra/Conway tx body uses for the
-/// identically-numbered field a few hundred lines above
-/// (`decode_conway_tx_body`) — same wire shape, same key number, per the
-/// oracle's direct comparison of both `encodeTxBodyRaw` clauses.
-///
-/// Key 24 (`required_top_level_guards` /
-/// `dstbrRequiredTopLevelGuards`) is a Dijkstra-only concept with no
-/// Conway analog and a wire shape (`encodeMap encCBOR
-/// (encodeNullStrictMaybe encCBOR)`) not yet modelled on
-/// `SubTransaction` — deliberately left unmodelled rather than guessed
-/// at. It, and every other unknown key (including the GADT-excluded
-/// TopTx-only keys 2/13/16/17/23/27 — a sub-tx has no fee/collateral/
-/// nested-sub-tx fields at all, confirmed by the decoder's own required-key
-/// list `SSubTx -> [(0,"inputs"),(1,"outputs")]`), HARD REJECTS, matching
-/// this file's own established pattern for the top-level tx body's
-/// unknown-key catch-all a few lines above (`{era:?} tx body:
-/// unknown/invalid key {key}`) and upstream's `SparseKeyed` `decoderByKey
-/// _ -> Nothing -> failMsg`. Before #1010 this arm silently `r.skip()`-ped
-/// ANY key it didn't model — a sub-tx carrying certs/mint/withdrawals/
-/// votes decoded SUCCESSFULLY with all of that discarded, then applied
-/// with none of those effects: the parent OMap key's hash-of-bytes
-/// invariant keeps the TxId correct while the APPLIED LEDGER STATE
-/// silently diverges from what the same bytes mean upstream. That is
-/// strictly worse than a decode failure: both nodes agree on the id and
-/// disagree on the ledger.
-pub(crate) fn decode_sub_tx_body(
-    r: &mut Reader<'_>,
-) -> Result<dugite_primitives::transaction::SubTransaction, SerializationError> {
-    use dugite_primitives::transaction::SubTransaction;
-
-    let mut sub = SubTransaction::default();
-    // Keys seen in the sub-tx body map, for the required-key check below (#1345).
-    let mut seen_keys: u64 = 0;
-
-    let len = r.read_map_header()?;
-    let total: i64 = len.map(|n| n as i64).unwrap_or(-1);
-    let mut i: i64 = 0;
-    loop {
-        if total >= 0 && i >= total {
-            break;
-        }
-        if total < 0 {
-            let ty = r.peek_major()?;
-            if ty == minicbor::data::Type::Break {
-                r.skip()?;
-                break;
-            }
-        }
-        i += 1;
-        let key = r.read_uint()?;
-        crate::decode::helpers::mark_sparse_keyed_body_key(
-            &mut seen_keys,
-            key,
-            "Annotator (DijkstraTxBodyRaw 'SubTx DijkstraEra)",
-        )?;
-        match key {
-            0 => {
-                // spend inputs: set<transaction_input>  (tag 258 in Dijkstra)
-                sub.inputs = r.read_set_strict(read_tx_input)?;
-            }
-            1 => {
-                // outputs
-                sub.outputs =
-                    r.read_array(|r| read_babbage_tx_output_with_raw(r, Era::Dijkstra))?;
-            }
-            3 => {
-                sub.ttl = Some(SlotNo(r.read_uint()?));
-            }
-            4 => {
-                // certificates: set<certificate> — same shape/key as the
-                // top-level body's own key 4.
-                sub.certificates = r.read_set_strict(|r| read_conway_certificate(r))?;
-                crate::decode::helpers::require_non_empty(
-                    sub.certificates.is_empty(),
-                    "Certificates",
-                )?;
-            }
-            5 => {
-                // withdrawals: { reward_account => coin }
-                sub.withdrawals = read_withdrawals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    sub.withdrawals.is_empty(),
-                    "Withdrawals",
-                )?;
-            }
-            7 => {
-                sub.auxiliary_data_hash = Some(read_hash32(r)?);
-            }
-            8 => {
-                sub.validity_interval_start = Some(SlotNo(r.read_uint()?));
-            }
-            9 => {
-                // mint: { policy_id => { asset_name => i64 } }
-                sub.mint = read_mint_map(r)?;
-                crate::decode::helpers::require_non_empty(sub.mint.is_empty(), "Mint")?;
-            }
-            11 => {
-                // script_integrity_hash
-                sub.script_data_hash = Some(read_hash32(r)?);
-            }
-            14 => {
-                // guards: `decodeGuards`, as for a top-level body: `decoderByKey` has one
-                // key 14 for both levels (`Dijkstra/TxBody.hs` L401). There is no
-                // `required_signers` subset to fill here.
-                sub.guards = read_guards(r)?;
-            }
-            15 => {
-                // network_id
-                sub.network_id = Some(crate::decode::helpers::read_network_id(r)?);
-            }
-            18 => {
-                sub.reference_inputs = r.read_set_strict(read_tx_input)?;
-                crate::decode::helpers::require_non_empty(
-                    sub.reference_inputs.is_empty(),
-                    "Reference Inputs",
-                )?;
-            }
-            19 => {
-                // voting_procedures: { voter => { gov_action_id => voting_procedure } }
-                sub.voting_procedures = read_voting_procedures(r)?;
-                crate::decode::helpers::require_non_empty(
-                    sub.voting_procedures.is_empty(),
-                    "VotingProcedures",
-                )?;
-            }
-            20 => {
-                // proposal_procedures: OSet<proposal_procedure>
-                //
-                // `decode_sub_tx_body` only ever decodes a Dijkstra SubTx (the
-                // `SubTransaction` concept does not exist pre-Dijkstra), so the
-                // era passed to `read_proposal_procedure`'s PPU key-set gate
-                // (issue #1013) is unconditionally `Era::Dijkstra` here — not a
-                // behavior change, just naming what was already implicit.
-                sub.proposal_procedures =
-                    r.read_set_strict(|r| read_proposal_procedure(r, Era::Dijkstra))?;
-                crate::decode::helpers::require_non_empty(
-                    sub.proposal_procedures.is_empty(),
-                    "ProposalProcedures",
-                )?;
-            }
-            21 => {
-                // current_treasury_value
-                sub.treasury_value = Some(read_lovelace(r)?);
-            }
-            22 => {
-                // treasury_donation: `decodePositiveCoin` as the top level (key 22 above)
-                sub.donation = Some(read_positive_coin(r, "Treasury Donation")?);
-            }
-            25 => {
-                // direct_deposits — wire-symmetric with withdrawals (key 5).
-                sub.direct_deposits = read_withdrawals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    sub.direct_deposits.is_empty(),
-                    "DirectDeposits",
-                )?;
-            }
-            26 => {
-                // account_balance_intervals
-                sub.account_balance_intervals = decode_account_balance_intervals(r)?;
-                crate::decode::helpers::require_non_empty(
-                    sub.account_balance_intervals.is_empty(),
-                    "AccountBalanceIntervals",
-                )?;
-            }
-            // Key 24 (required_top_level_guards) and every GADT-excluded
-            // TopTx-only key (2 fee, 13 collateral, 16 collateral_return,
-            // 17 total_collateral, 23 sub_transactions, 27
-            // starting_account_balance_intervals) — see the doc comment
-            // above for why these hard-reject rather than skip.
-            _ => {
-                return Err(SerializationError::CborDecode(format!(
-                    "Dijkstra sub-tx body: unmodelled or structurally-invalid key {key} \
-                     (#1010 — either unmodelled on SubTransaction, or a TopTx-only field \
-                     that cannot appear on a sub-tx at all; refusing to silently discard \
-                     its effects rather than accept a sub-tx whose applied state would \
-                     diverge from upstream)"
-                )));
-            }
-        }
-    }
-    // Dijkstra `requiredFields` for a SubTx (`Dijkstra/TxBody.hs` L477-480):
-    // `SSubTx -> [(0, "inputs"), (1, "outputs")]`; a sub-tx has no fee field. Same
-    // `decodeSparse` check as the top-level body. See #1345.
-    crate::decode::helpers::require_body_keys(
-        "Dijkstra sub-tx body",
-        seen_keys,
-        &[(0, "inputs"), (1, "outputs")],
-    )?;
-    Ok(sub)
-}
-
-/// Decode Dijkstra TxBody key 26 — `account_balance_intervals`.
-///
-/// Wire shape (mirrors `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceIntervals`):
-///
-/// ```text
-/// map { reward_account (bytes) => account_balance_interval }
-/// account_balance_interval = [ coin / null, coin / null ]
-/// ```
-///
-/// The Haskell decoder rejects intervals where **both** bounds are `null`
-/// (`AccountBalanceInterval "Both interval bounds cannot be nil."`); we
-/// surface the same rejection here.
-///
-/// See issue #475 Phase 3.3 — UTXO predicate `AccountBalanceOutOfRange`.
-pub(crate) fn decode_account_balance_intervals(
-    r: &mut Reader<'_>,
-) -> Result<
-    Vec<(
-        Vec<u8>,
-        dugite_primitives::transaction::AccountBalanceInterval,
-    )>,
-    SerializationError,
-> {
-    // `Map AccountAddress (AccountBalanceInterval era)` (cardano-ledger 95b369053fd3
-    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719, `DecCBOR` derived
-    // through the newtype), so: `decodeMap` (a repeated key is refused from decoder version 9)
-    // keyed by an `AccountAddress`, i.e. a CBOR byte string checked as an account address
-    // (`libs/cardano-ledger-core/src/Cardano/Ledger/Address.hs` L183-186, L387-388) and the
-    // same key reader as `Withdrawals` / `DirectDeposits`. CDDL: `reward_account = bytes`.
-    r.read_decode_pairs(
-        |r| r.read_reward_account(),
-        |r| decode_account_balance_interval(r),
-    )
-}
-
-/// Decode a single `AccountBalanceInterval`: a 2-element CBOR array `[lower, upper]` of
-/// `coin / null`, or a bare `coin`, the exact balance.
-///
-/// cardano-ledger `8af7a3a915`, `Dijkstra/Scripts.hs` L684-696: `peekTokenType`, and
-/// `TypeUInt` / `TypeUInt64` is `AccountBalanceExact <$> decCBOR`; anything else goes to
-/// `decodeRecordNamed "AccountBalanceInterval" (const 2)`.
-pub(crate) fn decode_account_balance_interval(
-    r: &mut Reader<'_>,
-) -> Result<dugite_primitives::transaction::AccountBalanceInterval, SerializationError> {
-    use dugite_primitives::transaction::AccountBalanceInterval;
-    use dugite_primitives::value::Lovelace;
-
-    // An unsigned integer is the exact balance, in any width.
-    if matches!(
-        r.peek_major()?,
-        minicbor::data::Type::U8
-            | minicbor::data::Type::U16
-            | minicbor::data::Type::U32
-            | minicbor::data::Type::U64
-    ) {
-        return Ok(AccountBalanceInterval::exactly(Lovelace(r.read_uint()?)));
-    }
-
-    // Haskell `decodeRecordNamed "AccountBalanceInterval" (const 2)` (`Dijkstra/Scripts.hs:652`).
-    let indef = r.read_record_header("AccountBalanceInterval", 2)?;
-
-    // Helper: read an optional Coin — either null (skipped) or uint.
-    let read_opt_coin = |r: &mut Reader<'_>| -> Result<Option<Lovelace>, SerializationError> {
-        let ty = r.peek_major()?;
-        if ty == minicbor::data::Type::Null {
-            r.read_null()?;
-            Ok(None)
-        } else {
-            Ok(Some(Lovelace(r.read_uint()?)))
-        }
-    };
-
-    let lower = read_opt_coin(r)?;
-    let upper = read_opt_coin(r)?;
-    r.close_record(indef)?;
-
-    if lower.is_none() && upper.is_none() {
-        // Mirror Haskell `Cardano.Ledger.Dijkstra.Scripts`:
-        //   "Both interval bounds cannot be nil."
-        return Err(SerializationError::CborDecode(
-            "AccountBalanceInterval: both bounds cannot be nil".to_string(),
-        ));
-    }
-
-    Ok(AccountBalanceInterval {
-        lower,
-        upper,
-        exact: None,
+        // Dijkstra only.
+        sub_transactions: Vec::new(),
+        account_balance_intervals: Vec::new(),
+        starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
+        direct_deposits: BTreeMap::new(),
+        guards,
     })
 }
 
 /// `decodePositiveCoin` (`Coin.hs` L226-231): a `Word64` that must not be zero.
-fn read_positive_coin(r: &mut Reader<'_>, what: &str) -> Result<Lovelace, SerializationError> {
+pub(crate) fn read_positive_coin(
+    r: &mut Reader<'_>,
+    what: &str,
+) -> Result<Lovelace, SerializationError> {
     let coin = read_lovelace(r)?;
     if coin.0 == 0 {
         return Err(SerializationError::CborDecode(format!(
@@ -1256,7 +751,7 @@ pub(crate) fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, Seri
 /// This is a wrapper around [`read_babbage_tx_output`] that uses [`KeepRaw::parse_with`]
 /// to preserve the original byte encoding. Required for byte-exact re-encoding of
 /// inline datums, indefinite-length arrays, and collateral returns.
-fn read_babbage_tx_output_with_raw(
+pub(crate) fn read_transaction_output(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
@@ -1451,13 +946,12 @@ pub(crate) fn read_multiasset_map_u64(
     // the OUTER map is non-empty too.
     let policy_map = r.read_decode_map(
         |r| {
-            let policy_bytes = r.read_bytes_cow()?;
-            let policy = Hash28::try_from(&*policy_bytes).map_err(|_| {
-                SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            let policy =
+                Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                     expected: 28,
                     got: policy_bytes.len(),
-                }
-            })?;
+                })?;
             Ok(policy)
         },
         |r| {
@@ -1486,12 +980,15 @@ pub(crate) fn read_multiasset_map_u64(
             Ok(assets)
         },
     )?;
-    if r.decoder_version() >= 12 && policy_map.is_empty() {
+    // From version 12 the map is not empty, and has no limit of size of its own
+    // (`Mary/Value.hs:397-409` in cardano-ledger 12.0.1).
+    if r.decoder_version() < 12 {
+        crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
+    } else if policy_map.is_empty() {
         return Err(SerializationError::CborDecode(
             "multiasset: Empty Assets are not allowed".into(),
         ));
     }
-    crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
     Ok(policy_map)
 }
 
@@ -1503,13 +1000,12 @@ pub(crate) fn read_mint_map(
     // non-empty outer map.
     let policy_map = r.read_decode_map(
         |r| {
-            let policy_bytes = r.read_bytes_cow()?;
-            let policy = Hash28::try_from(&*policy_bytes).map_err(|_| {
-                SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes()?;
+            let policy =
+                Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
                     expected: 28,
                     got: policy_bytes.len(),
-                }
-            })?;
+                })?;
             Ok(policy)
         },
         |r| {
@@ -1538,12 +1034,15 @@ pub(crate) fn read_mint_map(
             Ok(assets)
         },
     )?;
-    if r.decoder_version() >= 12 && policy_map.is_empty() {
+    // From version 12 the map is not empty, and has no limit of size of its own
+    // (`Mary/Value.hs:397-409` in cardano-ledger 12.0.1).
+    if r.decoder_version() < 12 {
+        crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
+    } else if policy_map.is_empty() {
         return Err(SerializationError::CborDecode(
             "mint: Empty Assets are not allowed".into(),
         ));
     }
-    crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
     Ok(policy_map)
 }
 
@@ -1874,7 +1373,14 @@ pub(crate) fn read_conway_certificate(
     let cert_type = r.read_uint()?;
     // Element count of the whole record (tag included) per certificate type; unknown
     // types, and the removed types 5 and 6, fail in their arm below.
-    let size: u64 = match cert_type {
+    let dijkstra = r.decoder_version() >= 12;
+    let mut size: u64 = match cert_type {
+        // `DecCBOR (DijkstraTxCert era)` (`Dijkstra/TxCert.hs:236-250`).
+        0 | 1 if dijkstra => {
+            return Err(SerializationError::CborDecode(
+                "Certificates without deposits are no longer supported".into(),
+            ));
+        }
         0 | 1 => 2,
         2 | 4 | 7 | 8 | 9 | 14 | 15 | 17 | 18 => 3,
         10 | 11 | 12 | 16 => 4,
@@ -1902,7 +1408,8 @@ pub(crate) fn read_conway_certificate(
             })
         }
         3 => {
-            let params = read_pool_params(r)?;
+            let (params, bls_slot) = super::era_shelley::read_pool_params(r, true)?;
+            size += u64::from(bls_slot);
             Ok(Certificate::PoolRegistration(params))
         }
         4 => {
@@ -2071,9 +1578,8 @@ pub(crate) fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, Se
 /// A reader over the CBOR embedded in a `#6.24(bytes .cbor ...)` of the item `outer` is reading.
 ///
 /// Haskell decodes the embedded item at the SAME decoder version as the item that holds it
-/// (`decodeNestedCbor` runs the inner decoder in the outer `Decoder`'s version), so a chunked
-/// string inside a Dijkstra script reference or inline datum decodes at version 12.  The
-/// version never goes below the Conway default this reader always used for embedded items.
+/// (`decodeNestedCbor` runs the inner decoder in the outer `Decoder`'s version). The version
+/// never goes below the Conway default this reader always used for embedded items.
 fn nested_reader<'a>(outer: &Reader<'_>, inner: &'a [u8]) -> Reader<'a> {
     Reader::new(inner).with_decoder_version(
         outer
@@ -2083,8 +1589,8 @@ fn nested_reader<'a>(outer: &Reader<'_>, inner: &'a [u8]) -> Reader<'a> {
 }
 
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes_cow()?;
-    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes()?;
+    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
@@ -2143,14 +1649,6 @@ pub(crate) fn read_anchor(r: &mut Reader<'_>) -> Result<Anchor, SerializationErr
     let data_hash = read_hash32(r)?;
     r.close_record(indef)?;
     Ok(Anchor { url, data_hash })
-}
-
-/// Conway/Dijkstra `pool_params`.
-///
-/// Delegates to the shared implementation with `strict_owners`, since Conway
-/// PV9+ rejects duplicate set elements.
-pub(crate) fn read_pool_params(r: &mut Reader<'_>) -> Result<PoolParams, SerializationError> {
-    super::era_shelley::read_pool_params_inner(r, true)
 }
 
 // ============================================================================
@@ -2877,6 +2375,7 @@ pub(crate) fn decode_conway_witness_set(
     let mut plutus_v1_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_v2_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_v3_scripts: Vec<Vec<u8>> = Vec::new();
+    let mut plutus_v4_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_data: Vec<PlutusData> = Vec::new();
     let mut redeemers: Vec<Redeemer> = Vec::new();
     let mut raw_redeemers_cbor: Option<Vec<u8>> = None;
@@ -3002,6 +2501,9 @@ pub(crate) fn decode_conway_witness_set(
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
                 plutus_v3_scripts = read_plutus_script_set(r)?;
             }
+            // `txWitnessField 8 = guardPlutus`: from decoder version 12 on
+            // (`Alonzo/TxWits.hs`, `Dijkstra` CDDL `plutus_v4_script`).
+            8 if era == Era::Dijkstra => plutus_v4_scripts = read_plutus_script_set(r)?,
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
                 // with field-picker `txWitnessField n = invalidField n`, so an
@@ -3029,6 +2531,7 @@ pub(crate) fn decode_conway_witness_set(
         plutus_v1_scripts,
         plutus_v2_scripts,
         plutus_v3_scripts,
+        plutus_v4_scripts,
         plutus_data,
         redeemers,
         raw_redeemers_cbor,
@@ -3045,13 +2548,22 @@ pub(crate) fn read_redeemers(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<Vec<Redeemer>, SerializationError> {
-    read_redeemers_raw(r, era).map(crate::decode::helpers::dedup_redeemers_last_wins)
+    let redeemers = read_redeemers_raw(r, era)?;
+    let count = redeemers.len();
+    let redeemers = crate::decode::helpers::dedup_redeemers_last_wins(redeemers);
+    // `decodeMapRedeemersNoDuplicates` (cardano-ledger 12.0.1, `Alonzo/TxWits.hs:581-588`).
+    if decoder_version_for_era(era) >= 12 && redeemers.len() != count {
+        return Err(SerializationError::CborDecode(
+            "redeemers: a repeated key is refused from decoder version 12".to_string(),
+        ));
+    }
+    Ok(redeemers)
 }
 
 /// Wire-form reader without the Haskell `Map.fromList` dedup — every caller
 /// must go through [`read_redeemers`]. Duplicate (tag, index) entries occur
 /// on-chain (mainnet block 8,826,011, #753); Haskell collapses them
-/// (last-wins) in BOTH the map and array wire forms.
+/// (last-wins) in BOTH the map and array wire forms, below decoder version 12.
 ///
 /// From PV12 (Dijkstra) the list/array wire form is rejected outright, matching
 /// cardano-ledger `DecCBOR (Annotator RedeemersRaw)` in `Alonzo/TxWits.hs`:
@@ -3257,8 +2769,8 @@ pub fn decode_native_script_cbor_for_era(
     cbor: &[u8],
     era: Era,
 ) -> Result<NativeScript, SerializationError> {
-    // Dijkstra reads at its own decoder version (`eraProtVerLow` 12): the version that
-    // accepts a chunked key hash (`decodeBytes`) and the tag-6 guard.  Every other era keeps
+    // Dijkstra reads at its own decoder version (`eraProtVerLow` 12), which has the tag-6
+    // guard. Every other era keeps
     // the Conway-version reader this entry point always used.
     let mut r = if era == Era::Dijkstra {
         Reader::for_era(cbor, era)
@@ -3495,21 +3007,16 @@ pub(crate) fn decode_auxiliary_data(
 }
 
 // ============================================================================
-// Standalone tx decoder (Conway / Dijkstra era)
+// Standalone tx decoder (Conway era)
 // ============================================================================
 
-/// Decode a standalone Conway or Dijkstra transaction from raw CBOR bytes.
+/// Decode a standalone Conway transaction from raw CBOR bytes.
 ///
 /// The standalone tx format is `[body_map, witness_set_map, is_valid_bool, aux_data]`.
 ///
-/// The `era` argument is stamped onto the returned [`Transaction`] (Conway or
-/// Dijkstra — both use the same CBOR structure).
-///
 /// The transaction hash is `blake2b_256(raw_body_cbor)`.
-pub(crate) fn decode_conway_tx_standalone(
-    cbor: &[u8],
-    era: Era,
-) -> Result<Transaction, SerializationError> {
+pub(crate) fn decode_conway_tx_standalone(cbor: &[u8]) -> Result<Transaction, SerializationError> {
+    let era = Era::Conway;
     let mut r = Reader::for_era(cbor, era);
 
     // tx = [body, witness_set, is_valid, aux_data]
@@ -3526,7 +3033,7 @@ pub(crate) fn decode_conway_tx_standalone(
     }
 
     // 1. Body — capture raw bytes for hash computation
-    let body_raw = KeepRaw::parse_with(&mut r, |r| decode_conway_tx_body(r, era))?;
+    let body_raw = KeepRaw::parse_with(&mut r, |r| decode_conway_tx_body(r))?;
     let raw_body_cbor = body_raw.raw.to_vec();
     let tx_hash = blake2b_256(&raw_body_cbor);
     let body = body_raw.value;
@@ -3571,106 +3078,6 @@ pub(crate) fn decode_conway_tx_standalone(
     })
 }
 
-/// Decode a standalone Dijkstra transaction from raw CBOR bytes (CIP-0167).
-///
-/// Dijkstra removes the top-level `isValid` flag from the mempool / standalone
-/// transaction wire format. The wire shape is therefore:
-///
-/// ```text
-/// tx = [body, witness_set, auxiliary_data]    -- 3 elements
-/// ```
-///
-/// instead of the pre-Dijkstra `[body, witness_set, is_valid, aux_data]`.
-///
-/// This matches Haskell `Cardano.Ledger.Dijkstra.Tx`:
-///
-/// ```haskell
-/// toCBORForMempoolSubmission DijkstraTx{..} =
-///   encode $ Rec DijkstraTx
-///     !> To dtBody
-///     !> To dtWits
-///     !> OmitC dtIsValid          -- *** removed from wire ***
-///     !> E (encodeNullStrictMaybe encCBOR) dtAuxData
-/// ```
-///
-/// Because the wire no longer carries an explicit validity flag, the returned
-/// [`Transaction`] has `is_valid` defaulted to `true`. The ledger determines
-/// the actual outcome dynamically: a Phase-2 script failure routes the
-/// transaction through the collateral-consumption path
-/// (`apply_invalid_tx`), exactly as in Conway, regardless of any
-/// author-supplied flag.
-///
-/// The transaction hash is `blake2b_256(raw_body_cbor)` — identical
-/// computation to Conway.
-pub(crate) fn decode_dijkstra_tx_standalone(
-    cbor: &[u8],
-) -> Result<Transaction, SerializationError> {
-    let mut r = Reader::for_era(cbor, Era::Dijkstra);
-
-    // tx = [body, witness_set, aux_data]  -- CIP-0167: NO is_valid bool.
-    //
-    // Haskell `decodeDijkstraTopTx` (`Dijkstra/Tx.hs:138`): `decodeRecordNamed "DijkstraTx" fst`
-    // with an optional `true` flag between the witnesses and the auxiliary data (`false` is a
-    // decode failure), so the record is 3 or 4 elements, definite or indefinite.
-    let tx_len = r.read_array_header()?;
-    if !matches!(tx_len, Some(3) | Some(4) | None) {
-        return Err(SerializationError::CborDecode(format!(
-            "Dijkstra tx: expected array(3) per CIP-0167, got {tx_len:?}"
-        )));
-    }
-
-    // 1. Body — capture raw bytes for hash computation.
-    let body_raw = KeepRaw::parse_with(&mut r, |r| decode_conway_tx_body(r, Era::Dijkstra))?;
-    let raw_body_cbor = body_raw.raw.to_vec();
-    let tx_hash = blake2b_256(&raw_body_cbor);
-    let body = body_raw.value;
-
-    // 2. Witness set.
-    let ws_raw = KeepRaw::parse_with(&mut r, |r| decode_conway_witness_set(r, Era::Dijkstra))?;
-    let raw_witness_cbor = ws_raw.raw.to_vec();
-    let witness_set = ws_raw.value;
-
-    // 3. The optional `true` flag, then auxiliary data (null or a value).
-    let flag_supplied = if r.peek_major()? == Type::Bool {
-        if !r.read_bool()? {
-            return Err(SerializationError::CborDecode(
-                "Dijkstra tx: value `false` not allowed for `isPhase2Valid`".into(),
-            ));
-        }
-        true
-    } else {
-        false
-    };
-    let auxiliary_data = {
-        let ty = r.peek_major()?;
-        if ty == Type::Null {
-            r.read_null()?;
-            None
-        } else {
-            Some(decode_auxiliary_data(&mut r, Era::Dijkstra)?)
-        }
-    };
-    r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
-    // A standalone transaction is a GenTx payload: Haskell decodes it with
-    // `unwrapCBORinCBOR` (Shelley `FromCBOR (GenTx ...)`), which refuses leftover bytes.
-    r.expect_full("transaction")?;
-
-    Ok(Transaction {
-        hash: tx_hash,
-        era: Era::Dijkstra,
-        body,
-        witness_set,
-        // CIP-0167: validity is determined dynamically by Phase-2 evaluation,
-        // not signaled on the wire. Default to `true` here; the ledger's
-        // `apply_invalid_tx` path runs when Phase-2 actually fails.
-        is_valid: true,
-        auxiliary_data,
-        raw_cbor: Some(cbor.to_vec()),
-        raw_body_cbor: Some(raw_body_cbor),
-        raw_witness_cbor: Some(raw_witness_cbor),
-    })
-}
-
 /// Decode a single Conway/Dijkstra `transaction_output` CBOR value.
 ///
 /// Conway outputs share the post-Alonzo "Babbage" wire shape — either a
@@ -3697,9 +3104,20 @@ pub(crate) fn decode_conway_tx_output_standalone(
 // Tests
 // ============================================================================
 
+/// The top-level body of a transaction of `era`, for the tests that hold for both eras.
+#[cfg(test)]
+fn decode_tx_body_of(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
+    let mut r = Reader::for_era(bytes, era);
+    match era {
+        Era::Dijkstra => super::dijkstra_tx::decode_dijkstra_tx_body(&mut r),
+        _ => decode_conway_tx_body(&mut r),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::dijkstra_tx::decode_sub_tx_body;
 
     /// #862: a native script encoded with a non-canonical INDEFINITE-length outer
     /// array is (a) accepted by the decoder and (b) has its EXACT original bytes
@@ -4322,44 +3740,20 @@ mod tests {
         );
     }
 
-    /// Issue #1000 (PlutusV4/Dijkstra): the SAME key-8 probe rejected for
-    /// Conway above, but decoded under `Era::Dijkstra`. Oracle-verified
-    /// (`IntersectMBO/cardano-ledger` @
-    /// `4849c13d6f70e5ab46add9af6e0ec5c537b61f69`): Dijkstra's `TxWits`
-    /// is literally `type TxWits DijkstraEra = AlonzoTxWits DijkstraEra` and
-    /// its `natVersion @12`-gated `decoderByKey` still enumerates ONLY keys
-    /// 0-7 — there is no `plutus_v4_scripts` witness-set field upstream (the
-    /// Dijkstra CDDL spec generator has a literal
-    /// `-- TODO: Add plutus_v4_script at index 8 …` marking it unimplemented,
-    /// and the era's own test fixtures document that including one "would
-    /// cause a roundtrip failure as they get silently dropped during
-    /// serialization"). A real cardano-node peer can neither emit nor decode
-    /// a V4 witness-set script, so dugite must not either — key 8 stays
-    /// rejected under Dijkstra exactly as it is under Conway. See
-    /// `dugite_uplc::redeemer_resolve::ScriptLanguage`'s doc comment and
-    /// `find_script_bytes`'s doc comment for the full citation and the
-    /// evaluator-side consequence (V4 only resolves via `script_ref`).
+    /// Key 8 is the PlutusV4 scripts of the Dijkstra era (cardano-ledger 12.0.1,
+    /// `Alonzo/TxWits.hs`: `8 -> plutusField SPlutusV4`), and of no earlier one (above).
     #[test]
-    fn dijkstra_witness_set_hypothetical_plutus_v4_key_still_rejected() {
-        let script_bytes = cbor_bytes(&[0xde, 0xad, 0xbe, 0xef]);
-        let scripts_arr = {
-            let mut v = vec![0x81]; // array(1)
-            v.extend(&script_bytes);
-            v
-        };
+    fn dijkstra_witness_set_key_8_is_plutus_v4() {
         let mut data = vec![0xa2]; // map(2)
-        data.extend(cbor_uint(7)); // key 7 = plutus_v3_scripts (valid)
-        data.extend(&scripts_arr);
-        data.extend(cbor_uint(8)); // key 8 = hypothetical plutus_v4_scripts
-        data.extend(&scripts_arr);
-
-        let mut r = Reader::new(&data);
-        let result = decode_conway_witness_set(&mut r, Era::Dijkstra);
-        assert!(
-            matches!(result, Err(SerializationError::CborDecode(_))),
-            "Dijkstra witness-set key 8 (no plutus_v4_scripts slot upstream) \
-             must be rejected exactly like Conway, got {result:?}"
-        );
+        for (key, script) in [(7, [0xde, 0xad]), (8, [0xbe, 0xef])] {
+            data.extend(cbor_uint(key));
+            data.push(0x81); // array(1)
+            data.extend(cbor_bytes(&script));
+        }
+        let mut r = Reader::for_era(&data, Era::Dijkstra);
+        let ws = decode_conway_witness_set(&mut r, Era::Dijkstra).unwrap();
+        assert_eq!(ws.plutus_v3_scripts, vec![vec![0xde, 0xad]]);
+        assert_eq!(ws.plutus_v4_scripts, vec![vec![0xbe, 0xef]]);
     }
 
     // ── SparseKeyed duplicate field-key rejection (backlog #31-D) ──────────────
@@ -4474,7 +3868,7 @@ mod tests {
         data.extend(&set);
 
         let mut r = Reader::new(&data);
-        let result = decode_conway_tx_body(&mut r, Era::Conway);
+        let result = decode_conway_tx_body(&mut r);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "duplicate input in Conway set must be rejected, got {result:?}"
@@ -4499,7 +3893,7 @@ mod tests {
         data.extend(&set);
 
         let mut r = Reader::new(&data);
-        let body = decode_conway_tx_body(&mut r, Era::Conway).expect("unique inputs decode");
+        let body = decode_conway_tx_body(&mut r).expect("unique inputs decode");
         assert_eq!(body.inputs.len(), 2);
         assert_eq!(body.inputs[0].index, 0);
         assert_eq!(body.inputs[1].index, 1);
@@ -4530,7 +3924,7 @@ mod tests {
         data.extend(&set);
 
         let mut r = Reader::new(&data);
-        let result = decode_conway_tx_body(&mut r, Era::Conway);
+        let result = decode_conway_tx_body(&mut r);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "duplicate certificate in Conway set must be rejected, got {result:?}"
@@ -4552,7 +3946,7 @@ mod tests {
         data.extend(&set);
 
         let mut r = Reader::new(&data);
-        let result = decode_conway_tx_body(&mut r, Era::Conway);
+        let result = decode_conway_tx_body(&mut r);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "duplicate required_signer in Conway set must be rejected, got {result:?}"
@@ -4860,7 +4254,7 @@ mod tests {
         data.extend(cbor_uint(1_000_000)); // donation
 
         let mut r = Reader::new(&data);
-        let body = decode_conway_tx_body(&mut r, Era::Conway).unwrap();
+        let body = decode_conway_tx_body(&mut r).unwrap();
         assert_eq!(body.fee, Lovelace(1000));
         assert_eq!(body.treasury_value, Some(Lovelace(5_000_000)));
         assert_eq!(body.donation, Some(Lovelace(1_000_000)));
@@ -5211,6 +4605,7 @@ mod tests {
             pool_owners: vec![Hash28::from_bytes([0x22; 28])],
             relays: vec![],
             pool_metadata: None,
+            bls_key: None,
         });
         let enc = crate::encode_certificate(&pool_cert);
         let mut r = Reader::new(&enc);
@@ -5251,8 +4646,7 @@ mod tests {
     }
 
     /// Same end-to-end guard for Dijkstra (era_id 7) — `read_conway_certificate`
-    /// is shared between Conway and Dijkstra tx-body decode (both top-level
-    /// `certificates` and sub-tx `certificates`), and Dijkstra's own
+    /// reads the certificates of both eras, and Dijkstra's own
     /// `DijkstraTxCert` decoder independently hard-rejects tags 5/6 with the
     /// identical messages (oracle-verified
     /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxCert.hs`), so the
@@ -5551,8 +4945,7 @@ mod tests {
         data.extend(cbor_uint(99)); // unknown key
         data.extend(cbor_uint(0)); // unknown value (just a uint)
 
-        let mut r = Reader::new(&data);
-        let result = decode_conway_tx_body(&mut r, Era::Dijkstra);
+        let result = decode_tx_body_of(&data, Era::Dijkstra);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "Dijkstra unknown tx-body key 99 must be rejected, got {result:?}"
@@ -5561,9 +4954,9 @@ mod tests {
 
     #[test]
     fn conway_tx_body_rejects_dijkstra_only_keys() {
-        // Conway bodyFields has NO key 23/25/26 — each must hard-reject when the
+        // Conway bodyFields has NO key 23 to 27 — each must hard-reject when the
         // body is decoded in the Conway era (the Dijkstra-only arms are guarded).
-        for key in [23u64, 25, 26] {
+        for key in [23u64, 24, 25, 26, 27] {
             // map(2) { 2: fee, <key>: {} }  (value is an empty map — never read
             // because Conway rejects on the key before parsing the value).
             let mut data = vec![0xa2];
@@ -5572,8 +4965,7 @@ mod tests {
             data.extend(cbor_uint(key));
             data.extend(vec![0xa0]); // empty map value
 
-            let mut r = Reader::new(&data);
-            let result = decode_conway_tx_body(&mut r, Era::Conway);
+            let result = decode_tx_body_of(&data, Era::Conway);
             assert!(
                 matches!(result, Err(SerializationError::CborDecode(_))),
                 "Conway must reject Dijkstra-only tx-body key {key}, got {result:?}"
@@ -5616,8 +5008,7 @@ mod tests {
         data.extend(cbor_bytes(&acct));
         data.extend([0x82, 0x01, 0xf6]);
 
-        let mut r = Reader::new(&data);
-        let body = decode_conway_tx_body(&mut r, Era::Dijkstra)
+        let body = decode_tx_body_of(&data, Era::Dijkstra)
             .expect("Dijkstra body with keys 23/25/26 must decode");
         assert_eq!(body.fee, Lovelace(7));
         assert_eq!(body.sub_transactions.len(), 1);
@@ -5625,18 +5016,7 @@ mod tests {
         assert_eq!(body.account_balance_intervals.len(), 1);
     }
 
-    // ── #1010: unmodelled Dijkstra SubTx body keys must hard-reject ────────────
-    //
-    // Before #1010 part 1, `decode_sub_tx_body`'s catch-all silently
-    // `r.skip()`-ped any key it didn't model. Part 2 then added the full
-    // field set EXCEPT key 24 (`required_top_level_guards`, a Dijkstra-only
-    // concept with no Conway analog and a wire shape not yet modelled — see
-    // the doc comment on `SubTransaction`), which remains a genuine,
-    // documented, fail-closed gap. certs/withdrawals/mint/guards/
-    // network_id/voting+proposal procedures/treasury_value/donation/
-    // direct_deposits/account_balance_intervals/script_integrity_hash are
-    // now all modelled — see `dijkstra_sub_tx_body_round_trips_every_field`
-    // below.
+    // ── Dijkstra sub-transaction body ──────────────────────────────────────────
 
     /// Build a minimal valid Dijkstra SubTx body CBOR map carrying only keys
     /// 0 (inputs) and 1 (outputs), both empty, plus one EXTRA key/value pair.
@@ -5652,26 +5032,6 @@ mod tests {
     }
 
     #[test]
-    fn dijkstra_sub_tx_body_rejects_unmodelled_key_24_required_top_level_guards() {
-        // Key 24 (`required_top_level_guards`) — the one field #1010 part 2
-        // deliberately left unmodelled (no Conway analog, non-obvious wire
-        // shape). An empty map is a syntactically plausible value; the
-        // decoder must still reject purely because key 24 is unmodelled.
-        let data = sub_tx_body_with_extra_key(24, &[0xa0]);
-        let mut r = Reader::new(&data);
-        let result = decode_sub_tx_body(&mut r);
-        assert!(
-            matches!(result, Err(SerializationError::CborDecode(_))),
-            "sub-tx body with unmodelled key 24 must be rejected, got {result:?}"
-        );
-        let msg = format!("{:?}", result.unwrap_err());
-        assert!(
-            msg.contains("24") && msg.contains("#1010"),
-            "error must name the offending key and the tracking issue, got: {msg}"
-        );
-    }
-
-    #[test]
     fn dijkstra_sub_tx_body_rejects_topx_only_keys() {
         // Keys 2 (fee), 13 (collateral), 16 (collateral_return), 17
         // (total_collateral), 23 (sub_transactions — no nested sub-txs), 27
@@ -5680,7 +5040,7 @@ mod tests {
         // not even in principle. Each must hard-reject.
         for key in [2u64, 13, 16, 17, 23, 27] {
             let data = sub_tx_body_with_extra_key(key, &[0x00]);
-            let mut r = Reader::new(&data);
+            let mut r = Reader::for_era(&data, Era::Dijkstra);
             let result = decode_sub_tx_body(&mut r);
             assert!(
                 matches!(result, Err(SerializationError::CborDecode(_))),
@@ -5741,7 +5101,7 @@ mod tests {
         data.extend(cbor_bytes(&[0xe1; 29]));
         data.extend(cbor_uint(7));
 
-        let mut r = Reader::new(&data);
+        let mut r = Reader::for_era(&data, Era::Dijkstra);
         let sub = decode_sub_tx_body(&mut r).expect("flat-field sub-tx body must decode");
 
         assert_eq!(sub.ttl.map(|s| s.0), Some(999));
@@ -5800,7 +5160,10 @@ mod tests {
         let sub = SubTransaction {
             inputs: vec![],
             outputs: vec![],
-            certificates: vec![Certificate::StakeRegistration(cred.clone())],
+            certificates: vec![Certificate::ConwayStakeRegistration {
+                credential: cred.clone(),
+                deposit: Lovelace(2_000_000),
+            }],
             guards: vec![cred.clone()],
             voting_procedures,
             proposal_procedures: vec![ProposalProcedure {
@@ -5824,7 +5187,7 @@ mod tests {
         };
 
         let encoded = crate::encode::transaction::encode_sub_tx_body(&sub);
-        let mut r = Reader::new(&encoded);
+        let mut r = Reader::for_era(&encoded, Era::Dijkstra);
         let decoded =
             decode_sub_tx_body(&mut r).expect("typed-encoded compound sub-tx body must decode");
 
@@ -5857,8 +5220,7 @@ mod tests {
             data.extend(cbor_uint(6)); // pre-Conway update key
             data.extend(cbor_uint(0)); // value (uint)
 
-            let mut r = Reader::new(&data);
-            let result = decode_conway_tx_body(&mut r, era);
+            let result = decode_tx_body_of(&data, era);
             assert!(
                 matches!(result, Err(SerializationError::CborDecode(_))),
                 "{era:?} must reject tx-body key 6, got {result:?}"
@@ -6635,7 +5997,7 @@ mod tests {
         assert!(read_proposal_procedure(&mut r, Era::Conway).is_err());
     }
 
-    // ── Standalone tx (Conway + Dijkstra) ─────────────────────────────────
+    // ── Standalone tx ─────────────────────────────────
 
     fn build_conway_standalone_tx() -> Vec<u8> {
         let mut tx = vec![0x84];
@@ -6655,16 +6017,9 @@ mod tests {
     #[test]
     fn conway_standalone_tx_decodes() {
         let cbor = build_conway_standalone_tx();
-        let tx = decode_conway_tx_standalone(&cbor, Era::Conway).unwrap();
+        let tx = decode_conway_tx_standalone(&cbor).unwrap();
         assert_eq!(tx.era, Era::Conway);
         assert_eq!(tx.body.fee.0, 123_456);
-    }
-
-    #[test]
-    fn dijkstra_standalone_tx_decodes() {
-        let cbor = build_conway_standalone_tx();
-        let tx = decode_conway_tx_standalone(&cbor, Era::Dijkstra).unwrap();
-        assert_eq!(tx.era, Era::Dijkstra);
     }
 
     #[test]
@@ -6680,7 +6035,7 @@ mod tests {
         tx.push(0xa0);
         tx.push(0xf4);
         tx.push(0xf6);
-        let result = decode_conway_tx_standalone(&tx, Era::Conway).unwrap();
+        let result = decode_conway_tx_standalone(&tx).unwrap();
         assert!(!result.is_valid);
     }
 
@@ -6691,13 +6046,13 @@ mod tests {
             &[0x82, 0xa0, 0xa0][..],
             &[0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6],
         ] {
-            assert!(decode_conway_tx_standalone(cbor, Era::Conway).is_err());
+            assert!(decode_conway_tx_standalone(cbor).is_err());
         }
     }
 
     #[test]
     fn conway_standalone_tx_rejects_indefinite() {
-        assert!(decode_conway_tx_standalone(&[0x9f, 0xff], Era::Conway).is_err());
+        assert!(decode_conway_tx_standalone(&[0x9f, 0xff]).is_err());
     }
 
     // ── pool_voting_thresholds + drep_voting_thresholds ────────────────────
@@ -7493,6 +6848,7 @@ mod tests {
 #[cfg(test)]
 mod required_keys_1345 {
     use super::*;
+    use crate::decode::dijkstra_tx::decode_sub_tx_body;
 
     /// A body map holding exactly `keys` (each of 0..=3 with a minimal valid value).
     fn body(keys: &[u64]) -> Vec<u8> {
@@ -7509,7 +6865,7 @@ mod required_keys_1345 {
     }
 
     fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
-        decode_conway_tx_body(&mut Reader::new(bytes), era)
+        decode_tx_body_of(bytes, era)
     }
 
     #[test]
@@ -7556,10 +6912,11 @@ mod required_keys_1345 {
     /// L477-480: `SSubTx -> [(0, "inputs"), (1, "outputs")]`).
     #[test]
     fn dijkstra_sub_tx_requires_inputs_and_outputs_but_not_fee() {
-        decode_sub_tx_body(&mut Reader::new(&body(&[0, 1]))).expect("sub-tx needs no fee");
+        decode_sub_tx_body(&mut Reader::for_era(&body(&[0, 1]), Era::Dijkstra))
+            .expect("sub-tx needs no fee");
         for (missing, name) in [(0u64, "inputs"), (1, "outputs")] {
             let keys: Vec<u64> = [0u64, 1].into_iter().filter(|k| *k != missing).collect();
-            let err = decode_sub_tx_body(&mut Reader::new(&body(&keys)))
+            let err = decode_sub_tx_body(&mut Reader::for_era(&body(&keys), Era::Dijkstra))
                 .expect_err("a sub-tx body without a required key must be refused")
                 .to_string();
             assert!(
@@ -7617,7 +6974,7 @@ mod duplicate_key_1364 {
     }
 
     fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
-        decode_conway_tx_body(&mut Reader::new(bytes), era)
+        decode_tx_body_of(bytes, era)
     }
 
     fn expected(key: u8, era: Era) -> String {
@@ -7715,11 +7072,12 @@ mod duplicate_key_1364 {
 #[cfg(test)]
 mod duplicate_key_sub_tx_1364 {
     use super::*;
+    use crate::decode::dijkstra_tx::decode_sub_tx_body;
 
     fn decode(
         bytes: &[u8],
     ) -> Result<dugite_primitives::transaction::SubTransaction, SerializationError> {
-        decode_sub_tx_body(&mut Reader::new(bytes))
+        decode_sub_tx_body(&mut Reader::for_era(bytes, Era::Dijkstra))
     }
 
     #[test]

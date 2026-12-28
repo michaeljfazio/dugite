@@ -2200,10 +2200,15 @@ impl LedgerTxValidator {
         // block apply, which does not go through this function.
         let mempool_refusal =
             dugite_tx_admission::mempool_only_refusal(&tx, &context, pv_major, &utxo_view);
-        if let Some(refusal @ dugite_tx_admission::MempoolRefusal::AllInputsSpent) = mempool_refusal
+        use dugite_tx_admission::MempoolRefusal;
+        if let Some(refusal @ (MempoolRefusal::AllInputsSpent | MempoolRefusal::Unjudged(_))) =
+            mempool_refusal
         {
-            // The rule skips LEDGER, so this failure is the whole answer.
-            self.metrics.record_validation_error("AllInputsSpent");
+            // LEDGER is not run after these, so this failure is the whole answer.
+            self.metrics.record_validation_error(match refusal {
+                MempoolRefusal::Unjudged(_) => "Unjudged",
+                _ => "AllInputsSpent",
+            });
             return Err(dugite_network::AdmissionBlock::Rejected(refusal.into()));
         }
         // A script that decodes to very much is decoded by one thread at a time, process-wide
@@ -4192,6 +4197,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: std::collections::BTreeMap::new(),
             guards: vec![],
@@ -4203,6 +4209,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,

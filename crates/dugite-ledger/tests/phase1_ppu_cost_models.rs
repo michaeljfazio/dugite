@@ -167,6 +167,7 @@ fn parameter_change_tx(tag: u8, ppu: ProtocolParamUpdate) -> Transaction {
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: Vec::new(),
             plutus_data: Vec::new(),
             redeemers: Vec::new(),
             raw_redeemers_cbor: None,

@@ -507,6 +507,7 @@ fn decode_byron_tx(
         donation: None,
         sub_transactions: Vec::new(),
         starting_account_balance_intervals: Vec::new(),
+        required_top_level_guards: Vec::new(),
         account_balance_intervals: Vec::new(),
         direct_deposits: BTreeMap::new(),
         guards: Vec::new(), // Dijkstra+
@@ -523,6 +524,7 @@ fn decode_byron_tx(
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: Vec::new(),
             plutus_data: Vec::new(),
             redeemers: Vec::new(),
             raw_redeemers_cbor: None,

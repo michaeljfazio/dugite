@@ -149,6 +149,7 @@ fn new_pool(i: u32) -> TransactionBody {
         pool_owners: vec![],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }))
 }
 

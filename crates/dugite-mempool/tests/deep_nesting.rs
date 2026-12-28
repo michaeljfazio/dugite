@@ -37,6 +37,7 @@ fn deep_metadata_tx(depth: usize) -> Transaction {
         plutus_v1_scripts: vec![],
         plutus_v2_scripts: vec![],
         plutus_v3_scripts: vec![],
+        plutus_v4_scripts: Vec::new(),
         raw_cbor: None,
     };
     aux.metadata.insert(1, m);

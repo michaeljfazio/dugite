@@ -231,6 +231,7 @@ fn gov_tx(
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),
+            plutus_v4_scripts: Vec::new(),
             plutus_data: Vec::new(),
             redeemers: Vec::new(),
             raw_redeemers_cbor: None,
@@ -305,6 +306,7 @@ fn reg_pool(operator: &Signer) -> Certificate {
         pool_owners: vec![hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     })
 }
 

@@ -175,6 +175,7 @@ fn metadata_tx_bytes(i: u32) -> Vec<u8> {
         plutus_v1_scripts: vec![],
         plutus_v2_scripts: vec![],
         plutus_v3_scripts: vec![],
+        plutus_v4_scripts: Vec::new(),
         raw_cbor: None,
     });
     let on_wire = decode(&dugite_serialization::encode_transaction(&tx));
@@ -357,6 +358,7 @@ pub(super) fn pool_registration(operator: &Key, vrf: u8) -> Certificate {
         pool_owners: vec![sk().verification_key().hash()],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     })
 }
 

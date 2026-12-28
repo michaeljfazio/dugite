@@ -400,6 +400,29 @@ pub struct PoolParams {
     pub pool_owners: Vec<Hash28>,
     pub relays: Vec<Relay>,
     pub pool_metadata: Option<PoolMetadata>,
+    /// The BLS key that the pool votes on endorser blocks with. Dijkstra only, and optional
+    /// there: `None` in every other era.
+    pub bls_key: Option<PoolBlsKey>,
+}
+
+/// `BlsKey` of a pool registration (cardano-ledger-core 12.0.1 `State/StakePool.hs`): both
+/// points uncompressed, as they are on the wire.
+///
+/// The decoder has checked that both are points of their curve and not the point at infinity.
+/// It has NOT checked that they are in the prime-order subgroup, nor the proof itself: that is
+/// the POOL rule's part.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PoolBlsKey {
+    /// A point of G2, [`Self::PUBLIC_KEY_SIZE`] bytes.
+    pub public_key: Vec<u8>,
+    /// The proof of possession of the secret key: a point of G1,
+    /// [`Self::POSSESSION_PROOF_SIZE`] bytes.
+    pub possession_proof: Vec<u8>,
+}
+
+impl PoolBlsKey {
+    pub const PUBLIC_KEY_SIZE: usize = 192;
+    pub const POSSESSION_PROOF_SIZE: usize = 96;
 }
 
 /// Rational number (for margin)
@@ -939,6 +962,7 @@ impl Transaction {
                 donation: None,
                 sub_transactions: vec![],
                 starting_account_balance_intervals: Vec::new(),
+                required_top_level_guards: Vec::new(),
                 account_balance_intervals: vec![],
                 direct_deposits: BTreeMap::new(),
                 guards: vec![],
@@ -950,6 +974,7 @@ impl Transaction {
                 plutus_v1_scripts: vec![],
                 plutus_v2_scripts: vec![],
                 plutus_v3_scripts: vec![],
+                plutus_v4_scripts: Vec::new(),
                 plutus_data: vec![],
                 redeemers: vec![],
                 raw_redeemers_cbor: None,
@@ -1034,6 +1059,11 @@ pub struct TransactionBody {
     /// (`Rules/Entities.hs` L288, L502-517).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starting_account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
+    /// Dijkstra only: the guards that the top-level transaction must have, each with the data it
+    /// is given (TxBody key 24, `required_top_level_guards`), in the order of the wire. The
+    /// decoder refuses an empty map and a repeated credential (`Dijkstra/TxBody.hs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_top_level_guards: Vec<(Credential, Option<PlutusData>)>,
     /// Dijkstra (PV12+) only: direct ADA deposits into reward accounts
     /// (TxBody key 25 — `direct_deposits`).
     ///
@@ -1112,6 +1142,7 @@ impl Default for TransactionBody {
             donation: None,
             sub_transactions: Vec::new(),
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: Vec::new(),
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -1247,13 +1278,6 @@ impl AccountBalanceInterval {
 /// entry a plain 3-element record `[body, wits, auxData]` — see
 /// `decode_sub_transactions` in `dugite-serialization`.
 ///
-/// **Not yet modelled**: TxBody key 24 (`required_top_level_guards` —
-/// `dstbrRequiredTopLevelGuards`, a Dijkstra-only concept with no Conway
-/// analog and a non-obvious wire shape,
-/// `encodeMap encCBOR (encodeNullStrictMaybe encCBOR)`). A sub-tx carrying
-/// key 24 is rejected outright at decode (fail-closed, not silently
-/// discarded) rather than guessed at.
-///
 /// Complete `DijkstraSubTxBodyRaw` key table (verbatim field names in
 /// parens):
 ///   - 0  : inputs (`dstbrSpendInputs`) — required
@@ -1274,6 +1298,7 @@ impl AccountBalanceInterval {
 ///   - 20 : proposal_procedures (`dstbrProposalProcedures`)
 ///   - 21 : treasury_value (`dstbrCurrentTreasuryValue`)
 ///   - 22 : donation (`dstbrTreasuryDonation`)
+///   - 24 : required_top_level_guards (`dstbrRequiredTopLevelGuards`)
 ///   - 25 : direct_deposits (`dstbrDirectDeposits`)
 ///   - 26 : account_balance_intervals (`dstbrAccountBalanceIntervals`)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1316,6 +1341,9 @@ pub struct SubTransaction {
     pub direct_deposits: BTreeMap<Vec<u8>, Lovelace>,
     #[serde(default)]
     pub account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
+    /// See [`TransactionBody::required_top_level_guards`].
+    #[serde(default)]
+    pub required_top_level_guards: Vec<(Credential, Option<PlutusData>)>,
     pub auxiliary_data_hash: Option<AuxiliaryDataHash>,
     /// The sub-tx's OWN independent witness set (`dstWits`) — settles its
     /// OWN spend authorization, never the parent's. Same TYPE as the
@@ -1354,6 +1382,9 @@ pub struct TransactionWitnessSet {
     pub plutus_v1_scripts: Vec<Vec<u8>>,
     pub plutus_v2_scripts: Vec<Vec<u8>>,
     pub plutus_v3_scripts: Vec<Vec<u8>>,
+    /// Dijkstra only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plutus_v4_scripts: Vec<Vec<u8>>,
     pub plutus_data: Vec<PlutusData>,
     pub redeemers: Vec<Redeemer>,
     /// Raw CBOR bytes of the redeemers from the original transaction.
@@ -1424,6 +1455,9 @@ pub struct AuxiliaryData {
     pub plutus_v1_scripts: Vec<Vec<u8>>,
     pub plutus_v2_scripts: Vec<Vec<u8>>,
     pub plutus_v3_scripts: Vec<Vec<u8>>,
+    /// Dijkstra only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plutus_v4_scripts: Vec<Vec<u8>>,
     /// Verbatim CBOR bytes of this auxiliary data object as received on the wire.
     ///
     /// Used to verify the `auxiliary_data_hash` in the transaction body: the hash

@@ -331,6 +331,7 @@ mod tests {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: BTreeMap::new(),
             guards: Vec::new(),
@@ -345,6 +346,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -384,6 +386,7 @@ mod tests {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             raw_cbor: None,
         });
         let pb = tx_to_proto(&tx);

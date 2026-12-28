@@ -15,3 +15,7 @@ The hashes, block numbers, body sizes and transaction counts of the Dijkstra blo
 hash of the Conway block is that of the snapshot's secondary index, which cardano-node wrote.
 
 The blocks are public chain data.
+
+`golden_tx.cbor` is no chain data: it is `eras/dijkstra/impl/golden/tx.cbor` of cardano-ledger
+(Apache-2.0) at the revision of cardano-node 12.0.1, the transaction `exampleDijkstraTx` of its
+test library as its encoder writes it.

@@ -149,11 +149,11 @@ fn with(era: u16, key: u8, value: Vec<u8>) -> Case {
     c
 }
 
-/// (key, name, empty value, non-empty value, guarded at Dijkstra too).
-type GuardedField = (u8, &'static str, Vec<u8>, Vec<u8>, bool);
+/// (key, name, empty value, non-empty value).
+type GuardedField = (u8, &'static str, Vec<u8>, Vec<u8>);
 
 /// The body fields Conway and Dijkstra refuse when supplied empty, with an empty and a
-/// one-element value: (key, name, empty, non-empty, also guarded at Dijkstra).
+/// one-element value.
 fn guarded_fields() -> Vec<GuardedField> {
     let txin = |b: u8| {
         let mut v = vec![0x82];
@@ -173,15 +173,17 @@ fn guarded_fields() -> Vec<GuardedField> {
     mint.extend([0xa1, 0x41, 0x61, 0x01]);
     let mut signers = vec![0x81];
     signers.extend(bytes(&[0x66; 28]));
-    let mut cert = vec![0x81, 0x82, 0x00, 0x82, 0x00];
+    // With a deposit, the form that both eras have.
+    let mut cert = vec![0x81, 0x83, 0x07, 0x82, 0x00];
     cert.extend(bytes(&[0x11; 28]));
+    cert.push(0x05);
     vec![
-        (4, "Certificates", vec![0x80], cert, true),
-        (5, "Withdrawals", vec![0xa0], withdrawals, true),
-        (9, "Mint", vec![0xa0], mint, true),
-        (13, "Collateral Inputs", vec![0x80], one_input.clone(), true),
-        (14, "Required Signer Hashes", vec![0x80], signers, false),
-        (18, "Reference Inputs", vec![0x80], one_input, true),
+        (4, "Certificates", vec![0x80], cert),
+        (5, "Withdrawals", vec![0xa0], withdrawals),
+        (9, "Mint", vec![0xa0], mint),
+        (13, "Collateral Inputs", vec![0x80], one_input.clone()),
+        (14, "Required Signer Hashes", vec![0x80], signers),
+        (18, "Reference Inputs", vec![0x80], one_input),
     ]
 }
 
@@ -189,17 +191,18 @@ fn guarded_fields() -> Vec<GuardedField> {
 /// supplied empty fails the decode, in every Conway-family era.
 #[test]
 fn an_empty_body_field_is_refused_at_conway_and_dijkstra() {
-    for (key, name, empty, full, dijkstra) in guarded_fields() {
+    for (key, name, empty, full) in guarded_fields() {
         for era in [CONWAY, DIJKSTRA] {
             with(era, key, full.clone())
                 .decode()
                 .unwrap_or_else(|e| panic!("era {era}: non-empty {name}: {e}"));
             let r = with(era, key, empty.clone()).decode();
-            if era == DIJKSTRA && !dijkstra {
-                // Dijkstra's key 14 is `guards`, a plain field.
-                r.unwrap_or_else(|e| panic!("era {era}: empty guards are accepted: {e}"));
-                continue;
-            }
+            // Dijkstra's key 14 is `guards`.
+            let name = if (era, key) == (DIJKSTRA, 14) {
+                "Guards"
+            } else {
+                name
+            };
             let err = r.expect_err(&format!("era {era}: empty {name} must be refused"));
             // Dijkstra's own multi-asset decoder refuses an empty outer map first.
             assert!(
@@ -331,18 +334,33 @@ fn mint_of(n: usize, amount: &[u8]) -> Vec<u8> {
     m
 }
 
-/// `isMultiAssetSmallEnough` (`Mary/Value.hs:743-745`): `44 * assets + 28 * policies <= 65535`,
-/// at every decoder version. One policy: 1488 assets fit, 1489 do not.
+/// `isMultiAssetSmallEnough` (`Mary/Value.hs:397-409, 570-575`): `44 * assets + 28 * policies
+/// <= 65535` below decoder version 12, and no limit from it on. One policy: 1488 assets fit,
+/// 1489 do not.
 #[test]
-fn a_multi_asset_too_big_to_compact_is_refused_in_every_era_with_a_mint() {
-    for era in [3u16, 4, 5, CONWAY, DIJKSTRA] {
-        with(era, 9, mint_of(1488, &[0x01]))
-            .decode()
-            .unwrap_or_else(|e| panic!("era {era}: 1488 assets: {e}"));
-        let err = with(era, 9, mint_of(1489, &[0x01]))
-            .decode()
-            .expect_err(&format!("era {era}: 1489 assets"));
-        assert!(err.contains("too big to compact"), "era {era}: {err}");
+fn a_multi_asset_too_big_to_compact_is_refused_before_dijkstra() {
+    let mint = |era, n| with(era, 9, mint_of(n, &[0x01])).decode();
+    // As the value of the collateral return, `[address, [coin, assets]]`.
+    let output = |era, n| {
+        let address = [&[0x61][..], &[0x11; 28]].concat();
+        let value = [&[0x82, 0x01][..], &mint_of(n, &[0x01])].concat();
+        with(era, 16, [vec![0x82], bytes(&address), value].concat()).decode()
+    };
+    let mints =
+        [3u16, 4, 5, CONWAY, DIJKSTRA].map(|era| (era, "mint", mint(era, 1488), mint(era, 1489)));
+    let outputs =
+        [5, CONWAY, DIJKSTRA].map(|era| (era, "output", output(era, 1488), output(era, 1489)));
+    for (era, what, fits, bigger) in mints.into_iter().chain(outputs) {
+        fits.unwrap_or_else(|e| panic!("era {era}, {what}: 1488 assets: {e}"));
+        if era == DIJKSTRA {
+            bigger.unwrap_or_else(|e| panic!("{what}: no limit at Dijkstra: {e}"));
+            continue;
+        }
+        let err = bigger.expect_err(&format!("era {era}, {what}: 1489 assets"));
+        assert!(
+            err.contains("too big to compact"),
+            "era {era}, {what}: {err}"
+        );
     }
 }
 

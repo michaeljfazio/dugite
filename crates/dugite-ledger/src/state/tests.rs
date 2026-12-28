@@ -227,6 +227,7 @@ fn test_apply_block_with_transaction() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -238,6 +239,7 @@ fn test_apply_block_with_transaction() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -317,6 +319,7 @@ fn test_apply_block_skips_invalid_tx() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -328,6 +331,7 @@ fn test_apply_block_skips_invalid_tx() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -405,6 +409,7 @@ fn test_process_pool_registration() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     state.process_certificate(&Certificate::PoolRegistration(pool_params));
@@ -458,6 +463,7 @@ fn test_process_pool_retirement() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     state.process_certificate(&Certificate::PoolRegistration(pool_params));
@@ -507,6 +513,7 @@ fn test_epoch_transition_snapshots() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     // Delegate to pool
@@ -633,6 +640,7 @@ fn test_fee_accumulation() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -644,6 +652,7 @@ fn test_fee_accumulation() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -699,6 +708,7 @@ fn test_reward_calculation() {
         pool_owners: vec![owner_hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     state.process_certificate(&Certificate::StakeDelegation {
@@ -785,6 +795,7 @@ fn test_reward_calculation_no_blocks_no_rewards() {
         pool_owners: vec![owner_hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     state.process_certificate(&Certificate::StakeDelegation {
@@ -864,6 +875,7 @@ fn test_expected_blocks_zero_clamped_to_one() {
         pool_owners: vec![owner_hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     state.process_certificate(&Certificate::StakeDelegation {
@@ -952,6 +964,7 @@ fn test_reward_pledge_not_met_zero_rewards() {
         pool_owners: vec![owner_hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     state.process_certificate(&Certificate::StakeDelegation {
@@ -1025,6 +1038,7 @@ fn test_reward_operator_gets_registered_reward_account() {
         pool_owners: vec![owner_hash],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
 
     state.process_certificate(&Certificate::StakeDelegation {
@@ -2070,6 +2084,7 @@ fn test_treasury_donation() {
             donation: Some(Lovelace(1_000_000)),
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -2081,6 +2096,7 @@ fn test_treasury_donation() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -3665,6 +3681,7 @@ fn test_pool_registration_stores_metadata() {
             url: "https://example.com/pool.json".to_string(),
             hash: vec![99u8; 20],
         }),
+        bls_key: None,
     };
 
     state.process_certificate(&Certificate::PoolRegistration(pool_params));
@@ -4284,6 +4301,7 @@ fn test_utxo_stake_distribution_tracking() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -4295,6 +4313,7 @@ fn test_utxo_stake_distribution_tracking() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -5667,6 +5686,7 @@ fn test_invalid_tx_uses_collateral_for_fees_not_declared_fee() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -5678,6 +5698,7 @@ fn test_invalid_tx_uses_collateral_for_fees_not_declared_fee() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -5765,6 +5786,7 @@ fn test_invalid_tx_collateral_with_return() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -5776,6 +5798,7 @@ fn test_invalid_tx_collateral_with_return() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -5851,6 +5874,7 @@ fn test_invalid_tx_total_collateral_field() {
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -5862,6 +5886,7 @@ fn test_invalid_tx_total_collateral_field() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -6072,6 +6097,7 @@ fn test_pool_reregistration_cancels_pending_retirement() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     // Register pool
@@ -6127,6 +6153,7 @@ fn test_pool_reregistration_only_cancels_own_retirement() {
         pool_owners: vec![id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     // Register both pools
@@ -6265,6 +6292,7 @@ fn test_multi_epoch_skip_processes_each_epoch() {
         pool_owners: vec![id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     // Register two pools
@@ -6330,6 +6358,7 @@ fn test_multi_epoch_skip_snapshot_rotation() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }));
     state.process_certificate(&Certificate::StakeDelegation {
         credential: cred.clone(),
@@ -12187,6 +12216,7 @@ fn make_delegation_block(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -12198,6 +12228,7 @@ fn make_delegation_block(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -12241,6 +12272,7 @@ fn make_pool_registration_block(
         pool_owners: vec![],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
     let tx = Transaction {
         era: dugite_primitives::era::Era::Conway,
@@ -12269,6 +12301,7 @@ fn make_pool_registration_block(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -12280,6 +12313,7 @@ fn make_pool_registration_block(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -13533,6 +13567,7 @@ fn make_invalid_tx_with_collateral(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -13544,6 +13579,7 @@ fn make_invalid_tx_with_collateral(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -14644,6 +14680,7 @@ fn make_simple_tx(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -14657,6 +14694,7 @@ fn make_simple_tx(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -14740,6 +14778,7 @@ fn make_tx_with_treasury(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -14751,6 +14790,7 @@ fn make_tx_with_treasury(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -14804,6 +14844,7 @@ fn make_tx_with_committee_hot_auth(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -14815,6 +14856,7 @@ fn make_tx_with_committee_hot_auth(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -15036,6 +15078,7 @@ fn make_tx_with_redeemers(tx_hash_byte: u8, mem: u64, steps: u64) -> Transaction
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -15047,6 +15090,7 @@ fn make_tx_with_redeemers(tx_hash_byte: u8, mem: u64, steps: u64) -> Transaction
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![Redeemer {
                 tag: RedeemerTag::Spend,
@@ -15334,6 +15378,7 @@ fn make_invalid_tx_with_col_return(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -15345,6 +15390,7 @@ fn make_invalid_tx_with_col_return(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -15820,6 +15866,7 @@ fn test_treasury_donation_accumulates_correctly() {
             donation: Some(Lovelace(donation_amount)),
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -15831,6 +15878,7 @@ fn test_treasury_donation_accumulates_correctly() {
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -16484,6 +16532,7 @@ fn make_donation_tx(state: &mut LedgerState, unique_id: u8, donation_lovelace: u
             donation: Some(Lovelace(donation_lovelace)),
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -16495,6 +16544,7 @@ fn make_donation_tx(state: &mut LedgerState, unique_id: u8, donation_lovelace: u
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -16784,6 +16834,7 @@ fn test_pool_registration_populates_deposit_map() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     state.process_certificate(&Certificate::PoolRegistration(pool_params));
@@ -16811,6 +16862,7 @@ fn test_pool_reregistration_preserves_deposit() {
         pool_owners: vec![pool_id],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     };
 
     // First registration
@@ -19131,6 +19183,7 @@ fn make_certs_block(slot: u64, block_no: u64, prev_hash: Hash32, certs: Vec<Cert
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -19142,6 +19195,7 @@ fn make_certs_block(slot: u64, block_no: u64, prev_hash: Hash32, certs: Vec<Cert
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
@@ -19174,6 +19228,7 @@ fn make_pool_params(pool_id: Hash28) -> PoolParams {
         pool_owners: vec![],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }
 }
 
@@ -20927,6 +20982,7 @@ fn make_pool_params_for_witness_test(operator: Hash28, owner: Hash28) -> PoolPar
         pool_owners: vec![owner],
         relays: vec![],
         pool_metadata: None,
+        bls_key: None,
     }
 }
 
@@ -22186,6 +22242,7 @@ fn instant_stake_test_tx(
             donation: None,
             sub_transactions: vec![],
             starting_account_balance_intervals: Vec::new(),
+            required_top_level_guards: Vec::new(),
             account_balance_intervals: vec![],
             direct_deposits: ::std::collections::BTreeMap::new(),
             guards: Vec::new(),
@@ -22197,6 +22254,7 @@ fn instant_stake_test_tx(
             plutus_v1_scripts: vec![],
             plutus_v2_scripts: vec![],
             plutus_v3_scripts: vec![],
+            plutus_v4_scripts: Vec::new(),
             plutus_data: vec![],
             redeemers: vec![],
             raw_redeemers_cbor: None,
