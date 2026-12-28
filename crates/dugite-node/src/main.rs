@@ -833,7 +833,7 @@ fn dump_snapshot_ledger(
         alonzo.apply_extra_config_cost_models(&mut protocol_params);
     }
 
-    let genesis_config = node::Node::build_genesis_config(
+    let mut genesis_config = node::Node::build_genesis_config(
         shelley_genesis_opt.as_ref(),
         shelley_genesis_hash,
         network_magic,
@@ -842,6 +842,9 @@ fn dump_snapshot_ledger(
         conway_genesis_init,
         node_config.hard_fork_triggers(),
     )?;
+    genesis_config.dijkstra_genesis =
+        node::load_configured_dijkstra_genesis(&node_config, &config_dir)?
+            .map(|(genesis, _)| std::sync::Arc::new(genesis));
     info!(
         network_magic,
         shelley_transition_epoch = genesis_config.shelley_transition_epoch,
@@ -1417,8 +1420,8 @@ fn ratify_state_json(gov: &dugite_ledger::state::GovernanceState) -> serde_json:
     })
 }
 
-/// Conway `PParams` in the shape cardano-ledger's `ToJSON` prints — the 31-key
-/// cardano-cli-style record, NOT the small rational-rendered summary this dump
+/// Conway or Dijkstra `PParams` in the shape cardano-ledger's `ToJSON` prints — the 31-key
+/// (Dijkstra: 54) cardano-cli-style record, NOT the small rational-rendered summary this dump
 /// emits at top level under `protocolParams`.
 ///
 /// The two are different records and must not be conflated: the top-level one
@@ -1445,7 +1448,7 @@ fn conway_pparams_json(
     // this omission shows up as a schema gap — which is the honest signal —
     // rather than as a confidently wrong key name.
 
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "collateralPercentage": pp.collateral_percentage,
         "committeeMaxTermLength": pp.committee_max_term_length,
         "committeeMinSize": pp.committee_min_size,
@@ -1506,7 +1509,42 @@ fn conway_pparams_json(
         "txFeeFixed": pp.min_fee_b,
         "txFeePerByte": pp.min_fee_a,
         "utxoCostPerByte": pp.ada_per_utxo_byte.0,
-    })
+    });
+    if let Some(d) = &pp.dijkstra {
+        let own = serde_json::json!({
+            "leiosAnnouncementPeriodLength": d.leios_announcement_period_length,
+            "leiosCommitteeSize": d.leios_committee_size,
+            "leiosDiffusionPeriodLength": d.leios_diffusion_period_length,
+            "leiosQuorumStakeThreshold": rational_json(&d.leios_quorum_stake_threshold),
+            "leiosVotePeriodLength": d.leios_vote_period_length,
+            "maxEndorserBlockExecutionUnits": {
+                "memory": d.max_endorser_block_ex_units.mem,
+                "steps": d.max_endorser_block_ex_units.steps,
+            },
+            "maxEndorserBlockReferencesSize": d.max_endorser_block_references_size,
+            "maxEndorserBlockTxsSize": d.max_endorser_block_txs_size,
+            "maxPledgeLeverage": d.max_pledge_leverage.as_ref().map(rational_json),
+            "maxRefScriptSizePerBlock": d.max_ref_script_size_per_block,
+            "maxRefScriptSizePerEndorserBlock": d.max_ref_script_size_per_endorser_block,
+            "maxRefScriptSizePerTx": d.max_ref_script_size_per_tx,
+            "minPoolMargin": rational_json(&d.min_pool_margin),
+            "perasBootstrapRound": d.peras_bootstrap_round,
+            "perasCertBoost": d.peras_cert_boost,
+            "perasHealingFactor": rational_json(&d.peras_healing_factor),
+            "perasMinCandidateBlockAge": d.peras_min_candidate_block_age,
+            "perasQuorumThresholdSafetyMargin":
+                rational_json(&d.peras_quorum_threshold_safety_margin),
+            "perasTargetCommitteeSize": d.peras_target_committee_size,
+            "refInputsCostPerDatumByte": d.ref_inputs_cost_per_datum_byte,
+            "refInputsCostPerMultiAssetByte": d.ref_inputs_cost_per_multi_asset_byte,
+            "refScriptCostMultiplier": rational_json(&d.ref_script_cost_multiplier),
+            "refScriptCostStride": d.ref_script_cost_stride,
+        });
+        if let (Some(all), serde_json::Value::Object(own)) = (json.as_object_mut(), own) {
+            all.extend(own);
+        }
+    }
+    json
 }
 
 /// Greatest common divisor (Euclidean algorithm).
@@ -3616,5 +3654,36 @@ mod dump_snapshot_ledger_tests {
             .expect("genesis configuration applied");
         assert_eq!(config.hard_fork_triggers, node_config.hard_fork_triggers());
         assert_eq!(config.hard_fork_triggers.len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod pparams_dump_tests {
+    /// Every name and value of the dump is that of cardano-cli 12.0.0.0 for the same bytes.
+    #[test]
+    fn the_dijkstra_parameters_are_dumped_as_cardano_cli_prints_them() {
+        let (params, _) = dugite_serialization::haskell_snapshot::pparams::decode_pparams(
+            include_bytes!(
+                "../../dugite-serialization/tests/fixtures/preview_dijkstra_fork/epoch1525-cur-pparams.cbor"
+            ),
+        )
+        .unwrap();
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../dugite-cli/tests/fixtures/n2c_pparams_replies/dijkstra.json"
+        ))
+        .unwrap();
+        // The dump writes every ratio as a float: 0.0 where cardano-cli writes 0.
+        fn floats(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Number(n) => *v = n.as_f64().into(),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(floats),
+                serde_json::Value::Object(o) => o.values_mut().for_each(floats),
+                _ => {}
+            }
+        }
+        let (mut dumped, mut expected) = (super::conway_pparams_json(&params), expected);
+        floats(&mut dumped);
+        floats(&mut expected);
+        assert_eq!(dumped, expected);
     }
 }

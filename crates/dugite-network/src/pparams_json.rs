@@ -67,6 +67,11 @@ impl Json {
 enum Field {
     Int,
     Ratio,
+    /// A `StrictMaybe` that is `null` in the parameters and in an update.
+    NullableRatio,
+    /// A `StrictMaybe` that is a list of none or one in the parameters, and `null` or the bare
+    /// number in an update.
+    MaybeInt,
     Version,
     Nonce,
     CostModels,
@@ -153,6 +158,34 @@ const CONWAY_TAIL: Fields = &[
     ("minFeeRefScriptCostPerByte", Field::Ratio),
 ];
 
+/// What Dijkstra adds after Conway's fields (cardano-ledger 12.0.1, `Dijkstra/PParams.hs`,
+/// `eraPParams @DijkstraEra`); the tags in an update are 34 to 56.
+const DIJKSTRA_TAIL: Fields = &[
+    ("maxRefScriptSizePerBlock", Field::Int),
+    ("maxRefScriptSizePerTx", Field::Int),
+    ("refScriptCostStride", Field::Int),
+    ("refScriptCostMultiplier", Field::Ratio),
+    ("maxPledgeLeverage", Field::NullableRatio),
+    ("minPoolMargin", Field::Ratio),
+    ("leiosAnnouncementPeriodLength", Field::Int),
+    ("leiosVotePeriodLength", Field::Int),
+    ("leiosDiffusionPeriodLength", Field::Int),
+    ("leiosCommitteeSize", Field::Int),
+    ("leiosQuorumStakeThreshold", Field::Ratio),
+    ("maxEndorserBlockReferencesSize", Field::Int),
+    ("maxEndorserBlockTxsSize", Field::Int),
+    ("maxEndorserBlockExecutionUnits", Field::ExUnits),
+    ("maxRefScriptSizePerEndorserBlock", Field::Int),
+    ("perasMinCandidateBlockAge", Field::Int),
+    ("perasHealingFactor", Field::Ratio),
+    ("perasCertBoost", Field::Int),
+    ("perasTargetCommitteeSize", Field::Int),
+    ("perasBootstrapRound", Field::MaybeInt),
+    ("perasQuorumThresholdSafetyMargin", Field::Ratio),
+    ("refInputsCostPerMultiAssetByte", Field::Int),
+    ("refInputsCostPerDatumByte", Field::Int),
+];
+
 /// The JSON of the `PParams` that `d` is positioned at, which must be the last item of its
 /// input.
 pub(crate) fn last_pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
@@ -175,6 +208,7 @@ pub fn pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
         24 => &[HEAD, TPRAOS, VERSION, PLUTUS],
         22 => &[HEAD, VERSION, PLUTUS],
         31 => &[HEAD, VERSION, PLUTUS, CONWAY_TAIL],
+        54 => &[HEAD, VERSION, PLUTUS, CONWAY_TAIL, DIJKSTRA_TAIL],
         n => {
             return Err(Error::message(format!(
                 "protocol parameters with {n} fields belong to no era this program knows"
@@ -193,11 +227,12 @@ pub fn pparams_json(d: &mut Decoder<'_>) -> Result<String, Error> {
     Ok(text(&Json::Object(object)))
 }
 
-/// The JSON of a Conway `PParamsUpdate`: a map from the tag of a parameter to its new value
+/// The JSON of the `PParamsUpdate` of `era` (6 Conway, 7 Dijkstra), a map from the tag of a
+/// parameter to its new value
 /// (cardano-ledger 95b369053fd3, `Conway/PParams.hs`), written with the parameters' names. A tag
 /// that no parameter has (12 to 15 were the decentralisation, the entropy, the protocol version
-/// and the least UTxO value) or that comes twice is an error, as in cardano-cli.
-pub fn pparams_update_json(d: &mut Decoder<'_>) -> Result<String, Error> {
+/// and the least UTxO value; 34 to 56 are only in Dijkstra) or that comes twice is an error, as in cardano-cli.
+pub fn pparams_update_json(d: &mut Decoder<'_>, era: u8) -> Result<String, Error> {
     let mut object = BTreeMap::new();
     let mut left = d.map()?;
     while more(d, &mut left)? {
@@ -205,7 +240,8 @@ pub fn pparams_update_json(d: &mut Decoder<'_>) -> Result<String, Error> {
         let parameter = match usize::from(tag) {
             i @ 0..=11 => HEAD.get(i),
             i @ 16..=24 => PLUTUS.get(i - 16),
-            i @ 25.. => CONWAY_TAIL.get(i - 25),
+            i @ 25..=33 => CONWAY_TAIL.get(i - 25),
+            i @ 34.. if era >= 7 => DIJKSTRA_TAIL.get(i - 34),
             _ => None,
         };
         let Some(&(name, field)) = parameter else {
@@ -249,6 +285,19 @@ fn read_field(d: &mut Decoder<'_>, field: Field) -> Result<Json, Error> {
     Ok(match field {
         Field::Int => int(d)?,
         Field::Ratio => ratio(d)?,
+        Field::NullableRatio => match d.datatype()? {
+            Type::Null => null(d)?,
+            _ => ratio(d)?,
+        },
+        Field::MaybeInt => match d.datatype()? {
+            Type::Null => null(d)?,
+            Type::Array | Type::ArrayIndef => match d.array()? {
+                Some(0) => Json::Atom("null".into()),
+                Some(1) => int(d)?,
+                _ => return Err(Error::message("not an optional number")),
+            },
+            _ => int(d)?,
+        },
         Field::Version => named(d, &["major", "minor"], int)?,
         Field::ExUnits => named(d, &["memory", "steps"], int)?,
         Field::Prices => named(d, &["priceMemory", "priceSteps"], ratio)?,
@@ -266,6 +315,11 @@ fn read_field(d: &mut Decoder<'_>, field: Field) -> Result<Json, Error> {
         },
         Field::CostModels => cost_models(d)?,
     })
+}
+
+fn null(d: &mut Decoder<'_>) -> Result<Json, Error> {
+    d.null()?;
+    Ok(Json::Atom("null".into()))
 }
 
 /// An array with one `item` per name.
@@ -404,13 +458,34 @@ mod tests {
             ),
             (vec![0xa1, 0x0c, 7], None),
             (vec![0xa1, 0x0f, 7], None),
-            (vec![0xa1, 0x18, 34, 7], None),
+            (
+                vec![0xa1, 0x18, 34, 7],
+                Some("{\n    \"maxRefScriptSizePerBlock\": 7\n}"),
+            ),
+            (
+                vec![0xa2, 0x18, 38, 0xf6, 0x18, 53, 0xf6],
+                Some("{\n    \"maxPledgeLeverage\": null,\n    \"perasBootstrapRound\": null\n}"),
+            ),
+            (
+                vec![0xa2, 0x18, 53, 9, 0x18, 56, 7],
+                Some("{\n    \"perasBootstrapRound\": 9,\n    \"refInputsCostPerDatumByte\": 7\n}"),
+            ),
+            (vec![0xa1, 0x18, 53, 0x82, 1, 2], None),
+            (vec![0xa1, 0x18, 57, 7], None),
             (vec![0xa2, 0x00, 7, 0x00, 7], None),
             (vec![0xa1, 0x00], None),
             (vec![0xbf, 0x00, 7], None),
         ] {
-            let json = pparams_update_json(&mut Decoder::new(&cbor));
+            let json = pparams_update_json(&mut Decoder::new(&cbor), 7);
             assert_eq!(json.ok().as_deref(), expected, "{cbor:02x?}");
+        }
+        // The first of Dijkstra's parameters and the last of Conway's.
+        for (tag, conway) in [(34, false), (32, true)] {
+            for era in [6, 7] {
+                let cbor = [0xa1, 0x18, tag, 7];
+                let json = pparams_update_json(&mut Decoder::new(&cbor), era);
+                assert_eq!(json.is_ok(), conway || era == 7, "{tag} in era {era}");
+            }
         }
     }
 

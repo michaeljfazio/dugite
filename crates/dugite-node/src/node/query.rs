@@ -2585,6 +2585,7 @@ fn protocol_params_snapshot(
         pvt_hard_fork_den: pp.pvt_hard_fork.denominator,
         pvt_pp_security_group_num: pp.pvt_pp_security_group.numerator,
         pvt_pp_security_group_den: pp.pvt_pp_security_group.denominator,
+        dijkstra: pp.dijkstra.clone(),
         d_num: pp.d.numerator,
         d_den: pp.d.denominator,
         // `ppExtraEntropy` is not kept in `ProtocolParameters`; the current params'
@@ -2598,6 +2599,36 @@ fn protocol_params_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PParams` of cardano-node 12.0.1 around preview's fork, and what this node answers for
+    /// them: before the fork the 31 fields of Conway, after it all 54. The query's bytes are the
+    /// ledger state's (the 1525 file is also cardano-node's reply to `GetCurrentPParams`).
+    #[test]
+    fn the_fork_parameters_are_answered_with_cardano_nodes_bytes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dugite-serialization/tests/fixtures/preview_dijkstra_fork");
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let read = |name: &str| std::fs::read(dir.join(format!("{name}-pparams.cbor"))).unwrap();
+        for (before, after) in [
+            ("epoch1524-cur", "epoch1525-prev"),
+            ("epoch1524-future", "epoch1525-cur"),
+        ] {
+            let (mut params, _) =
+                dugite_serialization::haskell_snapshot::pparams::decode_pparams(&read(before))
+                    .unwrap();
+            let answer = |params: &dugite_primitives::protocol_params::ProtocolParameters| {
+                let mut buf = Vec::new();
+                super::super::n2c_query::encoding::encode_protocol_params_cbor(
+                    &mut minicbor::Encoder::new(&mut buf),
+                    &protocol_params_snapshot(params),
+                );
+                hex::encode(buf)
+            };
+            assert_eq!(answer(&params), hex::encode(read(before)), "{before}");
+            genesis.upgrade(&mut params);
+            assert_eq!(answer(&params), hex::encode(read(after)), "{after}");
+        }
+    }
     use dugite_ledger::state::DRepRegistration;
     use dugite_ledger::LedgerState;
     use dugite_primitives::credentials::Credential;

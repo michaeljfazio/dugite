@@ -1229,6 +1229,12 @@ impl N2CClient {
         Ok(era)
     }
 
+    /// The era the block queries of this connection were asked and answered in. `None` before the
+    /// first one.
+    pub fn answered_era(&self) -> Option<u8> {
+        self.block_query_era
+    }
+
     /// Whether a `Set` in a query has the tag 258. Before Conway (protocol version 9) the ledger's
     /// decoder refuses it.
     async fn sets_have_a_tag(&mut self) -> Result<bool, NetworkError> {

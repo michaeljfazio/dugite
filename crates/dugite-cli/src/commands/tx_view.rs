@@ -117,7 +117,7 @@ impl<'a> Body<'a> {
         };
         let mut proposals = Vec::new();
         for proposal in raw.get(&20).map_or(Ok(Vec::new()), |cbor| elements(cbor))? {
-            match read(proposal, procedure)? {
+            match read(proposal, |d| procedure(d, 6))? {
                 Json::Object(fields) => proposals.push(fields),
                 _ => bail!("a proposal is an object"),
             }

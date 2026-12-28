@@ -159,6 +159,19 @@ pub fn voting_procedures_to_plutus(
 /// `cardano-ledger/eras/conway/impl/src/Cardano/Ledger/Conway/TxInfo.hs`
 /// `transProposal` / `transGovAction`.
 pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, PhaseTwoError> {
+    proposal_as(p, |fields| Data::constr(0, fields)).map(PlProposalProcedure)
+}
+
+/// A proposal as PlutusV4 has it: its product types are plain lists (`transProposal`,
+/// cardano-ledger 12.0.1 `Dijkstra/TxInfo.hs`).
+pub(crate) fn proposal_to_data_v4(p: &PrimProposal) -> Result<Data, PhaseTwoError> {
+    proposal_as(p, |fields| Data::List(fields.into()))
+}
+
+/// How a type with one constructor is encoded: `Constr 0` of its fields up to V3, their list in V4.
+type Product = fn(Vec<Data>) -> Data;
+
+fn proposal_as(p: &PrimProposal, product: Product) -> Result<Data, PhaseTwoError> {
     let return_addr = dugite_primitives::address::Address::from_bytes(&p.return_addr)
         .map_err(|e| PhaseTwoError::Internal(format!("proposal_to_plutus: return_addr: {e}")))?;
     let return_stake_cred = match return_addr {
@@ -171,11 +184,12 @@ pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, Phase
     };
     let return_addr_data = return_stake_cred.to_data();
     let deposit_data = Data::I(p.deposit.0.into());
-    let gov_action_data = gov_action_to_data(&p.gov_action)?;
-    Ok(PlProposalProcedure(Data::constr(
-        0,
-        vec![deposit_data, return_addr_data, gov_action_data],
-    )))
+    let gov_action_data = gov_action_as(&p.gov_action, product)?;
+    Ok(product(vec![
+        deposit_data,
+        return_addr_data,
+        gov_action_data,
+    ]))
 }
 
 /// Encode a [`PrimGovAction`] as the Plutus V3 `GovernanceAction` Data value.
@@ -212,6 +226,10 @@ pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, Phase
 /// - `TreasuryWithdrawals` map key is `V2.Credential` directly (the stake
 ///   credential from the reward address), mirroring `transAccountAddress`.
 pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError> {
+    gov_action_as(action, |fields| Data::constr(0, fields))
+}
+
+fn gov_action_as(action: &PrimGovAction, product: Product) -> Result<Data, PhaseTwoError> {
     let d = match action {
         // Constr 0 [Maybe GovActionId, ChangedParameters, Maybe ScriptHash]
         PrimGovAction::ParameterChange {
@@ -221,7 +239,7 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
         } => Data::constr(
             0,
             vec![
-                maybe_gov_action_id(prev_action_id.as_ref()),
+                maybe_gov_action_id(prev_action_id.as_ref(), product),
                 // ChangedParameters (#761): the Conway guardrails scripts that
                 // validate ParameterChange proposals `unMapData` this field and
                 // inspect the changed parameters by integer key, so it MUST be a
@@ -241,9 +259,9 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
         } => Data::constr(
             1,
             vec![
-                maybe_gov_action_id(prev_action_id.as_ref()),
+                maybe_gov_action_id(prev_action_id.as_ref(), product),
                 // ProtocolVersion: makeIsDataSchemaIndexed [('ProtocolVersion, 0)]
-                Data::constr(0, vec![Data::I((*major).into()), Data::I((*minor).into())]),
+                product(vec![Data::I((*major).into()), Data::I((*minor).into())]),
             ],
         ),
         // Constr 2 [Map Credential Lovelace, Maybe ScriptHash]
@@ -282,9 +300,10 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             )
         }
         // Constr 3 [Maybe GovActionId]
-        PrimGovAction::NoConfidence { prev_action_id } => {
-            Data::constr(3, vec![maybe_gov_action_id(prev_action_id.as_ref())])
-        }
+        PrimGovAction::NoConfidence { prev_action_id } => Data::constr(
+            3,
+            vec![maybe_gov_action_id(prev_action_id.as_ref(), product)],
+        ),
         // Constr 4 [Maybe GovActionId, [ColdCredential], Map ColdCredential Epoch, Rational]
         // ColdCommitteeCredential: newtype deriving ToData from V2.Credential → bare Credential
         // Rational: makeIsDataSchemaIndexed [('Rational, 0)] → Constr 0 [I num, I den]
@@ -325,14 +344,14 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             // #837 item 2: reduced to lowest terms — see `reduce_rational`.
             let (threshold_num, threshold_den) =
                 reduce_rational(threshold.numerator, threshold.denominator);
-            let rational_data = Data::constr(
-                0,
-                vec![Data::I(threshold_num.into()), Data::I(threshold_den.into())],
-            );
+            let rational_data = product(vec![
+                Data::I(threshold_num.into()),
+                Data::I(threshold_den.into()),
+            ]);
             Data::constr(
                 4,
                 vec![
-                    maybe_gov_action_id(prev_action_id.as_ref()),
+                    maybe_gov_action_id(prev_action_id.as_ref(), product),
                     Data::List(remove_list.into()),
                     Data::Map(add_map.into()),
                     rational_data,
@@ -345,14 +364,12 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             prev_action_id,
             constitution,
         } => {
-            let constitution_data = Data::constr(
-                0,
-                vec![maybe_script_hash(constitution.script_hash.as_ref())],
-            );
+            let constitution_data =
+                product(vec![maybe_script_hash(constitution.script_hash.as_ref())]);
             Data::constr(
                 5,
                 vec![
-                    maybe_gov_action_id(prev_action_id.as_ref()),
+                    maybe_gov_action_id(prev_action_id.as_ref(), product),
                     constitution_data,
                 ],
             )
@@ -613,6 +630,52 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
         // (key 33). Emit the full rational, mirroring a0/rho/tau via `rat()`.
         e.push((int(33), rat(v)));
     }
+    // 34-56: what Dijkstra adds. `StrictMaybe` is `Constr 1 []` or `Constr 0 [x]`
+    // (cardano-ledger 12.0.1 `Plutus/ToPlutusData.hs`), and `MaxPledgeLeverage` derives it
+    // (`Core/PParams.hs:369-373`).
+    let maybe = |v: Option<Data>| match v {
+        None => Data::constr(1, vec![]),
+        Some(x) => Data::constr(0, vec![x]),
+    };
+    let word = |v: &u32| int(u64::from(*v));
+    let word16 = |v: &u16| int(u64::from(*v));
+    let d = &ppu.dijkstra;
+    let own = [
+        d.max_ref_script_size_per_block.as_ref().map(word),
+        d.max_ref_script_size_per_tx.as_ref().map(word),
+        d.ref_script_cost_stride.map(|v| word(&v.get())),
+        d.ref_script_cost_multiplier.as_ref().map(rat),
+        d.max_pledge_leverage
+            .as_ref()
+            .map(|v| maybe(v.as_ref().map(rat))),
+        d.min_pool_margin.as_ref().map(rat),
+        d.leios_announcement_period_length.as_ref().map(word),
+        d.leios_vote_period_length.as_ref().map(word),
+        d.leios_diffusion_period_length.as_ref().map(word),
+        d.leios_committee_size.as_ref().map(word16),
+        d.leios_quorum_stake_threshold.as_ref().map(rat),
+        d.max_endorser_block_references_size.as_ref().map(word),
+        d.max_endorser_block_txs_size.as_ref().map(word),
+        d.max_endorser_block_ex_units
+            .as_ref()
+            .map(|v| Data::List(vec![int(v.mem), int(v.steps)].into())),
+        d.max_ref_script_size_per_endorser_block.as_ref().map(word),
+        d.peras_min_candidate_block_age.as_ref().map(word),
+        d.peras_healing_factor.as_ref().map(rat),
+        d.peras_cert_boost.as_ref().map(word16),
+        d.peras_target_committee_size.as_ref().map(word16),
+        d.peras_bootstrap_round
+            .as_ref()
+            .map(|v| maybe(v.as_ref().map(word))),
+        d.peras_quorum_threshold_safety_margin.as_ref().map(rat),
+        d.ref_inputs_cost_per_multi_asset_byte.map(int),
+        d.ref_inputs_cost_per_datum_byte.map(int),
+    ];
+    for (tag, value) in (34..).zip(own) {
+        if let Some(value) = value {
+            e.push((int(tag), value));
+        }
+    }
     Data::Map(e.into())
 }
 
@@ -622,20 +685,17 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
 /// `GovernanceActionId` uses V3 bare-txid form:
 /// `Constr 0 [B txid32, I action_idx]` (matching `GovActionId.to_data()` in
 /// `script_context.rs`, which already encodes bare bytes for V3).
-fn maybe_gov_action_id(id: Option<&PrimGovActionId>) -> Data {
+fn maybe_gov_action_id(id: Option<&PrimGovActionId>, product: Product) -> Data {
     match id {
         None => Data::constr(1, vec![]),
         Some(gid) => {
             // GovernanceActionId = Constr 0 [B txid32, I action_idx]
             // V3 TxId = bare BuiltinByteString (deriving newtype ToData).
             // This matches GovActionId::to_data() in script_context.rs.
-            let id_data = Data::constr(
-                0,
-                vec![
-                    Data::B(gid.transaction_id.0.to_vec().into()),
-                    Data::I(gid.action_index.into()),
-                ],
-            );
+            let id_data = product(vec![
+                Data::B(gid.transaction_id.0.to_vec().into()),
+                Data::I(gid.action_index.into()),
+            ]);
             Data::constr(0, vec![id_data])
         }
     }
@@ -878,7 +938,7 @@ pub fn certificate_to_plutus_v1v2(c: &PrimCert) -> Result<TxCert, PhaseTwoError>
     let conway_only = |name: &str| {
         Err(PhaseTwoError::Internal(format!(
             "certificate_to_plutus_v1v2: {name} is a Conway-only cert and cannot \
-             appear in a PlutusV1/V2 script context (ledger rejects the tx)"
+             appear in a PlutusV1/V2 script context (CertificateNotSupported)"
         )))
     };
     let data = match c {
@@ -1874,6 +1934,62 @@ mod tests {
             fields[1],
             Data::constr(0, vec![Data::I(10u64.into()), Data::I(0u64.into())])
         );
+    }
+
+    /// Every Dijkstra parameter under its `ppuTag`, in order. The two that may be unset are a
+    /// `StrictMaybe` inside the update (cardano-ledger 12.0.1 `Plutus/ToPlutusData.hs`).
+    #[test]
+    fn changed_parameters_hold_the_dijkstra_parameters() {
+        use dugite_primitives::dijkstra_params::DijkstraParamUpdate;
+        let mut dijkstra = DijkstraParamUpdate::from(
+            dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().pparams,
+        );
+        let i = |v: u64| Data::I(v.into());
+        let r = |n: u64, d: u64| Data::List(vec![i(n), i(d)].into());
+        let nothing = Data::constr(1, vec![]);
+        let expected = |leverage: &Data, round: &Data| {
+            let values = [
+                i(1_048_576),
+                i(204_800),
+                i(25_600),
+                r(6, 5),
+                leverage.clone(),
+                r(0, 1),
+                i(1_000),
+                i(4_000),
+                i(7_000),
+                i(600),
+                r(3, 4),
+                i(40_000),
+                i(260_000),
+                r(720_000_000, 200_000_000_000),
+                i(4_000_000),
+                i(90),
+                r(1, 2),
+                i(15),
+                i(800),
+                round.clone(),
+                r(1, 20),
+                i(0),
+                i(0),
+            ];
+            Data::Map((34..).map(i).zip(values).collect())
+        };
+        let data = |dijkstra: &DijkstraParamUpdate| {
+            ppu_to_changed_parameters_data(&ProtocolParamUpdate {
+                dijkstra: dijkstra.clone(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(data(&dijkstra), expected(&nothing, &nothing));
+        dijkstra.max_pledge_leverage = Some(Some(dugite_primitives::transaction::Rational {
+            numerator: 6,
+            denominator: 4,
+        }));
+        dijkstra.peras_bootstrap_round = Some(Some(9));
+        let just = |x: Data| Data::constr(0, vec![x]);
+        assert_eq!(data(&dijkstra), expected(&just(r(3, 2)), &just(i(9))));
+        assert_eq!(data(&Default::default()), Data::Map(vec![].into()));
     }
 
     #[test]
