@@ -30,10 +30,10 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::ByronRuleViolation { .. }
         | LedgerError::ByronPbftInvalidSlot { .. }
         | LedgerError::ByronPbftExceededSignThreshold { .. } => true,
-        // Only an upgrade of the node changes these two, and peers have the block.
-        LedgerError::UnsupportedCertificate { .. } | LedgerError::UnjudgedTransaction { .. } => {
-            true
-        }
+        // Only an upgrade of the node changes this one, and peers have the block.
+        LedgerError::UnjudgedTransaction { .. } => true,
+        // No refusal: the node stops ([`Node::halt_at_a_certificate`]), and the block stays.
+        LedgerError::UnsupportedCertificate { .. } => false,
         // The ledger was on another block, the stored copy is not the block its hash
         // names, or this node's own state is at fault.
         LedgerError::BlockDoesNotConnect { .. }
@@ -48,6 +48,15 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::InvalidProtocolParam(_) => false,
     }
 }
+
+/// Whether the ledger stopped at a Leios certificate, see [`Node::halt_at_a_certificate`].
+pub(super) fn is_at_a_certificate(error: &LedgerError) -> bool {
+    matches!(error, LedgerError::UnsupportedCertificate { .. })
+}
+
+pub(super) const UPGRADE_FOR_CERTIFICATES: &str =
+    "Upgrade the node to a version that supports Leios certificates. This version stops at this \
+     block at every start.";
 
 /// [`by_the_ledger`] for the header rules.
 pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
@@ -220,6 +229,23 @@ impl Node {
                 .lock()
                 .prune(|hash| !db.volatile_with_descendants(&[*hash]).is_empty());
         }
+    }
+
+    /// Stop the node if the ledger cannot go on because of a block's Leios certificate.
+    /// Returns whether that is so. The block may be valid, and nothing is held against it or
+    /// its sender: it stays stored, and every start stops at it until the node is upgraded.
+    pub(super) fn halt_at_a_certificate(&self, error: &LedgerError) -> bool {
+        if !is_at_a_certificate(error) {
+            return false;
+        }
+        self.halt_ledger(
+            &format!(
+                "The ledger cannot follow the selected chain. {error}, and without that block no \
+                 later one can be applied."
+            ),
+            UPGRADE_FOR_CERTIFICATES,
+        );
+        true
     }
 
     /// Halt because only a start can put the ledger on the selected chain. `remedy` is

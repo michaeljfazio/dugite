@@ -143,6 +143,25 @@ impl DijkstraRules {
     }
 }
 
+/// `HeaderProtVerTooLow` (cardano-ledger 12.0.1, `Dijkstra/Rules/Bbody.hs:416-426`): the highest
+/// protocol version that the block's maker supports is at least the chain's, on every network.
+/// Like Conway's `HeaderProtVerTooHigh`, which Dijkstra does not have, it is a rule of the body:
+/// the header check does not look at the version a header names.
+fn check_header_version(block: &Block, current: u64) -> Result<(), LedgerError> {
+    let supplied = block.header.protocol_version.major;
+    if supplied >= current {
+        return Ok(());
+    }
+    Err(LedgerError::BlockTxValidationFailed {
+        slot: block.slot().0,
+        tx_hash: String::from("(block-level check)"),
+        errors: format!(
+            "HeaderProtVerTooLow: the header names protocol version {supplied}, the chain is at \
+             {current} (Dijkstra Bbody rule)"
+        ),
+    })
+}
+
 impl EraRules for DijkstraRules {
     fn validate_block_body(
         &self,
@@ -150,6 +169,7 @@ impl EraRules for DijkstraRules {
         ctx: &RuleContext,
         utxo: &UtxoSubState,
     ) -> Result<(), LedgerError> {
+        check_header_version(block, ctx.params.protocol_version_major)?;
         // Block-body validation is unchanged at the state-machine level.
         // The Dijkstra-only `peras_certificate` (third array element) and
         // the four new PParams (keys 34-37 — re-parameterising ref-script

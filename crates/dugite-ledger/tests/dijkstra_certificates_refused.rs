@@ -1,6 +1,8 @@
-//! dugite does not verify Leios and Peras certificates yet. A block with one, or whose header
-//! says it has one, must stop the ledger before anything of it is applied: a certified endorser
-//! block has transactions that this node does not have.
+//! The rules of Dijkstra's BBODY about certificates and about the version a header names.
+//!
+//! dugite does not verify Leios certificates yet. A block with one that breaks no other rule must
+//! stop the ledger before anything of it is applied, and not count as invalid: a certified
+//! endorser block has transactions that this node does not have.
 
 use dugite_ledger::state::{BlockValidationMode, LedgerError, LedgerState};
 use dugite_primitives::block::{Block, DijkstraBlockCerts, LeiosCert, Point};
@@ -37,30 +39,80 @@ fn with(leios: bool, peras: bool, flag: bool) -> Block {
     block
 }
 
-#[test]
-fn a_block_with_a_certificate_is_refused_and_changes_nothing() {
-    for (block, name) in [
-        (with(true, false, true), "Leios"),
-        (with(true, false, false), "Leios"),
-        (with(false, false, true), "Leios"),
-        (with(true, true, true), "Leios"),
-        (with(false, true, false), "Peras"),
-    ] {
-        for mode in [
-            BlockValidationMode::ApplyOnly,
-            BlockValidationMode::ValidateAll,
-        ] {
-            let mut ledger = ledger();
-            let era = ledger.era;
-            match ledger.apply_block(&block, mode) {
-                Err(LedgerError::UnsupportedCertificate { slot, certificate }) => {
-                    assert_eq!((slot, certificate), (block.slot().0, name));
-                }
-                other => panic!("{name}: {other:?}"),
-            }
-            assert_eq!(ledger.tip.point, Point::Origin);
-            assert_eq!(ledger.era, era);
+const MODES: [BlockValidationMode; 2] = [
+    BlockValidationMode::ApplyOnly,
+    BlockValidationMode::ValidateAll,
+];
+
+/// Apply `block`, which must fail and change nothing.
+fn refusal(block: &Block, mode: BlockValidationMode) -> LedgerError {
+    let mut ledger = ledger();
+    let era = ledger.era;
+    let error = ledger.apply_block(block, mode).expect_err("refused");
+    assert_eq!(ledger.tip.point, Point::Origin);
+    assert_eq!(ledger.era, era);
+    error
+}
+
+fn assert_invalid(block: &Block, mode: BlockValidationMode, failure: &str) {
+    match refusal(block, mode) {
+        LedgerError::BlockTxValidationFailed { slot, errors, .. } => {
+            assert_eq!(slot, block.slot().0);
+            assert!(errors.starts_with(failure), "{errors}");
         }
+        other => panic!("{failure}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_leios_certificate_is_no_verdict() {
+    let block = with(true, false, true);
+    for mode in MODES {
+        let error = refusal(&block, mode);
+        assert!(
+            matches!(error, LedgerError::UnsupportedCertificate { slot } if slot == block.slot().0),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_block_that_breaks_a_certificate_rule_is_invalid() {
+    let flag = "LeiosCertBlockHeaderFlagMismatch";
+    let mut with_a_transaction = with(true, false, true);
+    let cbor = include_bytes!(
+        "../../dugite-serialization/tests/fixtures/dijkstra/dijkstra_131770082.cbor"
+    );
+    let other = dugite_serialization::decode_block(cbor).expect("a real block");
+    assert!(!other.transactions.is_empty(), "control");
+    with_a_transaction.transactions = other.transactions;
+    for (block, failure) in [
+        (with(true, false, false), flag),
+        (with(false, false, true), flag),
+        (with(false, true, false), "PerasCertValidationFailed"),
+        (with(true, true, true), "PerasCertValidationFailed"),
+        (with_a_transaction, "LeiosCertBlockBodyHasTxs"),
+    ] {
+        for mode in MODES {
+            assert_invalid(&block, mode, failure);
+        }
+    }
+}
+
+/// The version a header names is the highest its maker supports. Above the chain's it is right.
+#[test]
+fn a_header_that_names_an_earlier_version_is_refused() {
+    let named = |major| {
+        let mut block = empty_block();
+        block.header.protocol_version.major = major;
+        block
+    };
+    let mode = BlockValidationMode::ValidateAll;
+    assert_invalid(&named(11), mode, "HeaderProtVerTooLow");
+    for major in [12, 13] {
+        ledger()
+            .apply_block(&named(major), mode)
+            .unwrap_or_else(|e| panic!("version {major}: {e}"));
     }
 }
 

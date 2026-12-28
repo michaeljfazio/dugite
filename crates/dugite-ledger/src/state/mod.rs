@@ -4845,18 +4845,15 @@ pub enum LedgerError {
     /// never be accepted).
     #[error("Block body size could not be measured from the raw block bytes")]
     BlockBodyUnmeasurable,
-    /// A Dijkstra block with a certificate, or whose header says it has one. dugite does not
-    /// verify certificates yet, and a Leios certificate applies the transactions of another
-    /// block, so there is no ledger state to go on with. (A Peras certificate and a header that
-    /// disagrees with its body are refused by cardano-node too, `Dijkstra/Rules/Bbody.hs`.)
+    /// A Dijkstra block with a Leios certificate. dugite does not verify those yet, and the
+    /// certificate applies the transactions of another block, so there is no ledger state to go
+    /// on with. This does not say that the block is invalid: the node has to stop, and neither
+    /// the block nor whoever sent it is to blame.
     #[error(
-        "The block at slot {slot} has a {certificate} certificate, which this version of the \
-         node cannot verify"
+        "The block at slot {slot} has a Leios certificate, which this version of the node cannot \
+         verify"
     )]
-    UnsupportedCertificate {
-        slot: u64,
-        certificate: &'static str,
-    },
+    UnsupportedCertificate { slot: u64 },
     /// A Dijkstra transaction with a form that dugite decodes and has no rule for. See
     /// `eras::dijkstra_unjudged`.
     #[error(
