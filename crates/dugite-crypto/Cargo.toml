@@ -22,6 +22,13 @@ kes-summed-ed25519 = { workspace = true }
 dashu-int = { workspace = true }
 dashu-base = { workspace = true }
 zeroize = "1.8.2"
+# The proof of possession of a pool's Leios key; the same library as the uplc and serialization
+# crates use.
+blst = "0.3"
+
+[features]
+# Key pairs for the tests of other crates.
+test-fixtures = []
 
 [dev-dependencies]
 criterion = { workspace = true }
