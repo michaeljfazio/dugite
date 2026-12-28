@@ -1038,7 +1038,13 @@ impl LedgerState {
     //     in it tells that. On mainnet its pools also have reward addresses of a test
     //     network (#2220). It is not used, and the ledger is rebuilt by replaying the
     //     node's own blocks. No release has written version 53.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 54;
+    //
+    // 55 (#2270): NO layout change; the values of a stored field change. A ledger that
+    //     rolled back under version 54 or older may hold the wrong VRF keys in use, and
+    //     from protocol version 11 on judge a pool registration as no other node does.
+    //     Nothing in it tells that, and the keys cannot be had from the other fields.
+    //     The ledger is rebuilt by replay. No release has written version 54.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 55;
 
     /// The current on-disk snapshot layout version.
     ///

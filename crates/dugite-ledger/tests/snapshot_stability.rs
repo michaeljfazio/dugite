@@ -228,6 +228,9 @@ fn snapshot_format_hash_stability() {
     // `blocks_after_voting` (`Option<u32>`, after `era_starts`): the blocks of the
     // epoch from the voting deadline on.
     //
+    // #2270 — SNAPSHOT_VERSION 54 -> 55. The layout and this hash do not change:
+    // the VRF keys in use of a ledger that rolled back do.
+    //
     // #2221 — SNAPSHOT_VERSION 53 -> 54. The layout and this hash do not change:
     // the pool owners in the snapshots of an imported ledger do.
     //
@@ -284,7 +287,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 54;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 55;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -391,6 +394,10 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     // #2221: the layout of 52. The stake snapshots of an imported ledger keep their own pool owners.
     (
         54,
+        "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
+    ),
+    (
+        55,
         "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
     ),
 ];

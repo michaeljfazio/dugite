@@ -1964,9 +1964,47 @@ fn apply_block_fields(state: &mut LedgerState, fields: &BlockFieldsDelta) {
 fn _assert_ledger_state_fields_audited(state: LedgerState) {
     let LedgerState {
         utxo: _,
-        certs: _,
-        gov: _,
-        consensus: _,
+        // EXHAUSTIVE like `epochs` below. `certs: _` is how `vrf_key_hashes` went
+        // without a delta: after a rollback the POOL rule judged by the keys of the
+        // fork that was left.
+        certs:
+            crate::state::substates::CertSubState {
+                delegations: _,
+                pool_params: _,
+                future_pool_params: _,
+                pending_retirements: _,
+                vrf_key_hashes: _,
+                reward_accounts: _,
+                stake_key_deposits: _,
+                pool_deposits: _,
+                total_stake_key_deposits: _,
+                pointer_map: _,
+                stake_distribution: _,
+                script_stake_credentials: _,
+                pending_mir_reserves: _,
+                pending_mir_treasury: _,
+                pending_mir_delta_reserves: _,
+                pending_mir_delta_treasury: _,
+            },
+        gov: crate::state::substates::GovSubState { governance: _ },
+        // `rolling_nonce` and the two hashes of first blocks have no writer in
+        // production, and so no delta.
+        consensus:
+            crate::state::substates::ConsensusSubState {
+                evolving_nonce: _,
+                candidate_nonce: _,
+                epoch_nonce: _,
+                previous_epoch_nonce: _,
+                lab_nonce: _,
+                last_epoch_block_nonce: _,
+                extra_entropy: _,
+                rolling_nonce: _,
+                first_block_hash_of_epoch: _,
+                prev_epoch_first_block_hash: _,
+                epoch_blocks_by_pool: _,
+                epoch_block_count: _,
+                opcert_counters: _,
+            },
         // EXHAUSTIVE — no `..`. A new `EpochSubState` field must be added here,
         // which forces whoever adds it to decide whether it needs a
         // `LedgerDelta` representation. `epochs: _` is how
