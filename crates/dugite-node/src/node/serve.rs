@@ -2103,9 +2103,17 @@ impl LedgerTxValidator {
         // It was previously hand-rolled here and was a strict subset of what
         // block-apply builds, so each missing field was a way to admit a
         // transaction that block-apply — and therefore cardano-node — rejects.
-        let context = ledger
-            .mempool_validation_context()
-            .with_network(self.network);
+        //
+        // It is that of the ledger with every pooled tx applied, as the UTxO view above is
+        // (`isLedgerState`): the second withdrawal of a balance is refused here.
+        let context = match self.mempool.as_deref() {
+            Some(pool) => {
+                let base = super::forge_snapshot::pool_base(&ledger, ledger_era, mempool_slot.0);
+                pool.context_after_pool(base, &ledger.utxo.utxo_set, &tx)
+            }
+            None => ledger.mempool_validation_context(),
+        }
+        .with_network(self.network);
         #[cfg(test)]
         trace::note("context_built");
 

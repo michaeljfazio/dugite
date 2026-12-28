@@ -95,7 +95,7 @@ use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
 use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
-use dugite_mempool::{Mempool, MempoolConfig};
+use dugite_mempool::{Mempool, MempoolConfig, PoolPass};
 use dugite_network::accept::shortened;
 use dugite_network::log_for_peer;
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
@@ -10268,6 +10268,7 @@ impl Node {
                             // acquiring ledger_seq (same invariant as Fix A).
                             let fork_delta = {
                                 let mut ls = self.ledger_state.write().await;
+                                self.mempool.forget_pooled_state();
                                 // The rollback above can answer `true` without
                                 // consulting the seq (target slot equals the ledger
                                 // slot, or lies below the immutable tip).
@@ -11351,6 +11352,7 @@ impl Node {
         };
         let (delta, deferred_items) = {
             let mut ls = self.ledger_state.write().await;
+            self.mempool.forget_pooled_state();
             self.ensure_failed_apply_is_undoable(&ls).await;
             // #733: per-block apply horizon snapshot at the pre-block
             // ledger tip (one-shot, conservative — sound across HF windows).
@@ -12293,7 +12295,6 @@ impl Node {
                 on_chain: &ls.utxo.utxo_set,
                 pool: &self.mempool,
             };
-            let ctx = ls.mempool_validation_context();
             // The judgements below hold the ledger's read guard and can wait for the
             // large-decode permit; unlike a validation (`serve.rs`) this pass does not reserve
             // the permit and start again. It would gain nothing here: the pass runs on the run
@@ -12320,7 +12321,10 @@ impl Node {
             // kept over the judgement would close a circle.
             let ledger_era = self.era_history.read().await.current_era().to_era_index();
             if let Ok(ledger_era) = u16::try_from(ledger_era) {
+                let mut pass = None;
                 serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era, |tx| {
+                    let base = forge_snapshot::pool_base(&ls, ls.era, mempool_slot.0);
+                    let pass = pass.get_or_insert_with(|| PoolPass::new(&self.mempool, base));
                     let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
                     dugite_ledger::validation::validate_transaction_with_context(
                         tx,
@@ -12329,9 +12333,10 @@ impl Node {
                         mempool_slot.0,
                         tx_size,
                         Some(&slot_config),
-                        ctx.clone().of_a_pooled_tx(),
+                        pass.context(tx).of_a_pooled_tx(),
                     )
                     .is_ok()
+                        && pass.keep(tx, &utxo_view).is_ok()
                 });
             }
             // A protocol-version or cost-model change since the last block makes the
@@ -12354,7 +12359,6 @@ impl Node {
                 &ls,
                 mempool_slot.0,
                 &slot_config,
-                &ctx,
                 rerun_phase2,
             );
             drop(ls);
@@ -15583,6 +15587,8 @@ mod mempool_capacity_tests;
 mod mempool_chain_tests;
 #[cfg(test)]
 mod mempool_slot_tests;
+#[cfg(test)]
+mod mempool_state_tests;
 #[cfg(test)]
 mod mempool_timeout_tests;
 #[cfg(test)]

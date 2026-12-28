@@ -18,11 +18,11 @@ use dugite_primitives::value::{Lovelace, Value};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-fn key() -> PaymentSigningKey {
+pub(super) fn key() -> PaymentSigningKey {
     PaymentSigningKey::from_bytes(&[0x71; 32]).expect("key")
 }
 
-fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
+pub(super) fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     TransactionOutput {
         address: Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
@@ -39,7 +39,7 @@ fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     }
 }
 
-const FEE: u64 = 400_000;
+pub(super) const FEE: u64 = 400_000;
 
 /// A signed Conway tx spending `input` (worth `coin`) back to the same key.
 fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Vec<u8> {
@@ -89,7 +89,9 @@ fn conway_era_history() -> dugite_consensus::EraHistory {
 
 /// A Conway ledger holding one 100-ada output of `sk`, its validator (with
 /// the mempool overlay, as the node wires it) and the mempool.
-fn setup(sk: &PaymentSigningKey) -> (LedgerTxValidator, Arc<Mempool>, TransactionInput, u64) {
+pub(super) fn setup(
+    sk: &PaymentSigningKey,
+) -> (LedgerTxValidator, Arc<Mempool>, TransactionInput, u64) {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 10;
     let mut ls = LedgerState::new(params.clone());
@@ -146,7 +148,7 @@ async fn an_eight_tx_chain_is_admitted_through_the_n2c_path() {
     assert_eq!(mempool.len(), 8, "the whole chain is in the mempool");
 }
 
-fn conway() -> u16 {
+pub(super) fn conway() -> u16 {
     Era::Conway.to_era_index() as u16
 }
 
@@ -1007,8 +1009,7 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
             "not forged once the account changed"
         );
         assert_eq!(mempool.len(), 1, "the forger leaves the pool alone");
-        let ctx = ls.mempool_validation_context();
-        let removed = sweep_pool_after_block(&mempool, &ls, slot.0, config, &ctx, false);
+        let removed = sweep_pool_after_block(&mempool, &ls, slot.0, config, false);
         assert_eq!(removed, [id], "the next sweep removes it");
     }
 }

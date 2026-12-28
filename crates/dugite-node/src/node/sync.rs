@@ -701,6 +701,7 @@ impl Node {
             }
             let path = candidate.path;
             let mut ls = self.ledger_state.write().await;
+            self.mempool.forget_pooled_state();
             match tokio::task::block_in_place(|| ls.adopt_snapshot_with_utxo_store(snapshot)) {
                 Ok(true) => return PairedSnapshot::Adopted { path },
                 Ok(false) => debug!(
@@ -941,6 +942,7 @@ impl Node {
             // Looked up before the ledger lock is taken.
             let tip_is_ebb = volatile && self.tip_is_byron_ebb_for(&block).await;
             let mut ls = self.ledger_state.write().await;
+            self.mempool.forget_pooled_state();
             let epoch = ls.epoch;
             if validate {
                 if !ls.utxo.utxo_set.store_is_paired() {
@@ -1307,6 +1309,7 @@ impl Node {
         // Lock order: ledger_state before ledger_seq (per Node docs).
         {
             let mut ls = self.ledger_state.write().await;
+            self.mempool.forget_pooled_state();
             let mut seq = self.ledger_seq.write().await;
             if let Some(n) = ls.rollback_via_seq(&mut seq, rollback_point) {
                 // Publish view after rollback (#651 P2 / #652 P0).
