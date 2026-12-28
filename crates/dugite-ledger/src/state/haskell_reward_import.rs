@@ -43,10 +43,14 @@ fn same_rewards(
     found: &[((u8, Hash28), Vec<HaskellReward>)],
 ) -> Result<(), String> {
     if computed.len() != found.len() {
+        let mut others = found.iter().filter(|((tag, hash), _)| {
+            !computed.contains_key(&haskell_credential_to_hash32(*tag, hash))
+        });
         return Err(format!(
-            "rs: expected {} credentials, found {}",
+            "rs: expected {} credentials, found {}, of which {:?} is not among them",
             computed.len(),
-            found.len()
+            found.len(),
+            others.next(),
         ));
     }
     for ((tag, hash), found) in found {
