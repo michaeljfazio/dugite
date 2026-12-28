@@ -9,6 +9,7 @@ pub mod genesis;
 pub mod governance;
 pub mod hash;
 pub mod haskell_show;
+pub mod leios;
 pub mod mempool;
 mod nested;
 pub use nested::grow;

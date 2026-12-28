@@ -69,11 +69,10 @@ use tracing::{error, info, warn};
 /// `checkIntegrity`, which the ChainDB is given too.
 pub type BodyCheck = fn(&Block, &[u8]) -> bool;
 
-/// The body-hash check of a Shelley-based block. A Byron body needs the ledger's
+/// `blockMatchesHeader` for a Shelley-based block. A Byron body needs the ledger's
 /// proof check, which the node passes in; without it such a body is not proven.
 pub fn shelley_body_check(block: &Block, cbor: &[u8]) -> bool {
-    block.era.is_shelley_based()
-        && dugite_consensus::praos::validate_block_body_hash(&block.header, cbor).is_ok()
+    block.era.is_shelley_based() && dugite_consensus::block_matches_header(block, cbor).is_ok()
 }
 
 /// How often the progress is logged.

@@ -609,7 +609,7 @@ impl<'a> ExpectedBlocks<'a> {
     }
 }
 
-/// The body's part of `blockMatchesHeader`: Haskell throws `InvalidBody`. True for a
+/// `blockMatchesHeader`: Haskell throws `InvalidBody`. True for a
 /// Byron boundary block, whose header has no body proof. The run loop checks it again,
 /// as it does for the blocks that do not come from here.
 fn check_body(block: &Block, peer: SocketAddr) -> Result<(), dugite_network::error::ProtocolError> {
@@ -618,8 +618,7 @@ fn check_body(block: &Block, peer: SocketAddr) -> Result<(), dugite_network::err
         let proof = super::byron_body_proof_check(block).unwrap_or(Ok(()));
         proof.map_err(|e| e.to_string())
     } else {
-        dugite_consensus::praos::validate_block_body_hash(&block.header, raw)
-            .map_err(|e| e.to_string())
+        dugite_consensus::block_matches_header(block, raw).map_err(|e| e.to_string())
     };
     checked.map_err(|e| {
         let (slot, hash) = (block.slot().0, block.hash());

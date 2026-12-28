@@ -1610,3 +1610,72 @@ fn a_pending_update_is_settled_by_the_tick_into_the_next_epoch() {
         );
     }
 }
+
+/// The endorser block a header announces may be certified by the next header, in the same epoch,
+/// and by no other. A rewind brings the announcement back.
+#[test]
+fn an_announcement_is_the_last_headers_alone() {
+    use dugite_primitives::block::{EbReferencesAnnouncement, LeiosHeaderFields};
+    use dugite_primitives::leios::{Certifiable, WhyNotCertifiable};
+
+    let mut c = Chain::new();
+    c.apply(5);
+    let clock = c.clock();
+    let mut h = HeaderHistory::new(c.applied[0].live.clone());
+    let nothing = |why, slot: u64| Certifiable::Nothing {
+        why,
+        predecessor: Some(SlotNo(slot)),
+    };
+    let none = WhyNotCertifiable::NothingAnnounced;
+    let at = |h: &HeaderHistory, slot| h.current().certifiable_at(&clock, SlotNo(slot));
+    assert_eq!(at(&h, 6), nothing(none, 5), "of an earlier era");
+
+    let mut points = vec![];
+    for (slot, announces) in [(10, true), (30, false), (40, true), (EPOCH + 2, false)] {
+        let mut header = c.next_block(slot).header;
+        header.leios = Some(Box::new(LeiosHeaderFields {
+            body_cbor: vec![],
+            contains_leios_cert: false,
+            eb_announcement: announces.then_some(EbReferencesAnnouncement {
+                hash: Hash32::ZERO,
+                size: 1,
+            }),
+        }));
+        points.push(Point::Specific(header.slot, header.header_hash));
+        h.follow(&clock, Era::Dijkstra, Nonce::Neutral, &header);
+        let expected = if announces {
+            Certifiable::AnnouncedAt(SlotNo(slot))
+        } else {
+            nothing(none, slot)
+        };
+        assert_eq!(at(&h, slot + 1), expected, "{slot}");
+        if announces {
+            let last = (slot / EPOCH + 1) * EPOCH - 1;
+            assert_eq!(at(&h, last), expected);
+            let old = WhyNotCertifiable::AnnouncedInPreviousEpoch;
+            assert_eq!(at(&h, last + 1), nothing(old, slot));
+        }
+    }
+    assert!(h.rewind(&points[2]));
+    assert_eq!(at(&h, 41), Certifiable::AnnouncedAt(SlotNo(40)));
+    assert!(h.rewind(&points[1]));
+    assert_eq!(at(&h, 41), nothing(none, 30));
+    assert!(h.rewind(&points[0]));
+    assert_eq!(at(&h, 41), Certifiable::AnnouncedAt(SlotNo(10)));
+}
+
+/// A ledger in Dijkstra that no block was applied to since its start does not know what its tip
+/// announces. In an earlier era there is nothing to know.
+#[test]
+fn a_restarted_ledger_does_not_know_the_announcement() {
+    use dugite_primitives::leios::Certifiable;
+    let mut c = Chain::new();
+    c.apply(5);
+    let mut ledger = c.ledger.clone();
+    ledger.header_history = None;
+    let at = |l: &LedgerState| l.certifiable_at(SlotNo(6));
+    assert!(matches!(at(&ledger), Certifiable::Nothing { .. }));
+    ledger.era = Era::Dijkstra;
+    ledger.header_history = None;
+    assert_eq!(at(&ledger), Certifiable::Unknown);
+}

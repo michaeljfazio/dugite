@@ -1010,8 +1010,7 @@ pub(crate) fn stored_body_bound_to_header(
     if let Some(proof) = byron_body_proof_check(block) {
         return proof.is_ok();
     }
-    block.era.is_shelley_based()
-        && dugite_consensus::praos::validate_block_body_hash(&block.header, cbor).is_ok()
+    block.era.is_shelley_based() && dugite_consensus::block_matches_header(block, cbor).is_ok()
 }
 
 /// Put a just-attached on-disk UTxO store back at the loaded ledger
@@ -9625,6 +9624,9 @@ impl Node {
             None
         };
 
+        // The announcement of the predecessor, which is the ledger's tip.
+        let certifiable = ls.certifiable_at(block.slot());
+
         // Envelope checks (body/header size vs protocol params) — always fatal.
         //
         // Use the FORECAST `maxBlockBodySize` for `block_epoch`, not the
@@ -9653,6 +9655,12 @@ impl Node {
                 "envelope check: {e}"
             )));
         }
+
+        dugite_consensus::check_leios_header(
+            &block.header,
+            ls.leios_header_limits_at(block.slot().0).as_ref(),
+            certifiable,
+        )?;
 
         // `ObsoleteNode`'s protocol version is the header's own in TPraos eras
         // and the ticked ledger view's in Praos eras; see
@@ -10092,10 +10100,9 @@ impl Node {
                             // apply failure (clear volatile and
                             // resync).
                             if fork_block.era.is_shelley_based() {
-                                if let Err(e) = dugite_consensus::praos::validate_block_body_hash(
-                                    &fork_block.header,
-                                    &cbor,
-                                ) {
+                                if let Err(e) =
+                                    dugite_consensus::block_matches_header(&fork_block, &cbor)
+                                {
                                     // The stored body is not the one the header
                                     // commits to: drop the copy, keep the hash
                                     // adoptable (Haskell never lets such a body
@@ -10781,9 +10788,7 @@ impl Node {
         let mut body_bound_to_header = false;
         if block.era.is_shelley_based() {
             if let Some(raw_cbor) = block.raw_cbor.as_deref() {
-                if let Err(e) =
-                    dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
-                {
+                if let Err(e) = dugite_consensus::block_matches_header(block, raw_cbor) {
                     // The bytes that failed the check decide whether the peer
                     // sent a corrupt body or this node mis-segmented a valid
                     // one: record their length, whole-block digest and each

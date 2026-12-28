@@ -2099,9 +2099,7 @@ impl LedgerState {
         self.count_after_voting(block);
         self.tip = block.tip();
         self.era = block.era;
-        self.record_header_state(Some(dugite_primitives::hash::blake2b_224(
-            &block.header.issuer_vkey,
-        )));
+        self.record_header_state(Some(&block.header));
 
         // Record this block's UTxO diff for rollback support.
         //

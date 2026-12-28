@@ -6,6 +6,7 @@ pub mod chain_selection;
 pub mod epoch;
 pub mod era_history;
 pub mod forecast;
+pub mod leios;
 pub mod loe;
 pub mod overlay;
 pub mod peras_wire;
@@ -17,6 +18,7 @@ mod test_log;
 
 pub use era_history::{Bound, EraHistory, EraParams, EraSummaryEntry, PastHorizonError};
 pub use forecast::{forecast_for, OutsideForecastRange};
+pub use leios::{block_matches_header, check_leios_header};
 pub use overlay::{OBftSlot, OverlayContext};
 pub use peras_wire::{
     decode_bound, decode_era_params, encode_bound, encode_era_params, BoundWire, EraParamsWire,

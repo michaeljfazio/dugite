@@ -230,6 +230,15 @@ pub(crate) fn prepare(
         return Prepared::Bad(e);
     }
 
+    // The first of the protocol's own checks, before the KES and VRF ones.
+    if let Err(e) = dugite_consensus::check_leios_header(
+        header,
+        view.leios.as_ref(),
+        parent.certifiable_at(clock, slot),
+    ) {
+        return Prepared::Bad(e);
+    }
+
     let pool = blake2b_224(&header.issuer_vkey);
     let mut header = header.clone();
     header.epoch_nonce = parent.epoch_nonce_at(clock, arrived.era, view.extra_entropy, slot);
