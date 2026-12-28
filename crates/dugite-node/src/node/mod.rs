@@ -42,6 +42,7 @@ pub(crate) mod startup_sighup;
 pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 mod early_header;
+pub(crate) mod haskell_state_check;
 mod header_check;
 pub(crate) mod header_refusal;
 pub(crate) mod header_shadow;

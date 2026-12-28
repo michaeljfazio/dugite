@@ -75,6 +75,12 @@ enum Command {
     /// amounts, an import only their difference. Compare the first minus the
     /// second: if that is the same on both sides, these two fields agree.
     VerifyLedgerSnapshot(VerifyLedgerSnapshotArgs),
+    /// Apply the chain's blocks to a ledger state of cardano-node, and compare the whole result
+    /// with a later one.
+    ///
+    /// For development. Every block is validated in full. Ends with 1 if anything differs.
+    #[command(hide = true)]
+    CheckHaskellStates(CheckHaskellStatesArgs),
     /// Convert a ledger snapshot between the in-memory and LSM UTxO backends
     /// without a chain replay (the dugite mirror of cardano-node's
     /// `snapshot-converter`). The non-UTxO state is carried over verbatim;
@@ -103,6 +109,41 @@ struct SnapshotConvertArgs {
     /// Target UTxO backend: `mem` (in-memory) or `lsm` (on-disk).
     #[arg(long, value_parser = ["mem", "lsm"])]
     to_backend: String,
+
+    #[command(flatten)]
+    log: LogArgs,
+}
+
+#[derive(clap::Args, Debug)]
+struct CheckHaskellStatesArgs {
+    /// The configuration file of the network
+    #[arg(long)]
+    config: PathBuf,
+
+    /// The ledger state to start from: a folder with cardano-node's `state`, `tables` and `meta`
+    #[arg(long)]
+    start: PathBuf,
+
+    /// The ledger state to arrive at, in the same form
+    #[arg(long)]
+    target: PathBuf,
+
+    /// A copy of a cardano-node database that has the blocks between the two
+    #[arg(long)]
+    chain: PathBuf,
+
+    /// A folder for dugite's own snapshots of the states
+    #[arg(long)]
+    work_dir: PathBuf,
+
+    /// Go on past a block that full validation refuses: apply it without validation, and count it
+    /// as a difference. Otherwise the check ends there and names the rule
+    #[arg(long)]
+    past_refused: bool,
+
+    /// How many differences to show of each field
+    #[arg(long, default_value_t = 5)]
+    show: usize,
 
     #[command(flatten)]
     log: LogArgs,
@@ -567,6 +608,7 @@ async fn main() -> Result<()> {
         Command::DumpSnapshot(ref args) => Some(&args.log),
         Command::Db(_) => None,
         Command::VerifyLedgerSnapshot(ref args) => Some(&args.log),
+        Command::CheckHaskellStates(ref args) => Some(&args.log),
         Command::SnapshotConvert(ref args) => Some(&args.log),
     };
     let log_handle = if let Some(log_args) = log_args {
@@ -581,6 +623,7 @@ async fn main() -> Result<()> {
         Command::DumpSnapshot(args) => run_dump_snapshot(args).await,
         Command::Db(args) => run_db_command(args).await,
         Command::VerifyLedgerSnapshot(args) => run_verify_ledger_snapshot(args).await,
+        Command::CheckHaskellStates(args) => run_check_haskell_states(args).await,
         Command::SnapshotConvert(args) => run_snapshot_convert(args).await,
     }
 }
@@ -607,6 +650,27 @@ async fn run_verify_ledger_snapshot(args: VerifyLedgerSnapshotArgs) -> Result<()
     if n > 0 {
         anyhow::bail!("{n} field(s) differ — see report above");
     }
+    Ok(())
+}
+
+/// See [`node::haskell_state_check`].
+async fn run_check_haskell_states(args: CheckHaskellStatesArgs) -> Result<()> {
+    let node_config = config::NodeConfig::load(&args.config)?;
+    let config_dir = args.config.parent().unwrap_or(std::path::Path::new("."));
+    node_config.validate(config_dir)?;
+    let network = dump_snapshot_ledger(&node_config, config_dir)?.network;
+    let differences = node::haskell_state_check::run(
+        &node::haskell_state_check::Check {
+            start: &args.start,
+            target: &args.target,
+            chain: &args.chain,
+            work_dir: &args.work_dir,
+            past_refused: args.past_refused,
+            show: args.show,
+        },
+        &network,
+    )?;
+    anyhow::ensure!(differences == 0, "{differences} differences, see above");
     Ok(())
 }
 
@@ -661,6 +725,7 @@ struct DumpLedger {
     network_magic: u64,
     genesis_start: dugite_storage::immutable_validation::GenesisStart,
     chunk_size: u64,
+    network: node::haskell_state_check::Network,
 }
 
 /// Build the ledger a fresh node starts from: the same genesis files, the same
@@ -887,6 +952,12 @@ fn dump_snapshot_ledger(
             shelley_transition_epoch,
         ),
         chunk_size,
+        network: node::haskell_state_check::Network {
+            protocol_params,
+            genesis_config,
+            shelley_genesis: shelley_genesis_opt,
+            byron_epoch_length,
+        },
     })
 }
 
@@ -924,6 +995,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         network_magic,
         genesis_start,
         chunk_size,
+        network: _,
     } = dump_snapshot_ledger(&node_config, &config_dir)?;
     dugite_storage::chain_db::check_network(
         &args.database_path,
