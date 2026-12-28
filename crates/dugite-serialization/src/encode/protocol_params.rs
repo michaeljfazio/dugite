@@ -1,4 +1,5 @@
 use crate::cbor::*;
+use dugite_primitives::dijkstra_params::{DijkstraPParams, DijkstraParamUpdate};
 use dugite_primitives::transaction::*;
 
 use super::certificate::encode_rational;
@@ -18,7 +19,7 @@ use super::certificate::encode_rational;
 ///   25: pool_voting_thresholds(5), 26: drep_voting_thresholds(10),
 ///   27: min_committee_size, 28: committee_term_limit, 29: gov_action_lifetime,
 ///   30: gov_action_deposit, 31: drep_deposit, 32: drep_activity,
-///   33: min_fee_ref_script_cost_per_byte
+///   33: min_fee_ref_script_cost_per_byte, 34-56: the parameters only Dijkstra has
 pub fn encode_protocol_param_update(ppu: &ProtocolParamUpdate) -> Vec<u8> {
     encode_ppu_map(&ppu_entries(ppu, PpuKeySet::Conway))
 }
@@ -52,7 +53,7 @@ pub fn encode_pre_conway_protocol_param_update(ppu: &ProtocolParamUpdate) -> Vec
 /// copy of a 30-key table is the same trap.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PpuKeySet {
-    /// Conway and later: keys 0-11 and 16-33.
+    /// Conway: keys 0-11 and 16-33. Dijkstra: 34-56 as well.
     Conway,
     /// Shelley..Babbage: keys 0-24, including 12-15.
     PreConway,
@@ -288,37 +289,92 @@ fn ppu_entries(ppu: &ProtocolParamUpdate, key_set: PpuKeySet) -> Vec<(u64, Vec<u
         entries.push((33, encode_rational(v)));
     }
 
-    // Keys 34-37 — the Dijkstra ref-script re-parameterisation
-    // (`PParams.hs` `ppuTag = 34..37` in `DijkstraEra`).
-    //
-    // `read_protocol_param_update` has read all four since #475 Phase 5, but
-    // nothing emitted them, so a dugite-built Dijkstra `ParameterChange` would
-    // have silently dropped every ref-script parameter it proposed. Same shape
-    // as the tx-body key 6 gap, and latent for the same reason — no on-chain
-    // corpus exercises it. Found by the encode-first structured fuzz target
-    // (#974).
-    //
-    // Emitting them under the Conway key set too is safe and deliberate: a
-    // Conway PPU never has them populated, so no Conway bytes change, and
-    // gating them on the era would need a key-set argument threaded through
-    // `encode_gov_action`.
+    // Keys 34-56. A Conway update never has any (`read_protocol_param_update` refuses them), so
+    // no Conway bytes depend on this.
     if key_set == PpuKeySet::Conway {
-        if let Some(v) = ppu.max_ref_script_size_per_block {
-            entries.push((34, encode_uint(v as u64)));
-        }
-        if let Some(v) = ppu.max_ref_script_size_per_tx {
-            entries.push((35, encode_uint(v as u64)));
-        }
-        if let Some(v) = ppu.ref_script_cost_stride {
-            entries.push((36, encode_uint(v as u64)));
-        }
-        if let Some(ref v) = ppu.ref_script_cost_multiplier {
-            // PositiveInterval — tag-30 [num, den], same as key 33.
-            entries.push((37, encode_rational(v)));
-        }
+        entries.extend(dijkstra_ppu_entries(&ppu.dijkstra));
     }
 
     entries
+}
+
+/// The parameters only Dijkstra has, with their update keys, in the order of `eraPParams`
+/// (cardano-ledger 12.0.1 `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/PParams.hs`).
+///
+/// Keys 38 and 53 can unset their parameter: both are written as `null` then. Key 38 because
+/// `MaxPledgeLeverage` encodes itself so (`Core/PParams.hs:369-379`), key 53 by the codec of its
+/// `PParamUpdate` (`PParams.hs:1077-1080`, `encodeNullStrictMaybe`).
+fn dijkstra_ppu_entries(ppu: &DijkstraParamUpdate) -> Vec<(u64, Vec<u8>)> {
+    let null = || vec![0xf6];
+    let word = |v: &u32| encode_uint(u64::from(*v));
+    let word16 = |v: &u16| encode_uint(u64::from(*v));
+    let coin = |v: &u64| encode_uint(*v);
+    let units = |v: &ExUnits| {
+        let mut buf = encode_array_header(2);
+        buf.extend(encode_uint(v.mem));
+        buf.extend(encode_uint(v.steps));
+        buf
+    };
+    let p = ppu;
+    [
+        p.max_ref_script_size_per_block.as_ref().map(word),
+        p.max_ref_script_size_per_tx.as_ref().map(word),
+        p.ref_script_cost_stride.map(|v| word(&v.get())),
+        p.ref_script_cost_multiplier.as_ref().map(encode_rational),
+        p.max_pledge_leverage
+            .as_ref()
+            .map(|v| v.as_ref().map_or_else(null, encode_rational)),
+        p.min_pool_margin.as_ref().map(encode_rational),
+        p.leios_announcement_period_length.as_ref().map(word),
+        p.leios_vote_period_length.as_ref().map(word),
+        p.leios_diffusion_period_length.as_ref().map(word),
+        p.leios_committee_size.as_ref().map(word16),
+        p.leios_quorum_stake_threshold.as_ref().map(encode_rational),
+        p.max_endorser_block_references_size.as_ref().map(word),
+        p.max_endorser_block_txs_size.as_ref().map(word),
+        p.max_endorser_block_ex_units.as_ref().map(units),
+        p.max_ref_script_size_per_endorser_block.as_ref().map(word),
+        p.peras_min_candidate_block_age.as_ref().map(word),
+        p.peras_healing_factor.as_ref().map(encode_rational),
+        p.peras_cert_boost.as_ref().map(word16),
+        p.peras_target_committee_size.as_ref().map(word16),
+        p.peras_bootstrap_round
+            .as_ref()
+            .map(|v| v.as_ref().map_or_else(null, word)),
+        p.peras_quorum_threshold_safety_margin
+            .as_ref()
+            .map(encode_rational),
+        p.ref_inputs_cost_per_multi_asset_byte.as_ref().map(coin),
+        p.ref_inputs_cost_per_datum_byte.as_ref().map(coin),
+    ]
+    .into_iter()
+    .zip(DIJKSTRA_FIRST_KEY..)
+    .filter_map(|(value, key)| value.map(|value| (key, value)))
+    .collect()
+}
+
+/// `ppuTag` of `maxRefScriptSizePerBlock`, the first parameter only Dijkstra has.
+const DIJKSTRA_FIRST_KEY: u64 = 34;
+
+/// Positions 31 to 53 of the CBOR array of a Dijkstra `PParams` (`EncCBOR (PParams era)`,
+/// `Core/PParams.hs:204-209`, `encCBOR` of every field of `eraPParams` in turn).
+///
+/// The values are written as in an update, except `perasBootstrapRound`: the array uses the
+/// plain `EncCBOR (StrictMaybe a)`, a list of none or one, and not the `null` of the update.
+pub fn encode_dijkstra_pparams_tail(p: &DijkstraPParams) -> Vec<u8> {
+    const BOOTSTRAP_ROUND_KEY: u64 = 53;
+    dijkstra_ppu_entries(&p.clone().into())
+        .into_iter()
+        .flat_map(|(key, value)| match (key, p.peras_bootstrap_round) {
+            (BOOTSTRAP_ROUND_KEY, None) => encode_array_header(0),
+            (BOOTSTRAP_ROUND_KEY, Some(round)) => {
+                let mut buf = encode_array_header(1);
+                buf.extend(encode_uint(u64::from(round)));
+                buf
+            }
+            _ => value,
+        })
+        .collect()
 }
 
 /// Encode a pre-Conway update proposal — transaction body key 6.
@@ -980,15 +1036,7 @@ mod tests {
         );
     }
 
-    /// Issue #1013: the Dijkstra counterpart of the test above — every Conway
-    /// key PLUS the 4 Dijkstra-only additions (34-37), decoded under
-    /// `Era::Dijkstra`. This is the fixture `test_ppu_round_trip_all_conway_keys`
-    /// used to use (as `conway_ppu_all_keys`, before this issue split it) —
-    /// mislabeled as "Conway" while actually exercising the Dijkstra-only
-    /// wire keys too, which is exactly the gap #1013 closed: those bytes must
-    /// be REJECTED under `Era::Conway` (see
-    /// `pparam_update_keys_34_37_rejected_under_conway_accepted_under_dijkstra`
-    /// in `decode/era_conway.rs`) and are only valid here, under Dijkstra.
+    /// The Dijkstra counterpart of the test above: every Conway key and the 23 of Dijkstra.
     #[test]
     fn test_ppu_round_trip_all_dijkstra_keys() {
         use crate::decode::ppu_from_cbor;
@@ -1282,7 +1330,7 @@ mod tests {
 
     /// Fields the Conway PPU wire type carries (keys 0-11, 16-33).
     ///
-    /// Keys 12-15 are pre-Conway only, and keys 34-37 are Dijkstra-only
+    /// Keys 12-15 are pre-Conway only, and keys 34-56 are Dijkstra-only
     /// (issue #1013 — Conway's `eraPParams` has no entries for them,
     /// oracle-verified: see `read_protocol_param_update` in
     /// `decode/era_conway.rs`). Both are excluded deliberately: including
@@ -1292,8 +1340,9 @@ mod tests {
     /// test that was silently exercising the Dijkstra-only additions too).
     const CONWAY_PPU_FIELD_COUNT: usize = 43;
 
-    /// [`CONWAY_PPU_FIELD_COUNT`] plus the 4 Dijkstra-only additions (34-37).
-    const DIJKSTRA_PPU_FIELD_COUNT: usize = CONWAY_PPU_FIELD_COUNT + 4;
+    /// [`CONWAY_PPU_FIELD_COUNT`] plus the 23 parameters only Dijkstra has.
+    const DIJKSTRA_PPU_FIELD_COUNT: usize =
+        CONWAY_PPU_FIELD_COUNT + dugite_primitives::dijkstra_params::DIJKSTRA_PARAM_COUNT;
 
     fn conway_populated_field_count(ppu: &ProtocolParamUpdate) -> usize {
         let mut n = 0;
@@ -1348,19 +1397,9 @@ mod tests {
         n
     }
 
-    /// [`conway_populated_field_count`] plus the 4 Dijkstra-only fields.
+    /// [`conway_populated_field_count`] plus Dijkstra's own.
     fn dijkstra_populated_field_count(ppu: &ProtocolParamUpdate) -> usize {
-        let mut n = conway_populated_field_count(ppu);
-        let mut count = |present: bool| {
-            if present {
-                n += 1;
-            }
-        };
-        count(ppu.max_ref_script_size_per_block.is_some());
-        count(ppu.max_ref_script_size_per_tx.is_some());
-        count(ppu.ref_script_cost_stride.is_some());
-        count(ppu.ref_script_cost_multiplier.is_some());
-        n
+        conway_populated_field_count(ppu) + ppu.dijkstra.len()
     }
 
     /// Every Conway PPU field, each with a DISTINCT value.
@@ -1437,14 +1476,12 @@ mod tests {
         }
     }
 
-    /// [`conway_ppu_all_keys`] plus the 4 Dijkstra-only additions (34-37) —
-    /// valid under `Era::Dijkstra` only (issue #1013).
+    /// [`conway_ppu_all_keys`] plus the 23 parameters only Dijkstra has.
     fn dijkstra_ppu_all_keys() -> ProtocolParamUpdate {
         ProtocolParamUpdate {
-            max_ref_script_size_per_block: Some(1_000_000),
-            max_ref_script_size_per_tx: Some(200_000),
-            ref_script_cost_stride: Some(25_600),
-            ref_script_cost_multiplier: Some(rat(6, 5)),
+            dijkstra: dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests()
+                .pparams
+                .into(),
             ..conway_ppu_all_keys()
         }
     }

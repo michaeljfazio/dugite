@@ -166,6 +166,8 @@ fn apply(tx: Transaction, deposit: Option<u64>) -> (LedgerState, Result<(), Stri
     params.protocol_version_major = PV;
     let mut ledger = LedgerState::new(params.clone());
     ledger.epochs.protocol_params = params;
+    ledger.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     ledger.epoch_length = 100;
     ledger.utxo.utxo_set.insert(
         txin(TOP_INPUT),

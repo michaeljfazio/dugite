@@ -10,8 +10,8 @@
 //!   [2] constitution:     array(2) [Anchor, guardrail script]
 //!                           Anchor     = array(2) [url_text, bytes(32)]
 //!                           guardrail script = null | bytes(28)
-//!   [3] curPParams:       array(31) — decoded via decode_pparams
-//!   [4] prevPParams:      array(31) — decoded via decode_pparams
+//!   [3] curPParams:       array(31), or 54 in Dijkstra — decoded via decode_pparams
+//!   [4] prevPParams:      array(31), or 54 in Dijkstra — decoded via decode_pparams
 //!   [5] futurePParams:    tagged sum —
 //!                           array(1)[0]              = NoPParamsUpdate
 //!                           array(2)[1, pp]          = DefinitePParamsUpdate(pp)
@@ -94,11 +94,11 @@ pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), Serializ
     let (constitution, n) = decode_constitution(&data[off..])?;
     off += n;
 
-    // ── [3] curPParams — array(31) ──────────────────────────────────────────
+    // ── [3] curPParams — array(31 or 54) ──────────────────────────────────────────
     let (cur_pparams, n) = decode_pparams(&data[off..])?;
     off += n;
 
-    // ── [4] prevPParams — array(31) ─────────────────────────────────────────
+    // ── [4] prevPParams — array(31 or 54) ─────────────────────────────────────────
     let (prev_pparams, n) = decode_pparams(&data[off..])?;
     off += n;
 

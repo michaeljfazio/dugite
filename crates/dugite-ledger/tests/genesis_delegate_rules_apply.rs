@@ -154,6 +154,7 @@ fn genesis() -> GenesisConfig {
         network_magic: 1,
         node_network: NetworkId::Testnet,
         conway_genesis_init: None,
+        dijkstra_genesis: None,
         hard_fork_triggers: Default::default(),
     }
 }

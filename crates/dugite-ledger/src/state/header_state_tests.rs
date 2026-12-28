@@ -1268,6 +1268,7 @@ fn past_a_voted_fork() -> (Chain, usize) {
             network_magic: 42,
             node_network: dugite_primitives::network::NetworkId::Testnet,
             conway_genesis_init: None,
+            dijkstra_genesis: None,
             hard_fork_triggers: eras.map(|era| (era, 0)).into(),
         });
         assert_eq!(ledger.era, Era::Babbage);

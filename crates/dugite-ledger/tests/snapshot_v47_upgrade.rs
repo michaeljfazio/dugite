@@ -27,6 +27,9 @@
 //!
 //! And for version 53 -> 54, with that layout too: the stake snapshots of an imported ledger had
 //! the pool owners registered at the import in place of their own.
+//!
+//! And for version 54 -> 55 (the Dijkstra parameters of cardano-node 12.0.1 in place of the four
+//! of an old draft).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -130,14 +133,77 @@ fn assert_published(payload: &[u8], published_hash: &str) {
     assert_eq!(hash, published_hash, "the published layout hash");
 }
 
-/// The canonical fixture as version 51 wrote it: without the count that follows the eras'
+/// The Dijkstra end of every set of parameters and every update of the canonical fixture, which
+/// is at the end of both, written as version 54 did (`to_old`) or as now. The fixture has none
+/// set: that is 4 zero bytes in 54, and now 1 for the parameters and 23 for an update.
+fn swap_params(payload: &[u8], to_old: bool) -> Vec<u8> {
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let params = [
+        &state.epochs.protocol_params,
+        &state.epochs.prev_protocol_params,
+        &dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+    ]
+    .map(|p| (bincode::serialize(p).unwrap(), 1));
+    let updates = [
+        &state.epochs.pending_pp_updates,
+        &state.epochs.future_pp_updates,
+    ]
+    .into_iter()
+    .flat_map(|m| m.values().flatten())
+    .map(|(_, u)| (bincode::serialize(u).unwrap(), 23));
+    let pairs: Vec<_> = params
+        .into_iter()
+        .chain(updates)
+        .map(|(now, unset)| {
+            let (rest, end) = now.split_at(now.len() - unset);
+            assert!(end.iter().all(|b| *b == 0));
+            let then = [rest, &[0; 4]].concat();
+            if to_old {
+                (now, then)
+            } else {
+                (then, now)
+            }
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < payload.len() {
+        match pairs.iter().find(|(a, _)| payload[at..].starts_with(a)) {
+            Some((a, b)) => {
+                out.extend_from_slice(b);
+                at += a.len();
+            }
+            None => {
+                out.push(payload[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The canonical fixture as versions 52 to 54 wrote it.
+fn v54_payload() -> Vec<u8> {
+    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let old = swap_params(
+        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
+        true,
+    );
+    assert_published(
+        &old,
+        "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
+    );
+    old
+}
+
+/// As version 51 wrote it: without the count that follows the eras'
 /// start epochs.
 fn v51_payload() -> Vec<u8> {
-    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     assert!(state.era_starts.len() >= 2 && state.blocks_after_voting.is_some());
     older_payload(
-        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
+        &v54_payload(),
         &bincode::serialize(&(&state.era_starts, state.blocks_after_voting)).unwrap(),
         &bincode::serialize(&state.era_starts).unwrap(),
         "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785",
@@ -224,14 +290,16 @@ fn a_version_50_snapshot_is_refused_and_quarantined() {
     assert!(load_as_current(&v50_payload()).is_err());
 
     // Its hashes alone would not refuse it. A `Hash32` is written as 64 hex characters, which a
-    // byte string takes too, so with the count of version 52 added it loads with a wrong hash.
+    // byte string takes too, so with the count of version 52 and the
+    // parameters of version 55 it loads with a wrong hash.
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let with_count = replaced(
         &v50_payload(),
         &bincode::serialize(&state.era_starts).unwrap(),
         &bincode::serialize(&(&state.era_starts, state.blocks_after_voting)).unwrap(),
     );
-    let misread = load_as_current(&with_count).expect("nothing but the version byte refuses");
+    let misread = load_as_current(&swap_params(&with_count, false))
+        .expect("nothing but the version byte refuses");
     let hashes: Vec<_> = misread
         .certs
         .pool_params
@@ -247,16 +315,12 @@ fn a_version_51_snapshot_is_refused_and_quarantined() {
     assert!(load_as_current(&v51_payload()).is_err());
 }
 
-/// Versions 52 and 53 have the current layout, so the version byte alone refuses them.
 #[test]
-fn snapshots_of_versions_52_and_53_are_refused_and_quarantined() {
-    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
-    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
-    let payload = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
-    for version in [52, 53] {
-        refused_quarantined_and_replayed(version, payload.clone());
+fn snapshots_of_versions_52_to_54_are_refused_and_quarantined() {
+    for version in 52..=54 {
+        refused_quarantined_and_replayed(version, v54_payload());
     }
-    load_as_current(&payload).expect("nothing but the version byte refuses it");
+    assert!(load_as_current(&v54_payload()).is_err());
 }
 
 /// Loads `payload` with the version byte forged to the current version.

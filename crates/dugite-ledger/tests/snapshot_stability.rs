@@ -236,7 +236,10 @@ fn snapshot_format_hash_stability() {
     //
     // #2142 — SNAPSHOT_VERSION 52 -> 53. The layout and this hash do not change:
     // `era_starts` of an imported ledger holds the forks before the import.
-    const EXPECTED_HASH: &str = "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5";
+    //
+    // SNAPSHOT_VERSION 55 -> 56. `ProtocolParameters` and `ProtocolParamUpdate` hold the
+    // Dijkstra parameters of cardano-node 12.0.1 in one `dijkstra` field.
+    const EXPECTED_HASH: &str = "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -287,7 +290,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 55;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 56;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -399,6 +402,12 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         55,
         "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
+    ),
+    // The Dijkstra parameters of cardano-node 12.0.1 in `ProtocolParameters.dijkstra` and
+    // `ProtocolParamUpdate.dijkstra`.
+    (
+        56,
+        "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112",
     ),
 ];
 

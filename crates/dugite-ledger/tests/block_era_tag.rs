@@ -75,6 +75,8 @@ fn ledger_in(era: Era) -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 10;
     let mut ls = LedgerState::new(params);
+    ls.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     let first = block(era, 100, 1, Hash32::ZERO);
     ls.apply_block(&first, BlockValidationMode::ApplyOnly)
         .expect("the first block of a genesis ledger fixes its era");
@@ -233,6 +235,8 @@ fn a_genesis_ledger_takes_the_era_of_its_first_block() {
         Era::Dijkstra,
     ] {
         let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.dijkstra_genesis =
+            Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
         assert_eq!(ls.tip.point, dugite_primitives::block::Point::Origin);
         let first = block(first_era, 100, 1, Hash32::ZERO);
         assert!(ls.check_block_era(&first).is_ok(), "{first_era:?}");

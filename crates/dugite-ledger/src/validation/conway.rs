@@ -851,6 +851,20 @@ pub(super) fn check_pparam_update_well_formed(
                 reasons.push("nOpt=0");
             }
 
+            // `ppuWellFormed` of DijkstraEra adds two (cardano-ledger 12.0.1,
+            // `Dijkstra/PParams.hs:1150-1171`); the ones above without their gate are the same
+            // there, since both gates are below protocol version 12.
+            if params.protocol_version_major >= 12 {
+                if ppu.e_max == Some(0) {
+                    reasons.push("eMax=0");
+                }
+                if let Some(Some(leverage)) = &ppu.dijkstra.max_pledge_leverage {
+                    if leverage.numerator < leverage.denominator {
+                        reasons.push("maxPledgeLeverage<1");
+                    }
+                }
+            }
+
             // No cost-model clause: Haskell's `ppuWellFormed` does not inspect
             // `ppuCostModelsL`. A too-short cost-model vector is accepted at
             // proposal time and only matters when a script is evaluated
@@ -916,7 +930,8 @@ pub(super) fn check_pparam_update_well_formed(
                 && ppu.pvt_pp_security_group.is_none()
                 && ppu.min_committee_size.is_none()
                 && ppu.committee_term_limit.is_none()
-                && ppu.drep_activity.is_none();
+                && ppu.drep_activity.is_none()
+                && ppu.dijkstra.is_empty();
             if is_empty {
                 reasons.push("empty PParamsUpdate");
             }
@@ -1089,27 +1104,15 @@ pub(super) fn is_voter_disallowed(voter: &Voter, action: &GovAction) -> bool {
     }
 }
 
-/// Returns `true` when at least one field in the given `ProtocolParamUpdate`
-/// belongs to the Conway SecurityGroup (`PPGroups _ SecurityGroup` in
-/// `eras/conway/impl/src/Cardano/Ledger/Conway/PParams.hs` L643-L709). Used
-/// by [`is_voter_disallowed`] to decide whether SPOs may vote on a given
-/// `ParameterChange` action.
-///
-/// The check mirrors Haskell's `any isSecurityRelevant (modifiedPPGroups ppu)`
-/// — a single `Some(_)` (i.e. `SJust`) in any SecurityGroup field is enough.
+/// Whether the update names a parameter of the SecurityGroup, which is when stake pools may vote
+/// on it ([`is_voter_disallowed`]): Haskell's `any isSecurityRelevant (modifiedPPGroups ppu)`.
 pub(super) fn ppu_is_security_group_relevant(
     ppu: &dugite_primitives::transaction::ProtocolParamUpdate,
 ) -> bool {
-    ppu.min_fee_a.is_some()                          // key 0
-        || ppu.min_fee_b.is_some()                   // key 1
-        || ppu.max_block_body_size.is_some()         // key 2
-        || ppu.max_tx_size.is_some()                 // key 3
-        || ppu.max_block_header_size.is_some()       // key 4
-        || ppu.ada_per_utxo_byte.is_some()           // key 17 (coinsPerUTxOByte)
-        || ppu.max_block_ex_units.is_some()          // key 21
-        || ppu.max_val_size.is_some()                // key 22
-        || ppu.gov_action_deposit.is_some()          // key 30
-        || ppu.min_fee_ref_script_cost_per_byte.is_some() // key 33
+    use crate::state::governance::{modified_pp_groups, StakePoolPPGroup};
+    modified_pp_groups(ppu)
+        .iter()
+        .any(|(_, stake_pools)| *stake_pools == StakePoolPPGroup::Security)
 }
 
 /// Returns `true` when the given voter is unknown to the ledger, i.e. its
@@ -2196,6 +2199,68 @@ mod tests {
             errors.is_empty(),
             "Valid nonzero max_tx_size should not trigger MalformedProposal, got: {:?}",
             errors
+        );
+    }
+
+    /// `ppuWellFormed` of DijkstraEra (cardano-ledger 12.0.1, `Dijkstra/PParams.hs:1150-1171`)
+    /// next to Conway's at protocol version 11.
+    #[test]
+    fn dijkstra_refuses_emax_zero_and_a_leverage_below_one() {
+        use dugite_primitives::dijkstra_params::DijkstraParamUpdate;
+        use dugite_primitives::transaction::ProtocolParamUpdate;
+        let reasons = |major: u64, update: ProtocolParamUpdate| {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = major;
+            let proposal = ProposalProcedure {
+                deposit: Lovelace(0),
+                return_addr: vec![0xe0; 29],
+                gov_action: GovAction::ParameterChange {
+                    prev_action_id: None,
+                    protocol_param_update: Box::new(update),
+                    policy_hash: None,
+                },
+                anchor: Anchor {
+                    url: String::new(),
+                    data_hash: Hash32::ZERO,
+                },
+            };
+            let body = make_body_full(vec![], BTreeMap::new(), vec![proposal]);
+            let mut errors = Vec::new();
+            check_pparam_update_well_formed(&params, &body, &mut errors);
+            format!("{errors:?}")
+        };
+        let leverage = |value: Option<(u64, u64)>| ProtocolParamUpdate {
+            dijkstra: DijkstraParamUpdate {
+                max_pledge_leverage: Some(value.map(|(numerator, denominator)| Rational {
+                    numerator,
+                    denominator,
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e_max = || ProtocolParamUpdate {
+            e_max: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(reasons(11, e_max()), "[]");
+        assert!(reasons(12, e_max()).contains("eMax=0"));
+        for refused in [(0, 1), (99, 100)] {
+            assert!(reasons(12, leverage(Some(refused))).contains("maxPledgeLeverage<1"));
+        }
+        for allowed in [None, Some((1, 1)), Some((7, 2))] {
+            assert_eq!(reasons(12, leverage(allowed)), "[]", "{allowed:?}");
+        }
+        assert!(reasons(12, Default::default()).contains("empty PParamsUpdate"));
+        let zero = ProtocolParamUpdate {
+            n_opt: Some(0),
+            ada_per_utxo_byte: Some(Lovelace(0)),
+            ..Default::default()
+        };
+        let zero = reasons(12, zero);
+        assert!(
+            zero.contains("nOpt=0") && zero.contains("coinsPerUTxOByte=0"),
+            "{zero}"
         );
     }
 

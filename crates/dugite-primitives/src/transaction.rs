@@ -1,5 +1,6 @@
 use crate::address::Address;
 use crate::credentials::Credential;
+use crate::dijkstra_params::DijkstraParamUpdate;
 use crate::era::Era;
 use crate::hash::{
     AuxiliaryDataHash, DatumHash, Hash28, Hash32, PolicyId, ScriptHash, TransactionHash,
@@ -747,24 +748,8 @@ pub struct ProtocolParamUpdate {
     pub committee_term_limit: Option<u64>,
     pub drep_activity: Option<u64>,
 
-    // Dijkstra-era additions (map keys 34-37).
-    //
-    // Re-parameterise Conway's hardcoded ref-script tiering.
-    // Wire encoding:
-    //   34: uint  (Word32)      — maxRefScriptSizePerBlock
-    //   35: uint  (Word32)      — maxRefScriptSizePerTx
-    //   36: uint  (NonZero Word32) — refScriptCostStride
-    //   37: [uint, uint]        — refScriptCostMultiplier as rational tag-30
-    //
-    // Haskell: `PParams.hs` `ppuTag = 34..37` in `DijkstraEra`.
-    /// PParam key 34: `maxRefScriptSizePerBlock` (Word32).
-    pub max_ref_script_size_per_block: Option<u32>,
-    /// PParam key 35: `maxRefScriptSizePerTx` (Word32).
-    pub max_ref_script_size_per_tx: Option<u32>,
-    /// PParam key 36: `refScriptCostStride` (NonZero Word32 — must be >= 1).
-    pub ref_script_cost_stride: Option<u32>,
-    /// PParam key 37: `refScriptCostMultiplier` (PositiveInterval = rational).
-    pub ref_script_cost_multiplier: Option<Rational>,
+    /// The parameters only Dijkstra has (map keys 34-56).
+    pub dijkstra: DijkstraParamUpdate,
 }
 
 /// Plutus cost models
@@ -773,12 +758,8 @@ pub struct CostModels {
     pub plutus_v1: Option<Vec<i64>>,
     pub plutus_v2: Option<Vec<i64>>,
     pub plutus_v3: Option<Vec<i64>>,
-    /// PlutusV4 cost model (Dijkstra era, CBOR map slot 3).
-    ///
-    /// Initially identical to `plutus_v3` per upstream
-    /// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/PParams.hs`); the
-    /// separate slot exists so a future ParameterChange action can
-    /// independently re-tune V4 without touching V3. Issue #475 Phase 5.
+    /// PlutusV4 cost model (CBOR map key 3). `upgradeDijkstraPParams` takes it from the Dijkstra
+    /// genesis (cardano-ledger 12.0.1, `Dijkstra/PParams.hs`); no Conway chain has one.
     pub plutus_v4: Option<Vec<i64>>,
     /// Unknown-language cost models (#770): any cost-model map entry whose
     /// language key is not 0–3 (V1–V4). Haskell `CostModels` keeps these in

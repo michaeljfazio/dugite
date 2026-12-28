@@ -2080,6 +2080,7 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         stability_window_3kf: _,
         security_param: _,
         conway_genesis_init: _,
+        dijkstra_genesis: _,
         max_lovelace_supply: _,
         // Config: re-applied on every start and on every snapshot adoption.
         genesis_config: _,

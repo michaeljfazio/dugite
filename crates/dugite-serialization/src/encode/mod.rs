@@ -36,8 +36,8 @@ pub use governance::{
     encode_gov_action, encode_proposal_procedure, encode_voter, encode_voting_procedures,
 };
 pub use protocol_params::{
-    encode_cost_models, encode_pre_conway_protocol_param_update, encode_protocol_param_update,
-    encode_update_proposal,
+    encode_cost_models, encode_dijkstra_pparams_tail, encode_pre_conway_protocol_param_update,
+    encode_protocol_param_update, encode_update_proposal,
 };
 pub use script::{
     compute_script_data_hash, compute_script_data_hash_from_cbor, encode_native_script,

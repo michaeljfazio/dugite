@@ -18,7 +18,10 @@ fn empty_block() -> Block {
 fn ledger() -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 12;
-    LedgerState::new(params)
+    let mut ledger = LedgerState::new(params);
+    ledger.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
+    ledger
 }
 
 fn with(leios: bool, peras: bool, flag: bool) -> Block {

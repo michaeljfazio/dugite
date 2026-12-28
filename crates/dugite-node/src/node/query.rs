@@ -2647,6 +2647,7 @@ mod tests {
             randomness_stabilisation_window: 129600,
             tx_index: 0,
             conway_genesis: None,
+            dijkstra_genesis: None,
             max_lovelace_supply: 45_000_000_000_000_000,
         };
         let rules = ConwayRules::new();

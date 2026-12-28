@@ -1,259 +1,244 @@
-//! Dijkstra genesis-file parser.
+//! The Dijkstra genesis file (`dijkstra-genesis.json`), read as cardano-node 12.0.1 reads it.
 //!
-//! The Dijkstra (post-Conway hard-fork) genesis file is a small JSON document
-//! carrying the four protocol-parameter values introduced at the HFC:
+//! The file carries the values the hard fork to protocol version 12 gives to the parameters
+//! Conway does not have. cardano-ledger 12.0.1 `Dijkstra/Genesis.hs`: `DijkstraGenesis` is a
+//! newtype over `UpgradeDijkstraPParams Identity`, so the fields stand at the top level of the
+//! document. `Dijkstra/PParams.hs`, `instance FromJSON (UpgradeDijkstraPParams Identity)`:
 //!
-//! ```text
-//! { "maxRefScriptSizePerBlock":  1048576,
-//!   "maxRefScriptSizePerTx":     204800,
-//!   "refScriptCostStride":       25600,
-//!   "refScriptCostMultiplier":   1.2 }
-//! ```
+//! - every field is required (`.:`), except `maxPledgeLeverage` (`.:?`, absent and `null` are the
+//!   same). `perasBootstrapRound` may be `null` but not absent;
+//! - `plutusV4CostModel` is read by `parseCostModelAsArray False PlutusV4`: an array of exactly
+//!   369 `Int64` (`costModelInitParamCount`, `Plutus/CostModels.hs`);
+//! - keys it does not know are ignored (aeson `withObject`), so a misspelt `maxPledgeLeverage`
+//!   passes there and here. [`DijkstraGenesis::unknown_keys`] is what the node warns about.
 //!
-//! These values re-parameterise Conway's hard-coded 1 MiB / 25 KiB / 1.2x
-//! reference-script tiering (issue #462 Phase 4).  This module is the
-//! **parser only** — wiring the loaded values into `ProtocolParameters` and
-//! actually applying them in fee calculation is a separate phase.
-//!
-//! ## Wire format & source of truth
-//!
-//! Mirrors `Cardano.Ledger.Dijkstra.Genesis.DijkstraGenesis` and
-//! `Cardano.Ledger.Dijkstra.PParams.UpgradeDijkstraPParams` from
-//! `IntersectMBO/cardano-ledger` (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/`).
-//!
-//! Note the Haskell `DijkstraGenesis` is a *newtype* over `UpgradeDijkstraPParams`
-//! that derives `ToKeyValuePairs` directly, so the JSON shape is the four
-//! upgrade-pparam fields at the *top level* of the document — not nested under
-//! a `dgUpgradePParams` key. This struct matches that shape.
-//!
-//! Defaults are taken from
-//! `Cardano.Api.Genesis.Internal.dijkstraGenesisDefaults` (cardano-api).
+//! The hash that pins the file is Blake2b-256 of its bytes, as for the Shelley, Alonzo and Conway
+//! geneses (cardano-node 12.0.1 `Protocol/Dijkstra.hs` `readGenesis = readGenesisAny`).
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::num::NonZeroU32;
 
-use super::ratio::{parse_bounded_ratio_word64, RatioBounds};
-use crate::transaction::Rational;
+use super::ratio::{
+    parse_aeson_bounded, parse_aeson_integer, parse_bounded_ratio_word64, FirstOfEachKey,
+    RatioBounds,
+};
+use crate::dijkstra_params::DijkstraPParams;
+use crate::protocol_params::ProtocolParameters;
+use crate::transaction::{ExUnits, Rational};
 
-/// Parsed Dijkstra genesis configuration.
-///
-/// Round-trip via `serde_json` is stable for documents emitted by
-/// `cardano-cli create-testnet-data` / `dijkstraGenesisDefaults`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// `costModelInitParamCount PlutusV4` (cardano-ledger 12.0.1 `Plutus/CostModels.hs`).
+pub const PLUTUS_V4_GENESIS_PARAM_COUNT: usize = 369;
+
+const KNOWN_KEYS: [&str; 24] = [
+    "maxRefScriptSizePerBlock",
+    "maxRefScriptSizePerTx",
+    "refScriptCostStride",
+    "refScriptCostMultiplier",
+    "maxPledgeLeverage",
+    "minPoolMargin",
+    "plutusV4CostModel",
+    "leiosAnnouncementPeriodLength",
+    "leiosVotePeriodLength",
+    "leiosDiffusionPeriodLength",
+    "leiosCommitteeSize",
+    "leiosQuorumStakeThreshold",
+    "maxEndorserBlockReferencesSize",
+    "maxEndorserBlockTxsSize",
+    "maxEndorserBlockExecutionUnits",
+    "maxRefScriptSizePerEndorserBlock",
+    "perasMinCandidateBlockAge",
+    "perasHealingFactor",
+    "perasCertBoost",
+    "perasTargetCommitteeSize",
+    "perasBootstrapRound",
+    "perasQuorumThresholdSafetyMargin",
+    "refInputsCostPerMultiAssetByte",
+    "refInputsCostPerDatumByte",
+];
+
+/// A Dijkstra genesis file: `UpgradeDijkstraPParams Identity`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DijkstraGenesis {
-    /// PParam 34: hard cap on total reference-script bytes across all
-    /// transactions in a single block. Defaults to 1 MiB.
-    pub max_ref_script_size_per_block: u32,
+    /// The parameters Dijkstra adds.
+    pub pparams: DijkstraPParams,
+    /// The PlutusV4 cost model that joins the chain's cost models at the fork.
+    pub plutus_v4_cost_model: Vec<i64>,
+}
 
-    /// PParam 35: hard cap on total reference-script bytes within a single
-    /// transaction. Defaults to 200 KiB.
-    pub max_ref_script_size_per_tx: u32,
+/// Why a Dijkstra genesis file was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DijkstraGenesisError {
+    #[error("not a JSON object: {0}")]
+    NotAnObject(String),
+    #[error("key \"{0}\" not found")]
+    Missing(&'static str),
+    #[error("{0}: {1}")]
+    Field(&'static str, String),
+}
 
-    /// PParam 36: tier width (in bytes) for the reference-script cost
-    /// staircase. Must be non-zero; defaults to 25 600 (25 KiB).
-    pub ref_script_cost_stride: u32,
+struct Document(FirstOfEachKey);
 
-    /// PParam 37: per-tier price multiplier for reference-script fees.
-    /// Must be a strictly-positive rational; defaults to 6/5 (i.e. 1.2x).
-    pub ref_script_cost_multiplier: PositiveInterval,
+impl Document {
+    fn read<T>(
+        &self,
+        key: &'static str,
+        parse: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<T, DijkstraGenesisError> {
+        let raw = self
+            .0
+             .0
+            .get(key)
+            .ok_or(DijkstraGenesisError::Missing(key))?;
+        parse(raw.get().trim()).map_err(|e| DijkstraGenesisError::Field(key, e))
+    }
+
+    fn ratio(&self, key: &'static str, b: RatioBounds) -> Result<Rational, DijkstraGenesisError> {
+        self.read(key, |t| Ok(parse_bounded_ratio_word64(t, b)?.to_rational()))
+    }
 }
 
 impl DijkstraGenesis {
-    /// Construct a `DijkstraGenesis` populated with the Haskell
-    /// `dijkstraGenesisDefaults` (cardano-api `Cardano.Api.Genesis.Internal`).
-    ///
-    /// Useful for tests and for synthesising a genesis when none is supplied
-    /// by the operator.
-    pub fn defaults() -> Self {
-        DijkstraGenesis {
-            max_ref_script_size_per_block: 1024 * 1024, // 1 MiB
-            max_ref_script_size_per_tx: 200 * 1024,     // 200 KiB
-            ref_script_cost_stride: 25_600,             // 25 KiB
-            ref_script_cost_multiplier: PositiveInterval::new(6, 5)
-                .expect("6/5 = 1.2 is a valid PositiveInterval"),
-        }
-    }
-
-    /// Parse a `DijkstraGenesis` from a JSON byte slice.
-    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(bytes)
-    }
-
-    /// Parse a `DijkstraGenesis` from a JSON string.
-    pub fn from_json_str(s: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(s)
-    }
-}
-
-/// A strictly-positive rational, mirroring Haskell's
-/// `Cardano.Ledger.BaseTypes.PositiveInterval`.
-///
-/// JSON encoding accepts either a numeric scientific literal (e.g. `1.2`) or
-/// an object `{"numerator": N, "denominator": D}`. Serialisation prefers the
-/// scientific form when the value has a terminating decimal representation;
-/// otherwise the object form is used (matching the Haskell
-/// `instance ToJSON (BoundedRatio b Word64)`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PositiveInterval(Rational);
-
-impl PositiveInterval {
-    /// Construct from `numerator / denominator`.
-    ///
-    /// The fraction is reduced to lowest terms — `PositiveInterval::new(12, 10)`
-    /// produces the same value as `PositiveInterval::new(6, 5)` — matching
-    /// Haskell's `BoundedRatio` invariants.
-    ///
-    /// Returns `None` if `denominator == 0` or the value is below Haskell's
-    /// inclusive lower bound, `1 % 10^19` (cardano-ledger `BaseTypes.hs`,
-    /// `Bounded (BoundedRatio PositiveInterval Word64)`). There is no upper bound
-    /// that a `u64` numerator could pass.
-    pub fn new(numerator: u64, denominator: u64) -> Option<Self> {
-        const TEN_TO_19: u128 = 10_u128.pow(19);
-        // Below 2^64 * 10^19 < 2^128.
-        if denominator == 0 || u128::from(numerator) * TEN_TO_19 < u128::from(denominator) {
-            return None;
-        }
-        let g = gcd_u64(numerator, denominator);
-        Some(PositiveInterval(Rational {
-            numerator: numerator / g,
-            denominator: denominator / g,
-        }))
-    }
-
-    /// Borrow the inner rational.
-    pub fn as_rational(&self) -> &Rational {
-        &self.0
-    }
-
-    /// Consume into the inner rational.
-    pub fn into_rational(self) -> Rational {
-        self.0
-    }
-
-    /// Numerator.
-    pub fn numerator(&self) -> u64 {
-        self.0.numerator
-    }
-
-    /// Denominator (guaranteed non-zero).
-    pub fn denominator(&self) -> u64 {
-        self.0.denominator
-    }
-
-    /// Best-effort `f64` conversion (lossy for non-terminating fractions).
-    pub fn to_f64(&self) -> f64 {
-        self.0.numerator as f64 / self.0.denominator as f64
-    }
-}
-
-impl Serialize for PositiveInterval {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Prefer the compact scientific form when the value has a terminating
-        // decimal expansion within `f64` precision (matches Haskell's
-        // `fromRationalRepetendLimited maxDecimalsWord64`). Fall back to the
-        // structured object form otherwise so no precision is lost on the
-        // wire.
-        if let Some(s) = terminating_decimal(self.0.numerator, self.0.denominator) {
-            // serde_json renders an f64 with its shortest round-trippable
-            // decimal, so emit a literal Number when the formatted string
-            // parses cleanly back.
-            if let Ok(num) = s.parse::<serde_json::Number>() {
-                return num.serialize(serializer);
+    /// Read the text of a `dijkstra-genesis.json`.
+    pub fn from_json_str(text: &str) -> Result<Self, DijkstraGenesisError> {
+        let doc = Document::of(text)?;
+        let max_pledge_leverage = match doc.read("maxPledgeLeverage", |t| {
+            if t == "null" {
+                return Ok(None);
             }
-        }
-        // Structured fallback.
-        use serde::ser::SerializeStruct;
-        let mut st = serializer.serialize_struct("PositiveInterval", 2)?;
-        st.serialize_field("numerator", &self.0.numerator)?;
-        st.serialize_field("denominator", &self.0.denominator)?;
-        st.end()
+            Ok(Some(
+                parse_bounded_ratio_word64(t, RatioBounds::NonNegative)?.to_rational(),
+            ))
+        }) {
+            Err(DijkstraGenesisError::Missing(_)) => None,
+            read => read?,
+        };
+        let pparams = DijkstraPParams {
+            max_ref_script_size_per_block: doc
+                .read("maxRefScriptSizePerBlock", parse_aeson_bounded)?,
+            max_ref_script_size_per_tx: doc.read("maxRefScriptSizePerTx", parse_aeson_bounded)?,
+            ref_script_cost_stride: doc.read("refScriptCostStride", |t| {
+                NonZeroU32::new(parse_aeson_bounded(t)?).ok_or_else(|| "must not be zero".into())
+            })?,
+            ref_script_cost_multiplier: doc
+                .ratio("refScriptCostMultiplier", RatioBounds::Positive)?,
+            max_pledge_leverage,
+            min_pool_margin: doc.ratio("minPoolMargin", RatioBounds::Unit)?,
+            leios_announcement_period_length: doc
+                .read("leiosAnnouncementPeriodLength", parse_aeson_bounded)?,
+            leios_vote_period_length: doc.read("leiosVotePeriodLength", parse_aeson_bounded)?,
+            leios_diffusion_period_length: doc
+                .read("leiosDiffusionPeriodLength", parse_aeson_bounded)?,
+            leios_committee_size: doc.read("leiosCommitteeSize", parse_aeson_bounded)?,
+            leios_quorum_stake_threshold: doc
+                .ratio("leiosQuorumStakeThreshold", RatioBounds::Unit)?,
+            max_endorser_block_references_size: doc
+                .read("maxEndorserBlockReferencesSize", parse_aeson_bounded)?,
+            max_endorser_block_txs_size: doc
+                .read("maxEndorserBlockTxsSize", parse_aeson_bounded)?,
+            max_endorser_block_ex_units: doc
+                .read("maxEndorserBlockExecutionUnits", parse_ex_units)?,
+            max_ref_script_size_per_endorser_block: doc
+                .read("maxRefScriptSizePerEndorserBlock", parse_aeson_bounded)?,
+            peras_min_candidate_block_age: doc
+                .read("perasMinCandidateBlockAge", parse_aeson_bounded)?,
+            peras_healing_factor: doc.ratio("perasHealingFactor", RatioBounds::Positive)?,
+            peras_cert_boost: doc.read("perasCertBoost", parse_aeson_bounded)?,
+            peras_target_committee_size: doc
+                .read("perasTargetCommitteeSize", parse_aeson_bounded)?,
+            peras_bootstrap_round: doc.read("perasBootstrapRound", |t| {
+                if t == "null" {
+                    return Ok(None);
+                }
+                parse_aeson_bounded(t).map(Some)
+            })?,
+            peras_quorum_threshold_safety_margin: doc
+                .ratio("perasQuorumThresholdSafetyMargin", RatioBounds::Unit)?,
+            ref_inputs_cost_per_multi_asset_byte: doc
+                .read("refInputsCostPerMultiAssetByte", parse_aeson_bounded)?,
+            ref_inputs_cost_per_datum_byte: doc
+                .read("refInputsCostPerDatumByte", parse_aeson_bounded)?,
+        };
+        Ok(DijkstraGenesis {
+            pparams,
+            plutus_v4_cost_model: doc.read("plutusV4CostModel", parse_v4_cost_model)?,
+        })
+    }
+
+    /// The top-level keys of the document that no field has. cardano-node ignores them without a
+    /// word; sorted, for a warning.
+    pub fn unknown_keys(text: &str) -> Vec<String> {
+        let Ok(Document(FirstOfEachKey(fields))) = Document::of(text) else {
+            return Vec::new();
+        };
+        let mut unknown: Vec<String> = fields
+            .into_keys()
+            .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
+            .collect();
+        unknown.sort_unstable();
+        unknown
+    }
+
+    /// `upgradeDijkstraPParams` (cardano-ledger 12.0.1, `Dijkstra/PParams.hs:594-666`): Conway's
+    /// parameters stay, Dijkstra's own and the PlutusV4 cost model come from this genesis. The
+    /// protocol version is not changed here.
+    pub fn upgrade(&self, params: &mut ProtocolParameters) {
+        params.dijkstra = Some(self.pparams.clone());
+        params.cost_models.plutus_v4 = Some(self.plutus_v4_cost_model.clone());
+    }
+
+    /// The file cardano-node 12.0.1 ships, the same for mainnet, preprod and preview. For tests:
+    /// a node reads the file its configuration names.
+    #[doc(hidden)]
+    pub fn shipped_for_tests() -> Self {
+        Self::from_json_str(include_str!("../../tests/fixtures/dijkstra-genesis.json"))
+            .expect("the shipped Dijkstra genesis is valid")
     }
 }
 
-impl<'de> Deserialize<'de> for PositiveInterval {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        parse_bounded_ratio_word64(raw.get(), RatioBounds::Positive)
-            .map(|r| PositiveInterval(r.to_rational()))
-            .map_err(|e| serde::de::Error::custom(format!("PositiveInterval: {e}")))
+impl Document {
+    fn of(text: &str) -> Result<Self, DijkstraGenesisError> {
+        serde_json::from_str(text)
+            .map(Document)
+            .map_err(|e| DijkstraGenesisError::NotAnObject(e.to_string()))
     }
 }
 
-/// If `n/d` has a terminating decimal representation, return that decimal as
-/// a canonical string (e.g. `1.2`, `0.5`). Otherwise return `None`.
-///
-/// This is the Rust analogue of the Haskell
-/// `fromRationalRepetendLimited maxDecimalsWord64` check used by
-/// `BoundedRatio`'s `ToJSON` instance.
-fn terminating_decimal(n: u64, d: u64) -> Option<String> {
-    if d == 0 {
-        return None;
+/// `parseCostModelAsArray False PlutusV4` (`Plutus/CostModels.hs`).
+fn parse_v4_cost_model(text: &str) -> Result<Vec<i64>, String> {
+    let raw: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_str(text).map_err(|e| format!("expected an array: {e}"))?;
+    if raw.len() != PLUTUS_V4_GENESIS_PARAM_COUNT {
+        return Err(format!(
+            "Number of parameters supplied {} does not match the expected number of \
+             {PLUTUS_V4_GENESIS_PARAM_COUNT}",
+            raw.len()
+        ));
     }
-    // Reduce to lowest terms once; we use this form for both the
-    // terminating-decimal predicate and the subsequent scaling.
-    let g = gcd_u64(n, d);
-    let num = n / g;
-    let den = d / g;
-
-    // A reduced fraction has a terminating decimal iff its denominator
-    // factors into 2s and 5s only.  Walk the factorisation while counting
-    // exponents v2/v5 for the scaling step.
-    let mut v2 = 0u32;
-    let mut v5 = 0u32;
-    let mut tmp = den;
-    while tmp.is_multiple_of(2) {
-        tmp /= 2;
-        v2 += 1;
-    }
-    while tmp.is_multiple_of(5) {
-        tmp /= 5;
-        v5 += 1;
-    }
-    if tmp != 1 {
-        return None;
-    }
-    let e10 = v2.max(v5);
-    // Multiply num by 2^(e10-v2) * 5^(e10-v5) so that den becomes 10^e10.
-    let mut scaled = num as u128;
-    for _ in 0..(e10 - v2) {
-        scaled = scaled.checked_mul(2)?;
-    }
-    for _ in 0..(e10 - v5) {
-        scaled = scaled.checked_mul(5)?;
-    }
-    // Now scaled / 10^e10 is the exact decimal value.
-    let e10_usize = e10 as usize;
-    if e10_usize == 0 {
-        return Some(format!("{scaled}"));
-    }
-    let digits = format!("{scaled}");
-    if digits.len() > e10_usize {
-        let (int_part, frac_part) = digits.split_at(digits.len() - e10_usize);
-        let frac_trimmed = frac_part.trim_end_matches('0');
-        if frac_trimmed.is_empty() {
-            Some(int_part.to_string())
-        } else {
-            Some(format!("{int_part}.{frac_trimmed}"))
-        }
-    } else {
-        // Pad with leading zeros after the decimal point.
-        let pad = e10_usize - digits.len();
-        let frac = format!("{:0>width$}{}", "", digits, width = pad);
-        let frac_trimmed = frac.trim_end_matches('0');
-        if frac_trimmed.is_empty() {
-            Some("0".to_string())
-        } else {
-            Some(format!("0.{frac_trimmed}"))
-        }
-    }
+    raw.iter().map(|n| parse_aeson_bounded(n.get())).collect()
 }
 
-fn gcd_u64(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        a
-    } else {
-        gcd_u64(b, a % b)
-    }
+/// `instance FromJSON ExUnits` (`Plutus/ExUnits.hs`): `memory` or, failing that, `exUnitsMem`; the
+/// same for `steps` and `exUnitsSteps`; each a `Natural` within `Word64`.
+fn parse_ex_units(text: &str) -> Result<ExUnits, String> {
+    let FirstOfEachKey(fields) = serde_json::from_str(text).map_err(|e| format!("exUnits: {e}"))?;
+    let one = |key: &str| {
+        let raw = fields
+            .get(key)
+            .ok_or_else(|| format!("key \"{key}\" not found"))?;
+        parse_aeson_integer(raw.get()).and_then(|n| {
+            if n < num_bigint::BigInt::ZERO {
+                return Err(format!("{key} is negative"));
+            }
+            Ok(n)
+        })
+    };
+    let either = |key: &str, other: &str| {
+        let n = one(key).or_else(|e| one(other).map_err(|_| e))?;
+        u64::try_from(n).map_err(|_| format!("{key} is above the Word64 range"))
+    };
+    Ok(ExUnits {
+        mem: either("memory", "exUnitsMem")?,
+        steps: either("steps", "exUnitsSteps")?,
+    })
 }
 
 #[cfg(test)]
@@ -261,202 +246,230 @@ mod tests {
     use super::*;
     use crate::hash::blake2b_256;
 
-    const DEFAULT_JSON: &str = r#"{
-    "maxRefScriptSizePerBlock": 1048576,
-    "maxRefScriptSizePerTx": 204800,
-    "refScriptCostStride": 25600,
-    "refScriptCostMultiplier": 1.2
-}"#;
+    const SHIPPED: &str = include_str!("../../tests/fixtures/dijkstra-genesis.json");
+    const LEDGER_GOLDEN: &str =
+        include_str!("../../tests/fixtures/dijkstra-genesis-ledger-golden.json");
 
+    fn r(numerator: u64, denominator: u64) -> Rational {
+        Rational {
+            numerator,
+            denominator,
+        }
+    }
+
+    /// The shipped file with `key` set to the JSON text `value`, or without the key.
+    fn with(key: &str, value: Option<&str>) -> String {
+        let FirstOfEachKey(mut fields) = serde_json::from_str(SHIPPED).unwrap();
+        assert!(fields.remove(key).is_some() || value.is_some(), "{key}");
+        let mut out: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| format!("{k:?}: {}", v.get()))
+            .collect();
+        out.extend(value.map(|v| format!("{key:?}: {v}")));
+        format!("{{ {} }}", out.join(", "))
+    }
+
+    fn parse(key: &str, value: &str) -> Result<DijkstraGenesis, DijkstraGenesisError> {
+        DijkstraGenesis::from_json_str(&with(key, Some(value)))
+    }
+
+    /// Every value of the file cardano-node 12.0.1 ships, against the file read by eye, and the
+    /// hash the shipped configurations pin.
     #[test]
-    fn parses_canonical_defaults() {
-        let g = DijkstraGenesis::from_json_str(DEFAULT_JSON).expect("parse");
-        assert_eq!(g.max_ref_script_size_per_block, 1024 * 1024);
-        assert_eq!(g.max_ref_script_size_per_tx, 200 * 1024);
-        assert_eq!(g.ref_script_cost_stride, 25_600);
-        assert_eq!(g.ref_script_cost_multiplier.numerator(), 6);
-        assert_eq!(g.ref_script_cost_multiplier.denominator(), 5);
-        assert_eq!(g, DijkstraGenesis::defaults());
+    fn the_shipped_file_is_read_field_by_field() {
+        let g = DijkstraGenesis::from_json_str(SHIPPED).unwrap();
+        assert_eq!(
+            g.pparams,
+            DijkstraPParams {
+                max_ref_script_size_per_block: 1_048_576,
+                max_ref_script_size_per_tx: 204_800,
+                ref_script_cost_stride: NonZeroU32::new(25_600).unwrap(),
+                ref_script_cost_multiplier: r(6, 5),
+                max_pledge_leverage: None,
+                min_pool_margin: r(0, 1),
+                leios_announcement_period_length: 1_000,
+                leios_vote_period_length: 4_000,
+                leios_diffusion_period_length: 7_000,
+                leios_committee_size: 600,
+                leios_quorum_stake_threshold: r(3, 4),
+                max_endorser_block_references_size: 40_000,
+                max_endorser_block_txs_size: 260_000,
+                max_endorser_block_ex_units: ExUnits {
+                    mem: 720_000_000,
+                    steps: 200_000_000_000,
+                },
+                max_ref_script_size_per_endorser_block: 4_000_000,
+                peras_min_candidate_block_age: 90,
+                peras_healing_factor: r(1, 2),
+                peras_cert_boost: 15,
+                peras_target_committee_size: 800,
+                peras_bootstrap_round: None,
+                peras_quorum_threshold_safety_margin: r(1, 20),
+                ref_inputs_cost_per_multi_asset_byte: 0,
+                ref_inputs_cost_per_datum_byte: 0,
+            }
+        );
+        assert_eq!(g.plutus_v4_cost_model.len(), 369);
+        assert_eq!(g.plutus_v4_cost_model[..3], [100_788, 420, 1]);
+        assert_eq!(g.plutus_v4_cost_model[366..], [57_932, 32, 36]);
+        assert!(DijkstraGenesis::unknown_keys(SHIPPED).is_empty());
+        assert_eq!(
+            blake2b_256(SHIPPED.as_bytes()).to_hex(),
+            "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3"
+        );
+    }
+
+    /// cardano-ledger 12.0.1 `eras/dijkstra/impl/golden/dijkstra-genesis.json`, whose values
+    /// differ from the shipped file's where both could be read the wrong way round.
+    #[test]
+    fn the_ledgers_golden_file_is_read() {
+        let p = DijkstraGenesis::from_json_str(LEDGER_GOLDEN)
+            .unwrap()
+            .pparams;
+        assert_eq!(p.min_pool_margin, r(3, 200));
+        assert_eq!(p.leios_committee_size, 900);
+        assert_eq!(p.max_endorser_block_references_size, 100_000);
+        assert_eq!(p.max_endorser_block_txs_size, 1_000_000);
+        assert_eq!(p.max_ref_script_size_per_endorser_block, 4_194_304);
+        assert_eq!(p.peras_bootstrap_round, Some(0));
+    }
+
+    /// The refusals and the leniencies of the aeson parsers.
+    #[test]
+    fn every_field_is_required_but_the_leverage() {
+        for key in KNOWN_KEYS {
+            let read = DijkstraGenesis::from_json_str(&with(key, None));
+            if key == "maxPledgeLeverage" {
+                assert_eq!(read.unwrap().pparams.max_pledge_leverage, None);
+            } else {
+                assert_eq!(read, Err(DijkstraGenesisError::Missing(key)));
+            }
+            // `null` is a value for the two optional parameters only.
+            let null = parse(key, "null");
+            if matches!(key, "maxPledgeLeverage" | "perasBootstrapRound") {
+                assert!(null.is_ok(), "{key}: {null:?}");
+            } else {
+                assert!(null.is_err(), "{key}");
+            }
+        }
+        let extra = with("futureField", Some("42"));
+        assert!(DijkstraGenesis::from_json_str(&extra).is_ok());
+        assert_eq!(DijkstraGenesis::unknown_keys(&extra), ["futureField"]);
     }
 
     #[test]
-    fn round_trip_via_serde_json_preserves_value() {
-        let original = DijkstraGenesis::defaults();
-        let serialised = serde_json::to_string(&original).expect("serialize");
-        let parsed = DijkstraGenesis::from_json_str(&serialised).expect("re-parse");
-        assert_eq!(parsed, original);
-        // Multiplier 1.2 must serialise as the decimal `1.2`, not as a
-        // {numerator, denominator} object — matching Haskell's compact
-        // ToJSON branch for terminating decimals.
-        assert!(
-            serialised.contains("\"refScriptCostMultiplier\":1.2"),
-            "expected compact decimal form, got: {serialised}"
+    fn numbers_hold_their_haskell_types() {
+        for (key, max) in [
+            ("maxRefScriptSizePerBlock", u64::from(u32::MAX)),
+            ("maxRefScriptSizePerTx", u64::from(u32::MAX)),
+            ("refScriptCostStride", u64::from(u32::MAX)),
+            ("leiosAnnouncementPeriodLength", u64::from(u32::MAX)),
+            ("leiosVotePeriodLength", u64::from(u32::MAX)),
+            ("leiosDiffusionPeriodLength", u64::from(u32::MAX)),
+            ("leiosCommitteeSize", u64::from(u16::MAX)),
+            ("maxEndorserBlockReferencesSize", u64::from(u32::MAX)),
+            ("maxEndorserBlockTxsSize", u64::from(u32::MAX)),
+            ("maxRefScriptSizePerEndorserBlock", u64::from(u32::MAX)),
+            ("perasMinCandidateBlockAge", u64::from(u32::MAX)),
+            ("perasCertBoost", u64::from(u16::MAX)),
+            ("perasTargetCommitteeSize", u64::from(u16::MAX)),
+            ("perasBootstrapRound", u64::from(u32::MAX)),
+            ("refInputsCostPerMultiAssetByte", u64::MAX),
+            ("refInputsCostPerDatumByte", u64::MAX),
+        ] {
+            assert!(parse(key, &max.to_string()).is_ok(), "{key} {max}");
+            let above = (u128::from(max) + 1).to_string();
+            for refused in [above.as_str(), "-1", "1.5", "\"1\"", "1e400", "[]"] {
+                assert!(parse(key, refused).is_err(), "{key} {refused}");
+            }
+            // aeson reads any number with an integral value.
+            assert!(parse(key, "1.0e1").is_ok(), "{key}");
+        }
+        assert!(parse("refScriptCostStride", "0").is_err());
+        assert!(parse("leiosCommitteeSize", "0").is_ok());
+    }
+
+    #[test]
+    fn ratios_hold_their_bounds() {
+        for key in ["refScriptCostMultiplier", "perasHealingFactor"] {
+            assert!(parse(key, "18446744073709551615").is_ok(), "{key}");
+            assert!(parse(key, "0.0000000000000000001").is_ok(), "{key}");
+            assert!(parse(key, "0").is_err(), "{key}");
+            assert!(parse(key, "-1.2").is_err(), "{key}");
+        }
+        for key in [
+            "minPoolMargin",
+            "leiosQuorumStakeThreshold",
+            "perasQuorumThresholdSafetyMargin",
+        ] {
+            assert!(parse(key, "0").is_ok(), "{key}");
+            assert!(parse(key, "1").is_ok(), "{key}");
+            assert!(parse(key, "1.0000001").is_err(), "{key}");
+            assert!(
+                parse(key, r#"{ "numerator": 1, "denominator": 0 }"#).is_err(),
+                "{key}"
+            );
+        }
+        // `NonNegativeInterval`: the parser takes a leverage below 1, only an update refuses it.
+        let half = parse("maxPledgeLeverage", "0.5").unwrap();
+        assert_eq!(half.pparams.max_pledge_leverage, Some(r(1, 2)));
+        assert!(parse("maxPledgeLeverage", "-1").is_err());
+        // Read from the text, not through an `f64`.
+        let exact = parse("refScriptCostMultiplier", "1.2000000000000000001").unwrap();
+        assert_eq!(
+            exact.pparams.ref_script_cost_multiplier,
+            r(12_000_000_000_000_000_001, 10_000_000_000_000_000_000)
         );
     }
 
     #[test]
-    fn accepts_structured_multiplier_object() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": { "numerator": 6, "denominator": 5 }
-        }"#;
-        let g = DijkstraGenesis::from_json_str(json).expect("parse");
-        assert_eq!(g, DijkstraGenesis::defaults());
+    fn the_cost_model_has_exactly_369_int64() {
+        let costs = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+        assert!(parse("plutusV4CostModel", &costs(369)).is_ok());
+        for refused in [costs(368), costs(370), "{}".into()] {
+            assert!(parse("plutusV4CostModel", &refused).is_err());
+        }
+        let one = |v: &str| costs(369).replacen('1', v, 1);
+        assert!(parse("plutusV4CostModel", &one("-9223372036854775808")).is_ok());
+        for refused in ["9223372036854775808", "1.5", "null"] {
+            assert!(
+                parse("plutusV4CostModel", &one(refused)).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_unknown_top_level_field() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": 1.2,
-            "futureField": 42
-        }"#;
-        let err = DijkstraGenesis::from_json_str(json).expect_err("unknown field must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("futureField") || msg.contains("unknown field"),
-            "expected unknown-field error, got: {msg}"
+    fn execution_units_take_either_spelling() {
+        let key = "maxEndorserBlockExecutionUnits";
+        let units = |t: &str| parse(key, t).map(|g| g.pparams.max_endorser_block_ex_units);
+        let want = ExUnits { mem: 1, steps: 2 };
+        assert_eq!(units(r#"{"memory": 1, "steps": 2}"#), Ok(want));
+        assert_eq!(units(r#"{"exUnitsMem": 1, "exUnitsSteps": 2}"#), Ok(want));
+        assert_eq!(
+            units(r#"{"memory": -1, "exUnitsMem": 1, "steps": 2}"#),
+            Ok(want)
         );
-    }
-
-    #[test]
-    fn rejects_zero_multiplier_denominator() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": { "numerator": 6, "denominator": 0 }
-        }"#;
-        DijkstraGenesis::from_json_str(json).expect_err("zero denominator must be rejected");
-    }
-
-    #[test]
-    fn rejects_non_positive_multiplier() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": 0
-        }"#;
-        DijkstraGenesis::from_json_str(json).expect_err("zero multiplier must be rejected");
-    }
-
-    #[test]
-    fn rejects_negative_multiplier() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": -1.2
-        }"#;
-        DijkstraGenesis::from_json_str(json).expect_err("negative multiplier must be rejected");
-    }
-
-    /// `PositiveInterval` is `BoundedRatio PositiveInterval Word64` (cardano-ledger
-    /// 95b369053fd3, `BaseTypes.hs` L438-463 and its `Bounded` instance): read exactly, in
-    /// `[1 % 10^19, maxBound % 1]`. Through `serde_json::Value` a long decimal was first
-    /// rounded to an `f64`.
-    #[test]
-    fn the_multiplier_is_read_exactly_and_within_its_bounds() {
-        let parse = |v: &str| {
-            DijkstraGenesis::from_json_str(&DEFAULT_JSON.replace("1.2", v))
-                .map(|g| {
-                    let m = g.ref_script_cost_multiplier;
-                    (m.numerator(), m.denominator())
-                })
-                .map_err(|e| e.to_string())
-        };
-        for (v, want) in [
-            (
-                "1.2000000000000000001",
-                (12_000_000_000_000_000_001, 10_000_000_000_000_000_000),
-            ),
-            ("0.0000000000000000001", (1, 10_000_000_000_000_000_000)),
-            ("18446744073709551615", (u64::MAX, 1)),
-            (r#"{ "numerator": 1.2e1, "denominator": 10 }"#, (6, 5)),
+        for refused in [
+            r#"{"memory": 1}"#,
+            r#"{"memory": -1, "steps": 2}"#,
+            r#"{"memory": 18446744073709551616, "steps": 2}"#,
+            "[1, 2]",
         ] {
-            assert_eq!(parse(v), Ok(want), "{v}");
-        }
-        for (v, why) in [
-            ("1.20000000000000000001", "too precise"),
-            ("0.00000000000000000001", "too precise"),
-            ("18446744073709551616", "outside of bounds"),
-            ("1e20", "too big"),
-            (
-                r#"{ "numerator": 1, "denominator": 10000000000000000001 }"#,
-                "outside of bounds",
-            ),
-            (
-                r#"{ "numerator": 0, "denominator": 1 }"#,
-                "outside of bounds",
-            ),
-            ("\"1.2\"", "not a number"),
-        ] {
-            let err = parse(v).expect_err(v);
-            assert!(err.contains(why), "{v}: {err}");
-        }
-    }
-
-    /// The constructor has the same lower bound as the JSON (`BaseTypes.hs` L504-510).
-    #[test]
-    fn a_positive_interval_starts_at_ten_to_minus_19() {
-        const TEN_TO_19: u64 = 10_000_000_000_000_000_000;
-        let new = |n, d| PositiveInterval::new(n, d).map(|i| (i.numerator(), i.denominator()));
-        for ((n, d), reduced) in [
-            ((1, TEN_TO_19), (1, TEN_TO_19)),
-            ((2, u64::MAX), (2, u64::MAX)),
-            ((u64::MAX, 1), (u64::MAX, 1)),
-            ((12, 10), (6, 5)),
-        ] {
-            assert_eq!(new(n, d), Some(reduced), "{n}/{d}");
-        }
-        for (n, d) in [(1, TEN_TO_19 + 1), (1, u64::MAX), (0, 1), (1, 0), (0, 0)] {
-            assert_eq!(new(n, d), None, "{n}/{d}");
+            assert!(units(refused).is_err(), "{refused}");
         }
     }
 
     #[test]
-    fn terminating_decimal_renders_expected_strings() {
-        assert_eq!(terminating_decimal(6, 5).as_deref(), Some("1.2"));
-        assert_eq!(terminating_decimal(1, 2).as_deref(), Some("0.5"));
-        assert_eq!(terminating_decimal(1, 4).as_deref(), Some("0.25"));
-        assert_eq!(terminating_decimal(1, 8).as_deref(), Some("0.125"));
-        assert_eq!(terminating_decimal(1, 10).as_deref(), Some("0.1"));
-        assert_eq!(terminating_decimal(3, 1).as_deref(), Some("3"));
-        // 1/3 has a repeating decimal expansion.
-        assert_eq!(terminating_decimal(1, 3), None);
-        // 1/7 likewise.
-        assert_eq!(terminating_decimal(1, 7), None);
-    }
-
-    #[test]
-    fn parses_scientific_notation_multiplier() {
-        let json = r#"{
-            "maxRefScriptSizePerBlock": 1048576,
-            "maxRefScriptSizePerTx": 204800,
-            "refScriptCostStride": 25600,
-            "refScriptCostMultiplier": 1.25e0
-        }"#;
-        let g = DijkstraGenesis::from_json_str(json).expect("parse");
-        assert_eq!(g.ref_script_cost_multiplier.numerator(), 5);
-        assert_eq!(g.ref_script_cost_multiplier.denominator(), 4);
-    }
-
-    #[test]
-    fn blake2b_hash_of_serialised_defaults_is_stable() {
-        // Pin the hash of `serde_json::to_vec(&defaults())` so we can detect
-        // accidental wire-format drift.  The exact hex isn't authoritative
-        // (it depends on key ordering / decimal encoding choices), but any
-        // change here is a flag to re-validate against cardano-node output.
-        let bytes = serde_json::to_vec(&DijkstraGenesis::defaults()).expect("serialize");
-        let hash = blake2b_256(&bytes);
-        assert_eq!(hash.as_bytes().len(), 32);
-        // Sanity: round-trip identical bytes match identical hashes.
-        let bytes2 = serde_json::to_vec(&DijkstraGenesis::defaults()).expect("serialize");
-        assert_eq!(blake2b_256(&bytes2), hash);
+    fn a_document_that_is_no_object_is_refused() {
+        for text in ["", "[]", "null", "{", "{} {}"] {
+            assert!(
+                matches!(
+                    DijkstraGenesis::from_json_str(text),
+                    Err(DijkstraGenesisError::NotAnObject(_))
+                ),
+                "{text}"
+            );
+        }
     }
 }

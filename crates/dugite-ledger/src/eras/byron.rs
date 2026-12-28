@@ -3435,6 +3435,7 @@ mod tests {
             randomness_stabilisation_window: 0,
             tx_index: 0,
             conway_genesis: None,
+            dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
         }
     }

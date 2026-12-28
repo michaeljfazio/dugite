@@ -287,6 +287,8 @@ fn ledger(before: Before) -> LedgerState {
     let params = params();
     let mut ledger = LedgerState::new(params.clone());
     ledger.epochs.protocol_params = params;
+    ledger.dijkstra_genesis =
+        Some(dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests().into());
     ledger.epoch_length = 100;
     for (input, output) in original_utxo() {
         ledger.utxo.utxo_set.insert(input, output);

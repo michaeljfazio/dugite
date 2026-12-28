@@ -390,6 +390,7 @@ impl SequenceState {
             randomness_stabilisation_window: ls.randomness_stabilisation_window,
             tx_index: self.accepted,
             conway_genesis: ls.conway_genesis_init.as_ref(),
+            dijkstra_genesis: ls.dijkstra_genesis.as_deref(),
             max_lovelace_supply: ls.max_lovelace_supply,
         };
         EraRulesImpl::for_era(base.era)

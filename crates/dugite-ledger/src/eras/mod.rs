@@ -72,6 +72,8 @@ pub struct RuleContext<'a> {
     pub tx_index: u64,
     /// Conway genesis initialization data (needed by era-transition rules).
     pub conway_genesis: Option<&'a ConwayGenesisInit>,
+    /// The Dijkstra genesis, which the translation into that era needs.
+    pub dijkstra_genesis: Option<&'a dugite_primitives::genesis::DijkstraGenesis>,
     /// Maximum lovelace supply (Haskell `Globals.maxLovelaceSupply`). Threaded
     /// from `LedgerState.max_lovelace_supply` so reward calculations use the
     /// genesis-derived cap, not the mainnet constant.

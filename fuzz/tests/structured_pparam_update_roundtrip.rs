@@ -62,6 +62,7 @@ fn assert_round_trips(data: &[u8], what: &str) -> (Ratio, Ratio) {
         round_trip(shape, &ppu, what);
         if shape == PpuShape::Dijkstra {
             multiplier = ppu
+                .dijkstra
                 .ref_script_cost_multiplier
                 .map(|r| (r.numerator, r.denominator));
         }

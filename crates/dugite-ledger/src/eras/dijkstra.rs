@@ -7,8 +7,8 @@
 //! - `NewEpochState`, `EpochState`, `LedgerState`, `UTxOState`, `CertState`,
 //!   `GovState` are all pure type aliases of the Conway types.
 //! - Governance (DReps, SPO voting, CC, ratification) is identical to Conway.
-//! - The Conway → Dijkstra translation (`translateEraDijkstra`) is the
-//!   identity on state: the previous-era ledger is carried forward verbatim.
+//! - The Conway → Dijkstra translation extends the protocol parameters from the
+//!   Dijkstra genesis and carries the rest over (see `on_era_transition`).
 //!
 //! Dijkstra **does** add new tx-level / block-level features layered on top
 //! of the unchanged state machine. Most of those landed under #462 / #475;
@@ -16,11 +16,8 @@
 //!
 //! ## What's implemented now
 //!
-//! `on_era_transition` implements `translateEraDijkstra` as an explicit
-//! identity for Conway → Dijkstra and guards against unexpected from-eras,
-//! matching Haskell's `Cardano.Ledger.Dijkstra.Translation` (state unchanged,
-//! only the era tag advances). Every other method either delegates to
-//! [`ConwayRules`] or layers a Dijkstra-only step on top of it.
+//! Every method but `on_era_transition` either delegates to [`ConwayRules`] or
+//! layers a Dijkstra-only step on top of it.
 //!
 //! Landed and verified in-tree:
 //!
@@ -35,17 +32,15 @@
 //!   tx on reward-account balance ranges.
 //! - **`guards`** (TxBody key 14, semantic upgrade) — credential-based guards,
 //!   native-script tag-6 `RequireGuard`, Plutus purpose `Guarding`.
-//! - **PParams 34-37** — `maxRefScriptSizePerBlock` / `…PerTx` /
-//!   `refScriptCostStride` / `refScriptCostMultiplier`, re-parameterising
-//!   Conway's hardcoded 1 MiB / 25 KiB / 1.2× tier
-//!   (`dugite_primitives::genesis::dijkstra`).
+//! - **Protocol parameters 34-56** — [`dugite_primitives::dijkstra_params`]:
+//!   state, updates, governance groups, and their values at the fork from the
+//!   Dijkstra genesis. No rule reads one of them yet.
 //! - **`minFeeA` type change** (PParams key 0 → `CoinPerByte`, renamed
 //!   `txFeePerByte`) — semantic-only soft break. The wire/JSON shape is
 //!   byte-identical to Conway; the Haskell rename surfaces via the
 //!   [`CoinPerByte`] newtype + [`ProtocolParameters::tx_fee_per_byte`]
 //!   accessor in `dugite_primitives::protocol_params`. Round-trip test at the
 //!   end of this file (`min_fee_a_coin_per_byte_encoding`).
-//! - **`dijkstra-genesis.json`** — PParams seeding for keys 34-37.
 //! - **PlutusV4 parse + hash** — script-language tag 4, hash prefix `\x04`,
 //!   cost-model wire slot 3. See the caveat below.
 //! - **Sub-transaction SUBUTXO / SUBUTXOW / SUBENTITIES / SUBCERTS /
@@ -126,16 +121,13 @@ use super::common;
 use super::conway::ConwayRules;
 use super::{EraRules, RuleContext};
 use crate::state::substates::*;
-use crate::state::{BlockValidationMode, LedgerError};
+use crate::state::{BlockValidationMode, FuturePParams, LedgerError};
 use crate::utxo_diff::UtxoDiff;
 use crate::validation::withdrawals::hex_encode;
 
 /// Stateless Dijkstra era rule strategy.
 ///
-/// Currently delegates the entire LEDGER pipeline to [`ConwayRules`] since
-/// Dijkstra's state machine is identical to Conway's. The Conway →
-/// Dijkstra hard-fork transition is implemented as an explicit identity
-/// here (matching Haskell `translateEraDijkstra`).
+/// Delegates to [`ConwayRules`] what Dijkstra does not do differently.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct DijkstraRules;
 
@@ -436,25 +428,19 @@ impl EraRules for DijkstraRules {
 
     /// Conway → Dijkstra hard-fork translation (`translateEraDijkstra`).
     ///
-    /// Per `ouroboros-consensus-cardano/.../CanHardFork.hs` and
-    /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Translation.hs`,
-    /// this translation is the **identity on every component of
-    /// `NewEpochState`**:
+    /// cardano-ledger 12.0.1 `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Translation.hs`: every
+    /// set of protocol parameters in the state goes through `upgradePParams` with the Dijkstra
+    /// genesis. Those are the current and the previous ones (`ConwayGovState`), the future ones
+    /// (`FuturePParams`), and the current ones of the enact state in the DRep pulser's result
+    /// (`EnactState` in `RatifyState`; its previous ones are the state's own). The pulser is
+    /// complete here already, as `DRComplete` is there. Conway's parameters keep their values,
+    /// the protocol version included: the epoch boundary that follows adopts the future ones.
     ///
-    /// - `UTxOState` (UTxO map, deposits, fees, donation, gov state):
-    ///   carried forward unchanged.
-    /// - `CertState` (DReps, pool state, vote delegations, committee):
-    ///   carried forward unchanged.
-    /// - `GovState` (proposals forest, ratification state, constitution,
-    ///   committee_threshold, expected_proto_ver, prev_ids): unchanged.
-    /// - `ConsensusState` (nonce evolution): unchanged.
-    /// - `EpochState`: snapshots, ptr_stake_excluded flag, reward update
-    ///   pulser carried forward.
+    /// Of the rest the VRF and BLS key hash bookkeeping of the pools changes (`PState`), which
+    /// is not done here; everything else is carried over.
     ///
-    /// Dijkstra-specific PParams (keys 34-37) and the optional
-    /// `dijkstra-genesis.json` seeding are NOT applied here; PParams
-    /// updates happen through the normal HARDFORK governance action path
-    /// (or are seeded at node-config load when the genesis file is wired).
+    /// Without a Dijkstra genesis the block is refused: its parameters are known from nowhere
+    /// else.
     ///
     /// # Guard
     ///
@@ -465,12 +451,12 @@ impl EraRules for DijkstraRules {
     fn on_era_transition(
         &self,
         from_era: Era,
-        _ctx: &RuleContext,
+        ctx: &RuleContext,
         _utxo: &mut UtxoSubState,
         _certs: &mut CertSubState,
-        _gov: &mut GovSubState,
+        gov: &mut GovSubState,
         _consensus: &mut ConsensusSubState,
-        _epochs: &mut EpochSubState,
+        epochs: &mut EpochSubState,
     ) -> Result<(), LedgerError> {
         if from_era != Era::Conway {
             return Err(LedgerError::EpochTransition(format!(
@@ -478,9 +464,26 @@ impl EraRules for DijkstraRules {
                  Dijkstra can only be entered from Conway under HFC"
             )));
         }
+        let genesis = ctx.dijkstra_genesis.ok_or_else(|| {
+            LedgerError::EpochTransition(
+                "the chain enters the Dijkstra era, whose protocol parameters start from the \
+                 Dijkstra genesis, and no Dijkstra genesis is configured"
+                    .into(),
+            )
+        })?;
+        genesis.upgrade(&mut epochs.protocol_params);
+        genesis.upgrade(&mut epochs.prev_protocol_params);
+        let governance = std::sync::Arc::make_mut(&mut gov.governance);
+        match &mut governance.future_pparams {
+            FuturePParams::NoPParamsUpdate | FuturePParams::PotentialPParamsUpdate(None) => {}
+            FuturePParams::DefinitePParamsUpdate(future)
+            | FuturePParams::PotentialPParamsUpdate(Some(future)) => genesis.upgrade(future),
+        }
+        if let Some(pulser) = &mut governance.drep_pulsing_state {
+            genesis.upgrade(&mut pulser.ratify_state.cur_pparams);
+        }
         tracing::info!(
-            "Conway -> Dijkstra era transition: identity translation \
-             (translateEraDijkstra); state carried forward verbatim"
+            "Conway -> Dijkstra: protocol parameters extended from the Dijkstra genesis"
         );
         Ok(())
     }
@@ -2621,6 +2624,7 @@ mod tests {
             randomness_stabilisation_window: 129_600,
             tx_index: 0,
             conway_genesis: genesis,
+            dijkstra_genesis: None,
             max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
         }
     }
@@ -2648,13 +2652,13 @@ mod tests {
     // -- on_era_transition -------------------------------------------------
 
     #[test]
-    fn on_era_transition_conway_to_dijkstra_is_identity() {
+    fn on_era_transition_keeps_the_conway_state() {
         let rules = DijkstraRules::new();
         let params = ProtocolParameters::mainnet_defaults();
         let delegates: HashMap<Hash28, (Hash28, Hash32)> = HashMap::new();
 
         // Seed a non-trivial Conway state. Every field must survive the
-        // transition byte-identical (translateEraDijkstra is the identity).
+        // transition unchanged.
         let genesis = ConwayGenesisInit {
             committee_members: vec![([0xDD; 32], 800)],
             committee_threshold: Some((2, 3)),
@@ -2667,7 +2671,9 @@ mod tests {
             }),
             plutus_v3_cost_model: None,
         };
-        let ctx = make_ctx(&params, &delegates, Some(&genesis));
+        let dijkstra_genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let mut ctx = make_ctx(&params, &delegates, Some(&genesis));
+        ctx.dijkstra_genesis = Some(&dijkstra_genesis);
 
         let mut utxo = make_utxo_sub();
         utxo.pending_donations = Lovelace(123_456_789);
@@ -2716,7 +2722,6 @@ mod tests {
             )
             .expect("Conway -> Dijkstra transition must succeed");
 
-        // Identity translation: no field of state was touched.
         assert_eq!(utxo.pending_donations.0, 123_456_789);
         assert!(epochs.ptr_stake_excluded);
         let g = &gov.governance;
@@ -2727,6 +2732,109 @@ mod tests {
         let thr = g.committee_threshold.as_ref().expect("threshold preserved");
         assert_eq!(thr.numerator, 5);
         assert_eq!(thr.denominator, 9);
+    }
+
+    /// `PParams` cut from the ledger states cardano-node 12.0.1 stored on preview around the
+    /// fork: slot 131759954 (the last Conway block) and 131760020 (the first Dijkstra block).
+    fn oracle_pparams(name: &str) -> ProtocolParameters {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dugite-serialization/tests/fixtures/preview_dijkstra_fork")
+            .join(format!("{name}-pparams.cbor"));
+        let bytes = std::fs::read(&path).unwrap();
+        let (params, read) =
+            dugite_serialization::haskell_snapshot::pparams::decode_pparams(&bytes).unwrap();
+        assert_eq!(read, bytes.len());
+        params
+    }
+
+    fn enter_dijkstra(
+        genesis: Option<&dugite_primitives::genesis::DijkstraGenesis>,
+        gov: &mut GovSubState,
+        epochs: &mut EpochSubState,
+    ) -> Result<(), LedgerError> {
+        let params = ProtocolParameters::mainnet_defaults();
+        let delegates = HashMap::new();
+        let mut ctx = make_ctx(&params, &delegates, None);
+        ctx.dijkstra_genesis = genesis;
+        DijkstraRules::new().on_era_transition(
+            Era::Conway,
+            &ctx,
+            &mut make_utxo_sub(),
+            &mut make_cert_sub(),
+            gov,
+            &mut make_consensus_sub(),
+            epochs,
+        )
+    }
+
+    /// Every set of parameters the state holds, before and after preview's fork. The first
+    /// Dijkstra block is also the first of its epoch, so cardano-node's previous parameters
+    /// there are the translated current ones and its current ones the translated future ones.
+    #[test]
+    fn the_fork_translates_every_set_of_parameters_as_cardano_node_did_on_preview() {
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let (last, next) = (
+            oracle_pparams("epoch1524-cur"),
+            oracle_pparams("epoch1524-future"),
+        );
+        assert_eq!(
+            (last.protocol_version_major, next.protocol_version_major),
+            (11, 12)
+        );
+        assert_eq!((&last.dijkstra, &next.dijkstra), (&None, &None));
+
+        for future in [
+            FuturePParams::DefinitePParamsUpdate(next.clone().into()),
+            FuturePParams::PotentialPParamsUpdate(Some(next.clone().into())),
+        ] {
+            let (mut gov, mut epochs) = (make_gov_sub(), make_epoch_sub());
+            epochs.protocol_params = last.clone();
+            epochs.prev_protocol_params = last.clone();
+            crate::state::governance::epoch_boundary_governance_step(
+                EpochNo(1524),
+                &epochs,
+                &make_cert_sub(),
+                &mut gov,
+            );
+            {
+                let g = Arc::make_mut(&mut gov.governance);
+                g.future_pparams = future;
+                g.drep_pulsing_state
+                    .as_mut()
+                    .unwrap()
+                    .ratify_state
+                    .cur_pparams = next.clone();
+            }
+            enter_dijkstra(Some(&genesis), &mut gov, &mut epochs).unwrap();
+
+            let (cur, prev) = (
+                oracle_pparams("epoch1525-cur"),
+                oracle_pparams("epoch1525-prev"),
+            );
+            assert!(cur.dijkstra.is_some() && prev.dijkstra.is_some());
+            assert_eq!(epochs.protocol_params, prev);
+            assert_eq!(epochs.prev_protocol_params, prev);
+            let g = &gov.governance;
+            match &g.future_pparams {
+                FuturePParams::DefinitePParamsUpdate(p)
+                | FuturePParams::PotentialPParamsUpdate(Some(p)) => assert_eq!(**p, cur),
+                other => panic!("{other:?}"),
+            }
+            let pulser = g.drep_pulsing_state.as_ref().unwrap();
+            assert_eq!(pulser.ratify_state.cur_pparams, cur);
+        }
+    }
+
+    #[test]
+    fn without_a_dijkstra_genesis_the_chain_does_not_enter_the_era() {
+        let (mut gov, mut epochs) = (make_gov_sub(), make_epoch_sub());
+        let err = enter_dijkstra(None, &mut gov, &mut epochs).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no Dijkstra genesis is configured"),
+            "{err}"
+        );
+        assert_eq!(epochs.protocol_params.dijkstra, None);
     }
 
     #[test]
@@ -2790,7 +2898,9 @@ mod tests {
             constitution: None,
             plutus_v3_cost_model: None,
         };
-        let ctx = make_ctx(&params, &delegates, Some(&genesis));
+        let dijkstra_genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let mut ctx = make_ctx(&params, &delegates, Some(&genesis));
+        ctx.dijkstra_genesis = Some(&dijkstra_genesis);
         let mut utxo = make_utxo_sub();
         utxo.pending_donations = Lovelace(42);
         let mut certs = make_cert_sub();
@@ -2810,7 +2920,7 @@ mod tests {
             )
             .unwrap();
 
-        // The committee was NOT seeded: the Dijkstra translation is identity.
+        // The committee was NOT seeded: that is the Babbage to Conway step.
         assert!(
             gov.governance.committee_expiration.is_empty(),
             "DijkstraRules must not re-seed the committee from ConwayGenesis"
@@ -3266,6 +3376,7 @@ mod tests {
                 randomness_stabilisation_window: 129_600,
                 tx_index: 0,
                 conway_genesis: None,
+                dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
             };
 
@@ -3681,6 +3792,7 @@ mod tests {
                         randomness_stabilisation_window: 129_600,
                         tx_index: 0,
                         conway_genesis: None,
+                        dijkstra_genesis: None,
                         max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
                     };
                     let mut parent_tx = Transaction {
@@ -5204,6 +5316,7 @@ mod tests {
                 randomness_stabilisation_window: 129_600,
                 tx_index: 0,
                 conway_genesis: None,
+                dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
             };
 
@@ -5502,6 +5615,7 @@ mod tests {
                 randomness_stabilisation_window: 129_600,
                 tx_index: 0,
                 conway_genesis: None,
+                dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
             };
 
@@ -6120,6 +6234,7 @@ mod tests {
                 randomness_stabilisation_window: 129_600,
                 tx_index: 0,
                 conway_genesis: None,
+                dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
             };
 
@@ -6380,6 +6495,7 @@ mod tests {
                 randomness_stabilisation_window: 129_600,
                 tx_index: 0,
                 conway_genesis: None,
+                dijkstra_genesis: None,
                 max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
             };
 
@@ -6952,209 +7068,10 @@ mod tests {
             );
         }
 
-        /// Four new PParams (map keys 34-37):
-        /// - 34 `maxRefScriptSizePerBlock` (Word32, default 1 MiB)
-        /// - 35 `maxRefScriptSizePerTx`    (Word32, default 200 KiB)
-        /// - 36 `refScriptCostStride`      (NonZero Word32, default 25_600)
-        /// - 37 `refScriptCostMultiplier`  (PositiveInterval, default 1.2)
-        ///
-        /// Re-parameterises Conway's hardcoded 1 MiB / 25 KiB / 1.2× tier.
-        /// Issue: #462 Phase 4.
-        #[test]
-        fn new_pparams_34_37_decode_and_apply() {
-            use dugite_primitives::transaction::{ProtocolParamUpdate, Rational};
-            use dugite_serialization::decode::ppu_from_cbor;
-
-            // ----------------------------------------------------------------
-            // Build a CBOR PParams-update map with only keys 34-37 present.
-            //
-            // Wire encoding (Haskell `ppuTag = 34..37` in DijkstraEra):
-            //   key 34: uint (Word32) — maxRefScriptSizePerBlock
-            //   key 35: uint (Word32) — maxRefScriptSizePerTx
-            //   key 36: uint (NonZero Word32) — refScriptCostStride
-            //   key 37: tag(30) array(2) [num, den] — refScriptCostMultiplier
-            //
-            // CBOR hex breakdown:
-            //   a4        — map(4)
-            //   18 22     — uint 34  (0x22)
-            //   1a 00100000 — uint 1_048_576  (1 MiB)
-            //   18 23     — uint 35  (0x23)
-            //   1a 00032000 — uint 204_800    (200 KiB)
-            //   18 24     — uint 36  (0x24)
-            //   19 6400   — uint 25_600
-            //   18 25     — uint 37  (0x25)
-            //   d8 1e     — tag(30)
-            //   82        — array(2)
-            //   06        — uint 6
-            //   05        — uint 5
-            let cbor: Vec<u8> = vec![
-                0xa4, // map(4)
-                0x18, 0x22, // key 34
-                0x1a, 0x00, 0x10, 0x00, 0x00, // 1_048_576
-                0x18, 0x23, // key 35
-                0x1a, 0x00, 0x03, 0x20, 0x00, // 204_800
-                0x18, 0x24, // key 36
-                0x19, 0x64, 0x00, // 25_600
-                0x18, 0x25, // key 37
-                0xd8, 0x1e, // tag(30)
-                0x82, // array(2)
-                0x06, // 6
-                0x05, // 5
-            ];
-
-            // `ppu_from_cbor` now takes an `Era` (issue #1013 — keys 34-37 are
-            // Dijkstra-only; a Conway-era decode of this exact CBOR must
-            // reject). This test is specifically about the Dijkstra additions,
-            // so `Era::Dijkstra` is the only correct choice here.
-            let ppu = ppu_from_cbor(&cbor, dugite_primitives::Era::Dijkstra)
-                .expect("PParamUpdate CBOR with keys 34-37 must decode under Era::Dijkstra");
-
-            // Verify all four fields are decoded correctly.
-            assert_eq!(
-                ppu.max_ref_script_size_per_block,
-                Some(1_048_576),
-                "key 34: maxRefScriptSizePerBlock"
-            );
-            assert_eq!(
-                ppu.max_ref_script_size_per_tx,
-                Some(204_800),
-                "key 35: maxRefScriptSizePerTx"
-            );
-            assert_eq!(
-                ppu.ref_script_cost_stride,
-                Some(25_600),
-                "key 36: refScriptCostStride"
-            );
-            assert_eq!(
-                ppu.ref_script_cost_multiplier,
-                Some(Rational {
-                    numerator: 6,
-                    denominator: 5
-                }),
-                "key 37: refScriptCostMultiplier (6/5 = 1.2)"
-            );
-
-            // ----------------------------------------------------------------
-            // Apply the PPU to a LedgerState and verify it propagates.
-            use crate::state::LedgerState;
-            use dugite_primitives::protocol_params::ProtocolParameters;
-            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-
-            // Before: all Dijkstra fields are None.
-            assert!(state
-                .epochs
-                .protocol_params
-                .max_ref_script_size_per_block
-                .is_none());
-            assert!(state
-                .epochs
-                .protocol_params
-                .max_ref_script_size_per_tx
-                .is_none());
-            assert!(state
-                .epochs
-                .protocol_params
-                .ref_script_cost_stride
-                .is_none());
-            assert!(state
-                .epochs
-                .protocol_params
-                .ref_script_cost_multiplier
-                .is_none());
-
-            state
-                .apply_protocol_param_update(&ppu)
-                .expect("applying Dijkstra PParams must succeed");
-
-            // After: all four fields are populated with the decoded values.
-            assert_eq!(
-                state.epochs.protocol_params.max_ref_script_size_per_block,
-                Some(1_048_576)
-            );
-            assert_eq!(
-                state.epochs.protocol_params.max_ref_script_size_per_tx,
-                Some(204_800)
-            );
-            assert_eq!(
-                state.epochs.protocol_params.ref_script_cost_stride,
-                Some(25_600)
-            );
-            assert_eq!(
-                state.epochs.protocol_params.ref_script_cost_multiplier,
-                Some(Rational {
-                    numerator: 6,
-                    denominator: 5
-                })
-            );
-
-            // ----------------------------------------------------------------
-            // Verify that an empty PPU (no Dijkstra keys) leaves them None.
-            let mut state2 = LedgerState::new(ProtocolParameters::mainnet_defaults());
-            let empty = ProtocolParamUpdate::default();
-            state2
-                .apply_protocol_param_update(&empty)
-                .expect("empty PPU must succeed");
-            assert!(state2
-                .epochs
-                .protocol_params
-                .max_ref_script_size_per_block
-                .is_none());
-        }
-
         // PParams key 0 (`minFeeA` → `txFeePerByte`) Dijkstra `CoinPerByte`
         // type change — Phase 4.3 implemented; the round-trip test lives in
         // the parent `tests` module (`min_fee_a_coin_per_byte_encoding`)
         // because it needs `dugite_serialization` symbols that aren't
         // re-imported into this stripped-down placeholder submodule.
-
-        /// `dijkstra-genesis.json` carries `UpgradeDijkstraPParams` (the
-        /// four new PParams above). Node-config loader + `--dijkstra-genesis`
-        /// CLI flag needed.
-        ///
-        /// Issue: #462 Phase 6.
-        ///
-        /// Parser-only milestone: confirms the upstream JSON shape round-trips
-        /// through `dugite_primitives::genesis::DijkstraGenesis` with the
-        /// expected default values. Actual PParams 34-37 seeding lives in
-        /// Phase 4 and is tracked separately under
-        /// `new_pparams_34_37_decode_and_apply` above.
-        #[test]
-        fn dijkstra_genesis_parse_and_seed() {
-            use dugite_primitives::genesis::DijkstraGenesis;
-
-            // Upstream-defaults JSON (mirrors
-            // `cardano-api/.../Genesis/Internal.hs::dijkstraGenesisDefaults`).
-            const JSON: &str = r#"{
-                "maxRefScriptSizePerBlock": 1048576,
-                "maxRefScriptSizePerTx": 204800,
-                "refScriptCostStride": 25600,
-                "refScriptCostMultiplier": 1.2
-            }"#;
-
-            let genesis =
-                DijkstraGenesis::from_json_str(JSON).expect("upstream defaults must parse");
-
-            // Non-empty / non-zero across the board — defends against any
-            // future default drift that silently zeroes a field.
-            assert!(genesis.max_ref_script_size_per_block > 0);
-            assert!(genesis.max_ref_script_size_per_tx > 0);
-            assert!(genesis.ref_script_cost_stride > 0);
-            assert!(genesis.ref_script_cost_multiplier.numerator() > 0);
-            assert!(genesis.ref_script_cost_multiplier.denominator() > 0);
-
-            // Byte-exact pinning of the four upstream-default values so any
-            // drift in the parser / default constructor surfaces here.
-            assert_eq!(genesis.max_ref_script_size_per_block, 1024 * 1024);
-            assert_eq!(genesis.max_ref_script_size_per_tx, 200 * 1024);
-            assert_eq!(genesis.ref_script_cost_stride, 25_600);
-            assert_eq!(genesis.ref_script_cost_multiplier.numerator(), 6);
-            assert_eq!(genesis.ref_script_cost_multiplier.denominator(), 5);
-            assert_eq!(genesis, DijkstraGenesis::defaults());
-
-            // PParams 34-37 seeding into runtime ProtocolParameters is the
-            // Phase 4 task tracked by `new_pparams_34_37_decode_and_apply`
-            // above; this test asserts only that the parser surface is in
-            // place and the upstream wire shape decodes cleanly.
-        }
     }
 }
