@@ -5,12 +5,24 @@ use crate::haskell_snapshot::cbor_utils::skip_cbor_value;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 
-/// The newest supported era, by the tag of a stored block (`[tag, block]`): Conway.
+/// The highest major protocol version this node supports: what it writes in the headers it
+/// forges, answers to `GetMaxMajorProtocolVersion`, and refuses every block above.
+///
+/// THE switch for Dijkstra. cardano-node 12.0.1 has 12 here. dugite keeps 11 until it can follow
+/// a Dijkstra chain; setting this to 12 is all it takes to open it.
+pub const HIGHEST_PROTOCOL_VERSION: u64 = 11;
+
+/// The newest supported era, by the tag of a stored block (`[tag, block]`): the one that
+/// [`HIGHEST_PROTOCOL_VERSION`] belongs to.
 ///
 /// The tag alone decides, not the protocol version in the header: that is the version the
 /// producer is ready for, and a header may name any. Preview's last Conway blocks name 12, and
 /// only mainnet limits it (`HeaderProtVerTooHigh` of cardano-ledger's Conway BBODY rule).
-pub const NEWEST_ERA_TAG: u64 = 7;
+pub const NEWEST_ERA_TAG: u64 = match HIGHEST_PROTOCOL_VERSION {
+    9..=11 => 7,
+    12 => 8,
+    _ => panic!("the era of this protocol version is not written down here"),
+};
 
 /// The newest era whose header is known to begin as those since Babbage do: `[[block number,
 /// slot, previous hash, .., [major, _], ..], signature]`, the version in the tenth place. Of a
@@ -125,6 +137,13 @@ mod tests {
         assert_eq!(block[at..at + 3], [0x82, was, minor], "control");
         block[at + 1] = major;
         block
+    }
+
+    #[test]
+    fn the_newest_era_is_that_of_the_highest_protocol_version() {
+        let index = u16::try_from(NEWEST_ERA_TAG - 1).unwrap();
+        let era = Era::from_protocol_major(HIGHEST_PROTOCOL_VERSION);
+        assert_eq!(Era::from_era_index(index), Some(era));
     }
 
     #[test]

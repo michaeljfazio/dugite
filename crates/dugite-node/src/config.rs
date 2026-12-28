@@ -900,12 +900,7 @@ pub fn node_role() -> NodeRole {
     NODE_ROLE.get().copied().unwrap_or(NodeRole::Relay)
 }
 
-/// The highest major protocol version this node supports: what it writes in the headers
-/// it forges, answers to `GetMaxMajorProtocolVersion`, and refuses every block above.
-///
-/// THE switch for Dijkstra. cardano-node 12.0.1 has 12 here. dugite keeps 11 until it
-/// can follow a Dijkstra chain; setting this to 12 is all it takes to open it.
-pub const HIGHEST_PROTOCOL_VERSION: u64 = 11;
+pub use dugite_serialization::supported::HIGHEST_PROTOCOL_VERSION;
 
 impl NodeConfig {
     /// The configuration read the way `run_node` reads it: the node's role is recorded from
