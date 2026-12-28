@@ -7,7 +7,7 @@ use std::process::Command;
 
 use dugite_node::config::NodeConfig;
 
-const GENESES: &str = r#""ByronGenesisFile":"b","ByronGenesisHash":"0","ShelleyGenesisFile":"s","ShelleyGenesisHash":"0","AlonzoGenesisFile":"a","AlonzoGenesisHash":"0","ConwayGenesisFile":"c","ConwayGenesisHash":"0""#;
+const GENESES: &str = r#""ByronGenesisFile":"b","ByronGenesisHash":"0","ShelleyGenesisFile":"s","ShelleyGenesisHash":"0","AlonzoGenesisFile":"a","AlonzoGenesisHash":"0","ConwayGenesisFile":"c","ConwayGenesisHash":"0","DijkstraGenesisFile":"d","DijkstraGenesisHash":"0""#;
 
 /// Runs dugite-config: whether it succeeded, and its two outputs together.
 fn run(args: &[&str], file: &Path) -> (bool, String) {
@@ -137,7 +137,11 @@ fn validate_refuses_what_the_node_refuses() {
         format!(
             r#"{protocol},"Consensus":{{"ConsensusMode":"PraosMode","LowLevelGenesisOptions":{{}}}}"#
         ),
-        format!(r#"{protocol},"Testing":{{"ExperimentalHardForksEnabled":true}}"#),
+        protocol.replace(
+            r#","DijkstraGenesisFile":"d","DijkstraGenesisHash":"0""#,
+            "",
+        ),
+        format!(r#"{protocol},"Leios":{{"AnnouncementAgeLimits":{{"Send":2,"Receive":1}}}}"#),
         // Peer targets out of order, which the node refuses after reading.
         format!(
             r#"{protocol},"Network":{{"DeadlineTargetNumberOfActivePeers":9,"DeadlineTargetNumberOfEstablishedPeers":8}}"#
@@ -175,7 +179,7 @@ fn validate_checks_the_genesis_files_that_are_there() {
         "{out}"
     );
 
-    for era in ["byron", "shelley", "alonzo", "conway"] {
+    for era in ["byron", "shelley", "alonzo", "conway", "dijkstra"] {
         let name = format!("{era}-genesis.json");
         fs::copy(shipped(&format!("preview/{name}")), dir.path().join(name)).unwrap();
     }
@@ -266,13 +270,12 @@ fn validate_refuses_the_limits_the_node_refuses() {
     );
 }
 
-/// The node reads a Dijkstra genesis only with the experimental flag on.
+/// The Dijkstra genesis is one of the files the node needs.
 #[test]
-fn validate_passes_over_a_dijkstra_genesis_the_node_does_not_read() {
+fn validate_names_a_dijkstra_genesis_that_is_not_there() {
     let flat = fs::read_to_string(shipped("mainnet/config-csj.json")).unwrap();
     let mut flat: serde_json::Value = serde_json::from_str(&flat).unwrap();
-    flat["DijkstraGenesisFile"] = "absent.json".into();
-    for era in ["Byron", "Shelley", "Alonzo", "Conway"] {
+    for era in ["Byron", "Shelley", "Alonzo", "Conway", "Dijkstra"] {
         let key = format!("{era}GenesisFile");
         let genesis = shipped("mainnet").join(flat[&key].as_str().unwrap());
         flat[&key] = genesis.canonicalize().unwrap().to_str().unwrap().into();
@@ -281,10 +284,33 @@ fn validate_passes_over_a_dijkstra_genesis_the_node_does_not_read() {
     let (ok, out) = run(&["validate"], &path);
     assert!(ok && !out.contains("not found"), "{out}");
 
-    flat["ExperimentalHardForksEnabled"] = true.into();
+    flat["DijkstraGenesisFile"] = "absent.json".into();
     fs::write(&path, flat.to_string()).unwrap();
     let (_, out) = run(&["validate"], &path);
     assert!(out.contains("'absent.json' not found"), "{out}");
+}
+
+/// A file of an older format keeps its Dijkstra genesis under `Testing`, both keys of it:
+/// the node drops what is there once `Protocol` states either.
+#[test]
+fn set_edits_a_dijkstra_genesis_where_an_older_format_has_it() {
+    let geneses = GENESES.replace(
+        r#","DijkstraGenesisFile":"d","DijkstraGenesisHash":"0""#,
+        "",
+    );
+    for testing in [
+        r#""DijkstraGenesisFile":"d","DijkstraGenesisHash":"0""#,
+        r#""DijkstraGenesisHash":"0""#,
+    ] {
+        let (_dir, path) = file(&format!(
+            r#"{{"Version":2,"Configuration":{{"Protocol":{{{geneses}}},"Testing":{{{testing}}}}}}}"#
+        ));
+        let (ok, out) = run(&["set", "DijkstraGenesisFile", "new.json"], &path);
+        assert!(ok, "{testing}: {out}");
+        let node = NodeConfig::load(&path).unwrap_or_else(|e| panic!("{testing}: {e:#}"));
+        assert_eq!(node.dijkstra_genesis_file.as_deref(), Some("new.json"));
+        assert_eq!(node.dijkstra_genesis_hash.as_deref(), Some("0"));
+    }
 }
 
 #[test]

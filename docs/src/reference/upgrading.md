@@ -20,7 +20,7 @@ upgrade costs you:
 | UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **55**, defined at
+The current value is **56**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
 
 The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
@@ -84,14 +84,14 @@ releases.
 | **v2.1.0 – v2.2.x, to v2.3.0 – v2.4.5** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.3.0 – v2.4.4, to v2.4.5 or older** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
 | **v2.1.0 or later, to v2.5.0 – v2.8.0** | `SNAPSHOT_VERSION` is 32 in v2.5.x, 37 in v2.6.0 to v2.7.1 and 38 in v2.8.0. If the number changes, the snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
-| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 55 (v2.8.0 has 38; every version from 41 to 55 changes the snapshot layout or the meaning of a stored field; 48 stores the active slot coefficient as the exact genesis ratio, issue #1659, 49 stores the SPO voting stake with proposal deposits, issue #1762, 50 stores the DRep registrations frozen at the epoch boundary, issue #1761, 51 stores a pool metadata hash as registered, issue #1168, 52 stores how many blocks came after the voting deadline of the epoch, issue #2119, 53 stores the hard forks before a `mithril-import` as well, issue #2142, 54 stores the pool owners that the stake snapshots of a `mithril-import` hold, issue #2221, and 55 restores the pools' VRF keys in use after a rollback, issue #2270), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 4 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference; and every file of the store has a checksum that is compared at each start). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
+| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 56 (v2.8.0 has 38; every version from 41 to 56 changes the snapshot layout or the meaning of a stored field; 48 stores the active slot coefficient as the exact genesis ratio, issue #1659, 49 stores the SPO voting stake with proposal deposits, issue #1762, 50 stores the DRep registrations frozen at the epoch boundary, issue #1761, 51 stores a pool metadata hash as registered, issue #1168, 52 stores how many blocks came after the voting deadline of the epoch, issue #2119, 53 stores the hard forks before a `mithril-import` as well, issue #2142, 54 stores the pool owners that the stake snapshots of a `mithril-import` hold, issue #2221, 55 restores the pools' VRF keys in use after a rollback, issue #2270, and 56 stores the protocol parameters of the Dijkstra era), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 4 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference; and every file of the store has a checksum that is compared at each start). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
 ### Release after v2.8.0
 
 **Full replay; a re-import is not needed, but on mainnet it should be the faster way.** Native reference scripts now keep their original
 bytes in the UTxO store and the ledger snapshot (issue #1275), and the threshold
 of a native `n of k` script is stored as a signed 64-bit integer (issue #1163,
-`SNAPSHOT_VERSION` 45, UTxO store schema 3; the release's snapshot is version 55, and a snapshot of any older version is quarantined and replayed). Older stores lack the bytes and
+`SNAPSHOT_VERSION` 45, UTxO store schema 3; the release's snapshot is version 56, and a snapshot of any older version is quarantined and replayed). Older stores lack the bytes and
 cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
@@ -150,7 +150,8 @@ like those here.
 3. *Block producer and its relays:* no `InitiatorOnly` on the producer; behind NAT, check
    the address and port that the relay lists. **Do this before you upgrade the relays.**
 4. *Relay behind NAT, a proxy or a load balancer:* set the two limits per address to `0`.
-5. *Node configuration:* the hard fork lines (preview and networks of your own), then
+5. *Node configuration:* the Dijkstra genesis (every network), the hard fork lines (preview
+   and networks of your own), then
    `dugite-config validate`.
 6. *Topology file:* the check with `jq`, and `trustable` in Praos mode.
 7. *Service file:* take out the options that are refused, and give the node 300 seconds to
@@ -160,6 +161,21 @@ like those here.
 9. Upgrade one node at a time, with the [procedure](#upgrade-procedure) below.
 
 What this release cannot do yet is under [Known limits](#known-limits-of-this-release).
+
+**Every network: the node configuration must name a Dijkstra genesis.** cardano-node asks for
+it since 12.0, and a configuration written for an older version has none. The node does not
+start without it: `the configuration does not give DijkstraGenesisFile`. Take the
+configuration of this release for your network, or copy `dijkstra-genesis.json` from
+`config/<network>/` next to yours and add
+
+```json
+"DijkstraGenesisFile": "dijkstra-genesis.json",
+"DijkstraGenesisHash": "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3"
+```
+
+at the top level, or under `Configuration.Protocol` in the enveloped form. The file is the
+same for mainnet, preprod and preview. It is read whatever `ExperimentalHardForksEnabled`
+says; that setting decides nothing any more. The Helm chart of this release has the file.
 
 **Preview, sanchonet and networks of your own: check the node configuration before you
 upgrade.** The chain now starts in the era that the configuration gives, as with
@@ -215,7 +231,7 @@ files, which v2.8.0 took:
   `SoftLimit` must not be above `HardLimit`. The defaults count: `HardLimit` alone must be
   at least 384.
 - **A genesis file that is not named.** `ByronGenesisFile`, `ShelleyGenesisFile`,
-  `AlonzoGenesisFile` and `ConwayGenesisFile` must all be there. The error is `the
+  `AlonzoGenesisFile`, `ConwayGenesisFile` and `DijkstraGenesisFile` must all be there. The error is `the
   configuration does not give ...`. Take the lines from the file of this release for your
   network.
 - **Only one or two of `MempoolTimeoutSoft`, `MempoolTimeoutHard` and

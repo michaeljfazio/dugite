@@ -1606,7 +1606,8 @@ mod tests {
     fn the_node_reads_every_parameter_where_the_editor_writes_it() {
         let geneses = r#"{"ByronGenesisFile": "b", "ByronGenesisHash": "0",
             "ShelleyGenesisFile": "s", "ShelleyGenesisHash": "0", "AlonzoGenesisFile": "a",
-            "AlonzoGenesisHash": "0", "ConwayGenesisFile": "c", "ConwayGenesisHash": "0"}"#;
+            "AlonzoGenesisHash": "0", "ConwayGenesisFile": "c", "ConwayGenesisHash": "0",
+            "DijkstraGenesisFile": "d", "DijkstraGenesisHash": "0"}"#;
         let bases = [
             fs::read_to_string(shipped("mainnet/config.json")).unwrap(),
             format!(r#"{{"Version": 2, "Configuration": {{"Protocol": {geneses}}}}}"#),
@@ -1680,8 +1681,8 @@ mod tests {
             let f = write_temp(text);
             format!("{:#}", load_config(f.path()).unwrap_err())
         };
-        let e = refused(r#"{"Version": 3, "Configuration": {}}"#);
-        assert!(e.contains("unsupported configuration version 3"), "{e}");
+        let e = refused(r#"{"Version": 6, "Configuration": {}}"#);
+        assert!(e.contains("unsupported configuration version 6"), "{e}");
         let e = refused(
             r#"{"Version": 2, "PeerSharing": true, "Configuration": {"Network": {"PeerSharing": false}}}"#,
         );

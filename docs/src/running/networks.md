@@ -16,12 +16,12 @@ Preview entered the Dijkstra era on 28 December 2026, and this version of dugite
 
 The repository ships complete, self-contained config and topology files for all
 three networks under `config/<network>/`, alongside the genesis files they
-reference. They are the files cardano-node 11.2.4 ships (the `cardano-config`
-envelope format, the topology and the peer snapshot), byte for byte, except for
-the differences listed in `config/README.md`:
+reference. They are the files cardano-node 12.0.1 ships (the `cardano-config`
+envelope format; the topology and the peer snapshot are still those of 11.2.4), byte for
+byte, except for the differences listed in `config/README.md`:
 
 ```
-config/mainnet/{config,topology,peer-snapshot,byron-genesis,shelley-genesis,alonzo-genesis,conway-genesis}.json
+config/mainnet/{config,topology,peer-snapshot,byron-genesis,shelley-genesis,alonzo-genesis,conway-genesis,dijkstra-genesis}.json
 config/preview/{...}
 config/preprod/{...}
 ```
@@ -41,8 +41,8 @@ dugite-node run \
 ```
 
 The sections below show minimal hand-written equivalents if you would rather
-build your own. Every config must name the four era genesis files (Byron,
-Shelley, Alonzo, Conway): a config that does not is refused at startup, as
+build your own. Every config must name the five era genesis files (Byron,
+Shelley, Alonzo, Conway, Dijkstra): a config that does not is refused at startup, as
 cardano-node refuses it. The network magic is not set in the config. It comes
 from the Shelley genesis (`networkMagic`). Copy the genesis files from
 `config/<network>/`, or from the Cardano Operations Book (see below), next to
@@ -58,7 +58,8 @@ Create a `config-mainnet.json`:
   "ByronGenesisFile": "byron-genesis.json",
   "ShelleyGenesisFile": "shelley-genesis.json",
   "AlonzoGenesisFile": "alonzo-genesis.json",
-  "ConwayGenesisFile": "conway-genesis.json"
+  "ConwayGenesisFile": "conway-genesis.json",
+  "DijkstraGenesisFile": "dijkstra-genesis.json"
 }
 ```
 
@@ -105,11 +106,7 @@ dugite-node run \
 > This version of dugite cannot follow it, with any setting: a node syncs up to that
 > point and no further, and a Mithril import of preview is refused. Use preprod.
 
-Create a `config-preview.json`. The shipped `config/preview/config.json` is
-cardano-node 11.2.4's, which leaves `ExperimentalHardForksEnabled` off: the node
-signals `ProtVer 11 0` and accepts on-chain protocol versions up to 11. Setting
-`ExperimentalHardForksEnabled: true` makes it signal `ProtVer 12 0` and accept
-versions up to 12:
+Create a `config-preview.json`:
 
 ```json
 {
@@ -117,7 +114,7 @@ versions up to 12:
   "ShelleyGenesisFile": "shelley-genesis.json",
   "AlonzoGenesisFile": "alonzo-genesis.json",
   "ConwayGenesisFile": "conway-genesis.json",
-  "ExperimentalHardForksEnabled": true,
+  "DijkstraGenesisFile": "dijkstra-genesis.json",
   "TestShelleyHardForkAtEpoch": 0,
   "TestAllegraHardForkAtEpoch": 0,
   "TestMaryHardForkAtEpoch": 0,
@@ -167,7 +164,8 @@ Create a `config-preprod.json`:
   "ByronGenesisFile": "byron-genesis.json",
   "ShelleyGenesisFile": "shelley-genesis.json",
   "AlonzoGenesisFile": "alonzo-genesis.json",
-  "ConwayGenesisFile": "conway-genesis.json"
+  "ConwayGenesisFile": "conway-genesis.json",
+  "DijkstraGenesisFile": "dijkstra-genesis.json"
 }
 ```
 

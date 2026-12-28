@@ -16,7 +16,8 @@ fn flat_config_without_targets(dir: &Path) -> std::path::PathBuf {
     std::fs::write(
         &path,
         r#"{"ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
-            "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json"}"#,
+            "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json",
+            "DijkstraGenesisFile": "d.json"}"#,
     )
     .unwrap();
     path

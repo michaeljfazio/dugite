@@ -158,6 +158,16 @@ fn first_alonzo_block() -> Vec<u8> {
         .unwrap()
 }
 
+/// The configuration dugite shipped for preview before, as an operator has it who added
+/// the Dijkstra genesis and nothing else.
+fn old_preview_config() -> NodeConfig {
+    let old = "crates/dugite-node/tests/fixtures/flat-config/preview.config.json";
+    let text = std::fs::read_to_string(repo().join(old)).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    doc["DijkstraGenesisFile"] = "dijkstra-genesis.json".into();
+    NodeConfig::from_document(doc).unwrap()
+}
+
 const LINES: &str = "\"TestShelleyHardForkAtEpoch\": 0, \"TestAllegraHardForkAtEpoch\": 0, \
                      \"TestMaryHardForkAtEpoch\": 0, \"TestAlonzoHardForkAtEpoch\": 0";
 
@@ -166,9 +176,7 @@ const LINES: &str = "\"TestShelleyHardForkAtEpoch\": 0, \"TestAllegraHardForkAtE
 #[test]
 fn a_preview_configuration_without_the_lines_is_refused_with_them_named() {
     let shipped = NodeConfig::load(&repo().join("config/preview/config.json")).unwrap();
-    // The configuration dugite shipped for preview before.
-    let old = "crates/dugite-node/tests/fixtures/flat-config/preview.config.json";
-    let old = NodeConfig::load(&repo().join(old)).unwrap();
+    let old = old_preview_config();
     assert!(old.hard_fork_triggers().is_empty(), "control: no lines");
     let db = tempfile::tempdir().unwrap();
     check_stored_chain(db.path(), CHUNK_SIZE, &old, None, 0).expect("a new database");
@@ -336,12 +344,11 @@ async fn a_chain_in_the_volatile_database_only_is_compared_too() {
 async fn an_empty_database_of_a_public_network_is_refused_too() {
     let dir = tempfile::tempdir().unwrap();
     let preview = repo().join("config/preview");
-    for era in ["byron", "shelley", "alonzo", "conway"] {
+    for era in ["byron", "shelley", "alonzo", "conway", "dijkstra"] {
         let name = format!("{era}-genesis.json");
         std::fs::copy(preview.join(&name), dir.path().join(&name)).unwrap();
     }
-    let old = repo().join("crates/dugite-node/tests/fixtures/flat-config/preview.config.json");
-    let old = NodeConfig::load(&old).unwrap();
+    let old = old_preview_config();
     let error = match try_build_node_as_configured(dir.path(), Default::default(), old, None) {
         Ok(_) => panic!("the node started"),
         Err(e) => format!("{e:#}"),

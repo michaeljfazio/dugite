@@ -3,6 +3,8 @@
   "ByronGenesisFile": "../preview/byron-genesis.json",
   "ByronGenesisHash": "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
   "ConwayGenesisFile": "../preview/conway-genesis.json",
+  "DijkstraGenesisFile": "../preview/dijkstra-genesis.json",
+  "DijkstraGenesisHash": "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
   "DiffusionMode": "InitiatorAndResponder",
   "MinSeverity": "Info",
   "Network": "Testnet",

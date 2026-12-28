@@ -7,6 +7,8 @@
   "AlonzoGenesisHash": "@@ALONZO_HASH@@",
   "ConwayGenesisFile": "@@GENESIS_DIR@@/conway-genesis.json",
   "ConwayGenesisHash": "@@CONWAY_HASH@@",
+  "DijkstraGenesisFile": "@@GENESIS_DIR@@/dijkstra-genesis.json",
+  "DijkstraGenesisHash": "@@DIJKSTRA_HASH@@",
   "Network": "Testnet",
   "NetworkMagic": 42,
   "TestShelleyHardForkAtEpoch": 0,

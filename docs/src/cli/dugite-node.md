@@ -45,7 +45,7 @@ dugite-node run [OPTIONS]
 | `--consensus-mode` | | Consensus mode override: `praos` or `genesis` (Ouroboros Genesis with GSM). When omitted, read from the config file's `ConsensusMode` field (default `PraosMode`) |
 | `--validate-all-blocks` | `false` | No effect; accepted so existing command lines keep working, and will be removed. Every fetched block, and every VolatileDB block the startup replay re-applies, is validated in full |
 | `--skip-eagerly-validated-header-crypto` | `false` | No effect; accepted so existing command lines keep working, and will be removed |
-| `--dijkstra-genesis` | | Path to the Dijkstra-era genesis JSON file, overriding the config file's `DijkstraGenesisFile`. Read only when `ExperimentalHardForksEnabled` is `true`; a file that then fails to load stops the node (parsed but not yet applied to runtime protocol parameters) |
+| `--dijkstra-genesis` | | Path to the Dijkstra-era genesis JSON file, overriding the config file's `DijkstraGenesisFile`, which has to be there all the same. A file that does not load stops the node |
 | `--shelley-kes-key` | | Path to the KES signing key (enables block production) |
 | `--shelley-vrf-key` | | Path to the VRF signing key (enables block production) |
 | `--shelley-operational-certificate` | | Path to the operational certificate (enables block production) |
@@ -123,16 +123,17 @@ The `--config` file follows the same JSON format as cardano-node. Key fields:
   "ByronGenesisFile": "byron-genesis.json",
   "ShelleyGenesisFile": "shelley-genesis.json",
   "AlonzoGenesisFile": "alonzo-genesis.json",
-  "ConwayGenesisFile": "conway-genesis.json"
+  "ConwayGenesisFile": "conway-genesis.json",
+  "DijkstraGenesisFile": "dijkstra-genesis.json"
 }
 ```
 
 Genesis file paths are resolved relative to the directory containing the config file.
-The four genesis files are required: a configuration that does not name them,
+The five genesis files are required: a configuration that does not name them,
 or a `--config` path that does not exist, stops the node at startup. The
-cardano-node 11.2 `cardano-config` enveloped form (`{ "Version": 2,
+`cardano-config` enveloped form of cardano-node (`{ "Version": 5,
 "Configuration": { "Protocol": {…}, … } }`) is read as well; see
-[Configuration](../running/configuration.md#cardano-node-112-enveloped-configs).
+[Configuration](../running/configuration.md#enveloped-configs).
 
 ### Metrics
 

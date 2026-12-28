@@ -1,7 +1,7 @@
 {{/*
   Network-specific node configuration.
 
-  The base is cardano-node 11.2.4's own configuration for the network, shipped byte for byte
+  The base is cardano-node 12.0.1's own configuration for the network, shipped byte for byte
   as files/<network>-config.json (a copy of config/<network>/config.json; the
   `shipped_network_files` test holds the two together and `helm_config_render` renders this
   template against it). Genesis files and the checkpoints file are bundled in the container
@@ -9,7 +9,7 @@
   absolute ones. Nothing else changes unless a value below is set:
 
     network.diffusionMode, network.peerSharing, network.target*  -> Configuration.Network
-    experimentalHardForksEnabled: true                            -> refused (see below)
+    experimentalHardForksEnabled: true                            -> Configuration.Testing
     logging.minSeverity / logging.rustLog, peerGovernor.*, rpc.*  -> dugite-only keys read
     from inside Configuration (config_envelope.rs DUGITE_EXTENSION_KEYS)
     metrics.port                                                  -> Configuration.MetricsPort
@@ -20,7 +20,7 @@
 {{- $cfg := (.Files.Get (printf "files/%s-config.json" $name)) | fromJson -}}
 {{- $c := $cfg.Configuration -}}
 {{- $dir := printf "/opt/dugite/config/%s" $name -}}
-{{- range $key := list "ByronGenesisFile" "ShelleyGenesisFile" "AlonzoGenesisFile" "ConwayGenesisFile" "CheckpointsFile" -}}
+{{- range $key := list "ByronGenesisFile" "ShelleyGenesisFile" "AlonzoGenesisFile" "ConwayGenesisFile" "DijkstraGenesisFile" "CheckpointsFile" -}}
 {{- if hasKey $c.Protocol $key -}}
 {{- $_ := set $c.Protocol $key (printf "%s/%s" $dir (get $c.Protocol $key)) -}}
 {{- end -}}
@@ -42,7 +42,7 @@
 {{- end -}}
 {{- if not $net -}}{{- $_ := unset $c "Network" -}}{{- end -}}
 {{- if .Values.experimentalHardForksEnabled -}}
-{{- fail "experimentalHardForksEnabled: true cannot be rendered: cardano-node and dugite both refuse a config with Testing.ExperimentalHardForksEnabled true and no Dijkstra genesis (cardano-config Testing.hs finalizeTesting), and this image ships none. Leave it false." -}}
+{{- $_ := set $c "Testing" (merge (dict "ExperimentalHardForksEnabled" true) ($c.Testing | default dict)) -}}
 {{- end -}}
 {{- with .Values.logging.minSeverity -}}{{- $_ := set $c "MinSeverity" . -}}{{- end -}}
 {{- with .Values.logging.rustLog -}}{{- $_ := set $c "LogDirective" . -}}{{- end -}}

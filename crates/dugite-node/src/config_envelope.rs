@@ -1,31 +1,30 @@
-//! The `cardano-config` versioned envelope (cardano-node 11.2.x).
+//! The `cardano-config` versioned envelope (cardano-node 12.0.x).
 //!
-//! cardano-node 11.2 reads its configuration through the `cardano-config`
+//! cardano-node reads its configuration through the `cardano-config`
 //! library, whose published network configs are an **envelope**:
 //!
 //! ```json
-//! { "$schema": "…", "Version": 2, "MinNodeVersion": "11.2.0",
+//! { "$schema": "…", "Version": 5, "MinNodeVersion": "12.0.0",
 //!   "Configuration": { "Consensus": {…}, "Protocol": {…}, "Storage": {…}, … } }
 //! ```
 //!
-//! cardano-node 11.2.3 still reads the flat, pre-`cardano-config` form too. It
+//! cardano-node 12.0.1 still reads the flat, pre-`cardano-config` form too. It
 //! picks the dialect from the file itself: a top-level object with a
 //! `Configuration` key is an envelope, read by `cardano-config` alone; anything
 //! else is the legacy flat form, read by the node's own POM parser
-//! (cardano-node 11.2.3 `cardano-node/src/Cardano/Node/Configuration/
-//! CardanoConfigResolve.hs` L143-147 `classifyConfigurationFile`, L113-122
+//! (cardano-node 12.0.1 `cardano-node/src/Cardano/Node/Configuration/
+//! CardanoConfigResolve.hs` L145-149 `classifyConfigurationFile`, L113-122
 //! `buildNodeConfiguration`). [`is_envelope`] is that classifier.
 //!
 //! This module turns an envelope into the flat document
-//! [`crate::config::NodeConfig`] deserialises, following `cardano-config`
-//! 2.2.3.0, the version cardano-node 11.2.3 builds against
-//! (`cardano-node.cabal` L130 `cardano-config ^>= 2.2.3`; source at
-//! IntersectMBO/cardano-config 6ab54503e3ca). Every refusal here is one
-//! `cardano-config` makes while parsing the file; see each function.
+//! [`crate::config::NodeConfig`] deserialises, following the `cardano-config`
+//! cardano-node 12.0.1 is built with. Files of format 1 to 4 are read as it reads
+//! them, by migrating them in memory. Every refusal here is one `cardano-config`
+//! makes while parsing the file; see each function.
 //!
 //! What it does NOT do:
-//! - It reads no genesis file. `cardano-config` reads and hash-checks the four
-//!   era geneses while parsing (`File.hs` L326-343); dugite does the same in
+//! - It reads no genesis file. `cardano-config` reads and hash-checks the
+//!   era geneses while parsing (`File.hs` L340-354); dugite does the same in
 //!   `NodeConfig::validate` (existence + hash) and `Node::new` (decode), both of
 //!   which run before the node starts.
 //! - Of the `HermodTracing` section it reads the root namespace of `TraceOptions`
@@ -40,14 +39,15 @@
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
-/// The newest configuration format version `cardano-config` 2.2.3.0 reads.
+/// The newest configuration format version the `cardano-config` of cardano-node
+/// 12.0.1 reads.
 ///
-/// `cardano-config` `Schema.hs` L372-373 `currentFormatVersion = 2`; it reads
-/// every version up to and including it (L368-371) by migrating older ones.
-pub const CURRENT_FORMAT_VERSION: i64 = 2;
+/// `cardano-config` `Schema.hs` L360-361 `currentFormatVersion = 5`; it reads
+/// every version up to and including it (L356-359) by migrating older ones.
+pub const CURRENT_FORMAT_VERSION: i64 = 5;
 
 /// The keys of the envelope itself, not of the configuration body.
-/// `cardano-config` `Migrate.hs` L486-487 `envelopeAnnotations`.
+/// `cardano-config` `Migrate.hs` L625-626 `envelopeAnnotations`.
 const ENVELOPE_ANNOTATIONS: &[&str] = &["$schema", "Version", "MinNodeVersion", "Configuration"];
 
 /// Each component section and the property names it owns. `cardano-config`
@@ -57,7 +57,10 @@ const ENVELOPE_ANNOTATIONS: &[&str] = &["$schema", "Version", "MinNodeVersion", 
 /// move a flat key into the section that owns it.
 const SECTIONS: &[(&str, &[&str])] = &[
     ("Storage", &["DatabasePath", "LedgerDB"]),
-    ("Consensus", &["ConsensusMode", "LowLevelGenesisOptions"]),
+    (
+        "Consensus",
+        &["ConsensusMode", "LowLevelGenesisOptions", "PreparedForging"],
+    ),
     (
         "Protocol",
         &[
@@ -69,6 +72,8 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "CheckpointsFileHash",
             "ConwayGenesisFile",
             "ConwayGenesisHash",
+            "DijkstraGenesisFile",
+            "DijkstraGenesisHash",
             "RequiresNetworkMagic",
             "ShelleyGenesisFile",
             "ShelleyGenesisHash",
@@ -105,7 +110,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "SyncTargetNumberOfRootPeers",
             "TimeWaitTimeout",
             "TxSubmissionInitDelay",
-            "TxSubmissionLogicVersion",
+            "TxSubmissionLogic",
         ],
     ),
     (
@@ -130,11 +135,11 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "MempoolTimeoutSoft",
         ],
     ),
+    ("Peras", &["PerasEnabled"]),
+    ("Leios", &["AnnouncementAgeLimits"]),
     (
         "Testing",
         &[
-            "DijkstraGenesisFile",
-            "DijkstraGenesisHash",
             "ExperimentalHardForksEnabled",
             "TestAllegraHardForkAtEpoch",
             "TestAllegraHardForkAtVersion",
@@ -155,7 +160,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
 ];
 
 /// The sections that lost their `Config` suffix, `(old, new)`.
-/// `cardano-config` `Migrate.hs` L492-501 `sectionRenames`.
+/// `cardano-config` `Migrate.hs` L631-640 `sectionRenames`.
 const SECTION_RENAMES: &[(&str, &str)] = &[
     ("ConsensusConfig", "Consensus"),
     ("LocalConnectionsConfig", "LocalConnections"),
@@ -167,7 +172,7 @@ const SECTION_RENAMES: &[(&str, &str)] = &[
 ];
 
 /// Field renames, `(old, new)`, applied at any depth.
-/// `cardano-config` `Migrate.hs` L126-146 `renamedFields`.
+/// `cardano-config` `Migrate.hs` L138-168 `renamedFields`.
 const RENAMED_FIELDS: &[(&str, &str)] = &[
     ("EnableRpc", "EnableGrpc"),
     ("RpcSocketPath", "GrpcSocketPath"),
@@ -205,14 +210,30 @@ const RENAMED_FIELDS: &[(&str, &str)] = &[
         "DeadlineTargetNumberOfActiveBigLedgerPeers",
     ),
     ("MempoolCapacityBytesOverride", "CapacityBytesOverride"),
+    ("LeiosAnnouncementAgeLimits", "AnnouncementAgeLimits"),
+    // Its value changes too, see `tx_submission_logic_value`.
+    ("TxSubmissionLogicVersion", "TxSubmissionLogic"),
 ];
 
-/// `Migrate.hs` L151-152: a `"NoOverride"` value under either name is dropped.
+/// The flat tx-submission settings, `(flat key, key inside the V2 logic)`: grouped
+/// under `Network`, then folded into its `TxSubmissionLogic`. `Migrate.hs` L170-174.
+const TX_SUBMISSION_SETTING_KEYS: &[(&str, &str)] = &[
+    (
+        "TxSubmissionMaxUnacknowledgedTxIds",
+        "MaxUnacknowledgedTxIds",
+    ),
+    ("TxSubmissionMaxTxIdsToRequest", "MaxTxIdsToRequest"),
+];
+
+/// `Migrate.hs` L217-218 `dijkstraGenesisKeys`.
+const DIJKSTRA_GENESIS_KEYS: &[&str] = &["DijkstraGenesisFile", "DijkstraGenesisHash"];
+
+/// `Migrate.hs` L261-262: a `"NoOverride"` value under either name is dropped.
 const MEMPOOL_CAPACITY_OVERRIDE_KEYS: &[&str] =
     &["MempoolCapacityBytesOverride", "CapacityBytesOverride"];
 
 /// The lower-cased `AcceptedConnectionsLimit` sub-keys, `(old, new)`,
-/// rewritten only inside that object. `Migrate.hs` L158-163. dugite's flat
+/// rewritten only inside that object. `Migrate.hs` L268-273. dugite's flat
 /// form reads the old (lower-cased) names.
 const ACCEPTED_CONNECTIONS_LIMIT_FIELDS: &[(&str, &str)] = &[
     ("hardLimit", "HardLimit"),
@@ -221,7 +242,7 @@ const ACCEPTED_CONNECTIONS_LIMIT_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// Removed fields, dropped at any depth (`Protocol` only when it is not an
-/// object, since it is also a section). `Migrate.hs` L181-191, L226-228.
+/// object, since it is also a section). `Migrate.hs` L291-301, `isRemoved`.
 const REMOVED_FIELDS: &[&str] = &[
     "PBftSignatureThreshold",
     "LastKnownBlockVersion-Major",
@@ -234,7 +255,7 @@ const REMOVED_FIELDS: &[&str] = &[
 ];
 
 /// The flat tracing keys that migration gathers into `HermodTracing`.
-/// `Migrate.hs` L346-355 `tracingLegacyKeys`.
+/// `Migrate.hs` L457-466 `tracingLegacyKeys`.
 const TRACING_LEGACY_KEYS: &[&str] = &[
     "TraceOptions",
     "TraceOptionForwarder",
@@ -246,7 +267,7 @@ const TRACING_LEGACY_KEYS: &[&str] = &[
 ];
 
 /// The obsolete iohk-monitoring keys migration drops at the top level.
-/// `Migrate.hs` L363-374 `tracingObsoleteKeys`.
+/// `Migrate.hs` L474-485 `tracingObsoleteKeys`.
 ///
 /// `TurnOnLogMetrics` is in that list, but dugite reads it as the master switch
 /// of its own Prometheus endpoint (a dugite extension in an envelope, see
@@ -289,15 +310,17 @@ pub const DUGITE_EXTENSION_KEYS: &[&str] = &[
     "AllowNonPublicLedgerPeers",
 ];
 
-/// The four era geneses every configuration must name, with the hash key that
-/// pins each. In an envelope both keys of every pair are required:
-/// `cardano-config` `Protocol.hs` L52-59 `hashedGenesisObjectCodec` (two
-/// `requiredFieldWith`s) used at L152-155.
+/// The era geneses every configuration must name, with the hash key that pins
+/// each. In an envelope both keys of every pair are required: `cardano-config`
+/// `Protocol.hs` L53-59 `hashedGenesisObjectCodec` (two `requiredFieldWith`s) used
+/// at L94 and L132-135. The Dijkstra genesis is one of them since format 5: a file
+/// of an earlier version that names none is refused, as cardano-node 12.0.1 does.
 pub const REQUIRED_GENESIS: &[(&str, &str)] = &[
     ("ByronGenesisFile", "ByronGenesisHash"),
     ("ShelleyGenesisFile", "ShelleyGenesisHash"),
     ("AlonzoGenesisFile", "AlonzoGenesisHash"),
     ("ConwayGenesisFile", "ConwayGenesisHash"),
+    ("DijkstraGenesisFile", "DijkstraGenesisHash"),
 ];
 
 /// An envelope, read.
@@ -305,7 +328,7 @@ pub const REQUIRED_GENESIS: &[(&str, &str)] = &[
 pub struct Envelope {
     /// The format version the document declared (1 when it declared none).
     pub version: i64,
-    /// The `MinNodeVersion` annotation. cardano-node 11.2.3 only checks that
+    /// The `MinNodeVersion` annotation. cardano-node only checks that
     /// it is a string (`Merge.hs` L226-236); nothing compares it with the
     /// node's version (`File.hs` L134-143: "Purely informational here").
     pub min_node_version: Option<String>,
@@ -316,7 +339,7 @@ pub struct Envelope {
 }
 
 /// Whether `doc` is a `cardano-config` envelope: an object with a top-level
-/// `Configuration` key. cardano-node 11.2.3 `CardanoConfigResolve.hs` L143-147.
+/// `Configuration` key. cardano-node 12.0.1 `CardanoConfigResolve.hs` L145-149.
 pub fn is_envelope(doc: &Value) -> bool {
     doc.as_object()
         .is_some_and(|o| o.contains_key("Configuration"))
@@ -336,7 +359,7 @@ pub fn read_envelope(doc: &Value) -> Result<Envelope> {
     if version > CURRENT_FORMAT_VERSION {
         bail!(
             "unsupported configuration version: {version}. This node reads cardano-config \
-             format versions up to {CURRENT_FORMAT_VERSION} (cardano-node 11.2), so it \
+             format versions up to {CURRENT_FORMAT_VERSION} (cardano-node 12.0), so it \
              cannot read this file"
         );
     }
@@ -378,8 +401,10 @@ pub fn read_envelope(doc: &Value) -> Result<Envelope> {
     let mut flat = Map::new();
     read_protocol(&configuration, &mut flat)?;
     read_consensus(&configuration, &mut flat)?;
-    read_network(&configuration, &mut flat);
+    read_network(&configuration, &mut flat)?;
     read_mempool(&configuration, &mut flat);
+    read_peras(&configuration, &mut warnings)?;
+    read_leios(&configuration)?;
     read_testing(&configuration, &mut flat)?;
     if let Some(storage) = configuration.get("Storage") {
         // dugite's own storage overrides (`profile`, `utxoBackend`, …) may sit
@@ -477,7 +502,7 @@ fn insert_with_merge(m: &mut Map<String, Value>, key: String, new: Value) {
     m.insert(key, merged);
 }
 
-/// `cardano-config` `Migrate.hs` L201-247 `renameLegacy`: rewrite renamed keys
+/// `cardano-config` `Migrate.hs` L311 `renameLegacy`: rewrite renamed keys
 /// and drop removed ones at every depth.
 ///
 /// The `LedgerDB` snapshot-option reshaping (L241-242) is not ported: dugite
@@ -511,6 +536,8 @@ fn rename_legacy(v: &Value, warnings: &mut Vec<String>) -> Value {
                 let mut v = rename_legacy(v, warnings);
                 if k == "AcceptedConnectionsLimit" {
                     v = rename_top_keys(ACCEPTED_CONNECTIONS_LIMIT_FIELDS, v);
+                } else if k == "TxSubmissionLogicVersion" {
+                    v = tx_submission_logic_value(v);
                 }
                 let k = lookup(RENAMED_FIELDS, k).unwrap_or(k);
                 out.insert(k.to_string(), v);
@@ -522,7 +549,7 @@ fn rename_legacy(v: &Value, warnings: &mut Vec<String>) -> Value {
     }
 }
 
-/// `Migrate.hs` L251-254 `renameTopKeys`: `KM.fromList` over the keys in
+/// `Migrate.hs` `renameTopKeys`: `KM.fromList` over the keys in
 /// order, so when both spellings are present the one sorting LAST wins.
 fn rename_top_keys(table: &[(&str, &str)], v: Value) -> Value {
     match v {
@@ -535,6 +562,92 @@ fn rename_top_keys(table: &[(&str, &str)], v: Value) -> Value {
             Value::Object(out)
         }
         other => other,
+    }
+}
+
+/// `Migrate.hs` L252-256 `txSubmissionLogicValue`.
+fn tx_submission_logic_value(v: Value) -> Value {
+    match v.as_str() {
+        Some("TxSubmissionLogicV1") => json!("V1"),
+        Some("TxSubmissionLogicV2") => json!({ "V2": {} }),
+        _ => v,
+    }
+}
+
+/// `Migrate.hs` L186-215 `foldTxSubmissionSettings`: the flat settings move into the
+/// V2 logic beside them, whose own values win. V1, and no stated logic, read none.
+fn fold_tx_submission_settings(configuration: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+    let Some(network) = configuration
+        .get_mut("Network")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let logic = network.get("TxSubmissionLogic");
+    let is_v2 = logic
+        .and_then(|l| l.get("V2"))
+        .is_some_and(Value::is_object);
+    if !is_v2 && logic.is_some_and(|l| l != "V1") {
+        // Neither form: left for `read_network` to refuse.
+        return;
+    }
+    for (old, new) in TX_SUBMISSION_SETTING_KEYS {
+        let Some(setting) = network.remove(*old) else {
+            continue;
+        };
+        let v2 = network
+            .get_mut("TxSubmissionLogic")
+            .and_then(|l| l.get_mut("V2"))
+            .and_then(Value::as_object_mut);
+        if let Some(v2) = v2 {
+            if v2.contains_key(*new) {
+                warnings.push(renamed_key_collision(old, new));
+            } else {
+                v2.insert((*new).to_string(), setting);
+            }
+        }
+    }
+}
+
+/// `Migrate.hs` L224-248 `moveDijkstraGenesis`: up to format 4 the Dijkstra genesis
+/// was a `Testing` key. A `Protocol` that states either key keeps what it has, and
+/// the ones under `Testing` are dropped.
+fn move_dijkstra_genesis(configuration: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+    let Some(testing) = configuration
+        .get_mut("Testing")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let moved: Vec<(&str, Value)> = DIJKSTRA_GENESIS_KEYS
+        .iter()
+        .filter_map(|k| testing.remove(*k).map(|v| (*k, v)))
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    if testing.is_empty() {
+        configuration.remove("Testing");
+    }
+    let Some(protocol) = configuration
+        .entry("Protocol")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    let stated = DIJKSTRA_GENESIS_KEYS
+        .iter()
+        .any(|k| protocol.contains_key(*k));
+    for (k, v) in moved {
+        if stated {
+            warnings.push(renamed_key_collision(
+                &format!("Testing.{k}"),
+                &format!("Protocol.{k}"),
+            ));
+        } else {
+            protocol.insert(k.to_string(), v);
+        }
     }
 }
 
@@ -556,7 +669,7 @@ fn is_section(key: &str) -> bool {
     SECTIONS.iter().any(|(s, _)| *s == key)
 }
 
-/// `cardano-config` `Migrate.hs` L378-478 `reshape`, returning the
+/// `cardano-config` `Migrate.hs` L489 `reshape`, returning the
 /// `Configuration` object.
 fn reshape(top: &Map<String, Value>, warnings: &mut Vec<String>) -> Result<Map<String, Value>> {
     // L416-424: the body is the top-level siblings merged with the enveloped
@@ -587,7 +700,7 @@ fn reshape(top: &Map<String, Value>, warnings: &mut Vec<String>) -> Result<Map<S
     }
 
     // L444-452 and L380: a section must hold its configuration object, not
-    // name a separate file. `Migrate.hs` L108-116 `renderMigrationError`.
+    // name a separate file. `Migrate.hs` `renderMigrationError`.
     let not_inline: Vec<String> = sorted_keys(&body)
         .into_iter()
         .filter(|k| {
@@ -635,9 +748,26 @@ fn reshape(top: &Map<String, Value>, warnings: &mut Vec<String>) -> Result<Map<S
             (Some("HermodTracing"), k)
         } else if k == "ApplicationName" {
             (Some("HermodTracing"), "TraceOptionNodeName")
+        } else if lookup(TX_SUBMISSION_SETTING_KEYS, k).is_some() {
+            (Some("Network"), k)
         } else {
             (section_of(k), k)
         };
+        // A flat key its own section already states is a leftover: the section's value
+        // is kept, whatever the two are (`Migrate.hs` `statedInSection`).
+        if let Some(owner) = owner {
+            let stated = renamed_body
+                .get(owner)
+                .and_then(Value::as_object)
+                .is_some_and(|s| s.contains_key(target));
+            if stated {
+                warnings.push(format!(
+                    "the key \"{target}\" appears both on its own and inside the {owner} \
+                     section; keeping the value inside {owner}"
+                ));
+                continue;
+            }
+        }
         match owner {
             Some(owner) => {
                 let mut nested = Map::new();
@@ -647,6 +777,8 @@ fn reshape(top: &Map<String, Value>, warnings: &mut Vec<String>) -> Result<Map<S
             None => insert_with_merge(&mut configuration, k.to_string(), v),
         }
     }
+    fold_tx_submission_settings(&mut configuration, warnings);
+    move_dijkstra_genesis(&mut configuration, warnings);
     Ok(configuration)
 }
 
@@ -668,7 +800,7 @@ fn copy_keys(from: &Map<String, Value>, keys: &[&str], to: &mut Map<String, Valu
 
 /// The `Protocol` section. `cardano-config` `Protocol.hs` L124-163.
 ///
-/// The four era geneses are REQUIRED, each with its hash (L52-59, L152-155).
+/// The era geneses are REQUIRED, each with its hash ([`REQUIRED_GENESIS`]).
 /// This is the refusal at the heart of this module: without them the node has
 /// no genesis and no network identity, and cardano-node will not start.
 fn read_protocol(configuration: &Map<String, Value>, flat: &mut Map<String, Value>) -> Result<()> {
@@ -687,8 +819,9 @@ fn read_protocol(configuration: &Map<String, Value>, flat: &mut Map<String, Valu
     if !missing.is_empty() {
         bail!(
             "Configuration.Protocol does not give {}. An enveloped configuration must name \
-             each of the Byron, Shelley, Alonzo and Conway genesis files together with the \
-             hash pinning it; without them the node has no genesis and no network identity",
+             each of the Byron, Shelley, Alonzo, Conway and Dijkstra genesis files together \
+             with the hash pinning it; without them the node has no genesis and no network \
+             identity",
             missing.join(", ")
         );
     }
@@ -742,12 +875,15 @@ fn read_consensus(configuration: &Map<String, Value>, flat: &mut Map<String, Val
 }
 
 /// The `Network` section, under the flat names dugite reads. The deadline
-/// targets gained a `Deadline` prefix in the envelope (`Migrate.hs` L137-143),
+/// targets gained a `Deadline` prefix in the envelope ([`RENAMED_FIELDS`]),
 /// and the `AcceptedConnectionsLimit` sub-keys were capitalised (L158-163).
-fn read_network(configuration: &Map<String, Value>, flat: &mut Map<String, Value>) {
+fn read_network(configuration: &Map<String, Value>, flat: &mut Map<String, Value>) -> Result<()> {
     let Some(network) = section(configuration, "Network") else {
-        return;
+        return Ok(());
     };
+    if let Some(logic) = network.get("TxSubmissionLogic") {
+        check_tx_submission_logic(logic)?;
+    }
     for (flat_name, current) in RENAMED_FIELDS
         .iter()
         .filter(|(_, new)| new.starts_with("DeadlineTargetNumberOf"))
@@ -793,6 +929,69 @@ fn read_network(configuration: &Map<String, Value>, flat: &mut Map<String, Value
         }
         None => {}
     }
+    Ok(())
+}
+
+/// `"V1"`, or `{ "V2": { … } }` whose two settings are 1 to 65535. `cardano-config`
+/// `Network.hs` L136-175. dugite runs one inbound logic, so the value is checked as
+/// cardano-node checks it and otherwise unused, as in the flat form.
+fn check_tx_submission_logic(logic: &Value) -> Result<()> {
+    if logic == "V1" {
+        return Ok(());
+    }
+    let Some(v2) = logic.get("V2").and_then(Value::as_object) else {
+        bail!("Network.TxSubmissionLogic: expected \"V1\" or {{ \"V2\": {{ … }} }}, got {logic}");
+    };
+    for (_, key) in TX_SUBMISSION_SETTING_KEYS {
+        if let Some(v) = v2.get(*key) {
+            let whole = v.as_f64().filter(|f| f.fract() == 0.0);
+            if !whole.is_some_and(|f| (1.0..=65535.0).contains(&f)) {
+                bail!(
+                    "Network.TxSubmissionLogic.V2.{key}: expected a whole number from 1 to 65535, \
+                     got {v}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `Peras` section: `PerasEnabled`, a boolean (`cardano-config` `Peras.hs`).
+/// This node diffuses no Peras votes, and says so when the file asks for them.
+fn read_peras(configuration: &Map<String, Value>, warnings: &mut Vec<String>) -> Result<()> {
+    match section(configuration, "Peras").and_then(|p| p.get("PerasEnabled")) {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => warnings.push(
+            "Peras.PerasEnabled is true, but this node does not diffuse Peras votes and \
+             certificates; it runs without them"
+                .to_string(),
+        ),
+        Some(other) => bail!("Peras.PerasEnabled: expected a boolean, got {other}"),
+    }
+    Ok(())
+}
+
+/// The `Leios` section: `AnnouncementAgeLimits`, two ages in seconds, the one a peer
+/// is dropped for above the one the node relays at (`cardano-config` `Leios.hs`
+/// `receiveAboveSend`). This node relays no announcements, so nothing is kept.
+fn read_leios(configuration: &Map<String, Value>) -> Result<()> {
+    let limits = section(configuration, "Leios").and_then(|l| l.get("AnnouncementAgeLimits"));
+    let Some(limits) = limits else {
+        return Ok(());
+    };
+    let age = |key: &str| match limits.get(key).and_then(Value::as_f64) {
+        Some(age) if age >= 0.0 => Ok(age),
+        _ => bail!(
+            "Leios.AnnouncementAgeLimits.{key}: expected a number of seconds, not negative, \
+             got {}",
+            limits.get(key).unwrap_or(&Value::Null)
+        ),
+    };
+    let (send, receive) = (age("Send")?, age("Receive")?);
+    if receive <= send {
+        bail!("Leios.AnnouncementAgeLimits: Receive ({receive}) must exceed Send ({send})");
+    }
+    Ok(())
 }
 
 /// The `Mempool` section's timeouts, under the flat names cardano-node's own flat file uses
@@ -812,14 +1011,9 @@ fn read_mempool(configuration: &Map<String, Value>, flat: &mut Map<String, Value
     );
 }
 
-/// The `Testing` section. `cardano-config` `Testing.hs` L53-103, L112-123.
-///
-/// The Dijkstra genesis is coupled to `ExperimentalHardForksEnabled`: a file
-/// without its hash (or a hash without its file) is refused at parse
-/// (`Protocol.hs` L65-79 `optionalHashedGenesisObjectCodec`); the flag set
-/// without a file is refused at resolution (`Testing.hs` L112-121
-/// `finalizeTesting`); and with the flag off the file is "passed over in
-/// silence: the file is not opened" (`File.hs` L349-359), so it is not mapped.
+/// The `Testing` section. `cardano-config` `Testing.hs` L53-109. Since format 5 the
+/// Dijkstra genesis is not part of it, and `ExperimentalHardForksEnabled` does not
+/// decide whether that genesis is read.
 fn read_testing(configuration: &Map<String, Value>, flat: &mut Map<String, Value>) -> Result<()> {
     let Some(testing) = section(configuration, "Testing") else {
         return Ok(());
@@ -838,35 +1032,11 @@ fn read_testing(configuration: &Map<String, Value>, flat: &mut Map<String, Value
         ],
         flat,
     );
-    let has_file = testing.contains_key("DijkstraGenesisFile");
-    let has_hash = testing.contains_key("DijkstraGenesisHash");
-    match (has_file, has_hash) {
-        (true, false) => {
-            bail!("DijkstraGenesisHash is required when DijkstraGenesisFile is provided")
-        }
-        (false, true) => bail!("DijkstraGenesisHash was given without DijkstraGenesisFile"),
-        _ => {}
-    }
-    let enabled = match testing.get("ExperimentalHardForksEnabled") {
-        None => false,
-        Some(Value::Bool(b)) => *b,
-        Some(other) => {
-            bail!("Testing.ExperimentalHardForksEnabled: expected a boolean, got {other}")
-        }
-    };
-    if enabled {
-        if !has_file {
-            bail!(
-                "ExperimentalHardForksEnabled is true, so Testing must also give a \
-                 DijkstraGenesisFile (with its DijkstraGenesisHash); add them, or set \
-                 ExperimentalHardForksEnabled to false"
-            );
-        }
-        copy_keys(
-            testing,
-            &["DijkstraGenesisFile", "DijkstraGenesisHash"],
-            flat,
-        );
+    if let Some(other) = testing
+        .get("ExperimentalHardForksEnabled")
+        .filter(|v| !v.is_boolean())
+    {
+        bail!("Testing.ExperimentalHardForksEnabled: expected a boolean, got {other}");
     }
     Ok(())
 }
@@ -882,11 +1052,12 @@ mod tests {
             "ShelleyGenesisFile": "shelley.json", "ShelleyGenesisHash": "bb",
             "AlonzoGenesisFile": "alonzo.json", "AlonzoGenesisHash": "cc",
             "ConwayGenesisFile": "conway.json", "ConwayGenesisHash": "dd",
+            "DijkstraGenesisFile": "dijkstra.json", "DijkstraGenesisHash": "ee",
         })
     }
 
     fn envelope(configuration: Value) -> Value {
-        json!({ "Version": 2, "Configuration": configuration })
+        json!({ "Version": 5, "Configuration": configuration })
     }
 
     fn err(doc: Value) -> String {
@@ -912,10 +1083,13 @@ mod tests {
         // 2.0 is the integer 2, as `toBoundedInteger` reads it.
         let v2 = read_envelope(&json!({ "Version": 2.0, "Configuration": body })).unwrap();
         assert_eq!(v2.version, 2);
-        assert!(v2.warnings.is_empty(), "{:?}", v2.warnings);
+        assert!(v2.warnings.iter().any(|w| w.contains("format version 2")));
+        let v5 = read_envelope(&json!({ "Version": 5, "Configuration": body })).unwrap();
+        assert_eq!(v5.version, 5);
+        assert!(v5.warnings.is_empty(), "{:?}", v5.warnings);
 
         for (version, needle) in [
-            (json!(3), "unsupported configuration version: 3"),
+            (json!(6), "unsupported configuration version: 6"),
             (json!(0), "expected a positive integer, got 0"),
             (json!(-1), "expected a positive integer, got -1"),
             (json!(2.5), "expected an integer, got 2.5"),
@@ -1087,31 +1261,185 @@ mod tests {
         );
     }
 
+    /// `Migrate.hs` `moveDijkstraGenesis`: formats 2 to 4 have the Dijkstra genesis under
+    /// `Testing`. It is read from there whatever `ExperimentalHardForksEnabled` says, and
+    /// a file that names none is refused.
     #[test]
-    fn dijkstra_genesis_is_coupled_to_the_experimental_flag() {
-        let with = |testing: Value| envelope(json!({ "Protocol": protocol(), "Testing": testing }));
-        // Off: the file is passed over, not read.
-        let off = read_envelope(&with(json!({
-            "DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "ee"
+    fn the_dijkstra_genesis_of_an_older_format_moves_to_the_protocol_section() {
+        let with = |stated: &[&str], testing: Value| {
+            let mut p = protocol();
+            p.as_object_mut()
+                .unwrap()
+                .retain(|k, _| !k.starts_with("Dijkstra") || stated.contains(&k.as_str()));
+            json!({ "Version": 2, "Configuration": { "Protocol": p, "Testing": testing } })
+        };
+        for experimental in [None, Some(false), Some(true)] {
+            let mut testing = json!({
+                "DijkstraGenesisFile": "old.json", "DijkstraGenesisHash": "ff"
+            });
+            if let Some(on) = experimental {
+                testing["ExperimentalHardForksEnabled"] = on.into();
+            }
+            let r = read_envelope(&with(&[], testing)).unwrap();
+            assert_eq!(r.flat["DijkstraGenesisFile"], "old.json");
+            assert_eq!(r.flat["DijkstraGenesisHash"], "ff");
+        }
+        // Named nowhere, or by half.
+        for testing in [json!({}), json!({ "ExperimentalHardForksEnabled": true })] {
+            let e = err(with(&[], testing));
+            assert!(
+                e.contains("does not give DijkstraGenesisFile, DijkstraGenesisHash."),
+                "{e}"
+            );
+        }
+        let e = err(with(&[], json!({ "DijkstraGenesisFile": "old.json" })));
+        assert!(e.contains("does not give DijkstraGenesisHash."), "{e}");
+
+        // Protocol's own is kept, with a warning for each one dropped. Either key there
+        // is enough to drop both.
+        let testing = json!({ "DijkstraGenesisFile": "old.json", "DijkstraGenesisHash": "ff" });
+        let r = read_envelope(&with(
+            &["DijkstraGenesisFile", "DijkstraGenesisHash"],
+            testing.clone(),
+        ))
+        .unwrap();
+        assert_eq!(r.flat["DijkstraGenesisFile"], "dijkstra.json");
+        assert_eq!(r.flat["DijkstraGenesisHash"], "ee");
+        for key in DIJKSTRA_GENESIS_KEYS {
+            assert!(
+                r.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("dropping \"Testing.{key}\""))),
+                "{:?}",
+                r.warnings
+            );
+        }
+        let e = err(with(&["DijkstraGenesisFile"], testing));
+        assert!(e.contains("does not give DijkstraGenesisHash."), "{e}");
+    }
+
+    /// A flat key beside the section that states it is a leftover, and dropped whole.
+    #[test]
+    fn a_key_stated_by_its_section_wins_over_a_flat_one() {
+        let r = read_envelope(&envelope(json!({
+            "Protocol": protocol(),
+            "ShelleyGenesisFile": "flat.json",
+            "Network": { "AcceptedConnectionsLimit": { "HardLimit": 3 } },
+            "AcceptedConnectionsLimit": { "HardLimit": 9, "SoftLimit": 8 },
         })))
         .unwrap();
-        assert!(!off
-            .flat
-            .as_object()
-            .unwrap()
-            .contains_key("DijkstraGenesisFile"));
-        // On: mapped.
-        let on = read_envelope(&with(json!({
-            "ExperimentalHardForksEnabled": true,
-            "DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "ee"
-        })))
-        .unwrap();
-        assert_eq!(on.flat["DijkstraGenesisFile"], "d.json");
-        // On without a file, or a file without its hash: refused.
-        let e = err(with(json!({ "ExperimentalHardForksEnabled": true })));
-        assert!(e.contains("must also give a DijkstraGenesisFile"), "{e}");
-        let e = err(with(json!({ "DijkstraGenesisFile": "d.json" })));
-        assert!(e.contains("DijkstraGenesisHash is required"), "{e}");
+        assert_eq!(r.flat["ShelleyGenesisFile"], "shelley.json");
+        assert_eq!(
+            r.flat["AcceptedConnectionsLimit"],
+            json!({ "hardLimit": 3 }),
+            "not merged"
+        );
+        for key in ["ShelleyGenesisFile", "AcceptedConnectionsLimit"] {
+            assert!(
+                r.warnings
+                    .iter()
+                    .any(|w| w.contains(key) && w.contains("both on its own and inside")),
+                "{:?}",
+                r.warnings
+            );
+        }
+    }
+
+    /// The configuration after migration, without reading it.
+    fn migrated(configuration: Value) -> (Map<String, Value>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let doc = rename_legacy(&envelope(configuration), &mut warnings);
+        let c = reshape(doc.as_object().unwrap(), &mut warnings).unwrap();
+        (c, warnings)
+    }
+
+    /// `Migrate.hs` `txSubmissionLogicValue` and `foldTxSubmissionSettings`.
+    #[test]
+    fn the_flat_tx_submission_settings_fold_into_the_v2_logic() {
+        let (c, w) = migrated(json!({
+            "TxSubmissionLogicVersion": "TxSubmissionLogicV2",
+            "TxSubmissionMaxTxIdsToRequest": 6,
+            "TxSubmissionMaxUnacknowledgedTxIds": 12,
+        }));
+        assert_eq!(
+            c["Network"],
+            json!({ "TxSubmissionLogic": {
+                "V2": { "MaxTxIdsToRequest": 6, "MaxUnacknowledgedTxIds": 12 }
+            } })
+        );
+        assert!(w.is_empty(), "{w:?}");
+        // The logic's own value wins.
+        let (c, w) = migrated(json!({
+            "Network": { "TxSubmissionLogic": { "V2": { "MaxTxIdsToRequest": 3 } } },
+            "TxSubmissionMaxTxIdsToRequest": 6,
+        }));
+        assert_eq!(
+            c["Network"],
+            json!({ "TxSubmissionLogic": { "V2": { "MaxTxIdsToRequest": 3 } } })
+        );
+        assert_eq!(w.len(), 1, "{w:?}");
+        // V1, or no logic, reads none of them.
+        let (c, _) = migrated(json!({
+            "TxSubmissionLogicVersion": "TxSubmissionLogicV1",
+            "TxSubmissionMaxTxIdsToRequest": 6,
+        }));
+        assert_eq!(c["Network"], json!({ "TxSubmissionLogic": "V1" }));
+        let (c, _) = migrated(json!({ "TxSubmissionMaxTxIdsToRequest": 6 }));
+        assert_eq!(c["Network"], json!({}));
+    }
+
+    #[test]
+    fn the_sections_of_format_5_are_checked_as_cardano_config_does() {
+        let with = |section: &str, value: Value| {
+            let mut c = json!({ "Protocol": protocol() });
+            c[section] = value;
+            envelope(c)
+        };
+        for logic in [
+            json!("V1"),
+            json!({ "V2": {} }),
+            json!({ "V2": { "MaxTxIdsToRequest": 1, "MaxUnacknowledgedTxIds": 65535 } }),
+        ] {
+            let r = read_envelope(&with("Network", json!({ "TxSubmissionLogic": logic })));
+            assert!(r.unwrap().warnings.is_empty(), "{logic}");
+        }
+        for logic in [
+            json!("V2"),
+            json!({ "V1": {} }),
+            json!({ "V2": 1 }),
+            json!({ "V2": { "MaxTxIdsToRequest": 0 } }),
+            json!({ "V2": { "MaxTxIdsToRequest": 1.5 } }),
+            json!({ "V2": { "MaxUnacknowledgedTxIds": 65536 } }),
+        ] {
+            let e = err(with("Network", json!({ "TxSubmissionLogic": logic })));
+            assert!(e.contains("TxSubmissionLogic"), "{logic}: {e}");
+        }
+
+        let r = read_envelope(&with("Peras", json!({ "PerasEnabled": false }))).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let r = read_envelope(&with("Peras", json!({ "PerasEnabled": true }))).unwrap();
+        assert!(r.warnings[0].contains("does not diffuse Peras"));
+        let e = err(with("Peras", json!({ "PerasEnabled": "yes" })));
+        assert!(e.contains("PerasEnabled: expected a boolean"), "{e}");
+
+        let ages = |limits: Value| with("Leios", json!({ "AnnouncementAgeLimits": limits }));
+        let r = read_envelope(&ages(json!({ "Send": 300, "Receive": 600.5 }))).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        for (limits, needle) in [
+            (json!({ "Send": 300, "Receive": 300 }), "must exceed Send"),
+            (json!({ "Send": -1, "Receive": 300 }), "Send: expected"),
+            (json!({ "Send": 300 }), "Receive: expected"),
+            (json!([300, 600]), "Send: expected"),
+        ] {
+            let e = err(ages(limits.clone()));
+            assert!(e.contains(needle), "{limits}: {e}");
+        }
+        // The node's flat spelling.
+        let e = err(envelope(json!({
+            "Protocol": protocol(),
+            "LeiosAnnouncementAgeLimits": { "Send": 2, "Receive": 1 }
+        })));
+        assert!(e.contains("must exceed Send"), "{e}");
     }
 
     #[test]

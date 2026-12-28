@@ -1908,7 +1908,8 @@ fn the_deadline_targets_in_force_are_the_roles() {
     use crate::config::{NodeConfig, NodeRole};
     let doc = serde_json::json!({
         "ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
-        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json"
+        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json",
+            "DijkstraGenesisFile": "d.json"
     });
     let known = |role, syncing| {
         let cfg = NodeConfig::from_document_for_role(doc.clone(), role).unwrap();

@@ -89,7 +89,7 @@ Dugite parses genesis values as exact `Scientific` and never through an
 | Max value size | `maxValueSize` | Maximum serialized value size in bytes | 5000 |
 | Collateral percentage | `collateralPercentage` | Collateral % of total tx fee for Plutus txs | 150 |
 | Max collateral inputs | `maxCollateralInputs` | Maximum collateral inputs per tx | 3 |
-| Cost models | `costModels` | Per-language builtin cost vectors (`PlutusV1`–`PlutusV3`) | — |
+| Cost models | `costModels` | Per-language builtin cost vectors (`PlutusV1`–`PlutusV3`, and `PlutusV4` from Dijkstra) | — |
 
 > `maxValueSize` is compared with a strict `>`, against a size computed with
 > Haskell `encodeMap` semantics — indefinite-length CBOR map headers above 23
@@ -207,18 +207,38 @@ integer. This is the complete table Dugite encodes and decodes.
 | 31 | `dRepDeposit` | |
 | 32 | `dRepActivity` | |
 | 33 | `minFeeRefScriptCostPerByte` | CBOR tag 30 rational |
-| 34 | `maxRefScriptSizePerBlock` | Dijkstra — decode only |
-| 35 | `maxRefScriptSizePerTx` | Dijkstra — decode only |
-| 36 | `refScriptCostStride` | Dijkstra — decode only |
-| 37 | `refScriptCostMultiplier` | Dijkstra — decode only |
+| 34 | `maxRefScriptSizePerBlock` | Dijkstra; bytes |
+| 35 | `maxRefScriptSizePerTx` | Dijkstra; bytes |
+| 36 | `refScriptCostStride` | Dijkstra; bytes, not 0 |
+| 37 | `refScriptCostMultiplier` | Dijkstra; rational, above 0 |
+| 38 | `maxPledgeLeverage` | Dijkstra; rational, or `null` for no limit |
+| 39 | `minPoolMargin` | Dijkstra; rational, 0 to 1 |
+| 40 | `leiosAnnouncementPeriodLength` | Dijkstra; milliseconds |
+| 41 | `leiosVotePeriodLength` | Dijkstra; milliseconds |
+| 42 | `leiosDiffusionPeriodLength` | Dijkstra; milliseconds |
+| 43 | `leiosCommitteeSize` | Dijkstra |
+| 44 | `leiosQuorumStakeThreshold` | Dijkstra; rational, 0 to 1 |
+| 45 | `maxEndorserBlockReferencesSize` | Dijkstra; bytes |
+| 46 | `maxEndorserBlockTxsSize` | Dijkstra; bytes |
+| 47 | `maxEndorserBlockExecutionUnits` | Dijkstra; `[mem, steps]` |
+| 48 | `maxRefScriptSizePerEndorserBlock` | Dijkstra; bytes |
+| 49 | `perasMinCandidateBlockAge` | Dijkstra; slots |
+| 50 | `perasHealingFactor` | Dijkstra; rational, above 0 |
+| 51 | `perasCertBoost` | Dijkstra |
+| 52 | `perasTargetCommitteeSize` | Dijkstra |
+| 53 | `perasBootstrapRound` | Dijkstra; a number, or `null` for none |
+| 54 | `perasQuorumThresholdSafetyMargin` | Dijkstra; rational, 0 to 1 |
+| 55 | `refInputsCostPerMultiAssetByte` | Dijkstra; lovelace |
+| 56 | `refInputsCostPerDatumByte` | Dijkstra; lovelace |
 
 Notes on asymmetry, because it bites:
 
 - Keys **12–15** exist only in the pre-Conway (Shelley → Babbage) update
   shape. Dugite **decodes** them for historical replay; the Conway encoder
   never emits them, and the Conway decoder skips them.
-- Keys **34–37** are the unreleased Dijkstra era. They decode but are not
-  encoded.
+- Keys **34–56** begin with the Dijkstra era (protocol version 12), and are refused
+  before it. Their first values come from the Dijkstra genesis when the chain enters
+  the era.
 - Key **30 is `govActionDeposit` and key 31 is `dRepDeposit`** — the order is
   the opposite of what the alphabetical reading suggests, and swapping them
   silently produces a valid-looking but wrong proposal.
@@ -230,8 +250,8 @@ later) and `.../era_shelley.rs` (pre-Conway).
 ## N2C wire encoding of the current parameters
 
 The `GetCurrentPParams` LocalStateQuery reply is **not** the sparse
-integer-keyed map above. It is a **positional CBOR `array(31)`, indices 0–30**,
-matching Haskell's `EncCBOR (ConwayPParams Identity ConwayEra)`. The two layouts
+integer-keyed map above. It is a **positional CBOR `array(31)`, indices 0–30**
+(`array(54)` in Dijkstra), matching Haskell's `EncCBOR (ConwayPParams Identity ConwayEra)`. The two layouts
 are different and are not interchangeable.
 
 | Index | Parameter | Index | Parameter |
@@ -253,7 +273,9 @@ are different and are not interchangeable.
 | 14 | `utxoCostPerByte` | 30 | `minFeeRefScriptCostPerByte` |
 | 15 | `costModels` | | |
 
-Every index 0–30 is populated; there are no gaps and no Dijkstra slots.
+Every index 0–30 is populated; there are no gaps. In Dijkstra, indices 31 to 53 are the
+parameters of update keys 34 to 56, in that order. An unset `perasBootstrapRound` is an
+empty array there and a set one an array of one, where an update has `null` or the number.
 `GetGenesisConfig` uses a different, legacy Shelley-era layout —
 `array(18)` on N2C v16–v20 and `array(17)` on v21+.
 

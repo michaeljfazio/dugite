@@ -124,6 +124,7 @@ fn normalised(mut v: Value, network: &str) -> Value {
         "ShelleyGenesisFile",
         "AlonzoGenesisFile",
         "ConwayGenesisFile",
+        "DijkstraGenesisFile",
         "CheckpointsFile",
     ] {
         if let Some(Value::String(path)) = protocol.get_mut(key) {
@@ -157,7 +158,7 @@ fn integral_floats_as_integers(v: &mut Value) {
     }
 }
 
-/// With default values the chart's config is cardano-node 11.2.4's: every key and value, the
+/// With default values the chart's config is cardano-node 12.0.1's: every key and value, the
 /// tracing, storage, `Consensus` (GenesisMode) and `Testing` sections included.
 #[test]
 fn the_default_render_is_the_shipped_release_config() {
@@ -178,6 +179,7 @@ fn the_default_render_is_the_shipped_release_config() {
             "ShelleyGenesisFile",
             "AlonzoGenesisFile",
             "ConwayGenesisFile",
+            "DijkstraGenesisFile",
         ] {
             let p = rendered["Configuration"]["Protocol"][key].as_str().unwrap();
             assert!(
@@ -195,34 +197,24 @@ fn the_default_render_is_the_shipped_release_config() {
     assert_eq!(checked, NETWORKS.len());
 }
 
-/// 11.2.4 does not enable experimental hard forks on any network, and the chart renders
-/// that. `true` is refused at render time: cardano-node (`cardano-config` `Testing.hs`
-/// `finalizeTesting`) and dugite (`read_testing`) both refuse the flag without a Dijkstra
-/// genesis, which the image does not ship, so rendering it would be a config the node cannot
-/// start on.
+/// The release has the flag off, and the chart value sets it without touching the rest of
+/// the section.
 #[test]
-fn experimental_hard_forks_are_off_and_the_chart_value_cannot_turn_them_on() {
-    let Some(off) = render("preview", &[]) else {
-        return;
-    };
-    assert_eq!(
-        off["Configuration"]["Testing"]["ExperimentalHardForksEnabled"],
-        json!(false)
-    );
-    for net in ["mainnet", "preprod"] {
-        let r = render(net, &[]).unwrap();
+fn the_experimental_flag_is_the_releases_unless_the_chart_value_is_set() {
+    for net in NETWORKS {
+        let Some(off) = render(net, &[]) else {
+            return;
+        };
+        let on = render(net, &["experimentalHardForksEnabled=true"]).unwrap();
+        let mut expected = off["Configuration"]["Testing"].clone();
         assert_ne!(
-            r["Configuration"]["Testing"]["ExperimentalHardForksEnabled"],
+            expected["ExperimentalHardForksEnabled"],
             json!(true),
             "{net}"
         );
+        expected["ExperimentalHardForksEnabled"] = json!(true);
+        assert_eq!(on["Configuration"]["Testing"], expected, "{net}");
     }
-    let on = helm("preview", &["experimentalHardForksEnabled=true"], None).unwrap();
-    let err = on.expect_err("the chart renders a config the node refuses");
-    assert!(
-        err.contains("experimentalHardForksEnabled") && err.contains("Dijkstra"),
-        "{err}"
-    );
 }
 
 /// Default topology: the release's, `peerSnapshotFile` included, with the release's snapshot

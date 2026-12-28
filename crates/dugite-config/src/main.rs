@@ -636,7 +636,7 @@ fn check_as_the_node(path: &Path, warnings: &mut Vec<String>) -> Result<()> {
         &node.shelley_genesis_file,
         &node.alonzo_genesis_file,
         &node.conway_genesis_file,
-        node.dijkstra_genesis().0,
+        &node.dijkstra_genesis_file,
     ];
     let mut missing = genesis_files
         .into_iter()
