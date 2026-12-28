@@ -578,22 +578,42 @@ fn apply_phase2_outcomes_with(
     Ok(())
 }
 
-/// Refuse a block with a certificate, in every mode: its effect on the ledger is not known.
+/// The rules of Dijkstra's BBODY about certificates, before anything of the block is applied and
+/// in every mode (cardano-ledger 12.0.1, `Dijkstra/Rules/Bbody.hs:428-451`).
+///
+/// A block that breaks one of them is invalid. One with a Leios certificate that breaks none may
+/// be valid, but dugite cannot verify the certificate and does not have the transactions of the
+/// endorser block it certifies: [`LedgerError::UnsupportedCertificate`] is no verdict on it.
 fn check_certificates(block: &Block) -> Result<(), LedgerError> {
-    let flagged = |h: &dugite_primitives::block::LeiosHeaderFields| h.contains_leios_cert;
-    let certs = block.dijkstra.as_deref();
-    let certificate = if certs.is_some_and(|c| c.leios.is_some())
-        || block.header.leios.as_deref().is_some_and(flagged)
-    {
-        "Leios"
-    } else if certs.is_some_and(|c| c.peras.is_some()) {
-        "Peras"
-    } else {
-        return Ok(());
+    let invalid = |errors: String| {
+        Err(LedgerError::BlockTxValidationFailed {
+            slot: block.slot().0,
+            tx_hash: String::from("(block-level check)"),
+            errors,
+        })
     };
+    let certs = block.dijkstra.as_deref();
+    // `validatePerasCert` is `False` for every certificate until Peras is implemented
+    // (`Dijkstra/BlockBody/Internal.hs:267-268`).
+    if certs.is_some_and(|c| c.peras.is_some()) {
+        return invalid("PerasCertValidationFailed: no Peras certificate is valid yet".into());
+    }
+    let header = block.header.leios.as_deref();
+    let header = header.is_some_and(|l| l.contains_leios_cert);
+    let body = certs.is_some_and(|c| c.leios.is_some());
+    if header != body {
+        return invalid(format!(
+            "LeiosCertBlockHeaderFlagMismatch: the header says {header}, the body has one: {body}"
+        ));
+    }
+    if !body {
+        return Ok(());
+    }
+    if !block.transactions.is_empty() {
+        return invalid("LeiosCertBlockBodyHasTxs".into());
+    }
     Err(LedgerError::UnsupportedCertificate {
         slot: block.slot().0,
-        certificate,
     })
 }
 

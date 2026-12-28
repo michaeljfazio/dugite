@@ -4902,6 +4902,7 @@ impl Node {
                             slot = next_slot.0,
                             "ImmutableDB catch-up: apply failed: {e}"
                         );
+                        self.halt_at_a_certificate(&e);
                         break;
                     }
                 }
@@ -10277,6 +10278,16 @@ impl Node {
                                         self.publish_ledger_view(&ls);
                                         delta
                                     }
+                                    Err(e) if self.halt_at_a_certificate(&e) => {
+                                        let seq = self.ledger_seq.read().await;
+                                        undo_failed_block_apply(
+                                            &mut ls,
+                                            &seq,
+                                            fork_slot,
+                                            &fork_block.header.header_hash,
+                                        );
+                                        return false;
+                                    }
                                     Err(e) => {
                                         warn!(
                                             slot = fork_slot.0,
@@ -11528,6 +11539,9 @@ impl Node {
                     }
                     let parent_point = ls.tip.point.clone();
                     drop(ls);
+                    if self.halt_at_a_certificate(&e) {
+                        return BlockOutcome::NotStored(e.to_string());
+                    }
                     self.metrics
                         .block_apply_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15454,6 +15468,10 @@ mod connection_end_tests;
 mod current_chain_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;
+#[cfg(test)]
+mod dijkstra_certificate_tests;
+#[cfg(test)]
+mod dijkstra_header_tests;
 #[cfg(test)]
 mod empty_topology_tests;
 #[cfg(test)]

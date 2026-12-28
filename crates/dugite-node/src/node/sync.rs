@@ -223,7 +223,7 @@ pub(crate) enum ChunkReplayHalt {
         hash: String,
         block_no: u64,
         ledger_tip: String,
-        error: String,
+        error: Box<dugite_ledger::state::LedgerError>,
     },
     /// The chunk files went past the ledger tip's slot without holding it.
     #[error(
@@ -241,6 +241,11 @@ impl ChunkReplayHalt {
     /// What the operator should do about it.
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
+            ChunkReplayHalt::ApplyFailed { error, .. }
+                if super::refused::is_at_a_certificate(error) =>
+            {
+                super::refused::UPGRADE_FOR_CERTIFICATES
+            }
             ChunkReplayHalt::ApplyFailed { .. } => {
                 "The state it stopped at was not saved. The ledger snapshot and the stored chain \
                  disagree, or a stored block is damaged: re-import the database with \
@@ -1036,6 +1041,9 @@ impl Node {
                                 &mut ls, &seq, next_slot, &next_hash,
                             );
                         }
+                        if self.halt_at_a_certificate(&error) {
+                            break;
+                        }
                         if is_context_dependent_failure(&error) {
                             warn!(
                                 slot = next_slot.0,
@@ -1183,6 +1191,9 @@ impl Node {
         slot: dugite_primitives::time::SlotNo,
         error: &dugite_ledger::state::LedgerError,
     ) {
+        if self.halt_at_a_certificate(error) {
+            return;
+        }
         self.halt_ledger(
             &format!(
                 "A block of the ImmutableDB (slot {}) could not be applied again: {error}.",
@@ -1932,7 +1943,7 @@ impl Node {
                                 hash: block.hash().to_hex(),
                                 block_no: block.block_number().0,
                                 ledger_tip: tip_before.to_string(),
-                                error: e.to_string(),
+                                error: Box::new(e),
                             }
                             .into());
                         }
@@ -2540,6 +2551,9 @@ impl Node {
                                             crate::node::undo_failed_block_apply(
                                                 &mut ls, &seq, next_slot, &next_hash,
                                             );
+                                        }
+                                        if self.halt_at_a_certificate(&e) {
+                                            break;
                                         }
                                         let parent_point = ls.tip.point.clone();
                                         drop(ls);
