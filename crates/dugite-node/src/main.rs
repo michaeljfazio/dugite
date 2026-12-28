@@ -141,6 +141,11 @@ struct CheckHaskellStatesArgs {
     #[arg(long)]
     past_refused: bool,
 
+    /// A folder with replies of cardano-node to local state queries, for a block on the way:
+    /// `point.json` and `<query>.cbor`. dugite's have to be the same bytes. May be repeated
+    #[arg(long)]
+    replies: Vec<PathBuf>,
+
     /// How many differences to show of each field
     #[arg(long, default_value_t = 5)]
     show: usize,
@@ -666,6 +671,7 @@ async fn run_check_haskell_states(args: CheckHaskellStatesArgs) -> Result<()> {
             chain: &args.chain,
             work_dir: &args.work_dir,
             past_refused: args.past_refused,
+            replies: &args.replies,
             show: args.show,
         },
         &network,

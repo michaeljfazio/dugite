@@ -1,4 +1,5 @@
 use crate::ledger_peers::{BigPool, LedgerPool, RelayAccessPoint};
+use dugite_ledger::state::{EbAnnouncement, LeiosSeat, RegisteredBlsKey};
 use dugite_primitives::block::Tip;
 use dugite_primitives::time::{BlockNo, EpochNo};
 use num_rational::BigRational;
@@ -241,6 +242,9 @@ pub enum QueryResult {
         lab_nonce: Vec<u8>,
         /// Last epoch block nonce — lab nonce from the last block of the prior epoch
         last_epoch_block_nonce: Vec<u8>,
+        /// `praosStateLeiosAnnouncement` in Dijkstra: the last header's announcement and its
+        /// issuer, if it has one. `None` before Dijkstra: the state is then cardano-node 11.2's.
+        leios: Option<Option<EbAnnouncement>>,
     },
     // GetRewardProvenance (tag 14) has NO variant on purpose.
     //
@@ -346,6 +350,11 @@ pub enum QueryResult {
     /// evidence; see the #977/#992 postmortems for the same trap on the
     /// embedded copy of this field).
     FuturePParamsResult(Option<Box<ProtocolParamsSnapshot>>),
+    /// GetLeiosCommittee (tag 41): the committee of this epoch, and of the next.
+    LeiosCommittee {
+        current: Vec<LeiosSeat>,
+        future: Vec<LeiosSeat>,
+    },
     /// GetDRepDelegations (tag 39, V23+): Map<DRep, Set<Credential Staking>>.
     ///
     /// The N2C request is a `Set<DRep>` (the DReps the client wants to look up);
@@ -485,6 +494,8 @@ pub struct SnapshotStakeData {
     pub stake_entries: Vec<(u8, [u8; 28], u64, [u8; 28])>,
     /// One `stakePoolsSnapShot` entry per pool in the snapshot.
     pub pool_entries: Vec<PoolSnapshotEntry>,
+    /// `None` before Dijkstra: the snapshot is then written as cardano-node 11.2 does.
+    pub leios: Option<LeiosSnapshotPart>,
 }
 
 /// `EpochState.esNonMyopic` — the fourth field of `EpochState` (#1067).
@@ -596,6 +607,8 @@ pub struct PulsingRewardUpdateSnapshot {
     /// `fvTotalStake` — a `Coin`.
     pub total_stake: i64,
     pub fv_prot_ver: (u64, u64),
+    /// `fvMinPoolCost` and `fvMinPoolMargin`, which cardano-node 12.0.1 has: `Some` in Dijkstra.
+    pub min_pool_cost_and_margin: Option<(u64, (u64, u64))>,
     pub pool_reward_info: Vec<PulsingPoolRewardInfo>,
     /// `balance`: `(credential_type, credential_hash, stake, pool_id)`.
     pub balance: Vec<(u8, Vec<u8>, u64, Vec<u8>)>,
@@ -721,6 +734,8 @@ pub struct PoolSnapshotEntry {
     pub account_is_script: bool,
     /// `accountId`: the reward account's credential hash (28B).
     pub account_hash28: Vec<u8>,
+    /// `spssBlsKey`.
+    pub bls_key: Option<RegisteredBlsKey>,
 }
 
 /// Pool relay snapshot for CBOR encoding
@@ -741,7 +756,7 @@ pub enum RelaySnapshot {
 }
 
 /// Pool parameters snapshot
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PoolParamsSnapshot {
     pub pool_id: Vec<u8>,
     pub vrf_keyhash: Vec<u8>,
@@ -754,6 +769,7 @@ pub struct PoolParamsSnapshot {
     pub relays: Vec<RelaySnapshot>,
     pub metadata_url: Option<String>,
     pub metadata_hash: Option<Vec<u8>>,
+    pub bls_key: Option<RegisteredBlsKey>,
 }
 
 /// A Shelley-based ledger era: the era whose types a `QueryIfCurrent` reply is written in.
@@ -1079,6 +1095,30 @@ pub struct LedgerStateDetail {
     pub future_gen_delegs: Vec<FutureGenDelegSnapshot>,
     /// `DState.dsIRewards`.
     pub instantaneous_rewards: InstantaneousRewardsSnapshot,
+    /// What the state of cardano-node 12.0.1 has more. `None` before Dijkstra: the reply is then
+    /// that of cardano-node 11.2.
+    pub dijkstra: Option<DijkstraStateDetail>,
+}
+
+/// See [`LedgerStateDetail::dijkstra`].
+#[derive(Debug, Clone, Default)]
+pub struct DijkstraStateDetail {
+    /// `nesLastTickSlotNo`: the slot of the tip.
+    pub last_tick_slot: u64,
+    /// `PState.psBlsKeyHashes`.
+    pub bls_key_hashes: Vec<[u8; 32]>,
+    /// `lsLastEbAnnouncement`.
+    pub last_eb_announcement: Option<EbAnnouncement>,
+}
+
+/// The Leios committee's part of a stake snapshot, from Dijkstra on.
+#[derive(Debug, Clone, Default)]
+pub struct LeiosSnapshotPart {
+    /// `msLeiosCommitteeSize` and `msLeiosMaxKeyAge`.
+    pub committee_size: u16,
+    pub max_key_age: u32,
+    /// The committee of the epoch in which this is the `set`.
+    pub committee: Vec<LeiosSeat>,
 }
 
 /// An entry of `dsFutureGenDelegs`: a genesis key delegation that waits for its slot.
@@ -1246,6 +1286,8 @@ pub struct PoolDistrEntry {
     /// DELEGATORS — not pools with no stake. A pool with delegators whose
     /// stake happens to be zero stays in the map, at ratio 0.
     pub delegator_count: u64,
+    /// `qripsBls`, which only a Dijkstra ledger answers: `None` in an era without it.
+    pub bls_key: Option<Option<RegisteredBlsKey>>,
 }
 
 /// A registered pool with its LIVE stake (GetStakePools, GetStakeDistribution2).
@@ -1266,6 +1308,8 @@ pub struct StakePoolSnapshot {
     /// `spssNumDelegators`, delegators without stake included. A pool with none is
     /// not in `GetStakeDistribution2`, see [`PoolDistrEntry::delegator_count`].
     pub delegator_count: u64,
+    /// `individualPoolStakeBls`.
+    pub bls_key: Option<RegisteredBlsKey>,
 }
 
 /// Snapshot of a DRep for query results.

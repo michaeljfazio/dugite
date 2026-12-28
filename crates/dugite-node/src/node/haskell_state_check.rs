@@ -24,7 +24,10 @@ use tracing::{info, warn};
 
 use super::Node;
 use crate::genesis::ShelleyGenesis;
+use replies::Replies;
 use tree::{tree_of, Tree};
+
+mod replies;
 
 /// What the check needs of the network's configuration.
 pub(crate) struct Network {
@@ -44,6 +47,8 @@ pub(crate) struct Check<'a> {
     pub work_dir: &'a Path,
     /// Go on past a block that full validation refuses, by applying it without.
     pub past_refused: bool,
+    /// Folders with replies of cardano-node for blocks on the way, see [`replies`].
+    pub replies: &'a [PathBuf],
     /// How many differences of one field are shown.
     pub show: usize,
 }
@@ -98,7 +103,19 @@ pub(crate) fn run(check: &Check<'_>, network: &Network) -> Result<usize> {
     info!(from = %start, to_slot = wire.tip_slot.0, count = blocks.len(), "Applying the blocks");
     // Those that full validation refuses, by their place.
     let mut refused = BTreeSet::new();
-    while let Err((at, reason)) = apply_all(&mut ledger, &blocks, &refused, network) {
+    let replies = check.replies.iter().map(|dir| Replies::read(dir));
+    let replies: Vec<Replies> = replies.collect::<Result<_>>()?;
+    let mut answered = vec![None; replies.len()];
+    let mut answer = |ledger: &LedgerState| {
+        for (replies, different) in replies.iter().zip(&mut answered) {
+            if replies.point == ledger.tip.point && different.is_none() {
+                let out = check.work_dir.join("replies");
+                *different = Some(replies.check(ledger, network, &out)?);
+            }
+        }
+        Ok(())
+    };
+    while let Err((at, reason)) = apply_all(&mut ledger, &blocks, &refused, network, &mut answer) {
         if !check.past_refused || refused.contains(&at) {
             return Err(reason);
         }
@@ -126,6 +143,11 @@ pub(crate) fn run(check: &Check<'_>, network: &Network) -> Result<usize> {
     let (mut applied, applied_utxo) = parts(&ledger);
     let (reloaded_state, reloaded_utxo) = parts(&reloaded);
     let mut differences = refused.len();
+    for (replies, different) in replies.iter().zip(answered) {
+        differences += different.with_context(|| {
+            format!("the replies are for {}, no block on the way", replies.point)
+        })?;
+    }
     println!("\ndugite's state against the same after a save and a load:");
     differences += report(&tree_of(&applied), &tree_of(&reloaded_state), check.show);
     differences += report_utxo(&applied_utxo, &reloaded_utxo);
@@ -152,6 +174,7 @@ fn apply_all(
     blocks: &[Vec<u8>],
     trusted: &BTreeSet<usize>,
     network: &Network,
+    applied: &mut dyn FnMut(&LedgerState) -> Result<()>,
 ) -> std::result::Result<(), (usize, anyhow::Error)> {
     for (at, cbor) in blocks.iter().enumerate() {
         let mode = if trusted.contains(&at) {
@@ -159,7 +182,9 @@ fn apply_all(
         } else {
             BlockValidationMode::ValidateAll
         };
-        apply_one(ledger, cbor, mode, network).map_err(|e| (at, e))?;
+        apply_one(ledger, cbor, mode, network)
+            .and_then(|()| applied(ledger))
+            .map_err(|e| (at, e))?;
     }
     Ok(())
 }
