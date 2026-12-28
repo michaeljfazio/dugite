@@ -33,7 +33,7 @@ Only use `--release` when running against a live network.
 
 3. **DNS resolution failure.** If topology uses hostnames, ensure DNS is working:
    ```bash
-   nslookup preview-node.play.dev.cardano.org
+   nslookup preprod-node.play.dev.cardano.org
    ```
 
 4. **Stale topology.** Peer addresses may change. Download the latest topology from the [Cardano Operations Book](https://book.world.dev.cardano.org/).
@@ -48,7 +48,7 @@ neither N2N 14 nor 15, or that a local client (`cardano-cli`, a wallet, ogmios) 
 older than cardano-node 10.7.0, which introduced N2C 23. Note that network-magic mismatch produces a *refusal*, not a version
 mismatch — check both. Ensure you are connecting to an up-to-date cardano-node:
 - **Mainnet / Preprod:** cardano-node 10.x+ required
-- **Preview:** cardano-node 11.0.1+ required (preview is at Protocol Version 11; peers running 10.x will reject the handshake)
+- **Preview:** this version of dugite cannot follow it since 28 December 2026, when it entered the Dijkstra era
 
 ## Socket Issues
 
@@ -318,6 +318,24 @@ changed. Check that the genesis files in the configuration and `--database-path`
 belong to the same network. The same error with `slots must increase along a chain`
 means that the stored chain is not a valid one. Every start ends there: import the
 chain into a new directory, and report it with the files of the chunk it names.
+
+### An era that is not supported - node refuses to start
+
+**Error:**
+
+```
+chunk 30500 of the ImmutableDB holds, at slot 131760020, a block of protocol version 12
+(era tag 8, Dijkstra), which this version of dugite does not support. ... The block is
+intact, this is no damage, and nothing was changed. ...
+```
+
+The network has gone on to an era that this version does not know. Preview did on
+28 December 2026. The blocks come from a Mithril import by an older version, or from a newer
+version of the node. Use a version of dugite that supports the era; the database can stay as
+it is. `mithril-import` ends with the same finding and does not replace the database.
+
+If a block before the first one of that era is damaged, the chain is cut there, as
+[above](#stored-chain-damaged).
 
 ### Chunk reconciliation and quarantine on open
 

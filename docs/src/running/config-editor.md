@@ -64,8 +64,8 @@ running, or if the discovered processes have no readable config file.
 a named network in one shot:
 
 ```bash
-# Write a preview default config
-dugite-config init --network preview --out config.json
+# Write a preprod default config
+dugite-config init --network preprod --out config.json
 
 # Print to stdout instead
 dugite-config init --network mainnet

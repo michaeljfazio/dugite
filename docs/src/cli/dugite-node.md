@@ -74,9 +74,9 @@ Run as a relay node with no block production keys:
 
 ```bash
 dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock \
   --host-addr 0.0.0.0 \
   --port 3001
@@ -88,9 +88,9 @@ Run as a block producer by providing all three key/certificate paths:
 
 ```bash
 dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock \
   --host-addr 0.0.0.0 \
   --port 3001 \
@@ -172,22 +172,24 @@ dugite-node mithril-import [OPTIONS]
 | Network | Magic |
 |---------|-------|
 | Mainnet | `764824073` |
-| Preview | `2` |
 | Preprod | `1` |
+| Preview | `2` |
 
-### Example: Preview Testnet
+Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
+
+### Example: Preprod Testnet
 
 ```bash
 dugite-node mithril-import \
-  --network-magic 2 \
-  --database-path ./db-preview \
+  --network-magic 1 \
+  --database-path ./db-preprod \
   --temp-dir ./mithril-tmp
 
 # Then start the node to sync from the snapshot to tip
 dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock
 ```
 
@@ -199,4 +201,4 @@ The import process:
 4. Imports blocks into ChainDB with CRC32 verification
 5. Replaces the database in `--database-path`, unless `--skip-if-present` is given and it has blocks
 
-On preview testnet, importing ~4M blocks takes approximately 2 minutes.
+On the preview testnet, before that era, importing ~4M blocks takes approximately 2 minutes.

@@ -7,8 +7,10 @@ Dugite can connect to any Cardano network. Each network is identified by a uniqu
 | Network | Magic | Description |
 |---------|-------|-------------|
 | **Mainnet** | `764824073` | The production Cardano network |
+| **Preprod** | `1` | Stable testnet that mirrors mainnet behavior. Start here |
 | **Preview** | `2` | Fast-moving testnet for early feature testing |
-| **Preprod** | `1` | Stable testnet that mirrors mainnet behavior |
+
+Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 ## Ready-Made Configs
 
@@ -27,13 +29,13 @@ config/preprod/{...}
 Paths inside them are relative, so they work in place:
 
 ```bash
-just run-relay preview        # or: just run-bp preview
+just run-relay preprod        # or: just run-bp preprod
 
 # equivalently
 dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock \
   --host-addr 0.0.0.0 --port 3001
 ```
@@ -99,9 +101,9 @@ dugite-node run \
 
 ## Connecting to Preview Testnet
 
-> **Note:** Preview testnet is at Protocol Version 11 (PV11). Peers running
-> cardano-node 10.x will reject the connection with a version mismatch. Use
-> cardano-node 11.0.1+ for any preview peer or soak rig.
+> **Note:** Preview entered the Dijkstra era (protocol version 12) on 28 December 2026.
+> This version of dugite cannot follow it, with any setting: a node syncs up to that
+> point and no further, and a Mithril import of preview is refused. Use preprod.
 
 Create a `config-preview.json`. The shipped `config/preview/config.json` is
 cardano-node 11.2.4's, which leaves `ExperimentalHardForksEnabled` off: the node

@@ -1,6 +1,6 @@
 # Quick Start
 
-This guide walks you through getting Dugite running on the Cardano preview testnet.
+This guide walks you through getting Dugite running on the Cardano preprod testnet. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 > **Dugite is in early development and is not recommended for production use.** Run it on testnets only — see [Project Status](./introduction.md#project-status).
 
@@ -40,8 +40,8 @@ Import a Mithril-certified snapshot to skip syncing the chain from genesis:
 
 ```bash
 dugite-node mithril-import \
-  --network-magic 2 \
-  --database-path ./db-preview \
+  --network-magic 1 \
+  --database-path ./db-preprod \
   --temp-dir ./mithril-tmp
 ```
 
@@ -53,7 +53,7 @@ This downloads the latest snapshot from the Mithril aggregator, verifies its cer
 Or via the justfile:
 
 ```bash
-just mithril-import preview
+just mithril-import preprod
 ```
 
 ## 3. Run the Node
@@ -62,9 +62,9 @@ Dugite ships with configuration files for `mainnet`, `preview`, and `preprod`, u
 
 ```bash
 dugite-node run \
-  --config config/preview/config.json \
-  --topology config/preview/topology.json \
-  --database-path ./db-preview \
+  --config config/preprod/config.json \
+  --topology config/preprod/topology.json \
+  --database-path ./db-preprod \
   --socket-path ./node.sock \
   --host-addr 0.0.0.0 \
   --port 3001
@@ -73,13 +73,13 @@ dugite-node run \
 Or via the top-level [justfile](./development.md):
 
 ```bash
-just run-relay preview
+just run-relay preprod
 ```
 
 The node will:
 1. Load the configuration and genesis files
 2. Replay imported blocks through the ledger (builds UTxO set, protocol params, delegations)
-3. Connect to preview testnet peers
+3. Connect to preprod testnet peers
 4. Sync remaining blocks to chain tip
 
 Progress is logged every 5 seconds, showing sync percentage, blocks-per-second throughput, UTxO count, and epoch number. Logs go to stdout by default; add `--log-output file --log-dir /var/log/dugite` for file logging. See [Logging](./running/logging.md) for all options.
@@ -92,20 +92,20 @@ Once the node is running, query it using the CLI via the Unix domain socket:
 # Query the current tip
 dugite-cli query tip \
   --socket-path ./node.sock \
-  --testnet-magic 2
+  --testnet-magic 1
 ```
 
 Example output (field order matches cardano-cli 10.x — alphabetical, no `network` field):
 
 ```json
 {
-    "block": 4094745,
-    "epoch": 1232,
+    "block": 4265661,
+    "epoch": 262,
     "era": "Conway",
-    "hash": "8498ccda...",
-    "slot": 106453897,
-    "slotInEpoch": 9097,
-    "slotsToEpochEnd": 77303,
+    "hash": "a1b2c3d4...",
+    "slot": 111661041,
+    "slotInEpoch": 118641,
+    "slotsToEpochEnd": 313359,
     "syncProgress": "100.00"
 }
 ```
@@ -114,20 +114,20 @@ Example output (field order matches cardano-cli 10.x — alphabetical, no `netwo
 # Query protocol parameters
 dugite-cli query protocol-parameters \
   --socket-path ./node.sock \
-  --testnet-magic 2
+  --testnet-magic 1
 
 # Query mempool
 dugite-cli query tx-mempool info \
   --socket-path ./node.sock \
-  --testnet-magic 2
+  --testnet-magic 1
 ```
 
 ## 5. Check Metrics
 
-Prometheus metrics are served on port **12796** by default — deliberately offset from cardano-node's 12798 so both can run on the same host. Override with `--metrics-port`, or the `MetricsPort` field in `config.json` (the shipped configs set 12796 explicitly).
+Prometheus metrics are served on the port of the `MetricsPort` field in `config.json`: **12799** in the shipped preprod config, 12800 in mainnet's. Without the field it is 12796. All differ from cardano-node's 12798, so both can run on the same host. Override with `--metrics-port`.
 
 ```bash
-curl -s http://localhost:12796/metrics | grep dugite_sync_progress
+curl -s http://localhost:12799/metrics | grep dugite_sync_progress
 # dugite_sync_progress_percent 10000
 ```
 
@@ -136,7 +136,7 @@ The value is a percentage scaled by 100 — divide by 100 for percent.
 ## Next Steps
 
 - [Configuration](./running/configuration.md) — Detailed configuration options
-- [Networks](./running/networks.md) — Connecting to mainnet, preview, or preprod
+- [Networks](./running/networks.md) — Connecting to mainnet, preprod, or preview
 - [Mithril Import](./running/mithril.md) — Fast initial sync details
 - [Monitoring](./running/monitoring.md) — Prometheus metrics endpoint
 - [Kubernetes Deployment](./running/kubernetes.md) — Helm chart for production deployments

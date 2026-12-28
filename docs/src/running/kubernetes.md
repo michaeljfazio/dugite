@@ -17,7 +17,7 @@ The chart is published as an OCI artifact on every tagged release. Install direc
 helm install dugite-relay \
   oci://ghcr.io/michaeljfazio/charts/dugite-node \
   --version 0.9.3 \
-  --set network.name=preview
+  --set network.name=preprod
 ```
 
 The chart version (`0.9.3`) and the node version it deploys (`appVersion
@@ -28,12 +28,14 @@ Or install from a local checkout:
 
 ```bash
 helm install dugite-relay ./charts/dugite-node \
-  --set network.name=preview
+  --set network.name=preprod
 ```
+
+The chart's default network is preview, so give the name. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 This will:
 1. Run a Mithril snapshot import (init container) with the Haskell ancillary state, so that the node does not have to replay the chain.
-2. Start the node syncing with the preview testnet.
+2. Start the node syncing with the preprod testnet.
 3. Create a 100 GiB persistent volume for the chain database.
 4. Expose Prometheus metrics on port 12796.
 
@@ -55,7 +57,7 @@ role: producer
 
 ```yaml
 network:
-  name: preview              # mainnet, preview, or preprod
+  name: preprod              # mainnet, preprod, or preview (the default)
   port: 3001                 # N2N port
   hostAddr: "0.0.0.0"
   diffusionMode: null        # null = node default (InitiatorAndResponder), also for producers

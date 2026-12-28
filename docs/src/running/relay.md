@@ -37,12 +37,12 @@ dugite-node run \
 
 A relay topology combines public peer discovery with a local root pointing to your block producer.
 
-### Preview Testnet Relay
+### Preprod Testnet Relay
 
 ```json
 {
   "bootstrapPeers": [
-    { "address": "preview-node.play.dev.cardano.org", "port": 3001 }
+    { "address": "preprod-node.play.dev.cardano.org", "port": 3001 }
   ],
   "localRoots": [
     {
@@ -60,7 +60,7 @@ A relay topology combines public peer discovery with a local root pointing to yo
     { "accessPoints": [], "advertise": false }
   ],
   "peerSnapshotFile": "peer-snapshot.json",
-  "useLedgerAfterSlot": 125712163
+  "useLedgerAfterSlot": 136598413
 }
 ```
 
