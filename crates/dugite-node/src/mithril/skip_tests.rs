@@ -301,3 +301,35 @@ fn an_import_that_cannot_mark_the_network_replaces_nothing() {
     .expect("control");
     refuse_unfinished_import(&db).unwrap();
 }
+
+/// A snapshot that goes on in an era this program does not support does not replace the
+/// database, and the import does not end with success.
+#[test]
+fn an_import_of_an_unsupported_era_replaces_nothing() {
+    let dijkstra = include_bytes!(
+        "../../../dugite-serialization/tests/fixtures/preview_dijkstra_block_5003366.cbor"
+    );
+    for (crc_is_right, refused) in [(true, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, target) = (dir.path().join("db"), dir.path().join("target"));
+        used_database(&db);
+        download(&target);
+        let crc = |_: usize, block: &[u8]| crc32fast::hash(block) ^ u32::from(!crc_is_right);
+        let blocks = [(131_763_848, dijkstra.to_vec())];
+        write_test_chunk_with_crc(&target.join("immutable"), 2, &blocks, true, crc);
+        let before = (files(&db), files(&target));
+        let result = replace(&db, &target, true);
+        assert_eq!(result.is_err(), refused, "{result:?}");
+        let Err(e) = result else { continue };
+        let text = format!("{e:#}");
+        for part in [
+            "slot 131763848",
+            "era tag 8",
+            "protocol version 12",
+            "was not replaced",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!((files(&db), files(&target)) == before, "a file was changed");
+    }
+}

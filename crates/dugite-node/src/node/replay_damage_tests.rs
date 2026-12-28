@@ -972,8 +972,11 @@ async fn a_chunk_whose_index_is_gone_stops_the_replay_and_the_next_start_restore
     }
 }
 
-/// An era tag that no era has. The header can still be read.
+/// An era tag that no era has: one of a later era, for all this version knows. The header can
+/// still be read.
 const NO_ERA: u8 = 20;
+/// The tag of a supported era, Alonzo, whose blocks have another form.
+const OTHER_ERA: u8 = 5;
 /// An empty byte string where the era tag belongs: CBOR, but no header is found.
 const NO_TAG: u8 = 0x40;
 
@@ -1009,38 +1012,65 @@ fn make_undecodable(dir: &Path, block: &Stored, tag: u8, with_crc: bool) -> u64 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_intact_block_that_does_not_decode_halts_every_start_and_is_never_cut() {
     let storage = lsm_storage();
-    let (mut dir, chain) = image(&storage).await;
-    make_undecodable(dir.path(), &chain[1], NO_ERA, true);
-    let files = chunk_files(dir.path());
-    for checks_every_block in [false, true, true] {
-        if checks_every_block {
-            let _ = std::fs::remove_file(clean_marker(dir.path()));
+    let (clean, chain) = image(&storage).await;
+    for tag in [OTHER_ERA, NO_TAG] {
+        let mut dir = copy_of(clean.path());
+        make_undecodable(dir.path(), &chain[1], tag, true);
+        let files = chunk_files(dir.path());
+        for checks_every_block in [false, true, true] {
+            let what = format!("{tag:#x}, every block checked: {checks_every_block}");
+            if checks_every_block {
+                let _ = std::fs::remove_file(clean_marker(dir.path()));
+            }
+            let mut node = build_node(dir.path(), storage.clone());
+            let err = start(&mut node).await.expect_err("it does not decode");
+            assert!(err.contains("ledger halted: "), "{what}: {err}");
+            assert!(err.contains("report it"), "{what}: {err}");
+            assert_eq!(
+                node.ledger_state.read().await.tip.point,
+                chain[0].point(),
+                "{what}"
+            );
+            assert!(node
+                .chain_db
+                .read()
+                .await
+                .storage_failure()
+                .borrow()
+                .is_none());
+            drop(node);
+            assert!(
+                chunk_files(dir.path())
+                    .iter()
+                    .map(|f| &f.1)
+                    .eq(files.iter().map(|f| &f.1)),
+                "nothing is cut or written again ({what})"
+            );
+            dir = copy_of(dir.path());
         }
-        let mut node = build_node(dir.path(), storage.clone());
-        let err = start(&mut node).await.expect_err("it does not decode");
-        assert!(err.contains("ledger halted: "), "{err}");
-        assert!(err.contains("report it"), "{err}");
-        assert_eq!(
-            node.ledger_state.read().await.tip.point,
-            chain[0].point(),
-            "{checks_every_block}"
-        );
-        assert!(node
-            .chain_db
-            .read()
-            .await
-            .storage_failure()
-            .borrow()
-            .is_none());
-        drop(node);
-        assert!(
-            chunk_files(dir.path())
-                .iter()
-                .map(|f| &f.1)
-                .eq(files.iter().map(|f| &f.1)),
-            "nothing is cut or written again (every block checked: {checks_every_block})"
-        );
-        dir = copy_of(dir.path());
+    }
+}
+
+/// An intact block of a later era is no fault of the decoder: this version does not support
+/// it. A start that checks every stored block ends in the ImmutableDB, and cuts nothing. (One
+/// after a clean stop looks at the end of the chain, where such blocks are.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intact_block_of_an_unsupported_era_ends_the_start_and_is_never_cut() {
+    let storage = lsm_storage();
+    let (dir, chain) = image(&storage).await;
+    make_undecodable(dir.path(), &chain[1], NO_ERA, true);
+    std::fs::remove_file(clean_marker(dir.path())).unwrap();
+    let files = chunk_files(dir.path());
+    for _ in 0..2 {
+        let config = node_config_with(dir.path(), TWO_CHUNKS.byron_k);
+        let Err(refused) = try_build_node_with_config(dir.path(), storage.clone(), config) else {
+            panic!("the node starts");
+        };
+        let text = format!("{refused:#}");
+        for part in ["era tag 20", "does not support", "nothing was changed"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(chunk_files(dir.path()) == files, "a file was changed");
     }
 }
 

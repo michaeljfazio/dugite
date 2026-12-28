@@ -654,6 +654,7 @@ fn put_in_place(
     }
     let dest_immutable = database_path.join("immutable");
     refuse_another_chain(database_path, network_magic, &src_immutable)?;
+    refuse_unsupported_era(database_path, target_dir)?;
     // Not only in step 7: ending there leaves the mark, and every later import would delete the
     // blocks and download the chain again.
     require_ledger_state(
@@ -974,6 +975,22 @@ fn refuse_another_chain(database_path: &Path, network_magic: u64, src: &Path) ->
             database_path.display(),
             name(old),
             name(new),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a download that goes on in an era this program does not support: no start would get
+/// past it, and the database that is there may be one this program can use.
+fn refuse_unsupported_era(database_path: &Path, target_dir: &Path) -> Result<()> {
+    let immutable = target_dir.join("immutable");
+    if let Some(found) = dugite_storage::immutable_validation::unsupported_end(&immutable)? {
+        anyhow::bail!(
+            "The import stops: in the downloaded snapshot, {found}. The download is intact, but \
+             this version cannot follow this network. The database in {} was not replaced. Use a \
+             version of dugite that supports this era. The download in {} can be deleted",
+            database_path.display(),
+            target_dir.display(),
         );
     }
     Ok(())
