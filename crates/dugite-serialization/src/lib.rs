@@ -13,7 +13,9 @@ pub use cbor::*;
 pub use decode_bounded::*;
 pub use encode::*;
 pub use error::*;
-pub use leios::{decode_leios_vote, encode_leios_vote};
+pub use leios::{
+    decode_endorser_block, decode_leios_vote, encode_endorser_block, encode_leios_vote,
+};
 
 // Public block / transaction decode API — routes through the in-house
 // multi-era decoder under `decode/`.
