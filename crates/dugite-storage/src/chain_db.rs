@@ -12,6 +12,7 @@ use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, trace, warn};
 
@@ -20,6 +21,7 @@ use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
 use crate::immutable_validation::{
     first_block, shelley_body_check, BodyCheck, FirstBlock, GenesisStart, StartOf,
 };
+use crate::leios_db::{EbStoreError, LeiosDb, Limits};
 use crate::stop::{StopCause, StopState};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 use crate::write_failure::WriteFailure;
@@ -70,6 +72,8 @@ pub enum ChainDBError {
         path: String,
         source: std::io::Error,
     },
+    #[error("the store of endorser blocks: {0}")]
+    EndorserBlocks(#[from] EbStoreError),
 }
 
 impl ChainDBError {
@@ -375,6 +379,8 @@ pub struct ChainDB {
     open_prune: UnreachablePrune,
     /// Whether this ChainDB may still be changed; the same for both databases.
     stop: StopState,
+    /// `None` when this is open for reading.
+    leios: Option<Arc<LeiosDb>>,
     /// Exclusive advisory lock on the database directory (issue #929).
     /// Held for the lifetime of this ChainDB; released on drop / process
     /// death. Prevents a second dugite process from interleaving writes.
@@ -516,6 +522,7 @@ impl ChainDB {
             loe_view: None,
             open_prune: UnreachablePrune::default(),
             stop,
+            leios: None,
             _dir_lock: dir_lock,
         })
     }
@@ -524,6 +531,12 @@ impl ChainDB {
     /// [`Self::open_read_only`] goes on without one, when there is no lock file.
     pub fn is_locked(&self) -> bool {
         self._dir_lock.is_some()
+    }
+
+    /// The endorser blocks that the blocks of this ChainDB announce. `None` when it is open for
+    /// reading only.
+    pub fn endorser_blocks(&self) -> Option<&Arc<LeiosDb>> {
+        self.leios.as_ref()
     }
 
     /// See [`ImmutableDB::findings`].
@@ -612,6 +625,14 @@ impl ChainDB {
                 "ChainDB: ImmutableDB tip"
             );
         }
+
+        let leios = LeiosDb::open(
+            db_path,
+            immutable_tip.map(|(slot, _, _)| slot),
+            chunk_size,
+            Limits::default(),
+            immutable.stop_state(),
+        )?;
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
@@ -724,6 +745,7 @@ impl ChainDB {
             loe_view: None,
             open_prune,
             stop,
+            leios: Some(leios),
             _dir_lock: Some(dir_lock),
         })
     }

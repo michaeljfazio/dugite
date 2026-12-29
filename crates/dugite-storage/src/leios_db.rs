@@ -6,13 +6,23 @@
 //! applied once the closure of its predecessor's announcement is complete.
 //!
 //! [`EndorserBlocks`] is what the network side and the chain side share. Its contract is in
-//! `contract_tests`, which every implementation has to pass.
+//! `contract_tests`, which every implementation has to pass. [`LeiosDb`] is the one of the node.
 //!
 //! Every call can read or write files: call it where blocking is allowed. The exceptions are
 //! [`EndorserBlocks::is_complete`] and [`EndorserBlocks::complete_points`], which chain selection
 //! asks for every candidate.
 
+mod immutable;
+#[cfg(test)]
+mod tests;
+mod volatile;
+
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::leios::{EbReference, LeiosPoint};
@@ -20,7 +30,14 @@ use dugite_primitives::time::SlotNo;
 use dugite_serialization::decode_endorser_block;
 use parking_lot::Mutex;
 
+use crate::immutable_db::sync_dir;
+use crate::stop::{StopCause, StopState};
+#[cfg(test)]
+use crate::write_failure::fault;
 use crate::write_failure::WriteFailure;
+use immutable::Immutable;
+pub use volatile::Limits;
+use volatile::Volatile;
 
 /// Whether every transaction of an endorser block is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +57,9 @@ pub enum EbStoreError {
     /// Its bytes have the announced hash, so whoever announced it is to blame, not the sender.
     #[error("the body does not decode: {0}")]
     Malformed(String),
+    /// No protocol parameters allow it, as they have 32 bits.
+    #[error("the endorser block is too large: {0} bytes of transactions")]
+    TooLarge(u64),
     /// The sender is to blame.
     #[error("transaction {index} is not the one that the endorser block names there")]
     WrongTransaction { index: usize },
@@ -53,10 +73,17 @@ pub enum EbStoreError {
     /// There is no room, and everything stored is needed more.
     #[error("the store of endorser blocks is full")]
     Full,
+    /// A write failed, this one or an earlier one of any database. The node has to stop.
     #[error("{0}")]
-    Write(WriteFailure),
+    Stopped(StopCause),
     #[error("{0}")]
     Read(String),
+    /// Endorser blocks become final in the order of their slots.
+    #[error("endorser block {0} is older than the last one that is final")]
+    OutOfOrder(LeiosPoint),
+    /// A final block certifies it, and it is not complete.
+    #[error("endorser block {0} is not complete")]
+    NotComplete(LeiosPoint),
 }
 
 /// A complete endorser block.
@@ -78,6 +105,13 @@ impl Closure {
             tx
         })
     }
+
+    /// The positions of the transactions that are not the ones the body names.
+    fn damaged(&self) -> Vec<usize> {
+        let transactions = self.transactions().zip(&self.references).enumerate();
+        let damaged = transactions.filter(|(_, (tx, r))| blake2b_256(tx) != r.tx_hash);
+        damaged.map(|(index, _)| index).collect()
+    }
 }
 
 /// The endorser blocks of the chains this node knows.
@@ -89,6 +123,13 @@ impl Closure {
 /// needed. It is fetched again when a block does.
 pub trait EndorserBlocks: Send + Sync {
     /// Store a body. One that is there already stays, with its transactions.
+    ///
+    /// The caller has checked that the body, and the transactions that it names, are not larger
+    /// than the protocol parameters allow (`maxEndorserBlockReferencesSize` and
+    /// `maxEndorserBlockTxsSize`). The place that the body says is set aside at once. In
+    /// cardano-node this is the duty of the caller as well (`writeEbBody`,
+    /// ouroboros-consensus 12.0.1 `LeiosDB/API.hs`). The store only refuses what no value of the
+    /// parameters allows.
     fn put_body(&self, point: LeiosPoint, body: &[u8]) -> Result<Progress, EbStoreError>;
 
     /// Store transactions, each with its position in the endorser block. Ones that are there
@@ -116,7 +157,8 @@ pub trait EndorserBlocks: Send + Sync {
 
     fn is_complete(&self, point: LeiosPoint) -> bool;
 
-    /// The complete endorser blocks announced at `from` or later, ascending.
+    /// The complete endorser blocks announced at `from` or later, ascending. Ones older than the
+    /// last final block can be left out.
     fn complete_points(&self, from: SlotNo) -> Vec<LeiosPoint>;
 }
 
@@ -125,7 +167,13 @@ pub(crate) fn check_body(point: LeiosPoint, body: &[u8]) -> Result<Vec<EbReferen
     if blake2b_256(body) != point.hash {
         return Err(EbStoreError::WrongBody);
     }
-    decode_endorser_block(body).map_err(|e| EbStoreError::Malformed(e.to_string()))
+    let references =
+        decode_endorser_block(body).map_err(|e| EbStoreError::Malformed(e.to_string()))?;
+    let size = references.iter().map(|r| u64::from(r.size)).sum();
+    match size > u64::from(u32::MAX) {
+        true => Err(EbStoreError::TooLarge(size)),
+        false => Ok(references),
+    }
 }
 
 /// Whether each of `transactions` is the one that `references` has at its position.
@@ -142,6 +190,261 @@ pub(crate) fn check_transactions(
         }
     }
     Ok(())
+}
+
+/// The endorser blocks in files, below `leios/` in the database.
+///
+/// In `volatile/` is what arrives. When the block that certifies one is copied to the
+/// ImmutableDB, [`Self::promote`] copies the endorser block to `immutable/` first. So a block in
+/// the ImmutableDB always has its endorser block, whenever the process dies. A volatile one goes
+/// when a block after its announcement is final, whether it was copied or not: no chain that this
+/// node can still select certifies it (`ChainDB/Impl/Background.hs`, ouroboros-consensus 12.0.1).
+///
+/// A write that fails stops the node, as one of the ChainDB does, and as in cardano-node.
+///
+/// cardano-node does not limit the volatile part. Here [`Limits`] holds for those that no stored
+/// block certifies.
+#[derive(Debug)]
+pub struct LeiosDb {
+    files: Mutex<Files>,
+    stop: StopState,
+}
+
+#[derive(Debug)]
+struct Files {
+    volatile: Volatile,
+    immutable: Immutable,
+    /// The slot of the ImmutableDB's tip.
+    final_slot: SlotNo,
+}
+
+impl LeiosDb {
+    /// Open the store of the database in `db_path`, whose ImmutableDB ends at `immutable_tip` and
+    /// has `chunk_slots` slots per chunk.
+    ///
+    /// A crash can leave final endorser blocks without the blocks that certify them. They are
+    /// announced at the tip or later, and are deleted (`truncateImmutable`).
+    pub(crate) fn open(
+        db_path: &Path,
+        immutable_tip: Option<SlotNo>,
+        chunk_slots: u64,
+        limits: Limits,
+        stop: StopState,
+    ) -> Result<Arc<Self>, EbStoreError> {
+        let dir = db_path.join("leios");
+        let final_slot = immutable_tip.unwrap_or(SlotNo(0));
+        let mut immutable = Immutable::open(&dir.join("immutable"), chunk_slots)?;
+        immutable.truncate(final_slot)?;
+        Ok(Arc::new(Self {
+            files: Mutex::new(Files {
+                volatile: Volatile::open(&dir.join("volatile"), limits)?,
+                immutable,
+                final_slot,
+            }),
+            stop,
+        }))
+    }
+
+    /// Do `write`, unless the database is not written any more.
+    fn write<T>(
+        &self,
+        write: impl FnOnce(&mut Files) -> Result<T, EbStoreError>,
+    ) -> Result<T, EbStoreError> {
+        self.read(|files| match self.stop.cause() {
+            Some(cause) => Err(EbStoreError::Stopped(cause)),
+            None => write(files),
+        })
+    }
+
+    /// Do `read`. It can write as well, to note what is damaged.
+    fn read<T>(
+        &self,
+        read: impl FnOnce(&mut Files) -> Result<T, EbStoreError>,
+    ) -> Result<T, EbStoreError> {
+        let result = read(&mut self.files.lock());
+        if let Err(EbStoreError::Stopped(cause)) = &result {
+            self.stop.set(cause.clone());
+        }
+        result
+    }
+
+    /// A stored block certifies this endorser block, which may not be here yet. From now on it is
+    /// not deleted to make room. Not kept on disk: the ChainDB says it again when it opens.
+    pub fn certify(&self, point: LeiosPoint) {
+        self.files.lock().volatile.certify(point);
+    }
+
+    /// Copy endorser blocks, ascending, to those that are final. They are durable when this
+    /// returns, and the blocks that certify them can be copied to the ImmutableDB.
+    pub fn promote(&self, points: &[LeiosPoint]) -> Result<(), EbStoreError> {
+        self.write(|files| {
+            let volatile = &mut files.volatile;
+            let mut new = Vec::new();
+            for point in points {
+                if !files.immutable.holds(*point)? {
+                    new.push(*point);
+                }
+            }
+            files.immutable.append(new.into_iter().map(|point| {
+                let closure = volatile.closure(point)?;
+                Ok((point, closure.ok_or(EbStoreError::NotComplete(point))?))
+            }))
+        })
+    }
+
+    /// The ImmutableDB ends at `slot` now.
+    pub fn set_final(&self, slot: SlotNo) {
+        let mut files = self.files.lock();
+        files.final_slot = files.final_slot.max(slot);
+    }
+
+    /// Delete at most `max` of the volatile endorser blocks that are older than the ImmutableDB's
+    /// tip. How many were.
+    pub fn collect(&self, max: usize) -> Result<usize, EbStoreError> {
+        self.write(|files| files.volatile.collect(files.final_slot, max))
+    }
+}
+
+impl Files {
+    /// `Err` for what nothing can ask for any more.
+    fn check_age(&self, point: LeiosPoint) -> Result<(), EbStoreError> {
+        match point.slot < self.final_slot && !self.volatile.holds(point) {
+            true => Err(EbStoreError::TooOld),
+            false => Ok(()),
+        }
+    }
+}
+
+impl EndorserBlocks for LeiosDb {
+    fn put_body(&self, point: LeiosPoint, body: &[u8]) -> Result<Progress, EbStoreError> {
+        self.write(|files| {
+            if files.immutable.holds(point)? {
+                return Ok(Progress::Complete);
+            }
+            files.check_age(point)?;
+            files.volatile.put_body(point, body)
+        })
+    }
+
+    fn put_transactions(
+        &self,
+        point: LeiosPoint,
+        transactions: &[(usize, &[u8])],
+    ) -> Result<Progress, EbStoreError> {
+        self.write(|files| {
+            if files.immutable.holds(point)? {
+                return Ok(Progress::Complete);
+            }
+            files.volatile.put_transactions(point, transactions)
+        })
+    }
+
+    fn body(&self, point: LeiosPoint) -> Result<Option<Vec<u8>>, EbStoreError> {
+        self.read(|files| {
+            if let Some((body, _)) = files.volatile.read_body(point)? {
+                return Ok(Some(body));
+            }
+            let closure = files.immutable.closure(point)?;
+            Ok(closure.map(|closure| closure.body))
+        })
+    }
+
+    fn transactions(
+        &self,
+        point: LeiosPoint,
+        indices: &[usize],
+    ) -> Result<Option<Vec<Vec<u8>>>, EbStoreError> {
+        self.read(|files| {
+            if files.volatile.holds(point) {
+                return files.volatile.transactions(point, indices);
+            }
+            let Some(closure) = files.immutable.closure(point)? else {
+                return Ok(None);
+            };
+            let transactions = Vec::from_iter(closure.transactions());
+            let wanted = indices.iter().map(|&i| transactions.get(i));
+            Ok(wanted.map(|tx| tx.map(|tx| tx.to_vec())).collect())
+        })
+    }
+
+    fn missing(&self, point: LeiosPoint) -> Option<Vec<usize>> {
+        let files = self.files.lock();
+        let volatile = files.volatile.missing(point);
+        volatile.or_else(|| matches!(files.immutable.holds(point), Ok(true)).then(Vec::new))
+    }
+
+    fn closure(&self, point: LeiosPoint) -> Result<Option<Closure>, EbStoreError> {
+        self.read(|files| match files.volatile.closure(point)? {
+            Some(closure) => Ok(Some(closure)),
+            None => files.immutable.closure(point),
+        })
+    }
+
+    fn is_complete(&self, point: LeiosPoint) -> bool {
+        let files = self.files.lock();
+        files.volatile.is_complete(point) || matches!(files.immutable.holds(point), Ok(true))
+    }
+
+    fn complete_points(&self, from: SlotNo) -> Vec<LeiosPoint> {
+        self.files.lock().volatile.complete_points(from)
+    }
+}
+
+fn write_error(operation: &'static str, path: &Path, error: &io::Error) -> EbStoreError {
+    EbStoreError::Stopped(StopCause::WriteFailed(WriteFailure {
+        database: "store of endorser blocks",
+        operation,
+        path: PathBuf::from(path),
+        reason: error.to_string(),
+        kind: error.kind(),
+        os_error: error.raw_os_error(),
+    }))
+}
+
+fn read_error(path: &Path, error: &io::Error) -> EbStoreError {
+    let path = path.display();
+    EbStoreError::Read(format!(
+        "the endorser blocks in {path} cannot be read: {error}"
+    ))
+}
+
+/// Before every change to the files: where a test makes it fail.
+fn step() -> io::Result<()> {
+    #[cfg(test)]
+    fault::point(fault::Step::Leios)?;
+    Ok(())
+}
+
+/// Write all of `bytes` at `offset`. A test can cut it off half-way.
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(test)]
+    if let Err(e) = step() {
+        file.write_all_at(&bytes[..bytes.len() / 2], offset)?;
+        return Err(e);
+    }
+    file.write_all_at(bytes, offset)
+}
+
+/// Make `dir`, below the database's directory, if it is not there.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    step()?;
+    std::fs::create_dir_all(dir)?;
+    for parent in dir.ancestors().skip(1).take(2) {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// What is in `dir`. Nothing, if it does not exist.
+fn files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(files) => files.map(|file| Ok(file?.path())).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// [`EndorserBlocks`] without files and without a limit, for tests.

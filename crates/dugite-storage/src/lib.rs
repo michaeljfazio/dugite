@@ -34,7 +34,9 @@ pub use config::{
     UtxoConfig,
 };
 pub use immutable_db::{ImmutableDB, StorageFailure};
-pub use leios_db::{Closure, EbStoreError, EndorserBlocks, InMemoryEndorserBlocks, Progress};
+pub use leios_db::{
+    Closure, EbStoreError, EndorserBlocks, InMemoryEndorserBlocks, LeiosDb, Progress,
+};
 pub use stop::StopCause;
 pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};
 pub use write_failure::WriteFailure;
