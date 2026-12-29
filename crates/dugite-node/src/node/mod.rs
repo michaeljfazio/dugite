@@ -12298,8 +12298,8 @@ impl Node {
             // large-decode permit; unlike a validation (`serve.rs`) this pass waits for it
             // there and does not start again. That would gain nothing here: the pass runs on the run
             // loop, which is also what applies the next block, so the loop waits as long with
-            // the guard given back as with it held. The wait is short of one judgement of one
-            // transaction: while the sync window is open no submitter is judging, block
+            // the guard given back as with it held. The wait is short of one judgement for
+            // each pooled transaction with a large script, not for the pass as a whole: while the sync window is open no submitter is judging, block
             // application and the deferred phase-2 run are this loop's own work, and what is
             // left to hold the permit is one RPC validation or evaluation at a time. It arises
             // only in a pass that decodes scripts at all (a changed phase-2 basis, or the
