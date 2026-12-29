@@ -289,6 +289,8 @@ pub struct LedgerState {
     /// apply-time horizon check is skipped (warn-only) — never a false
     /// fatality. Not persisted in snapshots (per-block transient).
     pub phase2_apply_horizon: Option<u64>,
+    /// The endorser blocks that blocks certify, see [`Self::set_endorser_blocks`].
+    pub(crate) endorser_blocks: Option<Arc<dyn crate::eras::endorser_block::EndorserBlockSource>>,
 }
 
 /// Pending reward update matching Haskell's RUPD structure.
@@ -1992,6 +1994,7 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             genesis_config: None,
             phase2_apply_horizon: None,
+            endorser_blocks: None,
         }
     }
 
@@ -2712,6 +2715,7 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY, // Set by `apply_genesis_config`
             genesis_config: None,
             phase2_apply_horizon: None,
+            endorser_blocks: None,
         };
 
         // The imported pulser's plan must reproduce, through this node's own
@@ -2838,6 +2842,7 @@ impl LedgerState {
             max_lovelace_supply: self.max_lovelace_supply,
             genesis_config: self.genesis_config.clone(),
             phase2_apply_horizon: None,
+            endorser_blocks: None,
         }
     }
 
@@ -3023,6 +3028,7 @@ impl LedgerState {
         // The snapshot is of an earlier block of the chain this ledger was on, or
         // of another chain: what the two share of the history is kept.
         snapshot_state.header_history = self.header_history.take();
+        snapshot_state.endorser_blocks = self.endorser_blocks.take();
         *self = snapshot_state;
         self.rewind_header_history();
     }
@@ -5128,6 +5134,20 @@ pub enum LedgerError {
          whose transactions this node does not have"
     )]
     EndorserBlockMissing { slot: u64, endorser_block: Hash32 },
+    /// A Dijkstra block has a valid certificate for an endorser block that this ledger cannot
+    /// apply. No verdict on the block: a quorum of the stake says that the endorser block does
+    /// apply. The node has to stop, as cardano-node does (`InvalidEndorserBlockReferences`,
+    /// `UndecodableEndorserBlock`).
+    #[error(
+        "The block {block} at slot {slot} has a valid Leios certificate for the endorser block \
+         {endorser_block}, which cannot be applied: {reason}"
+    )]
+    EndorserBlockDoesNotApply {
+        slot: u64,
+        block: Hash32,
+        endorser_block: Hash32,
+        reason: String,
+    },
     /// Phase-2 collection/context error on a block transaction — Haskell
     /// `UtxosFailure (CollectErrors …)` (Babbage+), raised regardless of
     /// the `is_valid` tag. Block-fatal at apply (#733): a block containing

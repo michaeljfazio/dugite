@@ -24,7 +24,8 @@ use crate::state::{BlockValidationMode, LedgerError, LedgerState};
 /// is not applied (`LeiosCertEbNotApplied`), but cardano-node does not let it come to that: it
 /// verifies the certificate when the block arrives and leaves the block out of chain selection
 /// until it has the endorser block (ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`,
-/// `checkLeiosCert` and `ignoreParkedCertRBSuc`). So that comes last here, and is no verdict.
+/// `checkLeiosCert` and `ignoreParkedCertRBSuc`). So that is no verdict, and the caller asks for
+/// it after this.
 ///
 /// When a block of this node's own chain is applied again, the certificate is not verified again,
 /// as no signature is (`reapplySTS`).
@@ -84,12 +85,6 @@ pub(crate) fn check(
             .collect();
         verify_certificate(&seats, total, &quorum, announced.header_hash.as_ref(), cert)
             .map_err(|e| invalid(format!("LeiosCert{e}")))?;
-    }
-    if !announced.is_applied {
-        return Err(LedgerError::EndorserBlockMissing {
-            slot: slot.0,
-            endorser_block: announced.announcement.hash,
-        });
     }
     Ok(())
 }

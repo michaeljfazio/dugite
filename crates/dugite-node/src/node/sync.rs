@@ -1041,6 +1041,9 @@ impl Node {
                                 &mut ls, &seq, next_slot, &next_hash,
                             );
                         }
+                        if self.halt_at_an_unjudged_block(&error) {
+                            break;
+                        }
                         if is_context_dependent_failure(&error) {
                             warn!(
                                 slot = next_slot.0,
@@ -2550,6 +2553,9 @@ impl Node {
                                             crate::node::undo_failed_block_apply(
                                                 &mut ls, &seq, next_slot, &next_hash,
                                             );
+                                        }
+                                        if self.halt_at_an_unjudged_block(&e) {
+                                            break;
                                         }
                                         let parent_point = ls.tip.point.clone();
                                         drop(ls);

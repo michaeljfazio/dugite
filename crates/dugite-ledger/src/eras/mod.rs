@@ -12,6 +12,7 @@ pub mod common;
 pub mod conway;
 pub mod dijkstra;
 pub(crate) mod dijkstra_pool;
+pub mod endorser_block;
 mod epoch_steps;
 pub(crate) mod leios_cert;
 pub mod shelley;

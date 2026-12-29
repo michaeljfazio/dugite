@@ -10279,6 +10279,16 @@ impl Node {
                                         self.publish_ledger_view(&ls);
                                         delta
                                     }
+                                    Err(e) if self.halt_at_an_unjudged_block(&e) => {
+                                        let seq = self.ledger_seq.read().await;
+                                        undo_failed_block_apply(
+                                            &mut ls,
+                                            &seq,
+                                            fork_slot,
+                                            &fork_block.header.header_hash,
+                                        );
+                                        return false;
+                                    }
                                     Err(e) => {
                                         if !refused::endorser_block_is_missing(&e, &fork_block) {
                                             warn!(
@@ -11532,6 +11542,9 @@ impl Node {
                     }
                     let parent_point = ls.tip.point.clone();
                     drop(ls);
+                    if self.halt_at_an_unjudged_block(&e) {
+                        return BlockOutcome::NotStored(e.to_string());
+                    }
                     self.metrics
                         .block_apply_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -15585,6 +15598,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod leios_ledger_tests;
 #[cfg(test)]
 mod linked_task_tests;
 #[cfg(test)]

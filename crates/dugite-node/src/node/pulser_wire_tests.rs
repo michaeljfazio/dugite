@@ -35,11 +35,13 @@ pub(super) async fn ask_with(ledger: LedgerState, query: &[u8]) -> Vec<u8> {
     ask_node(&h.node, query).await
 }
 
-/// `node`'s reply to the Conway query `query`, an array.
+/// `node`'s reply to the query `query`, an array, of the era of its ledger: Dijkstra, or Conway.
 pub(super) async fn ask_node(node: &super::Node, query: &[u8]) -> Vec<u8> {
     node.update_query_state().await;
-    // `[3, [0, [0, [6, query]]]]`: `MsgQuery (BlockQuery (QueryIfCurrent _))`, Conway.
-    let query = [&[0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06][..], query].concat();
+    let is_dijkstra = node.ledger_state.read().await.era == dugite_primitives::era::Era::Dijkstra;
+    let era = if is_dijkstra { 7 } else { 6 };
+    // `[3, [0, [0, [era, query]]]]`: `MsgQuery (BlockQuery (QueryIfCurrent _))`.
+    let query = [&[0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, era][..], query].concat();
     let result = node.query_handler.read().await.handle_query_cbor(&query);
     assert!(
         !matches!(result, QueryResult::Error(_)),
