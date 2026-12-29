@@ -12295,8 +12295,8 @@ impl Node {
                 forge_snapshot::with_horizon(ls.slot_config, &history, &ls.tip.point)
             };
             // The judgements below hold the ledger's read guard and can wait for the
-            // large-decode permit; unlike a validation (`serve.rs`) this pass does not reserve
-            // the permit and start again. It would gain nothing here: the pass runs on the run
+            // large-decode permit; unlike a validation (`serve.rs`) this pass waits for it
+            // there and does not start again. That would gain nothing here: the pass runs on the run
             // loop, which is also what applies the next block, so the loop waits as long with
             // the guard given back as with it held. The wait is short of one judgement of one
             // transaction: while the sync window is open no submitter is judging, block
@@ -12312,9 +12312,7 @@ impl Node {
             //
             // The era is read in a statement of its own, so the era history's read guard is
             // gone before a tx is judged: the judgement can wait for the large-decode permit
-            // (`dugite_uplc::big_decode`), and a validation that holds the permit reads the era
-            // history itself. With a writer of the history waiting between the two, a guard
-            // kept over the judgement would close a circle.
+            // (`dugite_uplc::big_decode`), and others need the history meanwhile.
             let ledger_era = self.era_history.read().await.current_era().to_era_index();
             if let Ok(ledger_era) = u16::try_from(ledger_era) {
                 forge_snapshot::rematch_pool(
@@ -15555,6 +15553,8 @@ mod inbound_peer_tests;
 mod intersection_tests;
 #[cfg(test)]
 mod kes_hot_key_tests;
+#[cfg(test)]
+mod large_decode_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
 #[cfg(test)]

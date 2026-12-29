@@ -1819,7 +1819,7 @@ fn verify_witness_signatures<W: HasWitnessFields + Sync>(
     tx_hash_bytes: &[u8],
 ) -> Vec<ValidationError> {
     use rayon::prelude::*;
-    // A thread that has the large-decode permit (a validation reserves it for a whole
+    // A thread that has the large-decode permit (a validation keeps it for the rest of its
     // judgement) checks the signatures itself: the pool's workers may all be phase-2 items
     // that wait for that permit, and this thread would wait for them. Same errors in the same
     // order either way. It costs little: a tx of 16 KiB has room for about 160 signatures.

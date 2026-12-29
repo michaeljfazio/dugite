@@ -92,7 +92,7 @@ pub(super) fn params() -> ProtocolParameters {
 }
 
 /// PlutusV3 `\ctx -> ()`: passes whatever budget its redeemer declares.
-fn always_succeeds() -> Vec<u8> {
+pub(super) fn always_succeeds() -> Vec<u8> {
     Program {
         version: Program::version_triple(1, 1, 0),
         term: Term::Lam(Rc::new(Term::Const(Constant::Unit))),
@@ -126,7 +126,12 @@ pub(super) fn tx_bytes_until(i: u32, shape: Shape, p: &ProtocolParameters, ttl: 
 }
 
 /// As [`tx_bytes`], minting under `script`.
-fn tx_bytes_with_script(i: u32, shape: Shape, p: &ProtocolParameters, script: Vec<u8>) -> Vec<u8> {
+pub(super) fn tx_bytes_with_script(
+    i: u32,
+    shape: Shape,
+    p: &ProtocolParameters,
+    script: Vec<u8>,
+) -> Vec<u8> {
     build_tx_bytes(i, shape, p, script, None)
 }
 
@@ -1626,9 +1631,9 @@ async fn per_block_revalidation_of_a_full_pool_of_max_ex_units_txs() {
 /// `admit_n2c_tx_stamped` (N2C, via `n2c_on_accepted`), `validate_then_admit` (N2N, via
 /// `admit_n2n_tx`) and `NodeRpcAdapter::submit_tx`. The forge and rollback paths remove or
 /// revalidate pooled txs and never insert.
-struct Env {
-    f: Fixture,
-    adapter: crate::rpc_adapter::NodeRpcAdapter,
+pub(super) struct Env {
+    pub(super) f: Fixture,
+    pub(super) adapter: crate::rpc_adapter::NodeRpcAdapter,
     rt: tokio::runtime::Handle,
 }
 
@@ -1762,7 +1767,7 @@ const ROWS: &[Row] = &[
     },
 ];
 
-async fn env_over(ledger: LedgerState) -> Arc<Env> {
+pub(super) async fn env_over(ledger: LedgerState) -> Arc<Env> {
     let f = fixture(ledger);
     let h =
         super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
