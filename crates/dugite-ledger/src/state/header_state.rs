@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use dugite_primitives::block::{BlockHeader, EbReferencesAnnouncement, Point, Tip};
+use dugite_primitives::dijkstra_params::DijkstraPParams;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
 use dugite_primitives::leios::{Certifiable, LeiosHeaderLimits, WhyNotCertifiable};
@@ -808,15 +809,26 @@ impl LedgerState {
     /// The limits of the parameters for the Leios part of a header at `slot`. For a slot past
     /// the fork that starts Dijkstra they are the genesis's, which the translation applies.
     pub fn leios_header_limits_at(&self, slot: u64) -> Option<LeiosHeaderLimits> {
+        self.with_dijkstra_params_at(slot, |params| {
+            LeiosHeaderLimits::new(params, self.slot_config.slot_length)
+        })
+    }
+
+    /// `f` of the Dijkstra parameters of a block at `slot` after this ledger's tip, `None` in an
+    /// earlier era.
+    pub(crate) fn with_dijkstra_params_at<T>(
+        &self,
+        slot: u64,
+        f: impl FnOnce(&DijkstraPParams) -> T,
+    ) -> Option<T> {
         let params = self.ticked_protocol_params(slot);
-        let params = match (&params.dijkstra, &self.dijkstra_genesis) {
-            (Some(own), _) => own,
+        match (&params.dijkstra, &self.dijkstra_genesis) {
+            (Some(own), _) => Some(f(own)),
             (None, Some(genesis)) if self.era_at_slot_after_tick(slot) == Era::Dijkstra => {
-                &genesis.pparams
+                Some(f(&genesis.pparams))
             }
-            _ => return None,
-        };
-        Some(LeiosHeaderLimits::new(params, self.slot_config.slot_length))
+            _ => None,
+        }
     }
 
     /// A history with the state of our tip only, in place of the one we have.

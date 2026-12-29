@@ -568,12 +568,9 @@ fn apply_phase2_outcomes_with(
     Ok(())
 }
 
-/// The rules of Dijkstra's BBODY about certificates, before anything of the block is applied and
-/// in every mode (cardano-ledger 12.0.1, `Dijkstra/Rules/Bbody.hs:428-451`).
-///
-/// A block that breaks one of them is invalid. One with a Leios certificate that breaks none may
-/// be valid, but dugite cannot verify the certificate and does not have the transactions of the
-/// endorser block it certifies: [`LedgerError::UnsupportedCertificate`] is no verdict on it.
+/// The rules of Dijkstra's BBODY about certificates that need no ledger state, before anything of
+/// the block is applied and in every mode (cardano-ledger 12.0.1, `Dijkstra/Rules/Bbody.hs`
+/// L428-451). What else a Leios certificate has to fulfil is in [`crate::eras::leios_cert`].
 fn check_certificates(block: &Block) -> Result<(), LedgerError> {
     let invalid = |errors: String| {
         Err(LedgerError::BlockTxValidationFailed {
@@ -596,15 +593,10 @@ fn check_certificates(block: &Block) -> Result<(), LedgerError> {
             "LeiosCertBlockHeaderFlagMismatch: the header says {header}, the body has one: {body}"
         ));
     }
-    if !body {
-        return Ok(());
-    }
-    if !block.transactions.is_empty() {
+    if body && !block.transactions.is_empty() {
         return invalid("LeiosCertBlockBodyHasTxs".into());
     }
-    Err(LedgerError::UnsupportedCertificate {
-        slot: block.slot().0,
-    })
+    Ok(())
 }
 
 impl LedgerState {
@@ -853,6 +845,11 @@ impl LedgerState {
         // below) goes through here, in every validation mode. See
         // `check_block_era` for the rule and the Haskell reference.
         self.check_block_era_for_mode(block, mode)?;
+
+        // The ledger is at the block's parent and still untouched.
+        if let Some(cert) = block.dijkstra.as_deref().and_then(|c| c.leios.as_ref()) {
+            crate::eras::leios_cert::check(self, block, cert, mode)?;
+        }
 
         // A chain whose FIRST block is already Conway (or later) never runs the
         // Babbage->Conway `on_era_transition`: `LedgerState::new` boots in
