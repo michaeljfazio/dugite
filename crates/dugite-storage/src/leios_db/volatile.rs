@@ -175,6 +175,11 @@ impl Volatile {
         self.certified.insert(point);
     }
 
+    #[cfg(test)]
+    pub(super) fn is_certified(&self, point: LeiosPoint) -> bool {
+        self.certified.contains(&point)
+    }
+
     pub(super) fn put_body(
         &mut self,
         point: LeiosPoint,
@@ -399,6 +404,11 @@ impl Volatile {
             Ok(())
         };
         clear().map_err(|e: io::Error| write_error("written", &path, &e))
+    }
+
+    pub(super) fn has_before(&self, slot: SlotNo) -> bool {
+        let oldest = self.entries.keys().next();
+        oldest.is_some_and(|point| point.slot < slot)
     }
 
     /// Delete at most `max` of those announced before `slot`, oldest first. How many were.

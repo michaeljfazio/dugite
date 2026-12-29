@@ -57,7 +57,10 @@ use crate::immutable_db::{
 use dugite_primitives::block::Block;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
+use dugite_primitives::leios::LeiosPoint;
 use dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value;
+
+use crate::leios_db::{EbStoreError, InHeader};
 use dugite_serialization::supported::{block_after_era, newest_era_tag, UnsupportedBlock};
 use std::collections::HashMap;
 use std::io;
@@ -154,6 +157,7 @@ pub(crate) struct HeaderFacts {
     prev: Option<Hash32>,
     slot: u64,
     is_ebb: bool,
+    leios: InHeader,
 }
 
 impl HeaderFacts {
@@ -199,6 +203,7 @@ fn read_header(cbor: &[u8], byron_epoch_length: u64) -> Option<HeaderFacts> {
             prev: Some(prev),
             slot,
             is_ebb: era == 0,
+            leios: InHeader::default(),
         });
     }
     d.array().ok()?;
@@ -219,6 +224,7 @@ fn read_header(cbor: &[u8], byron_epoch_length: u64) -> Option<HeaderFacts> {
         prev,
         slot,
         is_ebb: false,
+        leios: InHeader::of(cbor).unwrap_or_default(),
     })
 }
 
@@ -229,6 +235,8 @@ struct Damage {
     /// The slot of the block, if it could still be told.
     slot: Option<u64>,
     reason: String,
+    /// See [`Cut::without_endorser_block`].
+    without_endorser_block: bool,
 }
 
 /// An intact block that this program does not support.
@@ -267,6 +275,9 @@ struct ReadChunk {
     bytes: u64,
 }
 
+/// Whether an endorser block is among the final ones.
+pub type IsFinal<'a> = &'a (dyn Fn(LeiosPoint) -> Result<bool, EbStoreError> + Sync);
+
 struct Reader<'a> {
     dir: &'a Path,
     numbers: &'a [u64],
@@ -274,11 +285,31 @@ struct Reader<'a> {
     body_check: BodyCheck,
     /// Taken before the reading threads start.
     newest_era_tag: u64,
+    /// `None`: the endorser blocks that the blocks certify are not looked for.
+    is_final: Option<IsFinal<'a>>,
     #[cfg(test)]
     fail_read: Option<(PathBuf, i32)>,
 }
 
 impl Reader<'_> {
+    /// Whether the endorser block that `block` certifies, if any, is there: the one that `parent`
+    /// announces (`certifiesPromotedEb`, ouroboros-consensus 12.0.1 `ChainDB/Impl/Leios.hs`).
+    fn has_what_it_certifies(
+        &self,
+        parent: Option<&HeaderFacts>,
+        block: &HeaderFacts,
+    ) -> Result<bool, ImmutableDBError> {
+        let Some(is_final) = self.is_final.filter(|_| block.leios.certifies) else {
+            return Ok(true);
+        };
+        match parent.and_then(|parent| parent.leios.announces) {
+            Some(point) => {
+                is_final(point).map_err(|e| ImmutableDBError::Io(io::Error::other(e.to_string())))
+            }
+            None => Ok(false),
+        }
+    }
+
     fn read(&self, path: &Path, chunk: u64) -> Result<Option<Vec<u8>>, ImmutableDBError> {
         #[cfg(test)]
         let found = match &self.fail_read {
@@ -393,6 +424,7 @@ impl Reader<'_> {
                     chunk,
                     slot: slot.or(slot_in_index),
                     reason: format!("the block at byte {pos} {reason}"),
+                    without_endorser_block: false,
                 })
             };
             let Some(end) = end.filter(|&end| end <= data.len()) else {
@@ -420,6 +452,7 @@ impl Reader<'_> {
 
             if let Some(facts) = facts {
                 if out.entries.is_empty() {
+                    // Its parent is in another chunk, so `check` compares the two.
                     out.first = Some(facts);
                 } else if prev_hash.is_some() && facts.prev != prev_hash {
                     out.damage = damaged(
@@ -430,6 +463,17 @@ impl Reader<'_> {
                 }
                 if let Some(before) = out.last.filter(|before| !facts.is_after(before)) {
                     return Err(slots_do_not_increase(chunk, facts.slot, before.slot));
+                }
+                if !out.entries.is_empty()
+                    && !self.has_what_it_certifies(out.last.as_ref(), &facts)?
+                {
+                    out.damage = Some(Damage {
+                        chunk,
+                        slot: Some(facts.slot),
+                        reason: NO_ENDORSER_BLOCK.into(),
+                        without_endorser_block: true,
+                    });
+                    break;
                 }
             } else if unsupported.is_none() {
                 out.undecoded += 1;
@@ -464,7 +508,11 @@ impl Reader<'_> {
         }
         if out.damage.is_some() {
             let rest = &data[pos..];
-            out.unfinished_write = has_index
+            out.unfinished_write = !out
+                .damage
+                .as_ref()
+                .is_some_and(|d| d.without_endorser_block)
+                && has_index
                 && raw.len() == out.entries.len()
                 && rest.len() <= MAX_BLOCK_SIZE
                 && skip_cbor_value(rest).map_or(true, |len| len == rest.len());
@@ -582,6 +630,7 @@ impl Reader<'_> {
             prev: (prev != Hash32::ZERO).then_some(prev),
             slot: block.slot().0,
             is_ebb: crate::chain_db::is_byron_ebb_envelope(cbor),
+            leios: InHeader::of(cbor).unwrap_or_default(),
         };
         Some((facts, block))
     }
@@ -632,6 +681,8 @@ impl Reader<'_> {
     }
 }
 
+const NO_ENDORSER_BLOCK: &str = "the endorser block that the block certifies is not there";
+
 fn slots_do_not_increase(chunk: u64, slot: u64, before: u64) -> ImmutableDBError {
     ImmutableDBError::NotThisChain {
         chunk,
@@ -673,6 +724,9 @@ pub struct Cut {
     /// Nothing that was stored is lost: this is what one append leaves that did not
     /// finish, at the end of the chain.
     pub unfinished_write: bool,
+    /// The blocks are not damaged. The first one certifies an endorser block that this node does
+    /// not have.
+    pub without_endorser_block: bool,
     pub reason: String,
 }
 
@@ -708,17 +762,58 @@ pub fn validate(
     body_check: BodyCheck,
 ) -> Result<Validation, ImmutableDBError> {
     let genesis = GenesisStart::from_parents(genesis_parents);
-    validate_from(dir, chunk_size, &genesis, body_check)
+    validate_from(dir, chunk_size, &genesis, body_check, None)
 }
 
-/// [`validate`] for a chain that starts as `genesis` says.
+/// [`validate`] for a chain that starts as `genesis` says. With `is_final`, the chain is cut
+/// before the first block that certifies an endorser block which is not there.
 pub fn validate_from(
     dir: &Path,
     chunk_size: u64,
     genesis: &GenesisStart,
     body_check: BodyCheck,
+    is_final: Option<IsFinal>,
 ) -> Result<Validation, ImmutableDBError> {
-    check(dir, chunk_size, genesis, body_check, false)
+    let numbers = chunk_numbers(dir)?;
+    check(
+        dir, numbers, chunk_size, genesis, body_check, false, is_final,
+    )
+}
+
+/// Cut the last chunk that holds data before the first block that certifies an endorser block
+/// which is not there. Returns whether there was one.
+///
+/// After a clean stop cardano-node looks at that chunk only (`validateMostRecentChunk`,
+/// ouroboros-consensus 12.0.1 `ImmutableDB/Impl/Validation.hs`), and not at the first block in it,
+/// because the block before is in another chunk.
+pub(crate) fn cut_last_chunk_without_endorser_block(
+    dir: &Path,
+    chunk_size: u64,
+    body_check: BodyCheck,
+    is_final: IsFinal,
+) -> Result<bool, ImmutableDBError> {
+    for chunk in chunk_numbers(dir)?.into_iter().rev() {
+        if chunk_size_on_disk(dir, chunk)? == 0 {
+            continue;
+        }
+        let genesis = GenesisStart::default();
+        let found = check(
+            dir,
+            vec![chunk],
+            chunk_size,
+            &genesis,
+            body_check,
+            true,
+            Some(is_final),
+        )?;
+        let cut = found.cut.as_ref();
+        let cuts = cut.is_some_and(|cut| cut.without_endorser_block);
+        if cuts {
+            found.apply()?;
+        }
+        return Ok(cuts);
+    }
+    Ok(false)
 }
 
 /// Whether the index of the last chunk that holds data is the one its blocks give, and
@@ -749,6 +844,7 @@ pub(crate) fn last_of_is_intact(
         chunk_size,
         body_check,
         newest_era_tag: newest_era_tag(),
+        is_final: None,
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -774,6 +870,7 @@ pub fn unsupported_end(dir: &Path) -> Result<Option<Unsupported>, ImmutableDBErr
         chunk_size: 1,
         body_check: shelley_body_check,
         newest_era_tag: newest_era_tag(),
+        is_final: None,
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -933,7 +1030,9 @@ pub fn validate_excerpt(
     chunk_size: u64,
     body_check: BodyCheck,
 ) -> Result<Report, ImmutableDBError> {
-    let found = check(dir, chunk_size, &GenesisStart::default(), body_check, true)?;
+    let numbers = chunk_numbers(dir)?;
+    let genesis = GenesisStart::default();
+    let found = check(dir, numbers, chunk_size, &genesis, body_check, true, None)?;
     Ok(Report {
         blocks: found.blocks,
         bytes: found.bytes,
@@ -944,15 +1043,17 @@ pub fn validate_excerpt(
     })
 }
 
+/// The chunks `numbers`, ascending. `is_excerpt`: the blocks before them are not looked at.
 fn check(
     dir: &Path,
+    numbers: Vec<u64>,
     chunk_size: u64,
     genesis: &GenesisStart,
     body_check: BodyCheck,
     is_excerpt: bool,
+    is_final: Option<IsFinal>,
 ) -> Result<Validation, ImmutableDBError> {
     let started = Instant::now();
-    let numbers = chunk_numbers(dir)?;
     let mut out = Validation {
         dir: dir.to_path_buf(),
         chunk_size,
@@ -986,6 +1087,7 @@ fn check(
         chunk_size,
         body_check,
         newest_era_tag: newest_era_tag(),
+        is_final,
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -1064,7 +1166,21 @@ fn check(
                     // chunk's own damage is reported as such.
                     (_, _) => damage.is_none(),
                 };
-                if !follows {
+                let complete = match (found.first.filter(|_| follows), &tip) {
+                    (Some(first), Some(_)) => {
+                        reader.has_what_it_certifies(tip_facts.as_ref(), &first)?
+                    }
+                    _ => true,
+                };
+                if !complete {
+                    damage = Some(Damage {
+                        chunk: found.chunk,
+                        slot: found.first.map(|first| first.slot),
+                        reason: NO_ENDORSER_BLOCK.into(),
+                        without_endorser_block: true,
+                    });
+                }
+                if !follows || !complete {
                     damage.get_or_insert_with(|| Damage {
                         chunk: found.chunk,
                         slot: found.entries.first().map(|e| e.slot),
@@ -1075,6 +1191,7 @@ fn check(
                             ),
                             None => "it does not follow the blocks before it".into(),
                         },
+                        without_endorser_block: false,
                     });
                     out.remove = numbers
                         .iter()
@@ -1189,6 +1306,7 @@ fn check(
             blocks,
             bytes,
             unfinished_write: unfinished_write && blocks == 0,
+            without_endorser_block: damage.without_endorser_block,
             reason: damage.reason,
         });
     }
@@ -1271,6 +1389,19 @@ impl Validation {
                 reason = %cut.reason,
                 "ImmutableDB: removing an unfinished write at the end of the chain"
             );
+        } else if let Some(cut) = self.cut.as_ref().filter(|c| c.without_endorser_block) {
+            warn!(
+                chunk = cut.chunk,
+                from_slot = cut.from_slot,
+                to_slot = cut.to_slot,
+                blocks_removed = cut.blocks,
+                bytes_removed = cut.bytes,
+                chunks_removed = self.remove.len(),
+                "ImmutableDB: the node does not have the endorser block that a stored block \
+                 certifies. The stored chain is cut before that block, and the node fetches the \
+                 removed blocks from its peers again. After a Mithril import this is expected: a \
+                 snapshot does not contain endorser blocks"
+            );
         } else if let Some(cut) = &self.cut {
             let from = cut.from_slot.unwrap_or(cut.chunk * self.chunk_size);
             let slots = cut.to_slot.map_or(0, |to| to.saturating_sub(from));
@@ -1330,6 +1461,7 @@ impl Validation {
             chunk_size: self.chunk_size,
             body_check: self.body_check,
             newest_era_tag: newest_era_tag(),
+            is_final: None,
             #[cfg(test)]
             fail_read: None,
         };
@@ -3056,6 +3188,7 @@ mod tests {
             CHUNK,
             &GenesisStart::from_parents(&[Hash32::from_bytes([8; 32])]),
             shelley_body_check,
+            None,
         );
         assert!(opened.is_err());
         assert_eq!(files(dir.path()), before);
@@ -3155,7 +3288,7 @@ mod tests {
                 parents: vec![genesis()],
                 byron_slots,
             };
-            let every = validate_from(&immutable, CHUNK, &start, shelley_body_check);
+            let every = validate_from(&immutable, CHUNK, &start, shelley_body_check, None);
             match every {
                 Err(ImmutableDBError::NotThisChain { chunk: 0, .. }) if refused => {}
                 Ok(found) if !refused => assert!(found.is_intact()),
@@ -3320,6 +3453,7 @@ mod tests {
             prev: None,
             slot,
             is_ebb,
+            leios: InHeader::default(),
         };
         for (before, after, follows) in [
             ((5, false), (6, false), true),
@@ -3723,6 +3857,7 @@ mod tests {
             chunk_size: 21_600,
             body_check: |_, _| true,
             newest_era_tag: newest_era_tag(),
+            is_final: None,
             fail_read: None,
         };
         std::fs::remove_file(&path).unwrap();
@@ -3768,6 +3903,7 @@ mod tests {
             chunk_size: 21_600,
             body_check: shelley_body_check,
             newest_era_tag: newest_era_tag(),
+            is_final: None,
             fail_read: None,
         };
         let (mut read, mut ebbs) = (0, 0);

@@ -558,6 +558,47 @@ async fn a_block_is_applied_as_soon_as_its_endorser_block_is_there() {
     }
 }
 
+/// The running node notices by itself that an endorser block is complete, before its run loop
+/// starts and later.
+#[test]
+fn the_running_node_applies_a_block_when_its_endorser_block_arrives() {
+    super::empty_topology_tests::with_hang_guard("endorser_block_arrives", || async {
+        for wait in [0, 5] {
+            let (mut h, tip) = harness().await;
+            let block = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+            let block = h.deliver(&block).await;
+            assert!(h.is_waiting(&block).await);
+            let (store, ledger) = (h.node.endorser_blocks.clone(), h.node.ledger_state.clone());
+            let applied = async {
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                put(&store.unwrap(), tip.0, Announced::Payments);
+                let at = point((block.slot().0, *block.hash()));
+                while ledger.read().await.tip.point != at {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                r = h.node.run() => panic!("Node::run returned: {r:?}"),
+                () = applied => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    panic!("the block still waits, put after {wait} s")
+                }
+            }
+        }
+    });
+}
+
+fn put(store: &dugite_storage::LeiosDb, slot: u64, of: Announced) {
+    let (body, transactions) = of.endorser_block();
+    let hash = of.announcement().hash;
+    let slot = SlotNo(slot);
+    let point = LeiosPoint { slot, hash };
+    let _ = store.put_body(point, &body).expect("stored");
+    for (index, tx) in transactions.iter().enumerate() {
+        let _ = store.put_transactions(point, &[(index, tx)]).unwrap();
+    }
+}
+
 /// The node goes on with another chain while a block waits, and takes the one with that block when
 /// it can, if it is the better one by then. A switch away from it undoes the endorser block.
 #[tokio::test(flavor = "multi_thread")]
@@ -660,7 +701,7 @@ async fn a_certified_endorser_block_that_does_not_decode_halts_the_node() {
 /// The chunk files hold the one final chain, so the node cannot go on without a block of it. They
 /// are replayed without the witnesses, and a new import of the database would not help.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_certificate_in_a_chunk_file_asks_for_an_upgrade() {
+async fn a_certificate_in_a_chunk_file_asks_for_the_endorser_block() {
     let (h, tip) = harness().await;
     let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
     let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(&cbor, 0)
@@ -675,10 +716,11 @@ async fn a_certificate_in_a_chunk_file_asks_for_an_upgrade() {
         ledger_tip: String::new(),
         error: Box::new(error),
     };
-    assert!(h.node.halt_for_an_upgrade(&error));
+    assert!(h.node.halt_without_a_verdict(&error));
     let halted = h.node.ledger_halted().expect("halted");
-    assert!(halted.contains("Upgrade the node"), "{halted}");
-    assert!(halt(error).remedy().starts_with("Upgrade the node"));
+    let folder = "the `leios` folder of the database does not have the endorser block";
+    assert!(halted.contains(folder), "{halted}");
+    assert!(halt(error).remedy().contains(folder));
     let other = dugite_ledger::state::LedgerError::BlockBodyUnmeasurable;
     assert!(halt(other).remedy().contains("mithril-import"), "control");
 }
@@ -884,7 +926,11 @@ async fn a_node_restarted_before_a_certificate_can_still_switch_to_an_older_fork
     h.node.consensus.set_strict_verification(true);
     h.node.consensus.max_major_prot_ver = PV;
     let start = h.ledger_tip_point().await;
-    assert_eq!(start, point(tip), "control: nothing below it is in memory");
+    assert_eq!(
+        start,
+        point(chain[2]),
+        "the snapshot k blocks below the tip"
+    );
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     if !h.node.replay_ledger_from_storage(shutdown_rx).await {
         h.node.reanchor_ledger_seq("startup replay complete").await;

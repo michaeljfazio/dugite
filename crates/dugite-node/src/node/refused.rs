@@ -55,11 +55,26 @@ pub(super) fn is_at_an_unjudged_block(error: &LedgerError) -> bool {
     matches!(error, LedgerError::EndorserBlockDoesNotApply { .. })
 }
 
-/// Whether only another version of the node can apply the block. On the ImmutableDB's chain, which
-/// has no other candidate, the node has to stop at it.
-pub(super) fn needs_an_upgrade(error: &LedgerError) -> bool {
-    is_at_an_unjudged_block(error) || matches!(error, LedgerError::EndorserBlockMissing { .. })
+/// What to do about a block that this node can neither apply nor refuse. On the ImmutableDB's
+/// chain, which has no other candidate, the node has to stop at it.
+pub(super) fn remedy_for(error: &LedgerError) -> Option<&'static str> {
+    match error {
+        LedgerError::EndorserBlockDoesNotApply { .. } => Some(CERTIFIED_BUT_NOT_APPLICABLE),
+        LedgerError::EndorserBlockMissing { .. } => Some(FINAL_WITHOUT_ITS_ENDORSER_BLOCK),
+        _ => None,
+    }
 }
+
+/// The store makes the endorser block final before the block, so somebody has deleted it, or the
+/// ImmutableDB is from elsewhere. A start cuts the ImmutableDB before the first such block that it
+/// checks, as cardano-node does (`certifiesPromotedEb`), and after a clean stop both check the last
+/// chunk alone. cardano-node dies at one before it.
+const FINAL_WITHOUT_ITS_ENDORSER_BLOCK: &str =
+    "The ImmutableDB has the block, but the `leios` folder of the database does not have the \
+     endorser block. If the folder was deleted, restore it. A Mithril snapshot does not contain \
+     endorser blocks: import one whose ledger state is from after this block. Or delete the file \
+     `clean` in the `immutable` folder: the next start then checks all blocks, removes this one \
+     and those after it, and fetches them again with their endorser blocks.";
 
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
 /// have the endorser block. Returns whether that is so.
@@ -80,14 +95,10 @@ pub(super) fn endorser_block_is_missing(error: &LedgerError, block: &Block) -> b
 }
 
 /// cardano-node dies at such a block too, at every start (`InvalidEndorserBlockReferences`).
-pub(super) const CERTIFIED_BUT_NOT_APPLICABLE: &str =
+const CERTIFIED_BUT_NOT_APPLICABLE: &str =
     "A quorum of the stake certified this endorser block, so the ledger state or the version of \
      this node is likely wrong. A restart does not help: every start stops at this block. \
      Report it with this message, and start from another ledger snapshot or an upgraded node.";
-
-pub(super) const UPGRADE_TO_GO_ON: &str =
-    "Upgrade the node to a version that supports it. This version stops at this block at every \
-     start.";
 
 /// [`by_the_ledger`] for the header rules.
 pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
@@ -266,17 +277,13 @@ impl Node {
     /// does not apply. Returns whether that is so. The block may be valid, and nothing is held
     /// against it or its sender: it stays stored, and every start stops at it until the node is upgraded.
     pub(super) fn halt_at_an_unjudged_block(&self, error: &LedgerError) -> bool {
-        is_at_an_unjudged_block(error) && self.halt_for_an_upgrade(error)
+        is_at_an_unjudged_block(error) && self.halt_without_a_verdict(error)
     }
 
     /// The same for a block of the ImmutableDB, with all that [`needs_an_upgrade`].
-    pub(super) fn halt_for_an_upgrade(&self, error: &LedgerError) -> bool {
-        if !needs_an_upgrade(error) {
+    pub(super) fn halt_without_a_verdict(&self, error: &LedgerError) -> bool {
+        let Some(remedy) = remedy_for(error) else {
             return false;
-        }
-        let remedy = match error {
-            LedgerError::EndorserBlockDoesNotApply { .. } => CERTIFIED_BUT_NOT_APPLICABLE,
-            _ => UPGRADE_TO_GO_ON,
         };
         self.halt_ledger(
             &format!(

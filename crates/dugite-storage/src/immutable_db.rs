@@ -31,8 +31,9 @@ use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
-    change, last_chunk_is_intact, last_of_is_intact, read_file, remove_if_there,
-    shelley_body_check, unsupported_end, validate_from, BodyCheck, GenesisStart, Unsupported,
+    change, cut_last_chunk_without_endorser_block, last_chunk_is_intact, last_of_is_intact,
+    read_file, remove_if_there, shelley_body_check, unsupported_end, validate_from, BodyCheck,
+    GenesisStart, IsFinal, Unsupported,
 };
 use crate::stop::{StopCause, StopState};
 #[cfg(test)]
@@ -2522,6 +2523,7 @@ impl ImmutableDB {
             chunk_size,
             &GenesisStart::default(),
             shelley_body_check,
+            None,
         )
     }
 
@@ -2538,12 +2540,18 @@ impl ImmutableDB {
     ///
     /// `genesis`: what the first block of the chain may name as its parent,
     /// see [`validate`].
+    ///
+    /// With `is_final`, each checked block has to have the endorser block that it certifies, and
+    /// the chain is cut before the first that has not (`immCheckExternalCompleteness`,
+    /// ouroboros-consensus 12.0.1 `ChainDB/Impl.hs`). Then the endorser block and the blocks
+    /// are fetched again. After a clean stop that is the last chunk alone.
     pub fn open_for_writing_checked(
         dir: &Path,
         config: &ImmutableConfig,
         chunk_size: u64,
         genesis: &GenesisStart,
         body_check: BodyCheck,
+        is_final: Option<IsFinal>,
     ) -> Result<Self, ImmutableDBError> {
         if chunk_size == 0 {
             return Err(ImmutableDBError::Io(std::io::Error::other(
@@ -2582,7 +2590,7 @@ impl ImmutableDB {
         // check, which without such damage ends the start.
         let clean = has_clean_marker(dir)? && unsupported_end(dir)?.is_none();
         if !clean {
-            validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
+            validate_from(dir, chunk_size, genesis, body_check, is_final)?.apply()?;
         }
         // Not before the check: a start that it ends changes no file.
         if !is_recorded {
@@ -2594,7 +2602,7 @@ impl ImmutableDB {
                     chunk,
                     reason, "ImmutableDB: this chunk is not as it should be"
                 );
-                validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
+                validate_from(dir, chunk_size, genesis, body_check, None)?.apply()?;
                 Self::scan(dir, config, Some(chunk_size), None)?
             }
             opened => opened?,
@@ -2605,8 +2613,14 @@ impl ImmutableDB {
                 "ImmutableDB: the index of the last chunk is not the one its blocks give, or \
                  they do not follow each other"
             );
-            validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
+            validate_from(dir, chunk_size, genesis, body_check, None)?.apply()?;
             db = Self::scan(dir, config, Some(chunk_size), None)?;
+        }
+
+        if let Some(is_final) = is_final.filter(|_| clean) {
+            if cut_last_chunk_without_endorser_block(dir, chunk_size, body_check, is_final)? {
+                db = Self::scan(dir, config, Some(chunk_size), None)?;
+            }
         }
 
         db.chunk_size = Some(chunk_size);

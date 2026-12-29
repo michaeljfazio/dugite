@@ -12,6 +12,8 @@
 //! [`EndorserBlocks::is_complete`] and [`EndorserBlocks::complete_points`], which chain selection
 //! asks for every candidate.
 
+#[cfg(test)]
+mod chain_tests;
 mod immutable;
 #[cfg(test)]
 mod tests;
@@ -162,6 +164,35 @@ pub trait EndorserBlocks: Send + Sync {
     fn complete_points(&self, from: SlotNo) -> Vec<LeiosPoint>;
 }
 
+/// What the header of a block says about endorser blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InHeader {
+    pub announces: Option<LeiosPoint>,
+    /// It certifies the one that its predecessor announces.
+    pub certifies: bool,
+}
+
+impl InHeader {
+    /// Of the stored block `cbor`. Blocks from before Dijkstra say nothing.
+    pub(crate) fn of(cbor: &[u8]) -> Result<Self, EbStoreError> {
+        // The era tag of the envelope.
+        const DIJKSTRA: u8 = 8;
+        if !matches!(cbor, [0x82, era, ..] if *era >= DIJKSTRA) {
+            return Ok(Self::default());
+        }
+        let header = dugite_serialization::split_block(&cbor[2..])
+            .map_err(|e| EbStoreError::Read(format!("a stored block does not decode: {e}")))?
+            .header;
+        let slot = header.slot;
+        let leios = header.leios.as_ref();
+        let announcement = leios.and_then(|leios| leios.eb_announcement);
+        Ok(Self {
+            announces: announcement.map(|a| LeiosPoint { slot, hash: a.hash }),
+            certifies: leios.is_some_and(|leios| leios.contains_leios_cert),
+        })
+    }
+}
+
 /// The references of `body`, if it is the one of `point`.
 pub(crate) fn check_body(point: LeiosPoint, body: &[u8]) -> Result<Vec<EbReference>, EbStoreError> {
     if blake2b_256(body) != point.hash {
@@ -220,22 +251,37 @@ struct Files {
     final_slot: SlotNo,
 }
 
+/// The final endorser blocks, before it is known where the ImmutableDB ends.
+#[derive(Debug)]
+pub(crate) struct Finals(Immutable);
+
+impl Finals {
+    /// Those of the database in `db_path`, which has `chunk_slots` slots per chunk.
+    pub(crate) fn open(db_path: &Path, chunk_slots: u64) -> Result<Self, EbStoreError> {
+        let dir = db_path.join("leios/immutable");
+        Ok(Self(Immutable::open(&dir, chunk_slots)?))
+    }
+
+    pub(crate) fn holds(&self, point: LeiosPoint) -> Result<bool, EbStoreError> {
+        self.0.holds(point)
+    }
+}
+
 impl LeiosDb {
-    /// Open the store of the database in `db_path`, whose ImmutableDB ends at `immutable_tip` and
-    /// has `chunk_slots` slots per chunk.
+    /// Open the store of the database in `db_path`, whose ImmutableDB ends at `immutable_tip`.
     ///
     /// A crash can leave final endorser blocks without the blocks that certify them. They are
     /// announced at the tip or later, and are deleted (`truncateImmutable`).
     pub(crate) fn open(
         db_path: &Path,
         immutable_tip: Option<SlotNo>,
-        chunk_slots: u64,
+        finals: Finals,
         limits: Limits,
         stop: StopState,
     ) -> Result<Arc<Self>, EbStoreError> {
         let dir = db_path.join("leios");
         let final_slot = immutable_tip.unwrap_or(SlotNo(0));
-        let mut immutable = Immutable::open(&dir.join("immutable"), chunk_slots)?;
+        let Finals(mut immutable) = finals;
         immutable.truncate(final_slot)?;
         Ok(Arc::new(Self {
             files: Mutex::new(Files {
@@ -314,8 +360,14 @@ impl LeiosDb {
         files.final_slot = files.final_slot.max(slot);
     }
 
+    /// Whether [`Self::collect`] has something to delete.
+    pub(crate) fn has_old(&self) -> bool {
+        let files = self.files.lock();
+        files.volatile.has_before(files.final_slot)
+    }
+
     /// Delete at most `max` of the volatile endorser blocks that are older than the ImmutableDB's
-    /// tip. How many were.
+    /// tip. How many were. The caller has made the ImmutableDB durable up to this tip.
     pub fn collect(&self, max: usize) -> Result<usize, EbStoreError> {
         self.write(|files| files.volatile.collect(files.final_slot, max))
     }

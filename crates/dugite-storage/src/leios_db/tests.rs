@@ -16,7 +16,8 @@ const ROOM: Limits = Limits {
 
 fn open_at(dir: &Path, tip: Option<u64>, limits: Limits) -> Arc<LeiosDb> {
     let tip = tip.map(SlotNo);
-    LeiosDb::open(dir, tip, CHUNK, limits, StopState::new()).expect("opens")
+    let finals = Finals::open(dir, CHUNK).expect("opens");
+    LeiosDb::open(dir, tip, finals, limits, StopState::new()).expect("opens")
 }
 
 fn open(dir: &Path, tip: u64) -> Arc<LeiosDb> {
@@ -386,7 +387,6 @@ fn what_no_block_certifies_is_limited_and_the_oldest_goes() {
 }
 
 /// The failure stops every other write, and names itself. What was stored is still there.
-#[test]
 /// Also one that a stored block certifies, for which the limits do not hold.
 #[test]
 fn what_no_protocol_parameters_allow_is_refused() {
@@ -410,6 +410,7 @@ fn what_no_protocol_parameters_allow_is_refused() {
     assert!(!dir.path().join("leios").exists());
 }
 
+#[test]
 fn a_full_disk_stops_the_node_and_loses_nothing() {
     let ebs = [3, 5].map(|slot| example(slot, slot as u8, &[40, 90]));
     let dir = tempfile::tempdir().unwrap();

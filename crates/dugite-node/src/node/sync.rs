@@ -241,16 +241,12 @@ impl ChunkReplayHalt {
     /// What the operator should do about it.
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
-            ChunkReplayHalt::ApplyFailed { error, .. }
-                if super::refused::needs_an_upgrade(error) =>
-            {
-                super::refused::UPGRADE_TO_GO_ON
-            }
-            ChunkReplayHalt::ApplyFailed { .. } => {
-                "The state it stopped at was not saved. The ledger snapshot and the stored chain \
-                 disagree, or a stored block is damaged: re-import the database with \
-                 `dugite-node mithril-import`, or restore it from a good copy."
-            }
+            ChunkReplayHalt::ApplyFailed { error, .. } => super::refused::remedy_for(error)
+                .unwrap_or(
+                    "The state it stopped at was not saved. The ledger snapshot and the stored \
+                     chain disagree, or a stored block is damaged: re-import the database with \
+                     `dugite-node mithril-import`, or restore it from a good copy.",
+                ),
             ChunkReplayHalt::StartNotFound { .. } => {
                 "The state it stopped at was not saved. The ledger snapshot is not on the chain the \
                  ImmutableDB holds: re-import the database with `dugite-node mithril-import`, \
@@ -1193,7 +1189,7 @@ impl Node {
         slot: dugite_primitives::time::SlotNo,
         error: &dugite_ledger::state::LedgerError,
     ) {
-        if self.halt_for_an_upgrade(error) {
+        if self.halt_without_a_verdict(error) {
             return;
         }
         self.halt_ledger(
