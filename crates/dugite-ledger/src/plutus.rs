@@ -925,6 +925,9 @@ pub struct RedeemerReport {
 /// `dugite_uplc::phase_two::RedeemerResult` list back to the caller so
 /// `SubmitService.EvalTx` can populate per-redeemer
 /// `ex_units` / `traces` / `errors` fields on the wire.
+///
+/// The reports are of the top level's redeemers, as those of cardano-ledger's `evalTxExUnits`: a
+/// report has no place for the sub-transaction of the others.
 pub fn evaluate_plutus_scripts_with_reports(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -1001,6 +1004,7 @@ pub fn evaluate_plutus_scripts_with_reports(
     };
     Ok(results
         .into_iter()
+        .filter(|r| r.sub_index.is_none())
         .map(|r| RedeemerReport {
             tag: r.tag,
             index: r.index,
@@ -3216,7 +3220,6 @@ pub(crate) mod tests {
             plutus_v1: Some(vec![100; 166]), // V1 has 166 cost model entries
             plutus_v2: Some(vec![100; 178]), // V2 has 178 cost model entries
             plutus_v3: Some(vec![100; 251]), // V3 has 251 cost model entries (Conway)
-            // PlutusV4 (Dijkstra) cost-model slot is part of issue #475 Phase 5.
             plutus_v4: None,
             ..Default::default()
         };

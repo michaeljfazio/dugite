@@ -508,6 +508,9 @@ pub fn enrich_validation_errors(
                 | K::StartingAccountBalanceIntervalsNotSupported
                 | K::RequiredTopLevelGuardsNotSupported
                 | K::GuardScriptHashesNotSupported
+                | K::PointerPresentInOutput(_)
+                // The ledger reports it by a variant of its own.
+                | K::ReferenceInputsNotDisjointFromInputs(_)
                 | K::UnsupportedScriptInSubTx { .. } => continue,
                 K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
                     format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),

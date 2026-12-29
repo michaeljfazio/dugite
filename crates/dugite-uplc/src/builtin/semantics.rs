@@ -330,14 +330,8 @@ mod tests {
         );
     }
 
-    /// Issue #1000 (PlutusV4/Dijkstra): V4 must map to EXACTLY the same
-    /// variant as V3 at every PV — `IntersectMBO/plutus`'s
-    /// `BuiltinSemanticsVariant DefaultFun` has exactly 5 constructors
-    /// (A-E), no V4-specific F, and cardano-ledger's `PlutusV4` wraps V3's
-    /// evaluation context verbatim. Also pins that V4's REAL range (PV >=
-    /// 12, Dijkstra's introduction PV) always lands on `E` — V4 can never
-    /// actually observe `C` on a real chain, even though the formula is
-    /// written generally to mirror V3's.
+    /// V4 has the variant of V3 at every version. It exists from version 12, so on a chain that
+    /// is always G.
     #[test]
     fn for_script_maps_v4_identically_to_v3() {
         for pv in 0u32..=15 {

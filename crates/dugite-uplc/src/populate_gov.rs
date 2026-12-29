@@ -159,6 +159,19 @@ pub fn voting_procedures_to_plutus(
 /// `cardano-ledger/eras/conway/impl/src/Cardano/Ledger/Conway/TxInfo.hs`
 /// `transProposal` / `transGovAction`.
 pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, PhaseTwoError> {
+    proposal_as(p, |fields| Data::constr(0, fields)).map(PlProposalProcedure)
+}
+
+/// A proposal as PlutusV4 has it: its product types are plain lists (`transProposal`,
+/// cardano-ledger 12.0.1 `Dijkstra/TxInfo.hs`).
+pub(crate) fn proposal_to_data_v4(p: &PrimProposal) -> Result<Data, PhaseTwoError> {
+    proposal_as(p, |fields| Data::List(fields.into()))
+}
+
+/// How a type with one constructor is encoded: `Constr 0` of its fields up to V3, their list in V4.
+type Product = fn(Vec<Data>) -> Data;
+
+fn proposal_as(p: &PrimProposal, product: Product) -> Result<Data, PhaseTwoError> {
     let return_addr = dugite_primitives::address::Address::from_bytes(&p.return_addr)
         .map_err(|e| PhaseTwoError::Internal(format!("proposal_to_plutus: return_addr: {e}")))?;
     let return_stake_cred = match return_addr {
@@ -171,11 +184,12 @@ pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, Phase
     };
     let return_addr_data = return_stake_cred.to_data();
     let deposit_data = Data::I(p.deposit.0.into());
-    let gov_action_data = gov_action_to_data(&p.gov_action)?;
-    Ok(PlProposalProcedure(Data::constr(
-        0,
-        vec![deposit_data, return_addr_data, gov_action_data],
-    )))
+    let gov_action_data = gov_action_as(&p.gov_action, product)?;
+    Ok(product(vec![
+        deposit_data,
+        return_addr_data,
+        gov_action_data,
+    ]))
 }
 
 /// Encode a [`PrimGovAction`] as the Plutus V3 `GovernanceAction` Data value.
@@ -212,6 +226,10 @@ pub fn proposal_to_plutus(p: &PrimProposal) -> Result<PlProposalProcedure, Phase
 /// - `TreasuryWithdrawals` map key is `V2.Credential` directly (the stake
 ///   credential from the reward address), mirroring `transAccountAddress`.
 pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError> {
+    gov_action_as(action, |fields| Data::constr(0, fields))
+}
+
+fn gov_action_as(action: &PrimGovAction, product: Product) -> Result<Data, PhaseTwoError> {
     let d = match action {
         // Constr 0 [Maybe GovActionId, ChangedParameters, Maybe ScriptHash]
         PrimGovAction::ParameterChange {
@@ -221,7 +239,7 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
         } => Data::constr(
             0,
             vec![
-                maybe_gov_action_id(prev_action_id.as_ref()),
+                maybe_gov_action_id(prev_action_id.as_ref(), product),
                 // ChangedParameters (#761): the Conway guardrails scripts that
                 // validate ParameterChange proposals `unMapData` this field and
                 // inspect the changed parameters by integer key, so it MUST be a
@@ -241,9 +259,9 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
         } => Data::constr(
             1,
             vec![
-                maybe_gov_action_id(prev_action_id.as_ref()),
+                maybe_gov_action_id(prev_action_id.as_ref(), product),
                 // ProtocolVersion: makeIsDataSchemaIndexed [('ProtocolVersion, 0)]
-                Data::constr(0, vec![Data::I((*major).into()), Data::I((*minor).into())]),
+                product(vec![Data::I((*major).into()), Data::I((*minor).into())]),
             ],
         ),
         // Constr 2 [Map Credential Lovelace, Maybe ScriptHash]
@@ -282,9 +300,10 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             )
         }
         // Constr 3 [Maybe GovActionId]
-        PrimGovAction::NoConfidence { prev_action_id } => {
-            Data::constr(3, vec![maybe_gov_action_id(prev_action_id.as_ref())])
-        }
+        PrimGovAction::NoConfidence { prev_action_id } => Data::constr(
+            3,
+            vec![maybe_gov_action_id(prev_action_id.as_ref(), product)],
+        ),
         // Constr 4 [Maybe GovActionId, [ColdCredential], Map ColdCredential Epoch, Rational]
         // ColdCommitteeCredential: newtype deriving ToData from V2.Credential → bare Credential
         // Rational: makeIsDataSchemaIndexed [('Rational, 0)] → Constr 0 [I num, I den]
@@ -325,14 +344,14 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             // #837 item 2: reduced to lowest terms — see `reduce_rational`.
             let (threshold_num, threshold_den) =
                 reduce_rational(threshold.numerator, threshold.denominator);
-            let rational_data = Data::constr(
-                0,
-                vec![Data::I(threshold_num.into()), Data::I(threshold_den.into())],
-            );
+            let rational_data = product(vec![
+                Data::I(threshold_num.into()),
+                Data::I(threshold_den.into()),
+            ]);
             Data::constr(
                 4,
                 vec![
-                    maybe_gov_action_id(prev_action_id.as_ref()),
+                    maybe_gov_action_id(prev_action_id.as_ref(), product),
                     Data::List(remove_list.into()),
                     Data::Map(add_map.into()),
                     rational_data,
@@ -345,14 +364,12 @@ pub fn gov_action_to_data(action: &PrimGovAction) -> Result<Data, PhaseTwoError>
             prev_action_id,
             constitution,
         } => {
-            let constitution_data = Data::constr(
-                0,
-                vec![maybe_script_hash(constitution.script_hash.as_ref())],
-            );
+            let constitution_data =
+                product(vec![maybe_script_hash(constitution.script_hash.as_ref())]);
             Data::constr(
                 5,
                 vec![
-                    maybe_gov_action_id(prev_action_id.as_ref()),
+                    maybe_gov_action_id(prev_action_id.as_ref(), product),
                     constitution_data,
                 ],
             )
@@ -668,20 +685,17 @@ fn ppu_to_changed_parameters_data(ppu: &ProtocolParamUpdate) -> Data {
 /// `GovernanceActionId` uses V3 bare-txid form:
 /// `Constr 0 [B txid32, I action_idx]` (matching `GovActionId.to_data()` in
 /// `script_context.rs`, which already encodes bare bytes for V3).
-fn maybe_gov_action_id(id: Option<&PrimGovActionId>) -> Data {
+fn maybe_gov_action_id(id: Option<&PrimGovActionId>, product: Product) -> Data {
     match id {
         None => Data::constr(1, vec![]),
         Some(gid) => {
             // GovernanceActionId = Constr 0 [B txid32, I action_idx]
             // V3 TxId = bare BuiltinByteString (deriving newtype ToData).
             // This matches GovActionId::to_data() in script_context.rs.
-            let id_data = Data::constr(
-                0,
-                vec![
-                    Data::B(gid.transaction_id.0.to_vec().into()),
-                    Data::I(gid.action_index.into()),
-                ],
-            );
+            let id_data = product(vec![
+                Data::B(gid.transaction_id.0.to_vec().into()),
+                Data::I(gid.action_index.into()),
+            ]);
             Data::constr(0, vec![id_data])
         }
     }
@@ -924,7 +938,7 @@ pub fn certificate_to_plutus_v1v2(c: &PrimCert) -> Result<TxCert, PhaseTwoError>
     let conway_only = |name: &str| {
         Err(PhaseTwoError::Internal(format!(
             "certificate_to_plutus_v1v2: {name} is a Conway-only cert and cannot \
-             appear in a PlutusV1/V2 script context (ledger rejects the tx)"
+             appear in a PlutusV1/V2 script context (CertificateNotSupported)"
         )))
     };
     let data = match c {

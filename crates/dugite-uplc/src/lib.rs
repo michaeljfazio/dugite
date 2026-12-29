@@ -54,6 +54,7 @@ pub mod phase_two;
 pub mod populate_gov;
 pub mod populate_v1_v2;
 pub mod populate_v3;
+pub mod populate_v4;
 pub mod program;
 pub mod redeemer_resolve;
 pub mod retained;

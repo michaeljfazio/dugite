@@ -45,7 +45,9 @@
 //! transitive `pallas-*` chain comes with it.
 
 use crate::cost_models::{decode_cost_models_cbor, CostModels};
+use crate::eval_redeemer::TxInfoCache;
 use crate::machine::cost::ExBudget;
+use crate::redeemer_resolve::{resolve_level, Provided, ResolvedRedeemer, ScriptLanguage};
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 
 /// Slot config — `(network_start_unix_seconds, slot_zero_offset,
@@ -114,6 +116,8 @@ pub struct RedeemerResult {
     pub tag: dugite_primitives::transaction::RedeemerTag,
     /// 0-based index of the redeemer within its purpose group.
     pub index: u32,
+    /// The place of the sub-transaction that the redeemer is in; `None` is the top level.
+    pub sub_index: Option<usize>,
     /// `trace` builtin output captured during evaluation. Surfaces
     /// `Plutus.Trace` messages back to the caller (used by
     /// `SubmitService.EvalTx.traces`).
@@ -178,6 +182,11 @@ pub enum ContextError {
         /// The sub-transaction's id, hex.
         tx_id: String,
     },
+    /// `PointerPresentInOutput source`: a PlutusV4 context has no pointer addresses.
+    PointerPresentInOutput(TxOutSource),
+    /// `ReferenceInputsNotDisjointFromInputs txIns`: a PlutusV3 or V4 context of a level that reads
+    /// what it spends. Each is a transaction id in hex, `#` and the index.
+    ReferenceInputsNotDisjointFromInputs(Vec<String>),
     /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
     /// ends past the era's safe-zone horizon.
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
@@ -231,6 +240,17 @@ impl std::fmt::Display for ContextError {
                 f,
                 "sub-transaction {tx_id} needs a script of PlutusV{language}, which can run at the \
                  top level only (UnsupportedScriptInSubTx)"
+            ),
+            ContextError::PointerPresentInOutput(source) => write!(
+                f,
+                "V4 ScriptContext: the address of an input or output ({source}) has a pointer, \
+                 which V4 TxInfo cannot represent (PointerPresentInOutput)"
+            ),
+            ContextError::ReferenceInputsNotDisjointFromInputs(both) => write!(
+                f,
+                "V3/V4 ScriptContext: the tx reads what it spends ({}) \
+                 (ReferenceInputsNotDisjointFromInputs)",
+                both.join(", ")
             ),
             ContextError::GuardScriptHashesNotSupported => write!(
                 f,
@@ -318,6 +338,15 @@ pub enum PhaseTwoError {
     /// A typed Conway context-translation refusal; see [`ContextError`].
     #[error("{0}")]
     Context(ContextError),
+    /// `SubTxContextError txId error`: a guard of the top level is shown every sub-transaction,
+    /// and this one has no context.
+    #[error("sub-transaction {} (SubTxContextError): {error}", hex::encode(tx_id))]
+    InSubTransaction {
+        /// The id of the sub-transaction.
+        tx_id: [u8; 32],
+        /// Why.
+        error: Box<PhaseTwoError>,
+    },
 }
 
 impl PhaseTwoError {
@@ -367,7 +396,8 @@ impl PhaseTwoError {
             | PhaseTwoError::Internal(_)
             | PhaseTwoError::TimeTranslationPastHorizon { .. }
             | PhaseTwoError::ByronTxOutInContext(_)
-            | PhaseTwoError::Context(_) => false,
+            | PhaseTwoError::Context(_)
+            | PhaseTwoError::InSubTransaction { .. } => false,
         }
     }
 }
@@ -458,20 +488,6 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
     //      e. Push RedeemerResult
     let decoded = decode_phase_two_inputs(era, tx_cbor, utxos, cost_models_cbor)?;
 
-    // Build the resolved-UTxO triple list the eval pipeline expects.
-    let resolved_triples: Vec<(
-        dugite_primitives::transaction::TransactionInput,
-        dugite_primitives::transaction::TransactionOutput,
-        Vec<u8>,
-    )> = decoded
-        .utxos
-        .iter()
-        .map(|(i, o, raw)| (i.clone(), o.clone(), raw.clone()))
-        .collect();
-
-    let resolved_redeemers =
-        crate::redeemer_resolve::resolve_redeemers(&decoded.tx, &resolved_triples, major_pv)?;
-
     let initial_ex_budget = crate::machine::ExBudget {
         cpu: initial_budget.0 as i64,
         mem: initial_budget.1 as i64,
@@ -480,13 +496,154 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
     // The per-redeemer cap below is part of the verdict (cardano-node's
     // `evaluateScriptRestricting`), so no switch, in the environment or elsewhere, lifts it.
     // `DUGITE_PHASE2_UNCAPPED` once did, #1220.
+    with_collected(&decoded, &slot_config, major_pv, |collected| {
+        let of_levels = collected
+            .redeemers
+            .iter()
+            .enumerate()
+            .flat_map(|(level, redeemers)| redeemers.iter().map(move |r| (level, r)));
+        let mut results: Vec<RedeemerResult> = Vec::new();
+        let mut last = 0;
+        for (level, resolved_r) in of_levels {
+            if level != last {
+                let (before, after) = collected.caches.split_at_mut(level);
+                before[last].hand_log_limit_to(&mut after[0]);
+                last = level;
+            }
+            // The observer wants the raw redeemer CBOR — but the wire
+            // form of a redeemer is `[tag, idx, data, ex_units]` (Alonzo)
+            // or a map entry (Conway). We don't have the raw bytes here,
+            // so we re-encode the redeemer's Data payload as a minimal
+            // observable proxy. The observer is only used for logging;
+            // tests that need byte-exact CBOR should hook
+            // `tx.witness_set.raw_redeemers_cbor` instead.
+            let redeemer_data_translated =
+                crate::tx_info_populate::plutus_data_to_data(resolved_r.redeemer_data);
+            let redeemer_proxy_cbor = redeemer_data_translated.to_cbor().unwrap_or_default();
+            observer.on_redeemer(&redeemer_proxy_cbor);
+
+            // Cap each script's CEK at the redeemer's DECLARED exUnits, exactly
+            // as cardano-node does: `evaluateScriptRestricting` runs the machine
+            // in `restricting (ExRestrictingBudget <declared exUnits>)` mode, so
+            // the script halts the instant it would exceed its declared budget
+            // (`CekOutOfExError`) — it is NOT run with `maxTxExUnits` and then
+            // compared after the fact. Running with the (much larger) tx-level
+            // budget let a script execute far past what cardano-node permits and
+            // allocate memory proportional to `maxTxExUnits` (issue #26: ~34 GB
+            // on one Alonzo script → swap thrash). `declared_ex_units` is
+            // `(mem, cpu)` from the wire; clamp into the tx-level ceiling as
+            // defense-in-depth (phase-1 `ExUnitsTooBigUTxO` already guarantees
+            // the per-tx sum ≤ maxTxExUnits, but we treat redeemer input as
+            // adversarial). Cf. IntersectMBO/plutus
+            // `PlutusLedgerApi.Common.Eval.evaluateScriptRestricting` and
+            // cardano-ledger `Cardano.Ledger.Plutus.Language.evaluatePlutusRunnable`.
+            // `i64::try_from(...).unwrap_or(i64::MAX)` (#844), not `as i64`: a
+            // declared value >= 2^63 must saturate to `i64::MAX`, matching the
+            // `redeemer_budget` conversion just below, rather than silently
+            // wrapping to a negative number that could misclassify the
+            // over-budget check further down.
+            let declared_mem = i64::try_from(resolved_r.declared_ex_units.0).unwrap_or(i64::MAX);
+            let declared_cpu = i64::try_from(resolved_r.declared_ex_units.1).unwrap_or(i64::MAX);
+            let redeemer_budget = crate::machine::ExBudget {
+                cpu: i64::try_from(resolved_r.declared_ex_units.1)
+                    .unwrap_or(i64::MAX)
+                    .min(initial_ex_budget.cpu),
+                mem: i64::try_from(resolved_r.declared_ex_units.0)
+                    .unwrap_or(i64::MAX)
+                    .min(initial_ex_budget.mem),
+            };
+            let outcome = crate::eval_redeemer::eval_resolved_redeemer(
+                collected.levels[level],
+                &decoded.utxos,
+                resolved_r,
+                &slot_config,
+                redeemer_budget,
+                decoded.cost_models.as_ref(),
+                major_pv,
+                &mut collected.caches[level],
+            )?;
+
+            // The restricting cap above already guarantees `consumed <= declared`
+            // on success; this post-hoc check is retained as defense-in-depth and
+            // to surface a precise error if a future change loosens the cap.
+            if outcome.consumed.cpu > declared_cpu || outcome.consumed.mem > declared_mem {
+                // Running past the declared budget is a SCRIPT failure
+                // (Haskell `CekOutOfExError` under `evaluateScriptRestricting`),
+                // not a context error — it legitimises is_valid=false (#734).
+                // Production-unreachable: the restricting cap above already
+                // bounds the run at the declared budget; kept defensively.
+                return Err(PhaseTwoError::ScriptEvaluationFailed(
+                    crate::UplcError::BudgetExhausted {
+                        cpu_remaining: declared_cpu.saturating_sub(outcome.consumed.cpu),
+                        mem_remaining: declared_mem.saturating_sub(outcome.consumed.mem),
+                    },
+                ));
+            }
+
+            results.push(RedeemerResult {
+                redeemer_cbor: redeemer_proxy_cbor,
+                consumed: outcome.consumed,
+                tag: resolved_r.tag.clone(),
+                index: resolved_r.index,
+                sub_index: level.checked_sub(1),
+                logs: outcome.logs,
+            });
+        }
+        Ok(results)
+    })
+}
+
+/// The levels of a transaction, the top level first, and what their scripts are run with.
+struct Collected<'a> {
+    levels: Vec<&'a Transaction>,
+    /// By level.
+    redeemers: Vec<Vec<ResolvedRedeemer<'a>>>,
+    /// By level.
+    caches: Vec<TxInfoCache>,
+}
+
+/// Gives `run` the redeemers of every level, once the context of each script could be made.
+fn with_collected<R>(
+    decoded: &DecodedPhaseTwoInputs,
+    slot_config: &SlotConfig,
+    major_pv: u32,
+    run: impl FnOnce(&mut Collected) -> Result<R, PhaseTwoError>,
+) -> Result<R, PhaseTwoError> {
+    // The levels of a Dijkstra transaction, the top level first: the order of its scripts
+    // (`Dijkstra/Rules/Utxos.hs`).
+    let subs: Vec<Transaction> = if decoded.tx.era >= dugite_primitives::era::Era::Dijkstra {
+        let subs = decoded.tx.body.sub_transactions.iter();
+        subs.map(|sub| sub.as_transaction(decoded.tx.is_valid))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if subs
+        .iter()
+        .chain([&decoded.tx])
+        .all(|level| level.witness_set.redeemers.is_empty())
+    {
+        return run(&mut Collected {
+            levels: Vec::new(),
+            redeemers: Vec::new(),
+            caches: Vec::new(),
+        });
+    }
+    let levels: Vec<&Transaction> = std::iter::once(&decoded.tx).chain(&subs).collect();
+    let provided = std::rc::Rc::new(Provided::new(&decoded.tx, &decoded.utxos));
+    let redeemers: Vec<Vec<ResolvedRedeemer>> = levels
+        .iter()
+        .map(|level| resolve_level(level, std::rc::Rc::clone(&provided), major_pv))
+        .collect::<Result<_, _>>()?;
+
     // Amortizes the per-language `TxInfo` build across every redeemer of
     // this tx that shares a language (#838) — see
     // `crate::eval_redeemer::TxInfoCache`'s doc comment. Without this, a
     // Plutus-dense tx rebuilds (and re-resolves every OTHER redeemer while
     // doing so) the same TxInfo once per redeemer, which is O(n²) in the
     // redeemer count.
-    let mut tx_info_cache = crate::eval_redeemer::TxInfoCache::new();
+    let mut caches = vec![TxInfoCache::new()];
+    caches.extend((0..subs.len()).map(TxInfoCache::of_sub));
     // COLLECT every script context BEFORE running any script. Haskell's
     // `collectPlutusScriptsWithContext` builds all `PlutusWithContext` first
     // (`Alonzo/Plutus/Evaluate.hs:142-184`) and `CollectErrors` rejects the tx whatever
@@ -500,100 +657,108 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
     // translation error reported is the FIRST failing script's. `ltiScriptsUsed` follows
     // `getConwayScriptsNeeded` (`Conway/UTxO.hs:67-73`): spending, withdrawing,
     // certifying, minting, voting, proposing, each by ascending redeemer index.
-    let mut collect_order: Vec<&crate::redeemer_resolve::ResolvedRedeemer> =
-        resolved_redeemers.iter().collect();
-    collect_order.sort_by_key(|r| (collect_purpose_rank(&r.tag), r.index));
-    for resolved_r in collect_order {
-        crate::eval_redeemer::collect_redeemer_context(
-            &decoded.tx,
-            &resolved_triples,
-            resolved_r,
-            &slot_config,
-            &mut tx_info_cache,
-            major_pv,
-        )?;
-    }
-    let mut results: Vec<RedeemerResult> = Vec::with_capacity(resolved_redeemers.len());
-    for resolved_r in &resolved_redeemers {
-        // The observer wants the raw redeemer CBOR — but the wire
-        // form of a redeemer is `[tag, idx, data, ex_units]` (Alonzo)
-        // or a map entry (Conway). We don't have the raw bytes here,
-        // so we re-encode the redeemer's Data payload as a minimal
-        // observable proxy. The observer is only used for logging;
-        // tests that need byte-exact CBOR should hook
-        // `tx.witness_set.raw_redeemers_cbor` instead.
-        let redeemer_data_translated =
-            crate::tx_info_populate::plutus_data_to_data(resolved_r.redeemer_data);
-        let redeemer_proxy_cbor = redeemer_data_translated.to_cbor().unwrap_or_default();
-        observer.on_redeemer(&redeemer_proxy_cbor);
-
-        // Cap each script's CEK at the redeemer's DECLARED exUnits, exactly
-        // as cardano-node does: `evaluateScriptRestricting` runs the machine
-        // in `restricting (ExRestrictingBudget <declared exUnits>)` mode, so
-        // the script halts the instant it would exceed its declared budget
-        // (`CekOutOfExError`) — it is NOT run with `maxTxExUnits` and then
-        // compared after the fact. Running with the (much larger) tx-level
-        // budget let a script execute far past what cardano-node permits and
-        // allocate memory proportional to `maxTxExUnits` (issue #26: ~34 GB
-        // on one Alonzo script → swap thrash). `declared_ex_units` is
-        // `(mem, cpu)` from the wire; clamp into the tx-level ceiling as
-        // defense-in-depth (phase-1 `ExUnitsTooBigUTxO` already guarantees
-        // the per-tx sum ≤ maxTxExUnits, but we treat redeemer input as
-        // adversarial). Cf. IntersectMBO/plutus
-        // `PlutusLedgerApi.Common.Eval.evaluateScriptRestricting` and
-        // cardano-ledger `Cardano.Ledger.Plutus.Language.evaluatePlutusRunnable`.
-        // `i64::try_from(...).unwrap_or(i64::MAX)` (#844), not `as i64`: a
-        // declared value >= 2^63 must saturate to `i64::MAX`, matching the
-        // `redeemer_budget` conversion just below, rather than silently
-        // wrapping to a negative number that could misclassify the
-        // over-budget check further down.
-        let declared_mem = i64::try_from(resolved_r.declared_ex_units.0).unwrap_or(i64::MAX);
-        let declared_cpu = i64::try_from(resolved_r.declared_ex_units.1).unwrap_or(i64::MAX);
-        let redeemer_budget = crate::machine::ExBudget {
-            cpu: i64::try_from(resolved_r.declared_ex_units.1)
-                .unwrap_or(i64::MAX)
-                .min(initial_ex_budget.cpu),
-            mem: i64::try_from(resolved_r.declared_ex_units.0)
-                .unwrap_or(i64::MAX)
-                .min(initial_ex_budget.mem),
-        };
-        let outcome = crate::eval_redeemer::eval_resolved_redeemer(
-            &decoded.tx,
-            &resolved_triples,
-            resolved_r,
-            &slot_config,
-            redeemer_budget,
-            decoded.cost_models.as_ref(),
-            major_pv,
-            &mut tx_info_cache,
-        )?;
-
-        // The restricting cap above already guarantees `consumed <= declared`
-        // on success; this post-hoc check is retained as defense-in-depth and
-        // to surface a precise error if a future change loosens the cap.
-        if outcome.consumed.cpu > declared_cpu || outcome.consumed.mem > declared_mem {
-            // Running past the declared budget is a SCRIPT failure
-            // (Haskell `CekOutOfExError` under `evaluateScriptRestricting`),
-            // not a context error — it legitimises is_valid=false (#734).
-            // Production-unreachable: the restricting cap above already
-            // bounds the run at the declared budget; kept defensively.
-            return Err(PhaseTwoError::ScriptEvaluationFailed(
-                crate::UplcError::BudgetExhausted {
-                    cpu_remaining: declared_cpu.saturating_sub(outcome.consumed.cpu),
-                    mem_remaining: declared_mem.saturating_sub(outcome.consumed.mem),
-                },
-            ));
+    for level in 0..levels.len() {
+        let mut collect_order: Vec<&ResolvedRedeemer> = redeemers[level].iter().collect();
+        collect_order.sort_by_key(|r| (collect_purpose_rank(&r.tag), r.index));
+        for r in collect_order {
+            let language = match r.language {
+                ScriptLanguage::PlutusV1 => 1,
+                ScriptLanguage::PlutusV2 => 2,
+                ScriptLanguage::PlutusV3 => 3,
+                ScriptLanguage::PlutusV4 => 4,
+            };
+            if language == 4 {
+                let make = |level: usize, cache: &mut TxInfoCache| {
+                    let redeemers = &redeemers[level];
+                    cache.build_v4(levels[level], redeemers, &provided, slot_config, major_pv)
+                };
+                make(level, &mut caches[level])?;
+                if level == 0 && r.tag == dugite_primitives::transaction::RedeemerTag::Guarding {
+                    let (top, rest) = caches.split_at_mut(1);
+                    for (index, cache) in rest.iter_mut().enumerate() {
+                        make(index + 1, cache).map_err(|error| {
+                            PhaseTwoError::InSubTransaction {
+                                tx_id: subs[index].hash.0,
+                                error: Box::new(error),
+                            }
+                        })?;
+                    }
+                    let infos = rest.iter().filter_map(|cache| cache.v4.as_ref());
+                    let subs: Vec<_> = subs.iter().zip(infos).collect();
+                    top[0].build_top(levels[0], &subs, &r.script_hash, slot_config)?;
+                }
+            } else if level > 0 {
+                return Err(PhaseTwoError::Context(
+                    ContextError::UnsupportedScriptInSubTx {
+                        language,
+                        tx_id: levels[level].hash.to_hex(),
+                    },
+                ));
+            } else {
+                crate::eval_redeemer::collect_redeemer_context(
+                    levels[0],
+                    &decoded.utxos,
+                    r,
+                    slot_config,
+                    &mut caches[0],
+                    major_pv,
+                )?;
+            }
         }
-
-        results.push(RedeemerResult {
-            redeemer_cbor: redeemer_proxy_cbor,
-            consumed: outcome.consumed,
-            tag: resolved_r.tag.clone(),
-            index: resolved_r.index,
-            logs: outcome.logs,
-        });
     }
-    Ok(results)
+    run(&mut Collected {
+        levels,
+        redeemers,
+        caches,
+    })
+}
+
+/// A script's context, as [`script_contexts`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptContext {
+    /// The place of the sub-transaction that the script runs for; `None` is the top level.
+    pub sub_index: Option<usize>,
+    /// The redeemer's purpose.
+    pub tag: dugite_primitives::transaction::RedeemerTag,
+    /// The redeemer's index.
+    pub index: u32,
+    /// The last argument of the script.
+    pub context: crate::data::Data,
+}
+
+/// The context of every script of a transaction, without running any: what
+/// [`eval_phase_two_raw_for_era`] gives the scripts.
+pub fn script_contexts(
+    era: Option<dugite_primitives::era::Era>,
+    tx_cbor: &[u8],
+    utxos: &[(Vec<u8>, Vec<u8>)],
+    slot_config: SlotConfig,
+    major_pv: u32,
+) -> Result<Vec<ScriptContext>, PhaseTwoError> {
+    let decoded = decode_phase_two_inputs(era, tx_cbor, utxos, None)?;
+    with_collected(&decoded, &slot_config, major_pv, |collected| {
+        let levels = collected.levels.iter().zip(&collected.redeemers);
+        let mut contexts = Vec::new();
+        for (index, ((level, redeemers), cache)) in levels.zip(&mut collected.caches).enumerate() {
+            for r in redeemers {
+                let (context, _) = crate::eval_redeemer::build_script_context(
+                    cache,
+                    level,
+                    &decoded.utxos,
+                    r,
+                    &slot_config,
+                    major_pv,
+                )?;
+                contexts.push(ScriptContext {
+                    sub_index: index.checked_sub(1),
+                    tag: r.tag.clone(),
+                    index: r.index,
+                    context,
+                });
+            }
+        }
+        Ok(contexts)
+    })
 }
 
 /// Position of a redeemer's purpose in Haskell's `ScriptsNeeded` list

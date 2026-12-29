@@ -15,8 +15,8 @@ chain) with a first-party Rust implementation of:
 2. The flat wire codec.
 3. The PlutusData type + its CBOR codec.
 4. The CEK abstract machine.
-5. The full Cardano default-builtin suite (V1, V2, V3).
-6. A V1/V2/V3 script-context (`TxInfo` / `ScriptContext`) builder.
+5. The full Cardano default-builtin suite (V1 to V4).
+6. A V1/V2/V3/V4 script-context (`TxInfo` / `ScriptContext`) builder.
 7. A `phase_two_evaluate` façade that mirrors aiken's
    `tx::eval_phase_two_raw` API surface for drop-in replacement in
    `dugite-ledger/src/plutus.rs`.
@@ -282,10 +282,10 @@ pub fn evaluate_phase_two(
 
 Internally:
 
-1. Build the script-version map (which redeemers attach to V1 / V2 / V3
-   scripts).
+1. Build the script-version map (which redeemers attach to V1 / V2 / V3 / V4
+   scripts, at every level of a Dijkstra transaction).
 2. For each redeemer (tag + index):
-   1. Construct the appropriate `TxInfo` per version (V1/V2/V3).
+   1. Construct the appropriate `TxInfo` per version (V1/V2/V3/V4).
    2. Wrap into `ScriptContext` (V1/V2) or `ScriptInfo`-typed
       `ScriptContext` (V3).
    3. Load the script bytes; flat-decode into `Program`.
@@ -297,9 +297,9 @@ Internally:
    here. Aiken put it inside the uplc crate (`tx/phase_one.rs`); that
    was wrong — phase-1 is pure ledger logic.
 
-### V3 Unit-return enforcement
+### V3 and V4 Unit-return enforcement
 
-V3 (PV9+) scripts must return `Unit`. Any other return value is treated
+V3 (PV9+) and V4 (PV12+) scripts must return `Unit`. Any other return value is treated
 as `InvalidReturnValue`. Implementation: post-evaluation, the
 phase-two wrapper checks the result `Term`; non-Unit → `UplcError::NonUnitReturn`.
 
