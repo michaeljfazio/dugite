@@ -19,7 +19,7 @@ use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
 use dugite_mempool::capacity::{block_capacity, TxMeasure};
-use dugite_mempool::PoolPass;
+use dugite_mempool::{PoolPass, UtxoDelta};
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
 
@@ -145,86 +145,6 @@ impl UtxoLookup for AfterPoolView<'_> {
     }
 }
 
-/// The UTxO a pooled tx is reapplied to in a sync of the whole pool: the ledger's, plus what
-/// the txs judged and KEPT before it made, minus what they spent.
-///
-/// `reapplyTxs` threads the ledger state through the pool in its order (`revalidateTxsFor'`,
-/// ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs` L485-496: every tx is reapplied to the
-/// state the kept ones before it left). So a pooled tx does not see
-///
-/// * the output of a tx that comes AFTER it in the pool. A tx can stand before the tx it
-///   depends on: its parent was in a block that a fork switch undid, and the parent was
-///   submitted again before the sync at the end of the switch, so it is appended behind its
-///   child. Haskell's sync drops the child (its input is not there yet) and keeps the parent;
-/// * an output that a kept tx before it SPENT, which a later tx can no longer read as a
-///   reference input or post as collateral. Admission refuses such a tx ([`AfterPoolView`]),
-///   so no submission puts one behind the spender; the state threading covers it all the same.
-///
-/// [`LivePoolView`] shows both: it reads the pool's whole virtual UTxO, later txs included,
-/// and nothing a pooled tx spent is taken out of it. It is right for the judgement of ONE tx
-/// against the pool as it stands; a pass over the pool uses this.
-///
-/// What a kept tx makes and spends is what the pool records for it (`BlockUtxoDelta::record`:
-/// a phase-2-invalid tx spends its collateral and makes only its collateral return). The
-/// outputs themselves are read from the pool, which holds those of every tx still in it.
-pub(super) struct KeptSoFarView<'a> {
-    on_chain: &'a dugite_ledger::utxo::UtxoSet,
-    pool: &'a dugite_mempool::Mempool,
-    kept: BlockUtxoDelta,
-}
-
-impl<'a> KeptSoFarView<'a> {
-    pub(super) fn new(
-        on_chain: &'a dugite_ledger::utxo::UtxoSet,
-        pool: &'a dugite_mempool::Mempool,
-    ) -> Self {
-        KeptSoFarView {
-            on_chain,
-            pool,
-            kept: BlockUtxoDelta::default(),
-        }
-    }
-
-    /// `tx` was judged and stays: the txs after it see what it made, and not what it spent.
-    pub(super) fn keep(&mut self, tx: &Transaction) {
-        self.kept.record(tx);
-    }
-}
-
-impl UtxoLookup for KeptSoFarView<'_> {
-    fn lookup(
-        &self,
-        input: &TransactionInput,
-    ) -> Option<dugite_primitives::transaction::TransactionOutput> {
-        // Defence, not a case the pool can be in today: a pooled tx that needs an input which
-        // a tx before it spent. The pool has one insert (`Mempool::add_tx_inner`), which
-        // refuses such a tx (`InputConflict`) and only appends; nothing puts the txs of
-        // undone blocks back, no pool is restored from disk, and the sync after a chain
-        // switch only removes. So no test can build that pool through the public insert; the
-        // view itself is tested (`the_view_of_a_pass_hides_what_a_kept_tx_spent`). The
-        // check stays because it is what `reapplyTxs` does by construction (each tx sees the
-        // state the kept ones left), and it is what would keep such a tx out of a forged block
-        // if an insert without the check were ever added.
-        if self.kept.consumed.contains(input) {
-            return None;
-        }
-        UtxoLookup::lookup(self.on_chain, input).or_else(|| {
-            self.kept
-                .produced
-                .contains(input)
-                .then(|| self.pool.lookup_virtual_utxo(input))
-                .flatten()
-        })
-    }
-
-    /// Asks for the key only, as [`LivePoolView::contains`] does.
-    fn contains(&self, input: &TransactionInput) -> bool {
-        !self.kept.consumed.contains(input)
-            && (UtxoLookup::contains(self.on_chain, input)
-                || (self.kept.produced.contains(input) && self.pool.contains_virtual_utxo(input)))
-    }
-}
-
 /// Revalidate the pool against the ledger a snapshot-slow-path rollback restored, with every
 /// insert excluded for the pass ([`dugite_mempool::Mempool::revalidate_atomically`], whose doc
 /// gives the exact scope: a submission validated before the pass is inserted after it
@@ -253,24 +173,15 @@ pub(crate) fn revalidate_pool_after_rollback(
     slot_config: &dugite_ledger::plutus::SlotConfig,
     rerun_phase2: bool,
 ) -> Vec<dugite_primitives::hash::TransactionHash> {
-    let mut utxo_view = KeptSoFarView::new(&ledger.utxo.utxo_set, pool);
     // The accounts, proposals and the rest come from the ROLLED-BACK ledger, as the txs kept
     // before a tx leave them: a vote whose proposal was undone goes, unless the tx that proposed
     // it is in the pool before it (`GovActionsDoNotExist`).
-    let mut pass = PoolPass::new(pool, pool_base(ledger, ledger_era, slot));
+    let mut pass = PoolPass::new(pool, pool_base(ledger, slot));
     let (capacity_params, capacity_era) = mempool_params(ledger, ledger_era);
     pool.follow_ledger(slot, &capacity_params, capacity_era);
     let removed = pool.revalidate_atomically(
         Some((&capacity_params, capacity_era)),
-        |tx: &Transaction| match reapplied(
-            tx,
-            &mut pass,
-            &mut utxo_view,
-            ledger,
-            slot,
-            slot_config,
-            rerun_phase2,
-        ) {
+        |tx: &Transaction| match reapplied(tx, &mut pass, ledger, slot, slot_config, rerun_phase2) {
             Ok(()) => true,
             Err(refusal) => {
                 tracing::info!(
@@ -295,39 +206,70 @@ pub(crate) fn revalidate_pool_after_rollback(
 /// mainnet and a copy of the ledger. A tx that only the change makes valid or invalid is judged so
 /// at the sync after the next block. The forger takes no pooled tx into the first block of an
 /// epoch ([`forge_snapshot`]), so none of them reaches a block meanwhile.
-pub(super) fn pool_base(
-    ledger: &LedgerState,
-    era: dugite_primitives::era::Era,
-    slot: u64,
-) -> Base<'_> {
+///
+/// The era is that of the ledger, not the era history's: the history can be ahead of a ledger that
+/// was rolled back over a hard fork, and the parameters are the ledger's.
+pub(super) fn pool_base(ledger: &LedgerState, slot: u64) -> Base<'_> {
     Base {
         ledger,
         params: &ledger.epochs.protocol_params,
         slot,
-        era,
+        era: ledger.era,
     }
 }
 
-/// `reapplyTxs` for one pooled tx: judge it in what the txs kept before it leave of the UTxO
-/// (`utxo_view`) and of the rest (`pass`), and add it to both.
+/// `reapplyTxs` for one pooled tx: judge it in what the txs kept before it leave, and add it.
 fn reapplied(
     tx: &Transaction,
     pass: &mut PoolPass<'_>,
-    utxo_view: &mut KeptSoFarView<'_>,
     ls: &LedgerState,
     slot: u64,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     rerun_phase2: bool,
 ) -> Result<(), PooledTxRefusal> {
-    let ctx = pass.context(tx);
     let params = &ls.epochs.protocol_params;
-    let view = &*utxo_view;
-    pooled_tx_verdict(tx, view, params, slot, slot_config, &ctx, rerun_phase2)?;
-    // `pass` changes what it shares with the context.
-    drop(ctx);
-    pass.keep(tx, view).map_err(PooledTxRefusal::NotApplied)?;
-    utxo_view.keep(tx);
-    Ok(())
+    pass.reapply(tx, |view, ctx| {
+        pooled_tx_verdict(tx, view, params, slot, slot_config, ctx, rerun_phase2)
+    })
+}
+
+/// Re-decode the pool after a hard fork ([`super::serve::rematch_mempool_to_ledger_era`]). A
+/// re-decoded tx is judged by the FULL validation, Phase-2 included (consensus sends it through
+/// `applyTx`), in what the txs before it leave. Those already of the new era are only reapplied,
+/// and none leaves here for it: the sweep that follows judges them.
+pub(super) fn rematch_pool(
+    pool: &dugite_mempool::Mempool,
+    ls: &LedgerState,
+    ledger_era: u16,
+    slot: u64,
+    slot_config: &dugite_ledger::plutus::SlotConfig,
+) -> usize {
+    // Only a pool with txs of another era needs the state.
+    let mut pass = None;
+    super::serve::rematch_mempool_to_ledger_era(pool, ledger_era, |tx| {
+        let (pass, order) = pass.get_or_insert_with(|| {
+            let pass = PoolPass::new(pool, pool_base(ls, slot));
+            (pass, pool.tx_hashes_ordered().into_iter())
+        });
+        let before = order.by_ref().take_while(|hash| *hash != tx.hash);
+        for earlier in before.filter_map(|hash| pool.get_tx(&hash)) {
+            // One that was re-decoded is behind the last `tx`, which `order` has passed.
+            let _ = reapplied(&earlier, pass, ls, slot, slot_config, false);
+        }
+        let judged = pass.reapply(tx, |view, ctx| {
+            dugite_ledger::validation::validate_transaction_with_context(
+                tx,
+                view,
+                &ls.epochs.protocol_params,
+                slot,
+                tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64),
+                Some(slot_config),
+                ctx.clone().of_a_pooled_tx(),
+            )
+            .map_err(PooledTxRefusal::Invalid)
+        });
+        judged.is_ok()
+    })
 }
 
 /// The slot the mempool judges txs at, for a ledger whose tip is `tip`: the one after the tip's.
@@ -415,24 +357,14 @@ pub(crate) fn sweep_pool_after_block(
     slot_config: &dugite_ledger::plutus::SlotConfig,
     rerun_phase2: bool,
 ) -> Vec<dugite_primitives::hash::TransactionHash> {
-    // Neither a snapshot of the pool nor the whole live pool: see [`KeptSoFarView`].
-    let mut utxo_view = KeptSoFarView::new(&ls.utxo.utxo_set, pool);
-    let mut pass = PoolPass::new(pool, pool_base(ls, ls.era, slot));
+    let mut pass = PoolPass::new(pool, pool_base(ls, slot));
     let mut refusals = Vec::new();
     let removed = pool.revalidate_all(|tx| {
         // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
         // `defaultReapplyValidatedTx @"MEMPOOL"`; its own checks are not
         // `lblStatic`), then every state-dependent predicate: the one verdict the
         // forge-time snapshot uses as well ([`pooled_tx_verdict`]).
-        match reapplied(
-            tx,
-            &mut pass,
-            &mut utxo_view,
-            ls,
-            slot,
-            slot_config,
-            rerun_phase2,
-        ) {
+        match reapplied(tx, &mut pass, ls, slot, slot_config, rerun_phase2) {
             Ok(()) => true,
             Err(refusal) => {
                 refusals.push((tx.hash, refusal));
@@ -482,8 +414,14 @@ pub(crate) enum PooledTxRefusal {
     /// With the text that names them.
     UnelectedCommitteeVoters(String),
     Invalid(Vec<ValidationError>),
-    /// The era rules did not apply it after the earlier txs of the block (forging only).
+    /// The era rules did not apply it after the txs before it.
     NotApplied(dugite_ledger::state::LedgerError),
+}
+
+impl From<dugite_ledger::state::LedgerError> for PooledTxRefusal {
+    fn from(error: dugite_ledger::state::LedgerError) -> Self {
+        Self::NotApplied(error)
+    }
 }
 
 impl std::fmt::Display for PooledTxRefusal {
@@ -515,59 +453,6 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
     }
 }
 
-/// The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
-///
-/// `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
-/// against the outputs of the txs ACCEPTED before it. The verdict here reads the pool's virtual
-/// UTxO instead, which still lists the outputs of a tx this snapshot left out (a TTL expired at
-/// the forging slot, a fee the new parameters refuse), and of a tx that left the pool after the
-/// view was taken. So every input, reference input and collateral input of a candidate must
-/// resolve against the ledger's UTxO or an output of an earlier accepted tx, and not be spent
-/// by one; a tx that fails this is left out, and with it everything that spends its outputs.
-///
-/// Stricter than the ledger only where it leaves a tx out: the outputs of a Dijkstra
-/// sub-transaction are not tracked, so a tx spending one is not selected (it stays in the pool).
-#[derive(Default)]
-struct BlockUtxoDelta {
-    produced: std::collections::HashSet<TransactionInput>,
-    consumed: std::collections::HashSet<TransactionInput>,
-}
-
-impl BlockUtxoDelta {
-    /// The first input of `tx` that the ledger's UTxO plus this block so far does not hold.
-    fn unresolved<'t>(
-        &self,
-        tx: &'t Transaction,
-        on_chain: &impl Fn(&TransactionInput) -> bool,
-    ) -> Option<&'t TransactionInput> {
-        tx.body
-            .inputs
-            .iter()
-            .chain(tx.body.reference_inputs.iter())
-            .chain(tx.body.collateral.iter())
-            .find(|i| self.consumed.contains(i) || !(self.produced.contains(i) || on_chain(i)))
-    }
-
-    /// Record the UTxO effect of `tx` entering the block: a phase-2-valid tx spends its inputs
-    /// and produces its outputs; a phase-2-invalid one spends its collateral and produces only
-    /// the collateral return, at index `|outputs|`.
-    fn record(&mut self, tx: &Transaction) {
-        let out = |index: usize| TransactionInput {
-            transaction_id: tx.hash,
-            index: index as u32,
-        };
-        if tx.is_valid {
-            self.consumed.extend(tx.body.inputs.iter().cloned());
-            self.produced.extend((0..tx.body.outputs.len()).map(out));
-        } else {
-            self.consumed.extend(tx.body.collateral.iter().cloned());
-            if tx.body.collateral_return.is_some() {
-                self.produced.insert(out(tx.body.outputs.len()));
-            }
-        }
-    }
-}
-
 /// The transactions the forger may put in a block at `forge_slot`: the FIFO prefix of the pool
 /// that fits [`block_capacity`] of the ledger ticked to `forge_slot` and has at most `max_count`
 /// txs, restricted to those that still apply against that ledger (`implGetSnapshotFor`). The pool is NOT modified: a tx dropped here stays for
@@ -577,7 +462,7 @@ impl BlockUtxoDelta {
 /// only `PotentialPParamsUpdate`, `Just` or not, yields the CURRENT ones, as TICKF does);
 /// Phase-2 is re-run when their basis differs from `recorded_basis` (`None` counts as
 /// different: fail closed). A tx that fails, and every tx that spends its outputs, is left out
-/// ([`BlockUtxoDelta`]). Every candidate is judged against the accounts, deposits, DReps, pools,
+/// ([`UtxoDelta`]). Every candidate is judged against the accounts, deposits, DReps, pools,
 /// committee and proposals the txs selected before it leave
 /// ([`dugite_ledger::state::block_sequence::BlockSequence`]).
 ///
@@ -737,7 +622,7 @@ fn forge_snapshot_by(
 /// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
 /// fits `max_count` and `capacity` (`verdict` returns the bytes of reference scripts of each tx
 /// it accepts), restricted to the txs whose inputs
-/// resolve against `on_chain` plus the txs accepted before them ([`BlockUtxoDelta`]) and that
+/// resolve against `on_chain` plus the txs accepted before them ([`UtxoDelta`]) and that
 /// `verdict` accepts. A refused tx (a TTL expiry included: the verdict at the forging slot
 /// judges it) produces nothing, so every tx spending its outputs is left out too. Returns the
 /// txs and the number left out.
@@ -756,7 +641,19 @@ fn select(
         bool,
     ) -> Result<u64, PooledTxRefusal>,
 ) -> (Vec<Transaction>, usize) {
-    let mut block = BlockUtxoDelta::default();
+    // The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
+    //
+    // `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
+    // against the outputs of the txs ACCEPTED before it. The verdict here reads the pool's virtual
+    // UTxO instead, which still lists the outputs of a tx this snapshot left out (a TTL expired at
+    // the forging slot, a fee the new parameters refuse), and of a tx that left the pool after the
+    // view was taken. So every input, reference input and collateral input of a candidate must
+    // resolve against the ledger's UTxO or an output of an earlier accepted tx, and not be spent
+    // by one; a tx that fails this is left out, and with it everything that spends its outputs.
+    //
+    // Stricter than the ledger only where it leaves a tx out: the outputs of a Dijkstra
+    // sub-transaction are not tracked, so a tx spending one is not selected (it stays in the pool).
+    let mut block = UtxoDelta::default();
     let mut dropped = 0usize;
     let accept = |tx: &Transaction| {
         if let Some(input) = block.unresolved(tx, &on_chain) {
@@ -1565,13 +1462,15 @@ pub(super) mod tests {
                     // It keeps another input, or the MEMPOOL rule's `AllInputsSpent` is first.
                     user.body.inputs.push(outpoint(0xA2, 0));
                 }
-                let mut view = KeptSoFarView::new(&ls.utxo.utxo_set, &pool);
+                let mut kept = UtxoDelta::default();
                 for t in &before {
-                    view.keep(t);
+                    kept.record(t);
                 }
+                let view = kept.view(&ls.utxo.utxo_set, &pool);
                 assert!(view.contains(&spent), "{how:?}: control, not spent yet");
                 assert!(view.lookup(&spent).is_some(), "{how:?}: control");
-                view.keep(spender);
+                kept.record(spender);
+                let view = kept.view(&ls.utxo.utxo_set, &pool);
                 assert!(!view.contains(&spent), "{how:?}");
                 assert!(view.lookup(&spent).is_none(), "{how:?}");
                 let params = &ls.epochs.protocol_params;
@@ -1680,9 +1579,10 @@ pub(super) mod tests {
                 .map(|h| pool.get_tx(h).expect("pooled"))
                 .collect(),
         );
-        let mut view = KeptSoFarView::new(&ls.utxo.utxo_set, &copy);
+        let mut made = UtxoDelta::default();
         let by_the_rules = copy.revalidate_all(|tx| {
             let major = params.protocol_version_major;
+            let view = made.view(&ls.utxo.utxo_set, &copy);
             let kept = dugite_tx_admission::mempool_only_refusal(tx, &ctx, major, &view).is_none()
                 && dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
                     tx,
@@ -1696,7 +1596,7 @@ pub(super) mod tests {
                 )
                 .is_ok();
             if kept {
-                view.keep(tx);
+                made.record(tx);
             }
             kept
         });
@@ -2772,7 +2672,7 @@ pub(super) mod tests {
         let on_chain = |i: &TransactionInput| i.transaction_id == Hash32::from_bytes([0xA1; 32]);
         let spend = |tag: u8, input: TransactionInput| tx(tag, input, 10_000_000, 600_000);
 
-        let mut block = BlockUtxoDelta::default();
+        let mut block = UtxoDelta::default();
         let valid = spend(0x01, outpoint(0xA1, 0));
         assert!(block.unresolved(&valid, &on_chain).is_none());
         block.record(&valid);
@@ -2786,7 +2686,7 @@ pub(super) mod tests {
             .unresolved(&spend(0x03, outpoint(0x01, 0)), &on_chain)
             .is_none());
 
-        let mut block = BlockUtxoDelta::default();
+        let mut block = UtxoDelta::default();
         let mut invalid = spend(0x04, outpoint(0xA1, 1));
         invalid.is_valid = false;
         invalid.body.collateral = vec![outpoint(0xA1, 2)];

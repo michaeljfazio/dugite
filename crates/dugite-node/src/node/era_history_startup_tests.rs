@@ -181,7 +181,7 @@ use super::serve::LedgerTxValidator;
 
 /// The validator the node hands N2C, N2N and RPC, over the node's own ledger and
 /// era history.
-fn node_validator(h: &Harness) -> LedgerTxValidator {
+pub(super) fn node_validator(h: &Harness) -> LedgerTxValidator {
     LedgerTxValidator {
         ledger: h.node.ledger_state.clone(),
         slot_config: dugite_ledger::plutus::SlotConfig {

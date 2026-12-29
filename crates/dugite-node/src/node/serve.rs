@@ -2092,31 +2092,6 @@ impl LedgerTxValidator {
         #[cfg(test)]
         trace::note("utxo_read");
 
-        // The ledger-derived context — pool/DRep/VRF registries, the Conway
-        // governance state (so `DisallowedVoters`, `VotersDoNotExist`,
-        // `VotingOnExpiredGovAction`, `InvalidPrevGovActionId` and the
-        // committee predicates fire here and not first at forge time), the
-        // reward accounts behind `WithdrawalsNotInRewardsCERTS`, and the
-        // deposit/treasury/epoch terms.
-        //
-        // #996: this is now the SAME builder the post-block revalidation uses.
-        // It was previously hand-rolled here and was a strict subset of what
-        // block-apply builds, so each missing field was a way to admit a
-        // transaction that block-apply — and therefore cardano-node — rejects.
-        //
-        // It is that of the ledger with every pooled tx applied, as the UTxO view above is
-        // (`isLedgerState`): the second withdrawal of a balance is refused here.
-        let context = match self.mempool.as_deref() {
-            Some(pool) => {
-                let base = super::forge_snapshot::pool_base(&ledger, ledger_era, mempool_slot.0);
-                pool.context_after_pool(base, &ledger.utxo.utxo_set, &tx)
-            }
-            None => ledger.mempool_validation_context(),
-        }
-        .with_network(self.network);
-        #[cfg(test)]
-        trace::note("context_built");
-
         // Compute the per-tx safe-zone horizon and inject it into the
         // SlotConfig so the Plutus context-builder rejects any tx whose
         // validity interval translates past the era horizon. Mirrors
@@ -2137,6 +2112,43 @@ impl LedgerTxValidator {
 
         #[cfg(test)]
         trace::note("slot_config_read");
+
+        // The ledger-derived context — pool/DRep/VRF registries, the Conway
+        // governance state (so `DisallowedVoters`, `VotersDoNotExist`,
+        // `VotingOnExpiredGovAction`, `InvalidPrevGovActionId` and the
+        // committee predicates fire here and not first at forge time), the
+        // reward accounts behind `WithdrawalsNotInRewardsCERTS`, and the
+        // deposit/treasury/epoch terms.
+        //
+        // #996: this is now the SAME builder the post-block revalidation uses.
+        // It was previously hand-rolled here and was a strict subset of what
+        // block-apply builds, so each missing field was a way to admit a
+        // transaction that block-apply — and therefore cardano-node — rejects.
+        //
+        // It is that of the ledger with every pooled tx applied, as the UTxO view above is
+        // (`isLedgerState`): the second withdrawal of a balance is refused here.
+        let context = match self.mempool.as_deref() {
+            Some(pool) => {
+                let slot = mempool_slot.0;
+                let base = super::forge_snapshot::pool_base(&ledger, slot);
+                pool.context_after_pool(base, &tx, |pooled, view, ctx| {
+                    let config = &per_tx_slot_config;
+                    super::forge_snapshot::pooled_tx_verdict(
+                        pooled,
+                        view,
+                        base.params,
+                        slot,
+                        config,
+                        ctx,
+                        false,
+                    )
+                })
+            }
+            None => ledger.mempool_validation_context(),
+        }
+        .with_network(self.network);
+        #[cfg(test)]
+        trace::note("context_built");
 
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
 

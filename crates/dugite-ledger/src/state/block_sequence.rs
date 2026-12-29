@@ -270,6 +270,14 @@ impl SequenceState {
         }
     }
 
+    /// The sub-states after the txs so far; `None` while they are the ledger's. Tests compare
+    /// them. DRep delegations that a later tx would find cleared are still in it.
+    #[doc(hidden)]
+    pub fn sub_states(&self) -> Option<(&CertSubState, &GovernanceState)> {
+        let state = self.state.as_ref()?;
+        Some((&state.certs, &state.gov.governance))
+    }
+
     /// The context to judge `tx` in, as the next one. For `tx` only: the DRep
     /// delegation of an account it does not name may be one that has been cleared. Drop it
     /// before [`Self::accept`], which would otherwise copy what the two share.

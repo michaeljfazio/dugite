@@ -8,14 +8,15 @@
 //! one account's balance is refused at admission, and a delegation of an account that a pooled tx
 //! registers is accepted.
 //!
-//! The pool keeps that state here. Each tx is applied to it once, by whoever needs the state
-//! after it. It is made anew, from the ledger and the whole pool, only if one of these has
+//! The pool keeps that state here. Each tx is judged in it and applied to it once, by whoever
+//! needs the state after it. One that is refused is left out, as it leaves the pool in the next
+//! sync. The state is made anew, from the ledger and the whole pool, only if one of these has
 //! happened since:
 //!
 //! * the ledger has another tip: a block was applied or undone. A sync ([`PoolPass`]) leaves the
 //!   state it made for the submitters. A submitter that comes between the two makes one, once;
-//! * a tx left the pool outside of a sync. Only the node removes one there: those of a block it
-//!   forged and refused.
+//! * a tx left the pool outside of a sync. (The node has no such removal: those of a block it
+//!   forged and refused leave in a sync of their own.)
 //!
 //! A submission changes neither, whatever becomes of it, so no number of submissions causes
 //! the pool to be applied again.
@@ -28,29 +29,27 @@
 //! writer of the ledger never waits for it.
 
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dugite_ledger::state::block_sequence::{Base, SequenceState};
 use dugite_ledger::state::LedgerError;
-use dugite_ledger::utxo::UtxoLookup;
+use dugite_ledger::utxo::{UtxoLookup, UtxoSet};
 use dugite_ledger::validation::ValidationContext;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use tracing::debug;
 
-use crate::{spent_inputs, Mempool};
+use crate::Mempool;
 
 pub(crate) struct PooledState {
     made_from: MadeFrom,
-    /// The ticket of the last tx that is in it.
+    /// The ticket of the last tx that was judged for it.
     through: u64,
-    state: SequenceState,
-    /// Pooled txs up to there that are not in it: they no longer apply.
-    left_out: HashSet<TransactionHash>,
+    after: AfterTxs,
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,31 +72,160 @@ impl MadeFrom {
     }
 }
 
-/// The outputs on chain and those of the pooled txs, spent or not: a pooled tx finds its own
-/// inputs here.
-struct AnyOutput<'a, V: ?Sized> {
-    on_chain: &'a V,
-    pool: &'a Mempool,
+/// What a sequence of txs leaves of the ledger.
+struct AfterTxs {
+    utxo: UtxoDelta,
+    rest: SequenceState,
 }
 
-impl<V: UtxoLookup + ?Sized> UtxoLookup for AnyOutput<'_, V> {
+impl AfterTxs {
+    fn none(base: Base<'_>) -> Self {
+        AfterTxs {
+            utxo: UtxoDelta::default(),
+            rest: SequenceState::new(base.ledger),
+        }
+    }
+
+    /// `reapplyTxs` for one tx of the pool: `judge` it in this state and add it, or leave the
+    /// state as it is.
+    fn reapply<E: From<LedgerError>>(
+        &mut self,
+        pool: &Mempool,
+        base: Base<'_>,
+        tx: &Transaction,
+        judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let view = self.utxo.view(&base.ledger.utxo.utxo_set, pool);
+        // The context goes before the state changes: they share what is copied otherwise.
+        judge(&view, &self.rest.context(base.ledger, tx))?;
+        self.rest.accept(base, tx, &view)?;
+        self.utxo.record(tx);
+        Ok(())
+    }
+}
+
+/// The UTxO that a sequence of txs has produced and consumed, on top of the ledger's.
+#[derive(Default)]
+pub struct UtxoDelta {
+    produced: HashSet<TransactionInput>,
+    consumed: HashSet<TransactionInput>,
+}
+
+impl UtxoDelta {
+    /// The first input of `tx` that the ledger's UTxO plus these txs does not hold.
+    pub fn unresolved<'t>(
+        &self,
+        tx: &'t Transaction,
+        on_chain: &impl Fn(&TransactionInput) -> bool,
+    ) -> Option<&'t TransactionInput> {
+        tx.body
+            .inputs
+            .iter()
+            .chain(tx.body.reference_inputs.iter())
+            .chain(tx.body.collateral.iter())
+            .find(|i| self.consumed.contains(i) || !(self.produced.contains(i) || on_chain(i)))
+    }
+
+    /// Record the UTxO effect of `tx`, the next one: a phase-2-valid tx spends its inputs
+    /// and produces its outputs; a phase-2-invalid one spends its collateral and produces only
+    /// the collateral return, at index `|outputs|`.
+    pub fn record(&mut self, tx: &Transaction) {
+        let out = |index: usize| TransactionInput {
+            transaction_id: tx.hash,
+            index: index as u32,
+        };
+        if tx.is_valid {
+            self.consumed.extend(tx.body.inputs.iter().cloned());
+            self.produced.extend((0..tx.body.outputs.len()).map(out));
+        } else {
+            self.consumed.extend(tx.body.collateral.iter().cloned());
+            if tx.body.collateral_return.is_some() {
+                self.produced.insert(out(tx.body.outputs.len()));
+            }
+        }
+    }
+
+    /// The ledger's UTxO with this on top. `pool` holds the outputs of the txs recorded.
+    pub fn view<'a>(&'a self, on_chain: &'a UtxoSet, pool: &'a Mempool) -> KeptSoFarView<'a> {
+        KeptSoFarView {
+            on_chain,
+            pool,
+            kept: self,
+        }
+    }
+}
+
+/// The UTxO a pooled tx is reapplied to in a sync of the whole pool: the ledger's, plus what
+/// the txs judged and KEPT before it made, minus what they spent.
+///
+/// `reapplyTxs` threads the ledger state through the pool in its order (`revalidateTxsFor'`,
+/// ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs` L485-496: every tx is reapplied to the
+/// state the kept ones before it left). So a pooled tx does not see
+///
+/// * the output of a tx that comes AFTER it in the pool. A tx can stand before the tx it
+///   depends on: its parent was in a block that a fork switch undid, and the parent was
+///   submitted again before the sync at the end of the switch, so it is appended behind its
+///   child. Haskell's sync drops the child (its input is not there yet) and keeps the parent;
+/// * an output that a kept tx before it SPENT, which a later tx can no longer read as a
+///   reference input or post as collateral. Admission refuses such a tx (the node's `AfterPoolView`),
+///   so no submission puts one behind the spender; the state threading covers it all the same.
+///
+/// The node's `LivePoolView` shows both: it reads the pool's whole virtual UTxO, later txs included,
+/// and nothing a pooled tx spent is taken out of it. It is right for the judgement of ONE tx
+/// against the pool as it stands; a pass over the pool uses this.
+///
+/// What a kept tx makes and spends is what the pool records for it ([`UtxoDelta::record`]:
+/// a phase-2-invalid tx spends its collateral and makes only its collateral return). The
+/// outputs themselves are read from the pool, which holds those of every tx still in it.
+pub struct KeptSoFarView<'a> {
+    on_chain: &'a UtxoSet,
+    pool: &'a Mempool,
+    kept: &'a UtxoDelta,
+}
+
+impl UtxoLookup for KeptSoFarView<'_> {
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
-        let on_chain = self.on_chain.lookup(input);
-        on_chain.or_else(|| self.pool.lookup_virtual_utxo(input))
+        // Defence, not a case the pool can be in today: a pooled tx that needs an input which
+        // a tx before it spent. The pool has one insert (`Mempool::add_tx_inner`), which
+        // refuses such a tx (`InputConflict`) and only appends; nothing puts the txs of
+        // undone blocks back, no pool is restored from disk, and the sync after a chain
+        // switch only removes. So no test can build that pool through the public insert; the
+        // view itself is tested (`the_view_of_a_pass_hides_what_a_kept_tx_spent`). The
+        // check stays because it is what `reapplyTxs` does by construction (each tx sees the
+        // state the kept ones left), and it is what would keep such a tx out of a forged block
+        // if an insert without the check were ever added.
+        if self.kept.consumed.contains(input) {
+            return None;
+        }
+        UtxoLookup::lookup(self.on_chain, input).or_else(|| {
+            self.kept
+                .produced
+                .contains(input)
+                .then(|| self.pool.lookup_virtual_utxo(input))
+                .flatten()
+        })
+    }
+
+    /// Asks for the key only, as the node's `LivePoolView` does.
+    fn contains(&self, input: &TransactionInput) -> bool {
+        !self.kept.consumed.contains(input)
+            && (UtxoLookup::contains(self.on_chain, input)
+                || (self.kept.produced.contains(input) && self.pool.contains_virtual_utxo(input)))
     }
 }
 
 impl Mempool {
-    /// The context to judge a submitted tx in: the ledger's of `base` as every pooled tx leaves
-    /// it, applied in the pool's order. For `tx` only (see [`SequenceState::context`]).
+    /// The context to judge a submitted tx in: the ledger's of `base` as the pooled txs leave it,
+    /// applied in the pool's order. For `tx` only (see [`SequenceState::context`]).
     ///
-    /// A pooled tx that no longer applies, because the ledger has moved and the pool has not been
-    /// synced with it yet, changes nothing. The sync removes it.
-    pub fn context_after_pool(
+    /// `judge` gives the verdict on a pooled tx in the state that the ones before it leave. One
+    /// it refuses changes nothing. That happens when the ledger has moved and the pool has not
+    /// been synced with it yet, or when a tx was removed.
+    pub fn context_after_pool<E: From<LedgerError> + Display>(
         &self,
         base: Base<'_>,
-        on_chain: &(impl UtxoLookup + ?Sized),
         tx: &Transaction,
+        judge: impl Fn(&Transaction, &KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
     ) -> ValidationContext {
         let mut kept = self.pooled_state.lock();
         let made_from = MadeFrom::now(self, base);
@@ -105,39 +233,29 @@ impl Mempool {
         let mut state = usable.unwrap_or_else(|| PooledState {
             made_from,
             through: 0,
-            state: SequenceState::new(base.ledger),
-            left_out: HashSet::new(),
+            after: AfterTxs::none(base),
         });
-        let utxo = AnyOutput {
-            on_chain,
-            pool: self,
-        };
         for (ticket, pooled) in self.added_since(state.through) {
             #[cfg(any(test, feature = "test-support"))]
             self.applied_to_pooled_state.fetch_add(1, Ordering::Relaxed);
-            // A tx of the block just applied, or one that lost its input to it. The pooled child
-            // of such a tx finds its input among the pool's outputs.
-            let input_gone = spent_inputs(&pooled).iter().any(|input| {
-                !on_chain.contains(input)
-                    && (state.left_out.contains(&input.transaction_id)
-                        || !self.virtual_utxo.contains_key(input))
-            });
-            let applied = !input_gone
-                && match state.state.accept(base, &pooled, &utxo) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        debug!(tx_hash = %pooled.hash, %error, "Mempool: a pooled tx no longer applies");
-                        false
-                    }
-                };
-            if !applied {
-                state.left_out.insert(pooled.hash);
+            let judge = |view: &KeptSoFarView<'_>, ctx: &_| judge(&pooled, view, ctx);
+            if let Err(error) = state.after.reapply(self, base, &pooled, judge) {
+                debug!(tx_hash = %pooled.hash, %error, "Mempool: a pooled tx no longer applies");
             }
             state.through = ticket;
         }
-        let context = state.state.context(base.ledger, tx);
+        let context = state.after.rest.context(base.ledger, tx);
         *kept = Some(state);
         context
+    }
+
+    /// The state kept for submitters.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn inspect_pooled_state<T>(&self, f: impl FnOnce(&SequenceState, &UtxoDelta) -> T) -> T {
+        let kept = self.pooled_state.lock();
+        let after = &kept.as_ref().expect("a state is kept").after;
+        f(&after.rest, &after.utxo)
     }
 
     /// Give up the state that the pooled txs leave. For the holder of the ledger's write guard,
@@ -184,7 +302,7 @@ pub struct PoolPass<'a> {
     /// The pool's counters when the pass began.
     removals: u64,
     last_ticket: u64,
-    state: SequenceState,
+    after: AfterTxs,
 }
 
 impl<'a> PoolPass<'a> {
@@ -196,18 +314,18 @@ impl<'a> PoolPass<'a> {
             base,
             removals: pool.removals.load(Ordering::SeqCst),
             last_ticket: pool.last_ticket.load(Ordering::SeqCst),
-            state: SequenceState::new(base.ledger),
+            after: AfterTxs::none(base),
         }
     }
 
-    /// The context to judge `tx` in, the next of the pool. Drop it before [`Self::keep`].
-    pub fn context(&mut self, tx: &Transaction) -> ValidationContext {
-        self.state.context(self.base.ledger, tx)
-    }
-
-    /// `tx` was judged and stays. On an error the era rules do not apply it: then it goes.
-    pub fn keep(&mut self, tx: &Transaction, utxo: &impl UtxoLookup) -> Result<(), LedgerError> {
-        self.state.accept(self.base, tx, utxo)
+    /// `judge` `tx`, the next of the pool, and add it to the state if it stays. On an error, which
+    /// may be one of the era rules that apply it, it goes.
+    pub fn reapply<E: From<LedgerError>>(
+        &mut self,
+        tx: &Transaction,
+        judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.after.reapply(self.pool, self.base, tx, judge)
     }
 
     /// The pass is over and removed `removed` txs: submitters are judged in the state it leaves.
@@ -222,8 +340,7 @@ impl<'a> PoolPass<'a> {
         *self.pool.pooled_state.lock() = Some(PooledState {
             made_from,
             through: last_ticket,
-            state: self.state,
-            left_out: HashSet::new(),
+            after: self.after,
         });
     }
 }
