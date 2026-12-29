@@ -5,6 +5,7 @@ pub mod decode_bounded;
 pub mod encode;
 pub mod error;
 pub mod haskell_snapshot;
+pub mod leios;
 pub mod mempack;
 pub mod supported;
 
@@ -12,6 +13,7 @@ pub use cbor::*;
 pub use decode_bounded::*;
 pub use encode::*;
 pub use error::*;
+pub use leios::{decode_leios_vote, encode_leios_vote};
 
 // Public block / transaction decode API — routes through the in-house
 // multi-era decoder under `decode/`.
