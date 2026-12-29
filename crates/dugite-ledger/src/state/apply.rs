@@ -28,8 +28,9 @@ use crate::plutus::Phase2WorkItem;
 use crate::plutus::{capture_phase2_work_item, run_phase2_parallel};
 use crate::utxo_diff::UtxoDiff;
 use crate::validation::{total_ref_script_size, ValidationError};
-use dugite_primitives::block::{Block, Point};
+use dugite_primitives::block::{Block, DijkstraBlockCerts, Point};
 use dugite_primitives::era::Era;
+use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::value::Lovelace;
 use std::sync::Arc;
@@ -609,7 +610,6 @@ impl LedgerState {
     /// borrows `&self` (including `&self.epochs.protocol_params`) which conflicts
     /// with the `&mut self.epochs` needed for `apply_valid_tx`. Use inline
     /// `RuleContext` construction with `cached_params` instead.
-    #[allow(dead_code)]
     fn build_rule_context<'a>(&'a self, block: &Block, tx_index: u64) -> RuleContext<'a> {
         RuleContext {
             params: &self.epochs.protocol_params,
@@ -755,7 +755,6 @@ impl LedgerState {
             };
             sc
         };
-        let _ = &phase2_slot_config; // used by the ValidateAll tx loop below
 
         // ── Step 1: Verify block connects to current tip ──────────────────
         //
@@ -847,9 +846,13 @@ impl LedgerState {
         self.check_block_era_for_mode(block, mode)?;
 
         // The ledger is at the block's parent and still untouched.
-        if let Some(cert) = block.dijkstra.as_deref().and_then(|c| c.leios.as_ref()) {
-            crate::eras::leios_cert::check(self, block, cert, mode)?;
-        }
+        //
+        // The endorser block is applied before anything else of the block: before the tick of
+        // its slot, with the parameters and in the epoch of the parent.
+        let endorser_block_diff = match block.dijkstra.as_deref() {
+            Some(certs) => self.apply_certified(block, certs, mode)?,
+            None => UtxoDiff::new(),
+        };
 
         // A chain whose FIRST block is already Conway (or later) never runs the
         // Babbage->Conway `on_era_transition`: `LedgerState::new` boots in
@@ -874,7 +877,8 @@ impl LedgerState {
 
         // #1412: drop any removals a previous, failed apply recorded from its
         // era transition; this block's own are recorded below at Step 2.
-        self.utxo.diff_seq.era_transition_diff = UtxoDiff::new();
+        // What the endorser block did comes before them.
+        self.utxo.diff_seq.era_transition_diff = endorser_block_diff;
 
         // ── Step 2: HFC era boundary transformation ─────────────────────
         //
@@ -1513,6 +1517,161 @@ impl LedgerState {
             rules.validate_block_body(block, &body_ctx, &self.utxo)?;
         }
 
+        let phase2_work_items = self.apply_transactions(
+            block,
+            mode,
+            defer_phase2,
+            phase2_slot_config,
+            &mut block_diff,
+        )?;
+
+        // ── Step 9: Nonce evolution and block production tracking ─────────
+        //
+        // Dispatched to era rules via `evolve_nonce`. Each era's implementation
+        // handles: evolving nonce update (VRF-based), candidate nonce freeze
+        // (stability window), lab nonce = prevHashToNonce, and block production
+        // counting (incrBlocks with d-parameter gating).
+        {
+            let nonce_ctx = RuleContext {
+                params: &self.epochs.protocol_params,
+                current_slot: block.slot().0,
+                current_epoch: self.epoch,
+                era: block.era,
+                slot_config: Some(&self.slot_config),
+                node_network: self.node_network,
+                genesis_delegates: &self.genesis_delegates,
+                update_quorum: self.update_quorum,
+                epoch_length: self.epoch_length,
+                shelley_transition_epoch: self.shelley_transition_epoch,
+                byron_epoch_length: self.byron_epoch_length,
+                stability_window: self.randomness_stabilisation_window,
+                stability_window_3kf: self.stability_window_3kf,
+                randomness_stabilisation_window: self.randomness_stabilisation_window,
+                tx_index: 0,
+                conway_genesis: self.conway_genesis_init.as_ref(),
+                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
+                max_lovelace_supply: self.max_lovelace_supply,
+                leios_max_key_age: self.leios_max_key_age(),
+            };
+            rules.evolve_nonce(&block.header, &nonce_ctx, &mut self.consensus);
+        }
+
+        // ── Step 10: Update tip and era ──────────────────────────────────
+        self.count_after_voting(block);
+        self.last_eb_announcement = EbAnnouncement::of(block);
+        self.tip = block.tip();
+        self.era = block.era;
+        self.record_header_state(Some(&block.header));
+
+        // Record this block's UTxO diff for rollback support.
+        //
+        // Use `push_bounded` with `security_param` (k) as the cap, exactly as
+        // the Byron path does (line ~446 above).  The plain unbounded `push` was
+        // the root cause of the ~42 GB from-genesis replay OOM: across 6.8 M
+        // Shelley+ blocks the DiffSeq VecDeque grew without bound — ~4 KB per
+        // block × 6.8 M ≈ 27 GB in the seq alone, on top of the LSM UTxO store.
+        // Immutable blocks cannot be rolled back, so retaining more than k diffs
+        // is waste; a k-bounded window is exactly what Haskell's `DiffSeq`
+        // semantics require (see ouroboros-consensus `LedgerDB.V2`).
+        //
+        // Byte-exact safety: `push_bounded` only controls how many diffs are
+        // *retained* after the push; the state mutation itself (UTxO inserts /
+        // deletes, nonces, certs, etc.) already happened above and is unaffected.
+        // Rollback via `DiffSeq` only works within the k-window anyway, and the
+        // `LedgerSeq` layer (which also operates over k deltas) is the primary
+        // rollback mechanism.  Evicting the oldest diff merely stops us from
+        // being able to undo more than k blocks via the fast UTxO-diff path —
+        // which matches the Haskell invariant.
+        self.utxo.diff_seq.push_bounded(
+            block.slot(),
+            *block.hash(),
+            block_diff,
+            self.security_param as usize,
+        );
+
+        trace!(
+            slot = block.slot().0,
+            block_no = block.block_number().0,
+            utxo_count = self.utxo.utxo_set.len(),
+            epoch = self.epoch.0,
+            era = ?self.era,
+            "Ledger: block applied successfully"
+        );
+
+        // In deferred mode these are the captured Phase-2 work items (possibly empty for
+        // ApplyOnly / Byron / script-free blocks); the inline path has drained them.
+        Ok(phase2_work_items)
+    }
+
+    /// Judge the Leios certificate of `block`, if it has one, and apply the endorser block that
+    /// it certifies.
+    fn apply_certified(
+        &mut self,
+        block: &Block,
+        certs: &DijkstraBlockCerts,
+        mode: BlockValidationMode,
+    ) -> Result<UtxoDiff, LedgerError> {
+        let Some(cert) = &certs.leios else {
+            return Ok(UtxoDiff::new());
+        };
+        crate::eras::leios_cert::check(self, block, cert, mode)?;
+        let Some(announced) = self.last_eb_announcement else {
+            return Ok(UtxoDiff::new());
+        };
+        if announced.is_applied {
+            return Ok(UtxoDiff::new());
+        }
+        let hash = announced.announcement.hash;
+        let does_not_apply = |reason| LedgerError::EndorserBlockDoesNotApply {
+            slot: block.slot().0,
+            block: *block.hash(),
+            endorser_block: hash,
+            reason,
+        };
+        let point = LeiosPoint {
+            slot: announced.slot,
+            hash,
+        };
+        let source = self.endorser_blocks.as_ref();
+        let endorser_block = source.map_or(Ok(None), |source| source.endorser_block(point));
+        let Some(endorser_block) = endorser_block.map_err(does_not_apply)? else {
+            return Err(LedgerError::EndorserBlockMissing {
+                slot: block.slot().0,
+                endorser_block: hash,
+            });
+        };
+        self.apply_endorser_block(&endorser_block, BlockValidationMode::ApplyOnly)
+            .map_err(does_not_apply)
+    }
+
+    /// The context of rules that see all of `block`, with `params`.
+    pub(crate) fn context_with<'a>(
+        &'a self,
+        params: &'a dugite_primitives::protocol_params::ProtocolParameters,
+        block: &Block,
+    ) -> RuleContext<'a> {
+        RuleContext {
+            params,
+            ..self.build_rule_context(block, 0)
+        }
+    }
+
+    /// Apply the transactions of `block` to the state as it is: rule LEDGERS. Nothing of the block
+    /// but its transactions, slot and era is looked at. What they change in the UTxO set is added
+    /// to `block_diff`.
+    ///
+    /// With `defer_phase2` the Plutus scripts are returned and not run.
+    pub(crate) fn apply_transactions(
+        &mut self,
+        block: &Block,
+        mode: BlockValidationMode,
+        defer_phase2: bool,
+        phase2_slot_config: crate::plutus::SlotConfig,
+        block_diff: &mut UtxoDiff,
+    ) -> Result<Vec<Phase2WorkItem>, LedgerError> {
+        let _ = &phase2_slot_config; // used by the ValidateAll tx loop below
+        let rules = EraRulesImpl::for_era(block.era);
+
         // Pre-compute cost_models CBOR once per block, for the ValidateAll phase-2
         // path only. All consumers (capture_phase2_work_item, the sequential
         // evaluate_plutus_scripts, and the parallel divergence checker) live inside
@@ -2057,79 +2216,6 @@ impl LedgerState {
             }
         }
 
-        // ── Step 9: Nonce evolution and block production tracking ─────────
-        //
-        // Dispatched to era rules via `evolve_nonce`. Each era's implementation
-        // handles: evolving nonce update (VRF-based), candidate nonce freeze
-        // (stability window), lab nonce = prevHashToNonce, and block production
-        // counting (incrBlocks with d-parameter gating).
-        {
-            let nonce_ctx = RuleContext {
-                params: &self.epochs.protocol_params,
-                current_slot: block.slot().0,
-                current_epoch: self.epoch,
-                era: block.era,
-                slot_config: Some(&self.slot_config),
-                node_network: self.node_network,
-                genesis_delegates: &self.genesis_delegates,
-                update_quorum: self.update_quorum,
-                epoch_length: self.epoch_length,
-                shelley_transition_epoch: self.shelley_transition_epoch,
-                byron_epoch_length: self.byron_epoch_length,
-                stability_window: self.randomness_stabilisation_window,
-                stability_window_3kf: self.stability_window_3kf,
-                randomness_stabilisation_window: self.randomness_stabilisation_window,
-                tx_index: 0,
-                conway_genesis: self.conway_genesis_init.as_ref(),
-                dijkstra_genesis: self.dijkstra_genesis.as_deref(),
-                max_lovelace_supply: self.max_lovelace_supply,
-                leios_max_key_age: self.leios_max_key_age(),
-            };
-            rules.evolve_nonce(&block.header, &nonce_ctx, &mut self.consensus);
-        }
-
-        // ── Step 10: Update tip and era ──────────────────────────────────
-        self.count_after_voting(block);
-        self.last_eb_announcement = EbAnnouncement::of(block);
-        self.tip = block.tip();
-        self.era = block.era;
-        self.record_header_state(Some(&block.header));
-
-        // Record this block's UTxO diff for rollback support.
-        //
-        // Use `push_bounded` with `security_param` (k) as the cap, exactly as
-        // the Byron path does (line ~446 above).  The plain unbounded `push` was
-        // the root cause of the ~42 GB from-genesis replay OOM: across 6.8 M
-        // Shelley+ blocks the DiffSeq VecDeque grew without bound — ~4 KB per
-        // block × 6.8 M ≈ 27 GB in the seq alone, on top of the LSM UTxO store.
-        // Immutable blocks cannot be rolled back, so retaining more than k diffs
-        // is waste; a k-bounded window is exactly what Haskell's `DiffSeq`
-        // semantics require (see ouroboros-consensus `LedgerDB.V2`).
-        //
-        // Byte-exact safety: `push_bounded` only controls how many diffs are
-        // *retained* after the push; the state mutation itself (UTxO inserts /
-        // deletes, nonces, certs, etc.) already happened above and is unaffected.
-        // Rollback via `DiffSeq` only works within the k-window anyway, and the
-        // `LedgerSeq` layer (which also operates over k deltas) is the primary
-        // rollback mechanism.  Evicting the oldest diff merely stops us from
-        // being able to undo more than k blocks via the fast UTxO-diff path —
-        // which matches the Haskell invariant.
-        self.utxo.diff_seq.push_bounded(
-            block.slot(),
-            *block.hash(),
-            block_diff,
-            self.security_param as usize,
-        );
-
-        trace!(
-            slot = block.slot().0,
-            block_no = block.block_number().0,
-            utxo_count = self.utxo.utxo_set.len(),
-            epoch = self.epoch.0,
-            era = ?self.era,
-            "Ledger: block applied successfully"
-        );
-
         if let Some(start) = block_start {
             let total = start.elapsed();
             let accounted =
@@ -2167,9 +2253,6 @@ impl LedgerState {
             }
         }
 
-        // In deferred mode return the captured Phase-2 work items (possibly
-        // empty for ApplyOnly / Byron / script-free blocks); the inline path
-        // already drained them above and returns an empty vec.
         #[cfg(not(feature = "parallel-verification"))]
         let mut phase2_work_items = phase2_work_items;
         Ok(if defer_phase2 {

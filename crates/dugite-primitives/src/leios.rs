@@ -106,6 +106,18 @@ pub struct EbReference {
     pub size: u32,
 }
 
+/// An endorser block with its transactions, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndorserBlock {
+    /// The hash of its body.
+    pub hash: Hash32,
+    /// The length of its body.
+    pub size: u32,
+    /// The length of all transactions together, as they are in it.
+    pub transactions_size: u64,
+    pub transactions: Vec<crate::transaction::Transaction>,
+}
+
 /// `maxEndorserBlockBytesSize`: a node refuses a longer body, whatever the parameters say.
 pub const MAX_ENDORSER_BLOCK_BYTES: usize = 600_000;
 

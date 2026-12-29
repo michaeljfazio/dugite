@@ -335,6 +335,15 @@ pub(crate) fn decode_dijkstra_block(
     })
 }
 
+/// A transaction of an endorser block: in the form that it has in a block, and nothing after it
+/// (`decodeEbTxs`, ouroboros-consensus 12.0.1 `Shelley/Leios.hs`, with `decCBOR` of `Tx TopTx`).
+pub(crate) fn decode_endorsed_transaction(cbor: &[u8]) -> Result<Transaction, SerializationError> {
+    let mut r = Reader::for_era(cbor, Era::Dijkstra);
+    let spans = split_transaction(&mut r)?;
+    r.expect_full("transaction")?;
+    decode_transaction_in_block(cbor, &spans, DecodeMode::Full)
+}
+
 fn decode_transaction_in_block(
     block: &[u8],
     spans: &TxSpans,

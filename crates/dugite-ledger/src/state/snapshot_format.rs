@@ -649,6 +649,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             max_lovelace_supply: super::MAX_LOVELACE_SUPPLY,
             genesis_config: None,
             phase2_apply_horizon: None,
+            endorser_blocks: None,
         }
     }
 }

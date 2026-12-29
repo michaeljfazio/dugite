@@ -10,12 +10,14 @@
 
 use crate::cbor::encode_map_header;
 use crate::cbor::{encode_array_header, encode_bytes, encode_uint};
+use crate::decode::era_dijkstra::decode_endorsed_transaction;
 use crate::decode::header_fields::{read_fixed_bytes, read_header_hash32};
 use crate::decode::helpers::{read_hash32, read_word16, read_word32};
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::era::Era;
-use dugite_primitives::leios::{EbReference, LeiosVote, MAX_ENDORSER_BLOCK_BYTES};
+use dugite_primitives::hash::blake2b_256;
+use dugite_primitives::leios::{EbReference, EndorserBlock, LeiosVote, MAX_ENDORSER_BLOCK_BYTES};
 
 pub fn encode_leios_vote(vote: &LeiosVote) -> Vec<u8> {
     let mut buf = encode_array_header(3);
@@ -83,10 +85,46 @@ pub fn decode_endorser_block(body: &[u8]) -> Result<Vec<EbReference>, Serializat
         .collect())
 }
 
+/// An endorser block and the transactions that it names, decoded. They are the bytes with the
+/// hashes and sizes in `body`, in its order (`decodeEndorserBlock`, ouroboros-consensus 12.0.1
+/// `Shelley/Leios.hs`; `EbTxHashMismatch` and `EbTxSizeMismatch` of the ledger rule EBLEDGERS).
+pub fn decode_endorsed<'a>(
+    body: &[u8],
+    transactions: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<EndorserBlock, SerializationError> {
+    let refused = |why: String| SerializationError::CborDecode(format!("endorser block: {why}"));
+    let references = decode_endorser_block(body)?;
+    let mut decoded = Vec::with_capacity(references.len());
+    for tx in transactions {
+        let index = decoded.len();
+        let named = references.get(index).is_some_and(|reference| {
+            tx.len() == reference.size as usize && blake2b_256(tx) == reference.tx_hash
+        });
+        if !named {
+            return Err(refused(format!(
+                "transaction {index} is not the one it names"
+            )));
+        }
+        let tx = decode_endorsed_transaction(tx)
+            .map_err(|e| refused(format!("transaction {index}: {e}")))?;
+        decoded.push(tx);
+    }
+    if decoded.len() != references.len() {
+        let (have, all) = (decoded.len(), references.len());
+        return Err(refused(format!("{have} of its {all} transactions")));
+    }
+    Ok(EndorserBlock {
+        hash: blake2b_256(body),
+        size: body.len() as u32,
+        transactions_size: references.iter().map(|r| u64::from(r.size)).sum(),
+        transactions: decoded,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dugite_primitives::hash::{blake2b_256, Hash32};
+    use dugite_primitives::hash::Hash32;
 
     /// The signature of cardano-ledger's `golden/LeiosCertPV12.cbor`.
     const SIGNATURE: &str = "b71cece5f014c266b1224e32c4489e8a4c04d893a59b76b36f540b7e1f8c579d\
@@ -175,12 +213,39 @@ mod tests {
             assert_eq!(references.len(), count, "{slot}");
             assert_eq!(encode_endorser_block(&references), body, "{slot}");
             let mut rest = &txs[..];
+            let mut each = Vec::new();
             for reference in references {
                 let (tx, after) = rest.split_at(reference.size as usize);
                 assert_eq!(blake2b_256(tx), reference.tx_hash);
+                each.push(tx);
                 rest = after;
             }
             assert!(rest.is_empty(), "{slot}");
+
+            let decoded = decode_endorsed(&body, each.iter().copied()).unwrap();
+            assert_eq!(
+                (decoded.hash.to_hex(), decoded.size),
+                (hash.into(), body.len() as u32)
+            );
+            assert_eq!(decoded.transactions_size, txs.len() as u64);
+            for (tx, bytes) in decoded.transactions.iter().zip(&each) {
+                // In the block's form: `[body, witnesses, auxiliary data, is valid]`.
+                let body = tx.raw_body_cbor.as_deref().unwrap();
+                assert!(bytes[1..].starts_with(body) && bytes.ends_with(&[0xf6, 0xf5]));
+                assert_eq!(tx.hash, blake2b_256(body));
+                assert!(tx.is_valid && tx.era == Era::Dijkstra);
+            }
+            let refused = |txs: &[&[u8]]| {
+                let refused = decode_endorsed(&body, txs.iter().copied());
+                refused.expect_err("refused").to_string()
+            };
+            assert!(refused(&each[1..]).contains("transaction 0 is not the one"));
+            assert!(refused(&each[..count - 1]).contains(&format!("of its {count}")));
+            let mut swapped = each.clone();
+            swapped.swap(0, 1);
+            assert!(refused(&swapped).contains("transaction 0 is not the one"));
+            each.push(each[0]);
+            assert!(refused(&each).contains(&format!("transaction {count} is not the one")));
         }
     }
 

@@ -300,7 +300,10 @@ pub(super) type Configuration = (
     dugite_ledger::state::GenesisConfig,
 );
 
-fn import_of(dir: &Path, (genesis, params, config): Configuration) -> anyhow::Result<LedgerState> {
+pub(super) fn import_of(
+    dir: &Path,
+    (genesis, params, config): Configuration,
+) -> anyhow::Result<LedgerState> {
     let native = dir.join("ledger-snapshot.bin");
     Node::import_haskell_ledger_snapshot(dir, &native, &params, &config, None, &|_| Ok(()))?;
     let mut ledger = LedgerState::load_snapshot(&native)?;
@@ -327,10 +330,10 @@ fn restarted(
 pub(super) fn configuration(
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> Configuration {
-    configuration_of(GENESIS, triggers)
+    configuration_with(GENESIS, triggers)
 }
 
-fn configuration_of(
+pub(super) fn configuration_with(
     genesis: &[u8],
     triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
 ) -> Configuration {
@@ -488,7 +491,7 @@ async fn an_imported_state_newer_than_the_stored_blocks_is_not_used() {
 }
 
 /// The leaves in which two CBOR values differ, with their paths.
-fn differences(got: &[u8], want: &[u8]) -> Vec<String> {
+pub(super) fn differences(got: &[u8], want: &[u8]) -> Vec<String> {
     fn elements<'a>(d: &mut Decoder<'a>, n: Option<u64>, per: u64) -> Vec<&'a [u8]> {
         let mut out = Vec::new();
         while n.map_or_else(
@@ -537,7 +540,7 @@ fn differences(got: &[u8], want: &[u8]) -> Vec<String> {
 }
 
 /// Fail with the leaves in which dugite's reply differs from cardano-node's bytes.
-fn assert_same(what: &str, got: &[u8], want: &[u8]) {
+pub(super) fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     let differences = differences(got, want);
     assert!(
         differences.is_empty(),
@@ -616,7 +619,7 @@ async fn an_imported_pool_has_the_network_of_the_genesis_in_its_reward_address()
     for (genesis, header) in [(testnet, 0xe0), (mainnet, 0xe1)] {
         let dir = real_snapshot(REAL[0]);
         let triggers = super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway);
-        let configuration = configuration_of(genesis.as_bytes(), triggers);
+        let configuration = configuration_with(genesis.as_bytes(), triggers);
         let ledger = import_of(dir.path(), configuration).unwrap();
 
         let snapshots = &ledger.epochs.snapshots;
@@ -660,7 +663,12 @@ fn new_epoch_state(state: &[u8]) -> &[u8] {
 }
 
 fn praos_state(state: &[u8]) -> &[u8] {
-    at(state, &[1, 1, 1, CONWAY as usize, 1])
+    praos_state_of(state, CONWAY as usize)
+}
+
+/// The same in a state of another era.
+pub(super) fn praos_state_of(state: &[u8], era: usize) -> &[u8] {
+    at(state, &[1, 1, 1, era, 1])
 }
 
 /// Treasury, reserves and the reward accounts' balances (sorted) in a `NewEpochState`.

@@ -1,0 +1,428 @@
+//! Certified endorser blocks applied to the ledger, on a chain of cardano-node 12.0.1
+//! (`tests/fixtures/cardano-node-12.0.1-leios/README.md`).
+//!
+//! The chain announces endorser blocks at slots 40, 64 and 71, and the next blocks (51, 71 and 88)
+//! certify them. The ledger states that dugite reaches from a state before them must be the bytes
+//! that cardano-node has there.
+
+use super::haskell_snapshot_import_tests::{
+    assert_same, configuration_with, differences, import_of, praos_state_of, DEBUG_CHAIN_DEP_STATE,
+};
+use super::pulser_wire_tests::{ask, at, DEBUG_NEW_EPOCH_STATE};
+use dugite_ledger::eras::endorser_block::EndorserBlockSource;
+use dugite_ledger::state::LedgerError;
+use dugite_ledger::{BlockValidationMode, LedgerState};
+use dugite_primitives::block::Block;
+use dugite_primitives::era::Era;
+use dugite_primitives::genesis::DijkstraGenesis;
+use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
+use dugite_primitives::time::SlotNo;
+use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
+use dugite_serialization::leios::{decode_endorsed, decode_endorser_block};
+use dugite_serialization::supported::for_tests::support_dijkstra;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+macro_rules! real {
+    ($file:expr) => {
+        include_bytes!(concat!(
+            "../../tests/fixtures/cardano-node-12.0.1-leios/",
+            $file
+        ))
+        .as_slice()
+    };
+}
+macro_rules! endorser_block {
+    ($slot:literal) => {
+        (
+            include_bytes!(concat!(
+                "../../../dugite-serialization/tests/fixtures/leios/",
+                $slot,
+                ".body"
+            ))
+            .as_slice(),
+            include_bytes!(concat!(
+                "../../../dugite-serialization/tests/fixtures/leios/",
+                $slot,
+                ".txs"
+            ))
+            .as_slice(),
+        )
+    };
+}
+macro_rules! snapshot {
+    ($slot:literal) => {
+        (
+            $slot,
+            real!(concat!($slot, "/state")),
+            real!(concat!($slot, "/tables")),
+            real!(concat!($slot, "/meta")),
+        )
+    };
+}
+
+/// The body and the transactions of an endorser block.
+type Files = (&'static [u8], &'static [u8]);
+
+/// `(slot, state, tables, meta)`: before the first announcement; after each of the certifying
+/// blocks; after the epoch boundaries at slots 600 and 1200.
+type Snapshot = (u64, &'static [u8], &'static [u8], &'static [u8]);
+const SNAPSHOTS: [Snapshot; 6] = [
+    snapshot!(31),
+    snapshot!(51),
+    snapshot!(71),
+    snapshot!(88),
+    snapshot!(618),
+    snapshot!(1206),
+];
+/// The slots of the certifying blocks, and what they certify.
+const CERTIFIED: [(u64, Files); 3] = [
+    (51, endorser_block!("40")),
+    (71, endorser_block!("64")),
+    (88, endorser_block!("71")),
+];
+const BLOCKS: &[u8] = real!("blocks-34-1206.cbor");
+const DIJKSTRA: usize = 7;
+
+fn endorsed((body, txs): (&[u8], &[u8])) -> EndorserBlock {
+    let mut rest = txs;
+    let mut each = Vec::new();
+    for reference in decode_endorser_block(body).unwrap() {
+        let (tx, after) = rest.split_at(reference.size as usize);
+        each.push(tx);
+        rest = after;
+    }
+    assert!(rest.is_empty());
+    decode_endorsed(body, each).unwrap()
+}
+
+fn chain() -> Vec<Block> {
+    let mut d = minicbor::Decoder::new(BLOCKS);
+    let mut blocks = Vec::new();
+    while d.position() < BLOCKS.len() {
+        let start = d.position();
+        d.skip().unwrap();
+        blocks.push(dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap());
+    }
+    assert_eq!(blocks.len(), 235);
+    blocks
+}
+
+/// The endorser blocks that the ledger of a test finds.
+#[derive(Debug, Default)]
+struct Source(BTreeMap<LeiosPoint, Result<EndorserBlock, String>>);
+
+impl EndorserBlockSource for Source {
+    fn endorser_block(&self, point: LeiosPoint) -> Result<Option<EndorserBlock>, String> {
+        self.0.get(&point).cloned().transpose()
+    }
+}
+
+fn all_endorser_blocks() -> Arc<Source> {
+    let all = [40, 64, 71].into_iter().zip(CERTIFIED);
+    let all = all.map(|(slot, (_, files))| {
+        let endorser_block = endorsed(files);
+        let hash = endorser_block.hash;
+        let slot = SlotNo(slot);
+        (LeiosPoint { slot, hash }, Ok(endorser_block))
+    });
+    Arc::new(Source(all.collect()))
+}
+
+fn import((_, state, tables, meta): Snapshot) -> LedgerState {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("state", state), ("tables", tables), ("meta", meta)] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let mut configuration = configuration_with(
+        real!("shelley-genesis.json"),
+        super::era_tag_tests::triggers_up_to(Era::Dijkstra),
+    );
+    let dijkstra = std::str::from_utf8(real!("dijkstra-genesis.json")).unwrap();
+    let dijkstra = DijkstraGenesis::from_json_str(dijkstra).unwrap();
+    configuration.2.dijkstra_genesis = Some(Arc::new(dijkstra));
+    let mut ledger = import_of(dir.path(), configuration).unwrap();
+    ledger.set_endorser_blocks(all_endorser_blocks());
+    ledger
+}
+
+fn apply_up_to(ledger: &mut LedgerState, blocks: &[Block], to: u64, mode: BlockValidationMode) {
+    let from = ledger.tip.point.slot().unwrap().0;
+    for block in blocks {
+        if (from + 1..=to).contains(&block.slot().0) {
+            let slot = block.slot();
+            ledger
+                .apply_block(block, mode)
+                .unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+        }
+    }
+    assert_eq!(ledger.tip.point.slot().unwrap().0, to);
+}
+
+/// The outputs by input. An imported one does not know in which form it was on the wire.
+fn outputs(ledger: &LedgerState) -> BTreeMap<String, String> {
+    let entries = ledger.utxo.utxo_set.iter();
+    entries
+        .into_iter()
+        .map(|(input, mut output)| {
+            output.raw_cbor = None;
+            output.is_legacy = false;
+            (format!("{input:?}"), format!("{output:?}"))
+        })
+        .collect()
+}
+
+/// `utxosDeposited`. The accounts that the genesis registers have deposits, and cardano-node counts
+/// them only from the first epoch boundary on. dugite always answers with the sum of all deposits.
+/// Endorser blocks have no part in it.
+fn known_difference(slot: u64) -> Vec<&'static str> {
+    match slot < 600 {
+        true => vec!["/4/1/1/1: dugite 1a00401640 cardano-node 00"],
+        false => vec![],
+    }
+}
+
+/// From each state to each later one, with and without the validation of the blocks'
+/// transactions: the whole `NewEpochState`, the protocol state and the UTxO set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endorser_blocks_change_the_ledger_as_in_cardano_node() {
+    let _support = support_dijkstra();
+    let blocks = chain();
+    for mode in [
+        BlockValidationMode::ApplyOnly,
+        BlockValidationMode::ValidateAll,
+    ] {
+        for (i, from) in SNAPSHOTS.into_iter().enumerate() {
+            for to in &SNAPSHOTS[i + 1..] {
+                let what = format!("{mode:?} from slot {} to slot {}", from.0, to.0);
+                let ledger = || {
+                    let mut ledger = import(from);
+                    apply_up_to(&mut ledger, &blocks, to.0, mode);
+                    ledger
+                };
+                assert_eq!(outputs(&ledger()), outputs(&import(*to)), "{what}");
+                let reply = ask(ledger(), DEBUG_CHAIN_DEP_STATE).await;
+                assert_same(&what, &reply, praos_state_of(to.1, DIJKSTRA));
+                let reply = ask(ledger(), DEBUG_NEW_EPOCH_STATE).await;
+                let differences = differences(&reply, at(to.1, &[1, 0, DIJKSTRA, 1, 1]));
+                assert_eq!(differences, known_difference(to.0), "{what}");
+            }
+        }
+    }
+}
+
+/// Control: the endorser blocks do change the outputs, by more than the blocks themselves.
+#[test]
+fn the_chain_does_depend_on_its_endorser_blocks() {
+    let _support = support_dijkstra();
+    let blocks = chain();
+    let certifying = blocks.iter().find(|b| b.slot().0 == 51).unwrap();
+    assert!(certifying.transactions.is_empty());
+    assert!(blocks
+        .iter()
+        .all(|b| b.slot().0 <= 88 || b.transactions.is_empty()));
+    let mut ledger = import(SNAPSHOTS[0]);
+    apply_up_to(&mut ledger, &blocks, 40, BlockValidationMode::ApplyOnly);
+    let before = outputs(&ledger);
+    apply_up_to(&mut ledger, &blocks, 51, BlockValidationMode::ApplyOnly);
+    assert_ne!(outputs(&ledger), before);
+
+    // Without its endorser block the certifying block gets no verdict.
+    let mut ledger = import(SNAPSHOTS[0]);
+    ledger.set_endorser_blocks(Arc::new(Source::default()));
+    apply_up_to(&mut ledger, &blocks, 40, BlockValidationMode::ApplyOnly);
+    let error = ledger.apply_block(certifying, BlockValidationMode::ApplyOnly);
+    assert!(matches!(
+        error,
+        Err(LedgerError::EndorserBlockMissing { slot: 51, .. })
+    ));
+    assert_eq!(outputs(&ledger), before);
+
+    // The source stays with the ledger when it goes on from a snapshot.
+    let mut snapshot = import(SNAPSHOTS[0]);
+    snapshot.set_endorser_blocks(Arc::new(Source::default()));
+    let mut ledger = import(SNAPSHOTS[1]);
+    ledger.adopt_snapshot_state(snapshot);
+    apply_up_to(&mut ledger, &blocks, 51, BlockValidationMode::ApplyOnly);
+}
+
+/// A switch to a fork undoes the endorser block with the block that certifies it, and the same
+/// blocks then lead to the same state again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_undoes_the_endorser_block_with_its_block() {
+    let _support = support_dijkstra();
+    let blocks = chain();
+    let blocks = Vec::from_iter(blocks.iter().filter(|b| b.slot().0 <= 88));
+    let mut ledger = import(SNAPSHOTS[0]);
+    let mut seq = dugite_ledger::ledger_seq::LedgerSeq::with_defaults(import(SNAPSHOTS[0]), 40);
+    let mut states = Vec::new();
+    for block in &blocks {
+        states.push((ledger.tip.point.clone(), outputs(&ledger)));
+        let delta = ledger.apply_block_with_delta(block, BlockValidationMode::ValidateAll);
+        seq.push(delta.unwrap());
+    }
+    let end = outputs(&ledger);
+    // `k` is 5. Slots 71 and 88 certify.
+    let last_k = blocks.len() - 5;
+    for (n, (point, before)) in states.iter().enumerate().skip(last_k).rev() {
+        let back = ledger.rollback_via_seq(&mut seq, point);
+        assert_eq!(back, Some(blocks.len() - n));
+        assert_eq!(&outputs(&ledger), before, "{point}");
+        for block in &blocks[n..] {
+            let delta = ledger.apply_block_with_delta(block, BlockValidationMode::ApplyOnly);
+            seq.push(delta.unwrap());
+        }
+        assert_eq!(outputs(&ledger), end, "{point}");
+    }
+    let to = SNAPSHOTS[3];
+    let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+    let differences = differences(&reply, at(to.1, &[1, 0, DIJKSTRA, 1, 1]));
+    assert_eq!(differences, known_difference(to.0));
+}
+
+/// The state after the announcing block of slot 40, and the endorser block it announces.
+fn announced() -> (LedgerState, EndorserBlock) {
+    let mut ledger = import(SNAPSHOTS[0]);
+    apply_up_to(&mut ledger, &chain(), 40, BlockValidationMode::ApplyOnly);
+    (ledger, endorsed(CERTIFIED[0].1))
+}
+
+type Change = fn(&mut LedgerState, &mut EndorserBlock);
+
+fn dijkstra(ledger: &mut LedgerState) -> &mut dugite_primitives::dijkstra_params::DijkstraPParams {
+    ledger.epochs.protocol_params.dijkstra.as_mut().unwrap()
+}
+
+fn validate(change: Change) -> Result<(), String> {
+    let (mut ledger, mut endorser_block) = announced();
+    change(&mut ledger, &mut endorser_block);
+    let result = ledger.apply_endorser_block(&endorser_block, BlockValidationMode::ValidateAll);
+    result.map(drop)
+}
+
+/// The rules EB and EBLEDGERS, each failure alone, and each limit at the last value that passes.
+#[test]
+fn an_endorser_block_is_validated_as_in_cardano_node() {
+    let _support = support_dijkstra();
+    assert_eq!(validate(|_, _| ()), Ok(()));
+    let refused: [(&str, Change); 10] = [
+        ("EbWasNotAnnounced", |l, _| l.last_eb_announcement = None),
+        ("EbReferencesSizeTooBig", |l, eb| {
+            dijkstra(l).max_endorser_block_references_size = eb.size - 1
+        }),
+        ("EbAnnouncementHashMismatch", |_, eb| {
+            eb.hash = dugite_primitives::hash::Hash32::ZERO
+        }),
+        ("EbAnnouncementSizeMismatch", |_, eb| eb.size += 1),
+        ("EbAlreadyApplied", |l, _| {
+            l.last_eb_announcement.as_mut().unwrap().is_applied = true
+        }),
+        ("EbAnnouncementSlotMismatch", |l, _| {
+            l.last_eb_announcement.as_mut().unwrap().slot.0 -= 1
+        }),
+        ("BadInputsUTxO", |_, eb| {
+            let first = eb.transactions[0].clone();
+            eb.transactions.push(first);
+        }),
+        ("EbTxsSizeTooBig", |l, eb| {
+            dijkstra(l).max_endorser_block_txs_size = eb.transactions_size as u32 - 1
+        }),
+        ("BlockExUnitsExceeded", |l, eb| {
+            let limit = &mut dijkstra(l).max_endorser_block_ex_units;
+            let ex_units = ExUnits {
+                mem: limit.mem + 1,
+                steps: 0,
+            };
+            eb.transactions[0].witness_set.redeemers = vec![Redeemer {
+                tag: RedeemerTag::Spend,
+                index: 0,
+                data: PlutusData::Integer(0.into()),
+                ex_units,
+            }];
+        }),
+        ("BodyRefScriptsSizeTooBig", |l, _| {
+            dijkstra(l).max_ref_script_size_per_endorser_block = 0;
+            put_a_reference_script(l)
+        }),
+    ];
+    for (why, change) in refused {
+        let error = validate(change).expect_err(why);
+        assert!(error.contains(why), "{why}: {error}");
+    }
+    let (mut ledger, endorser_block) = announced();
+    let own = dijkstra(&mut ledger);
+    own.max_endorser_block_references_size = endorser_block.size;
+    own.max_endorser_block_txs_size = endorser_block.transactions_size as u32;
+    own.max_ref_script_size_per_endorser_block = 0;
+    let result = ledger.apply_endorser_block(&endorser_block, BlockValidationMode::ValidateAll);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(ledger.last_eb_announcement.unwrap().is_applied);
+}
+
+/// The output that the first transaction spends gets a reference script.
+fn put_a_reference_script(ledger: &mut LedgerState) {
+    let first = &endorsed(CERTIFIED[0].1).transactions[0];
+    let input = &first.body.inputs[0];
+    let mut output = ledger.utxo.utxo_set.lookup(input).expect("unspent");
+    let script =
+        dugite_primitives::transaction::ScriptRef::PlutusV3(vec![0x46, 1, 0, 0, 0x22, 0x20, 1]);
+    output.script_ref = Some(script);
+    ledger.utxo.utxo_set.insert(input.clone(), output);
+}
+
+/// A certified endorser block that is not the announced one stops the node: an error of its own,
+/// which names the block. What only validation looks at does not matter after a certificate.
+#[test]
+fn a_certified_endorser_block_is_applied_or_is_an_error_that_names_the_block() {
+    let _support = support_dijkstra();
+    let certifying = || {
+        let blocks = chain();
+        blocks.into_iter().find(|b| b.slot().0 == 51).unwrap()
+    };
+    let apply = |change: Change| {
+        let (mut ledger, mut endorser_block) = announced();
+        let (slot, hash) = (SlotNo(40), endorser_block.hash);
+        change(&mut ledger, &mut endorser_block);
+        let found = [(LeiosPoint { slot, hash }, Ok(endorser_block))];
+        ledger.set_endorser_blocks(Arc::new(Source(found.into())));
+        ledger.apply_block(&certifying(), BlockValidationMode::ApplyOnly)
+    };
+    let refused: [(&str, Change); 3] = [
+        ("EbReferencesSizeTooBig", |l, eb| {
+            dijkstra(l).max_endorser_block_references_size = eb.size - 1
+        }),
+        ("EbAnnouncementHashMismatch", |_, eb| {
+            eb.hash = dugite_primitives::hash::Hash32::ZERO
+        }),
+        ("EbAnnouncementSizeMismatch", |_, eb| eb.size += 1),
+    ];
+    for (why, change) in refused {
+        let error = apply(change).expect_err(why);
+        assert!(
+            matches!(
+                &error,
+                LedgerError::EndorserBlockDoesNotApply { slot: 51, .. }
+            ),
+            "{why}: {error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(why), "{text}");
+        assert!(text.contains(&certifying().hash().to_hex()), "{text}");
+    }
+    assert!(apply(|l, _| dijkstra(l).max_endorser_block_txs_size = 0).is_ok());
+
+    // One that cannot be decoded.
+    let (mut ledger, endorser_block) = announced();
+    let point = LeiosPoint {
+        slot: SlotNo(40),
+        hash: endorser_block.hash,
+    };
+    let found = [(point, Err("transaction 3: not CBOR".into()))];
+    ledger.set_endorser_blocks(Arc::new(Source(found.into())));
+    let error = ledger.apply_block(&certifying(), BlockValidationMode::ApplyOnly);
+    let text = error.unwrap_err().to_string();
+    assert!(
+        text.ends_with("cannot be applied: transaction 3: not CBOR"),
+        "{text}"
+    );
+}

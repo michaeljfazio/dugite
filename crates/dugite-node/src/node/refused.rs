@@ -30,7 +30,9 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::ByronRuleViolation { .. }
         | LedgerError::ByronPbftInvalidSlot { .. }
         | LedgerError::ByronPbftExceededSignThreshold { .. } => true,
-        // No refusal: the chain waits at the parent ([`endorser_block_is_missing`]).
+        // No refusal: the node stops ([`Node::halt_at_an_unjudged_block`]), and the block stays.
+        LedgerError::EndorserBlockDoesNotApply { .. } => false,
+        // No refusal either: the chain waits at the parent ([`endorser_block_is_missing`]).
         LedgerError::EndorserBlockMissing { .. } => false,
         // The ledger was on another block, the stored copy is not the block its hash
         // names, or this node's own state is at fault.
@@ -47,10 +49,16 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
     }
 }
 
+/// Whether the ledger stopped at a block that this node can neither apply nor refuse, see
+/// [`Node::halt_at_an_unjudged_block`].
+pub(super) fn is_at_an_unjudged_block(error: &LedgerError) -> bool {
+    matches!(error, LedgerError::EndorserBlockDoesNotApply { .. })
+}
+
 /// Whether only another version of the node can apply the block. On the ImmutableDB's chain, which
 /// has no other candidate, the node has to stop at it.
 pub(super) fn needs_an_upgrade(error: &LedgerError) -> bool {
-    matches!(error, LedgerError::EndorserBlockMissing { .. })
+    is_at_an_unjudged_block(error) || matches!(error, LedgerError::EndorserBlockMissing { .. })
 }
 
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
@@ -74,6 +82,12 @@ pub(super) fn endorser_block_is_missing(error: &LedgerError, block: &Block) -> b
     );
     true
 }
+
+/// cardano-node dies at such a block too, at every start (`InvalidEndorserBlockReferences`).
+pub(super) const CERTIFIED_BUT_NOT_APPLICABLE: &str =
+    "A quorum of the stake certified this endorser block, so the ledger state or the version of \
+     this node is likely wrong. A restart does not help: every start stops at this block. \
+     Report it with this message, and start from another ledger snapshot or an upgraded node.";
 
 pub(super) const UPGRADE_TO_GO_ON: &str =
     "Upgrade the node to a version that supports it. This version stops at this block at every \
@@ -252,19 +266,28 @@ impl Node {
         }
     }
 
-    /// Stop the node if the ledger cannot go on because it [`needs_an_upgrade`]. Returns whether that
-    /// is so. The block may be valid, and nothing is held against it or its sender: it stays stored,
-    /// and every start stops at it until the node is upgraded.
+    /// Stop the node if the ledger cannot go on because a block certifies an endorser block that
+    /// does not apply. Returns whether that is so. The block may be valid, and nothing is held
+    /// against it or its sender: it stays stored, and every start stops at it until the node is upgraded.
+    pub(super) fn halt_at_an_unjudged_block(&self, error: &LedgerError) -> bool {
+        is_at_an_unjudged_block(error) && self.halt_for_an_upgrade(error)
+    }
+
+    /// The same for a block of the ImmutableDB, with all that [`needs_an_upgrade`].
     pub(super) fn halt_for_an_upgrade(&self, error: &LedgerError) -> bool {
         if !needs_an_upgrade(error) {
             return false;
         }
+        let remedy = match error {
+            LedgerError::EndorserBlockDoesNotApply { .. } => CERTIFIED_BUT_NOT_APPLICABLE,
+            _ => UPGRADE_TO_GO_ON,
+        };
         self.halt_ledger(
             &format!(
                 "The ledger cannot follow the selected chain. {error}, and without that block no \
                  later one can be applied."
             ),
-            UPGRADE_TO_GO_ON,
+            remedy,
         );
         true
     }
