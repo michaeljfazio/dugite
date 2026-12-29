@@ -75,6 +75,8 @@ pub(crate) mod fault {
         EmptyChunk,
         /// A part of `tip.meta` is written.
         TipMeta,
+        /// Any change to the files of the endorser blocks. A write is done by half.
+        Leios,
     }
 
     thread_local! {
