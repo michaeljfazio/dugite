@@ -544,6 +544,10 @@ async fn a_block_is_applied_as_soon_as_its_endorser_block_is_there() {
             assert_eq!(h.is_waiting(&block).await, late, "{what}");
             if late {
                 h.assert_at(tip, false, &what).await;
+                let hash = Announced::Payments.announcement().hash;
+                let slot = SlotNo(tip.0);
+                let store = h.node.endorser_blocks.as_ref().unwrap();
+                assert!(store.is_certified(LeiosPoint { slot, hash }), "{what}");
                 // Another one does not help.
                 h.endorser_block_arrives(tip.0 + 1, Announced::Payments)
                     .await;

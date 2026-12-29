@@ -175,7 +175,6 @@ impl Volatile {
         self.certified.insert(point);
     }
 
-    #[cfg(test)]
     pub(super) fn is_certified(&self, point: LeiosPoint) -> bool {
         self.certified.contains(&point)
     }
