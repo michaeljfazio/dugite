@@ -65,6 +65,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("BlockHeader", "vrf_vkey", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("LeiosCert", "signers", "the item's own value (a bit field): decoded content, not a copy of its encoding"),
     ("LeiosCert", "signature", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
+    ("LeiosVote", "signature", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("DijkstraBlockCerts", "peras", "an opaque certificate, the item's own value: the CBOR head around it is not kept"),
     ("BootstrapWitness", "attributes", "the Byron address attributes of a bootstrap witness: the witness's own value"),
     ("BootstrapWitness", "chain_code", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),

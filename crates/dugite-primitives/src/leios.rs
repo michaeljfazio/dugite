@@ -1,9 +1,10 @@
 //! What a header check needs to know of Leios: the limits of the parameters, and the endorser
-//! block that the predecessor announces.
+//! block that the predecessor announces. And the vote of a pool on an endorser block.
 
 use serde::{Deserialize, Serialize};
 
 use crate::dijkstra_params::DijkstraPParams;
+use crate::hash::Hash32;
 use crate::time::SlotNo;
 
 /// The parameters that the Leios checks of a header read (`LeiosLedgerView`,
@@ -68,6 +69,17 @@ pub enum Certifiable {
         /// `None` at genesis.
         predecessor: Option<SlotNo>,
     },
+}
+
+/// `LeiosVote` (ouroboros-consensus 12.0.1 `Leios/Types.hs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeiosVote {
+    /// The hash of the header that announces the endorser block, which is what is signed.
+    pub announcing_block: Hash32,
+    /// The voter's place in the committee, from 0.
+    pub seat: u16,
+    /// A compressed point of G1.
+    pub signature: [u8; 48],
 }
 
 #[cfg(test)]
