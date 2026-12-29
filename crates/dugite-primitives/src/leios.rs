@@ -82,6 +82,33 @@ pub struct LeiosVote {
     pub signature: [u8; 48],
 }
 
+/// `LeiosPoint`: the name of an endorser block. The same one can be announced in two slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LeiosPoint {
+    /// The slot of the block that announces it.
+    pub slot: SlotNo,
+    /// The hash of its body.
+    pub hash: Hash32,
+}
+
+impl std::fmt::Display for LeiosPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.hash, self.slot.0)
+    }
+}
+
+/// A transaction as an endorser block names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EbReference {
+    /// The hash of the bytes of the whole transaction, witnesses included. This is not its id.
+    pub tx_hash: Hash32,
+    /// The length of these bytes.
+    pub size: u32,
+}
+
+/// `maxEndorserBlockBytesSize`: a node refuses a longer body, whatever the parameters say.
+pub const MAX_ENDORSER_BLOCK_BYTES: usize = 600_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,16 +1,21 @@
 //! A vote on an endorser block, as LeiosNotify carries it (`encodeLeiosVote`, `decodeLeiosVote`,
-//! ouroboros-consensus 12.0.1 `Ouroboros/Consensus/Leios/Types.hs` L275-285).
+//! ouroboros-consensus 12.0.1 `Ouroboros/Consensus/Leios/Types.hs` L275-285), and the body of an
+//! endorser block (`deserialiseEndorserBlock` there, `DijkstraEbReferences` in cardano-ledger
+//! 12.0.1 `Dijkstra/Block/Endorser.hs`).
 //!
 //! ```text
 //! vote = [ announcing_block : bytes .size 32, seat : uint .size 2, signature : bytes .size 48 ]
+//! endorser_block = { + transaction_hash : bytes .size 32 => size : uint .size 4 }
 //! ```
 
+use crate::cbor::encode_map_header;
 use crate::cbor::{encode_array_header, encode_bytes, encode_uint};
 use crate::decode::header_fields::{read_fixed_bytes, read_header_hash32};
-use crate::decode::helpers::read_word16;
+use crate::decode::helpers::{read_hash32, read_word16, read_word32};
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
-use dugite_primitives::leios::LeiosVote;
+use dugite_primitives::era::Era;
+use dugite_primitives::leios::{EbReference, LeiosVote, MAX_ENDORSER_BLOCK_BYTES};
 
 pub fn encode_leios_vote(vote: &LeiosVote) -> Vec<u8> {
     let mut buf = encode_array_header(3);
@@ -41,10 +46,47 @@ pub fn decode_leios_vote(cbor: &[u8]) -> Result<LeiosVote, SerializationError> {
     })
 }
 
+/// The body of an endorser block that names these transactions, in this order. Its hash is that
+/// of these bytes.
+pub fn encode_endorser_block(references: &[EbReference]) -> Vec<u8> {
+    let mut buf = encode_map_header(references.len());
+    for reference in references {
+        buf.extend(encode_bytes(reference.tx_hash.as_ref()));
+        buf.extend(encode_uint(reference.size.into()));
+    }
+    buf
+}
+
+/// The transactions that an endorser block names, in order. The whole of `body` is one map, not
+/// empty, no key twice, and in any encoding of a map: its hash is that of the bytes as they came.
+pub fn decode_endorser_block(body: &[u8]) -> Result<Vec<EbReference>, SerializationError> {
+    let refused = |why: String| SerializationError::CborDecode(format!("endorser block: {why}"));
+    if body.len() > MAX_ENDORSER_BLOCK_BYTES {
+        return Err(refused(format!(
+            "{} bytes, at most {MAX_ENDORSER_BLOCK_BYTES} are allowed",
+            body.len()
+        )));
+    }
+    let mut r = Reader::for_era(body, Era::Dijkstra);
+    let references = r.read_decode_pairs(read_hash32, read_word32)?;
+    r.expect_full("endorser block")?;
+    // `guardMaxTxsPerBlock` allows 65,535. So many do not fit into the bytes above.
+    if references.is_empty() {
+        return Err(refused("it names no transaction".into()));
+    }
+    Ok(references
+        .into_iter()
+        .map(|(tx_hash, size)| EbReference {
+            tx_hash,
+            size: size as u32,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::hash::{blake2b_256, Hash32};
 
     /// The signature of cardano-ledger's `golden/LeiosCertPV12.cbor`.
     const SIGNATURE: &str = "b71cece5f014c266b1224e32c4489e8a4c04d893a59b76b36f540b7e1f8c579d\
@@ -102,5 +144,120 @@ mod tests {
         ] {
             assert!(!accepted("83", &hash, "00", &bytes, ""), "{bytes}");
         }
+    }
+
+    /// Three endorser blocks that cardano-node 12.0.1 forged and certified on a local network,
+    /// with the transactions as its database holds them.
+    #[test]
+    fn endorser_blocks_of_cardano_node_decode_and_encode() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/leios");
+        for (slot, hash, count) in [
+            (
+                40,
+                "c3dac3c6ca174913a9e5c2f53a72256c62ae1e7913aa2906016e14c1d30a14e8",
+                11,
+            ),
+            (
+                64,
+                "734031fea3acd54625d9c889d98b3c43dc12c58bfa92ec15b71996d216650d43",
+                79,
+            ),
+            (
+                71,
+                "590710945c9fb874257e92bc9bbefa8ff9b6eaebe27dc470e6716ea652cc8d38",
+                66,
+            ),
+        ] {
+            let read = |what: &str| std::fs::read(format!("{folder}/{slot}.{what}")).unwrap();
+            let (body, txs) = (read("body"), read("txs"));
+            assert_eq!(blake2b_256(&body).to_hex(), hash);
+            let references = decode_endorser_block(&body).unwrap();
+            assert_eq!(references.len(), count, "{slot}");
+            assert_eq!(encode_endorser_block(&references), body, "{slot}");
+            let mut rest = &txs[..];
+            for reference in references {
+                let (tx, after) = rest.split_at(reference.size as usize);
+                assert_eq!(blake2b_256(tx), reference.tx_hash);
+                rest = after;
+            }
+            assert!(rest.is_empty(), "{slot}");
+        }
+    }
+
+    #[test]
+    fn an_endorser_block_is_a_map_without_repeats() {
+        let key = |n: u8| format!("5820{}", hex::encode([n; 32]));
+        let decode = |parts: &[&str]| {
+            let decoded = decode_endorser_block(&hex::decode(parts.concat()).unwrap());
+            Some(Vec::from_iter(
+                decoded
+                    .ok()?
+                    .iter()
+                    .map(|r| (r.tx_hash.as_bytes()[0], r.size)),
+            ))
+        };
+        let (one, two) = (key(1), key(2));
+        // In the order they are written, which is not that of the hashes.
+        let both = Some(vec![(2, 5), (1, 300)]);
+        assert_eq!(decode(&["a2", &two, "05", &one, "19012c"]), both);
+        assert_eq!(
+            decode(&["bf", &two, "1805", &one, "1a0000012c", "ff"]),
+            both
+        );
+        assert_eq!(decode(&["b801", &one, "00"]), Some(vec![(1, 0)]));
+        assert_eq!(
+            decode(&["a1", &one, "1affffffff"]),
+            Some(vec![(1, u32::MAX)])
+        );
+
+        for refused in [
+            vec!["a0"],
+            vec!["bfff"],
+            vec!["a2", &one, "05", &one, "05"],
+            vec!["bf", &one, "05", &one, "06", "ff"],
+            vec!["a1", &one, "05", "00"],
+            vec!["a2", &one, "05"],
+            vec!["bf", &one, "05"],
+            vec!["a1", &one, "1b0000000100000000"],
+            vec!["a1", &one, "20"],
+            vec!["a1", "581f", &one[4..66], "05"],
+            vec!["a1", "5f", &one, "ff", "05"],
+            vec!["81", &one],
+            vec!["bb00000000ffffffff", &one, "05"],
+        ] {
+            assert_eq!(decode(&refused), None, "{refused:?}");
+        }
+    }
+
+    /// The length of the bytes counts, not that of the canonical encoding.
+    #[test]
+    fn an_endorser_block_has_at_most_600_000_bytes() {
+        let body = |bytes: usize| {
+            // 3 bytes of the map, 34 of a hash; the first sizes are padded to 5 bytes.
+            let count = (bytes - 3) / 35;
+            let mut padding = (bytes - 3) % 35;
+            let mut body = encode_map_header(count);
+            assert_eq!(body.len(), 3);
+            for n in 0..count as u32 {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&n.to_be_bytes());
+                body.extend(encode_bytes(&hash));
+                match padding.min(4) {
+                    4 => body.extend([0x1a, 0, 0, 0, 7]),
+                    2 | 3 => body.extend([0x19, 0, 7]),
+                    1 => body.extend([0x18, 7]),
+                    _ => body.push(7),
+                }
+                padding -= match padding.min(4) {
+                    3 => 2,
+                    p => p,
+                };
+            }
+            assert_eq!(body.len(), bytes, "control");
+            body
+        };
+        let decoded = decode_endorser_block(&body(600_000)).unwrap();
+        assert_eq!(decoded.len(), 17_142);
+        assert!(decode_endorser_block(&body(600_001)).is_err());
     }
 }
