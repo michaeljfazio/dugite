@@ -64,21 +64,17 @@ pub(super) fn needs_an_upgrade(error: &LedgerError) -> bool {
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
 /// have the endorser block. Returns whether that is so.
 ///
-/// cardano-node treats such a block as absent until it has the endorser block, holds it against
-/// nobody and goes on with the best chain without it (ouroboros-consensus 12.0.1
-/// `ChainDB/Impl/ChainSel.hs`, `ignoreParkedCertRB`). dugite never gets the endorser block. It
-/// keeps the block out of chain selection as one that it could not judge itself
-/// ([`dugite_storage::InvalidCause::Ours`]).
+/// As in cardano-node the block counts as absent until the node has the endorser block, and nobody
+/// is to blame ([`dugite_storage::InvalidCause::Waits`]).
 pub(super) fn endorser_block_is_missing(error: &LedgerError, block: &Block) -> bool {
     if !matches!(error, LedgerError::EndorserBlockMissing { .. }) {
         return false;
     }
-    error!(
+    warn!(
         block = block.block_number().0,
         hash = %block.hash().to_hex(),
-        "{error}. The block is not invalid. The node stays on the chain without it, and cannot \
-         follow a chain that contains it. This version cannot fetch endorser blocks: upgrade the \
-         node to one that does"
+        "{error}. The block is not invalid. The node stays on the chain without it until it has \
+         them. This version cannot fetch endorser blocks from peers"
     );
     true
 }

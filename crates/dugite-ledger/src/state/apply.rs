@@ -1637,7 +1637,7 @@ impl LedgerState {
         let Some(endorser_block) = endorser_block.map_err(does_not_apply)? else {
             return Err(LedgerError::EndorserBlockMissing {
                 slot: block.slot().0,
-                endorser_block: hash,
+                endorser_block: point,
             });
         };
         self.apply_endorser_block(&endorser_block, BlockValidationMode::ApplyOnly)
