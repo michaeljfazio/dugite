@@ -115,6 +115,78 @@ fn a_script_that_does_not_run_is_well_formed() {
     }
 }
 
+/// A script that decodes to about 20,000 constant nodes, more than one thread may build without
+/// the permit for it (`dugite_uplc::big_decode`).
+fn large() -> Vec<u8> {
+    use dugite_uplc::term::{Constant, Term, TypeTag};
+    let elements = vec![Constant::Bool(true); 20_000].into();
+    let elem_type = TypeTag::Bool;
+    dugite_uplc::Program {
+        version: dugite_uplc::Program::version_triple(1, 1, 0),
+        term: Term::Const(Constant::ProtoList {
+            elem_type,
+            elements,
+        }),
+    }
+    .to_cbor()
+    .unwrap()
+}
+
+/// Wherever a large script is, at every level, a judgement that must not wait for the permit
+/// notices that it needs it, and one of a pooled transaction needs none.
+#[test]
+fn a_large_script_at_any_level_is_not_waited_for() {
+    use dugite_ledger::validation::reapply_tx_for_mempool;
+    use dugite_uplc::big_decode::{try_reserve, wait_until_free, without_waiting, Busy};
+    let witnesses: [(&str, &str, Place); 2] = [
+        ("witness", "", |w, script| {
+            w.tx.witness_set.plutus_v4_scripts = vec![script];
+        }),
+        ("witness of a sub", "", |w, script| {
+            w.sub(&[], |sub| sub.witness_set.plutus_v4_scripts = vec![script]);
+        }),
+    ];
+    let (taken, is_taken) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let _permit = loop {
+            if let Some(permit) = try_reserve() {
+                break permit;
+            }
+            wait_until_free();
+        };
+        taken.send(()).unwrap();
+        let _ = released.recv();
+    });
+    is_taken.recv().unwrap();
+    for (place, _, put) in PLACES.into_iter().chain(witnesses) {
+        let judged = |script: Vec<u8>| {
+            let mut w = World::new(Era::Dijkstra);
+            put(&mut w, script);
+            w.finish();
+            let new = without_waiting(|| w.mempool().is_ok());
+            let pooled = without_waiting(|| {
+                reapply_tx_for_mempool(
+                    &w.tx,
+                    &w.ledger.utxo.utxo_set,
+                    &w.ledger.epochs.protocol_params,
+                    1,
+                    600,
+                    Some(&w.ledger.slot_config),
+                    w.ledger.mempool_validation_context(),
+                )
+                .is_ok()
+            });
+            (new, pooled)
+        };
+        let ordinary = judged(v4());
+        assert_eq!(ordinary.0, ordinary.1, "{place}");
+        assert_eq!(judged(large()), (Err(Busy), ordinary.1), "{place}");
+    }
+    drop(release);
+    other.join().unwrap();
+}
+
 /// Conway has no PlutusV4 in any version (`ledgerLanguageIntroducedIn`).
 #[test]
 fn conway_refuses_the_language() {
