@@ -242,7 +242,7 @@ impl ChunkReplayHalt {
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
             ChunkReplayHalt::ApplyFailed { error, .. }
-                if super::refused::is_at_an_unjudged_block(error) =>
+                if super::refused::needs_an_upgrade(error) =>
             {
                 super::refused::UPGRADE_TO_GO_ON
             }
@@ -1160,11 +1160,13 @@ impl Node {
                 error,
                 parent,
             }) => {
-                error!(
-                    hash = %block.header.header_hash.to_hex(),
-                    "Gap-bridge: VolatileDB block failed ledger validation: {error} — \
-                     chain truncated at its parent"
-                );
+                if !super::refused::endorser_block_is_missing(&error, &block) {
+                    error!(
+                        hash = %block.header.header_hash.to_hex(),
+                        "Gap-bridge: VolatileDB block failed ledger validation: {error} — \
+                         chain truncated at its parent"
+                    );
+                }
                 self.reject_stored_block(
                     &block,
                     &cbor,
@@ -1191,7 +1193,7 @@ impl Node {
         slot: dugite_primitives::time::SlotNo,
         error: &dugite_ledger::state::LedgerError,
     ) {
-        if self.halt_at_an_unjudged_block(error) {
+        if self.halt_for_an_upgrade(error) {
             return;
         }
         self.halt_ledger(
@@ -2557,12 +2559,14 @@ impl Node {
                                         }
                                         let parent_point = ls.tip.point.clone();
                                         drop(ls);
-                                        error!(
-                                            slot = next_slot.0,
-                                            hash = %next_hash.to_hex(),
-                                            "Replay: VolatileDB block failed ledger validation: \
-                                             {e} — chain kept at its parent"
-                                        );
+                                        if !super::refused::endorser_block_is_missing(&e, &block) {
+                                            error!(
+                                                slot = next_slot.0,
+                                                hash = %next_hash.to_hex(),
+                                                "Replay: VolatileDB block failed ledger \
+                                                 validation: {e} — chain kept at its parent"
+                                            );
+                                        }
                                         self.reject_stored_block(
                                             &block,
                                             &cbor,

@@ -58,7 +58,7 @@ use dugite_primitives::block::Block;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value;
-use dugite_serialization::supported::{unsupported_block, UnsupportedBlock};
+use dugite_serialization::supported::{block_after_era, newest_era_tag, UnsupportedBlock};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -272,6 +272,8 @@ struct Reader<'a> {
     numbers: &'a [u64],
     chunk_size: u64,
     body_check: BodyCheck,
+    /// Taken before the reading threads start.
+    newest_era_tag: u64,
     #[cfg(test)]
     fail_read: Option<(PathBuf, i32)>,
 }
@@ -413,7 +415,7 @@ impl Reader<'_> {
             }
 
             // Intact by now, and one that is not supported by its CRC32. The start of an unknown header is no reason to see a gap.
-            let unsupported = unsupported_block(cbor);
+            let unsupported = block_after_era(cbor, self.newest_era_tag);
             let facts = facts.filter(|_| unsupported.is_none_or(|b| b.header.is_some()));
 
             if let Some(facts) = facts {
@@ -492,7 +494,7 @@ impl Reader<'_> {
                 .zip(usize::try_from(end).ok())
                 .and_then(|(from, to)| data.get(from..to))
                 .filter(|b| crc != 0 && !b.is_empty() && crc32fast::hash(b) == crc);
-            match block.map(unsupported_block) {
+            match block.map(|b| block_after_era(b, self.newest_era_tag)) {
                 Some(Some(block)) => {
                     let slot = block.header.map_or(word(entry, 48), |h| h.slot);
                     let found = Unsupported { chunk, slot, block };
@@ -604,7 +606,7 @@ impl Reader<'_> {
         // of a later era from one whose tag is damaged, although some of these decode.
         let decoded = self
             .decoded_header(cbor)
-            .filter(|_| unsupported_block(cbor).is_none());
+            .filter(|_| block_after_era(cbor, self.newest_era_tag).is_none());
         let (Some(facts), Some((_, block))) = (facts, decoded) else {
             return Ok(Err(format!("{why} and cannot be decoded")));
         };
@@ -746,6 +748,7 @@ pub(crate) fn last_of_is_intact(
         numbers,
         chunk_size,
         body_check,
+        newest_era_tag: newest_era_tag(),
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -770,6 +773,7 @@ pub fn unsupported_end(dir: &Path) -> Result<Option<Unsupported>, ImmutableDBErr
         // Not used: the blocks are found by the index.
         chunk_size: 1,
         body_check: shelley_body_check,
+        newest_era_tag: newest_era_tag(),
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -981,6 +985,7 @@ fn check(
         numbers: &numbers,
         chunk_size,
         body_check,
+        newest_era_tag: newest_era_tag(),
         #[cfg(test)]
         fail_read: FAIL_READ.with(|f| f.borrow().clone()),
     };
@@ -1324,6 +1329,7 @@ impl Validation {
             numbers: &[],
             chunk_size: self.chunk_size,
             body_check: self.body_check,
+            newest_era_tag: newest_era_tag(),
             #[cfg(test)]
             fail_read: None,
         };
@@ -3716,6 +3722,7 @@ mod tests {
             numbers: &[3],
             chunk_size: 21_600,
             body_check: |_, _| true,
+            newest_era_tag: newest_era_tag(),
             fail_read: None,
         };
         std::fs::remove_file(&path).unwrap();
@@ -3760,6 +3767,7 @@ mod tests {
             numbers: &[],
             chunk_size: 21_600,
             body_check: shelley_body_check,
+            newest_era_tag: newest_era_tag(),
             fail_read: None,
         };
         let (mut read, mut ebbs) = (0, 0);

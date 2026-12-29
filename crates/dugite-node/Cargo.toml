@@ -85,6 +85,7 @@ signal-hook-registry = { workspace = true }
 dugite-mempool = { workspace = true, features = ["test-support"] }
 dugite-crypto = { workspace = true, features = ["test-fixtures"] }
 dugite-ledger = { workspace = true, features = ["test-fixtures"] }
+dugite-serialization = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 # A TLS client and its certificate for the gRPC server.

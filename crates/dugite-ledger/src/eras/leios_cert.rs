@@ -86,7 +86,10 @@ pub(crate) fn check(
             .map_err(|e| invalid(format!("LeiosCert{e}")))?;
     }
     if !announced.is_applied {
-        return Err(LedgerError::UnsupportedCertificate { slot: slot.0 });
+        return Err(LedgerError::EndorserBlockMissing {
+            slot: slot.0,
+            endorser_block: announced.announcement.hash,
+        });
     }
     Ok(())
 }

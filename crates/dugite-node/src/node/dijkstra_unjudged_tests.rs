@@ -1,9 +1,10 @@
-//! A Dijkstra block with a Leios certificate, on every path that applies blocks.
+//! Dijkstra blocks that dugite cannot apply though they may be valid, on every path that applies
+//! blocks: nobody is to blame, the block stays stored, and its hash is not held to be invalid.
 //!
-//! dugite verifies the certificate, but does not have the transactions it stands for, so the
-//! ledger cannot go on. That is no verdict on the block: the node halts and says so, the block
-//! stays stored, its hash is not cached as invalid and nobody is reported. A block that breaks a
-//! rule, and be it that the certificate is not valid, is refused as any other.
+//! One with a transaction that dugite has no rule for halts the node. One with a valid Leios
+//! certificate stands for the transactions of an endorser block, which this node does not have: the
+//! chain ends before it, and the node goes on. A block that breaks a rule, and be it that the
+//! certificate is not valid, is refused as any other.
 //!
 //! The blocks are signed by the harness's pool, on a chain that starts at protocol version 12.
 
@@ -13,8 +14,12 @@ use dugite_primitives::block::{
     OperationalCert, Point, ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::{blake2b_256, Hash32};
+use dugite_primitives::hash::{blake2b_224_tagged, blake2b_256, Hash32};
 use dugite_primitives::time::SlotNo;
+use dugite_primitives::transaction::{
+    ExUnits, PlutusData, Redeemer, RedeemerTag, Transaction, TransactionInput,
+};
+use dugite_primitives::value::AssetName;
 use dugite_serialization::{encode_block, encode_dijkstra_block_body, into_dijkstra_header};
 
 use super::connection_lifecycle::PeerFailureKind;
@@ -37,6 +42,7 @@ struct Content {
     announces: Option<u32>,
     flag: bool,
     cert: Option<Cert>,
+    runs_v4: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,6 +56,7 @@ const PLAIN: Content = Content {
     announces: None,
     flag: false,
     cert: None,
+    runs_v4: false,
 };
 const ANNOUNCES: Content = Content {
     announces: Some(1_000),
@@ -65,24 +72,66 @@ const CERTIFIES_BADLY: Content = Content {
     ..CERTIFIES
 };
 
-/// What dugite cannot judge, and the words the halt names it with.
-const UNJUDGED: [(Content, &str); 1] = [(CERTIFIES, "Leios certificate")];
+/// A transaction that dugite cannot judge.
+const RUNS_V4: Content = Content {
+    runs_v4: true,
+    ..PLAIN
+};
+
+/// It mints with a PlutusV4 script. Nothing else about it is valid: it is not looked at.
+fn runs_v4() -> Transaction {
+    let script = vec![0x46, 1, 0, 0, 0x22, 0x20, 1];
+    let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+    tx.era = Era::Dijkstra;
+    tx.body.inputs = vec![TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5a; 32]),
+        index: 0,
+    }];
+    let policy = blake2b_224_tagged(4, &script);
+    let asset = [(AssetName(b"T".to_vec()), 1)].into();
+    tx.body.mint.insert(policy, asset);
+    tx.witness_set.plutus_v4_scripts = vec![script];
+    tx.witness_set.redeemers = vec![Redeemer {
+        tag: RedeemerTag::Mint,
+        index: 0,
+        data: PlutusData::Integer(0.into()),
+        ex_units: ExUnits { mem: 1, steps: 1 },
+    }];
+    tx
+}
 
 fn point(p: At) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
-async fn harness() -> (Harness, At) {
-    let storage = dugite_storage::StorageConfig::default();
+fn config(_: &std::path::Path) -> NodeConfig {
     let genesis = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../config/preview/dijkstra-genesis.json");
-    let config = |_: &std::path::Path| NodeConfig {
+    NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         dijkstra_genesis_file: Some(genesis.to_str().expect("a UTF-8 path").into()),
         network_magic: Some(42),
         ..NodeConfig::default()
-    };
-    let mut h = Harness::new_with_config(PV, 40, storage, |g| g, config).await;
+    }
+}
+
+async fn harness() -> (Harness, At) {
+    harness_with(40).await
+}
+
+async fn harness_with(k: u64) -> (Harness, At) {
+    let storage = dugite_storage::StorageConfig::default();
+    let mut h = Harness::new_with_config(PV, k, storage, |g| g, config).await;
+    seat_the_committee(&mut h).await;
+    let first = h.next(1, 1, Hash32::ZERO, ANNOUNCES).await;
+    let first = h.deliver(&first).await;
+    let tip = (first.slot().0, *first.hash());
+    assert_eq!(h.ledger_tip_point().await, point(tip), "control: applied");
+    assert_eq!(h.ledger_era().await, Era::Dijkstra);
+    (h, tip)
+}
+
+async fn seat_the_committee(h: &mut Harness) {
     {
         let mut ls = h.node.ledger_state.write().await;
         let snapshots = &mut ls.epochs.snapshots;
@@ -105,12 +154,6 @@ async fn harness() -> (Harness, At) {
     h.node.consensus.max_major_prot_ver = PV;
     let ledger = h.node.ledger_state.read().await.dijkstra_genesis.is_some();
     assert!(ledger, "control: the ledger has the genesis");
-    let first = h.next(1, 1, Hash32::ZERO, ANNOUNCES).await;
-    let first = h.deliver(&first).await;
-    let tip = (first.slot().0, *first.hash());
-    assert_eq!(h.ledger_tip_point().await, point(tip), "control: applied");
-    assert_eq!(h.ledger_era().await, Era::Dijkstra);
-    (h, tip)
 }
 
 impl Harness {
@@ -145,7 +188,8 @@ impl Harness {
             }),
             peras: None,
         };
-        let body = encode_dijkstra_block_body(&[], &certs);
+        let transactions = Vec::from_iter(content.runs_v4.then(runs_v4));
+        let body = encode_dijkstra_block_body(&transactions, &certs);
         let header = BlockHeader {
             header_hash: Hash32::ZERO,
             prev_hash,
@@ -193,6 +237,7 @@ impl Harness {
         .expect("a real empty block");
         assert!(block.transactions.is_empty(), "control");
         block.header = header;
+        block.transactions = transactions;
         block.dijkstra = Some(Box::new(certs));
         Some(encode_block(&block, &signature))
     }
@@ -226,10 +271,10 @@ impl Harness {
     }
 
     /// The node halted at `block`, the ledger is at `tip`, and nothing is held against anybody.
-    async fn assert_halted_at(&mut self, block: &Block, tip: At, why: &str) {
+    async fn assert_halted_at(&mut self, block: &Block, tip: At) {
         let halted = self.node.ledger_halted().expect("the node halts");
         let slot = block.slot().0.to_string();
-        for words in [why, slot.as_str(), "Upgrade the node"] {
+        for words in ["a PlutusV4 script", slot.as_str(), "Upgrade the node"] {
             assert!(halted.contains(words), "`{words}` in: {halted}");
         }
         assert_eq!(self.ledger_tip_point().await, point(tip));
@@ -237,65 +282,123 @@ impl Harness {
         assert!(self.node.chain_db.read().await.has_block(block.hash()));
         assert!(self.peer_rx.try_recv().is_err(), "nobody is reported");
     }
+
+    /// The chain and the ledger end at `tip`, before `block`. That is held against nobody, the
+    /// block stays stored, and the node goes on: with a block of another chain, if there is one.
+    async fn assert_waits_before(&mut self, block: &Block, tip: At, path: &str) {
+        let tips = (
+            self.ledger_tip_point().await,
+            self.chain_db_tip_point().await,
+        );
+        assert_eq!(tips, (point(tip), point(tip)), "{path}");
+        assert!(self.node.ledger_halted().is_none(), "{path}");
+        assert!(
+            self.node.chain_db.read().await.has_block(block.hash()),
+            "{path}"
+        );
+        assert!(
+            self.is_marked_invalid(block.hash()).await,
+            "{path}: kept out"
+        );
+        {
+            let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
+            let cache = handle.invalid_cache.read().await;
+            assert_eq!(cache.refuted(block.hash()), None, "{path}: not invalid");
+        }
+        // The chain after it ends no session either, and is not selected.
+        // `next` counts from 1.
+        let block_no = block.block_number().0 + 1;
+        let at = (block.slot().0, *block.hash());
+        let after = self.next(at.0 + 1, block_no + 1, at.1, PLAIN).await;
+        self.deliver(&after).await;
+        assert_eq!(self.ledger_tip_point().await, point(tip), "{path}");
+        let other = self.next(at.0 + 1, block_no, tip.1, PLAIN).await;
+        let other = self.deliver(&other).await;
+        let other = point((other.slot().0, *other.hash()));
+        let tips = (
+            self.ledger_tip_point().await,
+            self.chain_db_tip_point().await,
+        );
+        assert_eq!(tips, (other.clone(), other), "{path}");
+        assert!(self.peer_rx.try_recv().is_err(), "{path}: nobody");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delivered_block_without_a_rule_halts_the_node() {
-    for (content, why) in UNJUDGED {
-        let (mut h, tip) = harness().await;
-        let cbor = h.next(tip.0 + GAP, 2, tip.1, content).await;
-        let block = h.deliver(&cbor).await;
-        h.assert_halted_at(&block, tip, why).await;
-    }
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
+    let block = h.deliver(&cbor).await;
+    h.assert_halted_at(&block, tip).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stored_block_without_a_rule_halts_the_gap_bridge() {
-    for (content, why) in UNJUDGED {
-        let (mut h, tip) = harness().await;
-        let cbor = h.next(tip.0 + GAP, 2, tip.1, content).await;
-        let block = h.store(&cbor).await;
-        let at = (block.slot().0, *block.hash());
-        assert!(!h.node.handle_ledger_rollback(&point(at)).await);
-        h.assert_halted_at(&block, tip, why).await;
-    }
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
+    let block = h.store(&cbor).await;
+    let at = (block.slot().0, *block.hash());
+    assert!(!h.node.handle_ledger_rollback(&point(at)).await);
+    h.assert_halted_at(&block, tip).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stored_block_without_a_rule_halts_the_startup_replay() {
-    for (content, why) in UNJUDGED {
-        let (mut h, tip) = harness().await;
-        let cbor = h.next(tip.0 + GAP, 2, tip.1, content).await;
-        let block = h.store(&cbor).await;
-        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        h.node.replay_ledger_from_storage(shutdown_rx).await;
-        h.assert_halted_at(&block, tip, why).await;
-    }
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
+    let block = h.store(&cbor).await;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+    h.assert_halted_at(&block, tip).await;
 }
 
-/// The replay of the chunk files reads blocks without their witnesses and only applies them. Such a
-/// block must stop it all the same, and a new import of the database would not help.
+/// Whichever path meets the block first. A start is the replay of the stored blocks.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_block_without_a_rule_in_a_chunk_file_asks_for_an_upgrade() {
-    for (content, _) in UNJUDGED {
-        let (h, tip) = harness().await;
-        let cbor = h.next(tip.0 + GAP, 2, tip.1, content).await;
-        let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(&cbor, 0)
-            .expect("decodes");
-        let mut ledger = h.node.ledger_state.read().await.clone();
-        let mode = dugite_ledger::state::BlockValidationMode::ApplyOnly;
-        let error = ledger.apply_block(&block, mode).expect_err("stops");
-        let halt = |error| super::sync::ChunkReplayHalt::ApplyFailed {
-            slot: block.slot().0,
-            hash: block.hash().to_hex(),
-            block_no: 2,
-            ledger_tip: String::new(),
-            error: Box::new(error),
-        };
-        assert!(halt(error).remedy().starts_with("Upgrade the node"));
-        let other = dugite_ledger::state::LedgerError::BlockBodyUnmeasurable;
-        assert!(halt(other).remedy().contains("mithril-import"), "control");
-    }
+async fn a_chain_waits_before_a_valid_certificate_without_its_endorser_block() {
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let block = h.deliver(&cbor).await;
+    h.assert_waits_before(&block, tip, "delivered").await;
+
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let block = h.store(&cbor).await;
+    let at = point((block.slot().0, *block.hash()));
+    assert!(!h.node.handle_ledger_rollback(&at).await);
+    h.assert_waits_before(&block, tip, "gap bridge").await;
+
+    let (mut h, tip) = harness().await;
+    let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let block = h.store(&cbor).await;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+    h.assert_waits_before(&block, tip, "startup replay").await;
+}
+
+/// The chunk files hold the one final chain, so the node cannot go on without a block of it. They
+/// are replayed without the witnesses, and a new import of the database would not help.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_in_a_chunk_file_asks_for_an_upgrade() {
+    let (h, tip) = harness().await;
+    let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(&cbor, 0)
+        .expect("decodes");
+    let mut ledger = h.node.ledger_state.read().await.clone();
+    let mode = dugite_ledger::state::BlockValidationMode::ApplyOnly;
+    let error = ledger.apply_block(&block, mode).expect_err("stops");
+    let halt = |error| super::sync::ChunkReplayHalt::ApplyFailed {
+        slot: block.slot().0,
+        hash: block.hash().to_hex(),
+        block_no: 2,
+        ledger_tip: String::new(),
+        error: Box::new(error),
+    };
+    assert!(h.node.halt_for_an_upgrade(&error));
+    let halted = h.node.ledger_halted().expect("halted");
+    assert!(halted.contains("Upgrade the node"), "{halted}");
+    assert!(halt(error).remedy().starts_with("Upgrade the node"));
+    let other = dugite_ledger::state::LedgerError::BlockBodyUnmeasurable;
+    assert!(halt(other).remedy().contains("mithril-import"), "control");
 }
 
 /// The chain goes on after `tip` with a block that announces an endorser block and one with
@@ -319,11 +422,17 @@ async fn switch_to_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Conten
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_without_a_rule_halts_the_switch_to_it() {
-    for (content, why) in UNJUDGED {
-        let (mut h, tip) = harness().await;
-        let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, content).await;
-        h.assert_halted_at(&second, first, why).await;
-    }
+    let (mut h, tip) = harness().await;
+    let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, RUNS_V4).await;
+    h.assert_halted_at(&second, first).await;
+}
+
+/// The part of the fork before the certificate is better than what the node had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_to_a_fork_waits_before_a_valid_certificate() {
+    let (mut h, tip) = harness().await;
+    let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, CERTIFIES).await;
+    h.assert_waits_before(&second, first, "fork").await;
 }
 
 /// A slot leader can put any certificate into its block. One that is not valid makes the block
@@ -431,4 +540,85 @@ async fn a_body_that_does_not_match_the_flag_is_not_stored() {
         assert!(h.node.ledger_halted().is_none());
         assert!(h.peer_rx.try_recv().is_ok(), "the peer is reported");
     }
+}
+
+/// The blocks after a certificate are stored and count as the selected chain when a node starts,
+/// though it never applied them. So a node that stopped while it waited starts again at its tip,
+/// with nothing in memory to roll back. A switch to a chain that branches off up to k blocks
+/// before goes on from the snapshot that is kept for that ([`super::start_point::Keep::older`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_restarted_before_a_certificate_can_still_switch_to_an_older_fork() {
+    const K: u64 = 3;
+    let (mut h, first) = harness_with(K).await;
+    let mut chain = vec![first];
+    for block_no in 2..=6 {
+        let prev = *chain.last().unwrap();
+        let content = if block_no == 6 { ANNOUNCES } else { PLAIN };
+        let block = h.next(prev.0 + 1, block_no, prev.1, content).await;
+        let block = h.deliver(&block).await;
+        chain.push((block.slot().0, *block.hash()));
+        h.node.run_background_maintenance().await;
+        if block_no == 3 {
+            h.node.save_ledger_snapshot().await;
+        }
+    }
+    let tip = chain[5];
+    assert_eq!(h.ledger_tip_point().await, point(tip), "control");
+    // The certificate, and more than k blocks after it.
+    let mut prev = tip;
+    for block_no in 7..=7 + K {
+        let (from, content) = match block_no {
+            7 => (prev.0 + GAP, CERTIFIES),
+            _ => (prev.0 + 1, PLAIN),
+        };
+        let block = h.next(from, block_no, prev.1, content).await;
+        let block = h.store(&block).await;
+        prev = (block.slot().0, *block.hash());
+    }
+    super::restart_rollback_tests::graceful_stop(&h).await;
+    let image = tempfile::tempdir().expect("tempdir");
+    super::startup_replay_tests::copy_crash_image(h.dir.path(), image.path());
+    drop(h);
+
+    let _supported = dugite_serialization::supported::for_tests::support_dijkstra();
+    let node = super::era_tag_tests::try_build_node_with_config(
+        image.path(),
+        dugite_storage::StorageConfig::default(),
+        config(image.path()),
+    )
+    .expect("starts");
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let (peer_tx, peer_rx) = tokio::sync::mpsc::channel(16);
+    let creds = super::era_tag_tests::pool_credentials().0;
+    let mut h = Harness {
+        node,
+        creds,
+        tx,
+        peer_rx,
+        dir: image,
+    };
+    h.node.fetched_blocks_rx = Some(rx);
+    h.node.peer_failure_tx = Some(peer_tx);
+    h.node.consensus.set_strict_verification(true);
+    h.node.consensus.max_major_prot_ver = PV;
+    let start = h.ledger_tip_point().await;
+    assert_eq!(start, point(tip), "control: nothing below it is in memory");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    if !h.node.replay_ledger_from_storage(shutdown_rx).await {
+        h.node.reanchor_ledger_seq("startup replay complete").await;
+    }
+    let tips = (h.ledger_tip_point().await, h.chain_db_tip_point().await);
+    assert_eq!(tips, (point(tip), point(tip)), "it waits again");
+
+    // k blocks go, k + 1 come.
+    let mut prev = chain[2];
+    for (i, block_no) in (4..=4 + K).enumerate() {
+        let from = if i == 0 { tip.0 + 1 } else { prev.0 + 1 };
+        let block = h.next(from, block_no, prev.1, PLAIN).await;
+        let block = h.deliver(&block).await;
+        prev = (block.slot().0, *block.hash());
+    }
+    let tips = (h.ledger_tip_point().await, h.chain_db_tip_point().await);
+    assert_eq!(tips, (point(prev), point(prev)), "the longer chain");
+    assert!(h.node.ledger_halted().is_none());
 }

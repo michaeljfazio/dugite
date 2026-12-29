@@ -5119,18 +5119,17 @@ pub enum LedgerError {
     /// never be accepted).
     #[error("Block body size could not be measured from the raw block bytes")]
     BlockBodyUnmeasurable,
-    /// A Dijkstra block with a Leios certificate. dugite does not verify those yet, and the
-    /// certificate applies the transactions of another block, so there is no ledger state to go
-    /// on with. This does not say that the block is invalid: the node has to stop, and neither
-    /// the block nor whoever sent it is to blame.
+    /// A Dijkstra block that certifies an endorser block, whose transactions this node does not
+    /// have. Under `ValidateAll` the certificate is valid. Without those transactions there is no
+    /// state to apply the block to: it is as good as absent, and neither it nor whoever sent it is
+    /// to blame.
     #[error(
-        "The block at slot {slot} has a Leios certificate, which this version of the node cannot \
-         verify"
+        "The block at slot {slot} has a Leios certificate for the endorser block {endorser_block}, \
+         whose transactions this node does not have"
     )]
-    UnsupportedCertificate { slot: u64 },
+    EndorserBlockMissing { slot: u64, endorser_block: Hash32 },
     /// A Dijkstra transaction that does what dugite has no rule for, see
-    /// `eras::dijkstra_unjudged`. As with [`Self::UnsupportedCertificate`], the node has to stop
-    /// and nobody is to blame.
+    /// `eras::dijkstra_unjudged`. The node has to stop, and nobody is to blame.
     #[error(
         "Transaction {tx_hash} in the block at slot {slot} has {form}, which this version of the \
          node cannot judge"
