@@ -222,7 +222,7 @@ impl Quadratic1 {
     }
 }
 
-/// Subtracted sizes: `max(minimum, intercept + slope * (x - y))`.
+/// Subtracted sizes: `intercept + slope * max(minimum, x - y)`.
 #[derive(Debug, Clone, Copy)]
 pub struct SubtractedSizesP {
     pub intercept: i64,
@@ -235,9 +235,9 @@ impl SubtractedSizesP {
         // Saturating (#829) — mirrors Haskell `SatInt`; an adversarial
         // governance-set `slope`/`x`/`y` combination must saturate at
         // `i64::MAX`/`MIN`, never wrap or panic.
+        let size = x.saturating_sub(y).max(self.minimum);
         self.intercept
-            .saturating_add(self.slope.saturating_mul(x.saturating_sub(y)))
-            .max(self.minimum)
+            .saturating_add(self.slope.saturating_mul(size))
     }
 }
 
@@ -1688,11 +1688,13 @@ mod tests {
         let p = SubtractedSizesP {
             intercept: 100,
             slope: 5,
-            minimum: 200,
+            minimum: 20,
         };
-        // 100 + 5*(10-2) = 140 < minimum 200 → clamp.
+        // The minimum is one of the difference of the sizes, not of the cost: `runTwoArgumentModel`
+        // (`CostingFun/Core.hs`) scales `max minSize (size1 - size2)`, and cardano-cli 11.2.4
+        // charges that. 100 + 5 * max(20, 10-2) = 200.
         assert_eq!(CostingFun::SubtractedSizes(p).eval(10, 2, 0), 200);
-        // 100 + 5*(50-2) = 340 > minimum → no clamp.
+        // 100 + 5 * max(20, 50-2) = 340.
         assert_eq!(CostingFun::SubtractedSizes(p).eval(50, 2, 0), 340);
     }
 
