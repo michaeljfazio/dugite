@@ -1439,12 +1439,12 @@ mod tests {
         let d_above = a.builtins.cost_for(BuiltinId::DivideInteger, 3, 2, 0);
         assert_eq!(d_above.cpu, 50 + 51 * 6);
         // divideInteger mem: subtracted_sizes(intercept=p52, minimum=p53, slope=p54)
-        //   slope branch (x>>y): 52 + 54*(60-1) > minimum.
+        //   above the minimum: 52 + 54*max(53, 60-1).
         let d_mem = a.builtins.cost_for(BuiltinId::DivideInteger, 60, 1, 0);
         assert_eq!(d_mem.mem, 52 + 54 * 59);
-        //   minimum branch (x==y): 52 + 54*0 = 52 < minimum 53 → clamps to 53.
+        //   at the minimum (x==y): 52 + 54*max(53, 0).
         let d_mem_min = a.builtins.cost_for(BuiltinId::DivideInteger, 1, 1, 0);
-        assert_eq!(d_mem_min.mem, 53);
+        assert_eq!(d_mem_min.mem, 52 + 54 * 53);
 
         // multiplyInteger cpu+mem: added_sizes (p115,p116) / (p117,p118).
         //   at (1,1): cpu = 115 + 116*(1+1); mem = 117 + 118*2.
@@ -1610,8 +1610,8 @@ mod tests {
         let d_above = a.builtins.cost_for(BuiltinId::DivideInteger, 2, 1, 0);
         assert_eq!(d_above.cpu, 50 + 53 * 2 + 51 + 55 * 4 + 54 * 2 + 52);
         // divideInteger mem: subtracted_sizes(intercept=p57,min=p58,slope=p59).
-        //   at (2,1): max(58, 57 + 59*(2-1)) = 116.
-        assert_eq!(d_above.mem, 116);
+        //   at (2,1): 57 + 59*max(58, 2-1).
+        assert_eq!(d_above.mem, 57 + 59 * 58);
 
         // modInteger cpu quad at 114–121; mem linear_in_y(p122,p123) — NO minimum.
         let m_mod = a.builtins.cost_for(BuiltinId::ModInteger, 3, 2, 0);
@@ -1623,9 +1623,9 @@ mod tests {
         assert_eq!((mul.cpu, mul.mem), (124 + 125 * 6, 126 + 127 * 5));
 
         // quotientInteger mem: subtracted_sizes(intercept=p138,min=p139,slope=p140).
-        //   at (2,1): max(139, 138 + 140*(2-1)) = 278.
+        //   at (2,1): 138 + 140*max(139, 2-1).
         let quot = a.builtins.cost_for(BuiltinId::QuotientInteger, 2, 1, 0);
-        assert_eq!(quot.mem, 278);
+        assert_eq!(quot.mem, 138 + 140 * 139);
         // remainderInteger mem: linear_in_y(p149,p150) — NO minimum.
         let rem = a.builtins.cost_for(BuiltinId::RemainderInteger, 3, 2, 0);
         assert_eq!(rem.mem, 149 + 150 * 2);
