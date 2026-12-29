@@ -719,11 +719,12 @@ fn bls_scalar_r() -> BigInt {
     BigInt::from_bytes_be(num_bigint::Sign::Plus, &BLS_R_BE_BYTES)
 }
 
-/// Check that a MSM scalar is within the valid Plutus range.
+/// Check that a scalar is within the valid Plutus range.
 ///
 /// The Plutus specification (PlutusCore.Crypto.BLS12_381.Bounds) defines
-/// the valid range for `multiScalarMul` scalars as a signed 512-byte
-/// (4096-bit) integer:
+/// the valid range for the scalars of `multiScalarMul`, and from protocol
+/// version 11 of `scalarMul` (see [`check_scalar_mul_bound`]), as a signed
+/// 512-byte (4096-bit) integer:
 ///   lb = -(2^4095)   ub = 2^4095 - 1
 /// Scalars outside `[lb, ub]` produce an evaluation failure; those
 /// within the range are accepted and reduced mod r by blst before use.
@@ -749,6 +750,27 @@ fn bigint_in_msm_scalar_range(n: &BigInt) -> bool {
         // negative: |s| must be <= 2^4095 (the lower bound -(2^4095) is allowed)
         mag <= &bound
     }
+}
+
+/// The bound on the scalar of `scalarMul`: the first argument is refused outside
+/// [`bigint_in_msm_scalar_range`]. It is `scalarMulE` of `Crypto/BLS12_381/G1.hs` and `G2.hs`,
+/// which `Default/Builtins.hs` uses where `ensurableByteString semvar`; the variants before that
+/// have no bound.
+pub(super) fn check_scalar_mul_bound(id: BuiltinId, args: &[Value]) -> Result<(), UplcError> {
+    match args.first() {
+        Some(Value::Const(Constant::Integer(scalar))) => check_scalar_bound(id, scalar),
+        _ => Ok(()),
+    }
+}
+
+fn check_scalar_bound(id: BuiltinId, scalar: &BigInt) -> Result<(), UplcError> {
+    if bigint_in_msm_scalar_range(scalar) {
+        return Ok(());
+    }
+    Err(UplcError::BuiltinFailure {
+        builtin: id.name(),
+        reason: "scalar exceeds the 512-byte bound".to_string(),
+    })
 }
 
 fn bigint_to_blst_scalar(n: &BigInt) -> [u8; 32] {
@@ -948,6 +970,12 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
         }
     };
 
+    // Of every scalar, also of one that the zip with the points drops: `any msmScalarOutOfBounds ss`
+    // (`multiScalarMul`, `Crypto/BLS12_381/G1.hs` and `G2.hs`).
+    for scalar in &scalars {
+        check_scalar_bound(id, scalar)?;
+    }
+
     match id {
         Bls12_381_G1_MultiScalarMul => {
             // Unwrap the G1 point list. Same declared-elem_type check as
@@ -994,15 +1022,6 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
             // Accumulate: start with G1 identity, add each sᵢ·Pᵢ.
             let mut acc = blst_p1::default(); // identity
             for (s, p_bytes) in scalars.into_iter().zip(points_bytes) {
-                // Range check: scalar must be in (-r, r) so blst sees a
-                // canonical representative.  |s| >= r is an error per the
-                // Plutus conformance tests (multiScalarMul-13b/13d).
-                if !bigint_in_msm_scalar_range(&s) {
-                    return Err(UplcError::BuiltinFailure {
-                        builtin: id.name(),
-                        reason: "scalar is out of range (|s| >= r)".to_string(),
-                    });
-                }
                 let p = decompress_g1_trusted(&p_bytes[..], id)?;
                 let scalar = bigint_to_blst_scalar(&s);
                 let mut term = blst_p1::default();
@@ -1055,12 +1074,6 @@ pub fn denote_multi_scalar_mul(id: BuiltinId, args: Vec<Value>) -> Result<Value,
             // Truncate to the shorter list (Haskell zip semantics).
             let mut acc = blst_p2::default();
             for (s, p_bytes) in scalars.into_iter().zip(points_bytes) {
-                if !bigint_in_msm_scalar_range(&s) {
-                    return Err(UplcError::BuiltinFailure {
-                        builtin: id.name(),
-                        reason: "scalar is out of range (|s| >= r)".to_string(),
-                    });
-                }
                 let p = decompress_g2_trusted(&p_bytes[..], id)?;
                 let scalar = bigint_to_blst_scalar(&s);
                 let mut term = blst_p2::default();

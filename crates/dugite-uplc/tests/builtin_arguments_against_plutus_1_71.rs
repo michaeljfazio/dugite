@@ -135,3 +135,62 @@ fn an_empty_list_of_the_wrong_type_is_no_argument() {
         assert!(!run(lang, pv, bits(TypeTag::ByteString)), "{lang:?} {pv}");
     }
 }
+
+/// `scalarMulE` (`Crypto/BLS12_381/G1.hs`, `G2.hs`) with the bounds of `Bounds.hs`: a signed integer
+/// of 512 bytes, in every language from version 11. `scalarMul` had no bound before.
+#[test]
+fn scalar_mul_takes_a_scalar_of_at_most_512_bytes_from_version_11() {
+    use BuiltinId::{
+        Bls12_381_G1_HashToGroup, Bls12_381_G1_ScalarMul, Bls12_381_G2_HashToGroup,
+        Bls12_381_G2_ScalarMul,
+    };
+    let bound: BigInt = BigInt::from(1) << 4095;
+    let bytes = |b: u8| Constant::ByteString(vec![b].into());
+    for (mul, hash) in [
+        (Bls12_381_G1_ScalarMul, Bls12_381_G1_HashToGroup),
+        (Bls12_381_G2_ScalarMul, Bls12_381_G2_HashToGroup),
+    ] {
+        let mul = |scalar: BigInt| {
+            let point = call(hash, [bytes(0xaa), bytes(1)]);
+            Term::App(Rc::new(call(mul, [int(scalar)])), Rc::new(point))
+        };
+        for (lang, pv) in [
+            (PlutusV3, 9),
+            (PlutusV3, 10),
+            (PlutusV1, 11),
+            (PlutusV2, 11),
+            (PlutusV3, 11),
+        ] {
+            assert!(run(lang, pv, mul(&bound - 1i32)), "{lang:?} {pv}");
+            assert!(run(lang, pv, mul(-&bound)), "{lang:?} {pv}");
+            assert_eq!(run(lang, pv, mul(bound.clone())), pv < 11, "{lang:?} {pv}");
+            assert_eq!(run(lang, pv, mul(-&bound - 1i32)), pv < 11, "{lang:?} {pv}");
+        }
+    }
+}
+
+/// `multiScalarMul` asks the bounds of every scalar (`any msmScalarOutOfBounds ss`), before the
+/// lists are zipped, so also of a scalar that has no point.
+#[test]
+fn multi_scalar_mul_bounds_a_scalar_without_a_point() {
+    use BuiltinId::{Bls12_381_G1_MultiScalarMul, Bls12_381_G2_MultiScalarMul};
+    let bound: BigInt = BigInt::from(1) << 4095;
+    for (id, point) in [
+        (Bls12_381_G1_MultiScalarMul, TypeTag::Bls12_381G1Element),
+        (Bls12_381_G2_MultiScalarMul, TypeTag::Bls12_381G2Element),
+    ] {
+        let mul = |scalar: BigInt| {
+            let scalars = Constant::ProtoList {
+                elem_type: TypeTag::Integer,
+                elements: vec![int(scalar)].into(),
+            };
+            call(id, [scalars, empty_list(point.clone())])
+        };
+        for lang in [PlutusV1, PlutusV2, PlutusV3] {
+            assert!(run(lang, 11, mul(&bound - 1i32)), "{id:?} {lang:?}");
+            assert!(run(lang, 11, mul(-&bound)), "{id:?} {lang:?}");
+            assert!(!run(lang, 11, mul(bound.clone())), "{id:?} {lang:?}");
+            assert!(!run(lang, 11, mul(-&bound - 1i32)), "{id:?} {lang:?}");
+        }
+    }
+}
