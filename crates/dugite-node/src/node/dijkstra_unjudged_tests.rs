@@ -1,13 +1,13 @@
-//! A Dijkstra block that dugite cannot judge, on every path that applies blocks: one with a Leios
-//! certificate.
+//! A Dijkstra block with a Leios certificate, on every path that applies blocks.
 //!
-//! dugite cannot verify the certificate and does not have the transactions it stands for, so the
+//! dugite verifies the certificate, but does not have the transactions it stands for, so the
 //! ledger cannot go on. That is no verdict on the block: the node halts and says so, the block
 //! stays stored, its hash is not cached as invalid and nobody is reported. A block that breaks a
-//! rule dugite does have is refused as any other.
+//! rule, and be it that the certificate is not valid, is refused as any other.
 //!
 //! The blocks are signed by the harness's pool, on a chain that starts at protocol version 12.
 
+use dugite_crypto::leios;
 use dugite_primitives::block::{
     Block, BlockHeader, DijkstraBlockCerts, EbReferencesAnnouncement, HeaderProtocol, LeiosCert,
     OperationalCert, Point, ProtocolVersion, VrfOutput,
@@ -26,9 +26,8 @@ const PV: u64 = 12;
 /// of one second.
 const GAP: u64 = 14;
 
-/// A signature has to be a point of the curve for the block to decode: the generator of G1.
-const G1: &str = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
-                  6c55e83ff97a1aeffb3af00adb22c6bb";
+/// The seed of the key that the harness's pool votes with. It has the only seat.
+const VOTER: [u8; 32] = [0xb1; 32];
 
 type At = (u64, Hash32);
 
@@ -37,13 +36,20 @@ type At = (u64, Hash32);
 struct Content {
     announces: Option<u32>,
     flag: bool,
-    cert: bool,
+    cert: Option<Cert>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cert {
+    Valid,
+    /// The seat's vote on another block.
+    Bad,
 }
 
 const PLAIN: Content = Content {
     announces: None,
     flag: false,
-    cert: false,
+    cert: None,
 };
 const ANNOUNCES: Content = Content {
     announces: Some(1_000),
@@ -51,8 +57,12 @@ const ANNOUNCES: Content = Content {
 };
 const CERTIFIES: Content = Content {
     flag: true,
-    cert: true,
+    cert: Some(Cert::Valid),
     ..PLAIN
+};
+const CERTIFIES_BADLY: Content = Content {
+    cert: Some(Cert::Bad),
+    ..CERTIFIES
 };
 
 /// What dugite cannot judge, and the words the halt names it with.
@@ -73,6 +83,24 @@ async fn harness() -> (Harness, At) {
         ..NodeConfig::default()
     };
     let mut h = Harness::new_with_config(PV, 40, storage, |g| g, config).await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let snapshots = &mut ls.epochs.snapshots;
+        for snapshot in [&mut snapshots.set, &mut snapshots.mark] {
+            let snapshot = snapshot.as_mut().expect("a snapshot");
+            snapshot.leios_committee_size = 600;
+            snapshot.leios_max_key_age = 95;
+            let pools = std::sync::Arc::make_mut(&mut snapshot.pool_params);
+            let pool = pools.get_mut(&h.creds.pool_id).expect("the pool");
+            pool.bls_key = Some(dugite_ledger::state::RegisteredBlsKey::Active {
+                public_key: leios::key_with_proof(&VOTER).0,
+                registered_in: dugite_primitives::time::EpochNo(0),
+            });
+        }
+    }
+    h.node
+        .reanchor_ledger_seq("the state with the committee")
+        .await;
     h.node.consensus.set_strict_verification(true);
     h.node.consensus.max_major_prot_ver = PV;
     let ledger = h.node.ledger_state.read().await.dijkstra_genesis.is_some();
@@ -104,9 +132,16 @@ impl Harness {
         let (proof, output) =
             dugite_crypto::vrf::generate_vrf_proof(&self.creds.vrf_skey, &seed).expect("vrf");
         let certs = DijkstraBlockCerts {
-            leios: content.cert.then(|| LeiosCert {
-                signers: vec![0x80],
-                signature: hex::decode(G1).expect("hex"),
+            leios: content.cert.map(|cert| {
+                let signed = match cert {
+                    Cert::Valid => prev_hash,
+                    Cert::Bad => Hash32::from_bytes([0xeb; 32]),
+                };
+                let secret = leios::secret_of_seed(&VOTER);
+                LeiosCert {
+                    signers: vec![0x80],
+                    signature: leios::sign(&secret, signed.as_ref()).expect("signs").into(),
+                }
             }),
             peras: None,
         };
@@ -263,25 +298,82 @@ async fn a_block_without_a_rule_in_a_chunk_file_asks_for_an_upgrade() {
     }
 }
 
+/// The chain goes on after `tip` with a block that announces an endorser block and one with
+/// `content`, and the node switches to it. Returns the two.
+async fn switch_to_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Content) -> (At, Block) {
+    let first = h.next(tip.0 + 1, 2, tip.1, ANNOUNCES).await;
+    let first = h.store(&first).await;
+    let first_at = (first.slot().0, *first.hash());
+    let second = h.next(first_at.0 + GAP, 3, first_at.1, content).await;
+    let second = h.store(&second).await;
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.rollback_to_point(&point(tip)).expect("cut");
+    }
+    let blocks = vec![first_at.1, *second.hash()];
+    h.node
+        .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), blocks)
+        .await;
+    (first_at, second)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_without_a_rule_halts_the_switch_to_it() {
     for (content, why) in UNJUDGED {
         let (mut h, tip) = harness().await;
-        let first = h.next(tip.0 + 1, 2, tip.1, ANNOUNCES).await;
-        let first = h.store(&first).await;
-        let first_at = (first.slot().0, *first.hash());
-        let second = h.next(first_at.0 + GAP, 3, first_at.1, content).await;
-        let second = h.store(&second).await;
-        {
-            let mut db = h.node.chain_db.write().await;
-            db.rollback_to_point(&point(tip)).expect("cut");
-        }
-        let blocks = vec![first_at.1, *second.hash()];
-        h.node
-            .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), blocks)
-            .await;
-        h.assert_halted_at(&second, first_at, why).await;
+        let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, content).await;
+        h.assert_halted_at(&second, first, why).await;
     }
+}
+
+/// A slot leader can put any certificate into its block. One that is not valid makes the block
+/// invalid, whichever path meets it: the node goes on at the parent, and whoever delivered the block
+/// is held to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_with_a_bad_certificate_is_invalid() {
+    let (mut h, tip) = harness().await;
+    let bad = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES_BADLY).await;
+    let bad = h.deliver(&bad).await;
+    assert_eq!(h.ledger_tip_point().await, point(tip));
+    assert!(h.is_marked_invalid(bad.hash()).await);
+    assert!(h.node.ledger_halted().is_none());
+    // The next block of the chain finds the node as it was.
+    let next = h.next(tip.0 + GAP, 2, tip.1, PLAIN).await;
+    let next = h.deliver(&next).await;
+    let next = (next.slot().0, *next.hash());
+    assert_eq!(h.ledger_tip_point().await, point(next));
+    let server = "127.0.0.1:3001".parse().unwrap();
+    // With diffusion pipelining a relay may pass on one such block, and only one.
+    super::deferred_phase2_tests::assert_forgiven_once(&mut h, server, &bad).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_block_with_a_bad_certificate_is_invalid() {
+    for path in ["gap bridge", "startup replay"] {
+        let (mut h, tip) = harness().await;
+        let bad = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES_BADLY).await;
+        let bad = h.store(&bad).await;
+        if path == "gap bridge" {
+            let at = point((bad.slot().0, *bad.hash()));
+            assert!(!h.node.handle_ledger_rollback(&at).await);
+        } else {
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            h.node.replay_ledger_from_storage(shutdown_rx).await;
+        }
+        assert_eq!(h.ledger_tip_point().await, point(tip), "{path}");
+        assert!(h.is_marked_invalid(bad.hash()).await, "{path}");
+        assert!(h.node.ledger_halted().is_none(), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_with_a_bad_certificate_is_invalid() {
+    let (mut h, tip) = harness().await;
+    let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, CERTIFIES_BADLY).await;
+    let ledger = h.ledger_tip_point().await;
+    assert!([point(tip), point(first)].contains(&ledger), "{ledger}");
+    assert!(h.is_marked_invalid(second.hash()).await);
+    assert!(h.node.ledger_halted().is_none());
 }
 
 /// The header breaks a Leios rule: refused before the ledger sees it, and the peer is reported.
@@ -328,7 +420,7 @@ async fn a_body_that_does_not_match_the_flag_is_not_stored() {
         let (mut h, tip) = harness().await;
         let content = Content {
             flag,
-            cert: !flag,
+            cert: (!flag).then_some(Cert::Valid),
             ..PLAIN
         };
         let cbor = h.next(tip.0 + GAP, 2, tip.1, content).await;
