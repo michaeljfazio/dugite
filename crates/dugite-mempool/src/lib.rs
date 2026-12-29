@@ -17,7 +17,7 @@ mod pooled_state;
 mod probe;
 pub use capacity::TxMeasure;
 pub use dugite_primitives::mempool::MempoolTimeoutConfig;
-pub use pooled_state::PoolPass;
+pub use pooled_state::{KeptSoFarView, PoolPass, UtxoDelta};
 
 /// A monotonic clock, read as the time since an arbitrary origin.
 ///

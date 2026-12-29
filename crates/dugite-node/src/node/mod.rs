@@ -95,7 +95,7 @@ use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
 use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
-use dugite_mempool::{Mempool, MempoolConfig, PoolPass};
+use dugite_mempool::{Mempool, MempoolConfig, MempoolRemoveReason};
 use dugite_network::accept::shortened;
 use dugite_network::log_for_peer;
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
@@ -10511,7 +10511,8 @@ impl Node {
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
-        self.sync_mempool_with_ledger(&confirmed).await;
+        self.sync_mempool_with_ledger(&confirmed, MempoolRemoveReason::Mined)
+            .await;
     }
 
     /// Store and apply a block that a peer served, see [`Self::store_and_apply_block`].
@@ -11727,7 +11728,8 @@ impl Node {
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
         let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
-        self.sync_mempool_with_ledger(&confirmed).await;
+        self.sync_mempool_with_ledger(&confirmed, MempoolRemoveReason::Mined)
+            .await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -12225,18 +12227,20 @@ impl Node {
     /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
     /// that cadence allows.
     ///
-    /// `confirmed` are the txs of the blocks the ledger adopted since the last sync: one block,
-    /// or all those of a fork switch. Haskell's sync takes no such list, it revalidates the pool
-    /// against the new ledger state and a tx whose inputs are spent drops out; its children stay,
-    /// because their inputs are in that state (`revalidateTxsFor`).
+    /// `leaving` are the txs that leave before the rest is judged. `Mined`: those of the blocks
+    /// the ledger adopted since the last sync, one block or all those of a fork switch. Haskell's
+    /// sync takes no such list, it revalidates the pool against the new ledger state and a tx
+    /// whose inputs are spent drops out; its children stay, because their inputs are in that
+    /// state (`revalidateTxsFor`). `Evicted`: see [`Self::evict_forged_block_txs`].
     async fn sync_mempool_with_ledger(
         &mut self,
-        confirmed: &[dugite_primitives::hash::TransactionHash],
+        leaving: &[dugite_primitives::hash::TransactionHash],
+        reason: MempoolRemoveReason,
     ) {
         let timing = post_apply_timing_enabled();
         let t_start = if timing { Some(Instant::now()) } else { None };
 
-        // Mempool sweep: remove the confirmed txs, then judge the others against the new ledger.
+        // Mempool sweep: remove the leaving txs, then judge the others against the new ledger.
         //
         // ONE sync, as Haskell's `implSyncWithLedger` commits it in one step under the state
         // lock (ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L651-683): the removal of what
@@ -12256,9 +12260,8 @@ impl Node {
         // The slot and the capacity change with the tx set (`Impl/Common.hs` L500-512): a
         // client that acquires a snapshot meanwhile sees none of it.
         self.mempool_follows_the_ledger().await;
-        if !confirmed.is_empty() {
-            self.mempool
-                .remove_txs_with_reason(confirmed, dugite_mempool::MempoolRemoveReason::Mined);
+        if !leaving.is_empty() {
+            self.mempool.remove_txs_with_reason(leaving, reason);
         }
         // The Phase-2 basis is recorded at every block, mempool empty or not.
         let (rerun_phase2, after_rollback) = {
@@ -12291,10 +12294,6 @@ impl Node {
                 let history = self.era_history.read().await;
                 forge_snapshot::with_horizon(ls.slot_config, &history, &ls.tip.point)
             };
-            let utxo_view = forge_snapshot::LivePoolView {
-                on_chain: &ls.utxo.utxo_set,
-                pool: &self.mempool,
-            };
             // The judgements below hold the ledger's read guard and can wait for the
             // large-decode permit; unlike a validation (`serve.rs`) this pass does not reserve
             // the permit and start again. It would gain nothing here: the pass runs on the run
@@ -12308,11 +12307,8 @@ impl Node {
             // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
             // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
             // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
-            // (consensus sends it through `applyTx`), not the cheap reapply below. It is judged
-            // here against the pool as it stands (`LivePoolView`), which shows it at least the
-            // outputs that it has at its place in the pool; the sweep below judges every tx,
-            // these included, in the pool's order (`KeptSoFarView`), so what is left after this
-            // sync is what the in-order pass leaves.
+            // (consensus sends it through `applyTx`), not the cheap reapply below, in what the
+            // pooled txs before it leave.
             //
             // The era is read in a statement of its own, so the era history's read guard is
             // gone before a tx is judged: the judgement can wait for the large-decode permit
@@ -12321,23 +12317,13 @@ impl Node {
             // kept over the judgement would close a circle.
             let ledger_era = self.era_history.read().await.current_era().to_era_index();
             if let Ok(ledger_era) = u16::try_from(ledger_era) {
-                let mut pass = None;
-                serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era, |tx| {
-                    let base = forge_snapshot::pool_base(&ls, ls.era, mempool_slot.0);
-                    let pass = pass.get_or_insert_with(|| PoolPass::new(&self.mempool, base));
-                    let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                    dugite_ledger::validation::validate_transaction_with_context(
-                        tx,
-                        &utxo_view,
-                        &ls.epochs.protocol_params,
-                        mempool_slot.0,
-                        tx_size,
-                        Some(&slot_config),
-                        pass.context(tx).of_a_pooled_tx(),
-                    )
-                    .is_ok()
-                        && pass.keep(tx, &utxo_view).is_ok()
-                });
+                forge_snapshot::rematch_pool(
+                    &self.mempool,
+                    &ls,
+                    ledger_era,
+                    mempool_slot.0,
+                    &slot_config,
+                );
             }
             // A protocol-version or cost-model change since the last block makes the
             // Phase-2 results of the transactions still here stale: re-run them (#1308).
@@ -14543,15 +14529,19 @@ impl Node {
 
     /// Remove the transactions of a forged block the ledger refused from the
     /// mempool, so the next forge does not include them again (Haskell
-    /// `removeTxsEvenIfValid`, NodeKernel/Forge.hs L298-309).
-    async fn evict_forged_block_txs(&self, tx_hashes: &[dugite_primitives::hash::TransactionHash]) {
+    /// `removeTxsEvenIfValid`, NodeKernel/Forge.hs L298-309). The rest is judged
+    /// again in the same step (`implRemoveTxsEvenIfValid`, ouroboros-consensus
+    /// 5.5.0.0 `Mempool/Update.hs` L461-523): a tx that needs an account, pool or
+    /// proposal of one that left goes too.
+    async fn evict_forged_block_txs(
+        &mut self,
+        tx_hashes: &[dugite_primitives::hash::TransactionHash],
+    ) {
         if tx_hashes.is_empty() {
             return;
         }
-        let window = self.mempool.begin_sync().await;
-        self.mempool
-            .remove_txs_with_reason(tx_hashes, dugite_mempool::MempoolRemoveReason::Evicted);
-        drop(window);
+        self.sync_mempool_with_ledger(tx_hashes, MempoolRemoveReason::Evicted)
+            .await;
         error!(
             target: "forge",
             count = tx_hashes.len(),

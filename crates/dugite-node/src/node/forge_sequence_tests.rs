@@ -187,15 +187,24 @@ fn certs(cs: Vec<Certificate>) -> impl FnOnce(&mut TransactionBody) {
     move |b| b.certificates = cs
 }
 
-/// Admit `first` and `second` as a client would, forge, and require the node's own ledger to
+/// `first` and `second` are each valid at the tip. Once `first` is pooled, admission refuses
+/// `second`. With both in the pool all the same, forge, and require the node's own ledger to
 /// apply the block. The block holds `first` alone, and the pool still holds both.
 fn only_the_first_is_forged(mut ls: LedgerState, first: Vec<u8>, second: Vec<u8>) {
     let slot = with_tip_in_epoch_4(&mut ls);
     let f = fixture(ls);
+    let judge = |bytes| {
+        dugite_network::TxValidator::validate_tx(&f.validator, CONWAY, bytes).map_err(Box::new)
+    };
+    judge(&second).expect("the second is valid at the tip");
     let first = f.submit_n2c(&first).expect("the first is valid at the tip");
-    let second = f
-        .submit_n2c(&second)
-        .expect("the second is valid at the tip");
+    judge(&second).expect_err("the second is not valid after the first");
+    let second = {
+        let tx = dugite_serialization::decode_transaction(CONWAY, &second).expect("decodes");
+        let hash = tx.hash;
+        f.mempool.add_tx(hash, tx, second.len()).expect("pooled");
+        hash
+    };
     assert_eq!(f.mempool.tx_hashes_ordered(), vec![first, second]);
     let ls = f.validator.ledger.blocking_read();
     let (forged, verdict) = forge_and_apply(&f.mempool, &ls, slot);

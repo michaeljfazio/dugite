@@ -6,22 +6,25 @@
 //! cardano-ledger have moved on with every pooled tx (`prependMempoolDiffs isLedgerState st'`).
 //! What each rule then finds is cited at its case.
 
-use super::forge_snapshot::{pool_base, revalidate_pool_after_rollback, sweep_pool_after_block};
+use super::era_tag_tests::Harness;
+use super::forge_snapshot::{
+    mempool_slot, pool_base, pooled_tx_verdict, rematch_pool, revalidate_pool_after_rollback,
+    sweep_pool_after_block, PooledTxRefusal,
+};
 use super::mempool_chain_tests::{conway, key, out, setup, FEE};
 use super::serve::{admit_n2c_tx, LedgerTxValidator};
 use dugite_crypto::keys::PaymentSigningKey;
-use dugite_ledger::state::block_sequence::BlockSequence;
-use dugite_ledger::state::BlockValidationMode;
-use dugite_ledger::utxo::CompositeUtxoView;
+use dugite_ledger::state::{BlockValidationMode, CertSubState, GovernanceState};
 use dugite_ledger::validation::{Contains, ValidationContext};
 use dugite_ledger::LedgerState;
-use dugite_mempool::{Mempool, MempoolRemoveReason};
+use dugite_mempool::{KeptSoFarView, Mempool, MempoolRemoveReason};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
+use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::*;
-use dugite_primitives::value::Lovelace;
-use std::collections::{BTreeMap, HashSet};
+use dugite_primitives::value::{AssetName, Lovelace};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const COIN: u64 = 1_000_000_000_000;
@@ -64,6 +67,9 @@ struct Tx {
     spends: u64,
     gains: u64,
     body: TransactionBody,
+    /// Its script fails: `is_valid = false`.
+    fails: bool,
+    era: Era,
 }
 
 impl Tx {
@@ -75,16 +81,32 @@ impl Tx {
             spends: 0,
             gains: 0,
             body: TransactionBody::default(),
+            fails: false,
+            era: Era::Conway,
         }
     }
 
     /// It spends the output of `parent` instead.
     fn after(mut self, parent: &Transaction) -> Self {
+        // One whose script fails makes only its collateral return.
+        let (index, output) = match parent.is_valid {
+            true => (0, &parent.body.outputs[0]),
+            false => (
+                1,
+                parent.body.collateral_return.as_ref().expect("it has one"),
+            ),
+        };
         self.input = TransactionInput {
             transaction_id: parent.hash,
-            index: 0,
+            index,
         };
-        self.coin = parent.body.outputs[0].value.coin.0;
+        self.coin = output.value.coin.0;
+        self
+    }
+
+    /// It says that its script fails, which is true.
+    fn fails(mut self) -> Self {
+        self.fails = true;
         self
     }
 
@@ -98,6 +120,8 @@ impl Tx {
         match &cert {
             Certificate::ConwayStakeRegistration { deposit, .. }
             | Certificate::RegDRep { deposit, .. } => self.spends += deposit.0,
+            Certificate::StakeRegistration(_) => self.spends += KEY_DEPOSIT.0,
+            Certificate::StakeDeregistration(_) => self.gains += KEY_DEPOSIT.0,
             Certificate::ConwayStakeDeregistration { refund, .. }
             | Certificate::UnregDRep { refund, .. } => self.gains += refund.0,
             _ => {}
@@ -107,13 +131,18 @@ impl Tx {
     }
 
     /// The first registration of a pool, which pays the deposit; `again` pays none.
-    fn registers_pool(mut self, i: u8, again: bool) -> Self {
+    fn registers_pool(self, i: u8, again: bool) -> Self {
+        self.registers_pool_with(i, i, again)
+    }
+
+    /// With the VRF key `vrf`.
+    fn registers_pool_with(mut self, i: u8, vrf: u8, again: bool) -> Self {
         if !again {
             self.spends += POOL_DEPOSIT;
         }
         self.certifies(Certificate::PoolRegistration(PoolParams {
             operator: id(i),
-            vrf_keyhash: Hash32::from_bytes([i; 32]),
+            vrf_keyhash: Hash32::from_bytes([vrf; 32]),
             pledge: Lovelace(0),
             cost: Lovelace(400_000_000),
             margin: Rational {
@@ -141,7 +170,11 @@ impl Tx {
         self
     }
 
-    fn votes(mut self, i: u8, proposal: Hash32) -> Self {
+    fn votes(self, i: u8, proposal: Hash32) -> Self {
+        self.votes_as(Voter::DRep(cred(i)), proposal)
+    }
+
+    fn votes_as(mut self, voter: Voter, proposal: Hash32) -> Self {
         let action = GovActionId {
             transaction_id: proposal,
             action_index: 0,
@@ -151,22 +184,60 @@ impl Tx {
             anchor: None,
         };
         let ballot = BTreeMap::from([(action, vote)]);
-        self.body
-            .voting_procedures
-            .insert(Voter::DRep(cred(i)), ballot);
+        self.body.voting_procedures.insert(voter, ballot);
         self
     }
 
     fn bytes(self) -> Vec<u8> {
         let owner = key();
         let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
-        tx.era = Era::Conway;
+        tx.era = self.era;
         tx.body = self.body;
         tx.body.fee = Lovelace(FEE);
         tx.body.inputs = vec![self.input];
         let left = self.coin - FEE + self.gains - self.spends;
         tx.body.outputs = vec![out(&owner, left)];
-        let hash = blake2b_256(&dugite_serialization::encode_transaction_body(&tx.body));
+        if self.fails {
+            tx.is_valid = false;
+            let error = dugite_uplc::term::Term::Error;
+            let lam = |body| dugite_uplc::term::Term::Lam(std::rc::Rc::new(body));
+            let script = dugite_uplc::Program {
+                version: dugite_uplc::Program::version_triple(1, 0, 0),
+                term: lam(lam(error)),
+            }
+            .to_cbor()
+            .expect("encodes");
+            let policy = dugite_primitives::hash::blake2b_224_tagged(1, &script);
+            let token = BTreeMap::from([(AssetName(b"T".to_vec()), 1)]);
+            tx.body.mint.insert(policy, token);
+            let token = BTreeMap::from([(AssetName(b"T".to_vec()), 1)]);
+            tx.body.outputs[0].value.multi_asset.insert(policy, token);
+            tx.body.collateral = tx.body.inputs.clone();
+            tx.body.collateral_return = Some(out(&owner, self.coin - 2 * FEE));
+            tx.witness_set.plutus_v1_scripts = vec![script];
+            tx.witness_set.redeemers = vec![Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: PlutusData::Integer(0.into()),
+                ex_units: ExUnits {
+                    mem: 100_000,
+                    steps: 50_000_000,
+                },
+            }];
+            tx.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+                &tx.witness_set.redeemers,
+                &[],
+                &cost_models(),
+                true,
+                false,
+                false,
+                None,
+                None,
+                true,
+            ));
+        }
+        // The body is encoded as the era does.
+        let hash = decoded(self.era, &dugite_serialization::encode_transaction(&tx)).hash;
         let roles: Vec<_> = self.by.iter().map(|i| role(*i)).collect();
         for sk in std::iter::once(&owner).chain(&roles) {
             tx.witness_set.vkey_witnesses.push(VKeyWitness {
@@ -176,6 +247,31 @@ impl Tx {
         }
         dugite_serialization::encode_transaction(&tx)
     }
+}
+
+fn cost_models() -> CostModels {
+    CostModels {
+        plutus_v1: Some(vec![100; 166]),
+        ..Default::default()
+    }
+}
+
+fn authorises(cold: u8, hot: u8) -> Certificate {
+    Certificate::CommitteeHotAuth {
+        cold_credential: cred(cold),
+        hot_credential: cred(hot),
+    }
+}
+
+fn resigns(cold: u8) -> Certificate {
+    Certificate::CommitteeColdResign {
+        cold_credential: cred(cold),
+        anchor: None,
+    }
+}
+
+fn decoded(era: Era, bytes: &[u8]) -> Transaction {
+    dugite_serialization::decode_transaction(era.to_era_index() as u16, bytes).expect("decodes")
 }
 
 fn registers(i: u8) -> Certificate {
@@ -220,25 +316,35 @@ struct Node {
 }
 
 /// A Conway ledger (protocol version 10) with an output of [`COIN`] for each tx, and the accounts
-/// 1 to 4, delegated to the DRep that abstains.
+/// 1 to 4, delegated to the DRep that abstains. 1 to 3 are the committee.
 fn node() -> Node {
     let (validator, pool, ..) = setup(&key());
+    fund(&mut validator.ledger.try_write().expect("nobody else"));
+    Node { validator, pool }
+}
+
+fn fund(ls: &mut LedgerState) {
+    ls.era = Era::Conway;
+    ls.epochs.protocol_params.cost_models = cost_models();
+    for n in 0..=0xFF {
+        ls.utxo.utxo_set.insert(funding(n), out(&key(), COIN));
+    }
     {
-        let mut ls = validator.ledger.try_write().expect("nobody else");
-        ls.era = Era::Conway;
-        for n in 0..=0xFF {
-            ls.utxo.utxo_set.insert(funding(n), out(&key(), COIN));
+        let gov = Arc::make_mut(&mut ls.gov.governance);
+        for i in 1..=3 {
+            let member = cred(i).to_typed_hash32();
+            gov.committee_expiration.insert(member, EpochNo(100));
         }
         for i in 1..=4 {
             let account = cred(i).to_typed_hash32();
             ls.certs.reward_accounts.insert(account, Lovelace(REWARD));
             ls.certs.stake_key_deposits.insert(account, KEY_DEPOSIT.0);
             ls.certs.total_stake_key_deposits += KEY_DEPOSIT.0;
-            let gov = Arc::make_mut(&mut ls.gov.governance);
-            gov.vote_delegations.insert(account, DRep::Abstain);
+            Arc::make_mut(&mut ls.gov.governance)
+                .vote_delegations
+                .insert(account, DRep::Abstain);
         }
     }
-    Node { validator, pool }
 }
 
 impl Node {
@@ -270,11 +376,7 @@ impl Node {
     /// pool give up its state here, to save copies; the verdicts do not depend on it.
     async fn apply(&self, txs: &[Transaction]) {
         let mut ls = self.validator.ledger.write().await;
-        let (slot, prev) = match ls.tip.point.clone() {
-            dugite_primitives::block::Point::Origin => (1, Hash32::ZERO),
-            dugite_primitives::block::Point::Specific(slot, hash) => (slot.0 + 1, hash),
-        };
-        let block = block(slot, ls.tip.block_number.0 + 1, prev, txs);
+        let block = next_block(&ls, txs);
         ls.apply_block(&block, BlockValidationMode::ApplyOnly)
             .expect("the block applies");
     }
@@ -285,7 +387,7 @@ impl Node {
         self.pool
             .remove_txs_with_reason(mined, MempoolRemoveReason::Mined);
         let ls = self.validator.ledger.read().await;
-        let slot = super::forge_snapshot::mempool_slot(&ls.tip.point).0;
+        let slot = mempool_slot(&ls.tip.point).0;
         sweep_pool_after_block(&self.pool, &ls, slot, &self.validator.slot_config, false)
     }
 
@@ -299,7 +401,7 @@ impl Node {
         *self.validator.ledger.write().await = ledger.clone();
         let window = self.pool.begin_sync().await;
         let ls = self.validator.ledger.read().await;
-        let slot = super::forge_snapshot::mempool_slot(&ls.tip.point).0;
+        let slot = mempool_slot(&ls.tip.point).0;
         let config = &self.validator.slot_config;
         revalidate_pool_after_rollback(&self.pool, &window, &ls, ls.era, slot, config, false)
     }
@@ -308,62 +410,183 @@ impl Node {
         self.pool.get_tx(hash).expect("pooled")
     }
 
-    /// The state admission judges in is that of the ledger with the pool applied to it in order,
-    /// tx by tx from the first.
+    /// The state admission judges in is that of the ledger with the pool applied to it in order.
+    ///
+    /// The reference shares nothing with the mempool's code: every pooled tx is a block of its own
+    /// for block application, with full validation. One that is refused is left out.
     async fn assert_state_is_the_pools(&self, after: &str) {
         let ls = self.validator.ledger.read().await;
-        let base = pool_base(
-            &ls,
-            ls.era,
-            super::forge_snapshot::mempool_slot(&ls.tip.point).0,
-        );
+        let slot = mempool_slot(&ls.tip.point).0;
         // It names every account, so that the state is exact for each.
         let mut probe = Transaction::empty_with_hash(Hash32::ZERO);
         probe.era = Era::Conway;
         probe.body.withdrawals = (1..=ROLES).map(|i| (account(i), Lovelace(0))).collect();
+        let base = pool_base(&ls, slot);
+        let judge = |tx: &Transaction, view: &KeptSoFarView<'_>, ctx: &_| {
+            let config = &self.validator.slot_config;
+            pooled_tx_verdict(tx, view, base.params, slot, config, ctx, false)
+        };
         let kept = self
             .pool
-            .context_after_pool(base, &ls.utxo.utxo_set, &probe);
+            .context_after_pool::<PooledTxRefusal>(base, &probe, judge);
 
-        // The reference: a tx applies if its input is there and nobody before it has spent it.
-        let view = CompositeUtxoView::new(&ls.utxo.utxo_set, self.pool.virtual_utxo_snapshot());
-        let mut made: HashSet<TransactionInput> = HashSet::new();
-        let mut fold = BlockSequence::new(base.ledger, base.params, base.slot);
+        let mut reference = ls.clone();
+        let mut outputs = Vec::new();
+        let mut refused = Vec::new();
         for hash in self.pool.tx_hashes_ordered() {
             let tx = self.pooled(&hash);
-            let input = &tx.body.inputs[0];
-            let there = ls.utxo.utxo_set.contains(input) || made.contains(input);
-            if there && fold.accept(&tx, &view).is_ok() {
-                made.insert(TransactionInput {
-                    transaction_id: hash,
-                    index: 0,
-                });
+            outputs.extend(tx.body.inputs.iter().cloned());
+            outputs.extend((0..2).map(|index| TransactionInput {
+                transaction_id: hash,
+                index,
+            }));
+            let mut next = reference.clone();
+            let block = next_block(&next, &[tx]);
+            match next.apply_block(&block, BlockValidationMode::ValidateAll) {
+                Ok(_) => reference = next,
+                Err(error) => refused.push(format!("{hash}: {error}")),
             }
         }
-        assert_eq!(shown(&kept), shown(&fold.context(&probe)), "after {after}");
+
+        let expected = reference.mempool_validation_context();
+        assert_eq!(
+            shown(&kept),
+            shown(&expected),
+            "after {after}; refused in a block: {refused:#?}"
+        );
+        self.pool.inspect_pooled_state(|rest, utxo| {
+            let (certs, gov) = rest.sub_states().unwrap_or((&ls.certs, &ls.gov.governance));
+            assert_eq!(
+                *without_epoch_data(gov),
+                *without_epoch_data(&reference.gov.governance),
+                "after {after}"
+            );
+            assert_same_certs(certs, &reference.certs, after);
+            let view = utxo.view(&ls.utxo.utxo_set, &self.pool);
+            for output in &outputs {
+                assert_eq!(
+                    dugite_ledger::utxo::UtxoLookup::lookup(&view, output).map(|o| o.value),
+                    reference.utxo.utxo_set.lookup(output).map(|o| o.value),
+                    "{output:?} after {after}"
+                );
+            }
+        });
     }
+}
+
+/// Without what only an epoch boundary reads and the state for a pool does not have.
+fn without_epoch_data(gov: &GovernanceState) -> Box<GovernanceState> {
+    Box::new(GovernanceState {
+        drep_pulsing_state: None,
+        future_pparams: dugite_ledger::state::FuturePParams::NoPParamsUpdate,
+        last_ratified: vec![],
+        last_expired: vec![],
+        ..gov.clone()
+    })
+}
+
+fn assert_same_certs(kept: &CertSubState, expected: &CertSubState, after: &str) {
+    let CertSubState {
+        delegations,
+        pool_params,
+        future_pool_params,
+        pending_retirements,
+        vrf_key_hashes,
+        reward_accounts,
+        stake_key_deposits,
+        total_stake_key_deposits,
+        ..
+    } = kept;
+    assert_eq!(*delegations, expected.delegations, "after {after}");
+    let pools =
+        |p: &std::collections::HashMap<_, _>| p.clone().into_iter().collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        format!("{:?}", pools(pool_params)),
+        format!("{:?}", pools(&expected.pool_params)),
+        "after {after}"
+    );
+    assert_eq!(
+        format!("{:?}", pools(future_pool_params)),
+        format!("{:?}", pools(&expected.future_pool_params)),
+        "after {after}"
+    );
+    assert_eq!(
+        *pending_retirements, expected.pending_retirements,
+        "after {after}"
+    );
+    assert_eq!(*vrf_key_hashes, expected.vrf_key_hashes, "after {after}");
+    assert_eq!(*reward_accounts, expected.reward_accounts, "after {after}");
+    assert_eq!(
+        *stake_key_deposits, expected.stake_key_deposits,
+        "after {after}"
+    );
+    assert_eq!(
+        *total_stake_key_deposits, expected.total_stake_key_deposits,
+        "after {after}"
+    );
 }
 
 const ROLES: u8 = 8;
 
-/// What a context says of every role, and of the proposals.
+/// What a context says of every role, of the committee, the VRF keys, the treasury and the
+/// proposals.
 fn shown(ctx: &ValidationContext) -> impl PartialEq + std::fmt::Debug {
+    let vrf = ctx.registered_vrf_keys.as_ref().unwrap();
     let of_a_role = |i| {
         let key = cred(i).to_typed_hash32();
-        (
+        let accounts = (
             ctx.reward_accounts.as_ref().unwrap().get(&key).copied(),
             ctx.stake_key_deposits.as_ref().unwrap().get(&key).copied(),
             ctx.vote_delegations.as_ref().unwrap().contains(&key),
+        );
+        let committee = (
+            ctx.committee_members.as_ref().map(|m| m.contains(&key)),
+            ctx.committee_resigned.as_ref().map(|m| m.contains(&key)),
+            ctx.committee_enacted_cold
+                .as_ref()
+                .map(|m| m.contains(&key)),
+            ctx.committee_authorized_hot_keys
+                .as_ref()
+                .map(|m| m.contains(&key)),
+            ctx.committee_authorized_elected_hot_keys
+                .as_ref()
+                .map(|m| m.contains(&key)),
+            ctx.committee_hot_key_by_cold
+                .as_ref()
+                .map(|m| m.get(&key).copied()),
+        );
+        (
+            accounts,
             ctx.registered_dreps.as_ref().unwrap().contains(&key),
+            ctx.drep_registry.as_ref().unwrap().get(&key).cloned(),
             ctx.registered_pools.as_ref().unwrap().contains(&id(i)),
+            vrf.occurrences.get(&Hash32::from_bytes([i; 32])).copied(),
+            vrf.current_vrf(&id(i)),
+            committee,
         )
     };
-    let mut proposals: Vec<_> = ctx.active_proposals.as_ref().unwrap().keys().collect();
-    proposals.sort();
+    let proposals: BTreeMap<_, _> = ctx
+        .active_proposals
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(id, proposal)| (id.clone(), proposal.clone()))
+        .collect();
     (
         (1..=ROLES).map(of_a_role).collect::<Vec<_>>(),
-        format!("{proposals:?}"),
+        proposals,
+        ctx.current_treasury,
+        ctx.current_epoch,
     )
+}
+
+/// `txs` in one block on top of `ls`.
+fn next_block(ls: &LedgerState, txs: &[Transaction]) -> dugite_primitives::block::Block {
+    let (slot, prev) = match ls.tip.point.clone() {
+        dugite_primitives::block::Point::Origin => (1, Hash32::ZERO),
+        dugite_primitives::block::Point::Specific(slot, hash) => (slot.0 + 1, hash),
+    };
+    block(slot, ls.tip.block_number.0 + 1, prev, txs)
 }
 
 fn block(
@@ -599,6 +822,122 @@ async fn a_pooled_tx_whose_input_the_block_spent_counts_no_more() {
     }
 }
 
+/// The example: A registers the account 5, B delegates it and deregisters 4. Without A, B is
+/// refused, also its second certificate, which would apply by itself.
+fn an_account_and_a_tx_that_needs_it(n: &Node) -> (Hash32, Hash32) {
+    let a = n.accepts("the account", Tx::new(1, &[5]).certifies(registers(5)));
+    let both = Tx::new(2, &[5, 4])
+        .withdraws(4, REWARD)
+        .certifies(delegates(5, DRep::Abstain))
+        .certifies(deregisters(4));
+    (a, n.accepts("a delegation of it", both))
+}
+
+fn delegates_the_other(t: u8) -> Tx {
+    Tx::new(t, &[4]).certifies(delegates(4, DRep::NoConfidence))
+}
+
+/// A pooled tx that the rules refuse once another has left has no effect on a submitter: it is
+/// judged when the state is made anew, not only applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pooled_tx_that_no_longer_applies_has_no_effect_on_a_submitter() {
+    let n = node();
+    let (a, b) = an_account_and_a_tx_that_needs_it(&n);
+    n.refuses(
+        "deregistered",
+        delegates_the_other(3),
+        "StakeKeyNotRegistered",
+    );
+    n.pool
+        .remove_txs_with_reason(&[a], MempoolRemoveReason::Evicted);
+    n.assert_state_is_the_pools("the removal").await;
+    n.accepts("still registered", delegates_the_other(3));
+    assert_eq!(n.sync(&[]).await, [b]);
+}
+
+/// The txs of our own block that the ledger refused leave the pool, and what needed them leaves
+/// with them, at once (`implRemoveTxsEvenIfValid`, ouroboros-consensus 5.5.0.0
+/// `Mempool/Update.hs` L461-499, revalidates what it keeps under the same lock).
+#[tokio::test(flavor = "multi_thread")]
+async fn what_needed_a_tx_of_a_refused_forged_block_leaves_with_it() {
+    let mut h = Harness::new(10).await;
+    h.bootstrap(Era::Conway, 10).await;
+    fund(&mut *h.node.ledger_state.write().await);
+    let mut validator = super::era_history_startup_tests::node_validator(&h);
+    validator.mempool = Some(h.node.mempool.clone());
+    let n = Node {
+        validator,
+        pool: h.node.mempool.clone(),
+    };
+    let (a, _) = an_account_and_a_tx_that_needs_it(&n);
+    let other = n.accepts("another", Tx::new(5, &[]).proposes());
+    h.node.evict_forged_block_txs(&[a]).await;
+    assert_eq!(n.pool.tx_hashes_ordered(), [other]);
+    n.accepts("still registered", delegates_the_other(3));
+}
+
+/// A tx whose script fails spends its collateral and does nothing else: no certificate, no
+/// output but the collateral return (Alonzo/Rules/Utxos.hs `alonzoEvalScriptsTxInvalid`;
+/// Conway/Rules/Ledger.hs runs CERTS and GOV for `IsValid True` only).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pooled_tx_whose_script_fails_leaves_only_its_collateral_spent() {
+    let n = node();
+    let failing = Tx::new(1, &[5]).certifies(registers(5)).fails();
+    let a = n.accepts("a tx whose script fails", failing);
+    let delegation = |t| Tx::new(t, &[5]).certifies(delegates(5, DRep::Abstain));
+    n.refuses("no account", delegation(2), "StakeKeyNotRegistered");
+    n.accepts(
+        "its collateral return, and the account",
+        Tx::new(3, &[5])
+            .after(&n.pooled(&a))
+            .certifies(registers(5)),
+    );
+    n.assert_state_is_the_pools("the failing script").await;
+    n.accepts("the account is there", delegation(2));
+    // The same for the pass over the pool.
+    assert_eq!(n.block_with(&[]).await, []);
+    n.assert_state_is_the_pools("a block").await;
+    n.accepts("the end of it", Tx::new(4, &[5]).certifies(deregisters(5)));
+    assert_eq!(n.block_with(&[a]).await, []);
+    n.assert_state_is_the_pools("its block").await;
+}
+
+/// The pool is re-decoded after a hard fork. Each tx is judged in what the ones before it leave,
+/// whether those were re-decoded too or are of the new era already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_re_decoded_at_a_hard_fork_is_judged_in_its_order() {
+    let account = |era| match era {
+        Era::Babbage => Tx::new(1, &[]).certifies(Certificate::StakeRegistration(cred(5))),
+        _ => Tx::new(1, &[5]).certifies(registers(5)),
+    };
+    let needs_it = || Tx::new(2, &[5]).certifies(Certificate::StakeDeregistration(cred(5)));
+    for first in [Some(Era::Babbage), Some(Era::Conway), None] {
+        let n = node();
+        let pool = |era: Era, mut tx: Tx| {
+            tx.era = era;
+            let bytes = tx.bytes();
+            let tx = decoded(era, &bytes);
+            let hash = tx.hash;
+            n.pool.add_tx(hash, tx, bytes.len()).expect("pooled");
+            hash
+        };
+        let a = first.map(|era| pool(era, account(era)));
+        let b = pool(Era::Babbage, needs_it());
+        {
+            let _window = n.pool.begin_sync().await;
+            let ls = n.validator.ledger.read().await;
+            let slot = mempool_slot(&ls.tip.point).0;
+            let evicted = rematch_pool(&n.pool, &ls, conway(), slot, &n.validator.slot_config);
+            assert_eq!(evicted, usize::from(first.is_none()), "{first:?}");
+        }
+        let left: Vec<_> = a.into_iter().chain(first.map(|_| b)).collect();
+        assert_eq!(n.pool.tx_hashes_ordered(), left, "{first:?}");
+        assert!(left.iter().all(|h| n.pooled(h).era == Era::Conway));
+        assert_eq!(n.sync(&[]).await, [], "{first:?}");
+        n.assert_state_is_the_pools("the re-decode").await;
+    }
+}
+
 /// What a submitter can cause: his own tx, once, if it enters the pool. Refused txs apply
 /// nothing, and neither a sync nor its tip makes the next submitter apply the pool again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -660,7 +999,7 @@ async fn a_submission_applies_no_pooled_tx_a_second_time() {
 /// submitters is the one the pool leaves when applied from the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_kept_state_is_always_that_of_the_whole_pool() {
-    let (mut admitted, mut refused, mut removed) = (0, 0, 0);
+    let (mut admitted, mut failing, mut refused, mut removed) = (0, 0, 0, 0);
     for seed in 1..=24u64 {
         let mut random = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut below = move |n: u64| {
@@ -672,13 +1011,15 @@ async fn the_kept_state_is_always_that_of_the_whole_pool() {
         let n = node();
         let mut earlier = vec![n.validator.ledger.read().await.clone()];
         let mut proposal = Hash32::from_bytes([9; 32]);
-        for step in 0..60 {
+        for step in 0..120 {
             let t = below(256) as u8;
             let i = 1 + below(u64::from(ROLES)) as u8;
-            let what = below(16);
+            let what = below(20);
             match what {
-                0..=9 => {
-                    let mut tx = Tx::new(t, &[i]);
+                0..=13 => {
+                    // Another role than `i`, sometimes: a hot key, a VRF key.
+                    let j = 1 + below(u64::from(ROLES)) as u8;
+                    let mut tx = Tx::new(t, &[i, j]);
                     let pooled = n.pool.tx_hashes_ordered();
                     if let Some(parent) = pooled.get(below(12) as usize) {
                         tx = tx.after(&n.pooled(parent));
@@ -691,13 +1032,23 @@ async fn the_kept_state_is_always_that_of_the_whole_pool() {
                         4 => tx.certifies(retires_drep(i)),
                         5 => tx.withdraws(i, REWARD),
                         6 => tx.withdraws(i, 0),
-                        7 => tx.registers_pool(i, below(2) == 0),
+                        7 => tx.registers_pool_with(i, j, below(2) == 0),
                         8 => tx.proposes(),
+                        9 => tx.certifies(authorises(i, j)),
+                        10 => tx.certifies(resigns(i)),
+                        11 => tx.votes_as(Voter::ConstitutionalCommittee(cred(i)), proposal),
+                        // Two effects, the first of them on a tx that may leave.
+                        12 => tx
+                            .certifies(delegates(i, DRep::Abstain))
+                            .certifies(deregisters(j)),
                         _ => tx.votes(i, proposal),
                     };
+                    let fails = below(8) == 0;
+                    let tx = if fails { tx.fails() } else { tx };
                     match n.submit(tx) {
                         Ok(hash) => {
                             admitted += 1;
+                            failing += usize::from(fails);
                             if what == 8 {
                                 proposal = hash;
                             }
@@ -706,16 +1057,16 @@ async fn the_kept_state_is_always_that_of_the_whole_pool() {
                     }
                 }
                 // The node takes one out.
-                10 => {
+                14 => {
                     let pooled = n.pool.tx_hashes_ordered();
-                    if let Some(hash) = pooled.get(below(8) as usize) {
+                    if let Some(hash) = pooled.get(below(4) as usize) {
                         n.pool
                             .remove_txs_with_reason(&[*hash], MempoolRemoveReason::Evicted);
                     }
                 }
                 // A block with the first txs of the pool; sometimes a submitter is faster than
                 // the sync.
-                11..=13 => {
+                15..=17 => {
                     let pooled = n.pool.tx_hashes_ordered();
                     let mined = &pooled[..pooled.len().min(below(4) as usize)];
                     earlier.push(n.validator.ledger.read().await.clone());
@@ -727,14 +1078,14 @@ async fn the_kept_state_is_always_that_of_the_whole_pool() {
                     }
                     removed += n.sync(mined).await.len();
                 }
-                14 => {
+                18 => {
                     let to = below(earlier.len() as u64) as usize;
                     removed += n.roll_back_to(&earlier[to]).await.len();
                     earlier.truncate(to + 1);
                 }
                 _ => n.pool.forget_pooled_state(),
             }
-            if below(2) == 0 {
+            if below(3) == 0 {
                 n.assert_state_is_the_pools(&format!("seed {seed}, step {step}: {what}"))
                     .await;
             }
@@ -742,6 +1093,7 @@ async fn the_kept_state_is_always_that_of_the_whole_pool() {
     }
     // The run did all of it.
     assert!(admitted > 100, "{admitted} admitted");
+    assert!(failing > 20, "{failing} with a failing script");
     assert!(refused > 100, "{refused} refused");
     assert!(removed > 10, "{removed} removed by a sync");
 }
