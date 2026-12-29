@@ -10,6 +10,7 @@
 
 use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
+use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
 use crate::immutable_validation::{
     first_block, shelley_body_check, BodyCheck, FirstBlock, GenesisStart, StartOf,
 };
-use crate::leios_db::{EbStoreError, LeiosDb, Limits};
+use crate::leios_db::{EbStoreError, EndorserBlocks, Finals, InHeader, LeiosDb, Limits};
 use crate::stop::{StopCause, StopState};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 use crate::write_failure::WriteFailure;
@@ -97,6 +98,9 @@ impl ChainDBError {
 /// the actual value should be read from Byron genesis `protocolConsts.k` and
 /// passed to [`ChainDB::open_with_config`].
 pub const DEFAULT_SECURITY_PARAM_K: usize = 2160;
+
+/// How many endorser blocks one garbage collection deletes, while nobody else can use the ChainDB.
+const MAX_ENDORSER_BLOCKS_DELETED: usize = 256;
 
 /// `true` iff the stored block CBOR is a Byron Epoch Boundary Block.
 ///
@@ -600,12 +604,14 @@ impl ChainDB {
         let immutable_dir = db_path.join("immutable");
         std::fs::create_dir_all(&immutable_dir)?;
 
+        let finals = Finals::open(db_path, chunk_size)?;
         let immutable = ImmutableDB::open_for_writing_checked(
             &immutable_dir,
             config,
             chunk_size,
             genesis,
             body_check,
+            Some(&|point| finals.holds(point)),
         )?;
 
         let immutable_tip = if immutable.total_blocks() > 0 {
@@ -629,7 +635,7 @@ impl ChainDB {
         let leios = LeiosDb::open(
             db_path,
             immutable_tip.map(|(slot, _, _)| slot),
-            chunk_size,
+            finals,
             Limits::default(),
             immutable.stop_state(),
         )?;
@@ -731,11 +737,7 @@ impl ChainDB {
             }
         }
 
-        debug!(
-            volatile_blocks = volatile.len(),
-            "ChainDB opened successfully"
-        );
-        Ok(ChainDB {
+        let mut db = ChainDB {
             _path: db_path.to_path_buf(),
             immutable,
             volatile,
@@ -747,7 +749,84 @@ impl ChainDB {
             stop,
             leios: Some(leios),
             _dir_lock: Some(dir_lock),
-        })
+        };
+        db.wait_for_endorser_blocks()?;
+        debug!(
+            volatile_blocks = db.volatile.len(),
+            "ChainDB opened successfully"
+        );
+        Ok(db)
+    }
+
+    /// End the selected chain before the first block that certifies an endorser block which is
+    /// not complete, as Haskell's initial chain selection does (`ignoreParkedCertRBSuc`,
+    /// ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`). The blocks from there on stay
+    /// stored. Counted in, they would make blocks final that a fork can still replace.
+    fn wait_for_endorser_blocks(&mut self) -> Result<(), ChainDBError> {
+        let Some(leios) = self.leios.clone() else {
+            return Ok(());
+        };
+        for block in self.volatile.blocks() {
+            if block.leios.certifies {
+                if let Some(point) = self.announced_by(&block.prev_hash)? {
+                    leios.certify(point);
+                }
+            }
+        }
+        let (mut before, mut waits) = (0, false);
+        for (hash, block) in self.volatile.selected_blocks() {
+            let Some(block) = block else { break };
+            if block.leios.certifies {
+                let point = self.announced_by(&block.prev_hash)?;
+                if !point.is_some_and(|point| leios.is_complete(point)) {
+                    warn!(
+                        block = %hash,
+                        slot = block.slot,
+                        "The stored chain is selected up to the block before this one, which \
+                         waits for the endorser block that it certifies"
+                    );
+                    waits = true;
+                    break;
+                }
+            }
+            before += 1;
+        }
+        if waits {
+            self.volatile.truncate_selection_to_depth(before);
+        }
+        Ok(())
+    }
+
+    /// Tell the store which endorser block is certified now that `hash` is stored: the one that it
+    /// certifies, or the one that it announces, if a block that came before it certifies that.
+    fn certify_with(&self, hash: &Hash32) -> Result<(), ChainDBError> {
+        let (Some(leios), Some(block)) = (&self.leios, self.volatile.get_block(hash)) else {
+            return Ok(());
+        };
+        if block.leios.certifies {
+            if let Some(point) = self.announced_by(&block.prev_hash)? {
+                leios.certify(point);
+            }
+        }
+        if let Some(point) = block.leios.announces {
+            let mut after = self.volatile.get_successors(hash).into_iter().flatten();
+            let block = |hash| self.volatile.get_block(hash);
+            if after.any(|hash| block(hash).is_some_and(|b| b.leios.certifies)) {
+                leios.certify(point);
+            }
+        }
+        Ok(())
+    }
+
+    /// The endorser block that the stored block `hash` announces.
+    fn announced_by(&self, hash: &Hash32) -> Result<Option<LeiosPoint>, ChainDBError> {
+        if let Some(block) = self.volatile.get_block(hash) {
+            return Ok(block.leios.announces);
+        }
+        let Some(cbor) = self.get_block(hash)? else {
+            return Ok(None);
+        };
+        Ok(InHeader::of(&cbor)?.announces)
     }
 
     /// The stored blocks that did not descend from the immutable tip at the open:
@@ -821,7 +900,7 @@ impl ChainDB {
 
         self.refresh_loe_view();
         let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
-        Ok(self.volatile.store_block(
+        let extends = self.volatile.store_block(
             hash,
             slot.0,
             block_no.0,
@@ -829,7 +908,9 @@ impl ChainDB {
             cbor,
             None,
             allow_extend,
-        )?)
+        )?;
+        self.certify_with(&hash)?;
+        Ok(extends)
     }
 
     /// Variant of [`add_block`] that also keeps the block's `SelectView` in the
@@ -849,7 +930,7 @@ impl ChainDB {
         }
         self.refresh_loe_view();
         let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
-        Ok(self.volatile.store_block(
+        let extends = self.volatile.store_block(
             hash,
             slot.0,
             block_no.0,
@@ -857,7 +938,9 @@ impl ChainDB {
             cbor,
             Some(view),
             allow_extend,
-        )?)
+        )?;
+        self.certify_with(&hash)?;
+        Ok(extends)
     }
 
     /// Write a block to the VolatileDB and leave the selection alone (Haskell
@@ -878,7 +961,7 @@ impl ChainDB {
         self.stop.check()?;
         self.volatile
             .store_block(hash, slot.0, block_no.0, prev_hash, cbor, view, false)?;
-        Ok(())
+        self.certify_with(&hash)
     }
 
     /// See [`VolatileDB::fits_on_selection`].
@@ -1931,6 +2014,21 @@ impl ChainDB {
         if self.stop.check().is_err() {
             return 0;
         }
+        if let Some(leios) = &self.leios {
+            // A power cut can take final blocks that are not synced, and the next start deletes
+            // the final endorser blocks after the last one that is left. The volatile ones are
+            // needed again then. So they stay until the blocks are durable.
+            if !leios.has_old()
+                || self
+                    .volatile
+                    .sync_flushed("the removal of old endorser blocks")
+            {
+                // What is left is taken the next time.
+                if let Err(e) = leios.collect(MAX_ENDORSER_BLOCKS_DELETED) {
+                    warn!("Old endorser blocks could not be deleted: {e}");
+                }
+            }
+        }
         self.volatile.collect_garbage()
     }
 
@@ -2041,6 +2139,41 @@ impl ChainDB {
         Ok(next)
     }
 
+    /// Make the endorser blocks final that `blocks` certify, before these blocks are: a final
+    /// block always has its endorser block, whenever the node dies (`copyToImmutableDB`,
+    /// ouroboros-consensus 12.0.1 `ChainDB/Impl/Background.hs`).
+    fn promote_endorser_blocks(&self, blocks: &[BlockToMove]) -> Result<(), EbStoreError> {
+        let Some(leios) = &self.leios else {
+            return Ok(());
+        };
+        let mut certified = Vec::new();
+        let mut before: Option<InHeader> = None;
+        for (slot, hash, _, cbor) in blocks {
+            let block = InHeader::of(cbor)?;
+            if block.certifies {
+                let announced = match (before, self.immutable_tip) {
+                    (Some(before), _) => before.announces,
+                    (None, Some((_, tip, _))) => {
+                        let read = |e: ChainDBError| EbStoreError::Read(e.to_string());
+                        self.announced_by(&tip).map_err(read)?
+                    }
+                    (None, None) => None,
+                };
+                certified.push(announced.ok_or_else(|| {
+                    EbStoreError::Read(format!(
+                        "block {hash} at slot {slot} certifies an endorser block that the \
+                         block before it does not announce"
+                    ))
+                })?);
+            }
+            before = Some(block);
+        }
+        if certified.is_empty() {
+            return Ok(());
+        }
+        leios.promote(&certified)
+    }
+
     /// Append selected-chain blocks `(slot, hash, block_no, cbor)`, oldest first,
     /// to the ImmutableDB and drop them from the VolatileDB.
     ///
@@ -2051,6 +2184,14 @@ impl ChainDB {
     /// between.
     fn move_to_immutable(&mut self, blocks: &[BlockToMove]) -> Result<u64, ChainDBError> {
         self.stop.check()?;
+        if let Err(e) = self.promote_endorser_blocks(blocks) {
+            // The blocks after it could not be copied either. cardano-node dies here too.
+            self.stop.set(StopCause::Refused(format!(
+                "The next blocks cannot be copied to the ImmutableDB without the endorser \
+                 blocks that they certify: {e}"
+            )));
+            return Err(e.into());
+        }
         let mut moved = Vec::with_capacity(blocks.len());
         let mut result = Ok(());
         for (slot, hash, block_no, cbor) in blocks {
@@ -2069,6 +2210,9 @@ impl ChainDB {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
         }
         if !moved.is_empty() {
+            if let Some(leios) = &self.leios {
+                leios.set_final(SlotNo(blocks[moved.len() - 1].0));
+            }
             self.volatile.schedule_gc(blocks[moved.len() - 1].0);
             self.volatile.anchor_at(moved[moved.len() - 1]);
             // Remove only the moved canonical blocks, by hash and not by slot:

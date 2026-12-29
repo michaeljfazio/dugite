@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+use crate::leios_db::InHeader;
 use crate::stop::{StopCause, StopState};
 #[cfg(test)]
 use crate::write_failure::fault;
@@ -648,6 +649,7 @@ pub struct VolatileBlock {
     pub block_no: u64,
     pub prev_hash: Hash32,
     pub cbor: Vec<u8>,
+    pub(crate) leios: InHeader,
 }
 
 /// How long after a copy to the ImmutableDB the blocks before it are deleted:
@@ -1073,7 +1075,7 @@ impl VolatileDB {
                 warn!(
                     operation,
                     error = %e,
-                    "WAL: refused, blocks flushed to the ImmutableDB are not durable there"
+                    "Refused: blocks copied to the ImmutableDB are not durable there"
                 );
                 if matches!(self.durability, Durability::Store(_)) {
                     let reason =
@@ -1083,6 +1085,11 @@ impl VolatileDB {
                 true
             }
         }
+    }
+
+    /// Make the blocks durable that were copied to the ImmutableDB. Whether they are now.
+    pub(crate) fn sync_flushed(&mut self, before: &str) -> bool {
+        !self.refuse_while_flush_unsynced(before)
     }
 
     /// Store a block. It is appended to the log first, with its parent, so that
@@ -1231,6 +1238,8 @@ impl VolatileDB {
                 slot,
                 block_no,
                 prev_hash,
+                // One that does not decode is never applied.
+                leios: InHeader::of(&cbor).unwrap_or_default(),
                 cbor,
             },
         );
@@ -2008,6 +2017,11 @@ impl VolatileDB {
         self.selected_chain
             .iter()
             .map(|hash| (hash, self.blocks.get(hash)))
+    }
+
+    /// Every stored block, in no order.
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = &VolatileBlock> {
+        self.blocks.values()
     }
 
     /// Lose a block of the selected chain without taking it off the chain.

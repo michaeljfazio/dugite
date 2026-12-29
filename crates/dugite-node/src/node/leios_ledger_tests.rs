@@ -5,6 +5,7 @@
 //! certify them. The ledger states that dugite reaches from a state before them must be the bytes
 //! that cardano-node has there.
 
+use super::endorser_blocks::Stored;
 use super::haskell_snapshot_import_tests::{
     assert_same, configuration_with, differences, import_of, praos_state_of, DEBUG_CHAIN_DEP_STATE,
 };
@@ -20,6 +21,7 @@ use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
 use dugite_serialization::leios::{decode_endorsed, decode_endorser_block};
 use dugite_serialization::supported::for_tests::support_dijkstra;
+use dugite_storage::{ChainDB, EndorserBlocks, LeiosDb};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -425,4 +427,88 @@ fn a_certified_endorser_block_is_applied_or_is_an_error_that_names_the_block() {
         text.ends_with("cannot be applied: transaction 3: not CBOR"),
         "{text}"
     );
+}
+
+/// Follow the chain with the real store: each block is stored, applied and, when k follow it, made
+/// final with the endorser block that it certifies. Then, in a new run, a ledger that is behind
+/// reads all from the disk, and reaches the state of cardano-node too.
+#[test]
+fn the_ledger_follows_the_chain_with_the_stored_endorser_blocks() {
+    const K: usize = 5;
+    let _support = support_dijkstra();
+    let blocks = chain();
+    let (from, to) = (SNAPSHOTS[0], SNAPSHOTS[5]);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let config = dugite_storage::ImmutableConfig::default();
+        let parents = [*blocks[0].prev_hash()];
+        let chunk = 10 * K as u64;
+        ChainDB::open_with_genesis_parents(dir.path(), &config, K, chunk, &parents, |_, _| true)
+            .unwrap()
+    };
+    let start = |db: &ChainDB| {
+        let mut ledger = import(from);
+        let store = db.endorser_blocks().unwrap().clone();
+        ledger.set_endorser_blocks(Arc::new(Stored(store)));
+        ledger
+    };
+    let apply = |ledger: &mut LedgerState, cbor: &[u8]| {
+        let block = dugite_serialization::decode_block(cbor).unwrap();
+        ledger.apply_block(&block, BlockValidationMode::ValidateAll)
+    };
+
+    let mut db = open();
+    let mut ledger = start(&db);
+    for block in &blocks {
+        let cbor = block.raw_cbor.as_ref().unwrap();
+        let announced = CERTIFIED.into_iter().zip([40, 64, 71]);
+        for ((_, files), slot) in announced.filter(|(certified, _)| certified.0 == block.slot().0) {
+            let error = apply(&mut ledger, cbor).unwrap_err();
+            let missing = matches!(error, LedgerError::EndorserBlockMissing { .. });
+            assert!(missing, "{error}");
+            store(db.endorser_blocks().unwrap(), slot, files);
+        }
+        let (slot, number) = (block.slot(), block.block_number());
+        db.add_block(
+            *block.hash(),
+            slot,
+            number,
+            *block.prev_hash(),
+            cbor.to_vec(),
+        )
+        .unwrap();
+        apply(&mut ledger, cbor).unwrap();
+        while db.flush_to_immutable_batch(100).unwrap() > 0 {}
+        db.gc_volatile();
+    }
+    let expected = import(to);
+    assert_eq!(ledger.tip, expected.tip);
+    assert_eq!(outputs(&ledger), outputs(&expected));
+    drop((ledger, db));
+
+    let db = open();
+    let mut ledger = start(&db);
+    let final_tip = db.get_immutable_tip_point().unwrap().slot().unwrap().0;
+    assert!(final_tip > 1100, "control: {final_tip}");
+    while let Some((_, _, cbor)) = db
+        .get_next_block_after_slot(ledger.tip.point.slot().unwrap())
+        .unwrap()
+    {
+        apply(&mut ledger, &cbor).unwrap();
+    }
+    assert_eq!(ledger.tip, expected.tip);
+    assert_eq!(outputs(&ledger), outputs(&expected));
+}
+
+fn store(store: &LeiosDb, slot: u64, (body, txs): Files) {
+    let slot = SlotNo(slot);
+    let hash = dugite_primitives::hash::blake2b_256(body);
+    let point = LeiosPoint { slot, hash };
+    let _ = store.put_body(point, body).unwrap();
+    let mut rest = txs;
+    for (i, reference) in decode_endorser_block(body).unwrap().iter().enumerate() {
+        let (tx, after) = rest.split_at(reference.size as usize);
+        let _ = store.put_transactions(point, &[(i, tx)]).unwrap();
+        rest = after;
+    }
 }

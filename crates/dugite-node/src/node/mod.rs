@@ -4912,7 +4912,7 @@ impl Node {
                             slot = next_slot.0,
                             "ImmutableDB catch-up: apply failed: {e}"
                         );
-                        self.halt_for_an_upgrade(&e);
+                        self.halt_without_a_verdict(&e);
                         break;
                     }
                 }

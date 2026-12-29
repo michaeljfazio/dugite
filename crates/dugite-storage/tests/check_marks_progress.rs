@@ -38,6 +38,7 @@ fn the_check_of_the_stored_blocks_marks_its_progress() {
             byron_slots: 0,
         },
         |_, _| true,
+        None,
     );
     let (idle, took) = (progress::idle().unwrap(), opened_at.elapsed());
     assert!(
