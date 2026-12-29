@@ -351,6 +351,18 @@ fn an_endorser_block_is_validated_as_in_cardano_node() {
         let error = validate(change).expect_err(why);
         assert!(error.contains(why), "{why}: {error}");
     }
+    // Its transactions are judged in the slot of the announcement, 40.
+    let valid = |from: u64, before: u64| {
+        let (mut ledger, mut endorser_block) = announced();
+        let body = &mut endorser_block.transactions[0].body;
+        body.validity_interval_start = Some(SlotNo(from));
+        body.ttl = Some(SlotNo(before));
+        let mode = BlockValidationMode::ValidateAll;
+        ledger.apply_endorser_block(&endorser_block, mode).is_ok()
+    };
+    let intervals = [(40, 41), (41, 50), (30, 40)];
+    let judged = intervals.map(|(from, before)| valid(from, before));
+    assert_eq!(judged, [true, false, false]);
     let (mut ledger, endorser_block) = announced();
     let own = dijkstra(&mut ledger);
     own.max_endorser_block_references_size = endorser_block.size;

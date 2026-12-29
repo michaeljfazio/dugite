@@ -317,6 +317,11 @@ impl LeiosDb {
         result
     }
 
+    /// Whether a stored block is known to certify it, so that the limits do not hold for it.
+    pub fn is_certified(&self, point: LeiosPoint) -> bool {
+        self.files.lock().volatile.is_certified(point)
+    }
+
     /// Wakes when an endorser block has become complete. Several can be behind one wake.
     pub fn completions(&self) -> tokio::sync::watch::Receiver<()> {
         self.completed.subscribe()
