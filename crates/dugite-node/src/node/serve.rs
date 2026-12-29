@@ -2131,7 +2131,7 @@ impl LedgerTxValidator {
             Some(pool) => {
                 let slot = mempool_slot.0;
                 let base = super::forge_snapshot::pool_base(&ledger, slot);
-                pool.context_after_pool(base, &tx, |pooled, view, ctx| {
+                pool.context_after_pool(base, &tx, for_mempool, |pooled, view, ctx| {
                     let config = &per_tx_slot_config;
                     super::forge_snapshot::pooled_tx_verdict(
                         pooled,

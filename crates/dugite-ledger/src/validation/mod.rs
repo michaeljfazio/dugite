@@ -143,6 +143,40 @@ impl Drop for Phase2SkipGuard {
     }
 }
 
+thread_local! {
+    /// See [`WellFormedScripts`].
+    static SCRIPTS_ARE_WELL_FORMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, this thread takes every Plutus script for well-formed without decoding it:
+/// that of a pooled tx was decoded when the tx was admitted, for the same protocol version.
+///
+/// Haskell's `reapplyTx` skips these checks as well. All are `lblStatic` (cardano-ledger 11.2.4
+/// `Babbage/Rules/Utxow.hs` L389 `validateMetadata` and L394 `validateScriptsWellFormed`, both
+/// `runTestOnSignal`). dugite depends on it for more than time: a script that decodes to very
+/// much waits for a permit (`dugite_uplc::big_decode`), and the state of the pool is made anew
+/// under a lock that the holder of the permit may want.
+struct WellFormedScripts {
+    prev: bool,
+}
+
+impl WellFormedScripts {
+    fn assume() -> Self {
+        let prev = SCRIPTS_ARE_WELL_FORMED.with(|c| c.replace(true));
+        Self { prev }
+    }
+
+    fn assumed() -> bool {
+        SCRIPTS_ARE_WELL_FORMED.with(Cell::get)
+    }
+}
+
+impl Drop for WellFormedScripts {
+    fn drop(&mut self) {
+        SCRIPTS_ARE_WELL_FORMED.with(|c| c.set(self.prev));
+    }
+}
+
 /// Re-validate an already-admitted mempool transaction against the current
 /// ledger — dugite's equivalent of Haskell's `reapplyTx` (#996).
 ///
@@ -173,8 +207,8 @@ impl Drop for Phase2SkipGuard {
 ///
 /// # What dugite skips
 ///
-/// Phase-2 Plutus evaluation only — the static/context-free check, and the
-/// expensive one. Everything else, including the witness checks Haskell also
+/// Phase-2 Plutus evaluation and whether each Plutus script is well-formed: the
+/// static checks that decode a script. No script is decoded here. Everything else, including the witness checks Haskell also
 /// labels static, is re-run: for a transaction whose inputs are unchanged
 /// those are deterministic re-passes, so re-running them is a superset of
 /// upstream's skip-set that cannot change any verdict.
@@ -251,7 +285,8 @@ impl Phase2Basis {
 
 /// [`reapply_tx_for_mempool`], optionally re-running Phase-2 as well.
 ///
-/// `rerun_phase2` is `true` when [`Phase2Basis::invalidates`] says the protocol version or the
+/// Without `rerun_phase2` no script is decoded, so the caller never waits for the permit of a
+/// large decode. `rerun_phase2` is `true` when [`Phase2Basis::invalidates`] says the protocol version or the
 /// cost models changed since the transaction was admitted. Haskell's `reapplyValidatedTx`
 /// skips the static predicates (Phase-2 among them) unless the major protocol version
 /// changed, where it validates in full again; see [`Phase2Basis`]. Without it a transaction admitted under the old basis
@@ -267,7 +302,8 @@ pub fn reapply_tx_for_mempool_with_phase2(
     context: ValidationContext,
     rerun_phase2: bool,
 ) -> Result<(), Vec<ValidationError>> {
-    let _skip_phase2 = (!rerun_phase2).then(Phase2SkipGuard::new);
+    let _no_script_is_decoded =
+        (!rerun_phase2).then(|| (Phase2SkipGuard::new(), WellFormedScripts::assume()));
     validate_transaction_with_context(
         tx,
         utxo_set,

@@ -568,6 +568,8 @@ pub struct Mempool {
     pooled_state: Mutex<Option<pooled_state::PooledState>>,
     #[cfg(any(test, feature = "test-support"))]
     applied_to_pooled_state: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    judged_for_pooled_state: AtomicU64,
 }
 
 /// A dimension of the mempool's capacity.
@@ -684,6 +686,8 @@ impl Mempool {
             pooled_state: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             applied_to_pooled_state: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            judged_for_pooled_state: AtomicU64::new(0),
         }
     }
 

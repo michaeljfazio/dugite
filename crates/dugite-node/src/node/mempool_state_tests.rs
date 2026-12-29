@@ -351,16 +351,17 @@ impl Node {
     fn submit(&self, tx: Tx) -> Result<Hash32, String> {
         let bytes = tx.bytes();
         // The node judges, then inserts.
-        dugite_network::TxValidator::validate_tx(&self.validator, conway(), &bytes)
+        let charge = self
+            .validator
+            .validate_tx_for_mempool(conway(), &bytes)
             .map_err(|e| format!("{e:?}"))?;
-        admit_n2c_tx(
-            &self.validator,
-            &self.pool,
-            conway(),
-            &bytes,
-            Default::default(),
-        )
-        .map_err(|e| format!("{e:?}"))
+        admit_n2c_tx(&self.validator, &self.pool, conway(), &bytes, charge)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// As an RPC client asks: nothing is inserted.
+    fn evaluates(&self, tx: Tx) -> bool {
+        dugite_network::TxValidator::validate_tx(&self.validator, conway(), &tx.bytes()).is_ok()
     }
 
     fn accepts(&self, what: &str, tx: Tx) -> Hash32 {
@@ -428,7 +429,7 @@ impl Node {
         };
         let kept = self
             .pool
-            .context_after_pool::<PooledTxRefusal>(base, &probe, judge);
+            .context_after_pool::<PooledTxRefusal>(base, &probe, false, judge);
 
         let mut reference = ls.clone();
         let mut outputs = Vec::new();
@@ -993,6 +994,86 @@ async fn a_submission_applies_no_pooled_tx_a_second_time() {
         refused(t);
     }
     assert_eq!(applied(), u64::from(POOLED) + 2 * left);
+}
+
+/// The rules run once for a submission: a tx that was just admitted is not judged again when it
+/// is applied to the state, unless that state is another one by then or lacks a pooled tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_tx_is_not_judged_again_for_the_next_one() {
+    let n = node();
+    let counts = || {
+        (
+            n.pool.applied_to_pooled_state(),
+            n.pool.judged_for_pooled_state(),
+        )
+    };
+    n.accepts("registers", Tx::new(0, &[5]).certifies(registers(5)));
+    n.accepts("deregisters", Tx::new(1, &[5]).certifies(deregisters(5)));
+    assert_eq!(counts(), (1, 0));
+    // A client's question between two submissions changes nothing, whatever the answer.
+    assert!(n.evaluates(Tx::new(2, &[5]).certifies(registers(5))));
+    assert!(!n.evaluates(Tx::new(2, &[5]).certifies(deregisters(5))));
+    n.refuses(
+        "a refused tx",
+        Tx::new(3, &[5]).certifies(deregisters(5)),
+        "",
+    );
+    let third = n.accepts("registers", Tx::new(2, &[5]).certifies(registers(5)));
+    // Asked by a client after it was admitted.
+    assert!(!n.evaluates(Tx::new(3, &[5]).certifies(registers(5))));
+    assert_eq!(counts(), (3, 0));
+    n.assert_state_is_the_pools("three admissions").await;
+
+    // Another ledger: every tx is judged on it, the last one as well.
+    n.accepts("withdraws", Tx::new(4, &[1]).withdraws(1, REWARD));
+    n.apply(&[]).await;
+    assert!(n.evaluates(Tx::new(5, &[5]).certifies(deregisters(5))));
+    assert_eq!(counts(), (7, 4));
+
+    // A tx that was in the pool before is not taken for the one just admitted.
+    let next = n.accepts("deregisters", Tx::new(5, &[5]).certifies(deregisters(5)));
+    n.pool
+        .remove_txs_with_reason(&[third], MempoolRemoveReason::Evicted);
+    assert!(!n.evaluates(Tx::new(6, &[5]).certifies(deregisters(5))));
+    let (_, judged) = counts();
+    assert_eq!(judged, 8, "all four that are left");
+    assert!(n.pool.contains(&next));
+    n.assert_state_is_the_pools("a removal").await;
+
+    // One is judged and does not get in; what comes in its place was judged by nobody.
+    let n = node();
+    let judged_only = Tx::new(7, &[2]).withdraws(2, REWARD).bytes();
+    n.validator
+        .validate_tx_for_mempool(conway(), &judged_only)
+        .expect("valid");
+    let bytes = Tx::new(8, &[1]).withdraws(1, REWARD).bytes();
+    let unjudged = decoded(Era::Conway, &bytes);
+    n.pool
+        .add_tx(unjudged.hash, unjudged, bytes.len())
+        .expect("there is room");
+    assert!(n.evaluates(Tx::new(9, &[3]).withdraws(3, REWARD)));
+    assert_eq!(n.pool.judged_for_pooled_state(), 1);
+}
+
+/// While the state lacks a pooled tx, the UTxO that a submission is judged in has that tx's
+/// outputs: then a tx is judged again before it is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_admitted_over_a_state_that_lacks_a_pooled_tx_is_judged_again() {
+    let n = node();
+    let parent = n.accepts("withdraws", Tx::new(0, &[1]).withdraws(1, REWARD));
+    let parent = n.pooled(&parent);
+    // A block withdraws from the account, so the pooled one is no longer valid. No sync yet.
+    let other = decoded(Era::Conway, &Tx::new(1, &[1]).withdraws(1, REWARD).bytes());
+    n.apply(&[other]).await;
+    let child = Tx::new(2, &[]).after(&parent);
+    let child = n.accepts("spends its output", child);
+    let judged = n.pool.judged_for_pooled_state();
+    assert!(n.evaluates(Tx::new(3, &[])));
+    assert_eq!(n.pool.judged_for_pooled_state(), judged + 1);
+    // The sync takes both.
+    let gone = n.sync(&[]).await;
+    assert_eq!(gone, [parent.hash, child]);
+    n.assert_state_is_the_pools("the sync").await;
 }
 
 /// Whatever happens to the pool and the ledger, and in whichever order, the state kept for

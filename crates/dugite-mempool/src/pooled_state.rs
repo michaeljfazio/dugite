@@ -8,9 +8,9 @@
 //! one account's balance is refused at admission, and a delegation of an account that a pooled tx
 //! registers is accepted.
 //!
-//! The pool keeps that state here. Each tx is judged in it and applied to it once, by whoever
-//! needs the state after it. One that is refused is left out, as it leaves the pool in the next
-//! sync. The state is made anew, from the ledger and the whole pool, only if one of these has
+//! The pool keeps that state here. Each tx is applied to it once, by whoever needs the state after
+//! it. It is judged first, unless it was just admitted: its admission judged it in this very
+//! state. One that is refused is left out, as it leaves the pool in the next sync. The state is made anew, from the ledger and the whole pool, only if one of these has
 //! happened since:
 //!
 //! * the ledger has another tip: a block was applied or undone. A sync ([`PoolPass`]) leaves the
@@ -26,7 +26,9 @@
 //! copied for its sake.
 //!
 //! Lock order: the ledger, then this. Everyone who takes this lock has the ledger's guard, so a
-//! writer of the ledger never waits for it.
+//! writer of the ledger never waits for it. Nobody waits for anything else while he has it: the
+//! caller's judgement of a pooled tx may not decode a script, which can wait for the permit of a
+//! large decode (`dugite_uplc::big_decode`), whose holder may want this lock.
 
 use std::collections::HashSet;
 use std::fmt::Display;
@@ -39,6 +41,7 @@ use dugite_ledger::utxo::{UtxoLookup, UtxoSet};
 use dugite_ledger::validation::ValidationContext;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
+use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use tracing::debug;
@@ -50,6 +53,11 @@ pub(crate) struct PooledState {
     /// The ticket of the last tx that was judged for it.
     through: u64,
     after: AfterTxs,
+    /// A pooled tx was refused, so this is less than what the pool's own UTxO shows.
+    lacks_one: bool,
+    /// The tx that the last admission judged in this state. If it is the next one in the pool,
+    /// its admission accepted it.
+    admitting: Option<TransactionHash>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -98,6 +106,18 @@ impl AfterTxs {
         let view = self.utxo.view(&base.ledger.utxo.utxo_set, pool);
         // The context goes before the state changes: they share what is copied otherwise.
         judge(&view, &self.rest.context(base.ledger, tx))?;
+        self.apply(pool, base, tx)?;
+        Ok(())
+    }
+
+    /// Add a tx that was judged in this state.
+    fn apply(
+        &mut self,
+        pool: &Mempool,
+        base: Base<'_>,
+        tx: &Transaction,
+    ) -> Result<(), LedgerError> {
+        let view = self.utxo.view(&base.ledger.utxo.utxo_set, pool);
         self.rest.accept(base, tx, &view)?;
         self.utxo.record(tx);
         Ok(())
@@ -220,11 +240,16 @@ impl Mempool {
     ///
     /// `judge` gives the verdict on a pooled tx in the state that the ones before it leave. One
     /// it refuses changes nothing. That happens when the ledger has moved and the pool has not
-    /// been synced with it yet, or when a tx was removed.
+    /// been synced with it yet, or when a tx was removed. It is called under a lock: it must not
+    /// decode a script.
+    ///
+    /// `admitting`: the caller alone may add to the pool, will judge `tx` in this context and the
+    /// pool's UTxO, and adds it only if it is valid. Then `tx` is not judged again.
     pub fn context_after_pool<E: From<LedgerError> + Display>(
         &self,
         base: Base<'_>,
         tx: &Transaction,
+        admitting: bool,
         judge: impl Fn(&Transaction, &KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
     ) -> ValidationContext {
         let mut kept = self.pooled_state.lock();
@@ -234,15 +259,29 @@ impl Mempool {
             made_from,
             through: 0,
             after: AfterTxs::none(base),
+            lacks_one: false,
+            admitting: None,
         });
         for (ticket, pooled) in self.added_since(state.through) {
             #[cfg(any(test, feature = "test-support"))]
             self.applied_to_pooled_state.fetch_add(1, Ordering::Relaxed);
-            let judge = |view: &KeptSoFarView<'_>, ctx: &_| judge(&pooled, view, ctx);
-            if let Err(error) = state.after.reapply(self, base, &pooled, judge) {
+            let admitted = state.admitting.take() == Some(pooled.hash) && !state.lacks_one;
+            let applied = if admitted {
+                state.after.apply(self, base, &pooled).map_err(E::from)
+            } else {
+                #[cfg(any(test, feature = "test-support"))]
+                self.judged_for_pooled_state.fetch_add(1, Ordering::Relaxed);
+                let judge = |view: &KeptSoFarView<'_>, ctx: &_| judge(&pooled, view, ctx);
+                state.after.reapply(self, base, &pooled, judge)
+            };
+            if let Err(error) = applied {
                 debug!(tx_hash = %pooled.hash, %error, "Mempool: a pooled tx no longer applies");
+                state.lacks_one = true;
             }
             state.through = ticket;
+        }
+        if admitting {
+            state.admitting = Some(tx.hash);
         }
         let context = state.after.rest.context(base.ledger, tx);
         *kept = Some(state);
@@ -291,6 +330,13 @@ impl Mempool {
     #[doc(hidden)]
     pub fn applied_to_pooled_state(&self) -> u64 {
         self.applied_to_pooled_state.load(Ordering::Relaxed)
+    }
+
+    /// How many of those were judged for it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn judged_for_pooled_state(&self) -> u64 {
+        self.judged_for_pooled_state.load(Ordering::Relaxed)
     }
 }
 
@@ -341,6 +387,9 @@ impl<'a> PoolPass<'a> {
             made_from,
             through: last_ticket,
             after: self.after,
+            // Every tx it refused has left the pool.
+            lacks_one: false,
+            admitting: None,
         });
     }
 }
