@@ -30,9 +30,7 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
         | LedgerError::ByronRuleViolation { .. }
         | LedgerError::ByronPbftInvalidSlot { .. }
         | LedgerError::ByronPbftExceededSignThreshold { .. } => true,
-        // No refusal: the node stops ([`Node::halt_at_an_unjudged_block`]), and the block stays.
-        LedgerError::UnjudgedTransaction { .. } => false,
-        // No refusal either: the chain waits at the parent ([`endorser_block_is_missing`]).
+        // No refusal: the chain waits at the parent ([`endorser_block_is_missing`]).
         LedgerError::EndorserBlockMissing { .. } => false,
         // The ledger was on another block, the stored copy is not the block its hash
         // names, or this node's own state is at fault.
@@ -49,16 +47,10 @@ pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
     }
 }
 
-/// Whether the ledger stopped at a block that has something dugite has no rule for, see
-/// [`Node::halt_at_an_unjudged_block`].
-pub(super) fn is_at_an_unjudged_block(error: &LedgerError) -> bool {
-    matches!(error, LedgerError::UnjudgedTransaction { .. })
-}
-
 /// Whether only another version of the node can apply the block. On the ImmutableDB's chain, which
 /// has no other candidate, the node has to stop at it.
 pub(super) fn needs_an_upgrade(error: &LedgerError) -> bool {
-    is_at_an_unjudged_block(error) || matches!(error, LedgerError::EndorserBlockMissing { .. })
+    matches!(error, LedgerError::EndorserBlockMissing { .. })
 }
 
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
@@ -260,15 +252,9 @@ impl Node {
         }
     }
 
-    /// Stop the node if the ledger cannot go on because a block has a transaction of a form dugite
-    /// has no rule for. Returns whether that is so. The block may be valid, and nothing is held
-    /// against it or its sender: it stays stored, and every start stops at it until the node is
-    /// upgraded.
-    pub(super) fn halt_at_an_unjudged_block(&self, error: &LedgerError) -> bool {
-        is_at_an_unjudged_block(error) && self.halt_for_an_upgrade(error)
-    }
-
-    /// The same for a block of the ImmutableDB, with all that [`needs_an_upgrade`].
+    /// Stop the node if the ledger cannot go on because it [`needs_an_upgrade`]. Returns whether that
+    /// is so. The block may be valid, and nothing is held against it or its sender: it stays stored,
+    /// and every start stops at it until the node is upgraded.
     pub(super) fn halt_for_an_upgrade(&self, error: &LedgerError) -> bool {
         if !needs_an_upgrade(error) {
             return false;

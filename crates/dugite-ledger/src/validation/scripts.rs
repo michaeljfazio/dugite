@@ -8,7 +8,8 @@
 //! - `check_script_data_hash` — Rule 12: script integrity hash validation
 //! - Reference-script size/fee helpers used by the fee rule
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -873,125 +874,57 @@ pub(super) fn check_script_data_hash(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     params: &ProtocolParameters,
+    of_all_levels: Option<&HashMap<Hash28, u8>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
     let has_redeemers = !tx.witness_set.redeemers.is_empty();
     let has_datums = !tx.witness_set.plutus_data.is_empty();
 
-    if has_redeemers || has_datums {
+    // Which Plutus languages the level uses. Per Haskell mkScriptIntegrity: intersect
+    // scriptsProvided with scriptsNeeded to determine the set of language versions that
+    // contribute to the hash.
+    //
+    // Before Dijkstra a witness that is not needed fails the transaction anyway. From Dijkstra it
+    // may be there for another level, and says nothing about this one.
+    let one_level = tx.era < Era::Dijkstra;
+    let mut has_v1 = one_level && !tx.witness_set.plutus_v1_scripts.is_empty();
+    let mut has_v2 = one_level && !tx.witness_set.plutus_v2_scripts.is_empty();
+    let mut has_v3 = one_level && !tx.witness_set.plutus_v3_scripts.is_empty();
+    let mut has_v4 = one_level && !tx.witness_set.plutus_v4_scripts.is_empty();
+
+    // The scripts of every purpose of this level, the guards' too, and those provided, with
+    // their version tag. Only USED scripts determine the language set.
+    let hashes_something = has_redeemers || has_datums;
+    let (scripts_needed, scripts_provided) =
+        if !hashes_something && (one_level || body.script_data_hash.is_none()) {
+            Default::default()
+        } else {
+            let needed = super::phase1::script_hashes_needed(tx, utxo_set);
+            let provided = if needed.is_empty() {
+                Cow::Owned(HashMap::new())
+            } else {
+                super::collateral::plutus_scripts_of(tx, utxo_set, of_all_levels)
+            };
+            (needed, provided)
+        };
+    for (hash, version) in scripts_provided.iter() {
+        if scripts_needed.contains(hash) {
+            match version {
+                1 => has_v1 = true,
+                2 => has_v2 = true,
+                3 => has_v3 = true,
+                4 => has_v4 = true,
+                _ => {}
+            }
+        }
+    }
+    let uses_a_language = has_v1 || has_v2 || has_v3 || has_v4;
+
+    // `mkScriptIntegrity` is `SNothing` only without redeemers, datums and languages. A level that
+    // uses a language and has no redeemer is refused for that; its hash is not judged here.
+    if hashes_something {
         if let Some(declared_hash) = &body.script_data_hash {
-            // Determine which Plutus language versions are used.
-            // Per Haskell mkScriptIntegrity: intersect scriptsProvided with
-            // scriptsNeeded to determine the set of language versions that
-            // contribute to the hash.
-            let mut has_v1 = !tx.witness_set.plutus_v1_scripts.is_empty();
-            let mut has_v2 = !tx.witness_set.plutus_v2_scripts.is_empty();
-            let mut has_v3 = !tx.witness_set.plutus_v3_scripts.is_empty();
-            let mut has_v4 = !tx.witness_set.plutus_v4_scripts.is_empty();
-
-            // 1. Collect needed script hashes (spending inputs, minting, withdrawals, certs, votes)
-            let mut scripts_needed: HashSet<Hash28> = HashSet::new();
-            for input in &body.inputs {
-                if let Some(utxo) = utxo_set.lookup(input) {
-                    let ab = utxo.address.to_bytes();
-                    if !ab.is_empty() {
-                        let t = (ab[0] >> 4) & 0x0F;
-                        // Script address types: 1,3,5,7 (bit 4 of header = 1)
-                        if matches!(t, 1 | 3 | 5 | 7) && ab.len() >= 29 {
-                            if let Ok(h) = Hash28::try_from(&ab[1..29]) {
-                                scripts_needed.insert(h);
-                            }
-                        }
-                    }
-                }
-            }
-            for policy_id in body.mint.keys() {
-                scripts_needed.insert(*policy_id);
-            }
-            for reward_addr in body.withdrawals.keys() {
-                if reward_addr.len() >= 29 {
-                    let header = reward_addr[0];
-                    // Reward address type: 0xF0/0xF1 = script
-                    if (header & 0x10) != 0 {
-                        if let Ok(h) = Hash28::try_from(&reward_addr[1..29]) {
-                            scripts_needed.insert(h);
-                        }
-                    }
-                }
-            }
-            // Certificates with script credentials
-            use dugite_primitives::credentials::Credential as Cred;
-            for cert in &body.certificates {
-                let cred: Option<&Cred> = match cert {
-                    Certificate::StakeDeregistration(c) => Some(c),
-                    Certificate::StakeDelegation { credential: c, .. } => Some(c),
-                    Certificate::ConwayStakeRegistration { credential: c, .. } => Some(c),
-                    Certificate::ConwayStakeDeregistration { credential: c, .. } => Some(c),
-                    Certificate::VoteDelegation { credential: c, .. } => Some(c),
-                    Certificate::StakeVoteDelegation { credential: c, .. } => Some(c),
-                    Certificate::RegStakeDeleg { credential: c, .. } => Some(c),
-                    Certificate::RegStakeVoteDeleg { credential: c, .. } => Some(c),
-                    Certificate::VoteRegDeleg { credential: c, .. } => Some(c),
-                    Certificate::CommitteeHotAuth {
-                        cold_credential: c, ..
-                    } => Some(c),
-                    Certificate::CommitteeColdResign {
-                        cold_credential: c, ..
-                    } => Some(c),
-                    Certificate::RegDRep { credential: c, .. } => Some(c),
-                    Certificate::UnregDRep { credential: c, .. } => Some(c),
-                    Certificate::UpdateDRep { credential: c, .. } => Some(c),
-                    _ => None,
-                };
-                if let Some(Cred::Script(h)) = cred {
-                    scripts_needed.insert(*h);
-                }
-            }
-            // Voting procedures: DRep and CC voter script credentials
-            for voter in body.voting_procedures.keys() {
-                let cred: Option<&Cred> = match voter {
-                    Voter::DRep(c) => Some(c),
-                    Voter::ConstitutionalCommittee(c) => Some(c),
-                    Voter::StakePool(_) => None,
-                };
-                if let Some(Cred::Script(h)) = cred {
-                    scripts_needed.insert(*h);
-                }
-            }
-            // Proposal procedures: guardrail script hashes
-            for proposal in &body.proposal_procedures {
-                match &proposal.gov_action {
-                    GovAction::ParameterChange {
-                        policy_hash: Some(h),
-                        ..
-                    }
-                    | GovAction::TreasuryWithdrawals {
-                        policy_hash: Some(h),
-                        ..
-                    } => {
-                        scripts_needed.insert(*h);
-                    }
-                    _ => {}
-                }
-            }
-
-            // 2. Collect provided scripts with their version tag
-            let scripts_provided = super::plutus_script_version_map(tx, utxo_set);
-
-            // 3. Intersect: only USED scripts determine the language set
-            for (hash, version) in &scripts_provided {
-                if scripts_needed.contains(hash) {
-                    match version {
-                        1 => has_v1 = true,
-                        2 => has_v2 = true,
-                        3 => has_v3 = true,
-                        4 => has_v4 = true,
-                        _ => {}
-                    }
-                }
-            }
-
             // Per Haskell `Cardano.Ledger.Alonzo.UTxOW.scriptsNeeded` the
             // language set is determined solely by the
             // scriptsNeeded ∩ scriptsProvided hash intersection.  If a
@@ -1001,13 +934,7 @@ pub(super) fn check_script_data_hash(
             // `script_ref` tag.  Surface the empty-intersection case so a
             // CBOR encoding bug elsewhere doesn't silently degrade to a
             // wrong cost-model integrity hash.
-            if !has_v1
-                && !has_v2
-                && !has_v3
-                && !has_v4
-                && has_redeemers
-                && !scripts_needed.is_empty()
-            {
+            if !uses_a_language && has_redeemers && !scripts_needed.is_empty() {
                 debug!(
                     needed_count = scripts_needed.len(),
                     provided_count = scripts_provided.len(),
@@ -1066,12 +993,7 @@ pub(super) fn check_script_data_hash(
         } else {
             errors.push(ValidationError::MissingScriptDataHash);
         }
-    } else if body.script_data_hash.is_some()
-        && tx.witness_set.plutus_v1_scripts.is_empty()
-        && tx.witness_set.plutus_v2_scripts.is_empty()
-        && tx.witness_set.plutus_v3_scripts.is_empty()
-        && tx.witness_set.plutus_v4_scripts.is_empty()
-    {
+    } else if body.script_data_hash.is_some() && !uses_a_language {
         // Issue #790: a declared `script_data_hash` with EMPTY redeemers,
         // langViews, AND datums must ALWAYS be `UnexpectedScriptDataHash` —
         // there is no ref-script carve-out. Per Haskell `mkScriptIntegrity`,
@@ -2500,7 +2422,7 @@ mod tests {
         let utxo_set = UtxoSet::new();
         let params = ProtocolParameters::mainnet_defaults();
         let mut errors = Vec::new();
-        check_script_data_hash(&tx, &utxo_set, &params, &mut errors);
+        check_script_data_hash(&tx, &utxo_set, &params, None, &mut errors);
 
         assert!(
             errors
@@ -2528,7 +2450,7 @@ mod tests {
 
         let params = ProtocolParameters::mainnet_defaults();
         let mut errors = Vec::new();
-        check_script_data_hash(&tx, &utxo_set, &params, &mut errors);
+        check_script_data_hash(&tx, &utxo_set, &params, None, &mut errors);
 
         assert!(
             errors
@@ -2560,7 +2482,7 @@ mod tests {
         let utxo_set = UtxoSet::new();
         let params = ProtocolParameters::mainnet_defaults();
         let mut errors = Vec::new();
-        check_script_data_hash(&tx, &utxo_set, &params, &mut errors);
+        check_script_data_hash(&tx, &utxo_set, &params, None, &mut errors);
 
         assert!(
             errors

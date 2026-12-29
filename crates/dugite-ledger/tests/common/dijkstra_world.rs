@@ -142,6 +142,9 @@ pub struct World {
     /// Whether the last output takes what the transaction does not account for.
     pub balanced: bool,
     pub v3_runs: bool,
+    /// The languages of the scripts that the top level runs, if any does. A sub-transaction runs
+    /// PlutusV4.
+    pub languages: Vec<u8>,
     /// Who signs each sub-transaction, besides the payer.
     pub sub_signers: Vec<Vec<u8>>,
     /// What the first sub-transaction creates less and the top level more.
@@ -217,6 +220,7 @@ impl World {
             signers: vec![],
             balanced: true,
             v3_runs: false,
+            languages: vec![3],
             sub_signers: vec![],
             shifted: 0,
         }
@@ -444,21 +448,26 @@ impl World {
             }
         }
 
-        let wits = &mut self.tx.witness_set;
-        if self.v3_runs {
-            let models = &self.ledger.epochs.protocol_params.cost_models;
-            let hash = dugite_serialization::compute_script_data_hash(
+        let models = &self.ledger.epochs.protocol_params.cost_models;
+        let integrity = |wits: &TransactionWitnessSet, languages: &[u8]| {
+            dugite_serialization::compute_script_integrity_hash(
                 &wits.redeemers,
                 &wits.plutus_data,
                 models,
-                false,
-                false,
-                true,
+                languages,
                 None,
                 None,
                 true,
-            );
-            body.script_data_hash = Some(hash);
+            )
+        };
+        let wits = &mut self.tx.witness_set;
+        if self.v3_runs {
+            body.script_data_hash = Some(integrity(wits, &self.languages));
+        }
+        for sub in &mut body.sub_transactions {
+            if !sub.witness_set.redeemers.is_empty() && sub.script_data_hash.is_none() {
+                sub.script_data_hash = Some(integrity(&sub.witness_set, &[4]));
+            }
         }
         wits.vkey_witnesses = sign(&self.signers, self.tx.hash);
         for (sub, signers) in body.sub_transactions.iter_mut().zip(&self.sub_signers) {

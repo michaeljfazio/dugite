@@ -5128,17 +5128,6 @@ pub enum LedgerError {
          whose transactions this node does not have"
     )]
     EndorserBlockMissing { slot: u64, endorser_block: Hash32 },
-    /// A Dijkstra transaction that does what dugite has no rule for, see
-    /// `eras::dijkstra_unjudged`. The node has to stop, and nobody is to blame.
-    #[error(
-        "Transaction {tx_hash} in the block at slot {slot} has {form}, which this version of the \
-         node cannot judge"
-    )]
-    UnjudgedTransaction {
-        slot: u64,
-        tx_hash: String,
-        form: &'static str,
-    },
     /// Phase-2 collection/context error on a block transaction — Haskell
     /// `UtxosFailure (CollectErrors …)` (Babbage+), raised regardless of
     /// the `is_valid` tag. Block-fatal at apply (#733): a block containing

@@ -44,7 +44,6 @@ pub(crate) fn pooled_tx_verdict(
         utxo_view,
     ) {
         Some(MempoolRefusal::AllInputsSpent) => return Err(PooledTxRefusal::AllInputsSpent),
-        Some(MempoolRefusal::Unjudged(form)) => return Err(PooledTxRefusal::Unjudged(form)),
         Some(MempoolRefusal::UnelectedCommitteeVoters(text)) => {
             return Err(PooledTxRefusal::UnelectedCommitteeVoters(text))
         }
@@ -408,8 +407,6 @@ fn removed_txs(
 #[derive(Debug)]
 pub(crate) enum PooledTxRefusal {
     AllInputsSpent,
-    /// A form that this version has no rule for.
-    Unjudged(&'static str),
     /// With the text that names them.
     UnelectedCommitteeVoters(String),
     Invalid(Vec<ValidationError>),
@@ -427,7 +424,6 @@ impl std::fmt::Display for PooledTxRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AllInputsSpent => f.write_str(dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
-            Self::Unjudged(form) => write!(f, "no rule for {form}"),
             Self::UnelectedCommitteeVoters(text) => f.write_str(text),
             Self::Invalid(errors) => {
                 let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();

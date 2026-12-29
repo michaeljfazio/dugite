@@ -28,7 +28,7 @@
 //! - Rule 13 — native script evaluation
 //! - Rule 14 — Ed25519 vkey/bootstrap witness signature verification
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -1509,6 +1509,8 @@ pub(super) fn run_phase1_rules(
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
     pools: Option<super::dijkstra::RegisteredPools<'_>>,
     is_sub: bool,
+    // See `Level::plutus_scripts`.
+    of_all_levels: Option<&HashMap<Hash28, u8>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -3086,7 +3088,7 @@ pub(super) fn run_phase1_rules(
     //
     // A sub-transaction always has failures here that are not its own (the fee it has none of).
     if errors.is_empty() || is_sub {
-        let script_versions = super::collateral::plutus_script_version_map(tx, utxo_set);
+        let script_versions = super::collateral::plutus_scripts_of(tx, utxo_set, of_all_levels);
         super::datum::check_datum_witnesses(tx, utxo_set, &script_versions, errors);
     }
 
