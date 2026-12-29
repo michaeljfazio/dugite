@@ -16,6 +16,7 @@
 //! - Missing Vote redeemer for script-credential voters (Rule 11c, Haskell `conwayVotesNeeded`)
 //! - Missing Propose redeemer for governed proposals with a policy_hash (Rule 11c)
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dugite_primitives::credentials::Credential;
@@ -35,25 +36,22 @@ use super::input_set::tx_in_set;
 use super::scripts::compute_script_ref_hash;
 use super::ValidationError;
 
-/// Whether the collateral rules apply to `tx` ([`check_collateral`]).
+/// Whether any level of `tx` has redeemers: whether scripts run, and so whether the collateral
+/// rules apply ([`check_collateral`]).
 ///
 /// To Conway they do `unless (null redeemers)` (`Alonzo/Rules/Utxo.hs:313-314`,
 /// `Babbage/Rules/Utxo.hs:208-209`): a Plutus script alone does not ask for collateral. From
 /// Dijkstra they do when ANY transaction of the batch has redeemers, a sub-transaction too
 /// (`validateBatchCollateral`, `Dijkstra/Rules/Utxo.hs:258-275`, cardano-ledger 8af7a3a915);
 /// the collateral is the top level's either way. Only Dijkstra has sub-transactions.
-pub(super) fn needs_collateral(tx: &Transaction) -> bool {
-    !tx.witness_set.redeemers.is_empty()
-        || tx
-            .body
-            .sub_transactions
-            .iter()
-            .any(|sub| !sub.witness_set.redeemers.is_empty())
+pub(crate) fn has_redeemers(tx: &Transaction) -> bool {
+    tx.levels()
+        .any(|level| !level.witness_set.redeemers.is_empty())
 }
 
 /// Validate all collateral-related rules for a transaction with redeemers (Rule 11).
 ///
-/// Only called when [`needs_collateral`] is true.
+/// Only called when [`has_redeemers`] is true.
 pub(crate) fn check_collateral(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -598,12 +596,6 @@ pub(crate) fn check_script_redeemers(
     }
 
     // ------------------------------------------------------------------ Mint
-    // Build the set of Plutus script hashes available to this transaction
-    // (witness set V1/V2/V3 + reference input script_refs).
-    let plutus_script_hashes: HashSet<Hash28> = plutus_script_version_map(tx, utxo_set)
-        .into_keys()
-        .collect();
-
     // Minting policies are sorted by policy ID (the BTreeMap key order) to
     // assign deterministic Mint redeemer indices, matching Haskell's
     // `Map.toAscList (txmint txb)`.
@@ -619,7 +611,7 @@ pub(crate) fn check_script_redeemers(
         // Only Plutus policies need a Mint redeemer.  Native script policies
         // are authenticated by including the script in native_scripts — they
         // do not use redeemers.
-        if plutus_script_hashes.contains(policy_id) && !mint_indices.contains(&(idx as u32)) {
+        if script_versions.contains_key(policy_id) && !mint_indices.contains(&(idx as u32)) {
             errors.push(ValidationError::MissingRedeemer {
                 tag: "Mint".to_string(),
                 index: idx as u32,
@@ -942,11 +934,8 @@ pub(crate) fn check_extra_redeemers(
     }
 
     // Mint: Plutus minting policies
-    let plutus_script_hashes: HashSet<Hash28> = plutus_script_version_map(tx, utxo_set)
-        .into_keys()
-        .collect();
     for (idx, policy_id) in body.mint.keys().enumerate() {
-        if plutus_script_hashes.contains(policy_id) {
+        if script_versions.contains_key(policy_id) {
             valid_purposes.insert((1, idx as u32));
         }
     }
@@ -1162,12 +1151,25 @@ pub(crate) fn plutus_script_version_map(
     map
 }
 
+/// [`plutus_script_version_map`], or `of_all_levels` for a sub-transaction judged as a transaction
+/// of its own: every level may run the scripts of every other.
+pub(super) fn plutus_scripts_of<'a>(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    of_all_levels: Option<&'a HashMap<Hash28, u8>>,
+) -> Cow<'a, HashMap<Hash28, u8>> {
+    match of_all_levels {
+        Some(scripts) => Cow::Borrowed(scripts),
+        None => Cow::Owned(plutus_script_version_map(tx, utxo_set)),
+    }
+}
+
 /// Build a map from `(redeemer_tag_byte, redeemer_index)` → Plutus language
 /// version (1=V1, 2=V2, 3=V3) for every redeemer in the transaction.
 ///
 /// The redeemer tag byte matches the Cardano CDDL encoding used by
 /// `eval_phase_two_raw`'s result tuple (the CBOR-encoded `Redeemer`):
-///   0 = Spend, 1 = Mint, 2 = Cert, 3 = Reward, 4 = Vote, 5 = Propose.
+///   0 = Spend, 1 = Mint, 2 = Cert, 3 = Reward, 4 = Vote, 5 = Propose, 6 = Guarding.
 ///
 /// This is used by `evaluate_plutus_scripts` to apply the PlutusV3 Unit-return
 /// check only to redeemers that execute a V3 script, not to all redeemers in
@@ -1381,6 +1383,11 @@ pub(crate) fn redeemer_script_version_map(
                 result.insert((5u8, idx as u32), ver);
             }
         }
+    }
+
+    // --------------------------------------------------------------- Guarding
+    for (idx, hash) in plutus_guards(body, version_map) {
+        result.insert((6, idx), version_map[hash]);
     }
 
     result

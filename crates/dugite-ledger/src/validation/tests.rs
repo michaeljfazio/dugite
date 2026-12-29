@@ -9916,7 +9916,7 @@ mod tests {
         // else-if branch inside check_script_data_hash is exercised.
 
         let mut errors = Vec::new();
-        check_script_data_hash(&tx, &utxo_set, &params, &mut errors);
+        check_script_data_hash(&tx, &utxo_set, &params, None, &mut errors);
 
         assert!(
             errors

@@ -17,7 +17,8 @@
 //!   level's failure (`Rules/Utxow.hs:253-288`);
 //! - fee, balance, collateral, size and execution units are the whole transaction's
 //!   ([`is_asked_of_the_batch`]);
-//! - PlutusV1 to V3 cannot run in it at all (`TxInfo.hs:530-541`).
+//! - PlutusV1 to V3 cannot run in it at all (`TxInfo.hs:530-541`), and what runs, runs with the
+//!   scripts of the top level, once every level has passed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{
     Certificate, GovAction, GovActionId, NativeScript, PoolParams, SubTransaction, Transaction,
-    TransactionBody, TransactionInput,
+    TransactionInput,
 };
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::phase_two::ContextError;
@@ -50,43 +51,9 @@ use crate::validation::{
 /// The guards it requires of the top level are not in it: they are checked against the top level's
 /// guards, not its own.
 pub(crate) fn as_transaction(sub: &SubTransaction, is_valid: bool) -> Transaction {
-    // The decoder does the same for the top level: a guard that is a key has to sign.
-    let signs = |guard: &Credential| match guard {
-        Credential::VerificationKey(hash) => Some(hash.to_hash32_padded()),
-        Credential::Script(_) => None,
-    };
-    Transaction {
-        hash: sub.tx_id,
-        era: Era::Dijkstra,
-        body: TransactionBody {
-            inputs: sub.inputs.clone(),
-            outputs: sub.outputs.clone(),
-            ttl: sub.ttl,
-            certificates: sub.certificates.clone(),
-            withdrawals: sub.withdrawals.clone(),
-            auxiliary_data_hash: sub.auxiliary_data_hash,
-            validity_interval_start: sub.validity_interval_start,
-            mint: sub.mint.clone(),
-            script_data_hash: sub.script_data_hash,
-            required_signers: sub.guards.iter().filter_map(signs).collect(),
-            network_id: sub.network_id,
-            reference_inputs: sub.reference_inputs.clone(),
-            voting_procedures: sub.voting_procedures.clone(),
-            proposal_procedures: sub.proposal_procedures.clone(),
-            treasury_value: sub.treasury_value,
-            donation: sub.donation,
-            account_balance_intervals: sub.account_balance_intervals.clone(),
-            direct_deposits: sub.direct_deposits.clone(),
-            guards: sub.guards.clone(),
-            ..Default::default()
-        },
-        witness_set: sub.witness_set.clone(),
-        is_valid,
-        auxiliary_data: sub.auxiliary_data.clone(),
-        raw_cbor: None,
-        raw_body_cbor: sub.raw_body_cbor.clone(),
-        raw_witness_cbor: sub.raw_witness_cbor.clone(),
-    }
+    let mut level = sub.as_transaction(is_valid);
+    level.body.required_top_level_guards.clear();
+    level
 }
 
 /// The scripts that the levels of a transaction provide to one another: `scriptsProvided`, which is
@@ -155,22 +122,15 @@ pub(in crate::validation) fn judge_sub_transactions(
             spent.extend(&sub.inputs);
         }
 
+        // Whatever `isValid` says, as every error of the translation.
         for hash in &needed {
-            match provided.plutus.get(hash) {
-                None => {}
-                Some(language @ 1..=3) => errors.push(ValidationError::Phase2ContextError(
+            if let Some(language @ 1..=3) = provided.plutus.get(hash) {
+                errors.push(ValidationError::Phase2ContextError(
                     ContextError::UnsupportedScriptInSubTx {
                         language: *language,
                         tx_id: sub.tx_id.to_hex(),
                     },
-                )),
-                // One with a redeemer is refused before, as a script dugite cannot run
-                // (`super::runs_a_v4_script`).
-                Some(_) => errors.push(ValidationError::MissingRedeemer {
-                    tag: "PlutusV4".into(),
-                    index: 0,
-                    script_hash: hash.to_hex(),
-                }),
+                ));
             }
         }
 
@@ -188,6 +148,7 @@ pub(in crate::validation) fn judge_sub_transactions(
             context: &state,
             is_sub: true,
             failing: !failures.is_empty(),
+            plutus_scripts: Some(&provided.plutus),
         };
         if let Err(more) = validate_level(&level, utxo, params, slot, 0, None, of_the_sub) {
             errors.extend(more);

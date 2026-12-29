@@ -54,7 +54,7 @@ pub use scripts::fee_tx_size;
 // Re-exported for use by plutus.rs (V3 non-Unit return value check): maps
 // script hashes to their language version so the evaluator can apply the
 // correct success predicate per-result.
-pub(crate) use collateral::plutus_script_version_map;
+pub(crate) use collateral::{has_redeemers, plutus_script_version_map};
 // Re-exported for use by plutus.rs (per-redeemer V3 Unit-return check): maps
 // (redeemer_tag_byte, index) to the language version of the script that
 // redeemer executes, allowing the Unit check to be applied only to V3 redeemers.
@@ -1216,7 +1216,9 @@ pub enum ValidationError {
     /// Surfaces on the wire as a `BadTranslation` carrying
     /// `ConwayContextError::ReferenceInputsNotDisjointFromInputs` (CBOR tag 15).
     /// The payload lists the offending `TxIn`s in deterministic (sorted) order.
-    #[error("PlutusV3 TxInfo translation: reference inputs not disjoint from inputs: {0:?}")]
+    #[error(
+        "TxInfo translation for PlutusV3 or V4: reference inputs not disjoint from inputs: {0:?}"
+    )]
     ReferenceInputsNotDisjointFromInputs(Vec<String>),
     #[error("Multi-asset not conserved for policy {policy}: inputs+mint={input_side}, outputs={output_side}")]
     MultiAssetNotConserved {
@@ -3267,11 +3269,11 @@ pub(crate) fn no_cost_model_entries(
                     RedeemerTag::Reward => tag == 3,
                     RedeemerTag::Vote => tag == 4,
                     RedeemerTag::Propose => tag == 5,
-                    RedeemerTag::Guarding => false,
+                    RedeemerTag::Guarding => tag == 6,
                 }
         })
     };
-    // dugite tags: Spend 0, Mint 1, Cert 2, Reward 3, Vote 4, Propose 5.
+    // dugite tags: Spend 0, Mint 1, Cert 2, Reward 3, Vote 4, Propose 5, Guarding 6.
     let rank = |tag: u8| match tag {
         0 => 0u8,
         3 => 1,
@@ -3414,6 +3416,7 @@ pub fn validate_transaction_with_context(
         context: after_subs.as_ref().unwrap_or(original),
         is_sub: false,
         failing: !failures.is_empty(),
+        plutus_scripts: None,
     };
     let of_the_top = validate_level(
         tx,
@@ -3445,6 +3448,8 @@ pub(crate) struct Level<'a> {
     /// Whether a level before it has failed. What Haskell asks under `whenFailureFree` is not
     /// asked then, and no script runs.
     pub failing: bool,
+    /// The Plutus scripts that all levels together provide. `None` is those of the transaction.
+    pub plutus_scripts: Option<&'a HashMap<Hash28, u8>>,
 }
 
 pub(crate) fn validate_level(
@@ -3460,6 +3465,7 @@ pub(crate) fn validate_level(
     let original = PreBatchState {
         is_sub: level.is_sub,
         failing: level.failing,
+        plutus_scripts: level.plutus_scripts,
         registered_pools: registered::view(&pre_batch.registered_pools),
         reward_accounts: pre_batch.reward_accounts.as_ref(),
         pools: context
@@ -4585,6 +4591,8 @@ pub(crate) struct PreBatchState<'a> {
     pub is_sub: bool,
     /// See [`Level::failing`].
     pub failing: bool,
+    /// See [`Level::plutus_scripts`].
+    pub plutus_scripts: Option<&'a HashMap<Hash28, u8>>,
     pub registered_pools: Option<&'a dyn Contains<Hash28>>,
     pub reward_accounts: Option<&'a ImblMap<Hash32, Lovelace>>,
     /// Not of the original state: UTXOW asks the pools the sub-transactions have left whether the
@@ -4628,6 +4636,7 @@ fn validate_transaction_with_pools_impl(
     let mut errors = Vec::new();
     let is_sub = pre_batch.is_some_and(|p| p.is_sub);
     let failing = pre_batch.is_some_and(|p| p.failing);
+    let of_all_levels = pre_batch.and_then(|p| p.plutus_scripts);
 
     // ------------------------------------------------------------------
     // Phase-1 structural rules (Rules 1–10, 13–14)
@@ -4646,6 +4655,7 @@ fn validate_transaction_with_pools_impl(
         stake_key_deposits,
         pre_batch.and_then(|p| p.pools),
         is_sub,
+        of_all_levels,
         &mut errors,
     );
     dijkstra::check_legacy_balance(tx, utxo_set, params, registered_pools, &mut errors);
@@ -5681,7 +5691,7 @@ fn validate_transaction_with_pools_impl(
     // itself already self-gates on `has_redeemers || has_datums` /
     // `body.script_data_hash.is_some()`, so this is a no-op for ordinary
     // vkey-only txs.
-    scripts::check_script_data_hash(tx, utxo_set, params, &mut errors);
+    scripts::check_script_data_hash(tx, utxo_set, params, of_all_levels, &mut errors);
 
     // Babbage/Conway UTXOW: scripts in the witness set that are not needed
     // by any script purpose are rejected as extraneous. Runs
@@ -5709,17 +5719,20 @@ fn validate_transaction_with_pools_impl(
     // ------------------------------------------------------------------
     // Rule 11: collateral inputs, percentage, net-ADA check, total_collateral;
     // Rule 11b: redeemer index bounds. They run when there are redeemers, not when a
-    // Plutus script is merely present; see `collateral::needs_collateral`.
-    if collateral::needs_collateral(tx) && !is_sub {
+    // Plutus script is merely present; see `collateral::has_redeemers`.
+    if collateral::has_redeemers(tx) && !is_sub {
         collateral::check_collateral(tx, utxo_set, params, &mut errors);
     }
 
+    // Whether phase 1 was clean before the collection of the scripts was judged.
+    let phase1_clean;
     if scripts::has_plutus_scripts(tx) {
         // Rule 11c: every Plutus-script-locked input/withdrawal and every Plutus
         // minting policy must have a matching redeemer (Spend/Reward/Mint).
         // Native-script-locked inputs are exempt.  Matches Haskell's
         // `hasExactSetOfRedeemers` / `neededPlutusSet` filter.
-        let script_versions_for_redeemers = collateral::plutus_script_version_map(tx, utxo_set);
+        let script_versions_for_redeemers =
+            collateral::plutus_scripts_of(tx, utxo_set, of_all_levels);
         collateral::check_script_redeemers(
             tx,
             utxo_set,
@@ -5751,60 +5764,28 @@ fn validate_transaction_with_pools_impl(
         //  unconditionally above, not just when the tx carries witness
         //  Plutus scripts / redeemers.)
 
-        // ------------------------------------------------------------------
-        // Phase-2: Execute Plutus scripts when redeemers are present.
-        //
-        // `slot_config` is required (Plutus time conversion needs the
-        // network's epoch zero anchors).  `raw_cbor` is preferred but no
-        // longer required: `evaluate_plutus_scripts` falls back to a
-        // deterministic re-encoding of the in-memory `Transaction` for
-        // locally-built txs (see `plutus::evaluate_plutus_scripts`).  The
-        // caller therefore only fails fast on a missing slot config.
-        // ------------------------------------------------------------------
         let has_redeemers = !tx.witness_set.redeemers.is_empty();
 
-        // Phase-2 V3/V4 TxInfo translation check (Haskell PR #5011, and
-        // issue #1000 for the V4 half):
+        // At PV >= 11 phase 1 no longer refuses an input that is spent and read
+        // (`BabbageNonDisjointRefInputs`, see phase1.rs Rule 9). The translation for PlutusV3
+        // and PlutusV4 refuses it instead (`ReferenceInputsNotDisjointFromInputs`,
+        // `checkReferenceInputsNotDisjointFromInputs` of `Conway/TxInfo.hs`, called for both by
+        // `Dijkstra/TxInfo.hs` of cardano-ledger 12.0.1), and only where a script in that
+        // language runs. Each level of a Dijkstra transaction is asked for its own inputs.
+        // A guard of the top level has the others translated too, also one without a script: that
+        // is left to the evaluator, which makes the translation.
         //
-        // At PV >= 11, the phase-1 `BabbageNonDisjointRefInputs` check is
-        // relaxed (see phase1.rs Rule 9).  An equivalent check is moved
-        // into PlutusV3 `TxInfo` construction: if any redeemer executes a
-        // V3 (or, from Dijkstra, V4 — see below) script AND
-        // `inputs ∩ reference_inputs` is non-empty, the translation fails
-        // with `ConwayContextError::ReferenceInputsNotDisjointFromInputs`.
-        //
-        // V1/V2/native scripts (and txs with NO V3/V4 redeemer) are
-        // accepted with overlap — this is the intended relaxation.
-        //
-        // PlutusV4 inclusion is oracle-verified, not inferred from
-        // `ScriptLanguage`'s "V4 is V3 semantics" doc comment alone:
-        // `IntersectMBO/cardano-ledger` @
-        // `4849c13d6f70e5ab46add9af6e0ec5c537b61f69`,
-        // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxInfo.hs`, BOTH
-        // `instance EraPlutusTxInfo 'PlutusV3 DijkstraEra` (line 391) and
-        // `instance EraPlutusTxInfo 'PlutusV4 DijkstraEra` (line 519,
-        // `mkAnyLevelTxInfo`, line 566) call
-        // `Conway.checkReferenceInputsNotDisjointFromInputs txBody`
-        // unconditionally (no `when (pvMajor >= 11)` guard — Dijkstra is
-        // always PV >= 12, so the Conway-era guard is always true there and
-        // was simplified away). This holds even though
-        // `EraPlutusTxInfo 'PlutusV4 DijkstraEra`'s `toPlutusScriptPurpose`
-        // is still `error "stub: PlutusV4 not yet implemented"` upstream —
-        // the disjointness check runs inside `toPlutusTxInfo`, which builds
-        // `TxInfo` BEFORE any per-redeemer `toPlutusScriptPurpose` call, so
-        // it is reached (and would fire) independently of that stub.
-        //
-        // This check is independent of other phase-1 errors (it is a pure
-        // structural property of `inputs` vs `reference_inputs`), so we run
-        // it before the `errors.is_empty()` gate that guards the uplc
-        // evaluator (which depends on a clean phase-1 state).
+        // It is a property of the transaction alone, so it is judged before the gate that keeps
+        // the evaluator to transactions that phase 1 accepts.
         if has_redeemers
             && params.protocol_version_major >= 11
             && !tx.body.reference_inputs.is_empty()
         {
-            let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
-            let redeemer_versions =
-                crate::validation::redeemer_script_version_map(tx, utxo_set, &version_map);
+            let redeemer_versions = crate::validation::redeemer_script_version_map(
+                tx,
+                utxo_set,
+                &script_versions_for_redeemers,
+            );
             let any_v3_or_v4_executed = redeemer_versions.values().any(|&v| v == 3 || v == 4);
             if any_v3_or_v4_executed {
                 let input_set: std::collections::HashSet<_> = tx.body.inputs.iter().collect();
@@ -5845,11 +5826,13 @@ fn validate_transaction_with_pools_impl(
         // `errors.is_empty()` gate that guards the evaluator.
         // Whether Phase-1 was clean BEFORE this check: the evaluator gate below
         // keeps its old meaning (the check used to sit inside it).
-        let phase1_clean = errors.is_empty() && !failing;
+        phase1_clean = errors.is_empty() && !failing;
         if has_redeemers {
-            let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
-            let executed =
-                crate::validation::redeemer_script_version_map(tx, utxo_set, &version_map);
+            let executed = crate::validation::redeemer_script_version_map(
+                tx,
+                utxo_set,
+                &script_versions_for_redeemers,
+            );
             let missing = no_cost_model_entries(
                 tx,
                 &executed,
@@ -5858,57 +5841,6 @@ fn validate_transaction_with_pools_impl(
             );
             if !missing.is_empty() {
                 errors.push(ValidationError::Phase2NoCostModel { languages: missing });
-            }
-        }
-
-        if phase1_clean && has_redeemers {
-            // ── Parallel-phase-2 gate ─────────────────────────────────────
-            //
-            // When the block-apply path uses deferred-parallel Phase-2
-            // (feature = "parallel-verification"), it sets the thread-local
-            // `SKIP_PHASE2_EVAL` flag before calling validation so that the
-            // expensive `eval_phase_two_raw` is suppressed here. The actual
-            // evaluation runs in parallel via
-            // `crate::plutus::run_phase2_parallel` after the sequential loop.
-            //
-            // For all other callers (mempool admission, `validate_transaction`,
-            // `validate_transaction_with_pools`, tests), the flag is `false`
-            // (its default) and this branch executes normally.
-            let skip_phase2 = SKIP_PHASE2_EVAL.with(|c| c.get());
-            if !skip_phase2 {
-                if slot_config.is_none() {
-                    debug!(
-                        tx_hash = %tx.hash.to_hex(),
-                        "Plutus transaction missing slot configuration for script evaluation"
-                    );
-                    errors.push(ValidationError::MissingSlotConfig);
-                }
-                if errors.is_empty() {
-                    if let Some(sc) = slot_config {
-                        let cost_models_cbor = params.cost_models.to_cbor();
-                        // uplc::tx::eval_phase_two_raw expects initial_budget as (cpu_steps, mem_units).
-                        // Our ExUnits struct uses { mem, steps } where mem=memory_units and steps=cpu_steps.
-                        // Swap the fields to match the uplc convention: (steps, mem) = (cpu, mem).
-                        let max_ex = (params.max_tx_ex_units.steps, params.max_tx_ex_units.mem);
-                        let eval_result = evaluate_plutus_scripts(
-                            tx,
-                            utxo_set,
-                            cost_models_cbor.as_deref(),
-                            max_ex,
-                            sc,
-                            params.protocol_version_major as u32,
-                        );
-                        // Decide the admission outcome from the (is_valid,
-                        // eval_result) matrix per the Haskell UTXOS rule —
-                        // collection errors reject for BOTH polarities,
-                        // only a genuine script failure legitimises
-                        // is_valid=false (#733/#734).  See
-                        // `phase2_admission_error` for the full matrix.
-                        if let Some(e) = phase2_admission_error(tx.is_valid, &eval_result) {
-                            errors.push(e);
-                        }
-                    }
-                }
             }
         }
     } else {
@@ -5930,7 +5862,7 @@ fn validate_transaction_with_pools_impl(
         // An empty version map means no Plutus script is provided at all, so no
         // purpose can need a redeemer — skip the input walk for ordinary
         // key-only transactions.
-        let script_versions = collateral::plutus_script_version_map(tx, utxo_set);
+        let script_versions = collateral::plutus_scripts_of(tx, utxo_set, of_all_levels);
         if !script_versions.is_empty() {
             collateral::check_script_redeemers(
                 tx,
@@ -5939,6 +5871,70 @@ fn validate_transaction_with_pools_impl(
                 params.protocol_version_major,
                 &mut errors,
             );
+        }
+        phase1_clean = errors.is_empty() && !failing;
+    }
+
+    // ------------------------------------------------------------------
+    // Phase-2: Execute Plutus scripts when redeemers are present.
+    //
+    // `slot_config` is required (Plutus time conversion needs the
+    // network's epoch zero anchors).  `raw_cbor` is preferred but no
+    // longer required: `evaluate_plutus_scripts` falls back to a
+    // deterministic re-encoding of the in-memory `Transaction` for
+    // locally-built txs (see `plutus::evaluate_plutus_scripts`).  The
+    // caller therefore only fails fast on a missing slot config.
+    // ------------------------------------------------------------------
+    // The scripts of all levels run together, once all levels have passed phase 1
+    // (`plutusScriptsWithContextDijkstraStAnnTx`, `Dijkstra/UTxO.hs` of cardano-ledger 12.0.1).
+    if phase1_clean && !is_sub && collateral::has_redeemers(tx) {
+        // ── Parallel-phase-2 gate ─────────────────────────────────────
+        //
+        // When the block-apply path uses deferred-parallel Phase-2
+        // (feature = "parallel-verification"), it sets the thread-local
+        // `SKIP_PHASE2_EVAL` flag before calling validation so that the
+        // expensive `eval_phase_two_raw` is suppressed here. The actual
+        // evaluation runs in parallel via
+        // `crate::plutus::run_phase2_parallel` after the sequential loop.
+        //
+        // For all other callers (mempool admission, `validate_transaction`,
+        // `validate_transaction_with_pools`, tests), the flag is `false`
+        // (its default) and this branch executes normally.
+        let skip_phase2 = SKIP_PHASE2_EVAL.with(|c| c.get());
+        if !skip_phase2 {
+            if slot_config.is_none() {
+                debug!(
+                    tx_hash = %tx.hash.to_hex(),
+                    "Plutus transaction missing slot configuration for script evaluation"
+                );
+                errors.push(ValidationError::MissingSlotConfig);
+            }
+            if errors.is_empty() {
+                if let Some(sc) = slot_config {
+                    let cost_models_cbor = params.cost_models.to_cbor();
+                    // uplc::tx::eval_phase_two_raw expects initial_budget as (cpu_steps, mem_units).
+                    // Our ExUnits struct uses { mem, steps } where mem=memory_units and steps=cpu_steps.
+                    // Swap the fields to match the uplc convention: (steps, mem) = (cpu, mem).
+                    let max_ex = (params.max_tx_ex_units.steps, params.max_tx_ex_units.mem);
+                    let eval_result = evaluate_plutus_scripts(
+                        tx,
+                        utxo_set,
+                        cost_models_cbor.as_deref(),
+                        max_ex,
+                        sc,
+                        params.protocol_version_major as u32,
+                    );
+                    // Decide the admission outcome from the (is_valid,
+                    // eval_result) matrix per the Haskell UTXOS rule —
+                    // collection errors reject for BOTH polarities,
+                    // only a genuine script failure legitimises
+                    // is_valid=false (#733/#734).  See
+                    // `phase2_admission_error` for the full matrix.
+                    if let Some(e) = phase2_admission_error(tx.is_valid, &eval_result) {
+                        errors.push(e);
+                    }
+                }
+            }
         }
     }
 
@@ -5967,7 +5963,7 @@ fn validate_transaction_with_pools_impl(
     // Phase-1, e.g. `BadInputsUTxO` (`Babbage/Rules/Utxo.hs` L388-390), raises
     // only that failure. The UTXOW failure recorded outside this function is
     // handled by `validate_transaction_with_context`.
-    if errors.is_empty() && !failing && !tx.is_valid && tx.witness_set.redeemers.is_empty() {
+    if errors.is_empty() && !failing && !tx.is_valid && !collateral::has_redeemers(tx) {
         errors.push(ValidationError::InvalidTxHasNothingToEvaluate);
     }
 

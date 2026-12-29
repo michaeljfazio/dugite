@@ -1,10 +1,8 @@
-//! Dijkstra blocks that dugite cannot apply though they may be valid, on every path that applies
-//! blocks: nobody is to blame, the block stays stored, and its hash is not held to be invalid.
+//! Dijkstra blocks that the node does not apply, on every path that applies blocks.
 //!
-//! One with a transaction that dugite has no rule for halts the node. One with a valid Leios
-//! certificate stands for the transactions of an endorser block, which this node does not have: the
-//! chain ends before it, and the node goes on. A block that breaks a rule, and be it that the
-//! certificate is not valid, is refused as any other.
+//! One with a valid Leios certificate stands for the transactions of an endorser block, which this
+//! node does not have: the chain ends before it, and the node goes on. A block that breaks a rule,
+//! be it in the certificate or in a transaction with scripts, is refused as any other.
 //!
 //! The blocks are signed by the harness's pool, on a chain that starts at protocol version 12.
 
@@ -72,13 +70,13 @@ const CERTIFIES_BADLY: Content = Content {
     ..CERTIFIES
 };
 
-/// A transaction that dugite cannot judge.
+/// A transaction that runs a script and spends what is not there.
 const RUNS_V4: Content = Content {
     runs_v4: true,
     ..PLAIN
 };
 
-/// It mints with a PlutusV4 script. Nothing else about it is valid: it is not looked at.
+/// It mints with a PlutusV4 script. Its input does not exist.
 fn runs_v4() -> Transaction {
     let script = vec![0x46, 1, 0, 0, 0x22, 0x20, 1];
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
@@ -270,17 +268,13 @@ impl Harness {
         block
     }
 
-    /// The node halted at `block`, the ledger is at `tip`, and nothing is held against anybody.
-    async fn assert_halted_at(&mut self, block: &Block, tip: At) {
-        let halted = self.node.ledger_halted().expect("the node halts");
-        let slot = block.slot().0.to_string();
-        for words in ["a PlutusV4 script", slot.as_str(), "Upgrade the node"] {
-            assert!(halted.contains(words), "`{words}` in: {halted}");
-        }
+    /// The block is invalid, the ledger is at `tip`, and the node goes on.
+    async fn assert_refused(&mut self, block: &Block, tip: At) {
+        assert!(self.node.ledger_halted().is_none());
         assert_eq!(self.ledger_tip_point().await, point(tip));
-        assert!(!self.is_marked_invalid(block.hash()).await);
-        assert!(self.node.chain_db.read().await.has_block(block.hash()));
-        assert!(self.peer_rx.try_recv().is_err(), "nobody is reported");
+        let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
+        let cache = handle.invalid_cache.read().await;
+        assert!(cache.refuted(block.hash()).is_some(), "invalid");
     }
 
     /// The chain and the ledger end at `tip`, before `block`. That is held against nobody, the
@@ -325,31 +319,31 @@ impl Harness {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_delivered_block_without_a_rule_halts_the_node() {
+async fn a_delivered_block_with_an_invalid_script_transaction_is_refused() {
     let (mut h, tip) = harness().await;
     let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
     let block = h.deliver(&cbor).await;
-    h.assert_halted_at(&block, tip).await;
+    h.assert_refused(&block, tip).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stored_block_without_a_rule_halts_the_gap_bridge() {
+async fn the_gap_bridge_refuses_an_invalid_script_transaction() {
     let (mut h, tip) = harness().await;
     let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
     let block = h.store(&cbor).await;
     let at = (block.slot().0, *block.hash());
     assert!(!h.node.handle_ledger_rollback(&point(at)).await);
-    h.assert_halted_at(&block, tip).await;
+    h.assert_refused(&block, tip).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stored_block_without_a_rule_halts_the_startup_replay() {
+async fn the_startup_replay_refuses_an_invalid_script_transaction() {
     let (mut h, tip) = harness().await;
     let cbor = h.next(tip.0 + 1, 2, tip.1, RUNS_V4).await;
     let block = h.store(&cbor).await;
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     h.node.replay_ledger_from_storage(shutdown_rx).await;
-    h.assert_halted_at(&block, tip).await;
+    h.assert_refused(&block, tip).await;
 }
 
 /// Whichever path meets the block first. A start is the replay of the stored blocks.
@@ -421,10 +415,10 @@ async fn switch_to_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Conten
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fork_without_a_rule_halts_the_switch_to_it() {
+async fn a_fork_with_an_invalid_script_transaction_is_refused() {
     let (mut h, tip) = harness().await;
     let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, RUNS_V4).await;
-    h.assert_halted_at(&second, first).await;
+    h.assert_refused(&second, first).await;
 }
 
 /// The part of the fork before the certificate is better than what the node had.

@@ -3,8 +3,7 @@
 //!
 //! Source: cardano-ledger 12.0.1 (the ledger of cardano-node 12.0.1), paths below
 //! `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra` unless they name another era; "Conway" is
-//! 11.2.4. A transaction that does what has no rule here is refused before, see
-//! `crate::eras::dijkstra_unjudged`.
+//! 11.2.4.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,7 +13,7 @@ use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{
-    PoolParams, Rational, ScriptRef, Transaction, TransactionBody, TxLevel,
+    PoolParams, Rational, ScriptRef, Transaction, TransactionBody,
 };
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
@@ -123,22 +122,6 @@ pub(super) fn is_in_legacy_mode(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> 
     let needed = super::phase1::script_hashes_needed(tx, utxo_set);
     let is_old = |hash| provided.get(hash).is_some_and(|language| *language <= 3);
     needed.iter().any(is_old)
-}
-
-/// Whether a level of `tx` that has redeemers needs a PlutusV4 script, and some level or an output
-/// provides it. Without a redeemer it would not run: that is a missing one.
-pub(crate) fn runs_a_v4_script(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
-    let has_redeemers = |level: TxLevel<'_>| !level.witness_set.redeemers.is_empty();
-    if tx.era < Era::Dijkstra || !tx.levels().any(has_redeemers) {
-        return false;
-    }
-    let provided = super::plutus_script_version_map(tx, utxo_set);
-    if !provided.values().any(|language| *language == 4) {
-        return false;
-    }
-    let mut needed = super::phase1::sub_txs_script_hashes_needed(tx, utxo_set);
-    needed.extend(super::phase1::script_hashes_needed(tx, utxo_set));
-    needed.iter().any(|hash| provided.get(hash) == Some(&4))
 }
 
 // ---------------------------------------------------------------------------

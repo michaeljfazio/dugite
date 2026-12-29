@@ -2197,14 +2197,9 @@ impl LedgerTxValidator {
         let mempool_refusal =
             dugite_tx_admission::mempool_only_refusal(&tx, &context, pv_major, &utxo_view);
         use dugite_tx_admission::MempoolRefusal;
-        if let Some(refusal @ (MempoolRefusal::AllInputsSpent | MempoolRefusal::Unjudged(_))) =
-            mempool_refusal
-        {
-            // LEDGER is not run after these, so this failure is the whole answer.
-            self.metrics.record_validation_error(match refusal {
-                MempoolRefusal::Unjudged(_) => "Unjudged",
-                _ => "AllInputsSpent",
-            });
+        if let Some(refusal @ MempoolRefusal::AllInputsSpent) = mempool_refusal {
+            // LEDGER is not run after this one, so this failure is the whole answer.
+            self.metrics.record_validation_error("AllInputsSpent");
             return Err(dugite_network::AdmissionBlock::Rejected(refusal.into()));
         }
         // A script that decodes to very much is decoded by one thread at a time, process-wide
