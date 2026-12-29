@@ -32,12 +32,11 @@ use std::rc::Rc;
 /// emit text`, see `PlutusCore.Default.Builtins`).
 ///
 /// `variant` is the script's [`SemanticsVariant`], which selects between
-/// alternative result-level denotations for the small set of builtins whose
-/// observable result changed across protocol versions. Today the only such
-/// builtin is `consByteString` (lenient `fromIntegral` for V1/V2 vs strict
-/// `Word8` for V3); every other denotation is variant-insensitive at the
-/// result level (their per-variant difference, if any, is cost-only and is
-/// handled in [`crate::cost_apply`]).
+/// alternative result-level denotations for the builtins whose observable
+/// result changed across protocol versions (those that ask `variant` below).
+/// The bounds on arguments in general are those of
+/// [`crate::builtin::unlift_bounds`], differences in cost those of
+/// [`crate::cost_apply`].
 pub fn denote(
     id: BuiltinId,
     args: Vec<Value>,
@@ -1216,16 +1215,20 @@ pub fn denote(
         }
 
         // ── BLS12-381 (V3; CIP-0381) ──────────────────────────────────
+        Bls12_381_G1_ScalarMul | Bls12_381_G2_ScalarMul => {
+            if variant.ensurable_byte_string() {
+                crate::builtin::bls::check_scalar_mul_bound(id, &args)?;
+            }
+            crate::builtin::bls::denote_bls(id, args)
+        }
         Bls12_381_G1_Add
         | Bls12_381_G1_Neg
-        | Bls12_381_G1_ScalarMul
         | Bls12_381_G1_Equal
         | Bls12_381_G1_HashToGroup
         | Bls12_381_G1_Compress
         | Bls12_381_G1_Uncompress
         | Bls12_381_G2_Add
         | Bls12_381_G2_Neg
-        | Bls12_381_G2_ScalarMul
         | Bls12_381_G2_Equal
         | Bls12_381_G2_HashToGroup
         | Bls12_381_G2_Compress
