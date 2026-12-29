@@ -4903,7 +4903,7 @@ impl Node {
                             slot = next_slot.0,
                             "ImmutableDB catch-up: apply failed: {e}"
                         );
-                        self.halt_at_an_unjudged_block(&e);
+                        self.halt_for_an_upgrade(&e);
                         break;
                     }
                 }
@@ -10290,12 +10290,14 @@ impl Node {
                                         return false;
                                     }
                                     Err(e) => {
-                                        warn!(
-                                            slot = fork_slot.0,
-                                            block = fork_block_no.0,
-                                            "Fork replay: ledger apply failed: {e} — \
-                                                         abandoning fork (block marked invalid)"
-                                        );
+                                        if !refused::endorser_block_is_missing(&e, &fork_block) {
+                                            warn!(
+                                                slot = fork_slot.0,
+                                                block = fork_block_no.0,
+                                                "Fork replay: ledger apply failed: {e} — \
+                                                 abandoning fork (block marked invalid)"
+                                            );
+                                        }
                                         // Undo the partial apply first: the rollback
                                         // below is a no-op when this is the first
                                         // fork block (the ledger is already at the
@@ -11550,16 +11552,18 @@ impl Node {
                     // block, so this is either a peer serving an invalid block
                     // or a dugite validation bug — the operator must be able to
                     // tell from the error which one.
-                    error!(
-                        ?origin,
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        prev = %block.prev_hash().to_hex(),
-                        txs = block.transactions.len(),
-                        "Fetched block failed ledger apply: {e} — block marked \
-                         invalid, chain kept at its parent"
-                    );
+                    if !refused::endorser_block_is_missing(&e, block) {
+                        error!(
+                            ?origin,
+                            slot = block_slot.0,
+                            block = block_number.0,
+                            hash = %block_hash.to_hex(),
+                            prev = %block.prev_hash().to_hex(),
+                            txs = block.transactions.len(),
+                            "Fetched block failed ledger apply: {e} — block marked \
+                             invalid, chain kept at its parent"
+                        );
+                    }
                     self.reject_invalid_peer_block(
                         (block_slot, block_hash),
                         "ledger apply failed",

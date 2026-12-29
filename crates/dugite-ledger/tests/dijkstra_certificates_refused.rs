@@ -182,7 +182,11 @@ fn a_valid_certificate_without_its_endorser_block_is_no_verdict() {
     for mode in MODES {
         let error = refusal_by(ledger_with_an_announcement(GAP), &block, mode);
         assert!(
-            matches!(error, LedgerError::UnsupportedCertificate { slot } if slot == block.slot().0),
+            matches!(
+                error,
+                LedgerError::EndorserBlockMissing { slot, endorser_block }
+                    if slot == block.slot().0 && endorser_block == Hash32::from_bytes([0xeb; 32])
+            ),
             "{error:?}"
         );
     }
@@ -277,7 +281,7 @@ fn the_quorum_and_the_committee_are_those_of_the_epoch() {
     let own = half.epochs.protocol_params.dijkstra.as_mut().unwrap();
     own.leios_quorum_stake_threshold = quorum(1, 2);
     let error = refusal_by(half.clone(), &two, mode);
-    assert!(matches!(error, LedgerError::UnsupportedCertificate { .. }));
+    assert!(matches!(error, LedgerError::EndorserBlockMissing { .. }));
 
     // Every seat signed, and a pool without one has a quarter of the stake.
     let mut three_seats = ledger_with_an_announcement(GAP);

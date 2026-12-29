@@ -50,12 +50,49 @@ pub struct HeaderStart {
 /// ones. This is no proof that the bytes are the ones that were written:
 /// the caller has to have that, from a CRC32 for example.
 pub fn unsupported_block(block: &[u8]) -> Option<UnsupportedBlock> {
+    block_after_era(block, newest_era_tag())
+}
+
+/// [`NEWEST_ERA_TAG`]. A test can raise it for its own thread (`for_tests`).
+pub fn newest_era_tag() -> u64 {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(tag) = for_tests::RAISED_TO.get() {
+        return tag;
+    }
+    NEWEST_ERA_TAG
+}
+
+/// Databases with Dijkstra blocks, in tests, while [`HIGHEST_PROTOCOL_VERSION`] is below 12.
+#[cfg(feature = "test-fixtures")]
+pub mod for_tests {
+    thread_local! {
+        pub(super) static RAISED_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Until this is dropped, stored Dijkstra blocks are supported on this thread.
+    #[must_use]
+    pub struct DijkstraIsSupported(());
+
+    pub fn support_dijkstra() -> DijkstraIsSupported {
+        RAISED_TO.set(Some(8));
+        DijkstraIsSupported(())
+    }
+
+    impl Drop for DijkstraIsSupported {
+        fn drop(&mut self) {
+            RAISED_TO.set(None);
+        }
+    }
+}
+
+/// [`unsupported_block`] with `newest` for the newest supported era.
+pub fn block_after_era(block: &[u8], newest: u64) -> Option<UnsupportedBlock> {
     let mut d = minicbor::Decoder::new(block);
     if d.array().ok()? != Some(2) {
         return None;
     }
     let era_tag = d.u64().ok()?;
-    if era_tag <= NEWEST_ERA_TAG || skip_cbor_value(block).ok() != Some(block.len()) {
+    if era_tag <= newest || skip_cbor_value(block).ok() != Some(block.len()) {
         return None;
     }
     let header = (era_tag <= NEWEST_KNOWN_HEADER)

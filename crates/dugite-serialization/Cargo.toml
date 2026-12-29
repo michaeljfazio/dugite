@@ -26,6 +26,9 @@ blst = "0.3"
 # and it is a default workspace member, so a workspace-wide build turns it on through feature
 # unification.  Nothing in the node calls the entry points.
 conformance-rules = []
+# Lets a test open a database with blocks of an era that the released node refuses
+# (`supported::for_tests`). Only dev-dependencies enable it.
+test-fixtures = []
 
 [dev-dependencies]
 proptest = { workspace = true }
