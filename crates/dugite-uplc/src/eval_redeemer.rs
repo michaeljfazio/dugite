@@ -1811,7 +1811,8 @@ mod tests {
     #[test]
     fn work_that_must_not_wait_is_void_when_a_decode_in_it_needed_the_taken_permit() {
         use crate::big_decode::{
-            holds, try_reserve, wait_until_free, without_waiting, Busy, BIG_DECODE_NODES,
+            holds, result_is_void, try_reserve, wait_until_free, without_waiting, Busy,
+            BIG_DECODE_NODES,
         };
         let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
         let small = list_of_bools_script(100);
@@ -1839,6 +1840,13 @@ mod tests {
             check(&small)
         };
         assert_eq!(without_waiting(mixed), Err(Busy));
+        // Told inside, for what logs a verdict, and over outside.
+        let _ = without_waiting(|| {
+            assert!(!result_is_void());
+            check(&large);
+            assert!(result_is_void());
+        });
+        assert!(!result_is_void());
         assert_eq!(without_waiting(|| check(&small)), Ok(true));
         // Void inside is void outside, and only there.
         let nested = || {

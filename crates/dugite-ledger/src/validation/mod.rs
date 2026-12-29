@@ -5762,7 +5762,9 @@ fn validate_transaction_with_pools_impl(
         debug!(tx_hash = %tx.hash.to_hex(), "Validation: transaction valid");
         Ok(())
     } else {
-        if pooled {
+        if dugite_uplc::big_decode::result_is_void() {
+            debug!(tx_hash = %tx.hash.to_hex(), "Validation: to be repeated, a large script is being decoded");
+        } else if pooled {
             debug!(tx_hash = %tx.hash.to_hex(), ?errors, "Validation: pooled transaction refused");
         } else {
             warn!(

@@ -170,6 +170,12 @@ fn take_if_free() -> bool {
     free
 }
 
+/// Whether the [`without_waiting`] that this thread is in has gone without the permit already,
+/// so that its result, whatever it is, will be dropped: nothing to tell anybody about.
+pub fn result_is_void() -> bool {
+    MISSED.with(Cell::get) == Some(true)
+}
+
 /// Another thread had the permit when a decode needed it, see [`without_waiting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Busy;
