@@ -1304,7 +1304,7 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
 fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
     super::work::step();
     // Before the node is built: a decode that has grown large waits here for its turn.
-    crate::big_decode::node();
+    crate::big_decode::node()?;
     match tag {
         TypeTag::Integer => {
             // Haskell `Flat Integer` is zig-zag of a Natural with

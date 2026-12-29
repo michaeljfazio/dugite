@@ -1575,23 +1575,6 @@ pub(crate) mod trace {
     }
 }
 
-/// Whether validating `tx` can decode a Plutus script: it has redeemers, a Plutus script among
-/// its witnesses, or an output with a reference script (the collateral return included). Errs
-/// on the side of yes: a native reference script counts too.
-fn may_decode_a_plutus_script(tx: &dugite_primitives::transaction::Transaction) -> bool {
-    let w = &tx.witness_set;
-    !w.redeemers.is_empty()
-        || !w.plutus_v1_scripts.is_empty()
-        || !w.plutus_v2_scripts.is_empty()
-        || !w.plutus_v3_scripts.is_empty()
-        || tx
-            .body
-            .outputs
-            .iter()
-            .chain(tx.body.collateral_return.iter())
-            .any(|output| output.script_ref.is_some())
-}
-
 /// The UTxO values a tx's keys name, read before the validation is timed: the node's
 /// counterpart of the `tbs` that `doAddTx` reads with `roforkerReadTables` ahead of
 /// `before <- getMonotonicTime` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
@@ -1852,7 +1835,7 @@ impl LedgerTxValidator {
         // A pass that finds the large-decode permit taken has given the ledger back and says
         // so; the permit is waited for here, with no guard held, and the validation starts
         // again: the era and the ledger are read anew, the tx is decoded anew. A loop, so
-        // nothing adds up over the rounds. (See where the permit is reserved.)
+        // nothing adds up over the rounds. (See where the rules are run.)
         loop {
             match self.validate_in_era(era_id, tx_bytes, for_mempool, started, None) {
                 Err(dugite_network::AdmissionBlock::Busy(wait)) => {
@@ -2016,55 +1999,6 @@ impl LedgerTxValidator {
                 Some(era_of_this_ledger),
             );
         }
-        // A script that decodes to very much is decoded by one thread at a time, process-wide
-        // (`dugite_uplc::big_decode`), and a thread that came second waits for the first. This
-        // thread must not wait for that while it holds the ledger's read guard: the next block
-        // would wait behind it. So the permit is reserved here, without waiting, for the whole
-        // judgement, and its decodes then never wait. If another thread has it (a phase-2
-        // worker of block application or of the deferred run, another validation), the guard is
-        // given back and this pass ends with `AdmissionBlock::Busy`; the caller waits for the
-        // permit outside the guard, and outside the pool's state when it is an admission
-        // (`dugite_network::admit_when_room`), and starts the validation again, with the era
-        // and the ledger read anew.
-        //
-        // The order is the guard, then the permit, never the other way: a thread that held the
-        // permit while it waited for the guard would wait for block application, which waits
-        // for its workers, which wait for the permit.
-        //
-        // The start again has no bound of its own and needs none: each round waits for another
-        // thread to finish with a large program, and the try succeeds as soon as none holds one
-        // at that moment. A node that applies blocks full of such scripts one after another
-        // makes a submitter wait as a busy ledger does. Nothing is timed yet (the timed span
-        // begins after the phase-1 measure, below), so the wait is not charged to this tx.
-        // (No time limit of the servers on a submission being judged was found by a search of
-        // their code; the limits of a cardano-node peer on our side were not read again.)
-        //
-        // While the permit is reserved, a worker elsewhere that reaches the threshold waits for
-        // this one judgement to end, no longer.
-        //
-        // Only a tx that can make this validation decode a Plutus script reserves: one with
-        // redeemers (its scripts run), with a Plutus script among its witnesses or with a
-        // reference script in an output (both are checked for well-formedness by decoding
-        // them). Any other tx decodes none and takes no part in this.
-        //
-        // All of this tx's decodes are on this thread, so none of them can wait for the permit
-        // this thread has. And while it has the permit this thread hands no work to a thread
-        // pool: the one place in the validation that does, the check of the witnesses'
-        // signatures, runs on the calling thread then (a pool whose workers all wait for the
-        // permit would never serve it).
-        let _large_decodes = if may_decode_a_plutus_script(&tx) {
-            let Some(reserved) = dugite_uplc::big_decode::try_reserve() else {
-                drop(ledger);
-                #[cfg(test)]
-                trace::note("large_decode_awaited");
-                return Err(dugite_network::AdmissionBlock::Busy(
-                    Self::wait_for_the_large_decode_permit,
-                ));
-            };
-            Some(reserved)
-        } else {
-            None
-        };
         let tx_size = tx_bytes.len() as u64;
         let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
 
@@ -2239,15 +2173,52 @@ impl LedgerTxValidator {
             self.metrics.record_validation_error("AllInputsSpent");
             return Err(dugite_network::AdmissionBlock::Rejected(refusal.into()));
         }
-        let verdict = dugite_ledger::validation::validate_transaction_with_context(
-            &tx,
-            &utxo_view,
-            &ledger.epochs.protocol_params,
-            mempool_slot.0,
-            tx_size,
-            Some(&per_tx_slot_config),
-            context,
-        );
+        // A script that decodes to very much is decoded by one thread at a time, process-wide
+        // (`dugite_uplc::big_decode`), and a thread that came second waits for the first. This
+        // thread must not wait for that while it holds the ledger's read guard: the next block
+        // would wait behind it. So a decode in here that finds the permit taken (by a phase-2
+        // worker of block application or of the deferred run, or by another validation) voids
+        // the judgement. The guard is given back and this pass ends with
+        // `AdmissionBlock::Busy`; the caller waits for the permit outside the guard, and
+        // outside the pool's state when it is an admission (`dugite_network::admit_when_room`),
+        // and starts the validation again, with the era and the ledger read anew.
+        //
+        // Every lock this validation needs is taken before, and the pooled txs were judged for
+        // the context above without decoding a script. So whoever has the permit waits for
+        // nobody, and a thread that has to wait for it with a lock held, block application
+        // among them, waits for one judgement at most.
+        //
+        // The start again has no bound of its own and needs none: each round waits for another
+        // thread to finish with a large program, and the next succeeds as soon as none holds one
+        // when it gets here. A node that applies blocks full of such scripts one after another
+        // makes a submitter wait as a busy ledger does. The wait is not charged to this tx: the
+        // timed span is that of the last pass alone.
+        // (No time limit of the servers on a submission being judged was found by a search of
+        // their code; the limits of a cardano-node peer on our side were not read again.)
+        //
+        // All of this tx's decodes are on this thread. And while it has the permit it hands no
+        // work to a thread pool: the one place in the validation that does, the check of the
+        // witnesses' signatures, runs on the calling thread then (a pool whose workers all wait
+        // for the permit would never serve it).
+        let Ok(verdict) = dugite_uplc::big_decode::without_waiting(|| {
+            dugite_ledger::validation::validate_transaction_with_context(
+                &tx,
+                &utxo_view,
+                &ledger.epochs.protocol_params,
+                mempool_slot.0,
+                tx_size,
+                Some(&per_tx_slot_config),
+                context,
+            )
+        }) else {
+            #[cfg(test)]
+            trace::note("large_decode_awaited");
+            // Nothing was judged, so nothing was timed.
+            (started.start, started.tx_id) = (None, None);
+            return Err(dugite_network::AdmissionBlock::Busy(
+                Self::wait_for_the_large_decode_permit,
+            ));
+        };
         #[cfg(test)]
         trace::note("ledger_rules_run");
         if started.start.is_some() {

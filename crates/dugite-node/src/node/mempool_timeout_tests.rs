@@ -22,7 +22,7 @@ use dugite_network::{Direction, ProtocolError, TxAdmission, TxSubmissionServer, 
 use tokio_util::bytes::Bytes;
 
 use super::mempool_capacity_tests::{
-    fixture, ledger_with_funds, params, tx_bytes, Fixture, Shape, CONWAY,
+    fixture, ledger_with_funds, params, tx_bytes, tx_bytes_with_script, Fixture, Shape, CONWAY,
 };
 
 const TAG_ACCEPT_TX: u64 = 1;
@@ -762,7 +762,7 @@ async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_d
     let events: super::serve::trace::Sink = Arc::default();
     let job = {
         // A tx with a script: only such a tx takes part.
-        let script_tx = tx_bytes(
+        let script_tx = tx_bytes_with_script(
             0,
             Shape {
                 fee: 3_000_000,
@@ -774,6 +774,7 @@ async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_d
                 datum_len: 0,
             },
             &p,
+            super::large_decode_tests::large_script(),
         );
         let (f, t, sink) = (f.clone(), script_tx, events.clone());
         tokio::spawn(async move {
@@ -826,24 +827,14 @@ async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_d
         "the wait is before the timed span"
     );
     let events = events.lock().unwrap();
-    assert_eq!(
-        events[..3],
-        [
-            "era_history_read",
-            "ledger_acquired",
-            "large_decode_awaited"
-        ],
-        "{events:?}"
-    );
     let count = |event| events.iter().filter(|e| **e == event).count();
     assert_eq!(count("ledger_rules_run"), 1, "judged once: {events:?}");
-    // The clock here never moves, so the order is the assertion, as in the test above: the
-    // first read of the clock comes after the wait.
-    let at = |event| events.iter().position(|e| *e == event);
-    assert!(
-        at("large_decode_awaited") < at("clock_read"),
-        "the wait is before the timed span: {events:?}"
-    );
+    // The clock here never moves, so the order is the assertion, as in the test above: the timed
+    // span is that of the pass after the wait.
+    let last = |event| events.iter().rposition(|e| *e == event);
+    let waited = last("large_decode_awaited").expect("it waited");
+    let read = events[waited..].iter().filter(|e| **e == "clock_read");
+    assert_eq!(read.count(), 2, "both ends of the span: {events:?}");
 }
 
 /// A ledger sync never waits for the large-decode permit behind a submitter: a submitter that
@@ -871,7 +862,7 @@ async fn a_sync_begins_while_a_submitter_waits_for_the_large_decode_permit() {
         .recv_timeout(Duration::from_secs(60))
         .expect("the permit is taken");
 
-    let script_tx = tx_bytes(
+    let script_tx = tx_bytes_with_script(
         0,
         Shape {
             fee: 3_000_000,
@@ -883,6 +874,7 @@ async fn a_sync_begins_while_a_submitter_waits_for_the_large_decode_permit() {
             datum_len: 0,
         },
         &p,
+        super::large_decode_tests::large_script(),
     );
     let id = id_of(&script_tx);
     let events: super::serve::trace::Sink = Arc::default();

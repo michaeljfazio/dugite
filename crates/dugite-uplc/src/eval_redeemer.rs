@@ -1806,6 +1806,65 @@ mod tests {
         );
     }
 
+    /// Work that must not wait: with the permit taken by another thread it is void, whatever it
+    /// made of the decode that failed; with the permit free it keeps it to its end.
+    #[test]
+    fn work_that_must_not_wait_is_void_when_a_decode_in_it_needed_the_taken_permit() {
+        use crate::big_decode::{
+            holds, try_reserve, wait_until_free, without_waiting, Busy, BIG_DECODE_NODES,
+        };
+        let large = list_of_bools_script(usize::try_from(BIG_DECODE_NODES).unwrap());
+        let small = list_of_bools_script(100);
+        let check = |script: &[u8]| {
+            validate_script_well_formed(script, ScriptLanguage::PlutusV2, 10).is_ok()
+        };
+
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _permit = loop {
+                if let Some(permit) = try_reserve() {
+                    break permit;
+                }
+                wait_until_free();
+            };
+            taken.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_taken.recv().unwrap();
+        assert_eq!(without_waiting(|| check(&large)), Err(Busy));
+        // Its last decode went well, and it says nothing of the first.
+        let mixed = || {
+            check(&large);
+            check(&small)
+        };
+        assert_eq!(without_waiting(mixed), Err(Busy));
+        assert_eq!(without_waiting(|| check(&small)), Ok(true));
+        // Void inside is void outside, and only there.
+        let nested = || {
+            assert_eq!(without_waiting(|| check(&large)), Err(Busy));
+            assert_eq!(without_waiting(|| check(&small)), Ok(true));
+        };
+        assert_eq!(without_waiting(nested), Err(Busy));
+        assert_eq!(without_waiting(|| check(&small)), Ok(true));
+        drop(release);
+        other.join().unwrap();
+
+        // Other tests of this process take it for a moment each.
+        let work = || {
+            assert!(!holds());
+            let ok = check(&large);
+            assert!(!ok || holds(), "for the rest of the work");
+            ok
+        };
+        while without_waiting(work) != Ok(true) {
+            wait_until_free();
+        }
+        assert!(!holds());
+        // Afterwards the thread waits again as any other.
+        assert!(check(&large));
+    }
+
     /// The entry points that own a decoded program give the permit back when they are done
     /// with it: the phase-1 check on return, a prepared script when it has run or is dropped.
     #[test]
