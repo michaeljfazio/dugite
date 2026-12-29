@@ -24,6 +24,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::phase_two::PhaseTwoError;
 use crate::script_context::ScriptPurpose;
@@ -36,42 +37,15 @@ use dugite_primitives::transaction::{
 
 /// Plutus language version a script targets.
 ///
-/// ## PlutusV4 (Dijkstra) — oracle-verified as of 2026-08-05
-///
-/// `IntersectMBO/cardano-ledger` @ `4849c13d6f70e5ab46add9af6e0ec5c537b61f69`,
-/// `libs/cardano-ledger-core/src/Cardano/Ledger/Plutus/Language.hs`:
-///
-/// ```haskell
-/// data Language = PlutusV1 | PlutusV2 | PlutusV3 | PlutusV4
-/// ```
-///
-/// and `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxInfo.hs` /
-/// `libs/cardano-ledger-core/.../Language.hs`'s `PlutusV4` instance wires
-/// evaluation straight through `PV3.evaluateScriptRestricting` /
-/// `PV3.mkEvaluationContext` — i.e. **as wired upstream today, PlutusV4 IS
-/// PlutusV3 semantics under a distinct language tag, byte-for-byte**. The
-/// `IntersectMBO/plutus` repo's own `PlutusLedgerLanguage` sum type
-/// (`plutus-ledger-api/.../Versions.hs`) has NO `PlutusV4` constructor at
-/// all (tracked by the still-open `plutus#7342`), so there is no V4-specific
-/// builtin set, `BuiltinSemanticsVariant`, or cost-model `ParamName` list to
-/// diverge from V3's. dugite therefore threads `PlutusV4` through every
-/// V3-shaped code path unchanged (same `ScriptContext`/`TxInfo` builder,
-/// same builtin availability table, same `SemanticsVariant`, same cost-model
-/// parameter interpretation) and only varies the bookkeeping that IS
-/// version-specific on both sides today: the cost-model array is read from
-/// `CostModels.plutus_v4` (wire slot 3) instead of `.plutus_v3`, the script
-/// hash uses prefix `0x04` instead of `0x03`, and the ledger-language
-/// availability gate is PV12 (Dijkstra) instead of PV9 (Conway).
-///
-/// Full research trail:
-/// `.claude/agent-memory/cardano-haskell-oracle/plutus-v4-dijkstra-witness-set-and-scriptcontext-status.md`.
+/// PlutusV4 exists from protocol version 12 on. Its builtins, their semantics and their cost
+/// parameters are those of PlutusV3 at that version (plutus 1.73), but its script context is a
+/// different one: see [`crate::populate_v4`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptLanguage {
     PlutusV1,
     PlutusV2,
     PlutusV3,
-    /// Dijkstra (PV12+) only. See the enum-level doc comment — evaluates
-    /// identically to [`ScriptLanguage::PlutusV3`] upstream today.
+    /// From protocol version 12 (Dijkstra) on.
     PlutusV4,
 }
 
@@ -124,27 +98,64 @@ pub fn resolve_redeemers<'a>(
     resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)],
     major_pv: u32,
 ) -> Result<Vec<ResolvedRedeemer<'a>>, PhaseTwoError> {
-    let redeemers = &tx.witness_set.redeemers;
-    if redeemers.is_empty() {
+    if tx.witness_set.redeemers.is_empty() {
         return Ok(Vec::new());
     }
-    let found = Lookup::new(tx, resolved);
+    resolve_level(tx, Rc::new(Provided::new(tx, resolved)), major_pv)
+}
+
+/// The redeemers of `level`, which is a transaction or one level of it, with the scripts and
+/// outputs that the whole transaction provides.
+pub(crate) fn resolve_level<'a>(
+    level: &'a Transaction,
+    provided: Rc<Provided<'a>>,
+    major_pv: u32,
+) -> Result<Vec<ResolvedRedeemer<'a>>, PhaseTwoError> {
+    let found = Lookup::of_level(level, provided);
+    let redeemers = level.witness_set.redeemers.iter();
     redeemers
-        .iter()
         .map(|r| resolve_redeemer(&found, r, major_pv))
         .collect()
 }
 
-/// What redeemers are resolved against, by key. Built once per transaction:
-/// the scripts and datums, which it hashes, can be large and the redeemers
-/// many.
+/// The scripts and outputs that every level of a transaction is resolved against, by key. Made
+/// once per transaction: the scripts, which it hashes, can be large.
+pub(crate) struct Provided<'a> {
+    outputs: HashMap<([u8; 32], u32), &'a PrimTxOut>,
+    /// `None` is a native script.
+    scripts: HashMap<[u8; 28], Option<(&'a [u8], ScriptLanguage)>>,
+}
+
+impl<'a> Provided<'a> {
+    pub(crate) fn new(tx: &'a Transaction, resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)]) -> Self {
+        let mut outputs = HashMap::with_capacity(resolved.len());
+        for (input, out, _) in resolved {
+            outputs
+                .entry((input.transaction_id.0, input.index))
+                .or_insert(out);
+        }
+        Provided {
+            outputs,
+            scripts: find_script_bytes(tx, resolved),
+        }
+    }
+
+    /// The output that `input` refers to.
+    pub(crate) fn output(&self, input: &PrimTxIn) -> Result<&'a PrimTxOut, PhaseTwoError> {
+        let found = self.outputs.get(&(input.transaction_id.0, input.index));
+        found.copied().ok_or_else(|| {
+            PhaseTwoError::UtxoDecode(format!("input {input} is not among the resolved ones"))
+        })
+    }
+}
+
+/// What the redeemers of one level are resolved against, by key. Built once per level: the
+/// datums, which it hashes, can be large and the redeemers many.
 struct Lookup<'a> {
     tx: &'a Transaction,
     /// The spent inputs in the order of the ledger's set.
     inputs: Vec<PrimTxIn>,
-    outputs: HashMap<([u8; 32], u32), &'a PrimTxOut>,
-    /// `None` is a native script.
-    scripts: HashMap<[u8; 28], Option<(&'a [u8], ScriptLanguage)>>,
+    provided: Rc<Provided<'a>>,
     /// The witness datums; made when the first datum hash is looked up.
     datums: OnceCell<HashMap<[u8; 32], &'a PrimPlutusData>>,
 }
@@ -193,6 +204,7 @@ fn resolve_spend<'a>(
         ))
     })?;
     let resolved_out = *found
+        .provided
         .outputs
         .get(&(input.transaction_id.0, input.index))
         .ok_or_else(|| {
@@ -207,10 +219,8 @@ fn resolve_spend<'a>(
         ))
     })?;
     let (script_bytes, language) = found.script(&script_hash)?;
-    // Datum lookup for V1/V2 only. V3/V4 inline the datum into
-    // `ScriptInfo::Spending` instead (resolved later by
-    // `crate::eval_redeemer::spending_datum` — V4 shares the V3 ScriptContext builder,
-    // see `ScriptLanguage`'s doc comment).
+    // Datum lookup for V1/V2 only. In V3 and V4 it is part of the `ScriptInfo`, which is made
+    // from the `TxInfo`.
     let datum = match language {
         ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
             Some(resolve_spend_datum(found, resolved_out, &script_hash)?)
@@ -302,8 +312,7 @@ fn resolve_cert<'a>(
         ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
             crate::populate_gov::certificate_to_plutus_v1v2(cert)?
         }
-        // V4 shares V3's Conway `TxCert` shape (see `ScriptLanguage`'s doc
-        // comment — V4 is V3 semantics under a distinct language tag).
+        // V4 has a shape of its own, which `crate::populate_v4` makes from the certificate.
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
             crate::populate_gov::certificate_to_plutus(cert, major_pv)?
         }
@@ -476,8 +485,8 @@ fn resolve_propose<'a>(
 /// Only script-credential guards are valid targets for a Guarding
 /// redeemer; key-hash guards are satisfied by vkey signatures and never
 /// invoke a script. Per
-/// `Cardano.Ledger.Dijkstra.Scripts.DijkstraGuarding` (`Sum 6`) and the
-/// V3/V4 script-context emission in `populate_v3`. Issue #475 Phase 3.5.
+/// `Cardano.Ledger.Dijkstra.Scripts.DijkstraGuarding` (`Sum 6`). Only PlutusV4 gets that far: the
+/// context of an older script refuses a transaction whose guards have a script.
 fn resolve_guarding<'a>(
     found: &Lookup<'a>,
     r: &'a Redeemer,
@@ -665,24 +674,22 @@ fn find_script_bytes<'a>(
 }
 
 impl<'a> Lookup<'a> {
+    #[cfg(test)]
     fn new(tx: &'a Transaction, resolved: &'a [(PrimTxIn, PrimTxOut, Vec<u8>)]) -> Self {
-        let mut outputs = HashMap::with_capacity(resolved.len());
-        for (input, out, _) in resolved {
-            outputs
-                .entry((input.transaction_id.0, input.index))
-                .or_insert(out);
-        }
+        Self::of_level(tx, Rc::new(Provided::new(tx, resolved)))
+    }
+
+    fn of_level(level: &'a Transaction, provided: Rc<Provided<'a>>) -> Self {
         Lookup {
-            tx,
-            inputs: sort_inputs(&tx.body.inputs),
-            outputs,
-            scripts: find_script_bytes(tx, resolved),
+            tx: level,
+            inputs: sort_inputs(&level.body.inputs),
+            provided,
             datums: OnceCell::new(),
         }
     }
 
     fn script(&self, hash: &[u8; 28]) -> Result<(&'a [u8], ScriptLanguage), PhaseTwoError> {
-        match self.scripts.get(hash) {
+        match self.provided.scripts.get(hash) {
             Some(Some(found)) => Ok(*found),
             Some(None) => Err(PhaseTwoError::Internal(format!(
                 "script {h} resolves to a native script — phase-2 only evaluates Plutus",

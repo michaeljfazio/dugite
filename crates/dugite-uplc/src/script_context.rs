@@ -787,10 +787,8 @@ impl ScriptInfo {
             ScriptInfo::Certifying(i, c) => data_constr(3, vec![data_i((*i).into()), c.0.clone()]),
             ScriptInfo::Voting(v) => data_constr(4, vec![v.to_data()]),
             ScriptInfo::Proposing(i, p) => data_constr(5, vec![data_i((*i).into()), p.0.clone()]),
-            // Dijkstra `DijkstraGuarding(ScriptHash)` — Sum 6. The
-            // populator emits this for any Plutus V3 / V4 script invoked
-            // through a credential-based guard at TxBody key 14.
-            // Issue #475 Phase 3.5.
+            // `DijkstraGuarding`, `Sum 6`. No script sees it: up to V3 the context refuses a
+            // transaction with one, and V4 has its own (`crate::populate_v4`).
             ScriptInfo::Guarding(h) => data_constr(6, vec![data_bs28(h)]),
         }
     }

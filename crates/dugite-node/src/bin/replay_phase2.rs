@@ -60,6 +60,12 @@ fn main() {
             ),
         };
 
+        // PlutusV4 begins at version 12.
+        let pv = match lang {
+            dugite_uplc::redeemer_resolve::ScriptLanguage::PlutusV4 => 12,
+            _ => 11,
+        };
+
         // Optional 3rd arg: a dump JSON whose on-chain cost model for the
         // selected language is used (so CPU costs match the live node). Without
         // it, default costs.
@@ -90,23 +96,21 @@ fn main() {
                         .expect("dump has no PlutusV3 cost model");
                     dugite_uplc::cost_apply::apply_v3(p, 11).unwrap()
                 }
-                // `cost_apply` has no `apply_v4` yet, so an on-chain V4 cost
-                // model cannot be applied. Say so rather than silently
-                // substituting V3's application and reporting numbers that are
-                // not what the node would charge — the whole purpose of this mode
-                // is to settle a cost divergence.
-                dugite_uplc::redeemer_resolve::ScriptLanguage::PlutusV4 => panic!(
-                    "PlutusV4 on-chain cost application is not implemented \
-                     (dugite_uplc::cost_apply has no apply_v4); re-run without the \
-                     dump argument to evaluate V4 under default costs"
-                ),
+                // The parameters of PlutusV4 are those of PlutusV3, in the same order.
+                dugite_uplc::redeemer_resolve::ScriptLanguage::PlutusV4 => {
+                    let p = cm
+                        .plutus_v4
+                        .as_deref()
+                        .expect("dump has no PlutusV4 cost model");
+                    dugite_uplc::cost_apply::apply_v3(p, pv).unwrap()
+                }
             };
             dugite_uplc::machine::cost::BudgetTracker::with_applied(huge, applied)
         } else {
             dugite_uplc::machine::cost::BudgetTracker::new(huge)
         };
-        let variant = dugite_uplc::builtin::semantics::SemanticsVariant::for_script(lang, 11);
-        let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(11, &prog.version);
+        let variant = dugite_uplc::builtin::semantics::SemanticsVariant::for_script(lang, pv);
+        let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(pv, &prog.version);
         let res = dugite_uplc::machine::step::evaluate_with_budget(
             prog.term,
             &mut tracker,

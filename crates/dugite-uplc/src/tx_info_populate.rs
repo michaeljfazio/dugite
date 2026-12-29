@@ -18,7 +18,7 @@
 //! consume these helpers land in UPLC-9 part 3b.
 
 use crate::data::Data;
-use crate::phase_two::{PhaseTwoError, SlotConfig};
+use crate::phase_two::{ContextError, PhaseTwoError, SlotConfig};
 use crate::script_context::{
     Address as PlAddress, AssetEntry, Credential as PlCredential, OutputDatum as PlOutputDatum,
     PlutusValue, PosixTimeRange, PubKeyHash, ScriptHash, StakingCredential, TxId, TxInInfo, TxOut,
@@ -401,13 +401,6 @@ pub fn script_ref_hash(s: &PrimScriptRef) -> ScriptHash {
         PrimScriptRef::PlutusV1(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V1, bytes).0,
         PrimScriptRef::PlutusV2(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V2, bytes).0,
         PrimScriptRef::PlutusV3(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V3, bytes).0,
-        // PlutusV4 (Dijkstra, language tag 4, hash prefix `\x04`).
-        //
-        // Initial Dijkstra rollout: same wire shape and hash discipline as V3
-        // (prefix-tagged blake2b-224 over the flat program bytes), only the
-        // language tag differs. Full TxInfo translation for V4 ships as a
-        // follow-on under issue #475 Phase 5 (decoder now emits V4 from the
-        // Conway script_ref reader; runtime evaluation still gated).
         PrimScriptRef::PlutusV4(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V4, bytes).0,
     }
 }
@@ -522,6 +515,24 @@ pub fn sort_inputs(inputs: &[PrimTxIn]) -> Vec<PrimTxIn> {
     // preprod txs: "spent output's address is not script-locked").
     sorted.dedup();
     sorted
+}
+
+/// `checkReferenceInputsNotDisjointFromInputs` (cardano-ledger 12.0.1 `Conway/TxInfo.hs`): a step of
+/// the translation for PlutusV3, from protocol version 11, and for PlutusV4. Both are sorted.
+pub(crate) fn check_reference_inputs_are_disjoint(
+    inputs: &[PrimTxIn],
+    reference_inputs: &[PrimTxIn],
+) -> Result<(), PhaseTwoError> {
+    let both = reference_inputs
+        .iter()
+        .filter(|input| inputs.binary_search(input).is_ok());
+    let both: Vec<String> = both.map(ToString::to_string).collect();
+    if both.is_empty() {
+        return Ok(());
+    }
+    Err(PhaseTwoError::Context(
+        ContextError::ReferenceInputsNotDisjointFromInputs(both),
+    ))
 }
 
 /// Resolve a slice of inputs **in the order given** into a

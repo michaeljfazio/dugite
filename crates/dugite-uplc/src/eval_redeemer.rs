@@ -12,6 +12,8 @@
 //!   `script(ScriptContext)`. `ScriptContext` =
 //!   `Constr 0 [TxInfo, redeemer, ScriptInfo]`; the redeemer + script
 //!   purpose are embedded inside the context.
+//! * **V4** — a single arg too, of another shape: the list
+//!   `[TxInfo, redeemer, ScriptInfo, script hash]` ([`crate::populate_v4`]).
 //!
 //! Each arg is `Term::Const(Constant::Data(d))` where `d` is the
 //! Data-encoded form. Application is via repeated `Term::App` so the
@@ -20,7 +22,7 @@
 //! ## Result classification
 //!
 //! * **V1 / V2** — success = any non-`Error` term value.
-//! * **V3** — success = `Const(Unit)` exactly. Any other term value
+//! * **V3 / V4** — success = `Const(Unit)` exactly. Any other term value
 //!   (Integer, Bool, ByteString, etc.) is treated as
 //!   `InvalidReturnValue` per the Plutus V3 spec.
 
@@ -31,8 +33,9 @@ use crate::machine::ExBudget;
 use crate::phase_two::{PhaseTwoError, SlotConfig};
 use crate::populate_v1_v2::{populate_tx_info_v1, populate_tx_info_v2};
 use crate::populate_v3::populate_tx_info_v3;
+use crate::populate_v4::{self, TopTxInfo, TxInfoV4};
 use crate::program::Program;
-use crate::redeemer_resolve::{ResolvedRedeemer, ScriptLanguage};
+use crate::redeemer_resolve::{resolve_level, Provided, ResolvedRedeemer, ScriptLanguage};
 use crate::script_context::{
     script_context_v1, script_context_v2, script_context_v3, ScriptInfo, ScriptPurpose, TxOutRef,
 };
@@ -41,7 +44,7 @@ use crate::term::{Constant, Term};
 use crate::tx_info_populate::plutus_data_to_data;
 use crate::UplcError;
 use dugite_primitives::transaction::{
-    Transaction, TransactionInput as PrimTxIn, TransactionOutput as PrimTxOut,
+    RedeemerTag, Transaction, TransactionInput as PrimTxIn, TransactionOutput as PrimTxOut,
 };
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -90,6 +93,13 @@ pub(crate) struct TxInfoCache {
     v1: Option<Built<crate::script_context::TxInfoV1>>,
     v2: Option<Built<crate::script_context::TxInfoV2>>,
     v3: Option<Built<crate::script_context::TxInfoV3>>,
+    pub(crate) v4: Option<TxInfoV4>,
+    /// What the guards of the top level see of the batch.
+    pub(crate) top: Option<TopTxInfo>,
+    /// The datums that the batch gives a guard, by the guard's hash.
+    guard_datums: std::collections::HashMap<[u8; 28], crate::data::Data>,
+    /// The place of the level among the sub-transactions; `None` is the top level.
+    sub_index: Option<usize>,
     /// How many bytes of trace output the scripts still to run may write out.
     log_left: usize,
 }
@@ -106,8 +116,92 @@ impl TxInfoCache {
             v1: None,
             v2: None,
             v3: None,
+            v4: None,
+            top: None,
+            guard_datums: Default::default(),
+            sub_index: None,
             log_left: MAX_LOG_BYTES,
         }
+    }
+
+    /// The cache of the sub-transaction at this place.
+    pub(crate) fn of_sub(sub_index: usize) -> Self {
+        TxInfoCache {
+            sub_index: Some(sub_index),
+            ..Self::new()
+        }
+    }
+
+    /// The limit on trace output is one for the transaction: the scripts of the next level have
+    /// what those of this one left.
+    pub(crate) fn hand_log_limit_to(&self, next: &mut TxInfoCache) {
+        next.log_left = self.log_left;
+    }
+
+    /// Makes the V4 `TxInfo` of the level, unless it is there.
+    pub(crate) fn build_v4(
+        &mut self,
+        level: &Transaction,
+        redeemers: &[ResolvedRedeemer],
+        provided: &Provided,
+        slot_config: &SlotConfig,
+        major_pv: u32,
+    ) -> Result<(), PhaseTwoError> {
+        if self.v4.is_none() {
+            let of = self.sub_index;
+            let info = populate_v4::tx_info(level, of, redeemers, provided, slot_config, major_pv);
+            self.v4 = Some(info?);
+        }
+        Ok(())
+    }
+
+    /// Makes what the guard with this hash sees of the batch. `subs` are the sub-transactions in
+    /// their order; the V4 `TxInfo` of every level is there.
+    pub(crate) fn build_top(
+        &mut self,
+        top: &Transaction,
+        subs: &[(&Transaction, &TxInfoV4)],
+        guard: &[u8; 28],
+        slot_config: &SlotConfig,
+    ) -> Result<(), PhaseTwoError> {
+        let Some(info) = &self.v4 else {
+            return Err(PhaseTwoError::Internal("the TxInfo is made first".into()));
+        };
+        if self.top.is_none() {
+            let mut levels = subs.to_vec();
+            levels.push((top, info));
+            self.top = Some(populate_v4::top_tx_info(&levels, slot_config)?);
+        }
+        let levels = subs.iter().map(|(sub, _)| *sub).chain([top]);
+        self.guard_datums
+            .insert(*guard, populate_v4::guard_datums(levels, guard));
+        Ok(())
+    }
+
+    /// The V4 part of [`collect_redeemer_context`] for a transaction without sub-transactions.
+    fn collect_v4_alone(
+        &mut self,
+        tx: &Transaction,
+        resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+        r: &ResolvedRedeemer,
+        slot_config: &SlotConfig,
+        major_pv: u32,
+    ) -> Result<(), PhaseTwoError> {
+        if self.v4.is_none() {
+            let provided = Rc::new(Provided::new(tx, resolved));
+            let redeemers = resolve_level(tx, Rc::clone(&provided), major_pv)?;
+            self.build_v4(tx, &redeemers, &provided, slot_config, major_pv)?;
+        }
+        let guards = r.tag == RedeemerTag::Guarding && self.sub_index.is_none();
+        if guards && !self.guard_datums.contains_key(&r.script_hash) {
+            if !tx.body.sub_transactions.is_empty() {
+                return Err(PhaseTwoError::Internal(
+                    "the sub-transactions are collected with the transaction".into(),
+                ));
+            }
+            self.build_top(tx, &[], &r.script_hash, slot_config)?;
+        }
+        Ok(())
     }
 
     fn get_or_build_v1(
@@ -225,8 +319,11 @@ pub(crate) fn collect_redeemer_context(
         ScriptLanguage::PlutusV2 => {
             tx_info_cache.get_or_build_v2(tx, resolved, slot_config, major_pv)?;
         }
-        ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
+        ScriptLanguage::PlutusV3 => {
             tx_info_cache.get_or_build_v3(tx, resolved, slot_config, major_pv)?;
+        }
+        ScriptLanguage::PlutusV4 => {
+            tx_info_cache.collect_v4_alone(tx, resolved, r, slot_config, major_pv)?;
         }
     }
     Ok(())
@@ -339,7 +436,6 @@ pub(crate) fn eval_resolved_redeemer(
     //      * minting policy / cert / reward script: `\redeemer ctx -> ()`
     let applied_term = match r.language {
         ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
-            use dugite_primitives::transaction::RedeemerTag;
             let redeemer_term = data_const_term(plutus_data_to_data(r.redeemer_data));
             let ctx_term = data_const_term(ctx_data);
             match r.tag {
@@ -375,9 +471,6 @@ pub(crate) fn eval_resolved_redeemer(
                 }
             }
         }
-        // V4 shares V3's single-arg calling convention (see
-        // `ScriptLanguage`'s doc comment — V4 is V3 semantics under a
-        // distinct language tag, upstream-verified).
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
             let ctx_term = data_const_term(ctx_data);
             Term::App(Rc::new(term), Rc::new(ctx_term))
@@ -860,14 +953,8 @@ fn resolve_applied_costs(
                 }
             }
         }
-        // PlutusV4 (Dijkstra): read the wire-slot-3 array but apply it
-        // through the SAME `apply_v3` walk. Oracle-verified —
-        // `IntersectMBO/cardano-ledger`'s `PlutusV4` `Language` instance
-        // literally aliases `mkEvaluationContext lang PlutusV4 =
-        // PV3.mkEvaluationContext` and `plutusVXParamNames PlutusV4 =
-        // P.showParamName <$> [minBound .. maxBound :: PV3.ParamName]` — V4
-        // has no `ParamName` list of its own, so V3's flat-array layout IS
-        // V4's. See `ScriptLanguage`'s doc comment for the full citation.
+        // The parameters of V4 are those of V3 in the same order (`V4/ParamName.hs` and
+        // `mkEvaluationContext` of plutus-ledger-api 1.73.0.0).
         ScriptLanguage::PlutusV4 => {
             let params = cm.plutus_v4.as_deref()?;
             match crate::cost_apply::apply_v3(params, major_pv) {
@@ -1370,7 +1457,7 @@ fn debug_dump_data(d: &crate::data::Data, depth: usize) {
 /// `tx_info_cache` supplies the per-language `TxInfo` and its `Data` (see
 /// [`TxInfoCache`]): what is made here per redeemer is the purpose and the
 /// redeemer alone.
-fn build_script_context(
+pub(crate) fn build_script_context(
     tx_info_cache: &mut TxInfoCache,
     tx: &Transaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
@@ -1401,9 +1488,19 @@ fn build_script_context(
                 datum(&tx_info.info.inputs, &tx_info.info.data),
             )
         }
-        // V4 is given the V3 context. The transaction rules refuse to judge a
-        // transaction that runs one.
-        ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
+        ScriptLanguage::PlutusV4 => {
+            tx_info_cache.collect_v4_alone(tx, resolved, r, slot_config, major_pv)?;
+            let Some(info) = &tx_info_cache.v4 else {
+                return Err(PhaseTwoError::Internal("the TxInfo was just built".into()));
+            };
+            let datums = tx_info_cache.guard_datums.get(&r.script_hash).cloned();
+            let top = tx_info_cache.top.as_ref().zip(datums);
+            (
+                populate_v4::script_context(tx, info, r, top, major_pv)?,
+                None,
+            )
+        }
+        ScriptLanguage::PlutusV3 => {
             let tx_info = tx_info_cache.get_or_build_v3(tx, resolved, slot_config, major_pv)?;
             let datum = datum(&tx_info.info.inputs, &tx_info.info.datums);
             let script_info = purpose_to_script_info_v3(r, datum.clone());
@@ -3102,12 +3199,9 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────
     // PlutusV4 (Dijkstra) — issue #1000
     //
-    // Oracle-verified (see `ScriptLanguage`'s doc comment in
-    // `redeemer_resolve.rs`): V4 is V3 semantics under a distinct language
-    // tag — single ctx arg, must-return-Unit, same ScriptContext/TxInfo
-    // builder. These tests exercise the language end-to-end via a
-    // REFERENCE script (the only real on-chain V4 surface today — there is
-    // no witness-set slot upstream) and pin the language-availability gate
+    // One argument and a unit result, as V3; the context is a different one,
+    // which `tests/dijkstra_script_contexts.rs` compares. These tests run a
+    // REFERENCE script and pin the language-availability gate
     // (V4 only valid at PV >= 12) plus the cost-bracketing property the
     // project treats as the standard for an evaluation-cost claim (tx-zoo
     // `17f`: accepted at exactly N, rejected at N-1).

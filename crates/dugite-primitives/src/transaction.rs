@@ -1436,6 +1436,51 @@ pub struct SubTransaction {
     pub raw_witness_cbor: Option<Vec<u8>>,
 }
 
+impl SubTransaction {
+    /// The sub-transaction as a transaction of its own, with the validity tag of the transaction
+    /// it is part of. What only the top level has is empty.
+    pub fn as_transaction(&self, is_valid: bool) -> Transaction {
+        // The decoder does the same for the top level: a guard that is a key has to sign.
+        let signs = |guard: &Credential| match guard {
+            Credential::VerificationKey(hash) => Some(hash.to_hash32_padded()),
+            Credential::Script(_) => None,
+        };
+        Transaction {
+            hash: self.tx_id,
+            era: Era::Dijkstra,
+            body: TransactionBody {
+                inputs: self.inputs.clone(),
+                outputs: self.outputs.clone(),
+                ttl: self.ttl,
+                certificates: self.certificates.clone(),
+                withdrawals: self.withdrawals.clone(),
+                auxiliary_data_hash: self.auxiliary_data_hash,
+                validity_interval_start: self.validity_interval_start,
+                mint: self.mint.clone(),
+                script_data_hash: self.script_data_hash,
+                required_signers: self.guards.iter().filter_map(signs).collect(),
+                network_id: self.network_id,
+                reference_inputs: self.reference_inputs.clone(),
+                voting_procedures: self.voting_procedures.clone(),
+                proposal_procedures: self.proposal_procedures.clone(),
+                treasury_value: self.treasury_value,
+                donation: self.donation,
+                account_balance_intervals: self.account_balance_intervals.clone(),
+                direct_deposits: self.direct_deposits.clone(),
+                guards: self.guards.clone(),
+                required_top_level_guards: self.required_top_level_guards.clone(),
+                ..Default::default()
+            },
+            witness_set: self.witness_set.clone(),
+            is_valid,
+            auxiliary_data: self.auxiliary_data.clone(),
+            raw_cbor: None,
+            raw_body_cbor: self.raw_body_cbor.clone(),
+            raw_witness_cbor: self.raw_witness_cbor.clone(),
+        }
+    }
+}
+
 /// Transaction witness set
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TransactionWitnessSet {

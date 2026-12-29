@@ -47,9 +47,10 @@ use crate::populate_gov::{
 use crate::redeemer_resolve::resolve_redeemers;
 use crate::script_context::{Credential, ScriptPurpose, TxInfoV3};
 use crate::tx_info_populate::{
-    credential_to_plutus, datums_to_plutus, guard_dijkstra_features_for_v1_to_v3,
-    inputs_to_txininfos, mint_to_plutus, output_to_plutus, plutus_data_to_data,
-    required_signers_to_plutus_padded, sort_inputs, tx_hash_to_array, valid_range_to_posix,
+    check_reference_inputs_are_disjoint, credential_to_plutus, datums_to_plutus,
+    guard_dijkstra_features_for_v1_to_v3, inputs_to_txininfos, mint_to_plutus, output_to_plutus,
+    plutus_data_to_data, required_signers_to_plutus_padded, sort_inputs, tx_hash_to_array,
+    valid_range_to_posix,
 };
 use dugite_primitives::transaction::{
     RedeemerTag, Transaction as PrimTransaction, TransactionInput as PrimTxIn,
@@ -78,6 +79,9 @@ pub fn populate_tx_info_v3(
     let inputs = inputs_to_txininfos(&sorted, resolved)?;
     let sorted_refs = sort_inputs(&tx.body.reference_inputs);
     let reference_inputs = inputs_to_txininfos(&sorted_refs, resolved)?;
+    if major_pv >= 11 {
+        check_reference_inputs_are_disjoint(&sorted, &sorted_refs)?;
+    }
     let outputs: Vec<_> = tx
         .body
         .outputs
