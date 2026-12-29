@@ -441,6 +441,23 @@ fn a_certified_endorser_block_is_applied_or_is_an_error_that_names_the_block() {
     );
 }
 
+/// An endorser block that the state has already is not applied again, nor looked for. For the block
+/// itself cardano-node only demands that it is applied (`checkLeiosCertEbApplied`,
+/// ouroboros-consensus 12.0.1 `Shelley/Ledger/Ledger.hs`).
+#[test]
+fn an_endorser_block_that_is_applied_already_is_not_applied_again() {
+    let _support = support_dijkstra();
+    let (mut ledger, endorser_block) = announced();
+    let mode = BlockValidationMode::ValidateAll;
+    // Its outputs come from here, and not from the block's diff.
+    let _ = ledger.apply_endorser_block(&endorser_block, mode).unwrap();
+    ledger.set_endorser_blocks(Arc::new(Source::default()));
+    let blocks = chain();
+    let certifying = blocks.iter().find(|block| block.slot().0 == 51).unwrap();
+    ledger.apply_block(certifying, mode).unwrap();
+    assert_eq!(outputs(&ledger), outputs(&import(SNAPSHOTS[1])));
+}
+
 /// Follow the chain with the real store: each block is stored, applied and, when k follow it, made
 /// final with the endorser block that it certifies. Then, in a new run, a ledger that is behind
 /// reads all from the disk, and reaches the state of cardano-node too.
