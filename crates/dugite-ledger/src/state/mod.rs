@@ -87,6 +87,7 @@ use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 use dugite_primitives::transaction::{
@@ -5133,7 +5134,10 @@ pub enum LedgerError {
         "The block at slot {slot} has a Leios certificate for the endorser block {endorser_block}, \
          whose transactions this node does not have"
     )]
-    EndorserBlockMissing { slot: u64, endorser_block: Hash32 },
+    EndorserBlockMissing {
+        slot: u64,
+        endorser_block: LeiosPoint,
+    },
     /// A Dijkstra block has a valid certificate for an endorser block that this ledger cannot
     /// apply. No verdict on the block: a quorum of the stake says that the endorser block does
     /// apply. The node has to stop, as cardano-node does (`InvalidEndorserBlockReferences`,

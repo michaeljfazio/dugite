@@ -208,6 +208,8 @@ pub(crate) fn check_transactions(
 pub struct LeiosDb {
     files: Mutex<Files>,
     stop: StopState,
+    /// Marked changed whenever an endorser block becomes complete.
+    completed: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -242,6 +244,7 @@ impl LeiosDb {
                 final_slot,
             }),
             stop,
+            completed: tokio::sync::watch::Sender::new(()),
         }))
     }
 
@@ -266,6 +269,19 @@ impl LeiosDb {
             self.stop.set(cause.clone());
         }
         result
+    }
+
+    /// Wakes when an endorser block has become complete. Several can be behind one wake.
+    pub fn completions(&self) -> tokio::sync::watch::Receiver<()> {
+        self.completed.subscribe()
+    }
+
+    /// Tell those who wait if a write ended with a complete one.
+    fn tell(&self, written: Result<Progress, EbStoreError>) -> Result<Progress, EbStoreError> {
+        if written == Ok(Progress::Complete) {
+            self.completed.send_replace(());
+        }
+        written
     }
 
     /// A stored block certifies this endorser block, which may not be here yet. From now on it is
@@ -317,13 +333,14 @@ impl Files {
 
 impl EndorserBlocks for LeiosDb {
     fn put_body(&self, point: LeiosPoint, body: &[u8]) -> Result<Progress, EbStoreError> {
-        self.write(|files| {
+        let written = self.write(|files| {
             if files.immutable.holds(point)? {
                 return Ok(Progress::Complete);
             }
             files.check_age(point)?;
             files.volatile.put_body(point, body)
-        })
+        });
+        self.tell(written)
     }
 
     fn put_transactions(
@@ -331,12 +348,13 @@ impl EndorserBlocks for LeiosDb {
         point: LeiosPoint,
         transactions: &[(usize, &[u8])],
     ) -> Result<Progress, EbStoreError> {
-        self.write(|files| {
+        let written = self.write(|files| {
             if files.immutable.holds(point)? {
                 return Ok(Progress::Complete);
             }
             files.volatile.put_transactions(point, transactions)
-        })
+        });
+        self.tell(written)
     }
 
     fn body(&self, point: LeiosPoint) -> Result<Option<Vec<u8>>, EbStoreError> {

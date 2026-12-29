@@ -42,6 +42,7 @@ pub(crate) mod startup_sighup;
 pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 mod early_header;
+mod endorser_blocks;
 pub(crate) mod haskell_state_check;
 mod header_check;
 pub(crate) mod header_refusal;
@@ -1596,6 +1597,8 @@ pub struct Node {
     pub(crate) config: NodeConfig,
     pub(crate) topology: Topology,
     pub(crate) chain_db: Arc<SharedChainDb>,
+    /// The endorser blocks of the ChainDB, which can be asked without its lock.
+    pub(crate) endorser_blocks: Option<Arc<dugite_storage::LeiosDb>>,
     pub(crate) ledger_state: Arc<RwLock<LedgerState>>,
     /// Lock-free read-only view of stable ledger state, published by the
     /// apply path after each successful advance (issue #651 P2 / #652 P0).
@@ -2715,6 +2718,7 @@ impl Node {
             }
         }
 
+        let endorser_blocks = opened_chain_db.endorser_blocks().cloned();
         let chain_db = Arc::new(SharedChainDb::new(opened_chain_db));
 
         // Load Alonzo genesis if configured (with hash validation)
@@ -3875,6 +3879,10 @@ impl Node {
             dugite_storage::progress::mark();
         }
 
+        if let Some(store) = &endorser_blocks {
+            ledger.set_endorser_blocks(Arc::new(endorser_blocks::Stored(Arc::clone(store))));
+        }
+
         // Extract opcert counters and current era before moving ledger into
         // the lock, so we avoid blocking_read() inside the tokio runtime.
         let snapshot_era = ledger.era;
@@ -4452,6 +4460,7 @@ impl Node {
             config: args.config,
             topology: args.topology,
             chain_db: Arc::clone(&chain_db),
+            endorser_blocks,
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
@@ -7377,6 +7386,10 @@ impl Node {
         )
         .await;
 
+        // One that completed before this has to be seen too.
+        let mut endorser_blocks_rx = self.endorser_blocks.as_ref().map(|s| s.completions());
+        self.release_waiting_blocks().await;
+
         info!("Main run loop entered");
         // The arms below the fetched-block arm get a turn of their own after a bounded run
         // of blocks, so a sync cannot keep them out (see `run_turns`). The maintenance
@@ -7459,6 +7472,16 @@ impl Node {
                     if let Some(Ok(slot)) = wake {
                         self.on_clock_wake(Ok(slot)).await;
                     }
+                }
+
+                // ── An endorser block is complete ───────────────────────
+                Some(Ok(())) = async {
+                    match &mut endorser_blocks_rx {
+                        Some(rx) => Some(rx.changed().await),
+                        None => None,
+                    }
+                } => {
+                    self.release_waiting_blocks().await;
                 }
 
                 // ── Reprocess the stored blocks ─────────────────────────
@@ -9293,6 +9316,9 @@ impl Node {
         reason: &str,
         cause: InvalidCause,
     ) {
+        if let (InvalidCause::Waits(point), Some(store)) = (cause, &self.endorser_blocks) {
+            store.certify(point);
+        }
         if let Some(ref handle) = self.chain_sel_handle {
             handle.invalid_cache.write().await.insert_for(
                 bad_hash,
@@ -10340,6 +10366,9 @@ impl Node {
                             };
                             // Push the delta to LedgerSeq (ledger_state lock released).
                             {
+                                let confirmed =
+                                    endorser_blocks::confirmed_by(&fork_block, &fork_delta);
+                                replay.confirmed.extend(confirmed);
                                 let mut seq = self.ledger_seq.write().await;
                                 seq.push(fork_delta);
                             }
@@ -10403,9 +10432,6 @@ impl Node {
                                     });
                                 }
                             }
-                            replay
-                                .confirmed
-                                .extend(fork_block.transactions.iter().map(|tx| tx.hash));
                             replay.last = Some(fork_block);
                         }
                         // The next block would be judged against a state that is
@@ -11586,6 +11612,7 @@ impl Node {
                 }
             }
         };
+        let confirmed = endorser_blocks::confirmed_by(block, &delta);
         // Push delta to LedgerSeq (ledger_state lock already released above).
         let seq_incoherent = {
             let mut seq = self.ledger_seq.write().await;
@@ -11724,7 +11751,6 @@ impl Node {
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
-        let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
         self.sync_mempool_with_ledger(&confirmed, MempoolRemoveReason::Mined)
             .await;
 

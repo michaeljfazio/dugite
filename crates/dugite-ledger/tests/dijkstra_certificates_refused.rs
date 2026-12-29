@@ -185,7 +185,7 @@ fn a_valid_certificate_without_its_endorser_block_is_no_verdict() {
             matches!(
                 error,
                 LedgerError::EndorserBlockMissing { slot, endorser_block }
-                    if slot == block.slot().0 && endorser_block == Hash32::from_bytes([0xeb; 32])
+                    if slot == block.slot().0 && endorser_block.hash == Hash32::from_bytes([0xeb; 32])
             ),
             "{error:?}"
         );

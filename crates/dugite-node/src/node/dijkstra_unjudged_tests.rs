@@ -1,7 +1,7 @@
 //! Dijkstra blocks that the node does not apply, on every path that applies blocks.
 //!
-//! One with a valid Leios certificate stands for the transactions of an endorser block, which this
-//! node does not have: the chain ends before it, and the node goes on. A block that breaks a rule,
+//! One with a valid Leios certificate stands for the transactions of an endorser block. Until this
+//! node has them the chain ends before the block, and the node goes on. A block that breaks a rule,
 //! be it in the certificate or in a transaction with scripts, is refused as any other.
 //!
 //! The blocks are signed by the harness's pool, on a chain that starts at protocol version 12.
@@ -13,15 +13,19 @@ use dugite_primitives::block::{
 };
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224_tagged, blake2b_256, Hash32};
+use dugite_primitives::leios::{EbReference, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
     ExUnits, PlutusData, Redeemer, RedeemerTag, Transaction, TransactionInput,
 };
 use dugite_primitives::value::AssetName;
 use dugite_serialization::{encode_block, encode_dijkstra_block_body, into_dijkstra_header};
+use dugite_storage::EndorserBlocks;
+use futures::FutureExt;
 
 use super::connection_lifecycle::PeerFailureKind;
 use super::era_tag_tests::{wire_block_no, Harness};
+use super::startup_replay_tests::{output_to, signed_spend, spender};
 use crate::config::NodeConfig;
 
 const PV: u64 = 12;
@@ -37,10 +41,89 @@ type At = (u64, Hash32);
 /// What a block holds.
 #[derive(Clone, Copy, Default)]
 struct Content {
-    announces: Option<u32>,
+    announces: Option<Announced>,
     flag: bool,
     cert: Option<Cert>,
     runs_v4: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Announced {
+    /// [`payments`].
+    Payments,
+    /// One with something in it that is no transaction.
+    Garbage,
+    OfSize(u32),
+}
+
+impl Announced {
+    fn announcement(self) -> EbReferencesAnnouncement {
+        let (hash, size) = match self {
+            Self::OfSize(size) => (Hash32::from_bytes([0xeb; 32]), size),
+            _ => {
+                let (body, _) = self.endorser_block();
+                (blake2b_256(&body), body.len() as u32)
+            }
+        };
+        EbReferencesAnnouncement { hash, size }
+    }
+
+    /// The body, and the transactions.
+    fn endorser_block(self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let transactions = match self {
+            Self::Payments => payments().each_ref().map(in_a_block).to_vec(),
+            Self::Garbage => vec![vec![0x01]],
+            Self::OfSize(_) => unreachable!("nobody has it"),
+        };
+        let references = transactions.iter().map(|tx| EbReference {
+            tx_hash: blake2b_256(tx),
+            size: tx.len() as u32,
+        });
+        let body = dugite_serialization::encode_endorser_block(&Vec::from_iter(references));
+        (body, transactions)
+    }
+}
+
+/// What the ledger of the harness has for [`payments`].
+fn funds() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0xf0; 32]),
+        index: 0,
+    }
+}
+
+fn output_of(tx: &Transaction) -> TransactionInput {
+    TransactionInput {
+        transaction_id: tx.hash,
+        index: 0,
+    }
+}
+
+/// One spends [`funds`], the next one its output, and so on. The first two are in the endorser
+/// block.
+fn chained<const N: usize>() -> [Transaction; N] {
+    let (mut input, mut coin) = (funds(), 10_000_000);
+    std::array::from_fn(|_| {
+        let mut tx = signed_spend(&spender(), input.clone(), coin);
+        tx.era = Era::Dijkstra;
+        input = output_of(&tx);
+        coin -= 400_000;
+        tx
+    })
+}
+
+fn payments() -> [Transaction; 2] {
+    chained()
+}
+
+/// Its bytes in a block.
+fn in_a_block(tx: &Transaction) -> Vec<u8> {
+    let certs = DijkstraBlockCerts {
+        leios: None,
+        peras: None,
+    };
+    let body = encode_dijkstra_block_body(std::slice::from_ref(tx), &certs);
+    body[2..body.len() - 2].to_vec()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,7 +140,7 @@ const PLAIN: Content = Content {
     runs_v4: false,
 };
 const ANNOUNCES: Content = Content {
-    announces: Some(1_000),
+    announces: Some(Announced::Payments),
     ..PLAIN
 };
 const CERTIFIES: Content = Content {
@@ -118,10 +201,14 @@ async fn harness() -> (Harness, At) {
 }
 
 async fn harness_with(k: u64) -> (Harness, At) {
+    harness_that_starts_with(k, ANNOUNCES).await
+}
+
+async fn harness_that_starts_with(k: u64, content: Content) -> (Harness, At) {
     let storage = dugite_storage::StorageConfig::default();
     let mut h = Harness::new_with_config(PV, k, storage, |g| g, config).await;
     seat_the_committee(&mut h).await;
-    let first = h.next(1, 1, Hash32::ZERO, ANNOUNCES).await;
+    let first = h.next(1, 1, Hash32::ZERO, content).await;
     let first = h.deliver(&first).await;
     let tip = (first.slot().0, *first.hash());
     assert_eq!(h.ledger_tip_point().await, point(tip), "control: applied");
@@ -132,6 +219,8 @@ async fn harness_with(k: u64) -> (Harness, At) {
 async fn seat_the_committee(h: &mut Harness) {
     {
         let mut ls = h.node.ledger_state.write().await;
+        let output = output_to(&spender(), 10_000_000);
+        ls.utxo.utxo_set.insert(funds(), output);
         let snapshots = &mut ls.epochs.snapshots;
         for snapshot in [&mut snapshots.set, &mut snapshots.mark] {
             let snapshot = snapshot.as_mut().expect("a snapshot");
@@ -221,10 +310,7 @@ impl Harness {
         if !super::header_check_tests::wins(&header) {
             return None;
         }
-        let announcement = content.announces.map(|size| EbReferencesAnnouncement {
-            hash: Hash32::from_bytes([0xeb; 32]),
-            size,
-        });
+        let announcement = content.announces.map(Announced::announcement);
         let header = into_dijkstra_header(header, content.flag, announcement);
         let signed = dugite_serialization::encode_header_body_for_kes(&header);
         // The harness slots are all in KES period 0.
@@ -268,6 +354,84 @@ impl Harness {
         block
     }
 
+    async fn is_waiting(&self, block: &Block) -> bool {
+        let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
+        let cache = handle.invalid_cache.read().await;
+        cache.waiting().contains_key(block.hash())
+    }
+
+    /// The endorser block that the block at `slot` announces arrives, and the run loop is told.
+    async fn endorser_block_arrives(&mut self, slot: u64, of: Announced) {
+        let store = self.node.endorser_blocks.clone().expect("a store");
+        let mut completions = store.completions();
+        let (body, transactions) = of.endorser_block();
+        let hash = of.announcement().hash;
+        let slot = SlotNo(slot);
+        let point = LeiosPoint { slot, hash };
+        let _ = store.put_body(point, &body).expect("stored");
+        // One that the start asked for.
+        self.node.reselect.take();
+        self.node.release_waiting_blocks().await;
+        assert!(!self.node.reselect.take(), "not without the transactions");
+        assert!(!completions.has_changed().unwrap());
+        for (index, tx) in transactions.iter().enumerate() {
+            let _ = store.put_transactions(point, &[(index, tx)]).unwrap();
+        }
+        assert!(completions.changed().now_or_never().is_some());
+        self.node.release_waiting_blocks().await;
+        if self.node.reselect.take() {
+            self.node.reprocess_stored_blocks().await;
+        }
+    }
+
+    /// Both tips are `at`, and the ledger has what `payments` leave if they are `applied`.
+    async fn assert_at(&self, at: At, applied: bool, what: &str) {
+        let tips = (
+            self.ledger_tip_point().await,
+            self.chain_db_tip_point().await,
+        );
+        assert_eq!(tips, (point(at), point(at)), "{what}");
+        let ledger = self.node.ledger_state.read().await;
+        let has = |output| ledger.utxo.utxo_set.lookup(&output).is_some();
+        let [first, second] = payments();
+        let left = [
+            has(funds()),
+            has(output_of(&first)),
+            has(output_of(&second)),
+        ];
+        assert_eq!(left, [!applied, false, applied], "{what}");
+        assert!(self.node.ledger_halted().is_none(), "{what}");
+    }
+
+    /// `block` comes to the node, whose tip is its parent.
+    async fn meet(&mut self, cbor: &[u8], path: &str) -> Block {
+        if path == "delivered" {
+            return self.deliver(cbor).await;
+        }
+        let parent = self.ledger_tip_point().await;
+        let block = self.store(cbor).await;
+        let at = point((block.slot().0, *block.hash()));
+        match path {
+            "gap bridge" => {
+                self.node.handle_ledger_rollback(&at).await;
+            }
+            "startup replay" => {
+                let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                if !self.node.replay_ledger_from_storage(shutdown_rx).await {
+                    self.node.reanchor_ledger_seq("startup replay").await;
+                }
+            }
+            "fork" => {
+                let mut db = self.node.chain_db.write().await;
+                db.rollback_to_point(&parent).expect("cut");
+                drop(db);
+                self.node.reprocess_stored_blocks().await;
+            }
+            _ => unreachable!(),
+        }
+        block
+    }
+
     /// The block is invalid, the ledger is at `tip`, and the node goes on.
     async fn assert_refused(&mut self, block: &Block, tip: At) {
         assert!(self.node.ledger_halted().is_none());
@@ -290,15 +454,8 @@ impl Harness {
             self.node.chain_db.read().await.has_block(block.hash()),
             "{path}"
         );
-        assert!(
-            self.is_marked_invalid(block.hash()).await,
-            "{path}: kept out"
-        );
-        {
-            let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
-            let cache = handle.invalid_cache.read().await;
-            assert_eq!(cache.refuted(block.hash()), None, "{path}: not invalid");
-        }
+        assert!(self.is_waiting(block).await, "{path}: kept out");
+        assert!(!self.is_marked_invalid(block.hash()).await, "{path}");
         // The chain after it ends no session either, and is not selected.
         // `next` counts from 1.
         let block_no = block.block_number().0 + 1;
@@ -367,6 +524,137 @@ async fn a_chain_waits_before_a_valid_certificate_without_its_endorser_block() {
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     h.node.replay_ledger_from_storage(shutdown_rx).await;
     h.assert_waits_before(&block, tip, "startup replay").await;
+}
+
+const PATHS: [&str; 4] = ["delivered", "gap bridge", "startup replay", "fork"];
+
+/// The endorser block comes after the block that certifies it, or before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_is_applied_as_soon_as_its_endorser_block_is_there() {
+    for path in PATHS {
+        for late in [true, false] {
+            let what = format!("{path}, late: {late}");
+            let (mut h, tip) = harness().await;
+            if !late {
+                h.endorser_block_arrives(tip.0, Announced::Payments).await;
+            }
+            h.assert_at(tip, false, &what).await;
+            let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+            let block = h.meet(&cbor, path).await;
+            assert_eq!(h.is_waiting(&block).await, late, "{what}");
+            if late {
+                h.assert_at(tip, false, &what).await;
+                // Another one does not help.
+                h.endorser_block_arrives(tip.0 + 1, Announced::Payments)
+                    .await;
+                h.assert_at(tip, false, &what).await;
+                h.endorser_block_arrives(tip.0, Announced::Payments).await;
+            }
+            let at = (block.slot().0, *block.hash());
+            h.assert_at(at, true, &what).await;
+            assert!(!h.is_waiting(&block).await, "{what}");
+            assert!(h.peer_rx.try_recv().is_err(), "{what}: nobody is reported");
+        }
+    }
+}
+
+/// The node goes on with another chain while a block waits, and takes the one with that block when
+/// it can, if it is the better one by then. A switch away from it undoes the endorser block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_switches_to_the_chain_with_the_endorser_block_and_away_from_it() {
+    let (mut h, tip) = harness().await;
+    let certifying = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let certifying = h.deliver(&certifying).await;
+    let certifying = (certifying.slot().0, *certifying.hash());
+    let after = h.next(certifying.0 + 1, 3, certifying.1, PLAIN).await;
+    let after = h.deliver(&after).await;
+    h.assert_at(tip, false, "waits").await;
+    let other = h.next(certifying.0 + 1, 2, tip.1, PLAIN).await;
+    let other = h.deliver(&other).await;
+    let other = (other.slot().0, *other.hash());
+    h.assert_at(other, false, "goes on").await;
+
+    h.endorser_block_arrives(tip.0, Announced::Payments).await;
+    let after = (after.slot().0, *after.hash());
+    h.assert_at(after, true, "the longer chain").await;
+
+    let mut prev = other;
+    for block_no in 3..=4 {
+        let block = h.next(prev.0 + 1, block_no, prev.1, PLAIN).await;
+        let block = h.deliver(&block).await;
+        prev = (block.slot().0, *block.hash());
+    }
+    h.assert_at(prev, false, "the other one is longer").await;
+    for block_no in 4..=5 {
+        let parent = if block_no == 4 { after } else { prev };
+        let block = h.next(prev.0 + 1, block_no, parent.1, PLAIN).await;
+        let block = h.deliver(&block).await;
+        prev = (block.slot().0, *block.hash());
+    }
+    h.assert_at(prev, true, "and back").await;
+}
+
+/// A shorter chain is not taken because its endorser block arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endorser_block_for_a_shorter_chain_changes_nothing() {
+    let (mut h, tip) = harness().await;
+    let certifying = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let certifying = h.deliver(&certifying).await;
+    let mut prev = tip;
+    for block_no in 2..=3 {
+        let from = certifying.slot().0 + 1;
+        let block = h.next(from.max(prev.0 + 1), block_no, prev.1, PLAIN).await;
+        let block = h.deliver(&block).await;
+        prev = (block.slot().0, *block.hash());
+    }
+    h.assert_at(prev, false, "control").await;
+    h.endorser_block_arrives(tip.0, Announced::Payments).await;
+    h.assert_at(prev, false, "stays").await;
+}
+
+/// The transactions of the endorser block leave the mempool as those of the block do. One that
+/// spends an output of theirs stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mempool_loses_what_the_endorser_block_has() {
+    for path in ["delivered", "fork"] {
+        let (mut h, tip) = harness().await;
+        let pool = h.node.mempool.clone();
+        let pooled = chained::<3>();
+        for tx in &pooled {
+            pool.add_tx(tx.hash, tx.clone(), 300).expect("pooled");
+        }
+        h.endorser_block_arrives(tip.0, Announced::Payments).await;
+        let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+        h.meet(&cbor, path).await;
+        let left = pooled.each_ref().map(|tx| pool.contains(&tx.hash));
+        assert_eq!(left, [false, false, true], "{path}");
+    }
+}
+
+/// What a quorum certified has to apply. If it does not, something is wrong with this node: it
+/// stops and says at which block, and holds it against nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certified_endorser_block_that_does_not_decode_halts_the_node() {
+    let garbage = Content {
+        announces: Some(Announced::Garbage),
+        ..PLAIN
+    };
+    for path in PATHS {
+        let (mut h, tip) = harness_that_starts_with(40, garbage).await;
+        h.endorser_block_arrives(tip.0, Announced::Garbage).await;
+        let cbor = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+        let block = h.meet(&cbor, path).await;
+        let halted = h.node.ledger_halted().expect("the node halts");
+        let hash = block.hash().to_hex();
+        for words in ["cannot be applied", &hash, "A restart does not help"] {
+            assert!(halted.contains(words), "{path}: `{words}` in: {halted}");
+        }
+        assert_eq!(h.ledger_tip_point().await, point(tip), "{path}");
+        assert!(!h.is_marked_invalid(block.hash()).await, "{path}");
+        assert!(!h.is_waiting(&block).await, "{path}");
+        assert!(h.node.chain_db.read().await.has_block(block.hash()));
+        assert!(h.peer_rx.try_recv().is_err(), "{path}: nobody");
+    }
 }
 
 /// The chunk files hold the one final chain, so the node cannot go on without a block of it. They
@@ -483,7 +771,7 @@ async fn a_fork_with_a_bad_certificate_is_invalid() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_header_that_breaks_a_leios_rule_is_invalid() {
     let too_big = Content {
-        announces: Some(40_001),
+        announces: Some(Announced::OfSize(40_001)),
         ..PLAIN
     };
     for (what, content) in [("too young", CERTIFIES), ("too big", too_big)] {
