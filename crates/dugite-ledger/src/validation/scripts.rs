@@ -1492,6 +1492,9 @@ pub(super) fn check_malformed_reference_scripts(
 /// phase 2. Mainnet holds PlutusV2 reference scripts declaring 1.1.0 created at
 /// PV10, and Haskell accepted them.
 fn plutus_script_well_formed(bytes: &[u8], language: ScriptLanguage, pv: u64) -> bool {
+    if super::WellFormedScripts::assumed() {
+        return true;
+    }
     dugite_uplc::eval_redeemer::validate_script_well_formed(
         bytes,
         language,
