@@ -20,6 +20,7 @@ dugite-consensus = { workspace = true }   # SelectView (the chain order) + LoE t
 arc-swap = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
+parking_lot = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }

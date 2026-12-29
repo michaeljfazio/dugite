@@ -8,6 +8,7 @@ pub mod db_lock;
 pub mod immutable_db;
 pub mod immutable_validation;
 pub mod import_marker;
+pub mod leios_db;
 pub mod loe_trim;
 #[cfg(test)]
 mod praos_fixtures;
@@ -33,6 +34,7 @@ pub use config::{
     UtxoConfig,
 };
 pub use immutable_db::{ImmutableDB, StorageFailure};
+pub use leios_db::{Closure, EbStoreError, EndorserBlocks, InMemoryEndorserBlocks, Progress};
 pub use stop::StopCause;
 pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};
 pub use write_failure::WriteFailure;

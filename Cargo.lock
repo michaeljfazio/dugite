@@ -1871,6 +1871,7 @@ dependencies = [
  "libc",
  "memmap2",
  "minicbor 0.26.5",
+ "parking_lot",
  "rand 0.9.4",
  "serde",
  "serde_json",
