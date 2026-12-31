@@ -12,7 +12,7 @@
 
 use dugite_crypto::leios::{verify_certificate, Seat};
 use dugite_primitives::block::{Block, LeiosCert};
-use dugite_primitives::leios::LeiosHeaderLimits;
+use dugite_primitives::leios::{LeiosHeaderLimits, LeiosPoint};
 
 use crate::state::{BlockValidationMode, LedgerError, LedgerState};
 
@@ -26,6 +26,8 @@ use crate::state::{BlockValidationMode, LedgerError, LedgerState};
 /// until it has the endorser block (ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`,
 /// `checkLeiosCert` and `ignoreParkedCertRBSuc`). So that is no verdict, and the caller asks for
 /// it after this.
+///
+/// The source of the endorser blocks is told of every certificate that is verified here.
 ///
 /// When a block of this node's own chain is applied again, the certificate is not verified again,
 /// as no signature is (`reapplySTS`).
@@ -85,6 +87,12 @@ pub(crate) fn check(
             .collect();
         verify_certificate(&seats, total, &quorum, announced.header_hash.as_ref(), cert)
             .map_err(|e| invalid(format!("LeiosCert{e}")))?;
+        if let Some(source) = &ledger.endorser_blocks {
+            source.is_certified(LeiosPoint {
+                slot: announced.slot,
+                hash: announced.announcement.hash,
+            });
+        }
     }
     Ok(())
 }

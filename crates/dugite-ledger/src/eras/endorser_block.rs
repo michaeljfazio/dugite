@@ -27,6 +27,9 @@ pub trait EndorserBlockSource: Send + Sync + std::fmt::Debug {
     /// `None`: the node does not have all of it. An error: it has it and cannot read it, as
     /// `UndecodableEndorserBlock` in cardano-node.
     fn endorser_block(&self, point: LeiosPoint) -> Result<Option<EndorserBlock>, String>;
+
+    /// The ledger has verified a certificate of this one. It is needed from now on.
+    fn is_certified(&self, _point: LeiosPoint) {}
 }
 
 impl LedgerState {

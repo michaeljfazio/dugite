@@ -282,39 +282,21 @@ fn certified(db: &ChainDB) -> [bool; 3] {
     CERTIFIED.map(|eb| files.volatile.is_certified(point(eb)))
 }
 
-/// An endorser block stays from the moment when a stored block certifies it, whether it is
-/// complete then or not, and whichever of the two blocks comes first.
+/// That a stored block claims a certificate certifies nothing: somebody has to verify it. The
+/// blocks of the selected chain are validated, so a start need not.
 #[test]
-fn what_a_stored_block_certifies_is_not_deleted_to_make_room() {
+fn only_the_selected_chain_certifies_at_a_start() {
     let _support = support_dijkstra();
     let chain = chain();
-    for backwards in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut db = open(dir.path(), &chain);
-        put(&db, &CERTIFIED[..2]);
-        let mut order = Vec::from_iter(&chain);
-        if backwards {
-            order.reverse();
-        }
-        for block in order {
-            db.store_block(
-                block.hash,
-                block.slot,
-                block.number,
-                block.prev,
-                block.cbor.to_vec(),
-                None,
-            )
-            .unwrap();
-            let both = |eb: (u64, u64, _, _)| {
-                [eb.0, eb.1].map(|slot| match backwards {
-                    true => slot >= block.slot.0,
-                    false => slot <= block.slot.0,
-                }) == [true; 2]
-            };
-            assert_eq!(certified(&db), CERTIFIED.map(both), "{}", block.slot.0);
-        }
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), &chain);
+    put(&db, &CERTIFIED[..2]);
+    add(&mut db, &chain);
+    assert_eq!(certified(&db), [false; 3]);
+    drop(db);
+    let db = open(dir.path(), &chain);
+    assert_eq!(db.get_tip_info().unwrap().0 .0, 71, "control");
+    assert_eq!(certified(&db), [true, true, false]);
 }
 
 /// Nothing is copied from the first block on that lacks its endorser block, and nothing after it
@@ -355,8 +337,11 @@ fn a_start_selects_the_stored_chain_up_to_the_first_block_that_waits() {
         assert!(db.has_block(&last));
         let (tip, _, _) = db.get_tip_info().unwrap();
         assert_eq!(tip.0, eb.0, "the announcing block");
-        // The limits for the ones that nobody needs do not hold for it.
-        assert_eq!(certified(&db), [true; 3]);
+        assert_eq!(
+            certified(&db),
+            [0, 1, 2].map(|i| i < n),
+            "of the selected chain"
+        );
         copy(&mut db).unwrap();
         assert!(final_slot(&db) < eb.0);
         put(&db, &CERTIFIED[n..=n]);

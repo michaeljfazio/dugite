@@ -26,6 +26,10 @@ impl EndorserBlockSource for Stored {
         });
         decoded.transpose().map_err(|e| e.to_string())
     }
+
+    fn is_certified(&self, point: LeiosPoint) {
+        self.0.certify(point);
+    }
 }
 
 /// The transactions that `block` puts on the chain: its own and, if it certifies an endorser
@@ -52,7 +56,10 @@ impl Node {
     pub(super) async fn release_waiting_blocks(&self) {
         let chain_db = self.chain_db.read().await;
         if chain_db.has_unselected_certifying_block() {
-            info!("Stored blocks can be selected now if their chain is better: the endorser block that they certify is complete");
+            info!(
+                "The endorser block that a stored block certifies is complete: chain selection looks \
+                 at the stored blocks again"
+            );
             self.reselect.request();
         }
     }
