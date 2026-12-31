@@ -417,6 +417,35 @@ fn a_block_that_waits_is_stored_and_not_selected() {
     assert!(!db.has_unselected_certifying_block());
 }
 
+/// The first block after the ImmutableDB waits, so nothing after it is selected.
+#[test]
+fn a_start_selects_nothing_if_the_first_block_waits() {
+    let _support = support_dijkstra();
+    let chain = chain();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), &chain);
+    put(&db, &CERTIFIED);
+    for block in &chain {
+        add(&mut db, std::slice::from_ref(block));
+        copy(&mut db).unwrap();
+        if final_slot(&db) == 40 {
+            break;
+        }
+    }
+    assert_eq!(final_slot(&db), 40, "control");
+    let store = db.endorser_blocks().unwrap().clone();
+    store
+        .files
+        .lock()
+        .volatile
+        .delete(point(CERTIFIED[0]))
+        .unwrap();
+    drop((store, db));
+    let db = open(dir.path(), &chain);
+    assert_eq!(db.get_tip_info().unwrap().0 .0, 40);
+    assert_eq!(db.volatile_selected_chain_count(), 0);
+}
+
 /// The announcement is not known without the predecessor.
 #[test]
 fn a_block_without_its_predecessor_waits() {
