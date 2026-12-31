@@ -26,7 +26,7 @@ use crate::immutable_validation::{
 };
 use crate::leios_db::{EbStoreError, EndorserBlocks, Finals, InHeader, LeiosDb, Limits};
 use crate::stop::{StopCause, StopState};
-use crate::volatile_db::{Durability, UnreachablePrune, VolatileBlock, VolatileDB};
+use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 use crate::write_failure::WriteFailure;
 
 // ---------------------------------------------------------------------------
@@ -358,6 +358,15 @@ pub struct BlocksBack {
     /// The store has the chain back to before the slot, or to its beginning.
     /// Otherwise there may be more blocks.
     pub complete: bool,
+}
+
+/// A stored block that waits for the endorser block that it certifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParkedBlock {
+    pub hash: Hash32,
+    /// Its predecessor, whose header announces the endorser block.
+    pub announced_by: Hash32,
+    pub awaits: LeiosPoint,
 }
 
 /// Block storage coordinator: ImmutableDB (on-disk) + VolatileDB (in-memory).
@@ -795,12 +804,18 @@ impl ChainDB {
         parked.map(|(hash, _)| *hash).collect()
     }
 
-    /// The endorser blocks that the [`Self::parked`] blocks certify.
-    pub fn awaited_endorser_blocks(&self) -> HashSet<LeiosPoint> {
+    /// The [`Self::parked`] blocks whose predecessor is known, with what they wait for.
+    pub fn parked_blocks(&self) -> Vec<ParkedBlock> {
         let blocks = self.volatile.blocks();
         let parked = blocks.filter(|(_, b)| self.is_parked(&b.prev_hash, b.leios));
-        let of_predecessor = |b: &VolatileBlock| self.announced_by(&b.prev_hash).ok().flatten();
-        parked.filter_map(|(_, b)| of_predecessor(b)).collect()
+        let parked = parked.filter_map(|(hash, b)| {
+            Some(ParkedBlock {
+                hash: *hash,
+                announced_by: b.prev_hash,
+                awaits: self.announced_by(&b.prev_hash).ok().flatten()?,
+            })
+        });
+        parked.collect()
     }
 
     /// Whether a block after `prev` with this in its header waits. It does also if its

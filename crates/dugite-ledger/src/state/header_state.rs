@@ -38,6 +38,7 @@ use dugite_primitives::leios::{
 };
 use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
+use dugite_primitives::transaction::Rational;
 
 use super::substates::ConsensusSubState;
 use super::{
@@ -989,6 +990,8 @@ pub struct EpochHeaderView {
     pub leios: Option<LeiosHeaderLimits>,
     /// What an endorser block announced in this epoch is held to. `None` as `leios`.
     pub endorser_blocks: Option<EndorserBlockLimits>,
+    /// `leiosQuorumStakeThreshold`, `None` before Dijkstra.
+    pub leios_quorum: Option<Rational>,
     pool_distribution: Arc<PoolDistribution>,
 }
 
@@ -1027,6 +1030,8 @@ impl EpochHeaderView {
             max_block_header_size: ledger.max_block_header_size_after_tick(slot),
             leios: ledger.leios_header_limits_at(slot),
             endorser_blocks: ledger.endorser_block_limits_at(slot),
+            leios_quorum: ledger
+                .with_dijkstra_params_at(slot, |p| p.leios_quorum_stake_threshold.clone()),
             pool_distribution,
         }
     }
