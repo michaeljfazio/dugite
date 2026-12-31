@@ -88,7 +88,7 @@ fn output_json(output: &TransactionOutput, era: u32) -> Result<Json> {
     ))
 }
 
-fn address_text(address: &Address) -> Result<String> {
+pub(super) fn address_text(address: &Address) -> Result<String> {
     let bytes = address.to_bytes();
     let Some(network) = address
         .network_id()
@@ -107,7 +107,7 @@ fn datum_bytes(data: &PlutusData, raw: &Option<Vec<u8>>) -> Vec<u8> {
 }
 
 /// A datum in the detailed schema (`ScriptDataJsonDetailedSchema`).
-fn datum_json(data: &PlutusData) -> Json {
+pub(super) fn datum_json(data: &PlutusData) -> Json {
     let list = |items: &[PlutusData]| Json::Array(items.iter().map(datum_json).collect());
     match data {
         PlutusData::Integer(n) => object([("int", Json::Number(n.to_string()))]),
@@ -128,7 +128,7 @@ fn datum_json(data: &PlutusData) -> Json {
 
 /// `ScriptInAnyLang`: the script as a text envelope. cardano-cli writes a native script anew, not
 /// with the bytes it was read from.
-fn script_json(script: &ScriptRef) -> Json {
+pub(super) fn script_json(script: &ScriptRef) -> Json {
     let plutus = |version: u8, bytes: &[u8]| {
         (
             format!("PlutusScriptV{version}"),

@@ -199,7 +199,7 @@ pub(super) fn account_json((mainnet, credential): &(bool, Credential)) -> Json {
     ])
 }
 
-fn procedure(d: &mut Decoder<'_>) -> Result<Json> {
+pub(super) fn procedure(d: &mut Decoder<'_>) -> Result<Json> {
     fields(d, 4, "proposal procedure")?;
     Ok(object([
         ("deposit", number(d.u64()?)),
