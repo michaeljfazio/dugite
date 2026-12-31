@@ -785,7 +785,7 @@ async fn a_validation_gives_the_ledger_back_while_another_thread_has_the_large_d
                 match judged.verdict {
                     Err(dugite_network::AdmissionBlock::Busy(wait)) => {
                         assert!(judged.timing.is_none(), "nothing was judged or timed");
-                        while !wait(Duration::MAX) {}
+                        while !wait.up_to(Duration::MAX) {}
                     }
                     _ => break judged,
                 }
@@ -988,7 +988,9 @@ impl TxValidator for Rounds {
             verdict: if judged.expect("no more judgements") {
                 Ok(dugite_network::MempoolCharge::default())
             } else {
-                Err(dugite_network::AdmissionBlock::Busy(Self::wait))
+                Err(dugite_network::AdmissionBlock::Busy(
+                    dugite_network::Wait::new(Self::wait),
+                ))
             },
             timing: None,
             judged_era: None,

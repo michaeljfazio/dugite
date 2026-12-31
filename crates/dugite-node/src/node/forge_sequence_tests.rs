@@ -714,6 +714,7 @@ async fn a_block_full_of_txs_with_metadata_is_within_its_size() {
     .await;
     // The harness node's own pool holds 100 txs.
     h.node.mempool = std::sync::Arc::new(dugite_mempool::Mempool::new(Default::default()));
+    h.node.pool_sync = h.node.pool_sync.of_pool(h.node.mempool.clone());
     let (mut h, tip) = ready_to_forge(h, 460, &txs).await;
     let ids = h.node.mempool.tx_hashes_ordered();
     assert_eq!(ids.len(), 460);
@@ -751,6 +752,7 @@ async fn a_block_takes_every_small_tx_that_fits_its_size() {
     .await;
     // The harness node's own pool holds 100 txs.
     h.node.mempool = std::sync::Arc::new(dugite_mempool::Mempool::new(Default::default()));
+    h.node.pool_sync = h.node.pool_sync.of_pool(h.node.mempool.clone());
     let (mut h, tip) = ready_to_forge(h, COUNT, &txs).await;
     let ids = h.node.mempool.tx_hashes_ordered();
     assert_eq!(ids.len(), COUNT as usize);

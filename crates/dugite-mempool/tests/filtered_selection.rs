@@ -30,9 +30,10 @@ fn filtered_selection_skips_refused_txs_without_removing_them() {
     let refused = hashes[0];
     // Budget for exactly two txs: the refused one must not eat into it.
     let two = 2 * dugite_mempool::capacity::tx_in_block_size(&tx(1), 100) as usize;
-    let got = mempool.get_txs_for_block_filtered(10, two, u64::MAX, u64::MAX, u64::MAX, |tx| {
-        (tx.hash != refused).then_some(0)
-    });
+    let got =
+        mempool.get_txs_for_block_filtered(10, two, u64::MAX, u64::MAX, u64::MAX, None, |tx| {
+            (tx.hash != refused).then_some(0)
+        });
     let got: Vec<_> = got.iter().map(|t| t.hash).collect();
     assert_eq!(got, vec![hashes[1], hashes[2]]);
     assert!(mempool.contains(&refused), "the pool is not modified");
@@ -73,10 +74,12 @@ fn the_reference_script_budget_ends_the_selection() {
             h
         })
         .collect();
-    let charge = |tx: &Transaction| Some([60u64, 40, 50, 0][tx.hash.as_bytes()[0] as usize - 1]);
+    let charge = |tx: &std::sync::Arc<Transaction>| {
+        Some([60u64, 40, 50, 0][tx.hash.as_bytes()[0] as usize - 1])
+    };
     let select = |max| -> Vec<_> {
         mempool
-            .get_txs_for_block_filtered(10, 1_000, u64::MAX, u64::MAX, max, charge)
+            .get_txs_for_block_filtered(10, 1_000, u64::MAX, u64::MAX, max, None, charge)
             .iter()
             .map(|t| t.hash)
             .collect()

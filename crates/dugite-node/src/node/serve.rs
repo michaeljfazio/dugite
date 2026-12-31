@@ -1245,69 +1245,27 @@ pub(crate) fn match_tx(
         .map_err(|_| MatchTxError::WrongEra)
 }
 
-/// Re-decode every mempool tx with the LEDGER era's decoder after a hard fork.
+/// Read a pooled tx again with the decoder of `era`, the ledger's after a hard fork. `None` if it
+/// refuses the tx, or the tx has no bytes. The caller judges the result anew.
 ///
 /// The mempool holds txs of the ledger era, and every announced `GenTxId` names that era; a tx
 /// the new era's decoder refuses would be announced as a tx of an era it cannot be read in,
-/// which is a codec failure on a Haskell peer. Haskell reapplies the mempool at the new era
-/// through the new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`), and a re-decoded tx
-/// goes through `ApplyTxs`, i.e. the FULL `applyTx` (`HardFork/Combinator/Mempool.hs`
-/// L198-221), not the cheap reapply. So `validate` (the full admission validation, Phase-2
-/// included) judges each re-decoded tx before its stored object is replaced. That is done with
-/// `DoNotIntervene`, whoever sent the tx: `validate` sets the `is_valid` that its scripts give it
-/// in the new era. A Dijkstra tx outside a block has no such flag in its bytes, and one that says
-/// `false` is refused by its decoder, so an invalid tx loses the flag of its old era here.
+/// which is a codec failure on a Haskell peer. Haskell translates the mempool's txs through the
+/// new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`).
 ///
-/// Evicted (with dependents): a tx with no raw bytes to re-decode, one the new era's decoder
-/// refuses, and one `validate` refuses. Txs already of the ledger era are never read; when none
-/// differs this is one pass over the era tags. Returns the number evicted.
-pub(crate) fn rematch_mempool_to_ledger_era(
-    mempool: &dugite_mempool::Mempool,
-    ledger_era: u16,
-    mut validate: impl FnMut(&mut dugite_primitives::transaction::Transaction) -> bool,
-) -> usize {
-    let Some(era) = dugite_primitives::era::Era::from_era_index(ledger_era) else {
-        return 0;
-    };
-    let stale = mempool.tx_hashes_not_of_era(era);
-    if stale.is_empty() {
-        return 0;
+/// A Dijkstra tx outside a block has no `is_valid` in its bytes, and one that says `false` is
+/// refused by its decoder, so an invalid tx loses the flag of its old era here.
+pub(crate) fn read_in_era(
+    old: &dugite_primitives::transaction::Transaction,
+    era: dugite_primitives::era::Era,
+) -> Option<dugite_primitives::transaction::Transaction> {
+    let raw = old.raw_cbor.as_ref()?;
+    let era = u16::try_from(era.to_era_index()).ok()?;
+    if old.is_valid {
+        return dugite_serialization::decode_transaction(era, raw).ok();
     }
-    let mut evicted = 0;
-    for hash in &stale {
-        if !mempool.contains(hash) {
-            continue; // removed as a dependent of an earlier eviction
-        }
-        let bytes = mempool.get_tx(hash).and_then(|old| {
-            if old.is_valid || old.raw_cbor.is_none() {
-                old.raw_cbor
-            } else {
-                dugite_serialization::with_validity(old, true).raw_cbor
-            }
-        });
-        let replaced = bytes
-            .and_then(|bytes| dugite_serialization::decode_transaction(ledger_era, &bytes).ok())
-            .is_some_and(|mut new| {
-                if !validate(&mut new) {
-                    return false;
-                }
-                if !new.is_valid {
-                    new = dugite_serialization::with_validity(new, false);
-                }
-                mempool.replace_tx_object(new)
-            });
-        if !replaced {
-            mempool.remove_tx_with_reason(hash, dugite_mempool::MempoolRemoveReason::Evicted);
-            evicted += 1;
-        }
-    }
-    tracing::info!(
-        ledger_era,
-        re_decoded = stale.len(),
-        evicted,
-        "Mempool: re-decoded the pooled transactions in the new ledger era"
-    );
-    evicted
+    let bytes = dugite_serialization::with_validity(old.clone(), true).raw_cbor?;
+    dugite_serialization::decode_transaction(era, &bytes).ok()
 }
 
 /// Add a tx `validate_tx` accepted to the mempool, as the object the validator judged.
@@ -1763,6 +1721,22 @@ impl TxValidator for LedgerTxValidator {
     }
 }
 
+/// See [`LedgerTxValidator::ledger_to_judge_on`].
+enum LedgerToJudgeOn<'a> {
+    ThePools(Arc<LedgerState>),
+    TheNodes(tokio::sync::RwLockReadGuard<'a, LedgerState>),
+}
+
+impl std::ops::Deref for LedgerToJudgeOn<'_> {
+    type Target = LedgerState;
+    fn deref(&self) -> &LedgerState {
+        match self {
+            LedgerToJudgeOn::ThePools(ledger) => ledger,
+            LedgerToJudgeOn::TheNodes(ledger) => ledger,
+        }
+    }
+}
+
 impl LedgerTxValidator {
     /// [`TxValidator::judge_for_admission`] for either kind of submitter.
     fn judge(
@@ -1872,7 +1846,7 @@ impl LedgerTxValidator {
         loop {
             match self.validate_in_era(era_id, tx_bytes, purpose, started, None) {
                 Err(dugite_network::AdmissionBlock::Busy(wait)) => {
-                    while !wait(std::time::Duration::MAX) {}
+                    while !wait.up_to(std::time::Duration::MAX) {}
                 }
                 judged => return judged,
             }
@@ -1883,6 +1857,29 @@ impl LedgerTxValidator {
     /// ([`AdmissionBlock::Busy`](dugite_network::AdmissionBlock)). Whether it is free.
     fn wait_for_the_large_decode_permit(limit: std::time::Duration) -> bool {
         tokio::task::block_in_place(|| dugite_uplc::big_decode::wait_until_free_for(limit))
+    }
+
+    /// The ledger that the pool was last synced with (`isLedgerState`), or the node's if there is
+    /// none. An `admission`, which holds the pool's state, gives the pool a copy of it then.
+    fn ledger_to_judge_on(&self, admission: bool) -> LedgerToJudgeOn<'_> {
+        let pool = self.mempool.as_ref();
+        if let Some(ledger) = pool.and_then(|pool| pool.ledger()) {
+            return LedgerToJudgeOn::ThePools(ledger);
+        }
+        let guard = tokio::task::block_in_place(|| self.ledger.blocking_read());
+        // A fork switch may have begun meanwhile. The pool has a ledger until it ends
+        // (`PoolSync::switch_begins`).
+        if let Some(ledger) = pool.and_then(|pool| pool.ledger()) {
+            return LedgerToJudgeOn::ThePools(ledger);
+        }
+        match pool.filter(|pool| admission && pool.needs_a_ledger()) {
+            Some(pool) => {
+                let ledger = Arc::new(guard.clone_for_mempool());
+                pool.begins_on(ledger.clone());
+                LedgerToJudgeOn::ThePools(ledger)
+            }
+            None => LedgerToJudgeOn::TheNodes(guard),
+        }
     }
 
     /// The era of `ledger`, read under its guard: its own, or the era history's for a ledger
@@ -1950,7 +1947,7 @@ impl LedgerTxValidator {
         // ledger's own era is looked up, and the tx is matched again if it is another.
         if matched.is_err() && era_of_the_ledger.is_none() {
             let era_of_this_ledger = {
-                let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+                let ledger = self.ledger_to_judge_on(for_mempool);
                 self.era_of(&ledger)
             };
             if era_of_this_ledger != ledger_era {
@@ -2007,7 +2004,9 @@ impl LedgerTxValidator {
         // does not starve the async pool; the parked duration is bounded
         // by the writer(s) ahead, which is exactly how long a real verdict
         // would take to compute against the post-apply state anyway.
-        let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+        //
+        // With a pool that has been synced it is the pool's own ledger, and nothing is waited for.
+        let ledger = self.ledger_to_judge_on(for_mempool);
         #[cfg(test)]
         trace::note("ledger_acquired");
         // The era the tx was matched in must be that of the ledger it is judged on: consensus
@@ -2095,22 +2094,31 @@ impl LedgerTxValidator {
         //
         // It is that of the ledger with every pooled tx applied, as the UTxO view above is
         // (`isLedgerState`): the second withdrawal of a balance is refused here.
-        let context = match self.mempool.as_deref() {
+        let context = match self.mempool.as_ref() {
             Some(pool) => {
                 let slot = mempool_slot.0;
                 let base = super::forge_snapshot::pool_base(&ledger, slot);
-                pool.context_after_pool(base, &tx, for_mempool, |pooled, view, ctx| {
-                    let config = &per_tx_slot_config;
-                    super::forge_snapshot::pooled_tx_verdict(
-                        pooled,
-                        view,
-                        base.params,
-                        slot,
-                        config,
-                        ctx,
-                        false,
-                    )
-                })
+                let context =
+                    pool.context_after_pool(base, &tx, for_mempool, |pooled, view, ctx| {
+                        let config = &per_tx_slot_config;
+                        super::forge_snapshot::pooled_tx_verdict(
+                            pooled,
+                            view,
+                            base.params,
+                            slot,
+                            config,
+                            ctx,
+                            false,
+                        )
+                    });
+                let Some(context) = context else {
+                    // The pool has another ledger since this one was looked up. Not for an
+                    // admission, which holds the pool's state.
+                    return Err(dugite_network::AdmissionBlock::Busy(
+                        dugite_network::Wait::new(|_| true),
+                    ));
+                };
+                context
             }
             None => ledger.mempool_validation_context(),
         }
@@ -2252,7 +2260,7 @@ impl LedgerTxValidator {
             // Nothing was judged, so nothing was timed.
             (started.start, started.tx_id) = (None, None);
             return Err(dugite_network::AdmissionBlock::Busy(
-                Self::wait_for_the_large_decode_permit,
+                dugite_network::Wait::new(Self::wait_for_the_large_decode_permit),
             ));
         };
         #[cfg(test)]

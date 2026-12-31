@@ -928,7 +928,7 @@ async fn a_tx_overtaken_between_judgement_and_insert_gets_the_validations_answer
 /// whose account has changed since is not put in our block, which our own ledger would refuse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged() {
-    use crate::node::forge_snapshot::{forge_snapshot, sweep_pool_after_block};
+    use crate::node::forge_snapshot::{forge_snapshot, sync_pool};
     use dugite_ledger::state::ledger_view::LedgerView;
     use dugite_primitives::transaction::AccountBalanceInterval;
 
@@ -994,10 +994,18 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
         let config = &validator.slot_config;
         let forged = |ls: &LedgerState| -> Vec<Hash32> {
             let base = LedgerView::tip(ls);
-            forge_snapshot(&mempool, &base, config, slot, Some(&basis), 500)
-                .iter()
-                .map(|tx| tx.hash)
-                .collect()
+            forge_snapshot(
+                &mempool,
+                &base,
+                config,
+                slot,
+                Some(&basis),
+                500,
+                &Default::default(),
+            )
+            .iter()
+            .map(|tx| tx.hash)
+            .collect()
         };
         assert_eq!(forged(&ls), [id], "forged while the interval holds");
 
@@ -1009,7 +1017,7 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
             "not forged once the account changed"
         );
         assert_eq!(mempool.len(), 1, "the forger leaves the pool alone");
-        let removed = sweep_pool_after_block(&mempool, &ls, slot.0, config, false);
+        let removed = sync_pool(&mempool, &ls, ls.era, slot.0, config, false);
         assert_eq!(removed, [id], "the next sweep removes it");
     }
 }

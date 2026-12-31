@@ -61,6 +61,7 @@ mod no_shared_chain;
 #[allow(dead_code)]
 pub(crate) mod peer_connection;
 mod plausible_candidate;
+mod pool_sync;
 pub(crate) mod query;
 mod refused;
 mod run_turns;
@@ -98,7 +99,7 @@ use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
 use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
-use dugite_mempool::{Mempool, MempoolConfig, MempoolRemoveReason};
+use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::accept::shortened;
 use dugite_network::log_for_peer;
 use dugite_network::{Governor, GovernorConfig, PeerTargets};
@@ -1878,28 +1879,8 @@ pub struct Node {
     /// shutdown.  Matches Haskell's snapshot policy in Background.hs.
     pub(crate) bg_snapshot_scheduler: SnapshotScheduler,
 
-    /// The protocol version and cost models the mempool's Phase-2 results were last
-    /// validated under, recorded at EVERY applied block (whatever the mempool holds) and
-    /// FORGOTTEN (`None`) after every rollback (`forget_phase2_basis`).
-    ///
-    /// Mempool revalidation skips Phase-2 on an unchanged basis, as Haskell does: its
-    /// `reapplyValidatedTx` (`Shelley/API/Mempool.hs:420-438`) runs a full `ValidateAll` only
-    /// when the major protocol version differs from the one the transaction was validated
-    /// under (:428), and otherwise `ValidateSuchThat (notElem lblStatic)` over the cached
-    /// `StAnnTx` — and Phase-2 is `lblStatic` (`Alonzo/Rules/Utxos.hs:417-418`). Haskell does
-    /// NOT re-run Phase-2 on every sync. A cost-model change is caught there by the NON-static
-    /// `checkScriptIntegrityHash` (`Alonzo/Rules/Utxow.hs:382-384`). dugite's basis (major
-    /// protocol version AND cost models) is a strict superset of Haskell's trigger: when it
-    /// changes, every remaining transaction's Phase-2 is re-run once. `None` counts as changed
-    /// (fail closed): the first revalidation of a process re-runs it, since transactions
-    /// admitted before any basis was recorded carry no proof of what they were evaluated
-    /// under.
-    mempool_phase2_basis: std::sync::Mutex<Option<dugite_ledger::validation::Phase2Basis>>,
-
-    /// Set when a rollback that moved the ledger forgot `mempool_phase2_basis`, cleared by the
-    /// next applied block: that block's Phase-2 re-run is the rollback's, not a protocol-version
-    /// or cost-model change, and is logged as such.
-    phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool,
+    /// Keeps the mempool in step with the ledger.
+    pub(crate) pool_sync: Arc<pool_sync::PoolSync>,
 
     /// Set from the start of a fork switch to the end of its last replay
     /// (`apply_fork_switch_plan`). Until then no rollback judges the pool: a tx that spends
@@ -4436,6 +4417,14 @@ impl Node {
             }
         };
         linked_tasks.spawn_may_end("block runner", chain_sel_runner);
+        let pool_sync = pool_sync::PoolSync::new(
+            mempool.clone(),
+            ledger_state.clone(),
+            era_history.clone(),
+            switching_fork.clone(),
+            node_metrics.clone(),
+            linked_tasks.clone(),
+        );
 
         // Issue #747: extract bulk-sync snapshot rate limit from config BEFORE
         // args.config is moved into the Node struct literal below.
@@ -4608,8 +4597,7 @@ impl Node {
                 ));
                 sched
             },
-            mempool_phase2_basis: std::sync::Mutex::new(None),
-            phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
+            pool_sync,
             switching_fork,
             over_the_gap: Default::default(),
             last_volatile_wal_sync: Instant::now(),
@@ -8080,6 +8068,7 @@ impl Node {
         // force-exit while the bounded post-loop drain (below) runs its own
         // 30s/120s timeouts. (Release pairs with the watchdog's Acquire load.)
         loop_broken.store(true, std::sync::atomic::Ordering::Release);
+        self.pool_sync.stop();
         // The slot clock can end the loop without a signal or a halt. From here on
         // the background tasks end as the node goes, which is no failure of theirs.
         let _ = shutdown_tx.send(true);
@@ -9718,7 +9707,7 @@ impl Node {
         };
         let mut replay = None;
         // Cleared below: nothing returns from this function in between.
-        self.switching_fork.begin();
+        self.pool_sync.switch_begins().await;
         let mut outcome = self
             .apply_fork_switch_plan_once(
                 intersection_hash,
@@ -9791,10 +9780,15 @@ impl Node {
         // Before the flag is cleared: while catching up, a state made up to 30 s ago is given
         // to local clients, and one from before the switch is of the abandoned chain.
         self.local_states.forget().await;
+        // On a node that halts the ledger is at no tip of ours, and nothing follows it.
+        if self.ledger_halted().is_some() {
+            self.pool_sync.stop();
+        }
         self.switching_fork.end();
         if let Some(replay) = replay {
             self.follow_fork_switch(replay).await;
         }
+        self.pool_sync.resume().await;
     }
 
     /// Put the selected chain and the ledger on one chain again after a rollback to
@@ -10175,7 +10169,6 @@ impl Node {
                             // acquiring ledger_seq (same invariant as Fix A).
                             let fork_delta = {
                                 let mut ls = self.ledger_state.write().await;
-                                self.mempool.forget_pooled_state();
                                 // The rollback above can answer `true` without
                                 // consulting the seq (target slot equals the ledger
                                 // slot, or lies below the immutable tip).
@@ -10406,8 +10399,7 @@ impl Node {
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
-        self.sync_mempool_with_ledger(&confirmed, MempoolRemoveReason::Mined)
-            .await;
+        self.pool_sync.ledger_moved(&confirmed).await;
     }
 
     /// Store and apply a block that a peer served, see [`Self::store_and_apply_block`].
@@ -11258,7 +11250,6 @@ impl Node {
         };
         let (delta, deferred_items) = {
             let mut ls = self.ledger_state.write().await;
-            self.mempool.forget_pooled_state();
             self.ensure_failed_apply_is_undoable(&ls).await;
             // #733: per-block apply horizon snapshot at the pre-block
             // ledger tip (one-shot, conservative — sound across HF windows).
@@ -11577,7 +11568,7 @@ impl Node {
 
         // Tell peers and clients: the step moves and wakes their followers. The block is in the
         // ChainDB (stored above) and the ledger has applied it: it is adopted. This does not wait
-        // for the mempool, which syncs afterwards in its own step (`sync_mempool_with_ledger`).
+        // for the mempool, which syncs afterwards in its own step ([`pool_sync`]).
         // Not yet for a block whose Plutus scripts are still to be run.
         #[cfg(test)]
         let step_from = std::time::Instant::now();
@@ -11624,10 +11615,7 @@ impl Node {
             .blocks_announced
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        // The mempool's sync with the new ledger: after the block is announced, as Haskell's
-        // mempool sync runs in its own thread off the chain's tip point.
-        self.sync_mempool_with_ledger(&confirmed, MempoolRemoveReason::Mined)
-            .await;
+        self.pool_sync.ledger_moved(&confirmed).await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -11964,7 +11952,7 @@ impl Node {
     ///
     /// Updates the Prometheus block_number/slot/tip_slot_time_ms/epoch gauges,
     /// and refreshes `compute_sync_progress`. It does NOT touch the mempool's pool: that is
-    /// [`Node::sync_mempool_with_ledger`], which the caller runs AFTER announcing the block.
+    /// [`pool_sync`], which the caller tells AFTER announcing the block.
     /// Nor does it build the state for local queries: a client that acquires one does
     /// ([`local_state`]).
     ///
@@ -12116,161 +12104,6 @@ impl Node {
                 snapshot_us,
                 total_us,
                 "post_apply_timing"
-            );
-        }
-    }
-
-    /// The mempool's sync with the ledger after a block was adopted: Haskell's
-    /// `implSyncWithLedger`.
-    ///
-    /// Runs AFTER the block's announcement, never before it. In
-    /// ouroboros-consensus 5.4.0.1 the sync is its own thread
-    /// (`Mempool/Init.hs`, `forkSyncStateOnTipPointChange`: a `Watcher` on the ledger's tip
-    /// point whose action is `implSyncWithLedger`), and the chain-selection step that adopts a
-    /// block (`ChainSel.hs`, `writeTVar cdbChain`, then the followers' `followerInstruction`)
-    /// does not wait on it, so ChainSync and BlockFetch see the new tip whether or not the
-    /// mempool has caught up. Here `begin_sync` can wait for a submitter that is mid-judgement,
-    /// so it must not stand in front of the announcement.
-    ///
-    /// The announcement carries only the block's point and era; nothing it announces depends on
-    /// the sweep. The one reader that could is the N2C state snapshot, which
-    /// `post_block_apply_updates` refreshes BEFORE the announcement (rate-limited to once a
-    /// second at tip, so it can already be up to a second behind: the refresh is not per block),
-    /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
-    /// that cadence allows.
-    ///
-    /// `leaving` are the txs that leave before the rest is judged. `Mined`: those of the blocks
-    /// the ledger adopted since the last sync, one block or all those of a fork switch. Haskell's
-    /// sync takes no such list, it revalidates the pool against the new ledger state and a tx
-    /// whose inputs are spent drops out; its children stay, because their inputs are in that
-    /// state (`revalidateTxsFor`). `Evicted`: see [`Self::evict_forged_block_txs`].
-    async fn sync_mempool_with_ledger(
-        &mut self,
-        leaving: &[dugite_primitives::hash::TransactionHash],
-        reason: MempoolRemoveReason,
-    ) {
-        let timing = post_apply_timing_enabled();
-        let t_start = if timing { Some(Instant::now()) } else { None };
-
-        // Mempool sweep: remove the leaving txs, then judge the others against the new ledger.
-        //
-        // ONE sync, as Haskell's `implSyncWithLedger` commits it in one step under the state
-        // lock (ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L651-683): the removal of what
-        // the block included, the Phase-2 basis, the re-decode after a hard fork and the
-        // revalidation of the rest. The window keeps every submitter out of it, so none judges
-        // a tx against a pool the sweep has half cleaned (a false `InputConflict` against a tx
-        // the sweep evicts a moment later, a pooled parent the sweep is about to evict), and
-        // sends the room signal once, at the end, so a parked submitter is woken for the pool
-        // as the sweep leaves it.
-        //
-        // Lock order: the window (the mempool's state) BEFORE the ledger, era-history and
-        // basis locks taken below, the order a submitter takes them in (state, then the
-        // ledger read of its judgement). The window does not wait for a parked submitter (it
-        // gave the state up to wait), only for one that is judging, and that one needs no
-        // lock this task holds: the block's ledger write was released before this runs.
-        let sync = self.mempool.begin_sync().await;
-        // The slot and the capacity change with the tx set (`Impl/Common.hs` L500-512): a
-        // client that acquires a snapshot meanwhile sees none of it.
-        self.mempool_follows_the_ledger().await;
-        if !leaving.is_empty() {
-            self.mempool.remove_txs_with_reason(leaving, reason);
-        }
-        // The Phase-2 basis is recorded at every block, mempool empty or not.
-        let (rerun_phase2, after_rollback) = {
-            let ls = self.ledger_state.read().await;
-            let mut recorded = self
-                .mempool_phase2_basis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let after_rollback = self
-                .phase2_basis_forgotten_by_rollback
-                .swap(false, std::sync::atomic::Ordering::SeqCst);
-            (
-                observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params),
-                after_rollback,
-            )
-        };
-        if !self.mempool.is_empty() {
-            let ls = self.ledger_state.read().await;
-            let mempool_slot = forge_snapshot::mempool_slot(&ls.tip.point);
-            // #996: this is dugite-bp's OWN-FORGE path — the one that minted
-            // the block cardano-node rejected with
-            // `ConwayCommitteeHasPreviouslyResigned` and then refused for the
-            // rest of the run. Like the two other revalidation sites it used to
-            // re-check a hand-written list (inputs, TTL, UTxO, gov-action
-            // votes), so any other predicate invalidated by the block just
-            // applied stayed invisible until a Haskell peer rejected the next
-            // block. Haskell's `reapplyTxs` re-runs every state-dependent
-            // predicate here; so do we now.
-            let slot_config = {
-                let history = self.era_history.read().await;
-                forge_snapshot::with_horizon(ls.slot_config, &history, &ls.tip.point)
-            };
-            // The judgements below hold the ledger's read guard and can wait for the
-            // large-decode permit; unlike a validation (`serve.rs`) this pass waits for it
-            // there and does not start again. That would gain nothing here: the pass runs on the run
-            // loop, which is also what applies the next block, so the loop waits as long with
-            // the guard given back as with it held. The wait is short of one judgement for
-            // each pooled transaction with a large script, not for the pass as a whole: while the sync window is open no submitter is judging, block
-            // application and the deferred phase-2 run are this loop's own work, and what is
-            // left to hold the permit is one RPC validation or evaluation at a time. It arises
-            // only in a pass that decodes scripts at all (a changed phase-2 basis, or the
-            // re-decode after a hard fork) with such a script in the pool.
-            // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
-            // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
-            // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
-            // (consensus sends it through `applyTx`), not the cheap reapply below, in what the
-            // pooled txs before it leave.
-            //
-            // The era is read in a statement of its own, so the era history's read guard is
-            // gone before a tx is judged: the judgement can wait for the large-decode permit
-            // (`dugite_uplc::big_decode`), and others need the history meanwhile.
-            let ledger_era = self.era_history.read().await.current_era().to_era_index();
-            if let Ok(ledger_era) = u16::try_from(ledger_era) {
-                forge_snapshot::rematch_pool(
-                    &self.mempool,
-                    &ls,
-                    ledger_era,
-                    mempool_slot.0,
-                    &slot_config,
-                );
-            }
-            // A protocol-version or cost-model change since the last block makes the
-            // Phase-2 results of the transactions still here stale: re-run them (#1308).
-            if rerun_phase2 && after_rollback {
-                tracing::info!(
-                    protocol_version = ls.epochs.protocol_params.protocol_version_major,
-                    "Mempool: first block after a rollback — re-running Phase-2 for the \
-                     remaining transactions"
-                );
-            } else if rerun_phase2 {
-                tracing::info!(
-                    protocol_version = ls.epochs.protocol_params.protocol_version_major,
-                    "Mempool: protocol version or cost models changed — re-running Phase-2 \
-                     for the remaining transactions"
-                );
-            }
-            forge_snapshot::sweep_pool_after_block(
-                &self.mempool,
-                &ls,
-                mempool_slot.0,
-                &slot_config,
-                rerun_phase2,
-            );
-            drop(ls);
-        }
-        // The sweep is done: submitters judge the pool as it now is, and the parked ones wake.
-        drop(sync);
-        self.metrics.set_mempool_count(self.mempool.len() as u64);
-        self.metrics.mempool_bytes.store(
-            self.mempool.total_bytes() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-
-        if let Some(t0) = t_start {
-            info!(
-                mempool_us = t0.elapsed().as_micros(),
-                "post_apply_timing: mempool sync"
             );
         }
     }
@@ -14070,62 +13903,6 @@ pub(crate) fn next_forged_block_number(
     }
 }
 
-/// Record the Phase-2 basis of the ledger now in force and say whether the Phase-2 results
-/// of the transactions still in the mempool are stale (the basis differs from the recorded
-/// one, or none was recorded).
-///
-/// Called at EVERY applied block, before and independently of the mempool-emptiness check:
-/// recording only when the mempool was non-empty let a boundary pass unrecorded over an empty
-/// mempool, so that a later A -> B -> A flip (or a rollback across the boundary) left the
-/// recorded basis equal to the current one while transactions admitted under the other were
-/// still inside.
-pub(crate) fn record_phase2_basis(
-    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
-    params: &dugite_primitives::protocol_params::ProtocolParameters,
-) -> bool {
-    let basis = dugite_ledger::validation::Phase2Basis::of(params);
-    let stale = basis.invalidates(recorded.as_ref());
-    *recorded = Some(basis);
-    stale
-}
-
-/// [`record_phase2_basis`] for the node's mempool: when the basis changed, ADVANCE the
-/// mempool's Phase-2 generation too, before the revalidation sweep. A transaction validated
-/// before this point and inserted after it is refused (`StaleBasis`); one inserted before it is
-/// in the pool for the sweep. Together they leave no transaction in the pool whose Phase-2
-/// verdict predates a basis change and that no sweep re-ran (Haskell: `vtProtocolVersion` on
-/// every validated tx, `reapplyValidatedTx` Shelley/API/Mempool.hs:420-438).
-pub(crate) fn observe_phase2_basis(
-    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
-    mempool: &dugite_mempool::Mempool,
-    params: &dugite_primitives::protocol_params::ProtocolParameters,
-) -> bool {
-    let stale = record_phase2_basis(recorded, params);
-    if stale {
-        mempool.advance_phase2_generation();
-    }
-    stale
-}
-
-/// Forget the recorded basis after a rollback, and advance the mempool's generation unless
-/// `advance` is false (the rollback's own revalidation pass already advanced it for this switch).
-///
-/// A rollback can cross an epoch boundary in either direction, and the blocks replayed after it
-/// reach `sync_mempool_with_ledger` once, after the LAST block, so the basis it records can
-/// equal the one recorded before the rollback while transactions admitted at the rolled-back
-/// ledger's basis are still inside. With nothing recorded the next block re-runs Phase-2 once
-/// (`Phase2Basis::invalidates(None)` fails closed), whatever basis it stands on.
-pub(crate) fn forget_phase2_basis(
-    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
-    mempool: &dugite_mempool::Mempool,
-    advance: bool,
-) {
-    *recorded = None;
-    if advance {
-        mempool.advance_phase2_generation();
-    }
-}
-
 /// Catch-up gate for the forge loop: `true` when the wall-clock slot is outside
 /// the forecast range of the node's OWN tip, so no ledger view exists for it.
 ///
@@ -14488,8 +14265,7 @@ impl Node {
         if tx_hashes.is_empty() {
             return;
         }
-        self.sync_mempool_with_ledger(tx_hashes, MempoolRemoveReason::Evicted)
-            .await;
+        self.pool_sync.evict(tx_hashes).await;
         error!(
             target: "forge",
             count = tx_hashes.len(),
@@ -14748,11 +14524,7 @@ impl Node {
             }
             sc
         };
-        let recorded_basis = self
-            .mempool_phase2_basis
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (recorded_basis, leaving) = self.pool_sync.for_a_block();
         let transactions = forge_snapshot::forge_snapshot(
             &self.mempool,
             &base,
@@ -14763,6 +14535,7 @@ impl Node {
             // block allows (`getTransactionsToForge`, ouroboros-consensus 5.5.0.0
             // `NodeKernel/Forge.hs`).
             usize::MAX,
+            &leaving,
         );
         drop(live);
         debug!(
@@ -15287,6 +15060,9 @@ impl Node {
         // The mempool's capacity follows the ledger the node starts from (snapshot, import and
         // startup replay are behind us), before any client or peer can submit.
         self.mempool_follows_the_ledger().await;
+        // The first sync gives the pool a ledger of its own to judge submitters on.
+        self.ledger_state.write().await.utxo.utxo_set.share();
+        self.pool_sync.ledger_moved(&[]).await;
         // Through the node constructor, which wires the mempool in: its Phase-2 generation is
         // the validator's admission stamp.
         let n2c_tx_validator = Arc::new(self.ledger_tx_validator());
@@ -15438,6 +15214,8 @@ mod forge_clock_tests;
 #[cfg(test)]
 mod forge_cost_tests;
 #[cfg(test)]
+mod forge_delay_tests;
+#[cfg(test)]
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
@@ -15560,6 +15338,8 @@ mod peersharing_client_tests;
 mod peersharing_server_tests;
 #[cfg(test)]
 mod pool_metadata_hash_tests;
+#[cfg(test)]
+mod pool_sync_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
 #[cfg(test)]
@@ -20257,224 +20037,5 @@ pub(crate) mod tests_store_preflight {
         if let Some(f) = AFTER_WIPE.with(|c| c.borrow_mut().take()) {
             f();
         }
-    }
-}
-
-#[cfg(test)]
-mod phase2_basis_tests {
-    use super::record_phase2_basis;
-    use dugite_primitives::protocol_params::ProtocolParameters;
-
-    fn alonzo_tx_cbor() -> Vec<u8> {
-        crate::node::era_history_startup_tests::alonzo_family_tx(false)
-    }
-
-    fn params(pv: u64, v3: Option<Vec<i64>>) -> ProtocolParameters {
-        let mut p = ProtocolParameters::mainnet_defaults();
-        p.protocol_version_major = pv;
-        p.cost_models.plutus_v3 = v3;
-        p
-    }
-
-    /// The node records the basis at EVERY block and reports staleness against the previous
-    /// block's, so an A -> B -> A cost-model flip over an EMPTY mempool (nothing to revalidate
-    /// at B) is still seen at the second A: a transaction admitted at B is stale then.
-    #[test]
-    fn a_flip_there_and_back_is_seen_at_each_step() {
-        let a = params(10, Some(vec![1; 297]));
-        let b = params(10, Some(vec![2; 297]));
-        let mut recorded = None;
-        assert!(
-            record_phase2_basis(&mut recorded, &a),
-            "nothing recorded: fail closed"
-        );
-        assert!(!record_phase2_basis(&mut recorded, &a), "unchanged");
-        assert!(record_phase2_basis(&mut recorded, &b), "A -> B");
-        assert!(record_phase2_basis(&mut recorded, &a), "B -> A");
-        assert!(!record_phase2_basis(&mut recorded, &a), "settled");
-    }
-
-    /// A protocol-version change alone is enough.
-    #[test]
-    fn a_protocol_version_change_is_stale() {
-        let mut recorded = None;
-        record_phase2_basis(&mut recorded, &params(9, None));
-        assert!(record_phase2_basis(&mut recorded, &params(10, None)));
-    }
-
-    /// A rollback forgets the basis (it does NOT record the rolled-back ledger's): the next
-    /// block, whichever basis it stands on, is stale once, and then it settles.
-    #[test]
-    fn a_rollback_forgets_the_basis_whatever_the_next_block_stands_on() {
-        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-        let (old, new) = (params(9, None), params(10, None));
-        for next in [&old, &new] {
-            let mut recorded = None;
-            super::observe_phase2_basis(&mut recorded, &pool, &new); // forward over the boundary
-            super::forget_phase2_basis(&mut recorded, &pool, true); // rolled back
-            assert!(recorded.is_none());
-            assert!(
-                super::observe_phase2_basis(&mut recorded, &pool, next),
-                "the next block re-runs Phase-2"
-            );
-            assert!(
-                !super::observe_phase2_basis(&mut recorded, &pool, next),
-                "settled"
-            );
-        }
-    }
-
-    /// The wiring, pinned at the source: the post-block revalidation records the basis BEFORE
-    /// its mempool-emptiness test (so an empty mempool still records), and EVERY rollback path
-    /// (the wrapper `handle_ledger_rollback_boxed`, which the LedgerSeq fast path returns
-    /// through) forgets it. A `Node` cannot be built in a unit test, so this is a guard on the
-    /// call sites, next to the behavioural tests above and below.
-    #[test]
-    fn both_revalidation_paths_record_the_basis() {
-        let apply = include_str!("mod.rs");
-        let record = apply
-            .find("observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params)")
-            .expect("the post-block path records the basis");
-        let sweep = apply[record..]
-            .find("if !self.mempool.is_empty() {")
-            .expect("the mempool sweep follows");
-        assert!(
-            sweep > 0,
-            "the record precedes the emptiness test that guards the sweep"
-        );
-        let sync = include_str!("sync.rs");
-        let wrapper = sync
-            .find("async fn handle_ledger_rollback_boxed")
-            .expect("the rollback wrapper exists");
-        let inner_call = sync[wrapper..]
-            .find("self.handle_rollback_inner(rollback_point, judge_pool)")
-            .expect("the wrapper calls the inner rollback");
-        let forget = sync[wrapper..]
-            .find("super::forget_phase2_basis(")
-            .expect("the wrapper forgets the basis");
-        assert!(
-            forget > inner_call,
-            "the basis is forgotten after the rollback, on every path through the wrapper"
-        );
-        // The slow path's atomic revalidation USES the record's return value as its
-        // `rerun_phase2` (it re-runs Phase-2 only when the basis changed across the rollback),
-        // so the call stays; the wrapper forgets what it recorded AFTER the pass, which makes
-        // the next applied block's sweep re-run Phase-2 once. It records WITHOUT advancing the
-        // generation (`observe_` would advance it a second time, before the pass).
-        assert!(
-            sync.contains("record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"),
-            "the slow path's revalidation takes its `rerun_phase2` from the recorded basis"
-        );
-        assert!(
-            !sync.contains("observe_phase2_basis(&mut recorded, &self.mempool, &ledger.epochs"),
-            "the slow path records without advancing the generation; the wrapper does that"
-        );
-    }
-
-    fn tx_for_pool() -> dugite_primitives::transaction::Transaction {
-        let bytes = alonzo_tx_cbor();
-        dugite_serialization::decode_transaction(
-            dugite_primitives::era::Era::Babbage.to_era_index() as u16,
-            &bytes,
-        )
-        .expect("decodes")
-    }
-
-    /// Gap 1, on a real mempool: after a rollback the basis recorded before it must not make
-    /// the replayed boundary block look "unchanged" over a tx admitted at the rolled-back
-    /// ledger's basis. Forgetting the basis makes that block's observation stale.
-    #[test]
-    fn a_rollback_makes_the_next_applied_block_rerun_phase2() {
-        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-        let (b0, b1) = (params(9, None), params(10, None));
-        let mut recorded = None;
-        super::observe_phase2_basis(&mut recorded, &pool, &b1);
-        assert!(!super::observe_phase2_basis(&mut recorded, &pool, &b1));
-        // Fork switch: rolled back across the boundary to B0.
-        super::forget_phase2_basis(&mut recorded, &pool, true);
-        // A tx is admitted at B0 (validated against the rolled-back ledger).
-        let tx = tx_for_pool();
-        let hash = tx.hash;
-        let stamp = pool.phase2_generation();
-        pool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
-        // The fork replay applies its blocks; the last one is already at B1.
-        assert!(
-            super::observe_phase2_basis(&mut recorded, &pool, &b1),
-            "B1 == the pre-rollback B1, but nothing is recorded: Phase-2 re-runs"
-        );
-        let _ = b0;
-    }
-
-    /// Gap 2, on a real mempool: a tx validated before a boundary block's basis change and
-    /// added after it is refused; one validated after it is admitted.
-    #[test]
-    fn a_tx_validated_before_the_boundary_block_is_not_kept_after_it() {
-        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-        let mut recorded = None;
-        super::observe_phase2_basis(&mut recorded, &pool, &params(9, None));
-        let stamp = pool.phase2_generation(); // read before validation
-        let tx = tx_for_pool();
-        let hash = tx.hash;
-        // ... validate_tx runs against the PV9 ledger; the boundary block lands and its sweep
-        // runs; only then does the caller add.
-        assert!(super::observe_phase2_basis(
-            &mut recorded,
-            &pool,
-            &params(10, None)
-        ));
-        let r = super::serve::admit_validated(
-            &pool,
-            hash,
-            tx,
-            200,
-            Default::default(),
-            dugite_mempool::TxOrigin::Local,
-            Some(stamp),
-        );
-        assert!(
-            matches!(r, Err(dugite_mempool::MempoolError::StaleBasis { .. })),
-            "{r:?}"
-        );
-        assert!(!pool.contains(&hash));
-        // Validated again after the change: admitted.
-        let tx = tx_for_pool();
-        let fresh = pool.phase2_generation();
-        super::serve::admit_validated(
-            &pool,
-            hash,
-            tx,
-            200,
-            Default::default(),
-            dugite_mempool::TxOrigin::Local,
-            Some(fresh),
-        )
-        .unwrap();
-        assert!(pool.contains(&hash));
-    }
-
-    /// A basis that did not change does not advance the generation (no spurious refusals).
-    #[test]
-    fn an_unchanged_basis_does_not_refuse_admissions() {
-        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-        let mut recorded = None;
-        super::observe_phase2_basis(&mut recorded, &pool, &params(10, None));
-        let stamp = pool.phase2_generation();
-        assert!(!super::observe_phase2_basis(
-            &mut recorded,
-            &pool,
-            &params(10, None)
-        ));
-        let tx = tx_for_pool();
-        let hash = tx.hash;
-        super::serve::admit_validated(
-            &pool,
-            hash,
-            tx,
-            200,
-            Default::default(),
-            dugite_mempool::TxOrigin::Local,
-            Some(stamp),
-        )
-        .unwrap();
     }
 }

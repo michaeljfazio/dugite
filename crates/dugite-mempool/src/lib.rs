@@ -296,8 +296,8 @@ pub struct StateGuard {
     _state: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// A ledger sync in progress on the pool: the removal of what a block included, the revalidation
-/// of the rest, the rollback's revalidation. Haskell's `implSyncWithLedger` commits all of it in
+/// The end of a ledger sync, in which the pool changes: the removal of what the new ledger refuses,
+/// after a block, a rollback or a hard fork. The pool is judged before that. Haskell's `implSyncWithLedger` commits all of it in
 /// one step under the state lock (`Update.hs` L651-683), so no submitter ever judges a tx
 /// against the pool half-way through it, and no parked adder is woken before the commit.
 /// While this lives
@@ -477,7 +477,7 @@ pub struct Mempool {
     /// The pool's STATE exclusion (Haskell's mempool state `TMVar`, `Impl/Common.hs`): held by a
     /// submitter from the moment it reads the ledger and the pool to judge a tx until the tx is
     /// inserted or found not to fit, and RELEASED while it waits for room, and held by a
-    /// ledger sync (the post-block sweep, the rollback's revalidation) for the whole of it.
+    /// ledger sync for its last part, which changes the pool.
     /// Haskell's `retry` in `implAddTx` gives up the state lock while the adder waits, which is
     /// what lets the sync that frees the room run.
     ///
@@ -528,7 +528,7 @@ pub struct Mempool {
     /// How many txs have left the pool.
     removals: AtomicU64,
     /// See [`pooled_state`].
-    pooled_state: Mutex<Option<pooled_state::PooledState>>,
+    pooled_state: Mutex<pooled_state::Kept>,
     #[cfg(any(test, feature = "test-support"))]
     applied_to_pooled_state: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
@@ -640,7 +640,7 @@ impl Mempool {
             phase2_generation: AtomicU64::new(0),
             last_ticket: AtomicU64::new(0),
             removals: AtomicU64::new(0),
-            pooled_state: Mutex::new(None),
+            pooled_state: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             applied_to_pooled_state: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -768,7 +768,7 @@ impl Mempool {
 
     /// Open a ledger sync on the pool: wait for the submitter that is judging or inserting, and
     /// keep every other out until the returned [`SyncWindow`] drops. Take it BEFORE the first
-    /// removal of the sync and before the ledger lock the sync reads, and keep it to the last
+    /// removal of the sync, with no ledger lock held, and keep it to the last
     /// (see the lock order on the `state` field); Haskell's `implSyncWithLedger` is the same one
     /// step (`Mempool/Update.hs` L651-683).
     ///
@@ -2014,6 +2014,11 @@ impl Mempool {
         self.txs.get(tx_hash).map(|r| Transaction::clone(&r.tx))
     }
 
+    /// [`Self::get_tx`], shared.
+    pub fn pooled_tx(&self, tx_hash: &TransactionHash) -> Option<Arc<Transaction>> {
+        self.txs.get(tx_hash).map(|entry| entry.tx.clone())
+    }
+
     /// The hashes, oldest first, of the pooled txs whose stored era is not `era`: reads the era
     /// in place, without cloning any transaction.
     pub fn tx_hashes_not_of_era(&self, era: dugite_primitives::era::Era) -> Vec<TransactionHash> {
@@ -2030,9 +2035,9 @@ impl Mempool {
     /// other outputs. It keeps its place, its measure and its validation time, as in cardano-node
     /// (`foldApplyTxs`, ouroboros-consensus 12.0.1 `HardFork/Combinator/Mempool.hs`). A tx behind
     /// it that needs what it now spends, or no longer creates, is the caller's to judge.
-    pub fn replace_tx_object(&self, tx: Transaction) -> bool {
+    pub fn replace_tx_object(&self, tx: impl Into<Arc<Transaction>>) -> bool {
+        let tx = tx.into();
         let hash = tx.hash;
-        let tx = Arc::new(tx);
         let old = match self.txs.get_mut(&hash) {
             Some(mut entry) => std::mem::replace(&mut entry.tx, Arc::clone(&tx)),
             None => return false,
@@ -2133,6 +2138,7 @@ impl Mempool {
             max_block_ex_mem,
             max_block_ex_steps,
             u64::MAX,
+            None,
             |tx| {
                 // TTL guard at forge-slot. Haskell `inInterval`
                 // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
@@ -2181,6 +2187,8 @@ impl Mempool {
     /// (`txMeasureRefScripts`, ouroboros-consensus `Shelley/Ledger/Mempool.hs` L755-778). Only
     /// the caller has the ledger state to measure them in; the running total is bounded by
     /// `max_block_ref_scripts` like every other dimension of the block (#1889).
+    ///
+    /// No candidate is judged after `until`: the block takes what was accepted by then.
     #[allow(clippy::too_many_arguments)]
     pub fn get_txs_for_block_filtered(
         &self,
@@ -2189,7 +2197,8 @@ impl Mempool {
         max_block_ex_mem: u64,
         max_block_ex_steps: u64,
         max_block_ref_scripts: u64,
-        mut accept: impl FnMut(&Transaction) -> Option<u64>,
+        until: Option<std::time::Instant>,
+        mut accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
     ) -> Vec<Transaction> {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
         let order: Vec<TransactionHash> = {
@@ -2226,6 +2235,9 @@ impl Mempool {
             }
             if !seen.insert(*tx_hash) {
                 continue;
+            }
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                break;
             }
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
@@ -2611,6 +2623,26 @@ impl Mempool {
             );
         }
         conflicting
+    }
+
+    /// Remove the txs that a sync judged and refused, each with the reason to publish. One that
+    /// depends on them is not removed for that: the sync judged it too, and it stays if a block
+    /// has made what it needs (`revalidateTxsFor`, ouroboros-consensus 12.0.1
+    /// `Mempool/Impl/Common.hs`). Returns how many left.
+    pub fn remove_judged(
+        &self,
+        refused: impl IntoIterator<Item = (TransactionHash, MempoolRemoveReason)>,
+    ) -> usize {
+        let mut left = Vec::new();
+        for (hash, reason) in refused {
+            if let Some(tx) = self.remove_tx_inner(&hash, false, reason, &mut left) {
+                let mut dependents = self.dependents.write();
+                for id in output_ids(&tx) {
+                    dependents.remove(&id);
+                }
+            }
+        }
+        left.len()
     }
 
     /// Revalidate all mempool transactions against a validator closure.
@@ -4704,10 +4736,15 @@ mod tests {
         mempool.remove_tx(&c_h).expect("removed");
         mempool.add_tx(c_h, c, 100).unwrap();
 
-        let picked =
-            mempool.get_txs_for_block_filtered(10, 1_000_000, u64::MAX, u64::MAX, u64::MAX, |_| {
-                Some(0)
-            });
+        let picked = mempool.get_txs_for_block_filtered(
+            10,
+            1_000_000,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            None,
+            |_| Some(0),
+        );
         let hashes: Vec<_> = picked.iter().map(|tx| tx.hash).collect();
         assert_eq!(hashes, vec![p_h, c_h]);
     }
@@ -5894,9 +5931,10 @@ mod tests {
 
         // A block that leaves one of them out.
         let selected = |refused: TransactionHash| {
-            let accept = |tx: &Transaction| (tx.hash != refused).then_some(0);
+            let accept = |tx: &Arc<Transaction>| (tx.hash != refused).then_some(0);
             let max = u64::MAX;
-            let txs = pool().get_txs_for_block_filtered(10, usize::MAX, max, max, max, accept);
+            let txs =
+                pool().get_txs_for_block_filtered(10, usize::MAX, max, max, max, None, accept);
             txs.iter().map(|tx| tx.hash).collect::<Vec<_>>()
         };
         assert_eq!(selected(invalid), [root, valid, child]);

@@ -335,6 +335,7 @@ fn the_long_running_tasks_are_linked() {
                 "freeze watchdog",
                 "ledger peers",
                 "ledger watchdog",
+                "mempool sync",
                 "metrics server",
                 "node-to-client server",
                 "node-to-node server",

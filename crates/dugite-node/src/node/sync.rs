@@ -477,81 +477,18 @@ impl Node {
         // Every rollback of a fork switch, those for a block it refuses included.
         let judge_pool = !self.switching_fork.is_under_way();
         let tip_before = self.ledger_state.read().await.tip.point.clone();
-        // The generation before the rollback. With `judge_pool` the inner rollback's slow
-        // path runs the atomic revalidation (`Mempool::revalidate_atomically`), which
-        // ADVANCES the generation under
-        // the admission locks it holds (a submitter parked on them must not insert a tx the
-        // pass never saw). Between this read and the inner rollback's return the generation is
-        // advanced by that pass and by nothing else that runs:
-        //  * block apply (`observe_phase2_basis`) cannot run concurrently: it is reached only
-        //    through `sync_mempool_with_ledger` and `Node::run`, which take `&mut self`, so
-        //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
-        //    lock does NOT give this: the rollback drops it several times.)
-        //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->
-        //    `rollback_ledger_and_settle`) is the one other advancer, and it advances at most
-        //    once. It cannot add to the outer rollback's own advance. The outer reaches the
-        //    bridge from two places of `handle_rollback_inner`: a target ahead of the ledger,
-        //    where it returns the bridge's result, and a restored snapshot below the target,
-        //    where it returns if the bridge did not get there. A bridge that nested refused a
-        //    block, so it did not get there. Both return before the revalidation pass (step 3)
-        //    that advances: an outer that nests has run no pass, and the pair of them advance
-        //    once. (The sync window of step 3 is opened after both too, so the nested
-        //    rollback's window is not taken under the outer's: a window is not re-entrant.)
-        //  * the submit paths only read the generation.
-        // A future `&self` apply path would break this invariant in release builds, where the
-        // `debug_assert!` below is compiled out.
-        let generation_before = self.mempool.phase2_generation();
-        let rolled_back = self.handle_rollback_inner(rollback_point, judge_pool).await;
-        let generation_after = self.mempool.phase2_generation();
-        // At most the one pass advance (a switch, and a rollback with an empty pool, run no
-        // pass: none).
-        debug_assert!(
-            generation_after.wrapping_sub(generation_before) <= 1,
-            "only the rollback's own revalidation pass advances the generation during a rollback"
-        );
-        // EVERY rollback path that MOVES the ledger (the LedgerSeq fast path included)
-        // forgets the Phase-2 basis: the next applied block re-runs Phase-2 once for what is
-        // pooled. A rollback to the tip the ledger already has (a future-block rejection
-        // rolls back to the current tip, with no penalty for the peer) changes nothing the
-        // Phase-2 verdicts stand on, and must not cost a whole-pool re-run or refuse the
-        // validations in flight.
+        let rolled_back = self.handle_rollback_inner(rollback_point).await;
         let tip_after = self.ledger_state.read().await.tip.point.clone();
-        if tip_after != tip_before {
-            // The advance waits for the submitter that is judging a tx, as every other change
-            // of the basis does (the sync windows): Haskell's `doAddTx` judges a tx against the
-            // mempool's own state and adds it under one lock, and never finds that the ledger
-            // moved on (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs` L207-317). A tx judged
-            // before this rollback is thereby in the pool before the basis is forgotten, like
-            // one admitted a moment earlier, and the re-run the forgotten basis forces at the
-            // next block judges it; one judged after it reads the new generation. So no
-            // submission finds its basis moved by a rollback, however many follow one another.
-            //
-            // Lock order: the pool's state, then the basis lock below (`Mempool::state`). This
-            // task holds neither a sync window (the pass's closed when the inner rollback
-            // returned) nor a ledger guard here, and the submitter that holds the state needs
-            // only the ledger read.
-            let _state = self.mempool.lock_state().await;
-            let mut recorded = self
-                .mempool_phase2_basis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // The pass above already advanced the generation for this switch. Advancing again
-            // would spend a second of a submitter's `MAX_STALE_BASIS_RETRIES` on one event: a
-            // slow-path switch would then cost three advances (pass, forget, the next block's
-            // re-run) against three attempts, and an honest tx would be refused. A switch,
-            // and a rollback that found the pool empty, ran no pass, so they advance here.
-            super::forget_phase2_basis(
-                &mut recorded,
-                &self.mempool,
-                generation_after == generation_before,
-            );
-            self.phase2_basis_forgotten_by_rollback
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
-        // A rollback across a protocol-parameter change changes the mempool's capacity.
-        self.mempool_follows_the_ledger().await;
+        // The pool is judged against the ledger the rollback left: a tx admitted meanwhile may
+        // spend the outputs of a block taken back, and would be announced to peers until the
+        // next block. Its scripts run again, once, because the pool may hold txs that were
+        // validated under the parameters of either side. A rollback to where the ledger is (a
+        // refused block from the future) changes nothing, and must not cost that.
+        if tip_after != tip_before {
+            self.pool_sync.rolled_back(judge_pool).await;
+        }
         rolled_back
     }
 
@@ -658,9 +595,11 @@ impl Node {
             }
             let path = candidate.path;
             let mut ls = self.ledger_state.write().await;
-            self.mempool.forget_pooled_state();
             match tokio::task::block_in_place(|| ls.adopt_snapshot_with_utxo_store(snapshot)) {
-                Ok(true) => return PairedSnapshot::Adopted { path },
+                Ok(true) => {
+                    ls.utxo.utxo_set.share();
+                    return PairedSnapshot::Adopted { path };
+                }
                 Ok(false) => debug!(
                     snapshot = %path.display(),
                     "Ledger snapshot has no UTxO store snapshot saved with it; trying an older one"
@@ -899,7 +838,6 @@ impl Node {
             // Looked up before the ledger lock is taken.
             let tip_is_ebb = volatile && self.tip_is_byron_ebb_for(&block).await;
             let mut ls = self.ledger_state.write().await;
-            self.mempool.forget_pooled_state();
             let epoch = ls.epoch;
             if validate {
                 if !ls.utxo.utxo_set.store_is_paired() {
@@ -1170,7 +1108,7 @@ impl Node {
         );
     }
 
-    async fn handle_rollback_inner(&self, rollback_point: &Point, judge_pool: bool) -> bool {
+    async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
         // Chain selection writes genesis as slot 0 with an all-zero hash, the ledger as
         // `Origin` (`Point::denotes_origin`). One form from here on: compared as they
         // come, a ledger at genesis would seem not to be there.
@@ -1274,7 +1212,6 @@ impl Node {
         // Lock order: ledger_state before ledger_seq (per Node docs).
         {
             let mut ls = self.ledger_state.write().await;
-            self.mempool.forget_pooled_state();
             let mut seq = self.ledger_seq.write().await;
             if let Some(n) = ls.rollback_via_seq(&mut seq, rollback_point) {
                 // Publish view after rollback (#651 P2 / #652 P0).
@@ -1289,17 +1226,6 @@ impl Node {
                 // mempool/forge tip thought we were, the live tip is now correct
                 // and downstream callers (mempool TTL sweep, BlockFetch decision)
                 // will pick up the new tip on their next iteration.
-                //
-                // The pool is judged against the ledger the rollback left, as on the slow
-                // path. Outside a fork switch the blocks taken back were refused after they
-                // were applied; a tx admitted meanwhile may spend their outputs, and would be
-                // announced to peers until the next block's sweep. The guards go first: the
-                // pass waits for the submitters, which read the ledger.
-                drop(seq);
-                drop(ls);
-                if judge_pool {
-                    self.judge_pool_after_rollback().await;
-                }
                 return true;
             }
             // Else: fall through to the snapshot-reload slow path.  This
@@ -1480,135 +1406,7 @@ impl Node {
             fragment.rollback_to(rollback_point);
         }
 
-        // 3. Re-validate mempool transactions against the rolled-back ledger state, except
-        // during a fork switch, which syncs the pool once its replay is over
-        // (`Node::switching_fork`).
-        //
-        // Every INSERT is excluded for the pass (`Mempool::revalidate_atomically`, which follows
-        // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
-        // L529-692, committing under the state lock at L651-681): the pool goes straight from
-        // its old set to the revalidated one. Only the insert is excluded, so a submission
-        // validated before the pass and inserted after it is not judged against this ledger
-        // (the per-block sweep catches it). The LedgerSeq fast path above runs the same pass.
-        // Draining it first and re-adding afterwards left
-        // it empty and open to submissions in between; those filled it to capacity and the
-        // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
-        // on every slow-path rollback.
-        //
-        // The pass is one sync window (`Mempool::begin_sync`), opened BEFORE the ledger read it
-        // judges against: no submitter judges against the pool, or inserts into it, while the
-        // pass prunes it, and the parked ones are woken once, when it ends. The window is not
-        // opened for the rollback as a whole (this function can be re-entered for a nested
-        // rollback, and a window is not re-entrant): only here, where nothing below re-enters.
-        // Lock order: the window, then the ledger read.
-        if judge_pool {
-            self.judge_pool_after_rollback().await;
-        }
-
         true
-    }
-
-    /// The pass over the pool after a rollback outside a fork switch, on either path: every
-    /// pooled tx is judged against the rolled-back ledger, in the pool's order
-    /// (`forge_snapshot::revalidate_pool_after_rollback`). Haskell's mempool syncs with every
-    /// ledger state that becomes the tip (`forkSyncStateOnTipPointChange`, ouroboros-consensus
-    /// 5.5.0.0 `Mempool/Init.hs` L54-64; `implSyncWithLedger`, `Mempool/Update.hs` L530-692).
-    ///
-    /// It opens one sync window (`Mempool::begin_sync`) BEFORE the ledger read it judges
-    /// against, and before it looks whether the pool is empty: a submitter that is judging a tx
-    /// on the ledger from before the rollback inserts it first, and the pass judges it. The
-    /// caller holds no ledger guard and no window (a window is not re-entrant; a nested
-    /// rollback returns before its outer one gets here). Lock order: the window, then the
-    /// ledger read.
-    async fn judge_pool_after_rollback(&self) {
-        let window = self.mempool.begin_sync().await;
-        let pending_count = self.mempool.len();
-        // An empty pool needs no pass: the window closes here.
-        let window = (pending_count > 0).then_some(window);
-        if pending_count > 0 {
-            let window = window.expect("opened for a non-empty pool");
-            // Owned, so the pass can run on the blocking pool.
-            let ledger = self.ledger_state.clone().read_owned().await;
-            let ledger_era = self.era_history.read().await.current_era();
-            let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
-            // Inject the live safe-zone horizon into the SlotConfig so the
-            // post-rollback re-admission path also rejects past-horizon
-            // Plutus txs (mirrors Haskell `TimeTranslationPastHorizon`).
-            // Without this, a tx admitted before a rollback would silently
-            // be re-admitted to the mempool even if its validity bound now
-            // crosses the new horizon.
-            let slot_config = {
-                let history = self.era_history.read().await;
-                super::forge_snapshot::with_horizon(ledger.slot_config, &history, &ledger.tip.point)
-            };
-            // A REAPPLY, as Haskell's revalidation is (`revalidateTxsFor'` calls `reapplyTxs`,
-            // ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs` L494; the ledger reapplies
-            // with `ValidateSuchThat (notElem lblStatic)`, cardano-ledger `Shelley/API/
-            // Mempool.hs` L313-318, and Plutus evaluation is `lblStatic`, `Alonzo/Rules/
-            // Utxos.hs` L180-182, L418): every state-dependent predicate, Phase-2 only when the
-            // Phase-2 basis changed across the rollback (the same rule the post-block sweep
-            // follows). The rolled-back ledger's basis is the one the pool stands on from here.
-            let rerun_phase2 = {
-                let mut recorded = self
-                    .mempool_phase2_basis
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)
-            };
-            let pool = self.mempool.clone();
-
-            // The capacity is recomputed from the rolled-back ledger in the same critical
-            // section. Every valid tx is kept whatever it is (`Mempool/Impl/Common.hs`
-            // L108-115); a tx rejected here leaves with its in-pool descendants. The pass runs
-            // on the blocking pool, so the admission locks it holds never occupy a runtime
-            // worker.
-            let pass = tokio::task::spawn_blocking(move || {
-                let removed = super::forge_snapshot::revalidate_pool_after_rollback(
-                    &pool,
-                    &window,
-                    &ledger,
-                    ledger_era,
-                    mempool_slot.0,
-                    &slot_config,
-                    rerun_phase2,
-                );
-                // The pass is over: submitters judge the pool it left, and the parked ones wake.
-                drop(window);
-                removed
-            });
-            match pass.await {
-                Ok(removed) => {
-                    // The pass's own list, cascaded descendants included: a submission
-                    // admitted after it must not be counted as a tx it replaced, and a
-                    // spending chain that falls with its first tx counts in full.
-                    let evicted = removed.len();
-                    info!(
-                        total = pending_count,
-                        revalidated = pending_count.saturating_sub(evicted),
-                        evicted,
-                        rerun_phase2,
-                        "Re-validated mempool txs after rollback"
-                    );
-                    // The pool changed: the gauges follow now, not at the next block.
-                    self.metrics.set_mempool_count(self.mempool.len() as u64);
-                    self.metrics.mempool_bytes.store(
-                        self.mempool.total_bytes() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-                Err(e) => match e.try_into_panic() {
-                    Ok(panic) => std::panic::resume_unwind(panic),
-                    // Only a runtime shutting down cancels a blocking task.
-                    Err(_) => warn!(
-                        total = pending_count,
-                        "Rollback re-validation of the mempool cancelled (shutdown)"
-                    ),
-                },
-            }
-            // The basis stays RECORDED above (its return value is `rerun_phase2` of this pass):
-            // `handle_ledger_rollback_boxed` forgets it AFTER this returns, this slow path
-            // included, so the next applied block's sweep re-runs Phase-2 once.
-        }
     }
 
     // NOTE: chain_sync_loop and its helper methods

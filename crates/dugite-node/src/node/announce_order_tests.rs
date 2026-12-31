@@ -318,9 +318,7 @@ pub(super) async fn pool_a_refused_block(h: &mut Harness) -> (Hash32, Hash32) {
         ls.epochs.protocol_params.cost_models = cost_models.clone();
         // The pool's Phase-2 verdicts stand on the tip's basis: the forge keeps the failing tx,
         // and the node's own ValidateAll apply refuses the block it makes.
-        *h.node.mempool_phase2_basis.lock().unwrap() = Some(
-            dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
-        );
+        h.node.pool_sync.set_basis(&ls.epochs.protocol_params);
         // The refused block is undone from the LedgerSeq, so it must know the stake and the
         // parameters given to the ledger directly: without them the node leads no later slot.
         let anchor = ls.clone_without_utxos();

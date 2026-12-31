@@ -1,0 +1,339 @@
+//! How long after the start of its slot a block is made when the mempool is full and a block was
+//! applied just before.
+//!
+//! cardano-node judges the mempool again on a thread of its own (`forkSyncStateOnTipPointChange`),
+//! and a forger takes what it has judged in 0.1 s (`unpreparedTimeLimit`, `NodeKernel/Forge.hs`).
+
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use dugite_primitives::transaction::*;
+use dugite_primitives::value::{Lovelace, Value};
+
+use super::era_tag_tests::Harness;
+use super::forge_cost_tests::heap_in_use;
+use super::mempool_capacity_tests::{output, params, tx_bytes, txin, Shape, CONWAY, FUND};
+use super::pool_sync_tests::{conflicting, deliver, in_step, submit_tx};
+use super::startup_replay_tests::{lsm_storage, output_to, spender};
+
+const PV: u64 = 10;
+/// What a mempool holds from Dijkstra on: two blocks of 64 512 bytes and two endorser blocks.
+const POOL_BYTES: u32 = 25_294_848;
+
+/// What the mempool is full of.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Kind {
+    /// Payments with a datum of this many bytes, or none.
+    Payment(usize),
+    /// Mints under a script, with this many reference inputs that hold a script.
+    Script(u32),
+}
+
+/// The `i`-th transaction, which spends `txin(i, 0x10)`.
+pub(super) fn transaction(kind: Kind, i: u32) -> (Transaction, usize) {
+    let bytes = match kind {
+        Kind::Script(reference_inputs) => {
+            let shape = Shape {
+                fee: 2_000_000,
+                ex_units: Some(ExUnits {
+                    mem: 1_000,
+                    steps: 500_000,
+                }),
+                reference_inputs,
+                datum_len: 0,
+            };
+            tx_bytes(i, shape, &params())
+        }
+        Kind::Payment(datum) => {
+            let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+            tx.era = Era::Conway;
+            tx.is_valid = true;
+            tx.body.inputs = vec![txin(i, 0x10)];
+            tx.body.outputs = vec![output_to(&spender(), FUND - 2_000_000)];
+            if datum > 0 {
+                tx.body.outputs[0].datum = OutputDatum::InlineDatum {
+                    data: PlutusData::List(vec![PlutusData::Bytes(vec![7; 64]); datum / 66]),
+                    raw_cbor: None,
+                };
+            }
+            tx.body.fee = Lovelace(2_000_000);
+            let bytes = dugite_serialization::encode_transaction(&tx);
+            let id = dugite_serialization::decode_transaction(CONWAY, &bytes)
+                .unwrap()
+                .hash;
+            let key = super::mempool_capacity_tests::sk();
+            tx.witness_set.vkey_witnesses = vec![VKeyWitness {
+                vkey: key.verification_key().to_bytes().to_vec(),
+                signature: key.sign(id.as_bytes()),
+            }];
+            dugite_serialization::encode_transaction(&tx)
+        }
+    };
+    let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
+    (tx, bytes.len())
+}
+
+/// A node whose mempool is full, or has `limit` transactions.
+pub(super) async fn node_with_a_full_pool(kind: Kind, limit: u32) -> (Harness, (u64, Hash32), u32) {
+    let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    h.enable_forging().await;
+    let pool = Arc::clone(&h.node.mempool);
+    pool.set_capacity_override(Some(POOL_BYTES));
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let ours = params();
+        let theirs = &mut ls.epochs.protocol_params;
+        theirs.cost_models = ours.cost_models;
+        theirs.max_block_body_size = 65_536;
+        theirs.max_tx_size = 16_384;
+        theirs.max_block_ex_units = ExUnits {
+            mem: 1 << 40,
+            steps: 1 << 50,
+        };
+        for r in 0..8 {
+            let mut held = output(
+                super::mempool_capacity_tests::key_address(),
+                Value::lovelace(50_000_000),
+            );
+            held.script_ref = Some(ScriptRef::PlutusV3(vec![0x4d; 100]));
+            ls.utxo.utxo_set.insert(txin(r, 0x30), held);
+        }
+    }
+    h.node.mempool_follows_the_ledger().await;
+    // As after a block with these parameters: the scripts need not run again.
+    let params = h
+        .node
+        .ledger_state
+        .read()
+        .await
+        .epochs
+        .protocol_params
+        .clone();
+    h.node.pool_sync.set_basis(&params);
+    let mut ls = h.node.ledger_state.write().await;
+    let mut added = 0;
+    while added < limit {
+        let (tx, size) = transaction(kind, added);
+        let address = super::mempool_capacity_tests::key_address;
+        let set = &mut ls.utxo.utxo_set;
+        set.insert(txin(added, 0x10), output(address(), Value::lovelace(FUND)));
+        set.insert(
+            txin(added, 0x11),
+            output(address(), Value::lovelace(20_000_000)),
+        );
+        if pool.add_tx(tx.hash, tx, size).is_err() {
+            break;
+        }
+        added += 1;
+    }
+    drop(ls);
+    // The pool gets its ledger, as it would have with its first submitter.
+    h.node.pool_sync.ledger_moved(&[]).await;
+    assert_eq!(h.node.mempool.len(), added as usize);
+    (h, tip, added)
+}
+
+/// Give the node's ledger the accounts, the pools, the governance state and the UTxO set of a real
+/// ledger: `state.bin` and `utxo-store` in this directory, a copy that may be written to. The
+/// chain, and who leads it, stay the test's.
+async fn of_the_size_of(h: &Harness, dir: &std::path::Path) {
+    let mut real = dugite_ledger::LedgerState::load_snapshot(&dir.join("state.bin")).unwrap();
+    let Point::Specific(slot, _) = real.tip.point else {
+        panic!("a real ledger has a tip");
+    };
+    let store = dugite_ledger::utxo_store::UtxoStore::open_from_snapshot(
+        dir.join("utxo-store"),
+        &format!("slot-{}", slot.0),
+    );
+    real.attach_utxo_store(store.unwrap()).unwrap();
+    let mut ls = h.node.ledger_state.write().await;
+    let mut funded = Vec::new();
+    ls.utxo
+        .utxo_set
+        .scan_all(|input, output| funded.push((input.clone(), output.clone())));
+    let ours = std::mem::replace(&mut ls.certs, real.certs);
+    let ours = ours.pool_params.iter().map(|(k, v)| (*k, v.clone()));
+    Arc::make_mut(&mut ls.certs.pool_params).extend(ours);
+    ls.gov = real.gov;
+    ls.utxo.utxo_set = real.utxo.utxo_set;
+    for (input, output) in funded {
+        ls.utxo.utxo_set.insert(input, output);
+    }
+    println!(
+        "COST ledger: {} outputs, {} accounts, {} pools",
+        ls.utxo.utxo_set.len(),
+        ls.certs.reward_accounts.len(),
+        ls.certs.pool_params.len()
+    );
+    let anchor = ls.clone_without_utxos();
+    h.node.ledger_seq.write().await.reset_anchor(anchor);
+}
+
+/// Our block in the first slot after `tip` that we lead: how long after the start of that slot it
+/// is announced, and how many transactions it has.
+async fn ours(h: &mut Harness, tip: (u64, Hash32)) -> (Duration, usize, (u64, Hash32)) {
+    for slot in tip.0 + 1..tip.0 + 200 {
+        let start = Instant::now();
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        let took = start.elapsed();
+        let Point::Specific(at, hash) = h.ledger_tip_point().await else {
+            continue;
+        };
+        if at.0 == slot {
+            let stored = h.node.chain_db.read().await.get_block(&hash);
+            let txs = h.decode(&stored.unwrap().unwrap()).unwrap().transactions;
+            return (took, txs.len(), (slot, hash));
+        }
+    }
+    panic!("no slot was ours");
+}
+
+/// `DUGITE_LEDGER_DIR` names the directory of a real ledger ([`of_the_size_of`]), if any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement on a pool of 25 MB, meaningful in release only"]
+async fn delay_of_a_forged_block_behind_a_full_pool() {
+    let real = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
+    for kind in [
+        Kind::Payment(15_000),
+        Kind::Payment(0),
+        Kind::Script(1),
+        Kind::Script(8),
+    ] {
+        let (mut h, tip, added) = node_with_a_full_pool(kind, u32::MAX).await;
+        if let Some(dir) = &real {
+            of_the_size_of(&h, dir).await;
+        }
+        println!("COST {kind:?}: {added} pooled");
+        let last = *h.node.mempool.tx_hashes_ordered().last().unwrap();
+        let last = h.node.mempool.remove_tx(&last).expect("pooled");
+        // The node removes nothing outside of a pass.
+        h.node.pool_sync.ledger_moved(&[]).await;
+        h.node.pool_sync.test.in_background.store(true, SeqCst);
+
+        let start = Instant::now();
+        let tip = deliver(&mut h, tip, 2, vec![conflicting(0)]).await;
+        let behind = Instant::now();
+        println!("COST   a block, with its making: {:?}", start.elapsed());
+        let submitted = submit_tx(&h, (*last).clone());
+        // Let the pass begin, and the submitter find the pool behind.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let busy = h.node.pool_sync.is_busy();
+        let (took, txs, tip) = ours(&mut h, tip).await;
+        println!("COST   our block, {txs} txs: {took:?} (judging the pool: {busy})");
+        submitted.await.unwrap();
+        println!(
+            "COST   a submitter was in after {:?} at most, our block in between",
+            behind.elapsed()
+        );
+        in_step(&h).await;
+
+        let tip = deliver(&mut h, tip, 4, vec![]).await;
+        let behind = Instant::now();
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 5, tip.1)
+            .await;
+        let busy = h.node.pool_sync.is_busy();
+        let start = Instant::now();
+        let block = h.deliver(&cbor).await;
+        assert_eq!(
+            h.ledger_tip_point().await,
+            Point::Specific(SlotNo(slot), *block.hash())
+        );
+        println!(
+            "COST   the next block: {:?} (judging the pool: {busy})",
+            start.elapsed()
+        );
+        in_step(&h).await;
+        println!(
+            "COST   in step {:?} after the first of two blocks",
+            behind.elapsed()
+        );
+
+        let before = heap_in_use();
+        let mut copies = Vec::new();
+        let start = Instant::now();
+        let ls = h.node.ledger_state.read().await;
+        for _ in 0..10 {
+            copies.push(ls.clone_for_mempool());
+        }
+        drop(ls);
+        let took = start.elapsed() / 10;
+        let kib = |from: Option<usize>| {
+            let used = from.zip(heap_in_use());
+            used.map(|(a, b)| b.saturating_sub(a) >> 10)
+        };
+        println!(
+            "COST   a copy of the ledger: {took:?}, {:?} KiB for ten",
+            kib(before)
+        );
+        let before = heap_in_use();
+        let tip = (slot, *block.hash());
+        deliver(&mut h, tip, 6, vec![conflicting(added - 2)]).await;
+        println!(
+            "COST   and a block applied beside them: {:?} KiB more",
+            kib(before)
+        );
+        in_step(&h).await;
+    }
+}
+
+/// What a copy per block costs a UTxO set in memory, of the size of the one in `DUGITE_LEDGER_DIR`.
+#[test]
+#[ignore = "a measurement on a real ledger, meaningful in release only"]
+fn cost_of_a_copy_of_a_utxo_set_in_memory() {
+    const CHANGES: usize = 600;
+    const BLOCKS: usize = 200;
+    let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
+    let dir = dir.expect("DUGITE_LEDGER_DIR");
+    let real = dugite_ledger::LedgerState::load_snapshot(&dir.join("state.bin")).unwrap();
+    let Point::Specific(slot, _) = real.tip.point else {
+        panic!("a real ledger has a tip");
+    };
+    let snapshot = format!("slot-{}", slot.0);
+    let store =
+        dugite_ledger::utxo_store::UtxoStore::open_from_snapshot(dir.join("utxo-store"), &snapshot);
+    let mut stored = real;
+    stored.attach_utxo_store(store.unwrap()).unwrap();
+    let mut set = dugite_ledger::utxo::UtxoSet::new();
+    let mut spent = Vec::new();
+    let mut n = 0;
+    stored.utxo.utxo_set.scan_all(|input, output| {
+        if n % 8 == 0 && spent.len() < 3 * CHANGES * BLOCKS {
+            spent.push(input.clone());
+        }
+        n += 1;
+        set.insert(input.clone(), output.clone());
+    });
+    println!("COST {} outputs in memory", set.len());
+    assert_eq!(spent.len(), 3 * CHANGES * BLOCKS);
+    let mut spent = spent.into_iter();
+    // A block spends so many outputs and makes as many.
+    let mut blocks = |set: &mut dugite_ledger::utxo::UtxoSet, copy: bool| {
+        let mut kept = None;
+        let start = Instant::now();
+        for _ in 0..BLOCKS {
+            if copy {
+                kept = Some(set.as_it_is());
+            }
+            for mut input in spent.by_ref().take(CHANGES) {
+                let output = set.remove(&input).expect("unspent");
+                input.index += 1000;
+                set.insert(input, output);
+            }
+        }
+        drop(kept);
+        start.elapsed() / BLOCKS as u32
+    };
+    println!("COST   a block, no copy: {:?}", blocks(&mut set, false));
+    let start = Instant::now();
+    set.share();
+    println!("COST   shared once: {:?}", start.elapsed());
+    println!("COST   a block, shared: {:?}", blocks(&mut set, false));
+    println!("COST   a block and a copy: {:?}", blocks(&mut set, true));
+}

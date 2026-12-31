@@ -8,8 +8,7 @@
 
 use super::era_tag_tests::Harness;
 use super::forge_snapshot::{
-    mempool_slot, pool_base, pooled_tx_verdict, rematch_pool, revalidate_pool_after_rollback,
-    sweep_pool_after_block, PooledTxRefusal,
+    mempool_slot, pool_base, pooled_tx_verdict, sync_pool, PooledTxRefusal,
 };
 use super::mempool_chain_tests::{conway, key, out, setup, FEE};
 use super::serve::{admit_n2c_tx, LedgerTxValidator};
@@ -390,7 +389,14 @@ impl Node {
             .remove_txs_with_reason(mined, MempoolRemoveReason::Mined);
         let ls = self.validator.ledger.read().await;
         let slot = mempool_slot(&ls.tip.point).0;
-        sweep_pool_after_block(&self.pool, &ls, slot, &self.validator.slot_config, false)
+        sync_pool(
+            &self.pool,
+            &ls,
+            ls.era,
+            slot,
+            &self.validator.slot_config,
+            false,
+        )
     }
 
     async fn block_with(&self, mined: &[Hash32]) -> Vec<Hash32> {
@@ -401,11 +407,11 @@ impl Node {
 
     async fn roll_back_to(&self, ledger: &LedgerState) -> Vec<Hash32> {
         *self.validator.ledger.write().await = ledger.clone();
-        let window = self.pool.begin_sync().await;
+        let _window = self.pool.begin_sync().await;
         let ls = self.validator.ledger.read().await;
         let slot = mempool_slot(&ls.tip.point).0;
         let config = &self.validator.slot_config;
-        revalidate_pool_after_rollback(&self.pool, &window, &ls, ls.era, slot, config, false)
+        sync_pool(&self.pool, &ls, ls.era, slot, config, false)
     }
 
     fn pooled(&self, hash: &Hash32) -> Transaction {
@@ -430,7 +436,8 @@ impl Node {
         };
         let kept = self
             .pool
-            .context_after_pool::<PooledTxRefusal>(base, &probe, false, judge);
+            .context_after_pool::<PooledTxRefusal>(base, &probe, false, judge)
+            .expect("no sync is due");
 
         let mut reference = ls.clone();
         let mut outputs = Vec::new();
@@ -464,7 +471,7 @@ impl Node {
                 "after {after}"
             );
             assert_same_certs(certs, &reference.certs, after);
-            let view = utxo.view(&ls.utxo.utxo_set, &self.pool);
+            let view = utxo.view(&ls.utxo.utxo_set);
             for output in &outputs {
                 assert_eq!(
                     dugite_ledger::utxo::UtxoLookup::lookup(&view, output).map(|o| o.value),
@@ -932,7 +939,8 @@ async fn a_pool_re_decoded_at_a_hard_fork_is_judged_in_its_order() {
             let _window = n.pool.begin_sync().await;
             let ls = n.validator.ledger.read().await;
             let slot = mempool_slot(&ls.tip.point).0;
-            let evicted = rematch_pool(&n.pool, &ls, conway(), slot, &n.validator.slot_config);
+            let evicted =
+                sync_pool(&n.pool, &ls, ls.era, slot, &n.validator.slot_config, false).len();
             assert_eq!(evicted, usize::from(first.is_none()), "{first:?}");
         }
         let left: Vec<_> = a.into_iter().chain(first.map(|_| b)).collect();

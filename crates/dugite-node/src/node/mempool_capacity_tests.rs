@@ -750,9 +750,8 @@ async fn the_capacity_is_that_of_the_next_slot() {
         let ls = ledger();
         let slot = super::forge_snapshot::mempool_slot(&ls.tip.point).0;
         let window = f.mempool.begin_sync().await;
-        super::forge_snapshot::revalidate_pool_after_rollback(
+        super::forge_snapshot::sync_pool(
             &f.mempool,
-            &window,
             &ls,
             Era::Conway,
             slot,
@@ -1035,7 +1034,7 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
         .unwrap()
         .clone();
     let hex = hash.to_hex();
-    let dropped: Vec<_> = seen.iter().filter(|(_, h)| *h == hex).collect();
+    let dropped: Vec<_> = seen.iter().filter(|(_, txs)| txs.contains(&hex)).collect();
     assert_eq!(dropped.len(), 1, "the pass judged and dropped it: {seen:?}");
     assert_ne!(
         dropped[0].0, caller,
@@ -1115,8 +1114,9 @@ async fn a_fast_path_rollback_judges_the_pool_outside_a_fork_switch_only() {
             u64::from(switching),
             "the gauges follow the pass"
         );
-        // One event for a submitter, whether the pass advanced the generation or the wrapper.
-        assert_eq!(h.node.mempool.phase2_generation(), generation + 1);
+        // One event for a submitter, with the pass.
+        let passes = u64::from(!switching);
+        assert_eq!(h.node.mempool.phase2_generation(), generation + passes);
     }
 }
 
@@ -2107,7 +2107,7 @@ async fn a_slow_path_rollback_reruns_phase2_and_evicts_a_tx_whose_script_now_fai
     }
     let (h, _) = super::rollback_window_tests::restart(h, &storage).await;
     assert!(
-        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
+        h.node.pool_sync.basis().is_none(),
         "a fresh process has recorded no basis"
     );
 

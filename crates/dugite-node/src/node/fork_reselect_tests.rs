@@ -300,68 +300,35 @@ async fn a_switch_a_bad_body_ends_at_the_intersection_is_followed() {
     a_switch_that_ends_at_the_intersection(false).await;
 }
 
-/// The metrics and the state for local clients follow a switch before the pool does: the sync of
-/// the pool waits for a submitter that is judging a tx, and nobody else may wait for that one.
-///
-/// The test takes the pool's lock each time the switch has given it back, and is first in line
-/// for the next time while it holds it, until the switch is over and only the sync is left.
+/// A switch does not wait for the pool, which follows it when no submitter is judging a tx any
+/// more. The metrics and the state for local clients are at its end by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_is_shown_before_the_pool_has_followed_it() {
     use std::sync::atomic::Ordering::SeqCst;
-    use std::time::Duration;
     let scene = ends_at_the_intersection(true).await;
     let (mut h, a) = (scene.h, scene.a);
     let node = &h.node;
-    let (mempool, metrics) = (node.mempool.clone(), node.metrics.clone());
-    let (states, switching) = (node.local_states.clone(), node.switching_fork.clone());
+    let (mempool, sync) = (node.mempool.clone(), node.pool_sync.clone());
+    sync.test.in_background.store(true, SeqCst);
+    let (states, metrics) = (node.local_states.clone(), node.metrics.clone());
     let before = states.current().await.expect("a state").tip.point.clone();
     assert_eq!(before, point(scene.x), "control");
     let pooled = mempool.tx_hashes_ordered();
 
     let a_slot = dugite_primitives::time::SlotNo(a.0);
-    let mut judging = mempool.lock_state().await;
-    let mut switch =
-        Box::pin(
-            h.node
-                .apply_fork_switch_plan(None, a.1, a_slot, vec![scene.x.1], scene.fork),
-        );
-    let mut held = 0;
-    loop {
-        held += 1;
-        let waits = tokio::time::timeout(Duration::from_millis(200), &mut switch).await;
-        assert!(waits.is_err(), "the sync waits for the submitter");
-        if held > 1 && !switching.is_under_way() {
-            break;
-        }
-        let mut next = std::pin::pin!(mempool.lock_state());
-        assert!(futures::poll!(&mut next).is_pending(), "next in line");
-        drop(judging);
-        judging = tokio::select! {
-            biased;
-            guard = &mut next => guard,
-            () = &mut switch => panic!("the switch has ended past the pool's lock"),
-        };
-    }
-    let shown = async {
-        loop {
-            let slot = metrics.slot_number.load(SeqCst);
-            let state = states.current().await.expect("a state").tip.point.clone();
-            if (slot, &state) == (a.0, &point(a)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    tokio::select! {
-        shown = tokio::time::timeout(Duration::from_secs(20), shown) => {
-            shown.expect("the metrics and the state for queries wait for the pool");
-        }
-        () = &mut switch => panic!("the sync waits for the submitter"),
-    }
+    let judging = mempool.lock_state().await;
+    let switch = h
+        .node
+        .apply_fork_switch_plan(None, a.1, a_slot, vec![scene.x.1], scene.fork);
+    let switch = tokio::time::timeout(std::time::Duration::from_secs(20), switch);
+    switch.await.expect("it does not wait for the submitter");
+    assert_eq!(metrics.slot_number.load(SeqCst), a.0);
+    let state = states.current().await.expect("a state").tip.point.clone();
+    assert_eq!(state, point(a));
     assert_eq!(mempool.tx_hashes_ordered(), pooled, "not judged yet");
 
     drop(judging);
-    switch.await;
+    sync.idle().await;
     assert_eq!(mempool.tx_hashes_ordered(), vec![scene.expiring]);
     // With chain selection, X would have been selected again.
     let visible = &h.node.visible_chain;

@@ -2840,7 +2840,7 @@ impl LedgerState {
     /// empty DiffSeq. All non-UTxO state (delegations, pools, rewards,
     /// governance, epochs, consensus) is cloned normally.
     pub fn clone_without_utxos(&self) -> Self {
-        self.clone_with_epochs(self.epochs.clone())
+        self.clone_with(self.certs.clone(), self.epochs.clone())
     }
 
     /// A copy to answer local queries from, made under the ledger's lock: without the UTxO
@@ -2851,7 +2851,39 @@ impl LedgerState {
     /// `stake_map` and `script_stake_credentials`, which are copied. The original pays for
     /// what is shared when it changes it while the copy lives, so drop the copy soon.
     pub fn clone_for_queries(&self) -> Self {
-        self.clone_with_epochs(self.epochs.clone_for_queries())
+        self.clone_with(self.certs.clone(), self.epochs.clone_for_queries())
+    }
+
+    /// A copy to judge the mempool on while blocks are applied, made under the ledger's lock.
+    /// Its UTxO set is [`UtxoSet::as_it_is`].
+    ///
+    /// Everything of the size of the chain in it is shared with the original. The two maps over
+    /// all accounts that are not persistent, the instant stake and the markers of script
+    /// credentials, are left out: no rule for a transaction reads them.
+    pub fn clone_for_mempool(&self) -> Self {
+        let c = &self.certs;
+        let certs = CertSubState {
+            stake_distribution: StakeDistributionState::default(),
+            script_stake_credentials: Default::default(),
+            delegations: c.delegations.clone(),
+            pool_params: Arc::clone(&c.pool_params),
+            future_pool_params: c.future_pool_params.clone(),
+            pending_retirements: c.pending_retirements.clone(),
+            vrf_key_hashes: c.vrf_key_hashes.clone(),
+            bls_key_hashes: c.bls_key_hashes.clone(),
+            reward_accounts: c.reward_accounts.clone(),
+            stake_key_deposits: c.stake_key_deposits.clone(),
+            pool_deposits: c.pool_deposits.clone(),
+            total_stake_key_deposits: c.total_stake_key_deposits,
+            pointer_map: c.pointer_map.clone(),
+            pending_mir_reserves: c.pending_mir_reserves.clone(),
+            pending_mir_treasury: c.pending_mir_treasury.clone(),
+            pending_mir_delta_reserves: c.pending_mir_delta_reserves,
+            pending_mir_delta_treasury: c.pending_mir_delta_treasury,
+        };
+        let mut copy = self.clone_with(certs, self.epochs.clone_for_queries());
+        copy.utxo.utxo_set = self.utxo.utxo_set.as_it_is();
+        copy
     }
 
     /// What `nesRu` is computed from, or `None` while there is no pulser.
@@ -2866,8 +2898,8 @@ impl LedgerState {
         })
     }
 
-    /// The state without its UTxO set, with `epochs` as its epoch part.
-    fn clone_with_epochs(&self, epochs: EpochSubState) -> Self {
+    /// The state without its UTxO set, with these as its certificate and epoch parts.
+    fn clone_with(&self, certs: CertSubState, epochs: EpochSubState) -> Self {
         LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::absent(),
@@ -2875,7 +2907,7 @@ impl LedgerState {
                 epoch_fees: self.utxo.epoch_fees,
                 pending_donations: self.utxo.pending_donations,
             },
-            certs: self.certs.clone(),
+            certs,
             gov: self.gov.clone(),
             consensus: self.consensus.clone(),
             epochs,

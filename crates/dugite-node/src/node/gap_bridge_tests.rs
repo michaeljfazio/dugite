@@ -89,11 +89,11 @@ async fn bridge_applies_an_honest_volatile_block() {
     assert!(h.peer_rx.try_recv().is_err(), "no one is punished");
 }
 
-/// The Phase-2 basis is forgotten, and the mempool's generation advanced, by a rollback that
-/// MOVES the ledger, and by no other: a rollback to the tip the ledger already has (what a
-/// future-block rejection does) changes nothing the verdicts stand on.
+/// The pool's scripts run again, once, after a rollback that MOVES the ledger, and after no other:
+/// a rollback to the tip the ledger already has (what a future-block rejection does) changes
+/// nothing the verdicts stand on.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
+async fn only_a_rollback_that_moves_the_ledger_runs_the_scripts_again() {
     let (mut h, tip) = harness().await;
     let params = h
         .node
@@ -103,51 +103,30 @@ async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
         .epochs
         .protocol_params
         .clone();
-    let recorded = || h.node.mempool_phase2_basis.lock().unwrap().is_some();
-    *h.node.mempool_phase2_basis.lock().unwrap() =
-        Some(dugite_ledger::validation::Phase2Basis::of(&params));
+    h.node.pool_sync.set_basis(&params);
     let generation = h.node.mempool.phase2_generation();
-    // The marker that makes the next block's Phase-2 re-run log as the rollback's.
-    let marked = |h: &super::era_tag_tests::Harness| {
-        h.node
-            .phase2_basis_forgotten_by_rollback
-            .load(std::sync::atomic::Ordering::SeqCst)
-    };
-
     // To the tip the ledger already has: nothing moved.
     assert!(h.node.handle_ledger_rollback(&point(tip)).await);
     assert_eq!(h.ledger_tip_point().await, point(tip));
-    assert!(recorded(), "a rollback that moves nothing keeps the basis");
     assert_eq!(h.node.mempool.phase2_generation(), generation);
-    assert!(!marked(&h));
 
     // A rollback that moves the ledger (here the gap bridge applying a stored block).
     let b2 = store_unapplied(&mut h, tip, 2, vec![]).await;
     assert!(h.node.handle_ledger_rollback(&point(b2)).await);
     assert_ne!(h.ledger_tip_point().await, point(tip));
-    assert!(
-        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
-        "a rollback that moves the ledger forgets the basis"
-    );
-    assert!(h.node.mempool.phase2_generation() > generation);
-    assert!(
-        marked(&h),
-        "the next block's re-run is logged as the rollback's"
-    );
+    assert_eq!(h.node.mempool.phase2_generation(), generation + 1);
+    assert!(h.node.pool_sync.basis().is_some(), "and that is done");
 
     // And a BACKWARD rollback inside the window (the LedgerSeq fast path): b3 and b4 are applied,
     // then the ledger returns to b3.
     let b3 = super::startup_replay_tests::extend(&mut h, b2.0 + 1, 3, b2.1).await;
-    assert!(!marked(&h), "the next applied block consumes the marker");
+    assert_eq!(h.node.mempool.phase2_generation(), generation + 1);
     let _b4 = super::startup_replay_tests::extend(&mut h, b3.0 + 1, 4, b3.1).await;
-    *h.node.mempool_phase2_basis.lock().unwrap() =
-        Some(dugite_ledger::validation::Phase2Basis::of(&params));
+    h.node.pool_sync.set_basis(&params);
     let generation = h.node.mempool.phase2_generation();
     assert!(h.node.handle_ledger_rollback(&point(b3)).await);
     assert_eq!(h.ledger_tip_point().await, point(b3));
-    assert!(h.node.mempool_phase2_basis.lock().unwrap().is_none());
-    assert!(h.node.mempool.phase2_generation() > generation);
-    assert!(marked(&h));
+    assert_eq!(h.node.mempool.phase2_generation(), generation + 1);
 }
 
 /// A stored block the ledger rejects is not applied; as in

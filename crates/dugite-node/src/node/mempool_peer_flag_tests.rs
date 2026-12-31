@@ -22,7 +22,7 @@ use dugite_uplc::{
 };
 
 use super::forge_snapshot::tests::{block_on, slot_config, with_tip_in_epoch_4};
-use super::forge_snapshot::{forge_snapshot, rematch_pool, revalidate_pool_after_rollback};
+use super::forge_snapshot::{forge_snapshot, sync_pool};
 use super::mempool_capacity_tests::*;
 
 const SCRIPT: Shape = Shape {
@@ -189,18 +189,10 @@ async fn a_peers_failing_transaction_pays_its_collateral_in_our_block() {
 
     let mut ls = f.validator.ledger.read().await.clone();
     for rerun_phase2 in [false, true] {
-        let window = f.mempool.begin_sync().await;
+        let _window = f.mempool.begin_sync().await;
         let gone = tokio::task::block_in_place(|| {
             let config = &f.validator.slot_config;
-            revalidate_pool_after_rollback(
-                &f.mempool,
-                &window,
-                &ls,
-                ls.era,
-                slot,
-                config,
-                rerun_phase2,
-            )
+            sync_pool(&f.mempool, &ls, ls.era, slot, config, rerun_phase2)
         });
         assert_eq!(gone, [], "scripts run again: {rerun_phase2}");
     }
@@ -214,6 +206,7 @@ async fn a_peers_failing_transaction_pays_its_collateral_in_our_block() {
         SlotNo(slot),
         Some(&basis),
         500,
+        &Default::default(),
     );
     let flags: Vec<_> = forged.iter().map(|tx| (tx.hash, tx.is_valid)).collect();
     assert_eq!(flags, [(id(&fails), false), (id(&passes), true)]);
@@ -281,7 +274,16 @@ async fn a_peers_failing_dijkstra_transaction_is_marked_in_our_block_only() {
     let basis = Phase2Basis::of(&ls.epochs.protocol_params);
     let view = LedgerView::tip(&ls);
     let config = slot_config();
-    let forged = forge_snapshot(&f.mempool, &view, &config, SlotNo(slot), Some(&basis), 500);
+    let none = Default::default();
+    let forged = forge_snapshot(
+        &f.mempool,
+        &view,
+        &config,
+        SlotNo(slot),
+        Some(&basis),
+        500,
+        &none,
+    );
     let mut block = block_on(&ls, slot, forged);
     let body =
         dugite_serialization::encode_dijkstra_block_body(&block.transactions, &Default::default());
@@ -327,8 +329,9 @@ async fn a_failing_transaction_goes_through_the_fork_to_dijkstra() {
     ls.epochs.protocol_params.protocol_version_major = 12;
     let _window = f.mempool.begin_sync().await;
     let config = &f.validator.slot_config;
-    let evicted =
-        tokio::task::block_in_place(|| rematch_pool(&f.mempool, &ls, dijkstra, slot, config));
+    let evicted = tokio::task::block_in_place(|| {
+        sync_pool(&f.mempool, &ls, ls.era, slot, config, false).len()
+    });
     assert_eq!(evicted, 0);
     for (bytes, is_valid) in [(&fails, false), (&passes, true)] {
         let pooled = f.mempool.get_tx(&id(bytes)).expect("stays");
@@ -358,7 +361,6 @@ fn passes_from_version_11() -> Vec<u8> {
 /// no longer creates is gone for the ones behind it, and so is what it spends now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_verdict_can_change_at_a_fork() {
-    let dijkstra = Era::Dijkstra.to_era_index() as u16;
     for (before, after) in [(11, 10), (10, 11)] {
         let now_valid = after == 11;
         let mut p = params();
@@ -390,8 +392,9 @@ async fn a_verdict_can_change_at_a_fork() {
         ls.epochs.protocol_params.protocol_version_major = after;
         let _window = f.mempool.begin_sync().await;
         let config = &f.validator.slot_config;
-        let evicted =
-            tokio::task::block_in_place(|| rematch_pool(&f.mempool, &ls, dijkstra, slot, config));
+        let evicted = tokio::task::block_in_place(|| {
+            sync_pool(&f.mempool, &ls, ls.era, slot, config, false).len()
+        });
         assert_eq!(evicted, 1, "now valid: {now_valid}");
         assert!(!f.mempool.contains(&hash), "now valid: {now_valid}");
         let pooled = f.mempool.get_tx(&id(&changes)).expect("stays");
