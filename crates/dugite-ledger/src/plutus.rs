@@ -918,8 +918,8 @@ pub struct RedeemerReport {
 
 /// Runs the scripts of a transaction and reports what became of each redeemer.
 ///
-/// The budgets, the slot configuration and a panic are treated as in
-/// [`evaluate_plutus_scripts`], but a script that fails, or that cannot be given a context, does so
+/// The slot configuration and a panic are treated as in [`evaluate_plutus_scripts`], and all the
+/// scripts share `max_tx_ex_units` whatever the redeemers declare. A script that fails, or that cannot be given a context, does so
 /// in its own report: `SubmitService.EvalTx` fills the per-redeemer `ex_units`, `traces` and
 /// `errors` with them.
 ///

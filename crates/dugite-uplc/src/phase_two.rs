@@ -810,6 +810,8 @@ pub struct RedeemerEvaluation {
     pub index: u32,
     /// What the script used, or why there is no such thing.
     pub result: Result<ExBudget, PhaseTwoError>,
+    /// What the script used, also if it failed; nothing if it was not run.
+    pub spent: ExBudget,
     /// The script's trace output.
     pub logs: Vec<String>,
 }
@@ -817,7 +819,15 @@ pub struct RedeemerEvaluation {
 /// Runs the scripts of the top level's redeemers, each whatever becomes of the others: a report, not
 /// a verdict. So does `evalTxExUnitsWithLogs` (cardano-ledger 12.0.1 `Alonzo/Plutus/Evaluate.hs`
 /// L316-397): the redeemers of the sub-transactions are not run, and matter only for what a guard is
-/// shown. Unlike there, a script may use no more than its redeemer declares.
+/// shown. The units that the redeemers declare are ignored, as there.
+///
+/// Haskell lets every script use the whole of `max_units` (cpu, mem). Here they share it, in the
+/// order of the redeemers: anybody may ask for a report, and a request must not cost the number of
+/// its redeemers times the limit. The report differs from Haskell's only when the scripts, the
+/// failing ones included, need more than `max_units` together: then the script that runs over what
+/// is left fails, and those after it once nothing is left. If they all pass on their own, no block
+/// can hold that transaction either (`ExUnitsTooBigUTxO`); if one of them runs away, those after it
+/// are told only once it is mended.
 ///
 /// An error is about all of them: an input that cannot be decoded, a redeemer of the top level that
 /// has no script or purpose.
@@ -842,32 +852,46 @@ pub fn evaluate_each_redeemer(
     };
     let mut collected = Collected::resolve(&decoded, &subs, of_a_sub, major_pv)?;
     let count = collected.redeemers.first().map_or(0, Vec::len);
-    let units = |value: u64, max: u64| i64::try_from(value.min(max)).unwrap_or(i64::MAX);
+    let limit = |max: u64| i64::try_from(max).unwrap_or(i64::MAX);
+    let mut left = ExBudget {
+        cpu: limit(max_units.0),
+        mem: limit(max_units.1),
+    };
     let mut evaluations = Vec::with_capacity(count);
     for i in 0..count {
         let guards = collected.redeemers[0][i].tag == RedeemerTag::Guarding;
         let made = match &*unresolved.borrow() {
+            _ if left.cpu <= 0 || left.mem <= 0 => Err(PhaseTwoError::ScriptEvaluationFailed(
+                crate::UplcError::BudgetExhausted {
+                    cpu_remaining: left.cpu,
+                    mem_remaining: left.mem,
+                },
+            )),
             // A guard is shown the redeemers of the sub-transactions.
             Some(why) if guards => Err(PhaseTwoError::Internal(why.clone())),
             _ => collected.make_context(&decoded, 0, i, &slot_config, major_pv),
         };
         let r = &collected.redeemers[0][i];
-        let budget = ExBudget {
-            cpu: units(r.declared_ex_units.1, max_units.0),
-            mem: units(r.declared_ex_units.0, max_units.1),
-        };
+        let before = collected.caches[0].spent;
         let outcome = made.and_then(|()| {
             crate::eval_redeemer::eval_resolved_redeemer(
                 &decoded.tx,
                 &decoded.utxos,
                 r,
                 &slot_config,
-                budget,
+                left,
                 decoded.cost_models.as_ref(),
                 major_pv,
                 &mut collected.caches[0],
             )
         });
+        let after = collected.caches[0].spent;
+        let spent = ExBudget {
+            cpu: after.cpu.saturating_sub(before.cpu),
+            mem: after.mem.saturating_sub(before.mem),
+        };
+        left.cpu = left.cpu.saturating_sub(spent.cpu);
+        left.mem = left.mem.saturating_sub(spent.mem);
         let (result, logs) = match outcome {
             Ok(outcome) => (Ok(outcome.consumed), outcome.logs),
             Err(PhaseTwoError::ScriptEvaluationFailedWithLogs { error, logs }) => {
@@ -879,6 +903,7 @@ pub fn evaluate_each_redeemer(
             tag: r.tag.clone(),
             index: r.index,
             result,
+            spent,
             logs,
         });
     }

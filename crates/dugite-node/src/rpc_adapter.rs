@@ -213,58 +213,43 @@ impl NodeRpcAdapter {
 
 impl NodeRpcAdapter {
     /// What each redeemer of `tx` uses, or why its script fails or cannot be run; nothing if there
-    /// is no telling them apart.
+    /// is no telling them apart, or if `tx` is larger than a transaction may be.
     pub(crate) async fn script_reports(
         &self,
         tx: &dugite_primitives::transaction::Transaction,
     ) -> Vec<dugite_rpc::RedeemerReport> {
-        // The scripts are decoded and run under the ledger's read guard, and a script
-        // that decodes to very much waits for the large-decode permit when another
-        // thread has it (`dugite_uplc::big_decode`). As the validator does
-        // (`LedgerTxValidator::validate_in_era`), this never waits for the permit with
-        // the guard held: if another thread has it when a decode needs it, this gives the
-        // guard back, waits outside it and starts again on the ledger as it then is.
-        let report_outcome = loop {
-            let ledger = self.ledger_state.read().await;
-            let evaluated = dugite_uplc::big_decode::without_waiting(|| {
-                let max_units = (
-                    ledger.epochs.protocol_params.max_tx_ex_units.steps,
-                    ledger.epochs.protocol_params.max_tx_ex_units.mem,
-                );
-                // Build a composite view: the live UTxO set plus the
-                // (deduplicated) mempool virtual UTxOs so reference
-                // inputs introduced in pending txs resolve. We use the
-                // existing mempool view if available; otherwise the
-                // live set.
-                let utxo_view = &ledger.utxo.utxo_set;
-                let protocol_major = ledger.epochs.protocol_params.protocol_version_major as u32;
-                // The LEDGER's cost models, exactly as admission hands them to the
-                // evaluator (`validation/mod.rs`: `params.cost_models.to_cbor()`): `None` here
-                // made the evaluator charge default models, so the reported ExUnits could
-                // differ from what admission charges.
-                let cost_models_cbor = eval_cost_models_cbor(&ledger.epochs.protocol_params);
-                let report_outcome = dugite_ledger::evaluate_plutus_scripts_with_reports(
-                    tx,
-                    utxo_view,
-                    cost_models_cbor.as_deref(),
-                    max_units,
-                    &self.slot_config,
-                    protocol_major,
-                );
-                report_outcome
-            });
-            drop(ledger);
-            match evaluated {
-                Ok(report_outcome) => break report_outcome,
-                // Awaited on the blocking pool, so this task holds no thread of the
-                // runtime while it waits.
-                Err(dugite_uplc::big_decode::Busy) => {
-                    let _ =
-                        tokio::task::spawn_blocking(dugite_uplc::big_decode::wait_until_free).await;
-                }
+        // The scripts run without the ledger: it is held only to look up what they need.
+        let ledger = self.ledger_state.read().await;
+        let params = &ledger.epochs.protocol_params;
+        // The byte is that of `isValid`, which the ledger does not count.
+        let size = tx.raw_cbor.as_ref().map_or(0, |raw| raw.len() as u64);
+        if size > params.max_tx_size.saturating_add(1) {
+            return Vec::new();
+        }
+        let max_units = (params.max_tx_ex_units.steps, params.max_tx_ex_units.mem);
+        let protocol_major = params.protocol_version_major as u32;
+        // The LEDGER's cost models, exactly as admission hands them to the evaluator
+        // (`validation/mod.rs`: `params.cost_models.to_cbor()`).
+        let cost_models_cbor = eval_cost_models_cbor(params);
+        let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+        for input in tx.all_inputs() {
+            if let Some(output) = ledger.utxo.utxo_set.lookup(input) {
+                utxo.insert(input.clone(), output);
             }
-        };
-        let Ok(reports) = report_outcome else {
+        }
+        drop(ledger);
+        let (tx, slot_config) = (tx.clone(), self.slot_config);
+        let reports = evaluating(move || {
+            dugite_ledger::evaluate_plutus_scripts_with_reports(
+                &tx,
+                &utxo,
+                cost_models_cbor.as_deref(),
+                max_units,
+                &slot_config,
+                protocol_major,
+            )
+        });
+        let Some(Ok(reports)) = reports.await else {
             return Vec::new();
         };
         reports
@@ -314,6 +299,20 @@ pub(crate) fn tx_in_block(db: &ChainDB, cbor: Vec<u8>, hash: &TransactionHash) -
         hash: *hash,
         cbor: out,
     })
+}
+
+/// How many evaluations asked for by RPC clients run at a time; the others wait their turn.
+static EVALUATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// `work` on the blocking pool, so that no thread of the runtime runs scripts. The turn is over
+/// when `work` is, also if the client has gone. `None` if `work` panicked.
+async fn evaluating<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let turn = EVALUATIONS.acquire().await.ok()?;
+    let work = move || {
+        let _turn = turn;
+        work()
+    };
+    tokio::task::spawn_blocking(work).await.ok()
 }
 
 #[async_trait]
@@ -619,7 +618,12 @@ impl LedgerContext for NodeRpcAdapter {
         // 1. Phase-1 + Phase-2 validation via the same LedgerTxValidator
         //    instance N2C uses. Failure messages flow through verbatim
         //    so clients see the structured TxValidationError reason.
-        let validation = self.tx_validator.validate_tx(era, raw_cbor);
+        let (validator, bytes) = (self.tx_validator.clone(), raw_cbor.to_vec());
+        let validation = evaluating(move || {
+            let verdict = validator.validate_tx(era, &bytes);
+            verdict.err().map(|e| format!("{e:?}"))
+        })
+        .await;
 
         // 2. Decode (separately, so a successful validation can still
         //    surface fee / per-redeemer reports). On decode failure we
@@ -641,10 +645,7 @@ impl LedgerContext for NodeRpcAdapter {
 
         dugite_rpc::EvalOutcome {
             fee,
-            error: match validation {
-                Ok(()) => None,
-                Err(e) => Some(format!("{e:?}")),
-            },
+            error: validation.unwrap_or_else(|| Some("the validation did not end".to_string())),
             redeemers,
         }
     }
