@@ -387,6 +387,9 @@ impl QueryHandler {
             ));
         }
         if era_idx != self.state.era {
+            if let Err(reason) = self.read_arguments(era_idx, &mut decoder.clone()) {
+                return QueryResult::Error(reason);
+            }
             debug!(
                 query_era = era_idx,
                 ledger_era = self.state.era,
@@ -475,6 +478,35 @@ impl QueryHandler {
             None
         };
         QueryResult::EraStart(start)
+    }
+
+    /// Read a query of an era that is not the ledger's as that era does, its arguments too, and
+    /// answer nothing: ouroboros-consensus decodes a query before it compares the eras. The
+    /// handlers read them, on a ledger of that era with nothing in it, so there is one reader
+    /// for each argument. Why it cannot be read, if so.
+    fn read_arguments(
+        &self,
+        era_idx: u32,
+        decoder: &mut minicbor::Decoder<'_>,
+    ) -> Result<(), String> {
+        // Whole and known (`validate_era_query`); one without an argument has been read.
+        let (Ok(Some(2..)), Ok(tag)) = (decoder.array(), decoder.u8()) else {
+            return Ok(());
+        };
+        let mut reader = Self::new(self.max_major_prot_ver);
+        reader.update_state(NodeStateSnapshot {
+            era: era_idx,
+            ..Default::default()
+        });
+        match reader.handle_shelley_query(tag.into(), decoder) {
+            QueryResult::Error(reason)
+                if dugite_network::protocol::local_state_query::server::refusal_reason(&reason)
+                    .is_none() =>
+            {
+                Err(reason)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Handle GetCBOR (tag 9): answer the inner query and return its result as
@@ -1837,6 +1869,85 @@ mod tests {
                 assert_eq!(answered, is_pool_id, "{}", hex::encode(&message));
             }
         }
+    }
+
+    /// A query of another era is read before it is answered with the mismatch, its argument
+    /// too, by the rules of the era it names (`decodeShelleyQuery @era`).
+    #[test]
+    fn an_unreadable_argument_is_refused_before_the_era_mismatch() {
+        let hash = |len: u8| [vec![0x58, len], vec![7; len.into()]].concat();
+        let credential = [vec![0x82, 0x00], hash(28)].concat();
+        let set = |element: &[u8]| [&[0xd9, 0x01, 0x02, 0x81], element].concat();
+        let maybe = |element: &[u8]| [vec![0x81], set(element)].concat();
+        let tx_in = [vec![0x82], hash(32), vec![0x00]].concat();
+        let address = [vec![0x58, 29, 0x60], vec![7; 28]].concat();
+        let committee = [set(&credential), set(&credential), set(&[0x00])].concat();
+        let queries = [
+            (2, set(&[0x82, 0x00, 0x01])),
+            (6, set(&address)),
+            (10, set(&credential)),
+            (15, set(&tx_in)),
+            (17, set(&hash(28))),
+            (19, maybe(&hash(28))),
+            (20, maybe(&hash(28))),
+            (22, set(&credential)),
+            (25, set(&credential)),
+            (26, set(&[0x81, 0x02])),
+            (27, committee),
+            (28, set(&credential)),
+            (30, set(&hash(28))),
+            (31, set(&tx_in)),
+            (35, hash(28)),
+            (36, maybe(&hash(28))),
+            (39, set(&credential)),
+        ];
+        // What no query takes: null, a number, a set of null.
+        let unreadable = [vec![0xf6], vec![0x07], set(&[0xf6])];
+        let (conway, dijkstra) = (6u8, 7u8);
+        let ask = |era: u8, query: &[u8]| {
+            let mut handler = QueryHandler::new(11);
+            handler.update_state(NodeStateSnapshot {
+                era: dijkstra.into(),
+                ..Default::default()
+            });
+            handler.handle_query_cbor(&[&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, era], query].concat())
+        };
+        for (tag, argument) in &queries {
+            let query = |argument: &[u8]| {
+                let arity = if *tag == 27 { 0x84 } else { 0x82 };
+                [&[arity, 0x18, *tag], argument].concat()
+            };
+            for in_cbor in [false, true] {
+                let ask = |era: u8, argument: &[u8]| match in_cbor {
+                    true => ask(era, &[vec![0x82, 9], query(argument)].concat()),
+                    false => ask(era, &query(argument)),
+                };
+                let case = format!("tag {tag}, GetCBOR {in_cbor}");
+                let answer = ask(conway, argument);
+                assert!(
+                    matches!(answer, QueryResult::EraMismatch { .. }),
+                    "{case}: {answer:?}"
+                );
+                for bad in &unreadable {
+                    // Tag 27 takes three arguments.
+                    let bad = bad.repeat(if *tag == 27 { 3 } else { 1 });
+                    let answer = ask(conway, &bad);
+                    assert!(
+                        matches!(answer, QueryResult::Error(_)),
+                        "{case}: {answer:?}"
+                    );
+                }
+            }
+        }
+        // By the rules of the era it names: a set has no tag before Conway.
+        let query = [vec![0x82, 6], set(&address)].concat();
+        assert!(matches!(ask(5, &query), QueryResult::Error(_)));
+        assert!(matches!(ask(6, &query), QueryResult::EraMismatch { .. }));
+        // One without an argument.
+        assert!(matches!(
+            ask(6, &[0x81, 0x08]),
+            QueryResult::EraMismatch { .. }
+        ));
     }
 
     #[test]
